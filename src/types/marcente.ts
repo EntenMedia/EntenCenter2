@@ -107,7 +107,16 @@ export interface CalendarRelease {
   seriesStatusDetail?: string;
   nasMatch: {
     matched: boolean;
+    availableOnNas: boolean;
+    seriesOnNas: boolean;
+    seasonOnNas: boolean;
+    episodeOnNas: boolean;
+    availableSeasonsOnNas: number[];
+    seasonEpisodesOnNasCount: number;
     nasMediaId?: string;
+    nasTitle?: string;
+    nasPath?: string;
+    codec?: string;
     episodesWatchedOnNas: number;
     lastSeasonWatched?: number;
     statusLabel: string;
@@ -117,6 +126,25 @@ export interface CalendarRelease {
     source: 'auto' | 'manual' | 'none';
     reason: string;
   };
+}
+
+export interface SeriesLookupCandidate {
+  id: string;
+  title: string;
+  year?: number;
+  season: number;
+  episode: number;
+  episodeTitle: string;
+  releaseDate: string;
+  provider: StreamingProviderDE;
+  networkLabel?: string;
+  genre: string;
+  synopsis: string;
+  cast: string[];
+  coverUrl?: string;
+  seriesStatus?: SeriesProductionStatus;
+  fsk?: FskLevel;
+  sourceLabel: string;
 }
 
 export interface NasAddedCategoryGroup {

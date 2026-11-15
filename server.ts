@@ -378,6 +378,7 @@ interface CalendarReleaseRecord {
     | 'Apple TV+';
   genre: string;
   coverKey?: string;
+  coverUrl?: string;
   synopsis?: string;
   cast?: string[];
   isSeasonPremiere: boolean;
@@ -1863,8 +1864,93 @@ function inferCoverKeyForGenre(genre: string): string {
   return 'posterDarkMatter';
 }
 
+function matchSeriesWithNasCatalog(
+  rel: CalendarReleaseRecord,
+  allowedCatalog: NasLibraryRecord[],
+  userHistoryMap: Map<string, WatchHistoryEntry>,
+  nasEntry?: WatchHistoryEntry
+) {
+  const normTarget = normalizeFilmTitle(rel.title);
+  const seriesCatalog = allowedCatalog.filter((item) => item.kind === 'series');
+  const pool = seriesCatalog.length > 0 ? seriesCatalog : allowedCatalog;
+
+  const catalogMatch = pool.find((item) => {
+    if (rel.tmdbId && item.tmdbId === rel.tmdbId && item.kind === 'series') return true;
+    const normCat = normalizeFilmTitle(item.title);
+    if (!normCat || !normTarget) return false;
+    if (normCat === normTarget) return true;
+    if (normTarget.length >= 5 && normCat.length >= 5) {
+      return normCat.includes(normTarget) || normTarget.includes(normCat);
+    }
+    return false;
+  });
+
+  if (!catalogMatch) {
+    return {
+      matched: Boolean(nasEntry),
+      availableOnNas: false,
+      seriesOnNas: false,
+      seasonOnNas: false,
+      episodeOnNas: false,
+      availableSeasonsOnNas: [] as number[],
+      seasonEpisodesOnNasCount: 0,
+      nasMediaId: nasEntry?.mediaId,
+      episodesWatchedOnNas: nasEntry?.episodesWatched ?? 0,
+      lastSeasonWatched: nasEntry?.currentSeason,
+      statusLabel: nasEntry
+        ? `NAS-Verlauf: ${nasEntry.episodesWatched} Folgen gesehen (zuletzt S${String(
+            nasEntry.currentSeason ?? 1
+          ).padStart(2, '0')}E${String(nasEntry.currentEpisode ?? 1).padStart(2, '0')})`
+        : 'Noch nicht auf dem NAS',
+    };
+  }
+
+  const watch = userHistoryMap.get(catalogMatch.id) ?? nasEntry;
+  const nasEpisodes =
+    catalogMatch.kind === 'series' ? buildNasEpisodesForSeries(catalogMatch, watch) ?? [] : [];
+  const availableSeasonsOnNas = Array.from(
+    new Set(nasEpisodes.map((ep) => ep.season))
+  ).sort((a, b) => a - b);
+  const seasonEpisodes = nasEpisodes.filter((ep) => ep.season === rel.season);
+  const seasonOnNas = seasonEpisodes.length > 0;
+  const matchedEpisode = seasonEpisodes.find((ep) => ep.episode === rel.episode);
+  const episodeOnNas = Boolean(matchedEpisode);
+  const sPad = String(rel.season).padStart(2, '0');
+  const ePad = String(rel.episode).padStart(2, '0');
+  const seasonsRange =
+    availableSeasonsOnNas.length > 0
+      ? availableSeasonsOnNas.length === 1
+        ? `Staffel ${availableSeasonsOnNas[0]}`
+        : `Staffeln ${availableSeasonsOnNas[0]}–${availableSeasonsOnNas[availableSeasonsOnNas.length - 1]}`
+      : 'Serie hinterlegt';
+
+  const statusLabel = episodeOnNas
+    ? `Auf NAS verfügbar: S${sPad}E${ePad} & Staffel ${rel.season} (${seasonEpisodes.length} Folgen)`
+    : seasonOnNas
+      ? `Serie & Staffel ${rel.season} auf NAS (${seasonEpisodes.length} Folgen) · Neue Folge S${sPad}E${ePad} fehlt`
+      : `Serie auf NAS (${seasonsRange}) · Staffel ${rel.season} & neue Folge S${sPad}E${ePad} fehlen noch`;
+
+  return {
+    matched: true,
+    availableOnNas: true,
+    seriesOnNas: true,
+    seasonOnNas,
+    episodeOnNas,
+    availableSeasonsOnNas,
+    seasonEpisodesOnNasCount: seasonEpisodes.length,
+    nasMediaId: catalogMatch.id,
+    nasTitle: catalogMatch.title,
+    nasPath: matchedEpisode?.nasPath ?? seasonEpisodes[0]?.nasPath ?? catalogMatch.nasPath,
+    codec: catalogMatch.codec,
+    episodesWatchedOnNas: watch?.episodesWatched ?? 0,
+    lastSeasonWatched: watch?.currentSeason,
+    statusLabel,
+  };
+}
+
 function syncCalendarAndAlerts(username: string) {
   detectAndNotifyNewCatalogItems();
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
   const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
   const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
   const calendar = readJsonFile<{ releases: CalendarReleaseRecord[] }>('calendar.json', {
@@ -1883,8 +1969,10 @@ function syncCalendarAndAlerts(username: string) {
 
   // Auto-sync series watched on NAS (>= 1 watch entry) into auto favorites unless muted
   const userWatches = history.watches.filter((w) => w.username === username);
+  const userHistoryMap = new Map<string, WatchHistoryEntry>();
   const watchedSeriesMap = new Map<string, WatchHistoryEntry>();
   for (const w of userWatches) {
+    userHistoryMap.set(w.mediaId, w);
     if (w.mediaType === 'series') {
       watchedSeriesMap.set(w.title.toLowerCase(), w);
       if (
@@ -1899,6 +1987,9 @@ function syncCalendarAndAlerts(username: string) {
   writeJsonAtomic('favorites.json', favs);
 
   const userFskLimit = getUserFskLimit(username);
+  const allowedCatalog = catalog.filter(
+    (item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit
+  );
   const allowedReleases = calendar.releases.filter(
     (rel) => normalizeFskLimit(rel.fsk, 12) <= userFskLimit
   );
@@ -1906,6 +1997,7 @@ function syncCalendarAndAlerts(username: string) {
   const todayStr = '2026-11-12';
   const enrichedReleases = allowedReleases.map((rel) => {
     const nasEntry = watchedSeriesMap.get(rel.title.toLowerCase());
+    const nasMatch = matchSeriesWithNasCatalog(rel, allowedCatalog, userHistoryMap, nasEntry);
     const isMuted = userFavs.muted.includes(rel.title);
     const isManual = userFavs.manual.includes(rel.title);
     const isAuto = userFavs.auto.includes(rel.title) && !isMuted;
@@ -1953,6 +2045,7 @@ function syncCalendarAndAlerts(username: string) {
       provider: rel.provider,
       genre: rel.genre,
       coverKey: rel.coverKey ?? inferCoverKeyForGenre(rel.genre),
+      ...(rel.coverUrl ? { coverUrl: rel.coverUrl } : {}),
       synopsis:
         rel.synopsis ||
         `Neue Staffel ${rel.season} von „${rel.title}“ startet im deutschsprachigen Raum exklusiv bei ${rel.provider}.`,
@@ -1965,17 +2058,7 @@ function syncCalendarAndAlerts(username: string) {
       fsk: normalizeFskLimit(rel.fsk, 12),
       seriesStatus: rel.seriesStatus,
       seriesStatusDetail: rel.seriesStatusDetail,
-      nasMatch: {
-        matched: Boolean(nasEntry),
-        nasMediaId: nasEntry?.mediaId,
-        episodesWatchedOnNas: nasEntry?.episodesWatched ?? 0,
-        lastSeasonWatched: nasEntry?.currentSeason,
-        statusLabel: nasEntry
-          ? `NAS-Abgleich: ${nasEntry.episodesWatched} Folgen gesehen (zuletzt S${String(
-              nasEntry.currentSeason ?? 1
-            ).padStart(2, '0')}E${String(nasEntry.currentEpisode ?? 1).padStart(2, '0')})`
-          : `DE-Neustart auf ${rel.provider}`,
-      },
+      nasMatch,
       favorite: {
         isFavorite,
         source,
@@ -3875,7 +3958,433 @@ app.post('/api/nas/calendar/release-now', requireNasAuth, (req: AuthedRequest, r
   res.json(result);
 });
 
-// Add manual series to DE Series Calendar (with optional favorite pin)
+interface SeriesLookupCandidateRecord {
+  id: string;
+  title: string;
+  year?: number;
+  season: number;
+  episode: number;
+  episodeTitle: string;
+  releaseDate: string;
+  provider: CalendarReleaseRecord['provider'];
+  networkLabel?: string;
+  genre: string;
+  synopsis: string;
+  cast: string[];
+  coverUrl?: string;
+  seriesStatus?: SeriesProductionStatus;
+  fsk?: FskLevel;
+  sourceLabel: string;
+}
+
+function mapNetworkToDeProvider(networkName?: string | null): CalendarReleaseRecord['provider'] {
+  const n = (networkName ?? '').toLowerCase();
+  if (n.includes('prime') || n.includes('amazon')) return 'Prime Video';
+  if (n.includes('disney')) return 'Disney+';
+  if (n.includes('apple')) return 'Apple TV+';
+  if (n.includes('wow') || n.includes('sky') || n.includes('hbo') || n.includes('max') || n.includes('peacock')) {
+    return 'WOW';
+  }
+  if (n.includes('rtl') || n.includes('vox') || n.includes('tvnow')) return 'RTL+';
+  if (n.includes('ard') || n.includes('zdf') || n.includes('erste') || n.includes('arte') || n.includes('3sat')) {
+    return 'ARD Mediathek';
+  }
+  return 'Netflix';
+}
+
+function translateSeriesGenresToDe(genres: string[]): string {
+  const map: Record<string, string> = {
+    'science-fiction': 'Sci-Fi',
+    'sci-fi': 'Sci-Fi',
+    crime: 'Krimi',
+    thriller: 'Thriller',
+    mystery: 'Mystery',
+    drama: 'Drama',
+    comedy: 'Komödie',
+    action: 'Action',
+    adventure: 'Abenteuer',
+    horror: 'Horror',
+    documentary: 'Dokumentation',
+    fantasy: 'Fantasy',
+    animation: 'Animation',
+    anime: 'Anime',
+    romance: 'Romantik',
+    history: 'Historie',
+    family: 'Familie',
+    supernatural: 'Mystery',
+    espionage: 'Spionage',
+  };
+  const translated = genres
+    .map((g) => map[g.toLowerCase().trim()] ?? g.trim())
+    .filter(Boolean);
+  const unique = Array.from(new Set(translated)).slice(0, 2);
+  return unique.length > 0 ? unique.join(' & ') : 'Drama & Serie';
+}
+
+async function searchSeriesTvMaze(query: string): Promise<SeriesLookupCandidateRecord[]> {
+  try {
+    const searchResp = await fetch(
+      `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`,
+      { signal: AbortSignal.timeout(5500) }
+    );
+    if (!searchResp.ok) return [];
+    const rawList = (await searchResp.json()) as Array<{
+      score?: number;
+      show?: {
+        id: number;
+        name?: string;
+        premiered?: string | null;
+        status?: string | null;
+        genres?: string[];
+        summary?: string | null;
+        image?: { medium?: string; original?: string } | null;
+        network?: { name?: string } | null;
+        webChannel?: { name?: string } | null;
+      };
+    }>;
+
+    const topShows = rawList.map((r) => r.show).filter((s): s is NonNullable<typeof s> => Boolean(s?.id && s?.name)).slice(0, 6);
+    const todayIso = new Date().toISOString().slice(0, 10);
+
+    const enriched = await Promise.all(
+      topShows.map(async (show): Promise<SeriesLookupCandidateRecord | null> => {
+        let episodes: Array<{
+          season?: number;
+          number?: number;
+          name?: string;
+          airdate?: string | null;
+        }> = [];
+        let castNames: string[] = [];
+
+        try {
+          const detailResp = await fetch(
+            `https://api.tvmaze.com/shows/${show.id}?embed[]=episodes&embed[]=cast`,
+            { signal: AbortSignal.timeout(4500) }
+          );
+          if (detailResp.ok) {
+            const detail = (await detailResp.json()) as {
+              _embedded?: {
+                episodes?: typeof episodes;
+                cast?: Array<{ person?: { name?: string } }>;
+              };
+            };
+            episodes = detail._embedded?.episodes ?? [];
+            castNames = (detail._embedded?.cast ?? [])
+              .map((c) => c.person?.name?.trim())
+              .filter((n): n is string => Boolean(n))
+              .slice(0, 4);
+          }
+        } catch {
+          // Basisdaten verwenden
+        }
+
+        const upcomingEp = episodes.find(
+          (ep) => ep.airdate && ep.airdate >= todayIso && typeof ep.season === 'number'
+        );
+        const latestEp =
+          upcomingEp ??
+          episodes
+            .slice()
+            .reverse()
+            .find((ep) => typeof ep.season === 'number' && typeof ep.number === 'number');
+
+        const statusRaw = (show.status ?? '').toLowerCase();
+        const seriesStatus: SeriesProductionStatus | undefined =
+          statusRaw === 'ended'
+            ? 'ended'
+            : statusRaw === 'running' || statusRaw === 'to be determined'
+              ? 'returning'
+              : undefined;
+
+        const season = Math.max(1, latestEp?.season ?? 1);
+        const episode = Math.max(1, latestEp?.number ?? 1);
+        const episodeTitle = latestEp?.name?.trim() || `Folge ${episode}`;
+        const releaseDate =
+          (latestEp?.airdate && /^\d{4}-\d{2}-\d{2}$/.test(latestEp.airdate)
+            ? latestEp.airdate
+            : null) ??
+          (show.premiered && /^\d{4}-\d{2}-\d{2}$/.test(show.premiered) ? show.premiered : null) ??
+          todayIso;
+
+        const networkLabel = show.webChannel?.name?.trim() || show.network?.name?.trim() || undefined;
+        const yearMatch = show.premiered?.match(/^(\d{4})/);
+        const synopsisClean = show.summary ? stripHtmlTags(show.summary) : '';
+
+        return {
+          id: `tvmaze-${show.id}`,
+          title: show.name!.trim(),
+          year: yearMatch ? Number(yearMatch[1]) : undefined,
+          season,
+          episode,
+          episodeTitle,
+          releaseDate,
+          provider: mapNetworkToDeProvider(networkLabel),
+          networkLabel,
+          genre: translateSeriesGenresToDe(show.genres ?? []),
+          synopsis:
+            synopsisClean ||
+            `Serie „${show.name!.trim()}“${networkLabel ? ` (${networkLabel})` : ''}.`,
+          cast: castNames,
+          coverUrl: show.image?.original ?? show.image?.medium ?? undefined,
+          seriesStatus,
+          fsk: 12,
+          sourceLabel: 'TVMaze',
+        };
+      })
+    );
+
+    return enriched.filter((c): c is SeriesLookupCandidateRecord => Boolean(c));
+  } catch {
+    return [];
+  }
+}
+
+async function searchSeriesItunesDe(query: string): Promise<SeriesLookupCandidateRecord[]> {
+  try {
+    const resp = await fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=de&entity=tvSeason&limit=8`,
+      { signal: AbortSignal.timeout(5500) }
+    );
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      results?: Array<{
+        collectionId?: number;
+        artistName?: string;
+        collectionName?: string;
+        artworkUrl100?: string;
+        releaseDate?: string;
+        primaryGenreName?: string;
+        longDescription?: string;
+        shortDescription?: string;
+        contentAdvisoryRating?: string;
+      }>;
+    };
+
+    const bySeries = new Map<string, SeriesLookupCandidateRecord>();
+    const todayIso = new Date().toISOString().slice(0, 10);
+
+    for (const row of data.results ?? []) {
+      const rawTitle = (row.artistName || row.collectionName || '').trim();
+      if (!rawTitle) continue;
+      const cleanTitle = rawTitle
+        .replace(/,\s*(Staffel|Season)\s*\d+.*$/i, '')
+        .replace(/\s*-\s*(Staffel|Season)\s*\d+.*$/i, '')
+        .trim();
+      const seasonMatch = (row.collectionName ?? '').match(/(?:Staffel|Season)\s*(\d+)/i);
+      const seasonNum = seasonMatch ? Math.max(1, Number(seasonMatch[1])) : 1;
+      const key = normalizeFilmTitle(cleanTitle);
+      if (!key) continue;
+
+      const releaseIso =
+        row.releaseDate && /^\d{4}-\d{2}-\d{2}/.test(row.releaseDate)
+          ? row.releaseDate.slice(0, 10)
+          : todayIso;
+      const yearMatch = releaseIso.match(/^(\d{4})/);
+      const poster = row.artworkUrl100
+        ? row.artworkUrl100.replace(/\/\d+x\d+bb\.jpg$/, '/400x600bb.jpg')
+        : undefined;
+      const synopsis = (row.longDescription || row.shortDescription || '').trim();
+
+      const existing = bySeries.get(key);
+      if (!existing || seasonNum > existing.season) {
+        bySeries.set(key, {
+          id: `itunes-${row.collectionId ?? makeFilmSlug(cleanTitle)}`,
+          title: cleanTitle,
+          year: yearMatch ? Number(yearMatch[1]) : undefined,
+          season: seasonNum,
+          episode: 1,
+          episodeTitle: `Staffel ${seasonNum} · Auftakt`,
+          releaseDate: releaseIso,
+          provider: 'Apple TV+',
+          networkLabel: 'Apple TV DE',
+          genre: row.primaryGenreName?.trim() || 'Drama & Serie',
+          synopsis: synopsis || `Serie „${cleanTitle}“ (DE-Katalog).`,
+          cast: [],
+          coverUrl: poster,
+          fsk: 12,
+          sourceLabel: 'Apple TV DE',
+        });
+      }
+    }
+
+    return Array.from(bySeries.values());
+  } catch {
+    return [];
+  }
+}
+
+async function searchSeriesGemini(query: string): Promise<SeriesLookupCandidateRecord[]> {
+  if (!process.env.GEMINI_API_KEY) return [];
+  try {
+    const ai = getGeminiClient();
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const prompt = `Suche über Google nach TV- oder Streaming-Serien mit dem Titel "${query}" für den deutschsprachigen Raum (DE). Heutiges Datum: ${todayIso}.
+Gib ausschließlich ein valides JSON-Array (max. 5 passende Serien, falls der Titel mehrdeutig ist) zurück, ohne erklärenden Text:
+[
+  {
+    "title": "Deutscher Serientitel",
+    "year": 2024,
+    "season": 1,
+    "episode": 1,
+    "episodeTitle": "Titel der aktuellen/nächsten Folge",
+    "releaseDate": "YYYY-MM-DD",
+    "provider": "Netflix" | "Prime Video" | "Disney+" | "WOW" | "RTL+" | "ARD Mediathek" | "Apple TV+",
+    "genre": "Deutsches Genre",
+    "synopsis": "Kurze deutsche Beschreibung (1-2 Sätze)",
+    "cast": ["Schauspieler 1", "Schauspieler 2"],
+    "seriesStatus": "returning" | "ended" | "canceled",
+    "fsk": 0 | 6 | 12 | 16 | 18
+  }
+]`;
+
+    const responsePromise = ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+      },
+    });
+
+    const timeoutPromise = new Promise<null>((resolve) =>
+      setTimeout(() => resolve(null), 6500)
+    );
+    const response = await Promise.race([responsePromise, timeoutPromise]);
+    if (!response) return [];
+
+    const rawText = (response.text ?? '').trim();
+    const jsonMatch = rawText.match(/\[[\s\S]*\]/);
+    if (!jsonMatch) return [];
+
+    const parsed = JSON.parse(jsonMatch[0]) as Array<{
+      title?: string;
+      year?: number;
+      season?: number;
+      episode?: number;
+      episodeTitle?: string;
+      releaseDate?: string;
+      provider?: string;
+      genre?: string;
+      synopsis?: string;
+      cast?: string[];
+      seriesStatus?: string;
+      fsk?: number;
+    }>;
+
+    const validProviders = new Set<CalendarReleaseRecord['provider']>([
+      'Netflix',
+      'Prime Video',
+      'Disney+',
+      'WOW',
+      'RTL+',
+      'ARD Mediathek',
+      'Apple TV+',
+    ]);
+
+    return parsed
+      .filter((entry) => Boolean(entry.title?.trim()))
+      .slice(0, 5)
+      .map((entry, idx) => {
+        const provider = validProviders.has(entry.provider as CalendarReleaseRecord['provider'])
+          ? (entry.provider as CalendarReleaseRecord['provider'])
+          : mapNetworkToDeProvider(entry.provider);
+        const seriesStatus: SeriesProductionStatus | undefined =
+          entry.seriesStatus === 'ended' ||
+          entry.seriesStatus === 'canceled' ||
+          entry.seriesStatus === 'returning'
+            ? entry.seriesStatus
+            : undefined;
+        const releaseDate =
+          entry.releaseDate && /^\d{4}-\d{2}-\d{2}$/.test(entry.releaseDate)
+            ? entry.releaseDate
+            : todayIso;
+
+        return {
+          id: `gemini-${idx}-${makeFilmSlug(entry.title!)}`,
+          title: entry.title!.trim(),
+          year: typeof entry.year === 'number' ? entry.year : undefined,
+          season: Math.max(1, Number(entry.season) || 1),
+          episode: Math.max(1, Number(entry.episode) || 1),
+          episodeTitle: entry.episodeTitle?.trim() || `Folge ${Math.max(1, Number(entry.episode) || 1)}`,
+          releaseDate,
+          provider,
+          networkLabel: entry.provider?.trim() || provider,
+          genre: entry.genre?.trim() || 'Drama & Serie',
+          synopsis: entry.synopsis?.trim() || `Serie „${entry.title!.trim()}“.`,
+          cast: Array.isArray(entry.cast) ? entry.cast.filter(Boolean).slice(0, 4) : [],
+          seriesStatus,
+          fsk: normalizeFskLimit(entry.fsk, 12),
+          sourceLabel: 'Google Suche',
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function searchSeriesOnline(query: string): Promise<SeriesLookupCandidateRecord[]> {
+  const [geminiResults, tvMazeResults, itunesResults] = await Promise.all([
+    searchSeriesGemini(query),
+    searchSeriesTvMaze(query),
+    searchSeriesItunesDe(query),
+  ]);
+
+  const merged = new Map<string, SeriesLookupCandidateRecord>();
+  const all = [...geminiResults, ...tvMazeResults, ...itunesResults];
+
+  for (const item of all) {
+    const key = `${normalizeFilmTitle(item.title)}:${item.year ?? 'any'}`;
+    const normOnly = normalizeFilmTitle(item.title);
+    // Falls bereits ohne Jahr oder mit gleichem Titel vorhanden, zusammenführen
+    const existingKey = merged.has(key)
+      ? key
+      : Array.from(merged.keys()).find((k) => k.startsWith(`${normOnly}:`));
+
+    if (!existingKey) {
+      merged.set(key, item);
+      continue;
+    }
+
+    const existing = merged.get(existingKey)!;
+    merged.set(existingKey, {
+      ...existing,
+      year: existing.year ?? item.year,
+      coverUrl: existing.coverUrl ?? item.coverUrl,
+      cast: existing.cast.length > 0 ? existing.cast : item.cast,
+      seriesStatus: existing.seriesStatus ?? item.seriesStatus,
+      networkLabel: existing.networkLabel ?? item.networkLabel,
+      synopsis:
+        item.sourceLabel === 'Apple TV DE' && existing.sourceLabel === 'TVMaze'
+          ? item.synopsis
+          : existing.synopsis.length >= item.synopsis.length
+            ? existing.synopsis
+            : item.synopsis,
+      sourceLabel: existing.sourceLabel.includes(item.sourceLabel)
+        ? existing.sourceLabel
+        : `${existing.sourceLabel} + ${item.sourceLabel}`,
+    });
+  }
+
+  return Array.from(merged.values()).slice(0, 8);
+}
+
+// Live online search for series by title alone (returns matching candidates for selection modal)
+app.post(
+  '/api/nas/calendar/search-series',
+  requireNasAuth,
+  async (req: AuthedRequest, res: Response) => {
+    const { query } = req.body as { query?: string };
+    const cleanQuery = query?.trim() ?? '';
+    if (!cleanQuery) {
+      res.status(400).json({ error: 'Bitte gib einen Serientitel ein.' });
+      return;
+    }
+
+    const candidates = await searchSeriesOnline(cleanQuery);
+    res.json({ query: cleanQuery, candidates });
+  }
+);
+
+// Add manual series to DE Series Calendar (title-only minimum, with optional favorite pin)
 app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
   const {
@@ -3888,6 +4397,7 @@ app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest,
     genre,
     synopsis,
     cast,
+    coverUrl,
     pinAsFavorite,
     seriesStatus,
     fsk,
@@ -3901,17 +4411,22 @@ app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest,
     genre?: string;
     synopsis?: string;
     cast?: string[];
+    coverUrl?: string;
     pinAsFavorite?: boolean;
     seriesStatus?: SeriesProductionStatus;
     fsk?: FskLevel;
   };
 
   const cleanTitle = title?.trim();
-  if (!cleanTitle || !releaseDate) {
-    res.status(400).json({ error: 'Serientitel und Startdatum sind erforderlich.' });
+  if (!cleanTitle) {
+    res.status(400).json({ error: 'Serientitel ist erforderlich.' });
     return;
   }
 
+  const effectiveReleaseDate =
+    releaseDate && /^\d{4}-\d{2}-\d{2}$/.test(releaseDate)
+      ? releaseDate
+      : new Date().toISOString().slice(0, 10);
   const seasonNum = Math.max(1, Number(season) || 1);
   const episodeNum = Math.max(1, Number(episode) || 1);
   const cleanGenre = genre?.trim() || 'Drama & Thriller';
@@ -3931,10 +4446,11 @@ app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest,
     season: seasonNum,
     episode: episodeNum,
     episodeTitle: episodeTitle?.trim() || `Folge ${episodeNum}`,
-    releaseDate,
+    releaseDate: effectiveReleaseDate,
     provider: provider || 'Netflix',
     genre: cleanGenre,
     coverKey: inferCoverKeyForGenre(cleanGenre),
+    ...(coverUrl?.trim() ? { coverUrl: coverUrl.trim() } : {}),
     synopsis:
       synopsis?.trim() ||
       `Manuell vorgemerkter Serienstart für „${cleanTitle}“ (Staffel ${seasonNum}) auf ${provider || 'Netflix'}.`,

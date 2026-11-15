@@ -15,25 +15,31 @@ import {
   Ban,
   CheckCircle2,
   ShieldCheck,
+  HardDrive,
+  Search,
+  Play,
+  RefreshCw,
+  Globe,
 } from 'lucide-react';
 import {
   CalendarRelease,
-  FSK_LEVELS,
   FskLevel,
+  SeriesLookupCandidate,
   SeriesProductionStatus,
   StreamingProviderDE,
 } from '../types/marcente';
 
 export interface ManualSeriesInput {
   title: string;
-  season: number;
-  episode: number;
-  episodeTitle: string;
-  releaseDate: string;
-  provider: StreamingProviderDE;
-  genre: string;
+  season?: number;
+  episode?: number;
+  episodeTitle?: string;
+  releaseDate?: string;
+  provider?: StreamingProviderDE;
+  genre?: string;
   synopsis?: string;
   cast?: string[];
+  coverUrl?: string;
   pinAsFavorite: boolean;
   seriesStatus?: SeriesProductionStatus;
   fsk?: FskLevel;
@@ -44,8 +50,10 @@ interface SeriesCalendarViewProps {
   userFskLimit?: FskLevel;
   onToggleFavorite: (seriesTitle: string, action: 'pin' | 'mute' | 'auto') => Promise<void>;
   onSimulateReleaseNow: (releaseId: string) => Promise<void>;
+  onSearchSeriesOnline: (query: string) => Promise<SeriesLookupCandidate[]>;
   onAddManualSeries: (input: ManualSeriesInput) => Promise<void>;
   onDeleteManualSeries: (releaseId: string) => Promise<void>;
+  onPlayNasMediaId: (mediaId: string) => void;
 }
 
 type CalendarTab = 'all' | 'nas' | 'favorites' | 'available';
@@ -76,8 +84,10 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   userFskLimit = 18,
   onToggleFavorite,
   onSimulateReleaseNow,
+  onSearchSeriesOnline,
   onAddManualSeries,
   onDeleteManualSeries,
+  onPlayNasMediaId,
 }) => {
   const [tab, setTab] = useState<CalendarTab>('all');
   const [providerFilter, setProviderFilter] = useState<'Alle' | StreamingProviderDE>('Alle');
@@ -86,18 +96,13 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
 
   const [showAddForm, setShowAddForm] = useState(false);
   const [newTitle, setNewTitle] = useState('');
-  const [newSeason, setNewSeason] = useState(1);
-  const [newEpisode, setNewEpisode] = useState(1);
-  const [newEpisodeTitle, setNewEpisodeTitle] = useState('');
-  const [newReleaseDate, setNewReleaseDate] = useState('2026-11-15');
-  const [newProvider, setNewProvider] = useState<StreamingProviderDE>('Netflix');
-  const [newGenre, setNewGenre] = useState('Drama & Thriller');
-  const [newSynopsis, setNewSynopsis] = useState('');
-  const [newCastInput, setNewCastInput] = useState('');
-  const [newSeriesStatus, setNewSeriesStatus] = useState<'' | SeriesProductionStatus>('');
-  const [newFsk, setNewFsk] = useState<FskLevel>(12);
   const [pinAsFavorite, setPinAsFavorite] = useState(true);
+  const [searchingOnline, setSearchingOnline] = useState(false);
   const [submittingManual, setSubmittingManual] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [noMatchTitle, setNoMatchTitle] = useState<string | null>(null);
+  const [lookupCandidates, setLookupCandidates] = useState<SeriesLookupCandidate[]>([]);
+  const [showLookupModal, setShowLookupModal] = useState(false);
 
   const selectedRelease = useMemo(
     () => releases.find((r) => r.id === selectedReleaseId) ?? null,
@@ -105,17 +110,20 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   );
 
   useEffect(() => {
-    if (!selectedRelease) return;
+    if (!selectedRelease && !showLookupModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelectedReleaseId(null);
+      if (e.key === 'Escape') {
+        if (showLookupModal) setShowLookupModal(false);
+        else if (selectedRelease) setSelectedReleaseId(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedRelease]);
+  }, [selectedRelease, showLookupModal]);
 
   const filtered = useMemo(() => {
     return releases.filter((rel) => {
-      if (tab === 'nas' && !rel.nasMatch.matched) return false;
+      if (tab === 'nas' && !rel.nasMatch.availableOnNas && !rel.nasMatch.matched) return false;
       if (tab === 'favorites' && !rel.favorite.isFavorite) return false;
       if (tab === 'available' && !rel.isAvailableNow) return false;
       if (providerFilter !== 'Alle' && rel.provider !== providerFilter) return false;
@@ -124,7 +132,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   }, [releases, tab, providerFilter]);
 
   const stats = useMemo(() => {
-    const matched = releases.filter((r) => r.nasMatch.matched).length;
+    const matched = releases.filter((r) => r.nasMatch.availableOnNas || r.nasMatch.matched).length;
     const favorites = releases.filter((r) => r.favorite.isFavorite).length;
     const available = releases.filter((r) => r.isAvailableNow).length;
     return { total: releases.length, matched, favorites, available };
@@ -139,40 +147,85 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
     }
   };
 
-  const handleManualSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newTitle.trim() || submittingManual) return;
+  const resetManualForm = () => {
+    setNewTitle('');
+    setLookupError(null);
+    setNoMatchTitle(null);
+    setLookupCandidates([]);
+    setShowLookupModal(false);
+    setShowAddForm(false);
+  };
+
+  const addSeriesFromCandidate = async (candidate: SeriesLookupCandidate) => {
     setSubmittingManual(true);
+    setLookupError(null);
     try {
-      const parsedCast = newCastInput
-        .split(',')
-        .map((name) => name.trim())
-        .filter(Boolean);
       await onAddManualSeries({
-        title: newTitle.trim(),
-        season: newSeason,
-        episode: newEpisode,
-        episodeTitle: newEpisodeTitle.trim() || `Folge ${newEpisode}`,
-        releaseDate: newReleaseDate,
-        provider: newProvider,
-        genre: newGenre.trim() || 'Drama & Thriller',
-        synopsis: newSynopsis.trim() || undefined,
-        cast: parsedCast.length > 0 ? parsedCast : undefined,
+        title: candidate.title,
+        season: candidate.season,
+        episode: candidate.episode,
+        episodeTitle: candidate.episodeTitle,
+        releaseDate: candidate.releaseDate,
+        provider: candidate.provider,
+        genre: candidate.genre,
+        synopsis: candidate.synopsis,
+        cast: candidate.cast,
+        coverUrl: candidate.coverUrl,
         pinAsFavorite,
-        seriesStatus: newSeriesStatus || undefined,
-        fsk: newFsk,
+        seriesStatus: candidate.seriesStatus,
+        fsk: candidate.fsk,
       });
-      setNewTitle('');
-      setNewEpisodeTitle('');
-      setNewSynopsis('');
-      setNewCastInput('');
-      setNewSeriesStatus('');
-      setNewFsk(12);
-      setNewSeason(1);
-      setNewEpisode(1);
-      setShowAddForm(false);
+      resetManualForm();
+    } catch {
+      setLookupError('Serie konnte nicht auf dem NAS gespeichert werden.');
     } finally {
       setSubmittingManual(false);
+    }
+  };
+
+  const addSeriesTitleOnly = async (rawTitle: string) => {
+    const clean = rawTitle.trim();
+    if (!clean) return;
+    setSubmittingManual(true);
+    setLookupError(null);
+    try {
+      await onAddManualSeries({
+        title: clean,
+        pinAsFavorite,
+      });
+      resetManualForm();
+    } catch {
+      setLookupError('Serie konnte nicht auf dem NAS gespeichert werden.');
+    } finally {
+      setSubmittingManual(false);
+    }
+  };
+
+  const handleManualSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newTitle.trim();
+    if (!clean || searchingOnline || submittingManual) return;
+
+    setLookupError(null);
+    setNoMatchTitle(null);
+    setSearchingOnline(true);
+    try {
+      const candidates = await onSearchSeriesOnline(clean);
+      if (candidates.length === 1) {
+        await addSeriesFromCandidate(candidates[0]);
+        return;
+      }
+      if (candidates.length > 1) {
+        setLookupCandidates(candidates);
+        setShowLookupModal(true);
+        return;
+      }
+      setNoMatchTitle(clean);
+    } catch {
+      setLookupError('Online-Suche fehlgeschlagen. Du kannst den Titel trotzdem direkt hinzufügen.');
+      setNoMatchTitle(clean);
+    } finally {
+      setSearchingOnline(false);
     }
   };
 
@@ -202,10 +255,11 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
           </p>
         </div>
         <div className="p-4 bg-[#121722] border border-slate-800/80 rounded-xl">
-          <p className="text-xs text-slate-400">NAS-Verlauf Treffer</p>
-          <p className="font-display text-2xl font-bold text-amber-400 tabular-nums mt-1">
+          <p className="text-xs text-slate-400">Bereits auf deinem NAS</p>
+          <p className="font-display text-2xl font-bold text-emerald-400 tabular-nums mt-1">
             {stats.matched}
           </p>
+          <p className="text-[11px] text-slate-500 mt-0.5">Serie, Staffel oder Folge</p>
         </div>
         <div className="p-4 bg-[#121722] border border-slate-800/80 rounded-xl">
           <p className="text-xs text-slate-400">Aktive Favoriten (Auto + Manuell)</p>
@@ -276,165 +330,76 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
         </div>
       </div>
 
-      {/* Formular zum manuellen Hinzufügen einer Serie */}
+      {/* Formular zum manuellen Hinzufügen einer Serie (nur Titel erforderlich + automatische Netzsuche) */}
       {showAddForm && (
         <form
           onSubmit={handleManualSubmit}
           className="p-6 bg-[#121722] border border-amber-400/40 rounded-xl space-y-4"
         >
-          <div className="flex items-center justify-between">
+          <div className="flex items-start justify-between gap-4">
             <div>
-              <h3 className="font-display text-base font-semibold text-white">
-                Manuelle Serie in den DE-Kalender aufnehmen
+              <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                <Globe className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Serie per Titel suchen &amp; hinzufügen</span>
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Wird zentral auf dem NAS in{' '}
-                <code className="font-mono text-amber-300">calendar.json</code> gespeichert
+                Es reicht, wenn du nur den Serientitel eingibst — MarCente sucht automatisch im Netz
+                nach Staffel, Starttermin, Anbieter &amp; Beschreibung. Bei mehreren Treffern
+                erscheint ein Auswahlfenster.
               </p>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="sm:col-span-2">
-              <label className="block text-xs text-slate-300 mb-1">Serientitel</label>
-              <input
-                type="text"
-                required
-                value={newTitle}
-                onChange={(e) => setNewTitle(e.target.value)}
-                placeholder="z. B. Der Schwarm"
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
-              />
-            </div>
-
+          <div className="space-y-3">
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Staffel</label>
-              <input
-                type="number"
-                min={1}
-                value={newSeason}
-                onChange={(e) => setNewSeason(Math.max(1, Number(e.target.value)))}
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white tabular-nums focus:outline-none focus:border-amber-400"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Folge</label>
-              <input
-                type="number"
-                min={1}
-                value={newEpisode}
-                onChange={(e) => setNewEpisode(Math.max(1, Number(e.target.value)))}
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white tabular-nums focus:outline-none focus:border-amber-400"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Folgentitel (optional)</label>
-              <input
-                type="text"
-                value={newEpisodeTitle}
-                onChange={(e) => setNewEpisodeTitle(e.target.value)}
-                placeholder="z. B. Auftakt"
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Startdatum (DE)</label>
-              <input
-                type="date"
-                required
-                value={newReleaseDate}
-                onChange={(e) => setNewReleaseDate(e.target.value)}
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white tabular-nums focus:outline-none focus:border-amber-400"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Streaming-Anbieter</label>
-              <select
-                value={newProvider}
-                onChange={(e) => setNewProvider(e.target.value as StreamingProviderDE)}
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white focus:outline-none focus:border-amber-400"
-              >
-                {STREAMING_PROVIDERS.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Genre</label>
-              <input
-                type="text"
-                value={newGenre}
-                onChange={(e) => setNewGenre(e.target.value)}
-                placeholder="z. B. Sci-Fi & Mystery"
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
-              />
-            </div>
-
-            <div className="sm:col-span-2">
-              <label className="block text-xs text-slate-300 mb-1">
-                Inhalt / Kurzbeschreibung (optional)
+              <label htmlFor="manual-series-title" className="block text-xs text-slate-300 mb-1.5">
+                Serientitel
               </label>
-              <input
-                type="text"
-                value={newSynopsis}
-                onChange={(e) => setNewSynopsis(e.target.value)}
-                placeholder="Worum geht es in der Serie?"
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
-              />
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="manual-series-title"
+                  type="text"
+                  required
+                  autoFocus
+                  value={newTitle}
+                  onChange={(e) => {
+                    setNewTitle(e.target.value);
+                    setNoMatchTitle(null);
+                    setLookupError(null);
+                  }}
+                  placeholder="Nur Titel eingeben, z. B. Dark, Severance, Fallout, Der Schwarm..."
+                  className="w-full pl-10 pr-4 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+              </div>
             </div>
 
-            <div className="sm:col-span-2">
-              <label className="block text-xs text-slate-300 mb-1">
-                Schauspieler (optional, kommagetrennt)
-              </label>
-              <input
-                type="text"
-                value={newCastInput}
-                onChange={(e) => setNewCastInput(e.target.value)}
-                placeholder="z. B. Leonie Benesch, Alexander Karim"
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
-              />
-            </div>
-
-            <div className="sm:col-span-2">
-              <label className="block text-xs text-slate-300 mb-1">
-                Serienstatus (sofern bekannt)
-              </label>
-              <select
-                value={newSeriesStatus}
-                onChange={(e) =>
-                  setNewSeriesStatus(e.target.value as '' | SeriesProductionStatus)
-                }
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white focus:outline-none focus:border-amber-400"
+            {lookupError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-amber-500/10 border border-amber-400/40 text-xs text-amber-200"
               >
-                <option value="">Unbekannt / keine Angabe</option>
-                <option value="returning">Laufende Serie</option>
-                <option value="ended">Serie beendet (abgeschlossen)</option>
-                <option value="canceled">Serie eingestellt (abgesetzt)</option>
-              </select>
-            </div>
+                {lookupError}
+              </div>
+            )}
 
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Altersfreigabe (FSK)</label>
-              <select
-                value={newFsk}
-                onChange={(e) => setNewFsk(Number(e.target.value) as FskLevel)}
-                className="w-full px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white focus:outline-none focus:border-amber-400"
-              >
-                {FSK_LEVELS.map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    FSK {lvl}
-                  </option>
-                ))}
-              </select>
-            </div>
+            {noMatchTitle && (
+              <div className="p-3.5 rounded-lg bg-[#0B0E14] border border-slate-700/80 flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-slate-300">
+                  Keine passenden Serien im Netz für{' '}
+                  <strong className="text-white">„{noMatchTitle}“</strong> gefunden. Titel
+                  anpassen oder direkt nur mit dem Titel anlegen:
+                </p>
+                <button
+                  type="button"
+                  disabled={submittingManual}
+                  onClick={() => void addSeriesTitleOnly(noMatchTitle)}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold whitespace-nowrap"
+                >
+                  Trotzdem nur mit Titel hinzufügen
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-800/70">
@@ -451,17 +416,28 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setShowAddForm(false)}
+                onClick={resetManualForm}
                 className="px-3.5 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-slate-300 hover:text-white"
               >
                 Abbrechen
               </button>
               <button
                 type="submit"
-                disabled={submittingManual || !newTitle.trim()}
-                className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold"
+                disabled={searchingOnline || submittingManual || !newTitle.trim()}
+                className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5"
               >
-                {submittingManual ? 'Speichere auf NAS...' : 'Serie speichern'}
+                {searchingOnline || submittingManual ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Search className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {searchingOnline
+                    ? 'Suche im Netz...'
+                    : submittingManual
+                      ? 'Speichere auf NAS...'
+                      : 'Im Netz suchen & hinzufügen'}
+                </span>
               </button>
             </div>
           </div>
@@ -505,8 +481,9 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                     )}
                   </div>
 
-                  <div className="space-y-1.5 min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                  <div className="space-y-2 min-w-0 flex-1">
+                    {/* Badges oben inkl. NAS-Status wie bei den Filmstarts */}
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
                       <span className="font-mono tabular-nums text-slate-300 flex items-center gap-1">
                         <Calendar className="w-3.5 h-3.5 text-slate-500" />
                         {rel.releaseDate}
@@ -548,6 +525,28 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                           <span className="text-sky-300 font-semibold">Serie beendet</span>
                         </>
                       )}
+
+                      {rel.nasMatch.episodeOnNas ? (
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[11px] font-semibold text-emerald-200 flex items-center gap-1">
+                          <HardDrive className="w-3 h-3 text-emerald-300" />
+                          <span>Auf NAS verfügbar</span>
+                        </span>
+                      ) : rel.nasMatch.seasonOnNas ? (
+                        <span className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-[11px] font-semibold text-sky-200 flex items-center gap-1">
+                          <HardDrive className="w-3 h-3 text-sky-300" />
+                          <span>Staffel {rel.seasonNumber} auf NAS · Neue Folge fehlt</span>
+                        </span>
+                      ) : rel.nasMatch.seriesOnNas ? (
+                        <span className="px-2 py-0.5 rounded bg-amber-400/15 border border-amber-400/45 text-[11px] font-semibold text-amber-200 flex items-center gap-1">
+                          <HardDrive className="w-3 h-3 text-amber-300" />
+                          <span>Serie auf NAS · Staffel {rel.seasonNumber} fehlt</span>
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded bg-slate-900/90 border border-slate-800 text-[11px] text-slate-400 flex items-center gap-1">
+                          <HardDrive className="w-3 h-3 text-slate-500" />
+                          <span>Nicht auf dem NAS</span>
+                        </span>
+                      )}
                     </div>
 
                     <h3 className="font-display text-lg font-semibold text-white group-hover:text-amber-300 transition-colors">
@@ -564,18 +563,48 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
 
                     <p className="text-xs text-slate-400 line-clamp-1">{rel.synopsis}</p>
 
-                    <div className="flex flex-wrap items-center gap-3 text-xs pt-0.5">
+                    {/* Granulare NAS-Verfügbarkeit: Serie / Staffel / Neue Folge */}
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] pt-0.5">
                       <span
-                        className={
-                          rel.nasMatch.matched ? 'text-amber-300 font-medium' : 'text-slate-400'
-                        }
+                        className={`px-2 py-0.5 rounded border inline-flex items-center gap-1 ${
+                          rel.nasMatch.seriesOnNas
+                            ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                            : 'bg-[#0B0E14] border-slate-800 text-slate-400'
+                        }`}
                       >
-                        {rel.nasMatch.statusLabel}
+                        <HardDrive className="w-3 h-3" />
+                        <span>
+                          Serie: {rel.nasMatch.seriesOnNas ? 'Auf NAS' : 'Nicht auf NAS'}
+                        </span>
                       </span>
-                      <span aria-hidden="true" className="text-slate-600">
-                        /
+                      <span
+                        className={`px-2 py-0.5 rounded border inline-flex items-center gap-1 tabular-nums ${
+                          rel.nasMatch.seasonOnNas
+                            ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                            : 'bg-[#0B0E14] border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        <span>
+                          Staffel {rel.seasonNumber}:{' '}
+                          {rel.nasMatch.seasonOnNas
+                            ? `Vorhanden (${rel.nasMatch.seasonEpisodesOnNasCount})`
+                            : 'Noch nicht'}
+                        </span>
                       </span>
-                      <span className="text-slate-300">{rel.favorite.reason}</span>
+                      <span
+                        className={`px-2 py-0.5 rounded border inline-flex items-center gap-1 tabular-nums ${
+                          rel.nasMatch.episodeOnNas
+                            ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                            : 'bg-[#0B0E14] border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        <span>
+                          Folge S{String(rel.seasonNumber).padStart(2, '0')}E
+                          {String(rel.episodeNumber).padStart(2, '0')}:{' '}
+                          {rel.nasMatch.episodeOnNas ? 'Vorhanden' : 'Noch nicht'}
+                        </span>
+                      </span>
+                      <span className="text-slate-400">{rel.favorite.reason}</span>
                       <span className="inline-flex items-center gap-1 text-amber-400/90 font-medium">
                         <Info className="w-3 h-3" />
                         <span>Inhalt &amp; Schauspieler</span>
@@ -584,8 +613,19 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                   </div>
                 </button>
 
-                {/* Favoriten & Test-Auslöser */}
+                {/* Favoriten, Test-Auslöser & NAS-Wiedergabe */}
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {rel.nasMatch.availableOnNas && rel.nasMatch.nasMediaId && (
+                    <button
+                      type="button"
+                      onClick={() => onPlayNasMediaId(rel.nasMatch.nasMediaId!)}
+                      className="px-3 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/50 text-xs font-semibold text-emerald-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>Auf NAS abspielen</span>
+                    </button>
+                  )}
+
                   {rel.favorite.isFavorite ? (
                     <button
                       type="button"
@@ -829,9 +869,111 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                     </div>
                   </div>
 
-                  <p className="text-xs text-amber-300/90">
-                    {selectedRelease.nasMatch.statusLabel} · {selectedRelease.favorite.reason}
-                  </p>
+                  {/* NAS-Verfügbarkeit Box (wie bei den Filmstarts: Serie, Staffel & neue Folge) */}
+                  <div
+                    className={`p-3.5 rounded-xl border space-y-3 ${
+                      selectedRelease.nasMatch.episodeOnNas
+                        ? 'bg-emerald-500/10 border-emerald-500/40'
+                        : selectedRelease.nasMatch.seriesOnNas
+                          ? 'bg-amber-400/10 border-amber-400/35'
+                          : 'bg-[#0B0E14] border-slate-800/80'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="space-y-0.5 min-w-0">
+                        <p
+                          className={`text-xs font-semibold flex items-center gap-1.5 ${
+                            selectedRelease.nasMatch.episodeOnNas
+                              ? 'text-emerald-300'
+                              : selectedRelease.nasMatch.seriesOnNas
+                                ? 'text-amber-200'
+                                : 'text-slate-300'
+                          }`}
+                        >
+                          {selectedRelease.nasMatch.availableOnNas ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                          ) : (
+                            <HardDrive className="w-4 h-4 text-slate-500 shrink-0" />
+                          )}
+                          <span>{selectedRelease.nasMatch.statusLabel}</span>
+                        </p>
+                        {selectedRelease.nasMatch.nasPath && (
+                          <p className="text-[11px] font-mono text-slate-300 truncate">
+                            {selectedRelease.nasMatch.nasPath}
+                            {selectedRelease.nasMatch.codec
+                              ? ` · ${selectedRelease.nasMatch.codec}`
+                              : ''}
+                          </p>
+                        )}
+                      </div>
+
+                      {selectedRelease.nasMatch.availableOnNas &&
+                        selectedRelease.nasMatch.nasMediaId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const id = selectedRelease.nasMatch.nasMediaId!;
+                              setSelectedReleaseId(null);
+                              onPlayNasMediaId(id);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            <span>Jetzt abspielen</span>
+                          </button>
+                        )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                      <div className="p-2.5 rounded-lg bg-[#0B0E14]/90 border border-slate-800/80">
+                        <p className="text-[11px] text-slate-400">Serie</p>
+                        <p
+                          className={`font-semibold mt-0.5 ${
+                            selectedRelease.nasMatch.seriesOnNas
+                              ? 'text-emerald-300'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {selectedRelease.nasMatch.seriesOnNas
+                            ? 'Auf NAS verfügbar'
+                            : 'Nicht auf NAS'}
+                        </p>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-[#0B0E14]/90 border border-slate-800/80">
+                        <p className="text-[11px] text-slate-400">
+                          Staffel {selectedRelease.seasonNumber}
+                        </p>
+                        <p
+                          className={`font-semibold mt-0.5 tabular-nums ${
+                            selectedRelease.nasMatch.seasonOnNas
+                              ? 'text-emerald-300'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {selectedRelease.nasMatch.seasonOnNas
+                            ? `Vorhanden (${selectedRelease.nasMatch.seasonEpisodesOnNasCount} Folgen)`
+                            : 'Noch nicht auf NAS'}
+                        </p>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-[#0B0E14]/90 border border-slate-800/80">
+                        <p className="text-[11px] text-slate-400 tabular-nums">
+                          Neue Folge S{String(selectedRelease.seasonNumber).padStart(2, '0')}E
+                          {String(selectedRelease.episodeNumber).padStart(2, '0')}
+                        </p>
+                        <p
+                          className={`font-semibold mt-0.5 ${
+                            selectedRelease.nasMatch.episodeOnNas
+                              ? 'text-emerald-300'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {selectedRelease.nasMatch.episodeOnNas
+                            ? 'Bereits auf NAS'
+                            : 'Noch nicht auf NAS'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-800/80">
@@ -874,6 +1016,123 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Auswahlfenster bei mehreren Online-Serientreffern */}
+      {showLookupModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="series-lookup-modal-title"
+          onClick={() => setShowLookupModal(false)}
+        >
+          <div
+            className="w-full max-w-3xl bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl max-h-[88vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <h3
+                  id="series-lookup-modal-title"
+                  className="font-display text-lg font-semibold text-white flex items-center gap-2"
+                >
+                  <Globe className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>Mehrere Serien gefunden — bitte auswählen</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5 truncate">
+                  Suchbegriff: „{newTitle.trim()}“ · {lookupCandidates.length} Treffer im Netz
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowLookupModal(false)}
+                aria-label="Auswahlfenster schließen"
+                className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-400 hover:text-white shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-3">
+              {lookupCandidates.map((cand) => (
+                <button
+                  key={cand.id}
+                  type="button"
+                  disabled={submittingManual}
+                  onClick={() => void addSeriesFromCandidate(cand)}
+                  className="w-full text-left p-4 rounded-xl bg-[#0B0E14] hover:bg-slate-900/90 border border-slate-800 hover:border-amber-400/70 transition-colors flex flex-col sm:flex-row gap-4 group"
+                >
+                  <div className="w-16 h-24 rounded-lg overflow-hidden bg-slate-900 border border-slate-800 shrink-0">
+                    {cand.coverUrl ? (
+                      <img
+                        src={cand.coverUrl}
+                        alt={cand.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-slate-600">
+                        <Tv className="w-5 h-5" />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex-1 min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="font-display text-base font-semibold text-white group-hover:text-amber-300 transition-colors">
+                        {cand.title}
+                        {cand.year ? (
+                          <span className="text-xs font-normal text-slate-400 ml-1.5 tabular-nums">
+                            ({cand.year})
+                          </span>
+                        ) : null}
+                      </h4>
+                      <span className="px-2.5 py-1 rounded-md bg-amber-400/15 border border-amber-400/35 text-[11px] font-semibold text-amber-300 whitespace-nowrap">
+                        Auswählen
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 tabular-nums">
+                      <span className="text-amber-300 font-medium">
+                        {cand.networkLabel || cand.provider}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        S{String(cand.season).padStart(2, '0')}E
+                        {String(cand.episode).padStart(2, '0')} ({cand.releaseDate})
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{cand.genre}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-slate-500">{cand.sourceLabel}</span>
+                    </div>
+
+                    <p className="text-xs text-slate-300 line-clamp-2">{cand.synopsis}</p>
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            <div className="px-6 py-3.5 border-t border-slate-800/80 bg-[#0F141E] flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                disabled={submittingManual}
+                onClick={() => void addSeriesTitleOnly(newTitle)}
+                className="px-3.5 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200"
+              >
+                Trotzdem nur mit Titel „{newTitle.trim()}“ anlegen
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowLookupModal(false)}
+                className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-medium"
+              >
+                Schließen
+              </button>
             </div>
           </div>
         </div>

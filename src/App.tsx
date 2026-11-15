@@ -30,6 +30,9 @@ import {
   ShieldCheck,
   Trash2,
   Clapperboard,
+  ChevronDown,
+  ChevronRight,
+  Tv,
 } from 'lucide-react';
 import { MARCENTE_ASSETS } from './data/coverAssets';
 import {
@@ -234,8 +237,15 @@ export default function App() {
   const [user, setUser] = useState<NasUser | null>(initialSession?.user ?? null);
 
   const [section, setSection] = useState<SectionId>('library');
+  const [calendarMenuOpen, setCalendarMenuOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+
+  useEffect(() => {
+    if (section === 'calendar' || section === 'filmstarts') {
+      setCalendarMenuOpen(true);
+    }
+  }, [section]);
 
   const [libraryItems, setLibraryItems] = useState<NasMediaItem[]>([]);
   const [calendarReleases, setCalendarReleases] = useState<CalendarRelease[]>([]);
@@ -1444,10 +1454,30 @@ export default function App() {
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
-  const navItems: Array<{ id: SectionId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  type NavLeafItem = {
+    id: SectionId;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  };
+
+  type NavGroupItem = {
+    id: 'calendar-group';
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    children: NavLeafItem[];
+  };
+
+  const navItems: Array<NavLeafItem | NavGroupItem> = [
     { id: 'library', label: 'EntenTheke', icon: Film },
-    { id: 'calendar', label: 'Serienkalender DE', icon: CalendarDays },
-    { id: 'filmstarts', label: 'Filmstarts DE', icon: Clapperboard },
+    {
+      id: 'calendar-group',
+      label: 'Kalender',
+      icon: CalendarDays,
+      children: [
+        { id: 'calendar', label: 'Serienkalender', icon: Tv },
+        { id: 'filmstarts', label: 'Filmstarts', icon: Clapperboard },
+      ],
+    },
     { id: 'statistics', label: 'Statistiken', icon: BarChart3 },
     { id: 'code', label: 'Code-Studio', icon: Code2 },
     { id: 'chat', label: 'Enten-Assistent', icon: MessageSquare },
@@ -1457,6 +1487,91 @@ export default function App() {
       ? [{ id: 'admin' as const, label: 'Admin', icon: ShieldCheck }]
       : []),
   ];
+
+  const renderNavItems = (isMobile: boolean) =>
+    navItems.map((item) => {
+      const Icon = item.icon;
+      if ('children' in item) {
+        const hasActiveChild = item.children.some((child) => child.id === section);
+        return (
+          <div key={item.id} className="space-y-1">
+            <button
+              type="button"
+              aria-expanded={calendarMenuOpen}
+              onClick={() => setCalendarMenuOpen((prev) => !prev)}
+              className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors whitespace-nowrap ${
+                hasActiveChild
+                  ? 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                  : isMobile
+                    ? 'text-slate-300 hover:bg-slate-800'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+              }`}
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+              </span>
+              {calendarMenuOpen ? (
+                <ChevronDown className="w-4 h-4 shrink-0 opacity-80" />
+              ) : (
+                <ChevronRight className="w-4 h-4 shrink-0 opacity-80" />
+              )}
+            </button>
+
+            {calendarMenuOpen && (
+              <div className="pl-3 ml-3.5 border-l border-slate-800/90 space-y-1">
+                {item.children.map((child) => {
+                  const ChildIcon = child.icon;
+                  const childActive = section === child.id;
+                  return (
+                    <button
+                      key={child.id}
+                      type="button"
+                      onClick={() => {
+                        setSection(child.id);
+                        if (isMobile) setMobileMenuOpen(false);
+                      }}
+                      className={`w-full px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-colors whitespace-nowrap ${
+                        childActive
+                          ? 'bg-amber-400 text-slate-950 font-semibold'
+                          : isMobile
+                            ? 'text-slate-300 hover:bg-slate-800'
+                            : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+                      }`}
+                    >
+                      <ChildIcon className="w-4 h-4 shrink-0" />
+                      <span>{child.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      const active = section === item.id;
+      return (
+        <button
+          key={item.id}
+          type="button"
+          onClick={() => {
+            setSection(item.id);
+            if (isMobile) setMobileMenuOpen(false);
+          }}
+          className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center gap-3 transition-colors whitespace-nowrap ${
+            active
+              ? 'bg-amber-400 text-slate-950 font-semibold'
+              : isMobile
+                ? 'text-slate-300 hover:bg-slate-800'
+                : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+          }`}
+        >
+          <Icon className="w-4 h-4 shrink-0" />
+          <span>{item.label}</span>
+        </button>
+      );
+    });
 
   const meta = SECTION_META[section];
 
@@ -1478,25 +1593,7 @@ export default function App() {
         </div>
 
         <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto" aria-label="Hauptnavigation">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSection(item.id)}
-                className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center gap-3 transition-colors whitespace-nowrap ${
-                  active
-                    ? 'bg-amber-400 text-slate-950 font-semibold'
-                    : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+          {renderNavItems(false)}
         </nav>
 
         {/* Benutzer & manuelle Abmeldung */}
@@ -1571,29 +1668,8 @@ export default function App() {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const active = section === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setSection(item.id);
-                      setMobileMenuOpen(false);
-                    }}
-                    className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center gap-3 ${
-                      active
-                        ? 'bg-amber-400 text-slate-950 font-semibold'
-                        : 'text-slate-300 hover:bg-slate-800'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
+            <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Mobile Navigation">
+              {renderNavItems(true)}
             </nav>
             <div className="p-4 border-t border-slate-800 space-y-3">
               <button
