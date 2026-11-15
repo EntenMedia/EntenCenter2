@@ -133,7 +133,8 @@ const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
   },
   admin: {
     title: 'Admin-Bereich',
-    subtitle: 'Profile, Admin-Rechte & Altersfreigaben (FSK) zentral auf dem NAS verwalten',
+    subtitle:
+      'Profile, FSK, NAS-Inhalte & Datei-Upload, Anmeldewege & Cloud-Tresor zentral verwalten',
   },
 };
 
@@ -386,19 +387,28 @@ export default function App() {
 
         if (libRes.ok) {
           const libData = (await libRes.json()) as { items: ServerLibraryItem[] };
+          const tokenSuffix = `token=${encodeURIComponent(activeToken)}`;
+          const withToken = (rawUrl?: string) => {
+            if (!rawUrl) return undefined;
+            return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}${tokenSuffix}`;
+          };
           setLibraryItems(
             libData.items.map((item) => {
               const fallbackCover =
                 MARCENTE_ASSETS[item.coverKey] ?? MARCENTE_ASSETS.posterDarkMatter;
+              const resolvedCustomCover = withToken(item.customCoverUrl);
+              const resolvedCover = resolvedCustomCover ?? fallbackCover;
               return {
                 ...item,
-                coverUrl: fallbackCover,
+                coverUrl: resolvedCover,
+                customCoverUrl: resolvedCustomCover,
+                mediaUrl: withToken(item.mediaUrl),
                 episodes: item.episodes?.map((ep) => ({
                   ...ep,
                   screenshotUrl: ep.screenshotKey
                     ? MARCENTE_ASSETS[ep.screenshotKey as keyof typeof MARCENTE_ASSETS] ??
-                      fallbackCover
-                    : fallbackCover,
+                      resolvedCover
+                    : resolvedCover,
                 })),
               };
             })
@@ -2155,6 +2165,10 @@ export default function App() {
               }}
               onNasItemsAdded={() => {
                 if (token) void loadAllNasData(token);
+              }}
+              onPlayMediaId={(mediaId) => {
+                const match = libraryItems.find((item) => item.id === mediaId);
+                if (match) handlePlayItem(match);
               }}
             />
           )}

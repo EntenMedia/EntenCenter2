@@ -9,6 +9,8 @@ import { GoogleGenAI, type GenerateContentResponse, ThinkingLevel, Type } from '
 
 const PORT = 3000;
 const NAS_DATA_DIR = path.resolve(process.cwd(), 'data', 'marcente-nas');
+const NAS_UPLOADS_DIR = path.resolve(NAS_DATA_DIR, 'uploads');
+const MAX_NAS_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB pro Datei
 const HMAC_SECRET =
   process.env.MARCENTE_HMAC_SECRET || 'marcente-nas-central-vault-key-2026';
 
@@ -82,6 +84,10 @@ interface NasLibraryRecord {
   director?: string;
   moodTags?: string[];
   seasons?: string[];
+  uploadedFileName?: string;
+  uploadedMimeType?: string;
+  uploadedByteSize?: number;
+  customCoverFileName?: string;
 }
 
 interface WatchHistoryEntry {
@@ -1864,6 +1870,165 @@ function inferCoverKeyForGenre(genre: string): string {
   return 'posterDarkMatter';
 }
 
+function inferCoverKeyForKind(kind: MediaKind, genre: string): string {
+  if (kind === 'image') return 'coverNasBilder';
+  if (kind === 'music') return 'coverNasMusik';
+  if (kind === 'video') return 'coverNasVideo';
+  if (kind === 'other') return 'coverNasSonstiges';
+  return inferCoverKeyForGenre(genre);
+}
+
+function formatBytesHuman(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace('.', ',')} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace('.', ',')} GB`;
+}
+
+function sanitizeUploadedFileName(raw: string): string {
+  const base = path.basename(raw || 'datei.bin').trim();
+  const cleaned = base.replace(/[^a-zA-Z0-9äöüÄÖÜß._-]+/g, '_').replace(/^_+/, '');
+  return cleaned || `datei_${Date.now()}.bin`;
+}
+
+function decodeHeaderParam(raw: string | string[] | undefined): string {
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (!val) return '';
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function resolveSafeUploadPath(storedFileName?: string | null): string | null {
+  if (!storedFileName) return null;
+  const cleanName = path.basename(storedFileName);
+  if (!cleanName || cleanName === '.' || cleanName === '..') return null;
+  const fullPath = path.resolve(NAS_UPLOADS_DIR, cleanName);
+  if (!fullPath.startsWith(NAS_UPLOADS_DIR + path.sep)) return null;
+  return fullPath;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.mp3': 'audio/mpeg',
+  '.flac': 'audio/flac',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.zip': 'application/zip',
+};
+
+function inferMimeType(fileName: string, providedMime?: string): string {
+  const cleanProvided = (providedMime ?? '').split(';')[0].trim().toLowerCase();
+  if (cleanProvided && cleanProvided !== 'application/octet-stream') {
+    return cleanProvided;
+  }
+  const ext = path.extname(fileName).toLowerCase();
+  return MIME_BY_EXT[ext] || 'application/octet-stream';
+}
+
+function inferMediaKindFromFile(fileName: string, mimeType: string): MediaKind {
+  const ext = path.extname(fileName).toLowerCase();
+  const mime = mimeType.toLowerCase();
+  if (mime.startsWith('image/') || ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic'].includes(ext)) {
+    return 'image';
+  }
+  if (mime.startsWith('audio/') || ['.mp3', '.flac', '.wav', '.ogg', '.m4a', '.aac', '.opus'].includes(ext)) {
+    return 'music';
+  }
+  if (mime.startsWith('video/') || ['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.ts'].includes(ext)) {
+    if (/s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(fileName)) return 'series';
+    if (['.mkv', '.m4v'].includes(ext)) return 'movie';
+    return 'video';
+  }
+  return 'other';
+}
+
+function inferCodecLabel(kind: MediaKind, fileName: string, mimeType: string): string {
+  const ext = path.extname(fileName).replace('.', '').toUpperCase();
+  if (kind === 'image') return ext ? `${ext} · Originalbild` : 'Bilddatei';
+  if (kind === 'music') return ext ? `${ext} Audio (${mimeType})` : 'Audio';
+  if (kind === 'other') return ext ? `${ext} · Datei` : 'Dokument / Archiv';
+  return ext ? `${ext} · Direkt vom NAS` : 'Video · Direkt vom NAS';
+}
+
+function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryEntry) {
+  const hasFile = Boolean(item.uploadedFileName && resolveSafeUploadPath(item.uploadedFileName));
+  const mediaUrl = hasFile ? `/api/nas/media/${encodeURIComponent(item.id)}/stream` : undefined;
+  let customCoverUrl: string | undefined;
+  if (item.customCoverFileName && resolveSafeUploadPath(item.customCoverFileName)) {
+    customCoverUrl = `/api/nas/uploads/${encodeURIComponent(item.customCoverFileName)}`;
+  } else if (hasFile && item.kind === 'image' && item.uploadedFileName) {
+    customCoverUrl = `/api/nas/uploads/${encodeURIComponent(item.uploadedFileName)}`;
+  }
+
+  return {
+    id: item.id,
+    tmdbId: item.tmdbId,
+    title: item.title,
+    kind: item.kind,
+    genre: item.genre,
+    year: item.year,
+    coverKey: item.coverKey,
+    customCoverUrl,
+    mediaUrl,
+    uploadedFileName: item.uploadedFileName,
+    uploadedMimeType: item.uploadedMimeType,
+    uploadedByteSize: item.uploadedByteSize,
+    synopsis: item.synopsis,
+    codec: item.codec,
+    audioTracks: item.audioTracks,
+    subtitles: item.subtitles,
+    totalDurationMinutes: item.totalDurationMinutes,
+    watchedMinutes: watch?.watchedMinutes ?? 0,
+    episodesWatchedCount: watch?.episodesWatched ?? 0,
+    totalEpisodes: item.totalEpisodes,
+    currentEpisode:
+      item.kind === 'series'
+        ? {
+            season: watch?.currentSeason ?? item.defaultSeason ?? 1,
+            episode: watch?.currentEpisode ?? item.defaultEpisode ?? 1,
+            title: watch?.currentEpisodeTitle ?? item.defaultEpisodeTitle ?? 'Folge 1',
+            durationMinutes: item.totalDurationMinutes,
+          }
+        : undefined,
+    episodes: buildNasEpisodesForSeries(item, watch),
+    lastWatchedAt: watch?.lastWatchedAt ?? null,
+    addedAt: item.addedAt ?? `${item.year}-06-01T12:00:00Z`,
+    nasPath: item.nasPath,
+    fileFormat: item.fileFormat,
+    fileSize: item.fileSize,
+    fsk: normalizeFskLimit(item.fsk, 0),
+    seriesStatus: item.seriesStatus,
+    seriesStatusDetail: item.seriesStatusDetail,
+    cast: item.cast,
+    studio: item.studio,
+    director: item.director,
+    moodTags: item.moodTags,
+    seasons: item.seasons,
+  };
+}
+
 function matchSeriesWithNasCatalog(
   rel: CalendarReleaseRecord,
   allowedCatalog: NasLibraryRecord[],
@@ -3202,44 +3367,7 @@ app.get('/api/nas/library', requireNasAuth, (req: AuthedRequest, res: Response) 
     .map((item) => {
       const watch = userHistoryMap.get(item.id);
       return {
-        id: item.id,
-        tmdbId: item.tmdbId,
-        title: item.title,
-        kind: item.kind,
-        genre: item.genre,
-        year: item.year,
-        coverKey: item.coverKey,
-        synopsis: item.synopsis,
-        codec: item.codec,
-        audioTracks: item.audioTracks,
-        subtitles: item.subtitles,
-        totalDurationMinutes: item.totalDurationMinutes,
-        watchedMinutes: watch?.watchedMinutes ?? 0,
-        episodesWatchedCount: watch?.episodesWatched ?? 0,
-        totalEpisodes: item.totalEpisodes,
-        currentEpisode:
-          item.kind === 'series'
-            ? {
-                season: watch?.currentSeason ?? item.defaultSeason ?? 1,
-                episode: watch?.currentEpisode ?? item.defaultEpisode ?? 1,
-                title: watch?.currentEpisodeTitle ?? item.defaultEpisodeTitle ?? 'Folge 1',
-                durationMinutes: item.totalDurationMinutes,
-              }
-            : undefined,
-        episodes: buildNasEpisodesForSeries(item, watch),
-        lastWatchedAt: watch?.lastWatchedAt ?? null,
-        addedAt: item.addedAt ?? `${item.year}-06-01T12:00:00Z`,
-        nasPath: item.nasPath,
-        fileFormat: item.fileFormat,
-        fileSize: item.fileSize,
-        fsk: normalizeFskLimit(item.fsk, 0),
-        seriesStatus: item.seriesStatus,
-        seriesStatusDetail: item.seriesStatusDetail,
-        cast: item.cast,
-        studio: item.studio,
-        director: item.director,
-        moodTags: item.moodTags,
-        seasons: item.seasons,
+        ...buildLibraryClientPayload(item, watch),
         inWatchlist: userWatchlistSet.has(item.id),
       };
     });
@@ -3247,7 +3375,51 @@ app.get('/api/nas/library', requireNasAuth, (req: AuthedRequest, res: Response) 
   res.json({ items });
 });
 
-// Admin: Add new NAS media items and have Duck Assistant notify all users grouped by category
+// Admin: Get full NAS catalog (including FSK 18 items and upload metadata)
+app.get('/api/nas/admin/library', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const items = catalog.map((item) => {
+    const uploadPath = resolveSafeUploadPath(item.uploadedFileName);
+    const hasUploadedFile = Boolean(uploadPath && fs.existsSync(uploadPath));
+    const coverPath = resolveSafeUploadPath(item.customCoverFileName);
+    const customCoverUrl =
+      coverPath && fs.existsSync(coverPath) && item.customCoverFileName
+        ? `/api/nas/uploads/${encodeURIComponent(item.customCoverFileName)}`
+        : hasUploadedFile && item.kind === 'image' && item.uploadedFileName
+          ? `/api/nas/uploads/${encodeURIComponent(item.uploadedFileName)}`
+          : undefined;
+    return {
+      id: item.id,
+      title: item.title,
+      kind: item.kind,
+      genre: item.genre,
+      year: item.year,
+      fsk: normalizeFskLimit(item.fsk, 0),
+      synopsis: item.synopsis,
+      codec: item.codec,
+      nasPath: item.nasPath,
+      totalDurationMinutes: item.totalDurationMinutes,
+      totalEpisodes: item.totalEpisodes,
+      fileFormat: item.fileFormat,
+      fileSize: item.fileSize,
+      addedAt: item.addedAt ?? `${item.year}-06-01T12:00:00Z`,
+      hasUploadedFile,
+      uploadedFileName: item.uploadedFileName,
+      uploadedMimeType: item.uploadedMimeType,
+      uploadedByteSize: item.uploadedByteSize,
+      mediaUrl: hasUploadedFile ? `/api/nas/media/${encodeURIComponent(item.id)}/stream` : undefined,
+      customCoverUrl,
+      coverKey: item.coverKey,
+    };
+  });
+
+  res.json({ items });
+});
+
+// Admin: Add new NAS media items (metadata / manual NAS paths) and notify all users
 app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const adminUser = requireNasAdmin(req, res);
   if (!adminUser) return;
@@ -3262,6 +3434,7 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
       synopsis?: string;
       nasPath?: string;
       totalDurationMinutes?: number;
+      totalEpisodes?: number;
       fileFormat?: string;
       fileSize?: string;
     }>;
@@ -3316,10 +3489,10 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
       kind,
       genre,
       year:
-        typeof entry.year === 'number' && entry.year >= 1950 && entry.year <= 2030
+        typeof entry.year === 'number' && entry.year >= 1950 && entry.year <= 2035
           ? entry.year
           : 2026,
-      coverKey: inferCoverKeyForGenre(genre),
+      coverKey: inferCoverKeyForKind(kind, genre),
       synopsis:
         (entry.synopsis ?? '').trim() ||
         `Neu auf dem NAS hinzugefügt in der Kategorie ${NAS_CATEGORY_LABELS[kind]}.`,
@@ -3335,7 +3508,7 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
       subtitles: kind === 'movie' || kind === 'series' ? ['Deutsch', 'Englisch'] : [],
       totalDurationMinutes:
         typeof entry.totalDurationMinutes === 'number' && entry.totalDurationMinutes > 0
-          ? entry.totalDurationMinutes
+          ? Math.round(entry.totalDurationMinutes)
           : kind === 'movie'
             ? 108
             : kind === 'series'
@@ -3346,7 +3519,12 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
       nasPath:
         (entry.nasPath ?? '').trim() ||
         `/mnt/nas/${folderByKind[kind]}/${safeFileName}.${extByKind[kind]}`,
-      totalEpisodes: kind === 'series' ? 8 : undefined,
+      totalEpisodes:
+        kind === 'series'
+          ? typeof entry.totalEpisodes === 'number' && entry.totalEpisodes > 0
+            ? Math.round(entry.totalEpisodes)
+            : 8
+          : undefined,
       defaultSeason: kind === 'series' ? 1 : undefined,
       defaultEpisode: kind === 'series' ? 1 : undefined,
       defaultEpisodeTitle: kind === 'series' ? 'Folge 1' : undefined,
@@ -3393,6 +3571,533 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
     catalogCount: catalog.length,
     alerts: userAlerts,
   });
+});
+
+// Admin: Stream-upload a real file directly onto the NAS
+app.post('/api/nas/library/upload', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
+
+  const rawFileName =
+    decodeHeaderParam(req.headers['x-nas-filename']) ||
+    (typeof req.query.filename === 'string' ? req.query.filename : '') ||
+    'upload.bin';
+  const safeOriginalName = sanitizeUploadedFileName(rawFileName);
+  const mimeType = inferMimeType(
+    safeOriginalName,
+    decodeHeaderParam(req.headers['x-nas-mime']) || req.headers['content-type']
+  );
+
+  const validKinds = new Set<MediaKind>(['movie', 'series', 'image', 'music', 'video', 'other']);
+  const rawKind = decodeHeaderParam(req.headers['x-nas-kind']) as MediaKind;
+  const kind: MediaKind = validKinds.has(rawKind)
+    ? rawKind
+    : inferMediaKindFromFile(safeOriginalName, mimeType);
+
+  const baseNameNoExt = path.basename(safeOriginalName, path.extname(safeOriginalName)).replace(/[_-]+/g, ' ').trim();
+  const title = decodeHeaderParam(req.headers['x-nas-title']).trim() || baseNameNoExt || safeOriginalName;
+  const genre = decodeHeaderParam(req.headers['x-nas-genre']).trim() || NAS_CATEGORY_LABELS[kind];
+  const rawYear = Number(decodeHeaderParam(req.headers['x-nas-year']));
+  const year =
+    Number.isFinite(rawYear) && rawYear >= 1950 && rawYear <= 2035
+      ? Math.round(rawYear)
+      : new Date().getFullYear();
+  const fsk = normalizeFskLimit(decodeHeaderParam(req.headers['x-nas-fsk']), 0);
+  const synopsis =
+    decodeHeaderParam(req.headers['x-nas-synopsis']).trim() ||
+    `Direkt auf das MarCente NAS hochgeladen (${NAS_CATEGORY_LABELS[kind]} · ${safeOriginalName}).`;
+  const rawDuration = Number(decodeHeaderParam(req.headers['x-nas-duration']));
+  const rawEpisodes = Number(decodeHeaderParam(req.headers['x-nas-episodes']));
+  const deferNotify = decodeHeaderParam(req.headers['x-nas-defer-notify']) === '1';
+
+  const folderByKind: Record<MediaKind, string> = {
+    movie: '/mnt/nas/Filme',
+    series: '/mnt/nas/Serien',
+    image: '/mnt/nas/Bilder',
+    music: '/mnt/nas/Musik',
+    video: '/mnt/nas/Videos',
+    other: '/mnt/nas/Dokumente',
+  };
+  const customFolder = decodeHeaderParam(req.headers['x-nas-folder']).trim().replace(/\/+$/, '');
+  const targetFolder = customFolder || folderByKind[kind];
+
+  fs.mkdirSync(NAS_UPLOADS_DIR, { recursive: true });
+  const uniquePrefix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const storedFileName = `${uniquePrefix}-${safeOriginalName}`;
+  const targetDiskPath = path.join(NAS_UPLOADS_DIR, storedFileName);
+
+  let receivedBytes = 0;
+  let aborted = false;
+  let finished = false;
+  const writeStream = fs.createWriteStream(targetDiskPath);
+
+  const cleanupFile = () => {
+    try {
+      if (fs.existsSync(targetDiskPath)) fs.unlinkSync(targetDiskPath);
+    } catch {
+      // Aufräumfehler ignorieren
+    }
+  };
+
+  req.on('data', (chunk: Buffer) => {
+    if (aborted) return;
+    receivedBytes += chunk.length;
+    if (receivedBytes > MAX_NAS_UPLOAD_BYTES) {
+      aborted = true;
+      req.unpipe(writeStream);
+      writeStream.destroy();
+      cleanupFile();
+      if (!res.headersSent) {
+        res.status(413).json({
+          error: `Die Datei „${safeOriginalName}“ überschreitet das Upload-Limit von ${formatBytesHuman(MAX_NAS_UPLOAD_BYTES)}.`,
+        });
+      }
+      req.resume();
+    }
+  });
+
+  req.on('aborted', () => {
+    aborted = true;
+    writeStream.destroy();
+    cleanupFile();
+  });
+
+  writeStream.on('error', () => {
+    aborted = true;
+    cleanupFile();
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Datei konnte nicht auf das NAS geschrieben werden.' });
+    }
+  });
+
+  writeStream.on('finish', () => {
+    if (aborted || finished) return;
+    finished = true;
+
+    if (receivedBytes <= 0) {
+      cleanupFile();
+      if (!res.headersSent) {
+        res.status(400).json({ error: 'Die hochgeladene Datei war leer (0 Bytes).' });
+      }
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const slug = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/gi, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    const id = `nas-upload-${Date.now()}-${crypto.randomBytes(2).toString('hex')}-${slug || 'file'}`;
+    const extLabel = path.extname(safeOriginalName).replace('.', '').toUpperCase() || 'BIN';
+
+    const record: NasLibraryRecord = {
+      id,
+      tmdbId: Math.floor(100000 + Math.random() * 800000),
+      title,
+      kind,
+      genre,
+      year,
+      coverKey: inferCoverKeyForKind(kind, genre),
+      synopsis,
+      codec: inferCodecLabel(kind, safeOriginalName, mimeType),
+      audioTracks: kind === 'image' || kind === 'other' ? [] : ['Standard'],
+      subtitles: [],
+      totalDurationMinutes:
+        Number.isFinite(rawDuration) && rawDuration > 0
+          ? Math.round(rawDuration)
+          : kind === 'movie'
+            ? 90
+            : kind === 'series'
+              ? 45
+              : kind === 'music'
+                ? 4
+                : kind === 'video'
+                  ? 5
+                  : 1,
+      nasPath: `${targetFolder}/${safeOriginalName}`,
+      totalEpisodes:
+        kind === 'series'
+          ? Number.isFinite(rawEpisodes) && rawEpisodes > 0
+            ? Math.round(rawEpisodes)
+            : 1
+          : undefined,
+      defaultSeason: kind === 'series' ? 1 : undefined,
+      defaultEpisode: kind === 'series' ? 1 : undefined,
+      defaultEpisodeTitle: kind === 'series' ? title : undefined,
+      seriesStatus: kind === 'series' ? 'returning' : undefined,
+      seriesStatusDetail: kind === 'series' ? 'Hochgeladen auf dem NAS verfügbar' : undefined,
+      addedAt: nowIso,
+      fileFormat: extLabel,
+      fileSize: formatBytesHuman(receivedBytes),
+      fsk,
+      uploadedFileName: storedFileName,
+      uploadedMimeType: mimeType,
+      uploadedByteSize: receivedBytes,
+    };
+
+    const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+    catalog.unshift(record);
+    writeJsonAtomic('catalog.json', catalog);
+
+    const settings = readJsonFile<NasSyncSettings>('settings.json', {
+      syncMode: 'manual',
+      lastScanTimestamp: null,
+    });
+    settings.knownCatalogIds = catalog.map((item) => item.id);
+    settings.lastScanTimestamp = nowIso;
+    writeJsonAtomic('settings.json', settings);
+
+    const notifiedUsers = deferNotify ? 0 : notifyAllUsersNewNasItems([record]);
+    appendWal('NAS_FILE_UPLOADED', adminUser.username, {
+      id: record.id,
+      title: record.title,
+      kind: record.kind,
+      fileName: safeOriginalName,
+      bytes: receivedBytes,
+      nasPath: record.nasPath,
+    });
+    broadcastNasStatus('nas:status');
+
+    const notifStore = readJsonFile<NotificationsStore>('notifications.json', {
+      alerts: [],
+    });
+    const userAlerts = notifStore.alerts.filter((a) => a.username === adminUser.username);
+
+    res.status(201).json({
+      item: buildLibraryClientPayload(record),
+      notifiedUsers,
+      catalogCount: catalog.length,
+      alerts: userAlerts,
+    });
+  });
+
+  req.pipe(writeStream);
+});
+
+// Admin: Upload custom cover image for an existing NAS catalog item
+app.post('/api/nas/library/items/:id/cover', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
+
+  const targetId = req.params.id;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const idx = catalog.findIndex((item) => item.id === targetId);
+  if (idx < 0) {
+    res.status(404).json({ error: 'NAS-Eintrag wurde nicht gefunden.' });
+    return;
+  }
+
+  const rawFileName = decodeHeaderParam(req.headers['x-nas-filename']) || 'cover.jpg';
+  const safeName = sanitizeUploadedFileName(rawFileName);
+  const mimeType = inferMimeType(
+    safeName,
+    decodeHeaderParam(req.headers['x-nas-mime']) || req.headers['content-type']
+  );
+  if (!mimeType.startsWith('image/')) {
+    res.status(400).json({ error: 'Cover muss eine Bilddatei (JPG, PNG, WEBP, GIF) sein.' });
+    return;
+  }
+
+  fs.mkdirSync(NAS_UPLOADS_DIR, { recursive: true });
+  const storedCoverName = `cover-${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${safeName}`;
+  const targetCoverPath = path.join(NAS_UPLOADS_DIR, storedCoverName);
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let aborted = false;
+
+  req.on('data', (chunk: Buffer) => {
+    if (aborted) return;
+    totalBytes += chunk.length;
+    if (totalBytes > 15 * 1024 * 1024) {
+      aborted = true;
+      if (!res.headersSent) {
+        res.status(413).json({ error: 'Cover-Bild darf maximal 15 MB groß sein.' });
+      }
+      req.resume();
+      return;
+    }
+    chunks.push(chunk);
+  });
+
+  req.on('end', () => {
+    if (aborted) return;
+    if (totalBytes <= 0) {
+      res.status(400).json({ error: 'Leeres Cover-Bild empfangen.' });
+      return;
+    }
+    const buf = Buffer.concat(chunks);
+    fs.writeFileSync(targetCoverPath, buf);
+
+    const oldCover = catalog[idx].customCoverFileName;
+    if (oldCover) {
+      const oldPath = resolveSafeUploadPath(oldCover);
+      if (oldPath && fs.existsSync(oldPath)) {
+        try {
+          fs.unlinkSync(oldPath);
+        } catch {
+          // Ignorieren
+        }
+      }
+    }
+
+    catalog[idx].customCoverFileName = storedCoverName;
+    writeJsonAtomic('catalog.json', catalog);
+    appendWal('NAS_COVER_UPLOADED', adminUser.username, {
+      id: targetId,
+      coverFile: storedCoverName,
+    });
+
+    res.json({
+      item: buildLibraryClientPayload(catalog[idx]),
+    });
+  });
+});
+
+// Admin: Send one grouped notification for a batch of newly uploaded items
+app.post('/api/nas/library/notify-batch', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
+
+  const { itemIds } = (req.body ?? {}) as { itemIds?: string[] };
+  const ids = new Set(Array.isArray(itemIds) ? itemIds : []);
+  if (ids.size === 0) {
+    res.status(400).json({ error: 'Keine Item-IDs für die Benachrichtigung angegeben.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const matched = catalog.filter((item) => ids.has(item.id));
+  const notifiedUsers = notifyAllUsersNewNasItems(matched);
+
+  const notifStore = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+  });
+  const userAlerts = notifStore.alerts.filter((a) => a.username === adminUser.username);
+
+  res.json({
+    notifiedUsers,
+    itemCount: matched.length,
+    alerts: userAlerts,
+  });
+});
+
+// Admin: Update an existing NAS catalog entry
+app.put('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
+
+  const targetId = req.params.id;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const idx = catalog.findIndex((item) => item.id === targetId);
+  if (idx < 0) {
+    res.status(404).json({ error: 'NAS-Eintrag nicht gefunden.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as {
+    title?: string;
+    kind?: MediaKind;
+    genre?: string;
+    year?: number;
+    fsk?: FskLevel;
+    synopsis?: string;
+    nasPath?: string;
+    totalDurationMinutes?: number;
+    totalEpisodes?: number;
+  };
+
+  const validKinds = new Set<MediaKind>(['movie', 'series', 'image', 'music', 'video', 'other']);
+  const current = catalog[idx];
+
+  const nextTitle = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : current.title;
+  const nextKind = body.kind && validKinds.has(body.kind) ? body.kind : current.kind;
+  const nextGenre = typeof body.genre === 'string' && body.genre.trim() ? body.genre.trim() : current.genre;
+
+  catalog[idx] = {
+    ...current,
+    title: nextTitle,
+    kind: nextKind,
+    genre: nextGenre,
+    year:
+      typeof body.year === 'number' && body.year >= 1950 && body.year <= 2035
+        ? Math.round(body.year)
+        : current.year,
+    fsk: body.fsk !== undefined ? normalizeFskLimit(body.fsk, current.fsk ?? 0) : current.fsk,
+    synopsis: typeof body.synopsis === 'string' ? body.synopsis.trim() : current.synopsis,
+    nasPath: typeof body.nasPath === 'string' && body.nasPath.trim() ? body.nasPath.trim() : current.nasPath,
+    totalDurationMinutes:
+      typeof body.totalDurationMinutes === 'number' && body.totalDurationMinutes > 0
+        ? Math.round(body.totalDurationMinutes)
+        : current.totalDurationMinutes,
+    totalEpisodes:
+      nextKind === 'series'
+        ? typeof body.totalEpisodes === 'number' && body.totalEpisodes > 0
+          ? Math.round(body.totalEpisodes)
+          : current.totalEpisodes ?? 8
+        : undefined,
+  };
+
+  writeJsonAtomic('catalog.json', catalog);
+  appendWal('NAS_ITEM_UPDATED', adminUser.username, {
+    id: targetId,
+    title: catalog[idx].title,
+  });
+
+  res.json({ item: buildLibraryClientPayload(catalog[idx]) });
+});
+
+// Admin: Delete a NAS catalog entry (and its uploaded file if unreferenced)
+app.delete('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
+
+  const targetId = req.params.id;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const target = catalog.find((item) => item.id === targetId);
+  if (!target) {
+    res.status(404).json({ error: 'NAS-Eintrag nicht gefunden.' });
+    return;
+  }
+
+  const nextCatalog = catalog.filter((item) => item.id !== targetId);
+  writeJsonAtomic('catalog.json', nextCatalog);
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  settings.knownCatalogIds = nextCatalog.map((item) => item.id);
+  writeJsonAtomic('settings.json', settings);
+
+  // Hochgeladene Dateien auf dem NAS mit aufräumen, falls nicht anderweitig referenziert
+  if (
+    target.uploadedFileName &&
+    !nextCatalog.some((other) => other.uploadedFileName === target.uploadedFileName)
+  ) {
+    const filePath = resolveSafeUploadPath(target.uploadedFileName);
+    if (filePath && fs.existsSync(filePath)) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        // Ignorieren
+      }
+    }
+  }
+  if (
+    target.customCoverFileName &&
+    !nextCatalog.some((other) => other.customCoverFileName === target.customCoverFileName)
+  ) {
+    const coverPath = resolveSafeUploadPath(target.customCoverFileName);
+    if (coverPath && fs.existsSync(coverPath)) {
+      try {
+        fs.unlinkSync(coverPath);
+      } catch {
+        // Ignorieren
+      }
+    }
+  }
+
+  appendWal('NAS_ITEM_DELETED', adminUser.username, {
+    id: targetId,
+    title: target.title,
+    uploadedFileName: target.uploadedFileName ?? null,
+  });
+  broadcastNasStatus('nas:status');
+
+  res.json({
+    deletedId: targetId,
+    catalogCount: nextCatalog.length,
+  });
+});
+
+function resolveTokenFromRequest(req: Request): string | null {
+  const fromHeader = verifyToken(req.headers.authorization);
+  if (fromHeader) return fromHeader;
+  const qToken = typeof req.query.token === 'string' ? req.query.token : null;
+  return verifyRawToken(qToken);
+}
+
+// Stream or download an uploaded NAS media file (supports HTTP Range requests for video/audio)
+app.get('/api/nas/media/:id/stream', (req: Request, res: Response) => {
+  const username = resolveTokenFromRequest(req);
+  if (!username) {
+    res.status(401).json({ error: 'Ungültige oder fehlende NAS-Session.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const item = catalog.find((entry) => entry.id === req.params.id);
+  if (!item || !item.uploadedFileName) {
+    res.status(404).json({ error: 'Keine hochgeladene Mediendatei für diesen Eintrag vorhanden.' });
+    return;
+  }
+
+  const userFskLimit = getUserFskLimit(username);
+  if (normalizeFskLimit(item.fsk, 0) > userFskLimit) {
+    res.status(403).json({ error: 'Inhalt durch Altersfreigabe (FSK) gesperrt.' });
+    return;
+  }
+
+  const filePath = resolveSafeUploadPath(item.uploadedFileName);
+  if (!filePath || !fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Mediendatei wurde auf dem NAS-Dateisystem nicht gefunden.' });
+    return;
+  }
+
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const mimeType = inferMimeType(item.uploadedFileName, item.uploadedMimeType);
+  const isDownload = req.query.download === '1';
+
+  if (isDownload) {
+    const cleanDownloadName = path.basename(item.nasPath || item.uploadedFileName);
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(cleanDownloadName)}"`);
+  }
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && !isDownload) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (match) {
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+      if (Number.isFinite(start) && Number.isFinite(end) && start <= end && start < fileSize) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Length', String(end - start + 1));
+        res.setHeader('Content-Type', mimeType);
+        fs.createReadStream(filePath, { start, end }).pipe(res);
+        return;
+      }
+    }
+  }
+
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Length', String(fileSize));
+  res.setHeader('Content-Type', mimeType);
+  fs.createReadStream(filePath).pipe(res);
+});
+
+// Serve uploaded images & custom cover assets with token authentication
+app.get('/api/nas/uploads/:fileName', (req: Request, res: Response) => {
+  const username = resolveTokenFromRequest(req);
+  if (!username) {
+    res.status(401).json({ error: 'Ungültige oder fehlende NAS-Session.' });
+    return;
+  }
+
+  const filePath = resolveSafeUploadPath(req.params.fileName);
+  if (!filePath || !fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Datei nicht gefunden.' });
+    return;
+  }
+
+  const mimeType = inferMimeType(filePath);
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  fs.createReadStream(filePath).pipe(res);
 });
 
 // Toggle a movie or series in the user's NAS Watch List
@@ -6339,6 +7044,15 @@ function buildNasStorageStats() {
       const st = fs.statSync(full);
       if (st.isFile()) {
         vaultBytes += st.size;
+      }
+    }
+    if (fs.existsSync(NAS_UPLOADS_DIR)) {
+      for (const entry of fs.readdirSync(NAS_UPLOADS_DIR)) {
+        const full = path.join(NAS_UPLOADS_DIR, entry);
+        const st = fs.statSync(full);
+        if (st.isFile()) {
+          vaultBytes += st.size;
+        }
       }
     }
   } catch {

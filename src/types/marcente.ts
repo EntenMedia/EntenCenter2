@@ -69,6 +69,35 @@ export interface NasMediaItem {
   director?: string;
   moodTags?: string[];
   seasons?: string[];
+  mediaUrl?: string;
+  uploadedFileName?: string;
+  uploadedMimeType?: string;
+  uploadedByteSize?: number;
+  customCoverUrl?: string;
+}
+
+export interface AdminNasCatalogItem {
+  id: string;
+  title: string;
+  kind: MediaKind;
+  genre: string;
+  year: number;
+  fsk: FskLevel;
+  synopsis: string;
+  codec: string;
+  nasPath: string;
+  totalDurationMinutes: number;
+  totalEpisodes?: number;
+  fileFormat?: string;
+  fileSize?: string;
+  addedAt?: string;
+  hasUploadedFile: boolean;
+  uploadedFileName?: string;
+  uploadedMimeType?: string;
+  uploadedByteSize?: number;
+  mediaUrl?: string;
+  customCoverUrl?: string;
+  coverKey?: string;
 }
 
 export interface PlaybackQueueItem {
