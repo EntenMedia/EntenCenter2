@@ -1,0 +1,656 @@
+export type MediaKind = 'movie' | 'series' | 'image' | 'music' | 'video' | 'other';
+
+export type SeriesProductionStatus = 'returning' | 'ended' | 'canceled';
+
+export type FskLevel = 0 | 6 | 12 | 16 | 18;
+
+export const FSK_LEVELS: FskLevel[] = [0, 6, 12, 16, 18];
+
+export interface NasUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: 'admin' | 'family';
+  fskLimit: FskLevel;
+  createdAt: string;
+  avatarColor: string;
+  avatarUrl?: string | null;
+}
+
+export interface EpisodeInfo {
+  season: number;
+  episode: number;
+  title: string;
+  durationMinutes: number;
+}
+
+export interface NasSeriesEpisode {
+  season: number;
+  episode: number;
+  title: string;
+  summary: string;
+  durationMinutes: number;
+  nasPath: string;
+  fileSize: string;
+  watched: boolean;
+  screenshotKey?: string;
+  screenshotUrl?: string;
+}
+
+export interface NasMediaItem {
+  id: string;
+  tmdbId: number;
+  title: string;
+  kind: MediaKind;
+  genre: string;
+  year: number;
+  coverUrl: string;
+  synopsis: string;
+  codec: string;
+  audioTracks: string[];
+  subtitles: string[];
+  totalDurationMinutes: number;
+  watchedMinutes: number;
+  episodesWatchedCount: number;
+  totalEpisodes?: number;
+  currentEpisode?: EpisodeInfo;
+  episodes?: NasSeriesEpisode[];
+  lastWatchedAt: string | null;
+  addedAt?: string;
+  nasPath: string;
+  inWatchlist?: boolean;
+  fileFormat?: string;
+  fileSize?: string;
+  fsk?: FskLevel;
+  seriesStatus?: SeriesProductionStatus;
+  seriesStatusDetail?: string;
+  cast?: string[];
+  studio?: string;
+  director?: string;
+  moodTags?: string[];
+  seasons?: string[];
+}
+
+export interface PlaybackQueueItem {
+  queueId: string;
+  media: NasMediaItem;
+}
+
+export type StreamingProviderDE =
+  | 'Netflix'
+  | 'Prime Video'
+  | 'Disney+'
+  | 'WOW'
+  | 'RTL+'
+  | 'ARD Mediathek'
+  | 'Apple TV+';
+
+export interface CalendarRelease {
+  id: string;
+  tmdbId: number;
+  seriesTitle: string;
+  seasonNumber: number;
+  episodeNumber: number;
+  episodeTitle: string;
+  releaseDate: string; // ISO YYYY-MM-DD
+  region: 'DE';
+  provider: StreamingProviderDE;
+  genre: string;
+  coverKey?: string;
+  coverUrl?: string;
+  synopsis: string;
+  cast: string[];
+  isSeasonPremiere: boolean;
+  isAvailableNow: boolean;
+  fsk?: FskLevel;
+  seriesStatus?: SeriesProductionStatus;
+  seriesStatusDetail?: string;
+  nasMatch: {
+    matched: boolean;
+    nasMediaId?: string;
+    episodesWatchedOnNas: number;
+    lastSeasonWatched?: number;
+    statusLabel: string;
+  };
+  favorite: {
+    isFavorite: boolean;
+    source: 'auto' | 'manual' | 'none';
+    reason: string;
+  };
+}
+
+export interface NasAddedCategoryGroup {
+  category: string;
+  kind: MediaKind;
+  titles: string[];
+}
+
+export interface NasNotification {
+  id: string;
+  username?: string;
+  seriesTitle: string;
+  info: string;
+  provider: StreamingProviderDE | 'MarCente NAS' | string;
+  releaseDate: string;
+  releaseId: string;
+  createdAt: string;
+  read: boolean;
+  triggerType:
+    | 'auto_favorite'
+    | 'manual_favorite'
+    | 'duck_nas_added'
+    | 'film_favorite_start';
+  senderLabel?: string;
+  categoryItems?: NasAddedCategoryGroup[];
+  totalAddedCount?: number;
+}
+
+export type FilmReleaseRegion = 'DE' | 'AT' | 'DE/AT';
+
+export type FilmReleaseChannel = 'Kino' | 'Streaming' | 'Kino & Streaming';
+
+export interface FilmGroundSource {
+  title: string;
+  uri: string;
+}
+
+export interface FilmNasMatch {
+  availableOnNas: boolean;
+  nasMediaId?: string;
+  nasTitle?: string;
+  nasKind?: MediaKind;
+  nasPath?: string;
+  codec?: string;
+  year?: number;
+  statusLabel: string;
+}
+
+export interface FilmStartRelease {
+  id: string;
+  title: string;
+  releaseDate: string; // ISO YYYY-MM-DD (main/earliest start date in DE or AT)
+  releaseDateDE?: string;
+  releaseDateAT?: string;
+  region: FilmReleaseRegion;
+  channel: FilmReleaseChannel;
+  providerOrDistributor: string;
+  genre: string;
+  fsk?: FskLevel;
+  director?: string;
+  cast: string[];
+  synopsis: string;
+  posterUrl?: string;
+  coverKey?: string;
+  coverUrl?: string;
+  sourceUrl?: string;
+  sourceLabel?: string;
+  isReleasedNow: boolean;
+  nasMatch: FilmNasMatch;
+  favorite: {
+    isFavorite: boolean;
+    source: 'manual' | 'none';
+    reason: string;
+  };
+}
+
+export interface FilmStartsResponse {
+  releases: FilmStartRelease[];
+  alerts: NasNotification[];
+  sources: FilmGroundSource[];
+  lastFetchedAt: string | null;
+  fetchMethod: 'gemini-search' | 'live-web' | 'mixed' | 'cache';
+  fetchWarning?: string | null;
+}
+
+export interface WatchStatistics {
+  totals: {
+    weekHours: number;
+    monthHours: number;
+    yearHours: number;
+    completedTitles: number;
+    activeSeriesCount: number;
+  };
+  weeklyTrend: Array<{ label: string; hours: number; episodes: number }>;
+  monthlyTrend: Array<{ label: string; hours: number }>;
+  yearlyTrend: Array<{ label: string; hours: number }>;
+  genreBreakdown: Array<{ genre: string; hours: number; percentage: number }>;
+  historyItems: Array<{
+    mediaId: string;
+    title: string;
+    mediaType: MediaKind;
+    genre: string;
+    year?: number;
+    coverKey?: string;
+    coverUrl?: string;
+    watchedMinutes: number;
+    episodesWatched: number;
+    timestamp: string;
+  }>;
+}
+
+export type GeminiModelId =
+  | 'gemini-4-hydrogen'
+  | 'gemini-4-argon'
+  | 'gemini-4-carbon'
+  | 'gemini-3.1-flash-lite';
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'model';
+  text: string;
+  model?: GeminiModelId;
+  timestamp: string;
+}
+
+export interface CodeModuleFile {
+  id: string;
+  moduleGroup: 'backend-auth' | 'calendar-sync' | 'statistics';
+  filename: string;
+  language: 'python' | 'kotlin';
+  platform: string;
+  summary: string;
+  code: string;
+}
+
+export interface DuckBehaviorAnalysis {
+  watchedTitlesCount: number;
+  completedTitlesCount: number;
+  inProgressSeriesCount: number;
+  totalWatchHours: number;
+  watchlistCount: number;
+  savedCollectionsCount: number;
+  recentWatchedTitles: string[];
+  topMoods: string[];
+  topCreatorsOrCast: string[];
+  recentSearchInterests: string[];
+  viewingPattern: string;
+  preferredTimeWindow: string;
+  analysisHeadline: string;
+}
+
+export interface DuckRecommendationItem {
+  mediaId: string;
+  reason: string;
+  score: number;
+  matchedSignals?: string[];
+}
+
+export interface DuckRecommendationData {
+  duckSummary: string;
+  topGenres: string[];
+  source: 'gemini' | 'nas-analyzer';
+  generatedAt: string;
+  analysis?: DuckBehaviorAnalysis;
+  items: DuckRecommendationItem[];
+}
+
+export type AskDuckMode = 'auto' | 'search' | 'watchlist' | 'playlist';
+
+export type AskDuckCollectionType = 'watchlist' | 'playlist';
+
+export interface AskDuckCollectionSuggestion {
+  collectionType: AskDuckCollectionType;
+  title: string;
+  criteriaSummary: string;
+}
+
+export interface AskDuckMatch {
+  mediaId: string;
+  reason: string;
+}
+
+export interface AskDuckResponse {
+  query: string;
+  intent: 'search' | 'watchlist' | 'playlist';
+  duckAnswer: string;
+  appliedScopeLabel: string;
+  targetKinds: MediaKind[];
+  source: 'gemini' | 'nas-analyzer';
+  collectionSuggestion?: AskDuckCollectionSuggestion | null;
+  matches: AskDuckMatch[];
+}
+
+export interface NasSavedCollection {
+  id: string;
+  title: string;
+  collectionType: AskDuckCollectionType;
+  criteriaSummary: string;
+  createdByPrompt: string;
+  mediaIds: string[];
+  createdAt: string;
+}
+
+export type ThemePresetId =
+  | 'cinema-amber'
+  | 'nordic-cyan'
+  | 'emerald-vault'
+  | 'crimson-premiere'
+  | 'amethyst-studio'
+  | 'silver-glass';
+
+export interface CustomThemePalette {
+  background: string;
+  sidebar: string;
+  surface: string;
+  accent: string;
+  text: string;
+  border: string;
+}
+
+export interface CustomThemeSettings {
+  activeFor: 'none' | 'design1' | 'design2';
+  design1: CustomThemePalette;
+  design2: CustomThemePalette;
+}
+
+export const DEFAULT_DESIGN1_CUSTOM_PALETTE: CustomThemePalette = {
+  background: '#0B0E14',
+  sidebar: '#0F141E',
+  surface: '#121722',
+  accent: '#FBBF24',
+  text: '#F1F5F9',
+  border: '#1E293B',
+};
+
+export const DEFAULT_DESIGN2_CUSTOM_PALETTE: CustomThemePalette = {
+  background: '#1E2229',
+  sidebar: '#3A404C',
+  surface: '#4A5260',
+  accent: '#CBD5E1',
+  text: '#F8FAFC',
+  border: '#94A3B8',
+};
+
+export const DEFAULT_CUSTOM_THEME_SETTINGS: CustomThemeSettings = {
+  activeFor: 'none',
+  design1: DEFAULT_DESIGN1_CUSTOM_PALETTE,
+  design2: DEFAULT_DESIGN2_CUSTOM_PALETTE,
+};
+
+export type HomeRowKey =
+  | 'ask_duck'
+  | 'recommendations'
+  | 'favorite_radar'
+  | 'movie'
+  | 'series'
+  | 'continue'
+  | 'recent'
+  | 'watchlist'
+  | 'recently_added'
+  | 'image'
+  | 'music'
+  | 'video'
+  | 'other';
+
+export type HomeToggleKey = HomeRowKey;
+
+export type AudioPlayerMode = 'internal' | 'external';
+
+export interface UserPreferences {
+  theme: ThemePresetId;
+  customTheme?: CustomThemeSettings;
+  homeSectionOrder: HomeRowKey[];
+  hiddenHomeSections: HomeToggleKey[];
+  showHomeCategoryTabs?: boolean;
+  showHomeFilterSearch?: boolean;
+  audioPlayerMode: AudioPlayerMode;
+  duckAssistantEnabled: boolean;
+}
+
+export const DEFAULT_HOME_ROW_ORDER: HomeRowKey[] = [
+  'ask_duck',
+  'recommendations',
+  'favorite_radar',
+  'movie',
+  'series',
+  'continue',
+  'recent',
+  'watchlist',
+  'recently_added',
+  'image',
+  'music',
+  'video',
+  'other',
+];
+
+export const DEFAULT_USER_PREFERENCES: UserPreferences = {
+  theme: 'cinema-amber',
+  customTheme: DEFAULT_CUSTOM_THEME_SETTINGS,
+  homeSectionOrder: DEFAULT_HOME_ROW_ORDER,
+  hiddenHomeSections: [],
+  showHomeCategoryTabs: false,
+  showHomeFilterSearch: false,
+  audioPlayerMode: 'internal',
+  duckAssistantEnabled: true,
+};
+
+export interface NasStorageStats {
+  mountPath: string;
+  totalBytes: number;
+  usedBytes: number;
+  freeBytes: number;
+  usedPercent: number;
+  freePercent: number;
+  moviesCount: number;
+  moviesBytes: number;
+  seriesCount: number;
+  episodesCount: number;
+  seriesBytes: number;
+  vaultBytes: number;
+  measuredAt: string;
+}
+
+export type SyncMode = 'manual' | 'every_start' | 'daily_first';
+
+export type NasProtocolId = 'smb' | 'nfs' | 'webdav' | 'sftp' | 'ftps' | 'api_token';
+
+export interface NasProtocolOption {
+  id: NasProtocolId;
+  label: string;
+  shortLabel: string;
+  defaultPort: string;
+  defaultPath: string;
+  description: string;
+}
+
+export const NAS_PROTOCOL_CATALOG: NasProtocolOption[] = [
+  {
+    id: 'smb',
+    label: 'SMB / CIFS',
+    shortLabel: 'SMB',
+    defaultPort: '445',
+    defaultPath: '/Medien',
+    description: 'Standard für Windows, macOS, Synology, QNAP & Unraid',
+  },
+  {
+    id: 'nfs',
+    label: 'NFS',
+    shortLabel: 'NFS',
+    defaultPort: '2049',
+    defaultPath: '/volume1/video',
+    description: 'Netzwerk-Dateisystem für Linux, TrueNAS & Media-Clients',
+  },
+  {
+    id: 'webdav',
+    label: 'WebDAV (HTTPS)',
+    shortLabel: 'WebDAV',
+    defaultPort: '5006',
+    defaultPath: '/Medien',
+    description: 'Verschlüsselter Web-Dateizugriff für DSM & Nextcloud',
+  },
+  {
+    id: 'sftp',
+    label: 'SFTP / SSH',
+    shortLabel: 'SFTP',
+    defaultPort: '22',
+    defaultPath: '/mnt/nas/medien',
+    description: 'Sicherer Transfer mit Passwort oder SSH-Schlüssel',
+  },
+  {
+    id: 'ftps',
+    label: 'FTP / FTPS',
+    shortLabel: 'FTPS',
+    defaultPort: '21',
+    defaultPath: '/',
+    description: 'Klassischer FTP-Zugang mit explizitem oder implizitem TLS',
+  },
+  {
+    id: 'api_token',
+    label: 'API-Token / NAS-OS',
+    shortLabel: 'API-Token',
+    defaultPort: '5001',
+    defaultPath: '/api/v3',
+    description: 'Direktanmeldung für Synology DSM, QNAP QTS, TrueNAS & Unraid',
+  },
+];
+
+export const ALL_NAS_PROTOCOLS: NasProtocolId[] = NAS_PROTOCOL_CATALOG.map((p) => p.id);
+
+export interface NasConnectionConfig {
+  protocol: NasProtocolId;
+  host: string;
+  port: string;
+  shareOrPath: string;
+  username: string;
+  hasSecret: boolean;
+  domainOrWorkgroup?: string;
+  nfsVersion?: 'NFSv4.1' | 'NFSv4' | 'NFSv3';
+  nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
+  sftpAuthMode?: 'password' | 'ssh_key';
+  ftpsTlsMode?: 'explicit' | 'implicit';
+  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
+  useTls?: boolean;
+  updatedAt: string | null;
+}
+
+export interface NasRegistrationConnectionPayload {
+  protocol: NasProtocolId;
+  host: string;
+  port: string;
+  shareOrPath: string;
+  username: string;
+  secret?: string;
+  domainOrWorkgroup?: string;
+  nfsVersion?: 'NFSv4.1' | 'NFSv4' | 'NFSv3';
+  nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
+  sftpAuthMode?: 'password' | 'ssh_key';
+  ftpsTlsMode?: 'explicit' | 'implicit';
+  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
+  useTls?: boolean;
+}
+
+export interface AuthBootstrapResponse {
+  hasUsers: boolean;
+  hasAdmin: boolean;
+  isFirstUserRegistration: boolean;
+  allowedNasProtocols: NasProtocolId[];
+}
+
+export type SmartHomeSource = 'google_home' | 'alexa' | 'home_assistant' | 'app';
+
+export type SmartHomePlaybackStatus = 'PLAYING' | 'PAUSED' | 'IDLE';
+
+export interface SmartHomeRemoteState {
+  powerOn: boolean;
+  playbackState: SmartHomePlaybackStatus;
+  volume: number;
+  muted: boolean;
+  activeMediaId: string | null;
+  activeTitle: string | null;
+  activeInput: string;
+  lastCommand: string | null;
+  lastCommandSource: SmartHomeSource | null;
+  lastCommandAt: string | null;
+  commandSeq: number;
+}
+
+export interface SmartHomeCommandLogEntry {
+  id: string;
+  source: SmartHomeSource;
+  intent: string;
+  command: string;
+  detail: string;
+  timestamp: string;
+}
+
+export interface SmartHomeConfig {
+  googleHomeEnabled: boolean;
+  alexaEnabled: boolean;
+  deviceName: string;
+  roomName: string;
+  alexaInvocationName: string;
+  googleAgentUserId: string;
+  webhookTokenPreview: string;
+  hasWebhookToken: boolean;
+  updatedAt: string | null;
+}
+
+export interface SmartHomeSnapshot {
+  config: SmartHomeConfig;
+  remoteState: SmartHomeRemoteState;
+  recentLogs: SmartHomeCommandLogEntry[];
+}
+
+export type UserDataStorageMode = 'nas' | 'cloud';
+
+export type CloudStorageProvider = 'google_drive' | 'webdav';
+
+export interface EncryptedCloudVaultSummary {
+  usersCount: number;
+  preferencesCount: number;
+  watchlistUsersCount: number;
+  favoritesUsersCount: number;
+  historyEntriesCount: number;
+  collectionsUsersCount: number;
+  notificationsCount: number;
+  nasConnectionsCount: number;
+}
+
+export interface EncryptedCloudVaultEnvelope {
+  format: 'marcente-cloud-vault-v1';
+  algorithm: 'AES-256-GCM';
+  kdf: 'scrypt-sha256';
+  keyFingerprint: string;
+  iv: string;
+  authTag: string;
+  ciphertext: string;
+  payloadSha256: string;
+  encryptedAt: string;
+  plaintextBytes: number;
+  ciphertextBytes: number;
+  summary: EncryptedCloudVaultSummary;
+}
+
+export interface UserDataStorageConfig {
+  mode: UserDataStorageMode;
+  cloudProvider: CloudStorageProvider;
+  autoEncrypt: boolean;
+  encryptionAlgorithm: string;
+  keyFingerprint: string;
+  cloudAccountEmail: string | null;
+  cloudAccountName: string | null;
+  cloudAccountPhotoUrl: string | null;
+  cloudRemoteFileId: string | null;
+  cloudRemoteFileName: string;
+  webdavUrl: string;
+  webdavUsername: string;
+  hasWebdavSecret: boolean;
+  webdavRemotePath: string;
+  lastEncryptedSyncAt: string | null;
+  lastSyncStatus: 'idle' | 'synced' | 'pending_auth' | 'error';
+  lastSyncError: string | null;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface UserDataVaultPreview {
+  encryptedAt: string;
+  algorithm: 'AES-256-GCM';
+  keyFingerprint: string;
+  plaintextBytes: number;
+  ciphertextBytes: number;
+  payloadSha256: string;
+  sampleCiphertextPrefix: string;
+  summary: EncryptedCloudVaultSummary;
+}
+

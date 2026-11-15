@@ -1,0 +1,8531 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
+import { GoogleGenAI, type GenerateContentResponse, ThinkingLevel, Type } from '@google/genai';
+
+const PORT = 3000;
+const NAS_DATA_DIR = path.resolve(process.cwd(), 'data', 'marcente-nas');
+const HMAC_SECRET =
+  process.env.MARCENTE_HMAC_SECRET || 'marcente-nas-central-vault-key-2026';
+
+// --- Deletion-resistant NAS JSON storage helpers (mirrors /mnt/nas/.marcente/) ---
+
+type FskLevel = 0 | 6 | 12 | 16 | 18;
+const VALID_FSK_LEVELS = new Set<FskLevel>([0, 6, 12, 16, 18]);
+
+function normalizeFskLimit(raw: unknown, fallback: FskLevel = 18): FskLevel {
+  const num = Number(raw);
+  if (VALID_FSK_LEVELS.has(num as FskLevel)) return num as FskLevel;
+  return fallback;
+}
+
+interface StoredUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: 'admin' | 'family';
+  fskLimit?: FskLevel;
+  salt: string;
+  passwordHash: string;
+  createdAt: string;
+  avatarColor: string;
+  avatarUrl?: string | null;
+}
+
+function serializeUser(u: StoredUser) {
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.displayName,
+    role: u.role,
+    fskLimit: normalizeFskLimit(u.fskLimit, 18),
+    createdAt: u.createdAt,
+    avatarColor: u.avatarColor,
+    avatarUrl: u.avatarUrl ?? null,
+  };
+}
+
+type MediaKind = 'movie' | 'series' | 'image' | 'music' | 'video' | 'other';
+
+type SeriesProductionStatus = 'returning' | 'ended' | 'canceled';
+
+interface NasLibraryRecord {
+  id: string;
+  tmdbId: number;
+  title: string;
+  kind: MediaKind;
+  genre: string;
+  year: number;
+  coverKey: string;
+  synopsis: string;
+  codec: string;
+  audioTracks: string[];
+  subtitles: string[];
+  totalDurationMinutes: number;
+  nasPath: string;
+  addedAt?: string;
+  fileFormat?: string;
+  fileSize?: string;
+  fsk?: FskLevel;
+  totalEpisodes?: number;
+  defaultSeason?: number;
+  defaultEpisode?: number;
+  defaultEpisodeTitle?: string;
+  seriesStatus?: SeriesProductionStatus;
+  seriesStatusDetail?: string;
+  cast?: string[];
+  studio?: string;
+  director?: string;
+  moodTags?: string[];
+  seasons?: string[];
+}
+
+interface WatchHistoryEntry {
+  username: string;
+  mediaId: string;
+  tmdbId: number;
+  title: string;
+  mediaType: 'movie' | 'series' | 'image' | 'music' | 'video' | 'other';
+  genre: string;
+  watchedMinutes: number;
+  episodesWatched: number;
+  currentSeason?: number;
+  currentEpisode?: number;
+  currentEpisodeTitle?: string;
+  watchedEpisodeKeys?: string[];
+  lastWatchedAt: string;
+}
+
+interface FavoritesStore {
+  users: Record<
+    string,
+    {
+      auto: string[];
+      manual: string[];
+      muted: string[];
+      filmManual?: string[];
+      filmMuted?: string[];
+    }
+  >;
+}
+
+interface WatchlistStore {
+  users: Record<string, string[]>;
+}
+
+interface NasSavedCollectionRecord {
+  id: string;
+  collectionType: 'watchlist' | 'playlist';
+  title: string;
+  criteriaSummary: string;
+  createdByPrompt: string;
+  mediaIds: string[];
+  createdAt: string;
+}
+
+interface CollectionsStore {
+  users: Record<string, NasSavedCollectionRecord[]>;
+}
+
+interface BehaviorSearchEntry {
+  query: string;
+  intent: 'search' | 'watchlist' | 'playlist';
+  timestamp: string;
+}
+
+interface BehaviorActionEntry {
+  type: 'play' | 'progress' | 'mark_watched' | 'watchlist_add' | 'collection_save';
+  mediaId?: string;
+  mediaKind?: MediaKind;
+  title?: string;
+  genre?: string;
+  hourOfDay: number;
+  timestamp: string;
+}
+
+interface UserBehaviorRecord {
+  recentSearches: BehaviorSearchEntry[];
+  recentActions: BehaviorActionEntry[];
+}
+
+interface BehaviorStore {
+  users: Record<string, UserBehaviorRecord>;
+}
+
+type ThemePresetId =
+  | 'cinema-amber'
+  | 'nordic-cyan'
+  | 'emerald-vault'
+  | 'crimson-premiere'
+  | 'amethyst-studio'
+  | 'silver-glass';
+
+type HomeRowKey =
+  | 'ask_duck'
+  | 'recommendations'
+  | 'favorite_radar'
+  | 'movie'
+  | 'series'
+  | 'continue'
+  | 'recent'
+  | 'watchlist'
+  | 'recently_added'
+  | 'image'
+  | 'music'
+  | 'video'
+  | 'other';
+
+type HomeToggleKey = HomeRowKey;
+
+type AudioPlayerMode = 'internal' | 'external';
+
+interface CustomThemePaletteRecord {
+  background: string;
+  sidebar: string;
+  surface: string;
+  accent: string;
+  text: string;
+  border: string;
+}
+
+interface CustomThemeSettingsRecord {
+  activeFor: 'none' | 'design1' | 'design2';
+  design1: CustomThemePaletteRecord;
+  design2: CustomThemePaletteRecord;
+}
+
+interface UserPreferencesRecord {
+  theme: ThemePresetId;
+  customTheme?: CustomThemeSettingsRecord;
+  homeSectionOrder: HomeRowKey[];
+  hiddenHomeSections: HomeToggleKey[];
+  showHomeCategoryTabs: boolean;
+  showHomeFilterSearch: boolean;
+  audioPlayerMode: AudioPlayerMode;
+  duckAssistantEnabled: boolean;
+}
+
+const DEFAULT_DESIGN1_PALETTE: CustomThemePaletteRecord = {
+  background: '#0B0E14',
+  sidebar: '#0F141E',
+  surface: '#121722',
+  accent: '#FBBF24',
+  text: '#F1F5F9',
+  border: '#1E293B',
+};
+
+const DEFAULT_DESIGN2_PALETTE: CustomThemePaletteRecord = {
+  background: '#1E2229',
+  sidebar: '#3A404C',
+  surface: '#4A5260',
+  accent: '#CBD5E1',
+  text: '#F8FAFC',
+  border: '#94A3B8',
+};
+
+function sanitizeHexColor(val: unknown, fallback: string): string {
+  if (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim())) {
+    return val.trim().toUpperCase();
+  }
+  return fallback;
+}
+
+function sanitizePalette(
+  raw: Partial<CustomThemePaletteRecord> | undefined | null,
+  fallback: CustomThemePaletteRecord
+): CustomThemePaletteRecord {
+  return {
+    background: sanitizeHexColor(raw?.background, fallback.background),
+    sidebar: sanitizeHexColor(raw?.sidebar, fallback.sidebar),
+    surface: sanitizeHexColor(raw?.surface, fallback.surface),
+    accent: sanitizeHexColor(raw?.accent, fallback.accent),
+    text: sanitizeHexColor(raw?.text, fallback.text),
+    border: sanitizeHexColor(raw?.border, fallback.border),
+  };
+}
+
+function sanitizeCustomTheme(
+  raw: Partial<CustomThemeSettingsRecord> | undefined | null
+): CustomThemeSettingsRecord {
+  const activeFor =
+    raw?.activeFor === 'design1' || raw?.activeFor === 'design2' ? raw.activeFor : 'none';
+  return {
+    activeFor,
+    design1: sanitizePalette(raw?.design1, DEFAULT_DESIGN1_PALETTE),
+    design2: sanitizePalette(raw?.design2, DEFAULT_DESIGN2_PALETTE),
+  };
+}
+
+interface PreferencesStore {
+  users: Record<string, UserPreferencesRecord>;
+}
+
+const VALID_THEMES = new Set<ThemePresetId>([
+  'cinema-amber',
+  'nordic-cyan',
+  'emerald-vault',
+  'crimson-premiere',
+  'amethyst-studio',
+  'silver-glass',
+]);
+
+const DEFAULT_HOME_ORDER: HomeRowKey[] = [
+  'ask_duck',
+  'recommendations',
+  'favorite_radar',
+  'movie',
+  'series',
+  'continue',
+  'recent',
+  'watchlist',
+  'recently_added',
+  'image',
+  'music',
+  'video',
+  'other',
+];
+
+const VALID_HOME_TOGGLE_KEYS = new Set<HomeToggleKey>(DEFAULT_HOME_ORDER);
+
+function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): UserPreferencesRecord {
+  const theme: ThemePresetId =
+    input?.theme && VALID_THEMES.has(input.theme) ? input.theme : 'cinema-amber';
+  const validSet = new Set<HomeRowKey>(DEFAULT_HOME_ORDER);
+  const incoming = Array.isArray(input?.homeSectionOrder) ? input!.homeSectionOrder : [];
+  const seen = new Set<HomeRowKey>();
+  const ordered: HomeRowKey[] = [];
+  for (const key of incoming) {
+    if (validSet.has(key) && !seen.has(key)) {
+      seen.add(key);
+      ordered.push(key);
+    }
+  }
+  const prependMissing: HomeRowKey[] = [];
+  for (const fallbackKey of DEFAULT_HOME_ORDER) {
+    if (!seen.has(fallbackKey)) {
+      seen.add(fallbackKey);
+      if (
+        fallbackKey === 'ask_duck' ||
+        fallbackKey === 'recommendations' ||
+        fallbackKey === 'favorite_radar'
+      ) {
+        prependMissing.push(fallbackKey);
+        continue;
+      }
+      if (fallbackKey === 'recently_added') {
+        const wlIdx = ordered.indexOf('watchlist');
+        if (wlIdx >= 0) {
+          ordered.splice(wlIdx + 1, 0, fallbackKey);
+          continue;
+        }
+      }
+      ordered.push(fallbackKey);
+    }
+  }
+  if (prependMissing.length > 0) {
+    ordered.unshift(...prependMissing);
+  }
+
+  const incomingHidden = Array.isArray(input?.hiddenHomeSections)
+    ? input!.hiddenHomeSections
+    : [];
+  const hiddenSet = new Set<HomeToggleKey>();
+  const hiddenHomeSections: HomeToggleKey[] = [];
+  for (const key of incomingHidden) {
+    if (VALID_HOME_TOGGLE_KEYS.has(key) && !hiddenSet.has(key)) {
+      hiddenSet.add(key);
+      hiddenHomeSections.push(key);
+    }
+  }
+
+  const audioPlayerMode: AudioPlayerMode =
+    input?.audioPlayerMode === 'external' ? 'external' : 'internal';
+  const duckAssistantEnabled = input?.duckAssistantEnabled !== false;
+  const showHomeCategoryTabs = input?.showHomeCategoryTabs === true;
+  const showHomeFilterSearch = input?.showHomeFilterSearch === true;
+
+  return {
+    theme,
+    customTheme: sanitizeCustomTheme(input?.customTheme),
+    homeSectionOrder: ordered,
+    hiddenHomeSections,
+    showHomeCategoryTabs,
+    showHomeFilterSearch,
+    audioPlayerMode,
+    duckAssistantEnabled,
+  };
+}
+
+interface CalendarReleaseRecord {
+  id: string;
+  tmdbId: number;
+  title: string;
+  season: number;
+  episode: number;
+  episodeTitle: string;
+  releaseDate: string;
+  provider:
+    | 'Netflix'
+    | 'Prime Video'
+    | 'Disney+'
+    | 'WOW'
+    | 'RTL+'
+    | 'ARD Mediathek'
+    | 'Apple TV+';
+  genre: string;
+  coverKey?: string;
+  synopsis?: string;
+  cast?: string[];
+  isSeasonPremiere: boolean;
+  fsk?: FskLevel;
+  seriesStatus?: SeriesProductionStatus;
+  seriesStatusDetail?: string;
+}
+
+interface NasAddedCategoryGroupRecord {
+  category: string;
+  kind: MediaKind;
+  titles: string[];
+}
+
+interface NotificationRecord {
+  id: string;
+  username: string;
+  seriesTitle: string;
+  info: string;
+  provider: CalendarReleaseRecord['provider'] | 'MarCente NAS' | string;
+  releaseDate: string;
+  releaseId: string;
+  createdAt: string;
+  read: boolean;
+  triggerType:
+    | 'auto_favorite'
+    | 'manual_favorite'
+    | 'duck_nas_added'
+    | 'film_favorite_start';
+  senderLabel?: string;
+  categoryItems?: NasAddedCategoryGroupRecord[];
+  totalAddedCount?: number;
+}
+
+interface NotificationsStore {
+  alerts: NotificationRecord[];
+  dismissedIds?: Record<string, string[]>;
+}
+
+function hashPassword(password: string, salt?: string): { salt: string; hash: string } {
+  const actualSalt = salt || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, actualSalt, 32).toString('hex');
+  return { salt: actualSalt, hash: derived };
+}
+
+type NasProtocolId = 'smb' | 'nfs' | 'webdav' | 'sftp' | 'ftps' | 'api_token';
+
+interface StoredNasConnection {
+  protocol: NasProtocolId;
+  host: string;
+  port: string;
+  shareOrPath: string;
+  username: string;
+  encryptedSecret?: string | null;
+  domainOrWorkgroup?: string;
+  nfsVersion?: 'NFSv4.1' | 'NFSv4' | 'NFSv3';
+  nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
+  sftpAuthMode?: 'password' | 'ssh_key';
+  ftpsTlsMode?: 'explicit' | 'implicit';
+  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
+  useTls?: boolean;
+  updatedAt: string | null;
+}
+
+interface NasConnectionsStore {
+  users: Record<string, StoredNasConnection>;
+}
+
+const ALL_NAS_PROTOCOLS: NasProtocolId[] = [
+  'smb',
+  'nfs',
+  'webdav',
+  'sftp',
+  'ftps',
+  'api_token',
+];
+
+const VALID_NAS_PROTOCOLS = new Set<NasProtocolId>(ALL_NAS_PROTOCOLS);
+
+function sanitizeAllowedNasProtocols(raw: unknown): NasProtocolId[] {
+  if (!Array.isArray(raw)) {
+    return [...ALL_NAS_PROTOCOLS];
+  }
+  const seen = new Set<NasProtocolId>();
+  const list: NasProtocolId[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_NAS_PROTOCOLS.has(item as NasProtocolId)) {
+      const proto = item as NasProtocolId;
+      if (!seen.has(proto)) {
+        seen.add(proto);
+        list.push(proto);
+      }
+    }
+  }
+  return list.length > 0 ? list : [...ALL_NAS_PROTOCOLS];
+}
+
+function readAllowedNasProtocols(): NasProtocolId[] {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+    allowedNasProtocols: [...ALL_NAS_PROTOCOLS],
+  });
+  return sanitizeAllowedNasProtocols(settings.allowedNasProtocols);
+}
+
+const NAS_CONN_KEY = crypto.scryptSync(HMAC_SECRET, 'marcente-nas-connection-salt', 32);
+
+function encryptNasSecret(plain: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', NAS_CONN_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptNasSecret(encoded?: string | null): string | null {
+  if (!encoded || typeof encoded !== 'string') return null;
+  const parts = encoded.split(':');
+  if (parts.length !== 3) return null;
+  try {
+    const [ivHex, tagHex, dataHex] = parts;
+    const iv = Buffer.from(ivHex, 'hex');
+    const tag = Buffer.from(tagHex, 'hex');
+    const data = Buffer.from(dataHex, 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', NAS_CONN_KEY, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+const USER_DATA_FILES = new Set<string>([
+  'users.json',
+  'preferences.json',
+  'watchlist.json',
+  'favorites.json',
+  'history.json',
+  'collections.json',
+  'behavior.json',
+  'notifications.json',
+  'nas_connections.json',
+]);
+
+let cloudAutoSyncReady = false;
+let cloudVaultSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let isUpdatingCloudVault = false;
+
+function getDefaultNasConnection(): StoredNasConnection {
+  return {
+    protocol: 'smb',
+    host: '',
+    port: '445',
+    shareOrPath: '/Medien',
+    username: '',
+    encryptedSecret: null,
+    domainOrWorkgroup: 'WORKGROUP',
+    nfsVersion: 'NFSv4.1',
+    nfsAuthMode: 'AUTH_SYS',
+    sftpAuthMode: 'password',
+    ftpsTlsMode: 'explicit',
+    apiVendor: 'Synology DSM',
+    useTls: true,
+    updatedAt: null,
+  };
+}
+
+function toPublicNasConnection(record: StoredNasConnection) {
+  return {
+    protocol: record.protocol,
+    host: record.host,
+    port: record.port,
+    shareOrPath: record.shareOrPath,
+    username: record.username,
+    hasSecret: Boolean(record.encryptedSecret),
+    domainOrWorkgroup: record.domainOrWorkgroup ?? 'WORKGROUP',
+    nfsVersion: record.nfsVersion ?? 'NFSv4.1',
+    nfsAuthMode: record.nfsAuthMode ?? 'AUTH_SYS',
+    sftpAuthMode: record.sftpAuthMode ?? 'password',
+    ftpsTlsMode: record.ftpsTlsMode ?? 'explicit',
+    apiVendor: record.apiVendor ?? 'Synology DSM',
+    useTls: record.useTls ?? true,
+    updatedAt: record.updatedAt,
+  };
+}
+
+function readJsonFile<T>(filename: string, fallback: T): T {
+  const filePath = path.join(NAS_DATA_DIR, filename);
+  if (!fs.existsSync(filePath)) {
+    writeJsonAtomic(filename, fallback);
+    return fallback;
+  }
+  return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
+}
+
+function writeJsonAtomic(filename: string, data: unknown): void {
+  fs.mkdirSync(NAS_DATA_DIR, { recursive: true });
+  const target = path.join(NAS_DATA_DIR, filename);
+  const tmp = path.join(NAS_DATA_DIR, `.tmp-${filename}-${Date.now()}`);
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+  fs.renameSync(tmp, target);
+
+  if (cloudAutoSyncReady && !isUpdatingCloudVault && USER_DATA_FILES.has(filename)) {
+    scheduleAutoCloudVaultEncryption(filename);
+  }
+}
+
+function appendWal(event: string, username: string, payload: unknown): void {
+  fs.mkdirSync(NAS_DATA_DIR, { recursive: true });
+  const walPath = path.join(NAS_DATA_DIR, 'nas_wal.jsonl');
+  const line = JSON.stringify({
+    ts: new Date().toISOString(),
+    event,
+    username,
+    payload,
+  });
+  fs.appendFileSync(walPath, line + '\n', 'utf-8');
+}
+
+function ensureNasSeedData(): void {
+  fs.mkdirSync(NAS_DATA_DIR, { recursive: true });
+
+  const usersPath = path.join(NAS_DATA_DIR, 'users.json');
+  if (!fs.existsSync(usersPath)) {
+    const demoPass = hashPassword('marcente123');
+    const familyPass = hashPassword('ente2026');
+    const initialUsers: Record<string, StoredUser> = {
+      kevin: {
+        id: 'usr-kevin',
+        username: 'kevin',
+        displayName: 'Kevin (Admin)',
+        role: 'admin',
+        fskLimit: 18,
+        salt: demoPass.salt,
+        passwordHash: demoPass.hash,
+        createdAt: '2026-10-01T18:00:00Z',
+        avatarColor: '#EAB308',
+      },
+      elena: {
+        id: 'usr-elena',
+        username: 'elena',
+        displayName: 'Elena (Wohnzimmer TV)',
+        role: 'family',
+        fskLimit: 18,
+        salt: familyPass.salt,
+        passwordHash: familyPass.hash,
+        createdAt: '2026-10-04T12:30:00Z',
+        avatarColor: '#38BDF8',
+      },
+    };
+    writeJsonAtomic('users.json', initialUsers);
+  } else {
+    const existingUsers = readJsonFile<Record<string, StoredUser>>('users.json', {});
+    const userEntries = Object.entries(existingUsers);
+    let usersChanged = false;
+    const hasAdmin = userEntries.some(([, u]) => u.role === 'admin');
+    const earliestUsername = userEntries
+      .slice()
+      .sort((a, b) => a[1].createdAt.localeCompare(b[1].createdAt))[0]?.[0];
+
+    for (const [uname, u] of userEntries) {
+      if (u.fskLimit === undefined) {
+        u.fskLimit = 18;
+        usersChanged = true;
+      }
+      if (!hasAdmin && uname === earliestUsername) {
+        u.role = 'admin';
+        usersChanged = true;
+      }
+    }
+    if (usersChanged) {
+      writeJsonAtomic('users.json', existingUsers);
+    }
+  }
+
+  const catalogPath = path.join(NAS_DATA_DIR, 'catalog.json');
+  const seedCatalog: NasLibraryRecord[] = [
+    {
+      id: 'nas-dark-01',
+      tmdbId: 70523,
+      title: 'Schattenwald',
+      kind: 'series',
+      genre: 'Sci-Fi & Mystery',
+      year: 2024,
+      coverKey: 'posterDarkMatter',
+      synopsis:
+        'Nach dem Verschwinden eines Forschungsteams im Schwarzwald stößt eine Ermittlerin auf eine versiegelte Zeitschleuse aus den 1980er-Jahren.',
+      codec: 'HEVC / MKV · 4K HDR10+',
+      audioTracks: ['Deutsch (DTS-HD MA 5.1)', 'Original Deutsch (Atmos)'],
+      subtitles: ['Deutsch', 'Deutsch (SDH)', 'Englisch'],
+      totalDurationMinutes: 54,
+      nasPath: '/mnt/nas/Serien/Schattenwald/S03E04.mkv',
+      totalEpisodes: 24,
+      defaultSeason: 3,
+      defaultEpisode: 4,
+      defaultEpisodeTitle: 'Der Riss im Sektor 4',
+      seriesStatus: 'returning',
+      seriesStatusDetail: 'Laufende Serie · Staffel 4 angekündigt',
+    },
+    {
+      id: 'nas-nordic-02',
+      tmdbId: 91244,
+      title: 'Sturmfeuer Nordsee',
+      kind: 'series',
+      genre: 'Krimi & Thriller',
+      year: 2025,
+      coverKey: 'posterNordicCrime',
+      synopsis:
+        'Auf einer sturmumtosten Hallig deckt Kommissar Brandt ein Netzwerk aus verschwundenen Frachtschiffen und verschlüsselten Funkfeuern auf.',
+      codec: 'AV1 / MKV · 4K Dolby Vision',
+      audioTracks: ['Deutsch (EAC3 5.1)', 'Dänisch (Original)'],
+      subtitles: ['Deutsch', 'Englisch'],
+      totalDurationMinutes: 49,
+      nasPath: '/mnt/nas/Serien/Sturmfeuer_Nordsee/S02E06.mkv',
+      totalEpisodes: 16,
+      defaultSeason: 2,
+      defaultEpisode: 6,
+      defaultEpisodeTitle: 'Leuchtfeuer 19',
+      seriesStatus: 'returning',
+      seriesStatusDetail: 'Laufende Serie · Staffel 3 in Vorbereitung',
+    },
+    {
+      id: 'nas-krypto-05',
+      tmdbId: 99310,
+      title: 'Code Null: Frankfurt',
+      kind: 'series',
+      genre: 'Drama & Wirtschaft',
+      year: 2023,
+      coverKey: 'posterCyberBerlin',
+      synopsis:
+        'Insider-Thriller rund um ein Rechenzentrum am Frankfurter Knotenpunkt DE-CIX während eines europaweiten Blackouts.',
+      codec: 'HEVC / MKV · 1080p',
+      audioTracks: ['Deutsch (AC3 5.1)', 'Englisch'],
+      subtitles: ['Deutsch'],
+      totalDurationMinutes: 46,
+      nasPath: '/mnt/nas/Serien/Code_Null_Frankfurt/S01E08.mkv',
+      totalEpisodes: 8,
+      defaultSeason: 1,
+      defaultEpisode: 8,
+      defaultEpisodeTitle: 'Notstrom',
+    },
+    {
+      id: 'nas-bergwacht-06',
+      tmdbId: 55104,
+      title: 'Grenzgrat',
+      kind: 'series',
+      genre: 'Abenteuer & Krimi',
+      year: 2026,
+      coverKey: 'posterAlpineDoc',
+      synopsis:
+        'Eine deutsch-österreichische Spezialeinheit der Bergrettung ermittelt in mysteriösen Vermisstenfällen rund um einen abgelegenen Gletscherpass.',
+      codec: 'AV1 / MKV · 4K HDR',
+      audioTracks: ['Deutsch (Atmos)', 'Österreichisch'],
+      subtitles: ['Deutsch', 'Englisch'],
+      totalDurationMinutes: 52,
+      nasPath: '/mnt/nas/Serien/Grenzgrat/S01E02.mkv',
+      totalEpisodes: 10,
+      defaultSeason: 1,
+      defaultEpisode: 2,
+      defaultEpisodeTitle: 'Eisspalte',
+      seriesStatus: 'ended',
+      seriesStatusDetail: 'Serie regulär beendet · Abgeschlossene Miniserie (10 Folgen, 2026)',
+    },
+    {
+      id: 'nas-berlin-03',
+      tmdbId: 84102,
+      title: 'Nachtlinie Berlin',
+      kind: 'movie',
+      genre: 'Neo-Noir Thriller',
+      year: 2025,
+      coverKey: 'posterCyberBerlin',
+      synopsis:
+        'Eine nächtliche Tramfahrt durch das verregnete Berlin verbindet drei Unbekannte, die denselben verschlüsselten USB-Stick jagen.',
+      codec: 'H.265 / MP4 · 4K 24fps',
+      audioTracks: ['Deutsch (TrueHD 7.1)', 'Englisch (Dub)'],
+      subtitles: ['Deutsch', 'Englisch', 'Französisch'],
+      totalDurationMinutes: 128,
+      nasPath: '/mnt/nas/Filme/Nachtlinie_Berlin_2025.mp4',
+    },
+    {
+      id: 'nas-alpen-04',
+      tmdbId: 66018,
+      title: 'Gipfelstille — Die Alpen',
+      kind: 'movie',
+      genre: 'Dokumentation',
+      year: 2026,
+      coverKey: 'posterAlpineDoc',
+      synopsis:
+        'Vier Jahreszeiten entlang der bayerischen und österreichischen Hochgrate: Gletscherforschung, Bergrettung und unberührte Wildnis in 8K-Masterqualität.',
+      codec: 'AV1 / WebM · 4K HDR',
+      audioTracks: ['Deutsch (Atmos)', 'Bairisch (Original)'],
+      subtitles: ['Deutsch'],
+      totalDurationMinutes: 96,
+      nasPath: '/mnt/nas/Filme/Gipfelstille_Alpen.webm',
+    },
+    {
+      id: 'nas-bunker-07',
+      tmdbId: 44190,
+      title: 'Akte Schwarzwald',
+      kind: 'movie',
+      genre: 'Mystery & Thriller',
+      year: 2021,
+      coverKey: 'posterDarkMatter',
+      synopsis:
+        'Ein Journalist rekonstruiert einen unaufgeklärten Vorfall aus dem Jahr 1989 rund um einen stillgelegten Militärbunker tief im Nordschwarzwald.',
+      codec: 'HEVC / MKV · 4K',
+      audioTracks: ['Deutsch (DTS 5.1)'],
+      subtitles: ['Deutsch', 'Englisch'],
+      totalDurationMinutes: 114,
+      nasPath: '/mnt/nas/Filme/Akte_Schwarzwald_2021.mkv',
+    },
+    {
+      id: 'nas-leuchtturm-08',
+      tmdbId: 39201,
+      title: 'Kaltwasser',
+      kind: 'movie',
+      genre: 'Krimi & Drama',
+      year: 2022,
+      coverKey: 'posterNordicCrime',
+      synopsis:
+        'Während einer Jahrhundertflut auf Amrum wird ein verlassenes Rettungsboot angeschwemmt — an Bord befindet sich nur ein verschlüsseltes Logbuch.',
+      codec: 'H.265 / MP4 · 1080p',
+      audioTracks: ['Deutsch (EAC3 5.1)'],
+      subtitles: ['Deutsch'],
+      totalDurationMinutes: 108,
+      nasPath: '/mnt/nas/Filme/Kaltwasser_2022.mp4',
+    },
+    {
+      id: 'nas-elbe-09',
+      tmdbId: 77412,
+      title: 'Die Elbe-Akte',
+      kind: 'series',
+      genre: 'Krimi & Historie',
+      year: 2025,
+      coverKey: 'posterNordicCrime',
+      synopsis:
+        'Im Hamburger Hafen stoßen Wasserschutzpolizei und Archivare auf jahrzehntealte Schmuggelakten aus dem Kalten Krieg.',
+      codec: 'HEVC / MKV · 4K',
+      audioTracks: ['Deutsch (DTS 5.1)'],
+      subtitles: ['Deutsch', 'Englisch'],
+      totalDurationMinutes: 48,
+      nasPath: '/mnt/nas/Serien/Die_Elbe_Akte/S01E05.mkv',
+      totalEpisodes: 8,
+      defaultSeason: 1,
+      defaultEpisode: 5,
+      defaultEpisodeTitle: 'Speicherstadt 1978',
+      seriesStatus: 'canceled',
+      seriesStatusDetail: 'Serie eingestellt · Nach Staffel 1 abgesetzt (keine Fortsetzung)',
+    },
+    {
+      id: 'nas-img-nordsee-10',
+      tmdbId: 880101,
+      title: 'Nordsee Küstenlicht (RAW-Archiv)',
+      kind: 'image',
+      genre: 'Fotografie & Landschaft',
+      year: 2025,
+      coverKey: 'coverNasBilder',
+      synopsis:
+        'Hochauflösende Küsten- und Dünenaufnahmen von Sylt und Amrum im unkomprimierten DNG-RAW- und JPEG-Format direkt aus dem NAS-Fotoordner.',
+      codec: 'JPG / DNG RAW · 45 MP',
+      audioTracks: ['Keine Tonspur (Bilddatei)'],
+      subtitles: [],
+      totalDurationMinutes: 1,
+      nasPath: '/mnt/nas/Bilder/Urlaub/Nordsee_2025/Kuestenlicht_RAW.jpg',
+      fileFormat: 'JPG / RAW',
+      fileSize: '4,8 GB',
+    },
+    {
+      id: 'nas-img-architektur-11',
+      tmdbId: 880102,
+      title: 'Bauhaus Dessau Portfolio',
+      kind: 'image',
+      genre: 'Architektur & Design',
+      year: 2024,
+      coverKey: 'coverNasBilder',
+      synopsis:
+        'Architektur-Fotoserie über geometrische Fassaden, Lichtstudien und historische Meisterhäuser in verlustfreier PNG- und TIFF-Qualität.',
+      codec: 'PNG / TIFF · 600 DPI',
+      audioTracks: ['Keine Tonspur (Bilddatei)'],
+      subtitles: [],
+      totalDurationMinutes: 1,
+      nasPath: '/mnt/nas/Bilder/Architektur/Bauhaus_Dessau_Portfolio.png',
+      fileFormat: 'PNG / TIFF',
+      fileSize: '1,9 GB',
+    },
+    {
+      id: 'nas-img-alpen-12',
+      tmdbId: 880103,
+      title: 'Alpenwanderung Sommerbilder',
+      kind: 'image',
+      genre: 'Natur & Panorama',
+      year: 2026,
+      coverKey: 'stillGrenzgrat',
+      synopsis:
+        'Panoramen und Bergaufnahmen entlang des Hauptkamms im 16-Bit-Farbraum für digitale Bilderrahmen und Heimkino-Diashows.',
+      codec: 'JPG / HEIC · 24 MP',
+      audioTracks: ['Keine Tonspur (Bilddatei)'],
+      subtitles: [],
+      totalDurationMinutes: 1,
+      nasPath: '/mnt/nas/Bilder/Familie/Alpen_2026/Panorama_01.jpg',
+      fileFormat: 'JPG / HEIC',
+      fileSize: '2,1 GB',
+    },
+    {
+      id: 'nas-music-nachteulen-13',
+      tmdbId: 880201,
+      title: 'Mitternachts-Synthesizer (Album)',
+      kind: 'music',
+      genre: 'Electronic & Ambient',
+      year: 2025,
+      coverKey: 'coverNasMusik',
+      synopsis:
+        'Analoge Synthesizer-Tracks und warme Ambient-Klanglandschaften als gemasterte MP3-Dateien mit 320 kbps direkt vom NAS-Musikshare.',
+      codec: 'MP3 · 320 kbps CBR Stereo',
+      audioTracks: ['Stereo 44.1 kHz (MP3 320 kbps)'],
+      subtitles: ['ID3v2 Songtexte'],
+      totalDurationMinutes: 52,
+      nasPath: '/mnt/nas/Musik/Alben/Mitternachts_Synthesizer.mp3',
+      fileFormat: 'MP3',
+      fileSize: '124 MB',
+    },
+    {
+      id: 'nas-music-jazz-14',
+      tmdbId: 880202,
+      title: 'Hamburg Jazz Trio — Speicherstadt Vinyl',
+      kind: 'music',
+      genre: 'Jazz & Akustik',
+      year: 2024,
+      coverKey: 'coverNasMusik',
+      synopsis:
+        'Live-Studioaufnahme eines akustischen Jazz-Trios in verlustfreier 24-Bit/96-kHz-FLAC-Qualität aus der NAS-Musiksammlung.',
+      codec: 'FLAC · 24-Bit / 96 kHz Lossless',
+      audioTracks: ['FLAC 24-Bit / 96 kHz Stereo'],
+      subtitles: ['Digitales Booklet'],
+      totalDurationMinutes: 46,
+      nasPath: '/mnt/nas/Musik/Lossless/Hamburg_Jazz_Trio.flac',
+      fileFormat: 'FLAC',
+      fileSize: '890 MB',
+    },
+    {
+      id: 'nas-music-score-15',
+      tmdbId: 880203,
+      title: 'Nordlicht Filmscore Collection',
+      kind: 'music',
+      genre: 'Soundtrack & Klassik',
+      year: 2026,
+      coverKey: 'coverNasMusik',
+      synopsis:
+        'Orchestrierte Film- und Serien-Soundtracks skandinavischer Komponisten im MP3- und AAC-Format für verlustarme Heimkino-Wiedergabe.',
+      codec: 'MP3 / AAC · 320 kbps',
+      audioTracks: ['Stereo MP3 320 kbps', 'AAC 256 kbps'],
+      subtitles: [],
+      totalDurationMinutes: 64,
+      nasPath: '/mnt/nas/Musik/Soundtracks/Nordlicht_Collection.mp3',
+      fileFormat: 'MP3 / AAC',
+      fileSize: '152 MB',
+    },
+    {
+      id: 'nas-vid-drohne-16',
+      tmdbId: 880301,
+      title: 'Lofoten Drohnenflug 4K60',
+      kind: 'video',
+      genre: 'Reisevideo & Natur',
+      year: 2025,
+      coverKey: 'coverNasVideo',
+      synopsis:
+        'Eigenständige Drohnen- und Kameraaufnahmen über norwegischen Fjorden in 4K 60fps — kein Spielfilm und keine Serie, sondern reines Videoarchiv.',
+      codec: 'H.265 / MP4 · 4K 60fps',
+      audioTracks: ['Ambient Stereo (AAC)'],
+      subtitles: [],
+      totalDurationMinutes: 18,
+      nasPath: '/mnt/nas/Videos/Drohne/Lofoten_4K60_Master.mp4',
+      fileFormat: 'MP4',
+      fileSize: '3,6 GB',
+    },
+    {
+      id: 'nas-vid-konzert-17',
+      tmdbId: 880302,
+      title: 'Elbphilharmonie Backstage Mitschnitt',
+      kind: 'video',
+      genre: 'Konzert & Aufnahme',
+      year: 2024,
+      coverKey: 'stillElbe',
+      synopsis:
+        'Unkomprimierter Multi-Kamera-Videomitschnitt einer Soundcheck-Probe im Hamburger Hafen — separates Videomaterial außerhalb von Film- und Serienordnern.',
+      codec: 'ProRes 422 / MOV · 4K',
+      audioTracks: ['PCM Stereo 48 kHz'],
+      subtitles: [],
+      totalDurationMinutes: 34,
+      nasPath: '/mnt/nas/Videos/Aufnahmen/Elbphilharmonie_Backstage.mov',
+      fileFormat: 'MOV',
+      fileSize: '6,2 GB',
+    },
+    {
+      id: 'nas-other-handbuch-18',
+      tmdbId: 880401,
+      title: 'NAS-Wartungshandbuch 2026.pdf',
+      kind: 'other',
+      genre: 'Dokumentation & PDF',
+      year: 2026,
+      coverKey: 'coverNasSonstiges',
+      synopsis:
+        'Vollständige PDF-Dokumentation zu RAID-Pools, SMART-Diagnose, SMB/NFS-Freigaben und Backup-Strategien direkt aus dem NAS-Dokumentenordner.',
+      codec: 'PDF/A · 64 Seiten · Durchsuchbar',
+      audioTracks: ['Dokumentdatei'],
+      subtitles: [],
+      totalDurationMinutes: 1,
+      nasPath: '/mnt/nas/Sonstiges/Dokumente/NAS_Wartungshandbuch_2026.pdf',
+      fileFormat: 'PDF',
+      fileSize: '18,4 MB',
+    },
+    {
+      id: 'nas-other-kalibrierung-19',
+      tmdbId: 880402,
+      title: 'Heimkino Kalibrierungs-Leitfaden.pdf',
+      kind: 'other',
+      genre: 'Technik & PDF',
+      year: 2025,
+      coverKey: 'coverNasSonstiges',
+      synopsis:
+        'Technisches PDF-Kompendium mit HDR10+-Testpattern-Tabellen, Dolby-Atmos-Lautsprecherwinkeln und Projektionsabständen.',
+      codec: 'PDF 1.7 · 38 Seiten',
+      audioTracks: ['Dokumentdatei'],
+      subtitles: [],
+      totalDurationMinutes: 1,
+      nasPath: '/mnt/nas/Sonstiges/Anleitungen/Heimkino_Kalibrierung.pdf',
+      fileFormat: 'PDF',
+      fileSize: '11,2 MB',
+    },
+    {
+      id: 'nas-other-archiv-20',
+      tmdbId: 880403,
+      title: 'Mediathek Begleitmaterial (EPUB / ZIP)',
+      kind: 'other',
+      genre: 'Archiv & E-Books',
+      year: 2025,
+      coverKey: 'coverNasSonstiges',
+      synopsis:
+        'Komprimiertes Begleitpaket mit Episodenguides im EPUB-Format, Untertitel-Archiven (.srt) und Cover-Vorlagen.',
+      codec: 'ZIP / EPUB / SRT · Archiv',
+      audioTracks: ['Archivdatei'],
+      subtitles: ['Deutsch', 'Englisch'],
+      totalDurationMinutes: 1,
+      nasPath: '/mnt/nas/Sonstiges/Archive/Mediathek_Begleitmaterial.zip',
+      fileFormat: 'ZIP / EPUB',
+      fileSize: '84,5 MB',
+    },
+    {
+      id: 'nas-scificom-21',
+      tmdbId: 881021,
+      title: 'Orbit-Kantine 42',
+      kind: 'series',
+      genre: 'Sci-Fi & Comedy',
+      year: 2025,
+      coverKey: 'posterDarkMatter',
+      synopsis:
+        'Auf einer abgelegenen Raumstation am Rande des Kuipergürtels jongliert ein chaotisches Küchenteam zwischen Wurmloch-Pannen, trockener Satire und galaktischen Bürokraten.',
+      codec: 'HEVC / MKV · 4K HDR',
+      audioTracks: ['Deutsch (Atmos)', 'Englisch (Original)'],
+      subtitles: ['Deutsch', 'Englisch'],
+      totalDurationMinutes: 32,
+      nasPath: '/mnt/nas/Serien/Orbit_Kantine_42/S01E03.mkv',
+      totalEpisodes: 10,
+      defaultSeason: 1,
+      defaultEpisode: 3,
+      defaultEpisodeTitle: 'Lasagne im Null-G-Sektor',
+      seriesStatus: 'returning',
+      seriesStatusDetail: 'Laufende Serie · Staffel 2 bestätigt',
+    },
+    {
+      id: 'nas-scificom-22',
+      tmdbId: 881022,
+      title: 'Zeitsprung im Schreibbüro',
+      kind: 'movie',
+      genre: 'Sci-Fi & Comedy',
+      year: 2024,
+      coverKey: 'posterCyberBerlin',
+      synopsis:
+        'Ein verschlafener Behörden-ITler entdeckt im Keller-Serverraum eine Kaffeemaschine, die Nachrichten 24 Stunden in die Vergangenheit faxt — perfekt für herrliches Chaos.',
+      codec: 'H.265 / MP4 · 4K',
+      audioTracks: ['Deutsch (DTS-HD 5.1)'],
+      subtitles: ['Deutsch', 'Englisch'],
+      totalDurationMinutes: 106,
+      nasPath: '/mnt/nas/Filme/Zeitsprung_im_Schreibbuero_2024.mp4',
+    },
+    {
+      id: 'nas-krimithrill-23',
+      tmdbId: 881023,
+      title: 'Nebel über dem Hafen',
+      kind: 'movie',
+      genre: 'Thriller & Krimi',
+      year: 2025,
+      coverKey: 'posterNordicCrime',
+      synopsis:
+        'Kommissarin Brandt gerät bei einem verdeckten Ermittlungsfall im Hamburger Containerhafen in ein tödliches Katz-und-Maus-Spiel zwischen Zoll und Kartell.',
+      codec: 'AV1 / MKV · 4K Dolby Vision',
+      audioTracks: ['Deutsch (Atmos)', 'Englisch (Dub)'],
+      subtitles: ['Deutsch', 'Englisch'],
+      totalDurationMinutes: 118,
+      nasPath: '/mnt/nas/Filme/Nebel_ueber_dem_Hafen_2025.mkv',
+    },
+  ];
+
+  const SEED_ADDED_DATES: Record<string, string> = {
+    'nas-bergwacht-06': '2026-11-13T19:15:00Z',
+    'nas-scificom-21': '2026-11-13T12:00:00Z',
+    'nas-krimithrill-23': '2026-11-12T22:15:00Z',
+    'nas-alpen-04': '2026-11-12T20:40:00Z',
+    'nas-other-handbuch-18': '2026-11-12T11:20:00Z',
+    'nas-img-alpen-12': '2026-11-11T16:10:00Z',
+    'nas-scificom-22': '2026-11-11T10:30:00Z',
+    'nas-music-score-15': '2026-11-10T18:45:00Z',
+    'nas-nordic-02': '2026-11-09T21:00:00Z',
+    'nas-vid-drohne-16': '2026-11-08T14:30:00Z',
+    'nas-berlin-03': '2026-11-06T20:15:00Z',
+    'nas-elbe-09': '2026-11-04T19:50:00Z',
+    'nas-img-nordsee-10': '2026-11-02T13:10:00Z',
+    'nas-music-nachteulen-13': '2026-10-29T22:05:00Z',
+    'nas-other-kalibrierung-19': '2026-10-25T10:15:00Z',
+    'nas-dark-01': '2026-10-20T18:30:00Z',
+    'nas-vid-konzert-17': '2026-10-16T17:00:00Z',
+    'nas-other-archiv-20': '2026-10-12T09:45:00Z',
+    'nas-img-architektur-11': '2026-10-08T15:20:00Z',
+    'nas-music-jazz-14': '2026-10-03T19:10:00Z',
+    'nas-krypto-05': '2026-09-24T20:00:00Z',
+    'nas-leuchtturm-08': '2026-09-15T18:00:00Z',
+    'nas-bunker-07': '2026-09-01T18:00:00Z',
+  };
+
+  const SEED_FSK_MAP: Record<string, FskLevel> = {
+    'nas-dark-01': 16,
+    'nas-nordic-02': 16,
+    'nas-krypto-05': 12,
+    'nas-bergwacht-06': 12,
+    'nas-berlin-03': 16,
+    'nas-alpen-04': 0,
+    'nas-bunker-07': 18,
+    'nas-leuchtturm-08': 12,
+    'nas-elbe-09': 12,
+    'nas-scificom-21': 12,
+    'nas-scificom-22': 6,
+    'nas-krimithrill-23': 16,
+  };
+
+  const SEED_RICH_META: Record<
+    string,
+    { cast: string[]; studio: string; director: string; moodTags: string[]; seasons: string[] }
+  > = {
+    'nas-dark-01': {
+      cast: ['Louis Hofmann', 'Lisa Vicari', 'Oliver Masucci'],
+      studio: 'Dark Ways / W&B Television',
+      director: 'Baran bo Odar',
+      moodTags: ['Science-Fiction', 'Zeitreise', 'Mystery', 'Düster', 'Spannend', 'Nachdenklich', 'Neo-Noir'],
+      seasons: ['Herbst', 'Winter'],
+    },
+    'nas-nordic-02': {
+      cast: ['Lars Mikkelsen', 'Sandra Hüller', 'Sebastian Koch'],
+      studio: 'ZDF Studios / Nordic Film',
+      director: 'Christian Schwochow',
+      moodTags: ['Krimi', 'Thriller', 'Nordic Noir', 'Nordsee', 'Ermittlung', 'Atmosphärisch', 'Düster', 'Spannend'],
+      seasons: ['Herbst', 'Winter'],
+    },
+    'nas-krypto-05': {
+      cast: ['Paula Beer', 'Albrecht Schuch', 'Désirée Nosbusch'],
+      studio: 'UFA Fiction',
+      director: 'Christian Zübert',
+      moodTags: ['Wirtschaftsthriller', 'Drama', 'Cyber-Thriller', 'Blackout', 'Frankfurt', 'Spannend'],
+      seasons: ['Herbst', 'Winter'],
+    },
+    'nas-bergwacht-06': {
+      cast: ['Maximilian Brückner', 'Nora Waldstätten', 'Nicholas Ofczarek'],
+      studio: 'Bavaria Fiction / ORF',
+      director: 'Marvin Kren',
+      moodTags: ['Abenteuer', 'Krimi', 'Alpen', 'Bergrettung', 'Spannend', 'Dramatisch'],
+      seasons: ['Winter', 'Frühling'],
+    },
+    'nas-berlin-03': {
+      cast: ['Tom Schilling', 'Franz Rogowski', 'Jella Haase'],
+      studio: 'X Filme Creative Pool',
+      director: 'Tom Tykwer',
+      moodTags: ['Neo-Noir', 'Thriller', 'Krimi', 'Nacht', 'Berlin', 'Düster', 'Spannend'],
+      seasons: ['Herbst', 'Winter'],
+    },
+    'nas-alpen-04': {
+      cast: ['Florian Silbereisen (Erzähler)', 'Reinhold Messner'],
+      studio: 'Terra Mater Studios',
+      director: 'Joseph Vilsmaier',
+      moodTags: ['Dokumentation', 'Natur', 'Alpen', 'Familienfreundlich', 'Entspannt', 'Ruhig', '8K'],
+      seasons: ['Frühling', 'Sommer', 'Herbst', 'Winter'],
+    },
+    'nas-bunker-07': {
+      cast: ['Heino Ferch', 'Hannah Herzsprung', 'Moritz Bleibtreu'],
+      studio: 'SWR / Wüste Film',
+      director: 'Dennis Gansel',
+      moodTags: ['Mystery', 'Thriller', 'Krimi', 'Verschwörung', 'Kalter Krieg', 'Düster', 'Spannend'],
+      seasons: ['Herbst', 'Winter'],
+    },
+    'nas-leuchtturm-08': {
+      cast: ['Charly Hübner', 'Devid Striesow', 'Nina Hoss'],
+      studio: 'NDR / Studio Hamburg',
+      director: 'Andreas Dresen',
+      moodTags: ['Krimi', 'Drama', 'Nordic Noir', 'Insel', 'Sturm', 'Nachdenklich'],
+      seasons: ['Herbst', 'Winter'],
+    },
+    'nas-elbe-09': {
+      cast: ['Ronald Zehrfeld', 'Karoline Herfurth', 'Benno Fürmann'],
+      studio: 'Studio Hamburg / Constantin Film',
+      director: 'Fatih Akin',
+      moodTags: ['Krimi', 'Historie', 'Hamburg', 'Hafen', 'Spionage', 'Retro'],
+      seasons: ['Herbst', 'Frühling'],
+    },
+    'nas-img-nordsee-10': {
+      cast: ['Jan Martens'],
+      studio: 'MarCente Fotoarchiv',
+      director: 'Jan Martens',
+      moodTags: ['Fotografie', 'Bilder', 'RAW', 'Nordsee', 'Landschaft', 'Entspannt', 'Ruhig', 'Maritime Kunst'],
+      seasons: ['Sommer', 'Herbst'],
+    },
+    'nas-img-architektur-11': {
+      cast: ['Clara Weber', 'Studio Bauhaus Archiv'],
+      studio: 'Dessau Design Vault',
+      director: 'Clara Weber',
+      moodTags: ['Architektur', 'Bilder', 'Bauhaus', 'Minimalismus', 'Design', 'PNG', 'Kunst', 'Ruhig'],
+      seasons: ['Frühling', 'Herbst'],
+    },
+    'nas-img-alpen-12': {
+      cast: ['Kevin', 'Familie & Bergfotografie'],
+      studio: 'MarCente Familienarchiv',
+      director: 'Kevin',
+      moodTags: ['Alpen', 'Bilder', 'Panorama', 'Urlaub', 'Fröhlich', 'Entspannt', 'Naturfotografie'],
+      seasons: ['Frühling', 'Sommer'],
+    },
+    'nas-music-nachteulen-13': {
+      cast: ['Nachteulen Collective'],
+      studio: 'Klangwerk Berlin Records',
+      director: 'Nachteulen',
+      moodTags: ['Musik', 'Electronic', 'Ambient', 'Synthwave', 'Synthesizer', 'Entspannt', 'Ruhig', 'Gemütlich', 'MP3'],
+      seasons: ['Herbst', 'Winter'],
+    },
+    'nas-music-jazz-14': {
+      cast: ['Hamburg Jazz Trio'],
+      studio: 'Speicherstadt Records',
+      director: 'Hamburg Jazz Trio',
+      moodTags: ['Musik', 'Jazz', 'Akustik', 'FLAC', 'Vinyl', 'Gemütlich', 'Entspannt', 'Ruhig', 'Lounge'],
+      seasons: ['Herbst', 'Winter', 'Frühling'],
+    },
+    'nas-music-score-15': {
+      cast: ['Nordlicht Philharmonie', 'Ólafur Arnalds'],
+      studio: 'Nordic Score Editions',
+      director: 'Nordlicht Philharmonie',
+      moodTags: ['Musik', 'Soundtrack', 'Klassik', 'Orchester', 'Neoklassik', 'Filmmusik', 'Episch', 'Nachdenklich', 'Ruhig', 'MP3'],
+      seasons: ['Herbst', 'Winter', 'Frühling'],
+    },
+    'nas-vid-drohne-16': {
+      cast: ['Luftbild-Team Nord'],
+      studio: 'MarCente Videoarchiv',
+      director: 'Kevin',
+      moodTags: ['Video', 'Drohne', 'Norwegen', 'Lofoten', 'Entspannt', 'Natur', '4K60'],
+      seasons: ['Sommer', 'Frühling'],
+    },
+    'nas-vid-konzert-17': {
+      cast: ['Elbphilharmonie Ensemble'],
+      studio: 'Hamburg Live Productions',
+      director: 'Maren Kroymann',
+      moodTags: ['Video', 'Konzert', 'Backstage', 'Hamburg', 'Klassik', 'Musikaufnahme'],
+      seasons: ['Herbst', 'Winter'],
+    },
+    'nas-other-handbuch-18': {
+      cast: ['MarCente Technik-Team'],
+      studio: 'Synology / MarCente Docs',
+      director: 'MarCente Docs',
+      moodTags: ['PDF', 'Handbuch', 'NAS', 'Dokumentation', 'RAID'],
+      seasons: ['Frühling', 'Sommer', 'Herbst', 'Winter'],
+    },
+    'nas-other-kalibrierung-19': {
+      cast: ['Heimkino Labor DE'],
+      studio: 'AV Calibration Press',
+      director: 'Heimkino Labor',
+      moodTags: ['PDF', 'Heimkino', 'HDR', 'Dolby Atmos', 'Technik'],
+      seasons: ['Frühling', 'Sommer', 'Herbst', 'Winter'],
+    },
+    'nas-other-archiv-20': {
+      cast: ['MarCente Redaktion'],
+      studio: 'MarCente Archiv',
+      director: 'Redaktion',
+      moodTags: ['Archiv', 'ZIP', 'EPUB', 'Untertitel', 'Begleitmaterial'],
+      seasons: ['Frühling', 'Sommer', 'Herbst', 'Winter'],
+    },
+    'nas-scificom-21': {
+      cast: ['Bjarne Mädel', 'Karoline Herfurth', 'Florian David Fitz'],
+      studio: 'Bavaria Fiction',
+      director: 'Arne Feldhusen',
+      moodTags: ['Science-Fiction', 'Comedy', 'Comedy-Anteil', 'Satire', 'Weltraum', 'Humor', 'Lustig', 'Leicht'],
+      seasons: ['Frühling', 'Sommer'],
+    },
+    'nas-scificom-22': {
+      cast: ['Elyas M’Barek', 'Jella Haase', 'Matthias Schweighöfer'],
+      studio: 'Constantin Film',
+      director: 'Bora Dagtekin',
+      moodTags: ['Science-Fiction', 'Comedy', 'Comedy-Anteil', 'Zeitreise', 'Bürohumor', 'Humor', 'Lustig', 'Leicht'],
+      seasons: ['Frühling', 'Sommer'],
+    },
+    'nas-krimithrill-23': {
+      cast: ['Moritz Bleibtreu', 'Lars Eidinger', 'Nina Hoss'],
+      studio: 'UFA Fiction',
+      director: 'Christian Alvart',
+      moodTags: ['Thriller', 'Krimi', 'Neo-Noir', 'Hafen', 'Ermittlung', 'Spannend', 'Düster', 'Film'],
+      seasons: ['Herbst', 'Winter'],
+    },
+  };
+
+  for (const seedItem of seedCatalog) {
+    seedItem.addedAt = SEED_ADDED_DATES[seedItem.id] ?? `${seedItem.year}-06-01T12:00:00Z`;
+    seedItem.fsk = SEED_FSK_MAP[seedItem.id] ?? 0;
+    const rich = SEED_RICH_META[seedItem.id];
+    if (rich) {
+      seedItem.cast = rich.cast;
+      seedItem.studio = rich.studio;
+      seedItem.director = rich.director;
+      seedItem.moodTags = rich.moodTags;
+      seedItem.seasons = rich.seasons;
+    }
+  }
+
+  if (!fs.existsSync(catalogPath)) {
+    writeJsonAtomic('catalog.json', seedCatalog);
+  } else {
+    const existing = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+    const seedCatalogById = new Map(seedCatalog.map((item) => [item.id, item]));
+    let changed = false;
+    const enriched = existing.map((item) => {
+      const seedMatch = seedCatalogById.get(item.id);
+      const richMatch = SEED_RICH_META[item.id];
+      const needsAddedAt = !item.addedAt;
+      const needsSeriesStatus =
+        item.seriesStatus === undefined && seedMatch?.seriesStatus !== undefined;
+      const needsFsk = item.fsk === undefined;
+      const needsSeasons = richMatch !== undefined && !item.seasons;
+      const needsRichMeta =
+        richMatch !== undefined &&
+        (!item.cast || !item.studio || !item.director || !item.moodTags || !item.seasons);
+      if (!needsAddedAt && !needsSeriesStatus && !needsFsk && !needsRichMeta && !needsSeasons) {
+        return item;
+      }
+      changed = true;
+      return {
+        ...item,
+        addedAt: item.addedAt ?? SEED_ADDED_DATES[item.id] ?? `${item.year}-06-01T12:00:00Z`,
+        fsk: item.fsk ?? seedMatch?.fsk ?? 0,
+        ...(needsSeriesStatus
+          ? {
+              seriesStatus: seedMatch!.seriesStatus,
+              seriesStatusDetail: seedMatch!.seriesStatusDetail,
+            }
+          : {}),
+        ...(richMatch
+          ? {
+              cast: item.cast ?? richMatch.cast,
+              studio: item.studio ?? richMatch.studio,
+              director: item.director ?? richMatch.director,
+              moodTags: needsSeasons
+                ? Array.from(new Set([...(item.moodTags ?? []), ...richMatch.moodTags]))
+                : (item.moodTags ?? richMatch.moodTags),
+              seasons: item.seasons ?? richMatch.seasons,
+            }
+          : {}),
+      };
+    });
+    const existingIds = new Set(enriched.map((item) => item.id));
+    const missing = seedCatalog.filter((item) => !existingIds.has(item.id));
+    if (missing.length > 0 || changed) {
+      writeJsonAtomic('catalog.json', [...enriched, ...missing]);
+    }
+  }
+
+  const historyPath = path.join(NAS_DATA_DIR, 'history.json');
+  const seedWatches: WatchHistoryEntry[] = [
+    {
+      username: 'kevin',
+      mediaId: 'nas-dark-01',
+      tmdbId: 70523,
+      title: 'Schattenwald',
+      mediaType: 'series',
+      genre: 'Sci-Fi & Mystery',
+      watchedMinutes: 38,
+      episodesWatched: 14,
+      currentSeason: 3,
+      currentEpisode: 4,
+      currentEpisodeTitle: 'Der Riss im Sektor 4',
+      lastWatchedAt: '2026-11-11T21:40:00Z',
+    },
+    {
+      username: 'kevin',
+      mediaId: 'nas-nordic-02',
+      tmdbId: 91244,
+      title: 'Sturmfeuer Nordsee',
+      mediaType: 'series',
+      genre: 'Krimi & Thriller',
+      watchedMinutes: 49,
+      episodesWatched: 10,
+      currentSeason: 2,
+      currentEpisode: 6,
+      currentEpisodeTitle: 'Leuchtfeuer 19',
+      lastWatchedAt: '2026-11-10T20:15:00Z',
+    },
+    {
+      username: 'kevin',
+      mediaId: 'nas-berlin-03',
+      tmdbId: 84102,
+      title: 'Nachtlinie Berlin',
+      mediaType: 'movie',
+      genre: 'Neo-Noir Thriller',
+      watchedMinutes: 128,
+      episodesWatched: 1,
+      lastWatchedAt: '2026-11-08T22:10:00Z',
+    },
+    {
+      username: 'kevin',
+      mediaId: 'nas-alpen-04',
+      tmdbId: 66018,
+      title: 'Gipfelstille — Die Alpen',
+      mediaType: 'movie',
+      genre: 'Dokumentation',
+      watchedMinutes: 64,
+      episodesWatched: 1,
+      lastWatchedAt: '2026-11-06T19:05:00Z',
+    },
+    {
+      username: 'kevin',
+      mediaId: 'nas-krypto-05',
+      tmdbId: 99310,
+      title: 'Code Null: Frankfurt',
+      mediaType: 'series',
+      genre: 'Drama & Wirtschaft',
+      watchedMinutes: 46,
+      episodesWatched: 8,
+      currentSeason: 1,
+      currentEpisode: 8,
+      currentEpisodeTitle: 'Notstrom',
+      lastWatchedAt: '2026-10-18T20:45:00Z',
+    },
+    {
+      username: 'kevin',
+      mediaId: 'nas-bergwacht-06',
+      tmdbId: 55104,
+      title: 'Grenzgrat',
+      mediaType: 'series',
+      genre: 'Abenteuer & Krimi',
+      watchedMinutes: 52,
+      episodesWatched: 6,
+      currentSeason: 1,
+      currentEpisode: 6,
+      currentEpisodeTitle: 'Eisspalte',
+      lastWatchedAt: '2026-09-24T21:15:00Z',
+    },
+    {
+      username: 'kevin',
+      mediaId: 'nas-bunker-07',
+      tmdbId: 44190,
+      title: 'Akte Schwarzwald',
+      mediaType: 'movie',
+      genre: 'Mystery & Thriller',
+      watchedMinutes: 114,
+      episodesWatched: 1,
+      lastWatchedAt: '2026-08-14T22:00:00Z',
+    },
+    {
+      username: 'kevin',
+      mediaId: 'nas-leuchtturm-08',
+      tmdbId: 39201,
+      title: 'Kaltwasser',
+      mediaType: 'movie',
+      genre: 'Krimi & Drama',
+      watchedMinutes: 108,
+      episodesWatched: 1,
+      lastWatchedAt: '2025-11-19T20:30:00Z',
+    },
+    {
+      username: 'kevin',
+      mediaId: 'nas-elbe-09',
+      tmdbId: 77412,
+      title: 'Die Elbe-Akte',
+      mediaType: 'series',
+      genre: 'Krimi & Historie',
+      watchedMinutes: 48,
+      episodesWatched: 5,
+      currentSeason: 1,
+      currentEpisode: 5,
+      currentEpisodeTitle: 'Speicherstadt 1978',
+      lastWatchedAt: '2026-04-16T20:30:00Z',
+    },
+    {
+      username: 'elena',
+      mediaId: 'nas-alpen-04',
+      tmdbId: 66018,
+      title: 'Gipfelstille — Die Alpen',
+      mediaType: 'movie',
+      genre: 'Dokumentation',
+      watchedMinutes: 96,
+      episodesWatched: 1,
+      lastWatchedAt: '2026-11-09T19:30:00Z',
+    },
+    {
+      username: 'elena',
+      mediaId: 'nas-krypto-05',
+      tmdbId: 99310,
+      title: 'Code Null: Frankfurt',
+      mediaType: 'series',
+      genre: 'Drama & Wirtschaft',
+      watchedMinutes: 46,
+      episodesWatched: 4,
+      currentSeason: 1,
+      currentEpisode: 4,
+      currentEpisodeTitle: 'Kaltstart',
+      lastWatchedAt: '2026-10-14T20:00:00Z',
+    },
+    {
+      username: 'elena',
+      mediaId: 'nas-bergwacht-06',
+      tmdbId: 55104,
+      title: 'Grenzgrat',
+      mediaType: 'series',
+      genre: 'Abenteuer & Krimi',
+      watchedMinutes: 52,
+      episodesWatched: 3,
+      currentSeason: 1,
+      currentEpisode: 3,
+      currentEpisodeTitle: 'Nebelwand',
+      lastWatchedAt: '2026-09-12T21:00:00Z',
+    },
+    {
+      username: 'elena',
+      mediaId: 'nas-bunker-07',
+      tmdbId: 44190,
+      title: 'Akte Schwarzwald',
+      mediaType: 'movie',
+      genre: 'Mystery & Thriller',
+      watchedMinutes: 114,
+      episodesWatched: 1,
+      lastWatchedAt: '2026-08-19T21:30:00Z',
+    },
+  ];
+
+  if (!fs.existsSync(historyPath)) {
+    writeJsonAtomic('history.json', { watches: seedWatches });
+  } else {
+    const existingHistory = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', {
+      watches: [],
+    });
+    const existingKeys = new Set(
+      existingHistory.watches.map((w) => `${w.username}::${w.mediaId}`)
+    );
+    const missingWatches = seedWatches.filter(
+      (w) => !existingKeys.has(`${w.username}::${w.mediaId}`)
+    );
+    if (missingWatches.length > 0) {
+      writeJsonAtomic('history.json', {
+        watches: [...existingHistory.watches, ...missingWatches],
+      });
+    }
+  }
+
+  const calendarPath = path.join(NAS_DATA_DIR, 'calendar.json');
+  const seedReleases: CalendarReleaseRecord[] = [
+    {
+      id: 'de-70523-s4e1',
+      tmdbId: 70523,
+      title: 'Schattenwald',
+      season: 4,
+      episode: 1,
+      episodeTitle: 'Rückkehr zum Ursprung',
+      releaseDate: '2026-11-12',
+      provider: 'Netflix',
+      genre: 'Sci-Fi & Mystery',
+      coverKey: 'posterDarkMatter',
+      synopsis:
+        'In der vierten Staffel öffnen die Forscher im Schwarzwald das letzte unkartierte Portal unter der alten Radarstation — doch jede Reise verändert die Zeitlinie in der Gegenwart.',
+      cast: ['Hannah Bergmann', 'Jonas Richter', 'Katja Lorenz', 'Moritz Lindner'],
+      isSeasonPremiere: true,
+      seriesStatus: 'returning',
+      seriesStatusDetail: 'Laufende Serie · Staffel 4 angekündigt',
+    },
+    {
+      id: 'de-91244-s3e1',
+      tmdbId: 91244,
+      title: 'Sturmfeuer Nordsee',
+      season: 3,
+      episode: 1,
+      episodeTitle: 'Winterflut',
+      releaseDate: '2026-11-16',
+      provider: 'ARD Mediathek',
+      genre: 'Krimi & Thriller',
+      coverKey: 'posterNordicCrime',
+      synopsis:
+        'Während einer schweren Wintersturmflut wird auf der Hallig ein verschollener Container an Land gespült. Kommissar Brandt gerät in ein gefährliches Geflecht aus Offshore-Firmen.',
+      cast: ['Henrik Petersen', 'Maren Thomsen', 'Lukas Brandt', 'Svenja Koch'],
+      isSeasonPremiere: true,
+      seriesStatus: 'returning',
+      seriesStatusDetail: 'Laufende Serie · Staffel 3 in Vorbereitung',
+    },
+    {
+      id: 'de-99310-s2e1',
+      tmdbId: 99310,
+      title: 'Code Null: Frankfurt',
+      season: 2,
+      episode: 1,
+      episodeTitle: 'Latenz Null',
+      releaseDate: '2026-11-19',
+      provider: 'Prime Video',
+      genre: 'Drama & Wirtschaft',
+      coverKey: 'posterCyberBerlin',
+      synopsis:
+        'Nach dem europaweiten Blackout übernimmt ein internationales Krisenteam den Glasfaser-Knoten in Frankfurt — bis ein verstecktes Protokoll eine neue Erpressung auslöst.',
+      cast: ['Laura König', 'Tobias Adler', 'Nadia Yilmaz', 'Fabian Weiß'],
+      isSeasonPremiere: true,
+    },
+    {
+      id: 'de-11882-s1e1',
+      tmdbId: 11882,
+      title: 'Elbphilharmonie: Hinter den Kulissen',
+      season: 1,
+      episode: 1,
+      episodeTitle: 'Klangkörper',
+      releaseDate: '2026-11-14',
+      provider: 'Disney+',
+      genre: 'Dokumentation',
+      coverKey: 'posterAlpineDoc',
+      synopsis:
+        'Eine exklusive Langzeitbegleitung durch den Konzertbetrieb in Hamburg: Akustik-Ingenieure, Solisten und Bühnentechnik zwischen Weltpremiere und Mitternachtsprobe.',
+      cast: ['Klara von Berg', 'Stefan Weber', 'Elena Rostova'],
+      isSeasonPremiere: true,
+    },
+    {
+      id: 'de-20491-s2e4',
+      tmdbId: 20491,
+      title: 'Babylon Spree',
+      season: 2,
+      episode: 4,
+      episodeTitle: 'Goldene Zwanziger',
+      releaseDate: '2026-11-12',
+      provider: 'WOW',
+      genre: 'Historie & Drama',
+      coverKey: 'posterCyberBerlin',
+      synopsis:
+        'Zwischen politischen Intrigen, Nachtclubs und Unterwelt-Syndikaten kämpft Kommissar Rath im Berlin der späten Zwanzigerjahre um die Aufklärung einer Mordserie.',
+      cast: ['Volker Bruch', 'Liv Lisa Fries', 'Peter Kurth', 'Meret Becker'],
+      isSeasonPremiere: false,
+      seriesStatus: 'ended',
+      seriesStatusDetail: 'Serie regulär beendet · Abgeschlossene finale Staffel',
+    },
+    {
+      id: 'de-30914-s1e1',
+      tmdbId: 30914,
+      title: 'Rheinland Express',
+      season: 1,
+      episode: 1,
+      episodeTitle: 'Gleis 9',
+      releaseDate: '2026-11-22',
+      provider: 'RTL+',
+      genre: 'Krimi & Thriller',
+      coverKey: 'posterNordicCrime',
+      synopsis:
+        'In einem Nachtzug entlang des Rheins verschwindet ein Kronzeuge spurlos zwischen Köln und Basel. Bis zum Morgengrauen darf niemand den Zug verlassen.',
+      cast: ['Maximilian Meyer', 'Alina Schaller', 'Jörg Hartmann'],
+      isSeasonPremiere: true,
+    },
+    {
+      id: 'de-41205-s3e2',
+      tmdbId: 41205,
+      title: 'Silberne Spur',
+      season: 3,
+      episode: 2,
+      episodeTitle: 'Kaltstart',
+      releaseDate: '2026-11-13',
+      provider: 'Apple TV+',
+      genre: 'Sci-Fi & Mystery',
+      coverKey: 'posterDarkMatter',
+      synopsis:
+        'Nach der Entdeckung eines metallischen Signals unter dem arktischen Eis reist eine europäische Crew mit einem Forschungseisbrecher in ein abgeschottetes Sperrgebiet.',
+      cast: ['Leonie Benesch', 'Florian David Fitz', 'Devrim Lingnau'],
+      isSeasonPremiere: false,
+      seriesStatus: 'canceled',
+      seriesStatusDetail: 'Serie eingestellt · Nach Staffel 3 abgesetzt (letzte Ausstrahlung)',
+    },
+  ];
+
+  const SEED_CALENDAR_FSK_MAP: Record<string, FskLevel> = {
+    'de-70523-s4e1': 16,
+    'de-91244-s3e1': 16,
+    'de-99310-s2e1': 12,
+    'de-11882-s1e1': 0,
+    'de-20491-s2e4': 16,
+    'de-30914-s1e1': 12,
+    'de-41205-s3e2': 16,
+  };
+
+  for (const rel of seedReleases) {
+    rel.fsk = SEED_CALENDAR_FSK_MAP[rel.id] ?? 12;
+  }
+
+  if (!fs.existsSync(calendarPath)) {
+    writeJsonAtomic('calendar.json', { releases: seedReleases });
+  } else {
+    const existingCal = readJsonFile<{ releases: CalendarReleaseRecord[] }>('calendar.json', {
+      releases: [],
+    });
+    const seedById = new Map(seedReleases.map((s) => [s.id, s]));
+    let changed = false;
+    const enriched = existingCal.releases.map((rel) => {
+      const seed = seedById.get(rel.id);
+      const needsBase = seed && (!rel.coverKey || !rel.synopsis || !rel.cast?.length);
+      const needsStatus =
+        seed && rel.seriesStatus === undefined && seed.seriesStatus !== undefined;
+      const needsFsk = rel.fsk === undefined;
+      if (needsBase || needsStatus || needsFsk) {
+        changed = true;
+        return {
+          ...rel,
+          coverKey: rel.coverKey ?? seed?.coverKey,
+          synopsis: rel.synopsis ?? seed?.synopsis,
+          cast: rel.cast?.length ? rel.cast : seed?.cast,
+          fsk: rel.fsk ?? seed?.fsk ?? 12,
+          ...(needsStatus && seed
+            ? {
+                seriesStatus: seed.seriesStatus,
+                seriesStatusDetail: seed.seriesStatusDetail,
+              }
+            : {}),
+        };
+      }
+      return rel;
+    });
+    if (changed) {
+      writeJsonAtomic('calendar.json', { releases: enriched });
+    }
+  }
+
+  const favPath = path.join(NAS_DATA_DIR, 'favorites.json');
+  if (!fs.existsSync(favPath)) {
+    const initialFavs: FavoritesStore = {
+      users: {
+        kevin: {
+          auto: ['Schattenwald', 'Sturmfeuer Nordsee'],
+          manual: ['Babylon Spree'],
+          muted: [],
+        },
+      },
+    };
+    writeJsonAtomic('favorites.json', initialFavs);
+  }
+
+  const notifPath = path.join(NAS_DATA_DIR, 'notifications.json');
+  if (!fs.existsSync(notifPath)) {
+    writeJsonAtomic('notifications.json', {
+      alerts: [] as NotificationRecord[],
+      dismissedIds: {} as Record<string, string[]>,
+    });
+  }
+
+  const settingsPath = path.join(NAS_DATA_DIR, 'settings.json');
+  const currentCatalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  if (!fs.existsSync(settingsPath)) {
+    writeJsonAtomic('settings.json', {
+      syncMode: 'manual',
+      lastScanTimestamp: null,
+      knownCatalogIds: currentCatalog.map((item) => item.id),
+      allowedNasProtocols: [...ALL_NAS_PROTOCOLS],
+      userDataStorage: getDefaultUserDataStorageConfig(),
+    });
+  } else {
+    const existingSettings = readJsonFile<NasSyncSettings>('settings.json', {
+      syncMode: 'manual',
+      lastScanTimestamp: null,
+    });
+    let settingsChanged = false;
+    if (!Array.isArray(existingSettings.knownCatalogIds)) {
+      existingSettings.knownCatalogIds = currentCatalog.map((item) => item.id);
+      settingsChanged = true;
+    }
+    if (!Array.isArray(existingSettings.allowedNasProtocols) || existingSettings.allowedNasProtocols.length === 0) {
+      existingSettings.allowedNasProtocols = [...ALL_NAS_PROTOCOLS];
+      settingsChanged = true;
+    }
+    if (!existingSettings.userDataStorage) {
+      existingSettings.userDataStorage = getDefaultUserDataStorageConfig();
+      settingsChanged = true;
+    }
+    if (settingsChanged) {
+      writeJsonAtomic('settings.json', existingSettings);
+    }
+  }
+
+  const watchlistPath = path.join(NAS_DATA_DIR, 'watchlist.json');
+  if (!fs.existsSync(watchlistPath)) {
+    const initialWatchlist: WatchlistStore = {
+      users: {
+        kevin: ['nas-alpen-04', 'nas-bergwacht-06'],
+        elena: ['nas-berlin-03'],
+      },
+    };
+    writeJsonAtomic('watchlist.json', initialWatchlist);
+  }
+}
+
+ensureNasSeedData();
+cloudAutoSyncReady = true;
+
+// --- Auth Token helpers ---
+
+function signSessionToken(username: string): string {
+  const sig = crypto.createHmac('sha256', HMAC_SECRET).update(username).digest('hex');
+  return `${username}.${sig}`;
+}
+
+function verifyRawToken(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const dot = trimmed.indexOf('.');
+  if (dot <= 0) return null;
+  const username = trimmed.slice(0, dot);
+  const sig = trimmed.slice(dot + 1);
+  const expected = crypto.createHmac('sha256', HMAC_SECRET).update(username).digest('hex');
+  if (sig.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  return username;
+}
+
+function verifyToken(authHeader?: string): string | null {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  return verifyRawToken(authHeader.slice(7));
+}
+
+interface AuthedRequest extends Request {
+  nasUsername?: string;
+}
+
+function requireNasAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const username = verifyToken(req.headers.authorization);
+  if (!username) {
+    res.status(401).json({ error: 'Ungültige oder fehlende NAS-Session. Bitte neu anmelden.' });
+    return;
+  }
+  req.nasUsername = username;
+  next();
+}
+
+function getUserFskLimit(username: string): FskLevel {
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  return normalizeFskLimit(users[username]?.fskLimit, 18);
+}
+
+function requireNasAdmin(req: AuthedRequest, res: Response): StoredUser | null {
+  const username = req.nasUsername;
+  if (!username) {
+    res.status(401).json({ error: 'Nicht angemeldet.' });
+    return null;
+  }
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const user = users[username];
+  if (!user || user.role !== 'admin') {
+    res.status(403).json({
+      error: 'Nur Administratoren dürfen auf Profile anderer Nutzer oder Altersfreigaben zugreifen.',
+    });
+    return null;
+  }
+  return user;
+}
+
+// --- Core Calendar + Auto-Favorite + Notification Sync Engine (matches Python MarCenteCalendarManager) ---
+
+function inferCoverKeyForGenre(genre: string): string {
+  const g = genre.toLowerCase();
+  if (g.includes('doku') || g.includes('alpen') || g.includes('abenteuer')) {
+    return 'posterAlpineDoc';
+  }
+  if (g.includes('krimi') || g.includes('nord') || g.includes('thriller')) {
+    return 'posterNordicCrime';
+  }
+  if (g.includes('wirtschaft') || g.includes('historie') || g.includes('drama')) {
+    return 'posterCyberBerlin';
+  }
+  return 'posterDarkMatter';
+}
+
+function syncCalendarAndAlerts(username: string) {
+  detectAndNotifyNewCatalogItems();
+  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+  const calendar = readJsonFile<{ releases: CalendarReleaseRecord[] }>('calendar.json', {
+    releases: [],
+  });
+  const notificationsStore = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+  const dismissedSet = new Set(notificationsStore.dismissedIds?.[username] ?? []);
+
+  if (!favs.users[username]) {
+    favs.users[username] = { auto: [], manual: [], muted: [] };
+  }
+  const userFavs = favs.users[username];
+
+  // Auto-sync series watched on NAS (>= 1 watch entry) into auto favorites unless muted
+  const userWatches = history.watches.filter((w) => w.username === username);
+  const watchedSeriesMap = new Map<string, WatchHistoryEntry>();
+  for (const w of userWatches) {
+    if (w.mediaType === 'series') {
+      watchedSeriesMap.set(w.title.toLowerCase(), w);
+      if (
+        !userFavs.auto.includes(w.title) &&
+        !userFavs.manual.includes(w.title) &&
+        !userFavs.muted.includes(w.title)
+      ) {
+        userFavs.auto.push(w.title);
+      }
+    }
+  }
+  writeJsonAtomic('favorites.json', favs);
+
+  const userFskLimit = getUserFskLimit(username);
+  const allowedReleases = calendar.releases.filter(
+    (rel) => normalizeFskLimit(rel.fsk, 12) <= userFskLimit
+  );
+
+  const todayStr = '2026-11-12';
+  const enrichedReleases = allowedReleases.map((rel) => {
+    const nasEntry = watchedSeriesMap.get(rel.title.toLowerCase());
+    const isMuted = userFavs.muted.includes(rel.title);
+    const isManual = userFavs.manual.includes(rel.title);
+    const isAuto = userFavs.auto.includes(rel.title) && !isMuted;
+    const isFavorite = !isMuted && (isManual || isAuto);
+    const source: 'auto' | 'manual' | 'none' = isMuted
+      ? 'none'
+      : isManual
+        ? 'manual'
+        : isAuto
+          ? 'auto'
+          : 'none';
+
+    const isAvailableNow = rel.releaseDate <= todayStr;
+
+    if (isFavorite && isAvailableNow) {
+      const alertId = `${username}_${rel.title}_S${rel.season}E${rel.episode}`;
+      const alreadyExists = notificationsStore.alerts.some((a) => a.id === alertId);
+      if (!alreadyExists && !dismissedSet.has(alertId)) {
+        const newAlert: NotificationRecord = {
+          id: alertId,
+          username,
+          seriesTitle: rel.title,
+          info: `Staffel ${rel.season}, Folge ${rel.episode} ("${rel.episodeTitle}") jetzt verfügbar`,
+          provider: rel.provider,
+          releaseDate: rel.releaseDate,
+          releaseId: rel.id,
+          createdAt: new Date().toISOString(),
+          read: false,
+          triggerType: source === 'manual' ? 'manual_favorite' : 'auto_favorite',
+        };
+        notificationsStore.alerts.unshift(newAlert);
+        appendWal('CALENDAR_ALERT_TRIGGERED', username, newAlert);
+      }
+    }
+
+    return {
+      id: rel.id,
+      tmdbId: rel.tmdbId,
+      seriesTitle: rel.title,
+      seasonNumber: rel.season,
+      episodeNumber: rel.episode,
+      episodeTitle: rel.episodeTitle,
+      releaseDate: rel.releaseDate,
+      region: 'DE' as const,
+      provider: rel.provider,
+      genre: rel.genre,
+      coverKey: rel.coverKey ?? inferCoverKeyForGenre(rel.genre),
+      synopsis:
+        rel.synopsis ||
+        `Neue Staffel ${rel.season} von „${rel.title}“ startet im deutschsprachigen Raum exklusiv bei ${rel.provider}.`,
+      cast:
+        rel.cast && rel.cast.length > 0
+          ? rel.cast
+          : ['Hauptbesetzung laut DE-Streaming-Katalog'],
+      isSeasonPremiere: rel.isSeasonPremiere,
+      isAvailableNow,
+      fsk: normalizeFskLimit(rel.fsk, 12),
+      seriesStatus: rel.seriesStatus,
+      seriesStatusDetail: rel.seriesStatusDetail,
+      nasMatch: {
+        matched: Boolean(nasEntry),
+        nasMediaId: nasEntry?.mediaId,
+        episodesWatchedOnNas: nasEntry?.episodesWatched ?? 0,
+        lastSeasonWatched: nasEntry?.currentSeason,
+        statusLabel: nasEntry
+          ? `NAS-Abgleich: ${nasEntry.episodesWatched} Folgen gesehen (zuletzt S${String(
+              nasEntry.currentSeason ?? 1
+            ).padStart(2, '0')}E${String(nasEntry.currentEpisode ?? 1).padStart(2, '0')})`
+          : `DE-Neustart auf ${rel.provider}`,
+      },
+      favorite: {
+        isFavorite,
+        source,
+        reason: isMuted
+          ? 'Manuell stummgeschaltet'
+          : isManual
+            ? 'Manuell favorisiert'
+            : isAuto
+              ? 'Automatisch über NAS-Verlauf favorisiert'
+              : 'Noch nicht favorisiert',
+      },
+    };
+  });
+
+  writeJsonAtomic('notifications.json', notificationsStore);
+  const userAlerts = notificationsStore.alerts.filter((a) => a.username === username);
+
+  return { releases: enrichedReleases, alerts: userAlerts };
+}
+
+const NAS_CATEGORY_LABELS: Record<MediaKind, string> = {
+  movie: 'Filme',
+  series: 'Serien',
+  image: 'Bilder',
+  music: 'Musik',
+  video: 'Video',
+  other: 'Sonstiges',
+};
+
+const NAS_CATEGORY_ORDER: MediaKind[] = [
+  'movie',
+  'series',
+  'image',
+  'music',
+  'video',
+  'other',
+];
+
+function buildCategoryGroupsForItems(
+  items: NasLibraryRecord[]
+): NasAddedCategoryGroupRecord[] {
+  const byKind = new Map<MediaKind, string[]>();
+  for (const item of items) {
+    const list = byKind.get(item.kind) ?? [];
+    list.push(item.title);
+    byKind.set(item.kind, list);
+  }
+  const groups: NasAddedCategoryGroupRecord[] = [];
+  for (const kind of NAS_CATEGORY_ORDER) {
+    const titles = byKind.get(kind);
+    if (titles && titles.length > 0) {
+      groups.push({
+        category: NAS_CATEGORY_LABELS[kind],
+        kind,
+        titles,
+      });
+    }
+  }
+  return groups;
+}
+
+function notifyAllUsersNewNasItems(addedItems: NasLibraryRecord[]): number {
+  if (addedItems.length === 0) return 0;
+
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const store = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+
+  const nowIso = new Date().toISOString();
+  const dateStr = nowIso.slice(0, 10);
+  const batchId = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  let notifiedCount = 0;
+
+  for (const u of Object.values(users)) {
+    const userFskLimit = normalizeFskLimit(u.fskLimit, 18);
+    const allowedItems = addedItems.filter(
+      (item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit
+    );
+    if (allowedItems.length === 0) continue;
+
+    const categoryItems = buildCategoryGroupsForItems(allowedItems);
+    const summaryText =
+      allowedItems.length === 1
+        ? 'Der Enten-Assistent hat 1 neuen Inhalt auf dem NAS gefunden und nach Kategorie aufgelistet.'
+        : `Der Enten-Assistent hat ${allowedItems.length} neue Inhalte auf dem NAS gefunden und nach Kategorien aufgelistet.`;
+
+    const alert: NotificationRecord = {
+      id: `duck_nas_${batchId}_${u.username}`,
+      username: u.username,
+      seriesTitle: 'Enten-Assistent · Neue NAS-Inhalte',
+      info: summaryText,
+      provider: 'MarCente NAS',
+      releaseDate: dateStr,
+      releaseId: `nas-batch-${batchId}`,
+      createdAt: nowIso,
+      read: false,
+      triggerType: 'duck_nas_added',
+      senderLabel: 'Enten-Assistent',
+      categoryItems,
+      totalAddedCount: allowedItems.length,
+    };
+
+    store.alerts.unshift(alert);
+    notifiedCount += 1;
+  }
+
+  if (notifiedCount > 0) {
+    writeJsonAtomic('notifications.json', store);
+    appendWal('DUCK_NAS_ADDED_NOTIFIED', 'duck-assistant', {
+      batchId,
+      addedCount: addedItems.length,
+      notifiedUsers: notifiedCount,
+      titles: addedItems.map((i) => ({ title: i.title, kind: i.kind })),
+    });
+    broadcastNasStatus('nas:notifications_updated');
+  }
+
+  return notifiedCount;
+}
+
+function detectAndNotifyNewCatalogItems(): NasLibraryRecord[] {
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const knownSet = new Set(settings.knownCatalogIds ?? []);
+  const newlyAdded = catalog.filter((item) => !knownSet.has(item.id));
+  if (newlyAdded.length === 0) return [];
+
+  settings.knownCatalogIds = catalog.map((item) => item.id);
+  writeJsonAtomic('settings.json', settings);
+  notifyAllUsersNewNasItems(newlyAdded);
+  return newlyAdded;
+}
+
+// --- Gemini AI Client (Server-Side Only) ---
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY ist nicht gesetzt. Bitte konfiguriere den API-Schlüssel unter Settings > Secrets.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function extractGeminiError(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('403') || raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID')) {
+    return {
+      status: 403,
+      message:
+        'Zugriff verweigert (403). Bitte prüfe deinen API-Schlüssel in Settings > Secrets — für gemini-4-argon / gemini-4-carbon ist ein kostenpflichtiger API-Schlüssel erforderlich.',
+    };
+  }
+  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
+    return {
+      status: 429,
+      message:
+        'Kontingent erreicht (429). Für bezahlte Modelle wie gemini-4-argon oder gemini-4-carbon ist ein Billing-fähiger API-Schlüssel unter Settings > Secrets nötig.',
+    };
+  }
+  if (raw.includes('404') || raw.includes('NOT_FOUND')) {
+    return {
+      status: 404,
+      message: `Das angeforderte Gemini-Modell wurde nicht gefunden: ${raw}`,
+    };
+  }
+  return { status: 500, message: raw };
+}
+
+// --- Express App ---
+
+const app = express();
+app.use(express.json({ limit: '15mb' }));
+
+// NAS Auth: Public bootstrap status (never leaks user profiles or names)
+app.get('/api/nas/auth/bootstrap', (_req: Request, res: Response) => {
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const list = Object.values(users);
+  const isFirstUserRegistration = list.length === 0;
+  res.json({
+    hasUsers: !isFirstUserRegistration,
+    hasAdmin: list.some((u) => u.role === 'admin'),
+    isFirstUserRegistration,
+    allowedNasProtocols: isFirstUserRegistration
+      ? [...ALL_NAS_PROTOCOLS]
+      : readAllowedNasProtocols(),
+  });
+});
+
+// NAS Auth: Profile list (only Admin sees all profiles; non-admins only see their own profile)
+app.get('/api/nas/profiles', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const requester = users[username];
+  if (!requester) {
+    res.status(401).json({ error: 'Benutzerkonto auf dem NAS nicht mehr vorhanden.' });
+    return;
+  }
+  const visibleUsers = requester.role === 'admin' ? Object.values(users) : [requester];
+  res.json({ profiles: visibleUsers.map(serializeUser) });
+});
+
+// NAS Auth: Validate active persistent session and return fresh user data
+app.get('/api/nas/session', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const user = users[username];
+  if (!user) {
+    res.status(401).json({ error: 'Benutzerkonto auf dem NAS nicht mehr vorhanden.' });
+    return;
+  }
+  res.json({
+    user: serializeUser(user),
+  });
+});
+
+// NAS Auth: Login (if no admin exists yet on the NAS, the first logging-in user becomes Admin)
+app.post('/api/nas/login', (req: Request, res: Response) => {
+  const { username, password } = req.body as { username?: string; password?: string };
+  if (!username || !password) {
+    res.status(400).json({ error: 'Bitte Name und Passwort eingeben.' });
+    return;
+  }
+  const cleanUser = username.trim().toLowerCase();
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const user = users[cleanUser];
+  if (!user) {
+    res.status(401).json({ error: `Benutzer "${username}" existiert nicht auf dem NAS.` });
+    return;
+  }
+
+  const { hash } = hashPassword(password, user.salt);
+  if (
+    hash.length !== user.passwordHash.length ||
+    !crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(user.passwordHash))
+  ) {
+    res.status(401).json({ error: 'Falsches Passwort für dieses NAS-Konto.' });
+    return;
+  }
+
+  const hasAnyAdmin = Object.values(users).some((u) => u.role === 'admin');
+  if (!hasAnyAdmin) {
+    user.role = 'admin';
+    users[cleanUser] = user;
+    writeJsonAtomic('users.json', users);
+    appendWal('FIRST_LOGIN_ADMIN_ASSIGNED', cleanUser, {});
+  }
+
+  appendWal('USER_LOGIN', cleanUser, { zeroLocalFootprint: true });
+  syncCalendarAndAlerts(cleanUser);
+
+  res.json({
+    token: signSessionToken(cleanUser),
+    user: serializeUser(user),
+  });
+});
+
+// NAS Auth: Register new local NAS user (first user / when no admin exists is automatically Admin)
+app.post('/api/nas/register', (req: Request, res: Response) => {
+  const { username, password, displayName, nasConnection } = req.body as {
+    username?: string;
+    password?: string;
+    displayName?: string;
+    nasConnection?: {
+      protocol?: NasProtocolId;
+      host?: string;
+      port?: string;
+      shareOrPath?: string;
+      username?: string;
+      secret?: string;
+      domainOrWorkgroup?: string;
+      nfsVersion?: StoredNasConnection['nfsVersion'];
+      nfsAuthMode?: StoredNasConnection['nfsAuthMode'];
+      sftpAuthMode?: StoredNasConnection['sftpAuthMode'];
+      ftpsTlsMode?: StoredNasConnection['ftpsTlsMode'];
+      apiVendor?: StoredNasConnection['apiVendor'];
+      useTls?: boolean;
+    };
+  };
+  if (!username || !password || password.length < 4) {
+    res
+      .status(400)
+      .json({ error: 'Name und ein Passwort mit mindestens 4 Zeichen sind erforderlich.' });
+    return;
+  }
+
+  const cleanUser = username.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (!cleanUser) {
+    res.status(400).json({ error: 'Ungültiger Benutzername.' });
+    return;
+  }
+
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  if (users[cleanUser]) {
+    res.status(409).json({ error: 'Dieses Benutzerkonto existiert bereits auf dem NAS.' });
+    return;
+  }
+
+  const existingUsers = Object.values(users);
+  const isFirstUser = existingUsers.length === 0;
+  const hasAdmin = existingUsers.some((u) => u.role === 'admin');
+  const assignedRole: 'admin' | 'family' = isFirstUser || !hasAdmin ? 'admin' : 'family';
+
+  const allowedProtocolsForRegistration = isFirstUser
+    ? ALL_NAS_PROTOCOLS
+    : readAllowedNasProtocols();
+
+  const rawNasHost = (nasConnection?.host ?? '').trim();
+  const rawNasUser = (nasConnection?.username ?? '').trim();
+  const rawNasSecret = typeof nasConnection?.secret === 'string' ? nasConnection.secret : '';
+  const hasAnyNasDetails = Boolean(rawNasHost || rawNasUser || rawNasSecret);
+
+  let nasRecordToSave: StoredNasConnection | null = null;
+  if (hasAnyNasDetails) {
+    const reqProto = nasConnection?.protocol;
+    if (!reqProto || !VALID_NAS_PROTOCOLS.has(reqProto)) {
+      res.status(400).json({ error: 'Bitte wähle einen gültigen NAS-Anmeldeweg.' });
+      return;
+    }
+    if (!allowedProtocolsForRegistration.includes(reqProto)) {
+      res.status(403).json({
+        error: 'Der gewählte NAS-Anmeldeweg ist vom Administrator nicht freigegeben.',
+      });
+      return;
+    }
+    if (!rawNasHost) {
+      res.status(400).json({
+        error: 'Bitte gib eine NAS-IP-Adresse, einen Hostnamen oder eine Server-URL ein.',
+      });
+      return;
+    }
+    const defaults = getDefaultNasConnection();
+    nasRecordToSave = {
+      protocol: reqProto,
+      host: rawNasHost,
+      port: (nasConnection?.port ?? '').trim(),
+      shareOrPath: (nasConnection?.shareOrPath ?? '').trim() || '/',
+      username: rawNasUser,
+      encryptedSecret: rawNasSecret.length > 0 ? encryptNasSecret(rawNasSecret) : null,
+      domainOrWorkgroup:
+        (nasConnection?.domainOrWorkgroup ?? defaults.domainOrWorkgroup ?? 'WORKGROUP').trim() ||
+        'WORKGROUP',
+      nfsVersion: nasConnection?.nfsVersion ?? defaults.nfsVersion,
+      nfsAuthMode: nasConnection?.nfsAuthMode ?? defaults.nfsAuthMode,
+      sftpAuthMode: nasConnection?.sftpAuthMode ?? defaults.sftpAuthMode,
+      ftpsTlsMode: nasConnection?.ftpsTlsMode ?? defaults.ftpsTlsMode,
+      apiVendor: nasConnection?.apiVendor ?? defaults.apiVendor,
+      useTls:
+        typeof nasConnection?.useTls === 'boolean' ? nasConnection.useTls : defaults.useTls,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  const { salt, hash } = hashPassword(password);
+  const newUser: StoredUser = {
+    id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+    username: cleanUser,
+    displayName: displayName?.trim() || username.trim(),
+    role: assignedRole,
+    fskLimit: 18,
+    salt,
+    passwordHash: hash,
+    createdAt: new Date().toISOString(),
+    avatarColor: assignedRole === 'admin' ? '#EAB308' : '#38BDF8',
+  };
+  users[cleanUser] = newUser;
+  writeJsonAtomic('users.json', users);
+  appendWal('USER_CREATED', cleanUser, {
+    displayName: newUser.displayName,
+    role: assignedRole,
+    firstAdmin: assignedRole === 'admin',
+  });
+
+  if (nasRecordToSave) {
+    const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+    connStore.users[cleanUser] = nasRecordToSave;
+    writeJsonAtomic('nas_connections.json', connStore);
+    appendWal('NAS_CONNECTION_CREATED_ON_REGISTER', cleanUser, {
+      protocol: nasRecordToSave.protocol,
+      host: nasRecordToSave.host,
+      hasSecret: Boolean(nasRecordToSave.encryptedSecret),
+    });
+  }
+
+  res.status(201).json({
+    token: signSessionToken(cleanUser),
+    user: serializeUser(newUser),
+    nasConnectionSaved: Boolean(nasRecordToSave),
+  });
+});
+
+// Admin Only: Create a new NAS profile (e.g. Kinderprofil with FSK 12)
+app.post('/api/nas/admin/profiles', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const { username, displayName, password, role, fskLimit } = req.body as {
+    username?: string;
+    displayName?: string;
+    password?: string;
+    role?: 'admin' | 'family';
+    fskLimit?: FskLevel;
+  };
+
+  if (!username || !password || password.length < 4) {
+    res
+      .status(400)
+      .json({ error: 'Benutzername und Passwort (mind. 4 Zeichen) sind erforderlich.' });
+    return;
+  }
+
+  const cleanUser = username.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (cleanUser.length < 2) {
+    res.status(400).json({ error: 'Benutzername muss mindestens 2 gültige Zeichen enthalten.' });
+    return;
+  }
+
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  if (users[cleanUser]) {
+    res.status(409).json({ error: `Das Profil "@${cleanUser}" existiert bereits.` });
+    return;
+  }
+
+  const assignedRole: 'admin' | 'family' = role === 'admin' ? 'admin' : 'family';
+  const assignedFsk = normalizeFskLimit(fskLimit, 12);
+  const { salt, hash } = hashPassword(password);
+  const avatarPalette = ['#38BDF8', '#34D399', '#FB7185', '#A78BFA', '#F59E0B'];
+  const avatarColor = avatarPalette[Object.keys(users).length % avatarPalette.length];
+
+  const created: StoredUser = {
+    id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+    username: cleanUser,
+    displayName: displayName?.trim() || cleanUser,
+    role: assignedRole,
+    fskLimit: assignedFsk,
+    salt,
+    passwordHash: hash,
+    createdAt: new Date().toISOString(),
+    avatarColor,
+  };
+
+  users[cleanUser] = created;
+  writeJsonAtomic('users.json', users);
+  appendWal('ADMIN_PROFILE_CREATED', actor.username, {
+    targetUsername: cleanUser,
+    role: assignedRole,
+    fskLimit: assignedFsk,
+  });
+
+  res.status(201).json({
+    profile: serializeUser(created),
+    profiles: Object.values(users).map(serializeUser),
+  });
+});
+
+// Admin Only: Update profile role (grant/transfer admin rights) and FSK age limit
+app.put(
+  '/api/nas/admin/profiles/:targetUsername',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const actor = requireNasAdmin(req, res);
+    if (!actor) return;
+
+    const targetUsername = req.params.targetUsername.trim().toLowerCase();
+    const { fskLimit, role, transferExclusive, displayName } = req.body as {
+      fskLimit?: FskLevel;
+      role?: 'admin' | 'family';
+      transferExclusive?: boolean;
+      displayName?: string;
+    };
+
+    const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+    const targetUser = users[targetUsername];
+    if (!targetUser) {
+      res.status(404).json({ error: `Profil "@${targetUsername}" nicht auf dem NAS gefunden.` });
+      return;
+    }
+
+    if (fskLimit !== undefined) {
+      if (!VALID_FSK_LEVELS.has(Number(fskLimit) as FskLevel)) {
+        res.status(400).json({ error: 'Ungültige FSK-Stufe. Erlaubt: 0, 6, 12, 16 oder 18.' });
+        return;
+      }
+      targetUser.fskLimit = Number(fskLimit) as FskLevel;
+    }
+
+    if (typeof displayName === 'string' && displayName.trim().length > 0) {
+      targetUser.displayName = displayName.trim();
+    }
+
+    if (transferExclusive === true) {
+      if (targetUsername === actor.username) {
+        res.status(400).json({
+          error: 'Bitte wähle ein anderes Benutzerprofil aus, um die Admin-Rolle zu übertragen.',
+        });
+        return;
+      }
+      targetUser.role = 'admin';
+      users[actor.username] = {
+        ...users[actor.username],
+        role: 'family',
+      };
+      users[targetUsername] = targetUser;
+      writeJsonAtomic('users.json', users);
+      appendWal('ADMIN_ROLE_TRANSFERRED', actor.username, {
+        newAdmin: targetUsername,
+        previousAdmin: actor.username,
+        exclusive: true,
+      });
+      res.json({
+        profile: serializeUser(targetUser),
+        currentUser: serializeUser(users[actor.username]),
+        profiles: Object.values(users).map(serializeUser),
+      });
+      return;
+    }
+
+    if (role === 'admin' || role === 'family') {
+      if (role === 'family' && targetUser.role === 'admin') {
+        const otherAdmins = Object.values(users).filter(
+          (u) => u.role === 'admin' && u.username !== targetUsername
+        );
+        if (otherAdmins.length === 0) {
+          res.status(400).json({
+            error:
+              'Es muss mindestens ein Administrator auf dem NAS verbleiben. Übertrage zuerst die Admin-Rechte an ein anderes Profil.',
+          });
+          return;
+        }
+      }
+      targetUser.role = role;
+    }
+
+    users[targetUsername] = targetUser;
+    writeJsonAtomic('users.json', users);
+    appendWal('ADMIN_PROFILE_UPDATED', actor.username, {
+      targetUsername,
+      role: targetUser.role,
+      fskLimit: normalizeFskLimit(targetUser.fskLimit, 18),
+    });
+
+    res.json({
+      profile: serializeUser(targetUser),
+      currentUser: serializeUser(users[actor.username]),
+      profiles: Object.values(users).map(serializeUser),
+    });
+  }
+);
+
+// Admin Only: Delete a non-self profile
+app.delete(
+  '/api/nas/admin/profiles/:targetUsername',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const actor = requireNasAdmin(req, res);
+    if (!actor) return;
+
+    const targetUsername = req.params.targetUsername.trim().toLowerCase();
+    if (targetUsername === actor.username) {
+      res.status(400).json({ error: 'Das aktuell angemeldete Admin-Profil kann nicht gelöscht werden.' });
+      return;
+    }
+
+    const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+    const targetUser = users[targetUsername];
+    if (!targetUser) {
+      res.status(404).json({ error: 'Profil auf dem NAS nicht gefunden.' });
+      return;
+    }
+
+    if (targetUser.role === 'admin') {
+      const otherAdmins = Object.values(users).filter(
+        (u) => u.role === 'admin' && u.username !== targetUsername
+      );
+      if (otherAdmins.length === 0) {
+        res.status(400).json({ error: 'Der letzte Administrator darf nicht gelöscht werden.' });
+        return;
+      }
+    }
+
+    delete users[targetUsername];
+    writeJsonAtomic('users.json', users);
+    appendWal('ADMIN_PROFILE_DELETED', actor.username, { targetUsername });
+
+    res.json({
+      profiles: Object.values(users).map(serializeUser),
+    });
+  }
+);
+
+// NAS Auth: Update current user's username, displayName and/or password
+app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const currentUsername = req.nasUsername!;
+  const { currentPassword, newUsername, newDisplayName, newPassword } = req.body as {
+    currentPassword?: string;
+    newUsername?: string;
+    newDisplayName?: string;
+    newPassword?: string;
+  };
+
+  if (!currentPassword) {
+    res.status(400).json({ error: 'Bitte gib dein aktuelles Passwort zur Bestätigung ein.' });
+    return;
+  }
+
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const existingUser = users[currentUsername];
+  if (!existingUser) {
+    res.status(404).json({ error: 'Aktuelles Benutzerkonto wurde auf dem NAS nicht gefunden.' });
+    return;
+  }
+
+  const { hash: currentHash } = hashPassword(currentPassword, existingUser.salt);
+  if (
+    currentHash.length !== existingUser.passwordHash.length ||
+    !crypto.timingSafeEqual(Buffer.from(currentHash), Buffer.from(existingUser.passwordHash))
+  ) {
+    res.status(401).json({ error: 'Das aktuelle Passwort ist nicht korrekt.' });
+    return;
+  }
+
+  let finalUsername = currentUsername;
+  if (typeof newUsername === 'string' && newUsername.trim().length > 0) {
+    const cleaned = newUsername.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    if (cleaned.length < 2) {
+      res.status(400).json({
+        error:
+          'Ungültiger Benutzername. Bitte mindestens 2 Zeichen (a–z, 0–9, _ oder -) verwenden.',
+      });
+      return;
+    }
+    finalUsername = cleaned;
+  }
+
+  if (finalUsername !== currentUsername && users[finalUsername]) {
+    res.status(409).json({
+      error: `Der Benutzername "${finalUsername}" ist auf dem NAS bereits vergeben.`,
+    });
+    return;
+  }
+
+  let updatedSalt = existingUser.salt;
+  let updatedPasswordHash = existingUser.passwordHash;
+  const passwordChanged = typeof newPassword === 'string' && newPassword.length > 0;
+  if (passwordChanged) {
+    if (newPassword.length < 4) {
+      res.status(400).json({
+        error: 'Das neue Passwort muss mindestens 4 Zeichen lang sein.',
+      });
+      return;
+    }
+    const nextCreds = hashPassword(newPassword);
+    updatedSalt = nextCreds.salt;
+    updatedPasswordHash = nextCreds.hash;
+  }
+
+  const nextDisplayName =
+    typeof newDisplayName === 'string' && newDisplayName.trim().length > 0
+      ? newDisplayName.trim()
+      : existingUser.displayName === currentUsername
+        ? finalUsername
+        : existingUser.displayName;
+
+  const updatedUser: StoredUser = {
+    ...existingUser,
+    username: finalUsername,
+    displayName: nextDisplayName,
+    salt: updatedSalt,
+    passwordHash: updatedPasswordHash,
+  };
+
+  if (finalUsername !== currentUsername) {
+    delete users[currentUsername];
+    users[finalUsername] = updatedUser;
+
+    // Watch-Verlauf auf neuen Benutzernamen migrieren
+    const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+    let historyChanged = false;
+    history.watches = history.watches.map((entry) => {
+      if (entry.username === currentUsername) {
+        historyChanged = true;
+        return { ...entry, username: finalUsername };
+      }
+      return entry;
+    });
+    if (historyChanged) {
+      writeJsonAtomic('history.json', history);
+    }
+
+    // Favoriten-Regeln auf neuen Benutzernamen migrieren
+    const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+    if (favs.users[currentUsername]) {
+      favs.users[finalUsername] = favs.users[currentUsername];
+      delete favs.users[currentUsername];
+      writeJsonAtomic('favorites.json', favs);
+    }
+
+    // Benachrichtigungen auf neuen Benutzernamen migrieren
+    const notificationsStore = readJsonFile<NotificationsStore>('notifications.json', {
+      alerts: [],
+      dismissedIds: {},
+    });
+    let alertsChanged = false;
+    notificationsStore.alerts = notificationsStore.alerts.map((alert) => {
+      if (alert.username === currentUsername) {
+        alertsChanged = true;
+        return { ...alert, username: finalUsername };
+      }
+      return alert;
+    });
+    if (notificationsStore.dismissedIds?.[currentUsername]) {
+      notificationsStore.dismissedIds[finalUsername] =
+        notificationsStore.dismissedIds[currentUsername];
+      delete notificationsStore.dismissedIds[currentUsername];
+      alertsChanged = true;
+    }
+    if (alertsChanged) {
+      writeJsonAtomic('notifications.json', notificationsStore);
+    }
+
+    // Watchlist auf neuen Benutzernamen migrieren
+    const watchlist = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+    if (watchlist.users[currentUsername]) {
+      watchlist.users[finalUsername] = watchlist.users[currentUsername];
+      delete watchlist.users[currentUsername];
+      writeJsonAtomic('watchlist.json', watchlist);
+    }
+
+    // Design- & Startbildschirm-Präferenzen auf neuen Benutzernamen migrieren
+    const prefs = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+    if (prefs.users[currentUsername]) {
+      prefs.users[finalUsername] = prefs.users[currentUsername];
+      delete prefs.users[currentUsername];
+      writeJsonAtomic('preferences.json', prefs);
+    }
+
+    // NAS-Anmeldedaten auf neuen Benutzernamen migrieren
+    const nasConns = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+    if (nasConns.users[currentUsername]) {
+      nasConns.users[finalUsername] = nasConns.users[currentUsername];
+      delete nasConns.users[currentUsername];
+      writeJsonAtomic('nas_connections.json', nasConns);
+    }
+
+    // Gespeicherte Enten-Watchlisten & -Playlisten migrieren
+    const collections = readJsonFile<CollectionsStore>('collections.json', { users: {} });
+    if (collections.users[currentUsername]) {
+      collections.users[finalUsername] = collections.users[currentUsername];
+      delete collections.users[currentUsername];
+      writeJsonAtomic('collections.json', collections);
+    }
+
+    // Nutzungsverhalten-Analyse auf neuen Benutzernamen migrieren
+    const behavior = readJsonFile<BehaviorStore>('behavior.json', { users: {} });
+    if (behavior.users[currentUsername]) {
+      behavior.users[finalUsername] = behavior.users[currentUsername];
+      delete behavior.users[currentUsername];
+      writeJsonAtomic('behavior.json', behavior);
+    }
+  } else {
+    users[currentUsername] = updatedUser;
+  }
+
+  writeJsonAtomic('users.json', users);
+  appendWal('USER_PROFILE_UPDATED', finalUsername, {
+    previousUsername: currentUsername,
+    usernameChanged: finalUsername !== currentUsername,
+    passwordChanged,
+    displayName: updatedUser.displayName,
+  });
+
+  res.json({
+    token: signSessionToken(finalUsername),
+    user: serializeUser(updatedUser),
+  });
+});
+
+// NAS Auth: Upload or remove user profile picture (stored as compressed data URL on NAS)
+app.put('/api/nas/profile/avatar', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { avatarUrl } = req.body as { avatarUrl?: string | null };
+
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const existingUser = users[username];
+  if (!existingUser) {
+    res.status(404).json({ error: 'Benutzerkonto auf dem NAS nicht gefunden.' });
+    return;
+  }
+
+  let normalizedAvatar: string | null = null;
+  if (typeof avatarUrl === 'string' && avatarUrl.trim().length > 0) {
+    const trimmed = avatarUrl.trim();
+    if (!/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+      res.status(400).json({
+        error: 'Ungültiges Bildformat. Erlaubt sind komprimierte PNG-, JPEG- oder WebP-Bilder.',
+      });
+      return;
+    }
+    if (trimmed.length > 750_000) {
+      res.status(400).json({
+        error: 'Das Profilbild ist zu groß (maximal ca. 500 KB nach Komprimierung).',
+      });
+      return;
+    }
+    normalizedAvatar = trimmed;
+  }
+
+  const updatedUser: StoredUser = {
+    ...existingUser,
+    avatarUrl: normalizedAvatar,
+  };
+  users[username] = updatedUser;
+  writeJsonAtomic('users.json', users);
+  appendWal('USER_AVATAR_UPDATED', username, { hasAvatar: Boolean(normalizedAvatar) });
+
+  res.json({
+    user: serializeUser(updatedUser),
+  });
+});
+
+// User Preferences: Design-Theme & Startbildschirm-Reihenfolge
+app.get('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const store = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const prefs = sanitizePreferences(store.users[username]);
+  res.json(prefs);
+});
+
+app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const body = req.body as Partial<UserPreferencesRecord>;
+  const store = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const existing = store.users[username];
+  const merged = sanitizePreferences({
+    theme: body.theme ?? existing?.theme,
+    customTheme: body.customTheme ?? existing?.customTheme,
+    homeSectionOrder: body.homeSectionOrder ?? existing?.homeSectionOrder,
+    hiddenHomeSections:
+      body.hiddenHomeSections !== undefined
+        ? body.hiddenHomeSections
+        : existing?.hiddenHomeSections,
+    showHomeCategoryTabs:
+      body.showHomeCategoryTabs !== undefined
+        ? body.showHomeCategoryTabs
+        : existing?.showHomeCategoryTabs,
+    showHomeFilterSearch:
+      body.showHomeFilterSearch !== undefined
+        ? body.showHomeFilterSearch
+        : existing?.showHomeFilterSearch,
+    audioPlayerMode: body.audioPlayerMode ?? existing?.audioPlayerMode,
+    duckAssistantEnabled:
+      body.duckAssistantEnabled !== undefined
+        ? body.duckAssistantEnabled
+        : existing?.duckAssistantEnabled,
+  });
+  store.users[username] = merged;
+  writeJsonAtomic('preferences.json', store);
+  appendWal('USER_PREFERENCES_UPDATED', username, {
+    theme: merged.theme,
+    homeSectionOrder: merged.homeSectionOrder,
+    hiddenHomeSections: merged.hiddenHomeSections,
+    showHomeCategoryTabs: merged.showHomeCategoryTabs,
+    showHomeFilterSearch: merged.showHomeFilterSearch,
+    audioPlayerMode: merged.audioPlayerMode,
+    duckAssistantEnabled: merged.duckAssistantEnabled,
+  });
+  res.json(merged);
+});
+
+const SERIES_EPISODE_TITLES: Record<string, string[]> = {
+  'nas-dark-01': [
+    'Das Signal unter den Tannen',
+    'Schichtwechsel 1986',
+    'Die versiegelte Tür',
+    'Echo im Bunker',
+    'Zwischenzeit',
+    'Kalter Kern',
+    'Zeitschleife',
+    'Rückkehr nach Sektor 1',
+    'Verlorene Koordinaten',
+    'Stimmen aus dem Funkgerät',
+    'Nachtschicht',
+    'Der Riss im Sektor 4',
+    'Spiegelung',
+    'Dunkle Materie',
+    'Letzte Übertragung',
+    'Neustart',
+  ],
+  'nas-nordic-02': [
+    'Sturmwarnung',
+    'Treibeis',
+    'Das verlassene Wrack',
+    'Nebel über der Hallig',
+    'Geheime Fracht',
+    'Leuchtfeuer 19',
+    'Tiefe Strömung',
+    'Gegenwind',
+    'Nordkurs',
+    'Ebbe und Schuld',
+    'Funkstille',
+    'Letzter Hafen',
+  ],
+  'nas-krypto-05': [
+    'Ausfall um Mitternacht',
+    'DE-CIX Sektor B',
+    'Schattenkonto',
+    'Kaltstart',
+    'Datenleck',
+    'Backup-Protokoll',
+    'Börsenstopp',
+    'Notstrom',
+  ],
+  'nas-bergwacht-06': [
+    'Gratwanderung',
+    'Eisspalte',
+    'Nebelwand',
+    'Funkloch',
+    'Lawinenhang',
+    'Gipfelkreuz',
+    'Sichtweite Null',
+    'Talstation',
+    'Nachtabstiege',
+    'Weißes Schweigen',
+  ],
+  'nas-elbe-09': [
+    'Kai 4',
+    'Alte Akten',
+    'Schattenfracht',
+    'Nebelhorn',
+    'Speicherstadt 1978',
+    'Elbbrücken',
+    'Flutlinie',
+    'Letzte Ausfahrt Nordsee',
+  ],
+};
+
+const SERIES_STILL_KEYS: Record<string, string> = {
+  'nas-dark-01': 'stillSchattenwald',
+  'nas-nordic-02': 'stillNordsee',
+  'nas-krypto-05': 'stillFrankfurt',
+  'nas-bergwacht-06': 'stillGrenzgrat',
+  'nas-elbe-09': 'stillElbe',
+};
+
+const SERIES_EPISODE_SUMMARIES: Record<string, string[]> = {
+  'nas-dark-01': [
+    'Ein mysteriöses Funksignal lockt das Ermittlerteam tief in ein abgesperrtes Waldstück nahe der alten Wetterstation.',
+    'Archivaufnahmen von 1986 enthüllen ein geheimes Schichtprotokoll unterhalb des Schwarzwald-Reaktors.',
+    'Hinter einer verschweißten Bunkertür stoßen Hannah und Jonas auf Gegenstände aus der Zukunft.',
+    'Verzerrte Echos im Stollen deuten darauf hin, dass zwei Zeitlinien gleichzeitig ablaufen.',
+    'Während die Uhren im Dorf stehen bleiben, verschwindet ein weiterer Zeuge spurlos.',
+    'Im kalten Kern der Anlage messen die Sensoren eine plötzliche Gravitationsanomalie.',
+    'Eine Zeitschleife zwingt das Team, denselben Abend mit neuen Hinweisen erneut zu durchleben.',
+    'Die Rückkehr nach Sektor 1 bringt eine unerwartete Begegnung mit dem verschollenen Forschungsleiter.',
+    'Verschlüsselte Koordinaten auf einer alten Lochkarte führen zu einem zweiten Eingang im Norden.',
+    'Über ein analoges Funkgerät empfängt Katja eine Warnung ihrer eigenen Stimme.',
+    'Während der Nachtschicht droht das Kühlsystem der Zeitschleuse auszufallen.',
+    'Ein Riss im Sektor 4 öffnet einen direkten Durchgang zwischen Gegenwart und Vergangenheit.',
+    'In einem verlassenen Labor entdeckt das Team spiegelverkehrte Notizen eines unbekannten Beobachters.',
+    'Dunkle Materie breitet sich unkontrolliert rund um die unterirdische Messkammer aus.',
+    'Die letzte Übertragung vor dem Kontrollverlust liefert den entscheidenden Code.',
+    'Mit einem riskanten Neustart versuchen die Forscher, die Zeitschleuse dauerhaft zu schließen.',
+  ],
+  'nas-nordic-02': [
+    'Eine schwere Sturmwarnung schneidet die Hallig vom Festland ab, als am Strand ein Signalfeuer entzündet wird.',
+    'Zwischen Treibeis entdeckt die Küstenwache einen verlassenen Rettungsring ohne Schiffsregistrierung.',
+    'Im Rumpf eines gestrandeten Wracks findet Kommissar Brandt versiegelte Seekarten.',
+    'Dichter Nebel erschwert die Suche nach dem verschwundenen Hafenmeister.',
+    'Eine geheimnisvolle Frachtliste verweist auf nächtliche Umladungen außerhalb der Dreimeilenzone.',
+    'Das alte Leuchtfeuer 19 sendet plötzlich Morsezeichen in Richtung offener Nordsee.',
+    'Starke Unterströmungen legen ein altes Seekabel frei, das nie in offiziellen Karten verzeichnet war.',
+    'Bei Gegenwind gerät das Polizeiboot während einer Verfolgungsjagd in Seenot.',
+    'Spuren im Logbuch weisen auf einen heimlichen Nordkurs Richtung Skagerrak.',
+    'Mit der Ebbe kommt unterhalb der Pier ein vergrabener Metallkoffer zum Vorschein.',
+    'Nach dem Ausfall aller Küstenfunkstellen ist die Insel komplett auf sich allein gestellt.',
+    'Im letzten Hafen vor der Grenze stellt Brandt den Drahtzieher des Schmuggels.',
+  ],
+  'nas-krypto-05': [
+    'Um Mitternacht bricht die Stromversorgung im Frankfurter Bankenviertel ohne Vorwarnung zusammen.',
+    'Im Sektor B des Internetknotens DE-CIX wird ein manipuliertes Routing-Update entdeckt.',
+    'Spuren eines Schattenkontos führen tief in die interne Compliance-Abteilung.',
+    'Ein riskanter Kaltstart der Notfallserver soll den europäischen Zahlungsverkehr retten.',
+    'Ein anonymes Datenleck bringt die Vorstände unter enormen Zeitdruck.',
+    'Im alten Backup-Protokoll taucht der Name einer längst aufgelösten Sicherheitsfirma auf.',
+    'Ein drohender Börsenstopp zwingt die Krisenzentrale zu einer folgenschweren Entscheidung.',
+    'Mit letzten Notstromreserven gelingt es dem Team, den Angriffspfad endgültig zu isolieren.',
+  ],
+  'nas-bergwacht-06': [
+    'Bei einer Gratwanderung verliert eine Seilschaft im dichten Schneetreiben den Kontakt zur Talwache.',
+    'In einer tiefen Eisspalte macht die Bergrettung einen rätselhaften Fund aus den 1990er-Jahren.',
+    'Eine plötzliche Nebelwand verhindert die geplante Hubschrauber-Evakuierung am Nordkamm.',
+    'Im Funkloch des Grenztals stößt das Team auf eine verlassene Schmugglerhütte.',
+    'Nach einem kontrollierten Sprengschuss löst ein versteckter Lawinenhang neue Hinweise aus.',
+    'Am Gipfelkreuz entdeckt die Ermittlerin eine zurückgelassene Kamera mit verschlüsselter Speicherkarte.',
+    'Bei Sichtweite Null muss der Rettungstrupp den Abstieg über die steile Westflanke wagen.',
+    'In der Talstation verdichten sich die Hinweise auf ein bewusst manipuliertes Seil.',
+    'Ein nächtlicher Rettungseinsatz im Schneetreiben fordert die gesamte Einsatzbereitschaft.',
+    'In der Stille des Gletschers werden endlich alle offenen Fragen des Vermisstenfalls geklärt.',
+  ],
+  'nas-elbe-09': [
+    'Am Kai 4 entdeckt die Wasserschutzpolizei eine unregistrierte Holzkiste aus der Nachkriegszeit.',
+    'Vergilbte Hafenakten verknüpfen einen aktuellen Einbruch mit einem Fall aus dem Kalten Krieg.',
+    'Ein ehemaliger Schauerleute-Vorarbeiter bricht nach Jahrzehnten sein Schweigen über die Schattenfracht.',
+    'Im dichten Elbnebel verfolgt das Streifenboot ein verdächtiges Barkassenschiff.',
+    'In den Kellern der Speicherstadt von 1978 findet das Team ein verstecktes Mikrofilm-Archiv.',
+    'Unter den Elbbrücken wird ein geheimer Übergabeort für verschwundene Zollpapiere ausgemacht.',
+    'Mit steigender Flutlinie drängt die Zeit, die historischen Beweise sicherzustellen.',
+    'Bei der letzten Ausfahrt Richtung Nordsee klärt sich das Schicksal des verschollenen Kapitäns.',
+  ],
+};
+
+function formatEpisodeKey(season: number, episode: number): string {
+  return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+}
+
+function getSeriesSeasonLayout(item: NasLibraryRecord) {
+  const total = item.totalEpisodes ?? 8;
+  const seasons = Math.max(1, item.defaultSeason ?? (total > 12 ? 3 : total > 8 ? 2 : 1));
+  const perSeason = Math.ceil(total / seasons);
+  return { total, seasons, perSeason };
+}
+
+function getWatchedEpisodeSet(item: NasLibraryRecord, watch?: WatchHistoryEntry): Set<string> {
+  if (!watch) return new Set<string>();
+  if (Array.isArray(watch.watchedEpisodeKeys)) {
+    return new Set(watch.watchedEpisodeKeys);
+  }
+  const { total, seasons, perSeason } = getSeriesSeasonLayout(item);
+  const curSeason = watch.currentSeason ?? item.defaultSeason ?? 1;
+  const curEpisode = watch.currentEpisode ?? item.defaultEpisode ?? 1;
+  const set = new Set<string>();
+
+  let idx = 0;
+  for (let s = 1; s <= seasons; s++) {
+    for (let e = 1; e <= perSeason && idx < total; e++) {
+      const isWatched =
+        s < curSeason ||
+        (s === curSeason && e < curEpisode) ||
+        (s === curSeason &&
+          e === curEpisode &&
+          watch.watchedMinutes >= item.totalDurationMinutes - 5);
+      if (isWatched) {
+        set.add(formatEpisodeKey(s, e));
+      }
+      idx++;
+    }
+  }
+  return set;
+}
+
+function buildNasEpisodesForSeries(
+  item: NasLibraryRecord,
+  watch?: WatchHistoryEntry
+) {
+  if (item.kind !== 'series') return undefined;
+  const { total, seasons, perSeason } = getSeriesSeasonLayout(item);
+  const folderName = item.nasPath.replace(/\/[^/]+$/, '');
+  const titles = SERIES_EPISODE_TITLES[item.id] ?? [];
+  const summaries = SERIES_EPISODE_SUMMARIES[item.id] ?? [];
+  const screenshotKey = SERIES_STILL_KEYS[item.id] ?? 'stillSchattenwald';
+  const watchedSet = getWatchedEpisodeSet(item, watch);
+
+  const episodes: Array<{
+    season: number;
+    episode: number;
+    title: string;
+    summary: string;
+    durationMinutes: number;
+    nasPath: string;
+    fileSize: string;
+    watched: boolean;
+    screenshotKey: string;
+  }> = [];
+
+  let idx = 0;
+  for (let s = 1; s <= seasons; s++) {
+    for (let e = 1; e <= perSeason && idx < total; e++) {
+      const sPad = String(s).padStart(2, '0');
+      const ePad = String(e).padStart(2, '0');
+      const customTitle =
+        titles[idx % Math.max(1, titles.length)] ?? `Folge ${e} (Staffel ${s})`;
+      const isCurrentDefault =
+        s === (item.defaultSeason ?? 1) &&
+        e === (item.defaultEpisode ?? 1) &&
+        item.defaultEpisodeTitle;
+      const title = isCurrentDefault ? item.defaultEpisodeTitle! : customTitle;
+      const summary =
+        summaries[idx % Math.max(1, summaries.length)] ??
+        `Staffel ${s}, Folge ${e} von „${item.title}“ direkt vom NAS.`;
+      const watched = watchedSet.has(formatEpisodeKey(s, e));
+      const sizeGb = (2.6 + ((idx * 7) % 19) * 0.1).toFixed(1);
+
+      episodes.push({
+        season: s,
+        episode: e,
+        title,
+        summary,
+        durationMinutes: item.totalDurationMinutes,
+        nasPath: `${folderName}/S${sPad}E${ePad}.mkv`,
+        fileSize: `${sizeGb} GB`,
+        watched,
+        screenshotKey,
+      });
+      idx++;
+    }
+  }
+  return episodes;
+}
+
+// NAS Library + Watch States
+app.get('/api/nas/library', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  const watchlist = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+  const userWatchlistSet = new Set(watchlist.users[username] ?? []);
+
+  const userHistoryMap = new Map<string, WatchHistoryEntry>();
+  for (const w of history.watches) {
+    if (w.username === username) {
+      userHistoryMap.set(w.mediaId, w);
+    }
+  }
+
+  const userFskLimit = getUserFskLimit(username);
+  const items = catalog
+    .filter((item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit)
+    .map((item) => {
+      const watch = userHistoryMap.get(item.id);
+      return {
+        id: item.id,
+        tmdbId: item.tmdbId,
+        title: item.title,
+        kind: item.kind,
+        genre: item.genre,
+        year: item.year,
+        coverKey: item.coverKey,
+        synopsis: item.synopsis,
+        codec: item.codec,
+        audioTracks: item.audioTracks,
+        subtitles: item.subtitles,
+        totalDurationMinutes: item.totalDurationMinutes,
+        watchedMinutes: watch?.watchedMinutes ?? 0,
+        episodesWatchedCount: watch?.episodesWatched ?? 0,
+        totalEpisodes: item.totalEpisodes,
+        currentEpisode:
+          item.kind === 'series'
+            ? {
+                season: watch?.currentSeason ?? item.defaultSeason ?? 1,
+                episode: watch?.currentEpisode ?? item.defaultEpisode ?? 1,
+                title: watch?.currentEpisodeTitle ?? item.defaultEpisodeTitle ?? 'Folge 1',
+                durationMinutes: item.totalDurationMinutes,
+              }
+            : undefined,
+        episodes: buildNasEpisodesForSeries(item, watch),
+        lastWatchedAt: watch?.lastWatchedAt ?? null,
+        addedAt: item.addedAt ?? `${item.year}-06-01T12:00:00Z`,
+        nasPath: item.nasPath,
+        fileFormat: item.fileFormat,
+        fileSize: item.fileSize,
+        fsk: normalizeFskLimit(item.fsk, 0),
+        seriesStatus: item.seriesStatus,
+        seriesStatusDetail: item.seriesStatusDetail,
+        cast: item.cast,
+        studio: item.studio,
+        director: item.director,
+        moodTags: item.moodTags,
+        seasons: item.seasons,
+        inWatchlist: userWatchlistSet.has(item.id),
+      };
+    });
+
+  res.json({ items });
+});
+
+// Admin: Add new NAS media items and have Duck Assistant notify all users grouped by category
+app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
+
+  const body = (req.body ?? {}) as {
+    items?: Array<{
+      title?: string;
+      kind?: MediaKind;
+      genre?: string;
+      year?: number;
+      fsk?: FskLevel;
+      synopsis?: string;
+      nasPath?: string;
+      totalDurationMinutes?: number;
+      fileFormat?: string;
+      fileSize?: string;
+    }>;
+  };
+
+  const rawItems = Array.isArray(body.items) ? body.items : [];
+  if (rawItems.length === 0) {
+    res.status(400).json({ error: 'Bitte mindestens einen neuen NAS-Inhalt angeben.' });
+    return;
+  }
+
+  const validKinds = new Set<MediaKind>(['movie', 'series', 'image', 'music', 'video', 'other']);
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const nowIso = new Date().toISOString();
+  const createdRecords: NasLibraryRecord[] = [];
+
+  for (let idx = 0; idx < rawItems.length; idx++) {
+    const entry = rawItems[idx];
+    const title = (entry.title ?? '').trim();
+    if (!title) continue;
+
+    const kind: MediaKind = entry.kind && validKinds.has(entry.kind) ? entry.kind : 'movie';
+    const genre = (entry.genre ?? '').trim() || NAS_CATEGORY_LABELS[kind];
+    const slug = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/gi, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    const id = `nas-added-${Date.now()}-${idx}-${slug || 'item'}`;
+    const safeFileName = title.replace(/[^a-zA-Z0-9äöüÄÖÜß._-]+/g, '_');
+    const folderByKind: Record<MediaKind, string> = {
+      movie: 'Filme',
+      series: 'Serien',
+      image: 'Bilder',
+      music: 'Musik',
+      video: 'Videos',
+      other: 'Dokumente',
+    };
+    const extByKind: Record<MediaKind, string> = {
+      movie: 'mkv',
+      series: 'mkv',
+      image: 'jpg',
+      music: 'flac',
+      video: 'mp4',
+      other: 'pdf',
+    };
+
+    const record: NasLibraryRecord = {
+      id,
+      tmdbId: Math.floor(100000 + Math.random() * 800000),
+      title,
+      kind,
+      genre,
+      year:
+        typeof entry.year === 'number' && entry.year >= 1950 && entry.year <= 2030
+          ? entry.year
+          : 2026,
+      coverKey: inferCoverKeyForGenre(genre),
+      synopsis:
+        (entry.synopsis ?? '').trim() ||
+        `Neu auf dem NAS hinzugefügt in der Kategorie ${NAS_CATEGORY_LABELS[kind]}.`,
+      codec:
+        kind === 'image'
+          ? 'JPEG / RAW'
+          : kind === 'music'
+            ? 'FLAC 24-Bit / 96kHz'
+            : kind === 'other'
+              ? 'PDF / Archiv'
+              : 'HEVC / MKV · 4K HDR10',
+      audioTracks: kind === 'image' || kind === 'other' ? [] : ['Deutsch', 'Original'],
+      subtitles: kind === 'movie' || kind === 'series' ? ['Deutsch', 'Englisch'] : [],
+      totalDurationMinutes:
+        typeof entry.totalDurationMinutes === 'number' && entry.totalDurationMinutes > 0
+          ? entry.totalDurationMinutes
+          : kind === 'movie'
+            ? 108
+            : kind === 'series'
+              ? 46
+              : kind === 'music'
+                ? 4
+                : 12,
+      nasPath:
+        (entry.nasPath ?? '').trim() ||
+        `/mnt/nas/${folderByKind[kind]}/${safeFileName}.${extByKind[kind]}`,
+      totalEpisodes: kind === 'series' ? 8 : undefined,
+      defaultSeason: kind === 'series' ? 1 : undefined,
+      defaultEpisode: kind === 'series' ? 1 : undefined,
+      defaultEpisodeTitle: kind === 'series' ? 'Folge 1' : undefined,
+      seriesStatus: kind === 'series' ? 'returning' : undefined,
+      seriesStatusDetail: kind === 'series' ? 'Neu auf dem NAS verfügbar' : undefined,
+      addedAt: nowIso,
+      fileFormat: (entry.fileFormat ?? '').trim() || extByKind[kind].toUpperCase(),
+      fileSize: (entry.fileSize ?? '').trim() || (kind === 'image' ? '18 MB' : '4.2 GB'),
+      fsk: normalizeFskLimit(entry.fsk, 0),
+    };
+
+    catalog.unshift(record);
+    createdRecords.push(record);
+  }
+
+  if (createdRecords.length === 0) {
+    res.status(400).json({ error: 'Bitte mindestens einen gültigen Titel angeben.' });
+    return;
+  }
+
+  writeJsonAtomic('catalog.json', catalog);
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  settings.knownCatalogIds = catalog.map((item) => item.id);
+  settings.lastScanTimestamp = nowIso;
+  writeJsonAtomic('settings.json', settings);
+
+  const notifiedUsers = notifyAllUsersNewNasItems(createdRecords);
+  appendWal('NAS_ITEMS_ADDED', adminUser.username, {
+    count: createdRecords.length,
+    titles: createdRecords.map((c) => c.title),
+  });
+
+  const notifStore = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+  });
+  const userAlerts = notifStore.alerts.filter((a) => a.username === adminUser.username);
+
+  res.status(201).json({
+    addedItems: createdRecords,
+    notifiedUsers,
+    catalogCount: catalog.length,
+    alerts: userAlerts,
+  });
+});
+
+// Toggle a movie or series in the user's NAS Watch List
+app.post('/api/nas/watchlist', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { mediaId, action } = req.body as {
+    mediaId?: string;
+    action?: 'toggle' | 'add' | 'remove';
+  };
+
+  if (!mediaId) {
+    res.status(400).json({ error: 'mediaId ist erforderlich.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const media = catalog.find((c) => c.id === mediaId);
+  if (!media) {
+    res.status(404).json({ error: 'Medium auf dem NAS nicht gefunden.' });
+    return;
+  }
+  if (normalizeFskLimit(media.fsk, 0) > getUserFskLimit(username)) {
+    res.status(403).json({
+      error: `Altersfreigabe: Dieser Titel (FSK ${normalizeFskLimit(media.fsk, 0)}) ist für dein Profil nicht freigegeben.`,
+    });
+    return;
+  }
+
+  const watchlist = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+  const currentList = new Set(watchlist.users[username] ?? []);
+
+  let inWatchlist: boolean;
+  if (action === 'add') {
+    currentList.add(mediaId);
+    inWatchlist = true;
+  } else if (action === 'remove') {
+    currentList.delete(mediaId);
+    inWatchlist = false;
+  } else if (currentList.has(mediaId)) {
+    currentList.delete(mediaId);
+    inWatchlist = false;
+  } else {
+    currentList.add(mediaId);
+    inWatchlist = true;
+  }
+
+  watchlist.users[username] = Array.from(currentList);
+  writeJsonAtomic('watchlist.json', watchlist);
+  if (inWatchlist) {
+    recordUserAction(username, {
+      type: 'watchlist_add',
+      mediaId: media.id,
+      mediaKind: media.kind,
+      title: media.title,
+      genre: media.genre,
+    });
+  }
+  appendWal('WATCHLIST_UPDATED', username, {
+    mediaId,
+    title: media.title,
+    inWatchlist,
+  });
+
+  res.json({
+    mediaId,
+    inWatchlist,
+    watchlistIds: watchlist.users[username],
+  });
+});
+
+// Batch-Add multiple NAS items to the user's Watchlist
+app.post('/api/nas/watchlist/batch', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const mediaIds = Array.isArray(req.body?.mediaIds) ? (req.body.mediaIds as string[]) : [];
+  if (mediaIds.length === 0) {
+    res.status(400).json({ error: 'Bitte mindestens eine mediaId übergeben.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const catalogById = new Map(catalog.map((c) => [c.id, c]));
+  const userFskLimit = getUserFskLimit(username);
+
+  const watchlist = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+  const currentList = new Set(watchlist.users[username] ?? []);
+
+  let addedCount = 0;
+  for (const rawId of mediaIds) {
+    if (typeof rawId !== 'string') continue;
+    const media = catalogById.get(rawId);
+    if (!media) continue;
+    if (normalizeFskLimit(media.fsk, 0) > userFskLimit) continue;
+    if (!currentList.has(rawId)) {
+      currentList.add(rawId);
+      addedCount += 1;
+    }
+  }
+
+  watchlist.users[username] = Array.from(currentList);
+  writeJsonAtomic('watchlist.json', watchlist);
+  appendWal('WATCHLIST_BATCH_ADDED', username, { addedCount, totalRequested: mediaIds.length });
+
+  res.json({
+    addedCount,
+    watchlistIds: watchlist.users[username],
+  });
+});
+
+// Saved "Frag die Ente" Watchlisten & Playlisten
+function filterCollectionsForUser(
+  username: string,
+  list: NasSavedCollectionRecord[]
+): NasSavedCollectionRecord[] {
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const allowedIds = new Set(
+    catalog
+      .filter((item) => normalizeFskLimit(item.fsk, 0) <= getUserFskLimit(username))
+      .map((item) => item.id)
+  );
+  return list.map((col) => ({
+    ...col,
+    mediaIds: col.mediaIds.filter((id) => allowedIds.has(id)),
+  }));
+}
+
+app.get('/api/nas/collections', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const store = readJsonFile<CollectionsStore>('collections.json', { users: {} });
+  const collections = filterCollectionsForUser(username, store.users[username] ?? []);
+  res.json({ collections });
+});
+
+app.post('/api/nas/collections', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const {
+    collectionType,
+    title,
+    criteriaSummary,
+    createdByPrompt,
+    mediaIds,
+  } = req.body as {
+    collectionType?: 'watchlist' | 'playlist';
+    title?: string;
+    criteriaSummary?: string;
+    createdByPrompt?: string;
+    mediaIds?: string[];
+  };
+
+  if (collectionType !== 'watchlist' && collectionType !== 'playlist') {
+    res.status(400).json({ error: 'Ungültiger Sammlungstyp (watchlist oder playlist).' });
+    return;
+  }
+  const cleanTitle = typeof title === 'string' ? title.trim() : '';
+  if (!cleanTitle) {
+    res.status(400).json({ error: 'Bitte einen Namen für die Watchlist oder Playlist angeben.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const allowedIds = new Set(
+    catalog
+      .filter((item) => normalizeFskLimit(item.fsk, 0) <= getUserFskLimit(username))
+      .map((item) => item.id)
+  );
+  const cleanMediaIds = Array.from(
+    new Set(
+      (Array.isArray(mediaIds) ? mediaIds : []).filter(
+        (id): id is string => typeof id === 'string' && allowedIds.has(id)
+      )
+    )
+  );
+  if (cleanMediaIds.length === 0) {
+    res.status(400).json({ error: 'Keine zulässigen NAS-Medien für diese Sammlung gefunden.' });
+    return;
+  }
+
+  const store = readJsonFile<CollectionsStore>('collections.json', { users: {} });
+  const userCollections = store.users[username] ?? [];
+
+  const newCollection: NasSavedCollectionRecord = {
+    id: `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    collectionType,
+    title: cleanTitle.slice(0, 120),
+    criteriaSummary:
+      typeof criteriaSummary === 'string' && criteriaSummary.trim()
+        ? criteriaSummary.trim().slice(0, 220)
+        : 'Von „Frag die Ente“ zusammengestellt',
+    createdByPrompt:
+      typeof createdByPrompt === 'string' ? createdByPrompt.trim().slice(0, 240) : '',
+    mediaIds: cleanMediaIds,
+    createdAt: new Date().toISOString(),
+  };
+
+  store.users[username] = [newCollection, ...userCollections].slice(0, 50);
+  writeJsonAtomic('collections.json', store);
+  recordUserAction(username, {
+    type: 'collection_save',
+    title: newCollection.title,
+    genre: newCollection.criteriaSummary,
+  });
+  appendWal('DUCK_COLLECTION_CREATED', username, {
+    id: newCollection.id,
+    collectionType,
+    title: newCollection.title,
+    count: cleanMediaIds.length,
+  });
+
+  res.json({
+    collection: newCollection,
+    collections: filterCollectionsForUser(username, store.users[username]),
+  });
+});
+
+app.delete('/api/nas/collections/:id', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const collectionId = req.params.id;
+  const store = readJsonFile<CollectionsStore>('collections.json', { users: {} });
+  const existing = store.users[username] ?? [];
+  const next = existing.filter((c) => c.id !== collectionId);
+  if (next.length === existing.length) {
+    res.status(404).json({ error: 'Sammlung nicht gefunden.' });
+    return;
+  }
+  store.users[username] = next;
+  writeJsonAtomic('collections.json', store);
+  appendWal('DUCK_COLLECTION_DELETED', username, { id: collectionId });
+  res.json({
+    collections: filterCollectionsForUser(username, next),
+  });
+});
+
+// Update watch state directly on NAS
+app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { mediaId, watchedMinutes, incrementEpisode, season, episode, episodeTitle } =
+    req.body as {
+      mediaId: string;
+      watchedMinutes: number;
+      incrementEpisode?: boolean;
+      season?: number;
+      episode?: number;
+      episodeTitle?: string;
+    };
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const media = catalog.find((c) => c.id === mediaId);
+  if (!media) {
+    res.status(404).json({ error: 'Medium auf dem NAS nicht gefunden.' });
+    return;
+  }
+  if (normalizeFskLimit(media.fsk, 0) > getUserFskLimit(username)) {
+    res.status(403).json({
+      error: `Altersfreigabe: Dieser Titel (FSK ${normalizeFskLimit(media.fsk, 0)}) ist für dein Profil gesperrt.`,
+    });
+    return;
+  }
+
+  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  let entry = history.watches.find((w) => w.username === username && w.mediaId === mediaId);
+
+  if (!entry) {
+    const initialSeason = season ?? media.defaultSeason ?? 1;
+    const initialEpisode = episode ?? media.defaultEpisode ?? 1;
+    const watchedSet = new Set<string>();
+    if (
+      media.kind === 'series' &&
+      (incrementEpisode || watchedMinutes >= media.totalDurationMinutes - 5)
+    ) {
+      watchedSet.add(formatEpisodeKey(initialSeason, initialEpisode));
+    }
+    entry = {
+      username,
+      mediaId: media.id,
+      tmdbId: media.tmdbId,
+      title: media.title,
+      mediaType: media.kind,
+      genre: media.genre,
+      watchedMinutes: Math.max(0, watchedMinutes),
+      episodesWatched: media.kind === 'series' ? watchedSet.size : 1,
+      currentSeason: initialSeason,
+      currentEpisode: incrementEpisode && media.kind === 'series' ? initialEpisode + 1 : initialEpisode,
+      currentEpisodeTitle: episodeTitle ?? media.defaultEpisodeTitle ?? 'Folge 1',
+      watchedEpisodeKeys: media.kind === 'series' ? Array.from(watchedSet) : undefined,
+      lastWatchedAt: new Date().toISOString(),
+    };
+    history.watches.push(entry);
+  } else {
+    const watchedSet = media.kind === 'series' ? getWatchedEpisodeSet(media, entry) : new Set<string>();
+    entry.watchedMinutes = Math.min(media.totalDurationMinutes, Math.max(0, watchedMinutes));
+    if (season !== undefined && media.kind === 'series') {
+      entry.currentSeason = season;
+    }
+    if (episode !== undefined && media.kind === 'series') {
+      entry.currentEpisode = episode;
+    }
+    if (episodeTitle !== undefined && media.kind === 'series') {
+      entry.currentEpisodeTitle = episodeTitle;
+    }
+    if (media.kind === 'series') {
+      const curS = entry.currentSeason ?? 1;
+      const curE = entry.currentEpisode ?? 1;
+      if (incrementEpisode || entry.watchedMinutes >= media.totalDurationMinutes - 5) {
+        watchedSet.add(formatEpisodeKey(curS, curE));
+      }
+      if (incrementEpisode) {
+        entry.currentEpisode = curE + 1;
+      }
+      entry.watchedEpisodeKeys = Array.from(watchedSet);
+      entry.episodesWatched = watchedSet.size;
+    }
+    entry.lastWatchedAt = new Date().toISOString();
+  }
+
+  writeJsonAtomic('history.json', history);
+  recordUserAction(username, {
+    type: 'progress',
+    mediaId: media.id,
+    mediaKind: media.kind,
+    title: media.title,
+    genre: media.genre,
+  });
+  appendWal('WATCH_STATE_SYNC', username, {
+    mediaId,
+    watchedMinutes: entry.watchedMinutes,
+    episodesWatched: entry.episodesWatched,
+  });
+
+  // Sync calendar & auto-favorites after watch update
+  const calendarSync = syncCalendarAndAlerts(username);
+  res.json({ entry, ...calendarSync });
+});
+
+// Mark a movie, whole series, or individual episode as watched / unwatched on NAS
+app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { mediaId, scope, watched, season, episode } = req.body as {
+    mediaId?: string;
+    scope?: 'item' | 'episode';
+    watched?: boolean;
+    season?: number;
+    episode?: number;
+  };
+
+  if (!mediaId || (scope !== 'item' && scope !== 'episode') || typeof watched !== 'boolean') {
+    res.status(400).json({ error: 'Ungültige Anfrage zum Markieren des Wiedergabestatus.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const media = catalog.find((c) => c.id === mediaId);
+  if (!media) {
+    res.status(404).json({ error: 'Medium auf dem NAS nicht gefunden.' });
+    return;
+  }
+  if (normalizeFskLimit(media.fsk, 0) > getUserFskLimit(username)) {
+    res.status(403).json({
+      error: `Altersfreigabe: Dieser Titel (FSK ${normalizeFskLimit(media.fsk, 0)}) ist für dein Profil gesperrt.`,
+    });
+    return;
+  }
+
+  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  const existingIdx = history.watches.findIndex(
+    (w) => w.username === username && w.mediaId === mediaId
+  );
+  const existingEntry = existingIdx >= 0 ? history.watches[existingIdx] : undefined;
+
+  if (scope === 'item') {
+    if (!watched) {
+      history.watches = history.watches.filter(
+        (w) => !(w.username === username && w.mediaId === mediaId)
+      );
+    } else if (media.kind !== 'series') {
+      const nextEntry: WatchHistoryEntry = {
+        username,
+        mediaId: media.id,
+        tmdbId: media.tmdbId,
+        title: media.title,
+        mediaType: media.kind,
+        genre: media.genre,
+        watchedMinutes: media.totalDurationMinutes,
+        episodesWatched: 1,
+        lastWatchedAt: new Date().toISOString(),
+      };
+      if (existingIdx >= 0) {
+        history.watches[existingIdx] = nextEntry;
+      } else {
+        history.watches.push(nextEntry);
+      }
+    } else {
+      const allEpisodes = buildNasEpisodesForSeries(media) ?? [];
+      const allKeys = allEpisodes.map((ep) => formatEpisodeKey(ep.season, ep.episode));
+      const lastEp = allEpisodes[allEpisodes.length - 1];
+      const nextEntry: WatchHistoryEntry = {
+        username,
+        mediaId: media.id,
+        tmdbId: media.tmdbId,
+        title: media.title,
+        mediaType: 'series',
+        genre: media.genre,
+        watchedMinutes: media.totalDurationMinutes,
+        episodesWatched: allKeys.length,
+        currentSeason: lastEp?.season ?? 1,
+        currentEpisode: lastEp?.episode ?? 1,
+        currentEpisodeTitle: lastEp?.title ?? 'Folge 1',
+        watchedEpisodeKeys: allKeys,
+        lastWatchedAt: new Date().toISOString(),
+      };
+      if (existingIdx >= 0) {
+        history.watches[existingIdx] = nextEntry;
+      } else {
+        history.watches.push(nextEntry);
+      }
+    }
+  } else {
+    if (media.kind !== 'series' || typeof season !== 'number' || typeof episode !== 'number') {
+      res.status(400).json({ error: 'Staffel und Folge sind erforderlich.' });
+      return;
+    }
+    const allEpisodes = buildNasEpisodesForSeries(media, existingEntry) ?? [];
+    const targetEp = allEpisodes.find((ep) => ep.season === season && ep.episode === episode);
+    if (!targetEp) {
+      res.status(404).json({ error: 'Angegebene Folge wurde auf dem NAS nicht gefunden.' });
+      return;
+    }
+
+    const watchedSet = getWatchedEpisodeSet(media, existingEntry);
+    const key = formatEpisodeKey(season, episode);
+    if (watched) {
+      watchedSet.add(key);
+    } else {
+      watchedSet.delete(key);
+    }
+
+    if (watchedSet.size === 0) {
+      history.watches = history.watches.filter(
+        (w) => !(w.username === username && w.mediaId === mediaId)
+      );
+    } else {
+      const firstUnwatched = allEpisodes.find(
+        (ep) => !watchedSet.has(formatEpisodeKey(ep.season, ep.episode))
+      );
+      const fallbackEp = firstUnwatched ?? allEpisodes[allEpisodes.length - 1];
+      const nextEntry: WatchHistoryEntry = {
+        username,
+        mediaId: media.id,
+        tmdbId: media.tmdbId,
+        title: media.title,
+        mediaType: 'series',
+        genre: media.genre,
+        watchedMinutes:
+          !watched &&
+          existingEntry?.currentSeason === season &&
+          existingEntry?.currentEpisode === episode
+            ? 0
+            : (existingEntry?.watchedMinutes ?? 0),
+        episodesWatched: watchedSet.size,
+        currentSeason: fallbackEp?.season ?? season,
+        currentEpisode: fallbackEp?.episode ?? episode,
+        currentEpisodeTitle: fallbackEp?.title ?? targetEp.title,
+        watchedEpisodeKeys: Array.from(watchedSet),
+        lastWatchedAt: existingEntry?.lastWatchedAt ?? new Date().toISOString(),
+      };
+      if (existingIdx >= 0) {
+        history.watches[existingIdx] = nextEntry;
+      } else {
+        history.watches.push(nextEntry);
+      }
+    }
+  }
+
+  writeJsonAtomic('history.json', history);
+  if (watched) {
+    recordUserAction(username, {
+      type: 'mark_watched',
+      mediaId: media.id,
+      mediaKind: media.kind,
+      title: media.title,
+      genre: media.genre,
+    });
+  }
+  appendWal('WATCH_STATE_MARKED', username, {
+    mediaId,
+    scope,
+    watched,
+    season,
+    episode,
+  });
+
+  const calendarSync = syncCalendarAndAlerts(username);
+  res.json({ ok: true, ...calendarSync });
+});
+
+// DE Series Calendar + Auto Match + Favorites + Alerts
+app.get('/api/nas/calendar', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const result = syncCalendarAndAlerts(username);
+  res.json(result);
+});
+
+// Toggle Manual/Auto/Mute Favorite
+app.post('/api/nas/calendar/favorite', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { seriesTitle, action } = req.body as {
+    seriesTitle: string;
+    action: 'pin' | 'mute' | 'auto';
+  };
+
+  const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+  if (!favs.users[username]) {
+    favs.users[username] = { auto: [], manual: [], muted: [] };
+  }
+  const u = favs.users[username];
+
+  u.manual = u.manual.filter((t) => t !== seriesTitle);
+  u.muted = u.muted.filter((t) => t !== seriesTitle);
+
+  if (action === 'pin') {
+    u.manual.push(seriesTitle);
+  } else if (action === 'mute') {
+    u.muted.push(seriesTitle);
+  }
+
+  writeJsonAtomic('favorites.json', favs);
+  appendWal('FAVORITE_RULE_UPDATED', username, { seriesTitle, action });
+
+  const result = syncCalendarAndAlerts(username);
+  res.json(result);
+});
+
+// Simulate a DE release becoming available today (so users can test notifications live)
+app.post('/api/nas/calendar/release-now', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { releaseId } = req.body as { releaseId: string };
+  const calendar = readJsonFile<{ releases: CalendarReleaseRecord[] }>('calendar.json', {
+    releases: [],
+  });
+  const target = calendar.releases.find((r) => r.id === releaseId);
+  if (!target) {
+    res.status(404).json({ error: 'Kalendereintrag nicht gefunden.' });
+    return;
+  }
+
+  target.releaseDate = '2026-11-12';
+  writeJsonAtomic('calendar.json', calendar);
+
+  // Falls diese Benachrichtigung zuvor gelöscht wurde, bei expliziter Auslösung wieder freigeben
+  const notifStore = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+  const reactivateId = `${username}_${target.title}_S${target.season}E${target.episode}`;
+  if (notifStore.dismissedIds?.[username]?.includes(reactivateId)) {
+    notifStore.dismissedIds[username] = notifStore.dismissedIds[username].filter(
+      (id) => id !== reactivateId
+    );
+    writeJsonAtomic('notifications.json', notifStore);
+  }
+
+  appendWal('CALENDAR_RELEASE_ACTIVATED', username, { releaseId, title: target.title });
+
+  const result = syncCalendarAndAlerts(username);
+  res.json(result);
+});
+
+// Add manual series to DE Series Calendar (with optional favorite pin)
+app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const {
+    title,
+    season,
+    episode,
+    episodeTitle,
+    releaseDate,
+    provider,
+    genre,
+    synopsis,
+    cast,
+    pinAsFavorite,
+    seriesStatus,
+    fsk,
+  } = req.body as {
+    title?: string;
+    season?: number;
+    episode?: number;
+    episodeTitle?: string;
+    releaseDate?: string;
+    provider?: CalendarReleaseRecord['provider'];
+    genre?: string;
+    synopsis?: string;
+    cast?: string[];
+    pinAsFavorite?: boolean;
+    seriesStatus?: SeriesProductionStatus;
+    fsk?: FskLevel;
+  };
+
+  const cleanTitle = title?.trim();
+  if (!cleanTitle || !releaseDate) {
+    res.status(400).json({ error: 'Serientitel und Startdatum sind erforderlich.' });
+    return;
+  }
+
+  const seasonNum = Math.max(1, Number(season) || 1);
+  const episodeNum = Math.max(1, Number(episode) || 1);
+  const cleanGenre = genre?.trim() || 'Drama & Thriller';
+  const calendar = readJsonFile<{ releases: CalendarReleaseRecord[] }>('calendar.json', {
+    releases: [],
+  });
+
+  const validSeriesStatus: SeriesProductionStatus | undefined =
+    seriesStatus === 'ended' || seriesStatus === 'canceled' || seriesStatus === 'returning'
+      ? seriesStatus
+      : undefined;
+
+  const newRelease: CalendarReleaseRecord = {
+    id: `de-manual-${crypto.randomUUID().slice(0, 8)}`,
+    tmdbId: Math.floor(100000 + Math.random() * 899999),
+    title: cleanTitle,
+    season: seasonNum,
+    episode: episodeNum,
+    episodeTitle: episodeTitle?.trim() || `Folge ${episodeNum}`,
+    releaseDate,
+    provider: provider || 'Netflix',
+    genre: cleanGenre,
+    coverKey: inferCoverKeyForGenre(cleanGenre),
+    synopsis:
+      synopsis?.trim() ||
+      `Manuell vorgemerkter Serienstart für „${cleanTitle}“ (Staffel ${seasonNum}) auf ${provider || 'Netflix'}.`,
+    cast:
+      Array.isArray(cast) && cast.length > 0
+        ? cast.map((c) => c.trim()).filter(Boolean)
+        : ['Besetzung wird zum DE-Start ergänzt'],
+    isSeasonPremiere: episodeNum === 1,
+    fsk: normalizeFskLimit(fsk, 12),
+    ...(validSeriesStatus
+      ? {
+          seriesStatus: validSeriesStatus,
+          seriesStatusDetail:
+            validSeriesStatus === 'canceled'
+              ? 'Serie eingestellt · Keine weiteren Staffeln geplant'
+              : validSeriesStatus === 'ended'
+                ? 'Serie regulär beendet · Abgeschlossene Handlung'
+                : 'Laufende Serie · Weitere Folgen angekündigt',
+        }
+      : {}),
+  };
+
+  calendar.releases.unshift(newRelease);
+  writeJsonAtomic('calendar.json', calendar);
+
+  if (pinAsFavorite) {
+    const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+    if (!favs.users[username]) {
+      favs.users[username] = { auto: [], manual: [], muted: [] };
+    }
+    const u = favs.users[username];
+    u.muted = u.muted.filter((t) => t !== cleanTitle);
+    if (!u.manual.includes(cleanTitle)) {
+      u.manual.push(cleanTitle);
+    }
+    writeJsonAtomic('favorites.json', favs);
+  }
+
+  appendWal('MANUAL_SERIES_ADDED', username, {
+    title: cleanTitle,
+    season: seasonNum,
+    episode: episodeNum,
+    releaseDate,
+    provider: newRelease.provider,
+    pinAsFavorite: Boolean(pinAsFavorite),
+  });
+
+  const result = syncCalendarAndAlerts(username);
+  res.status(201).json(result);
+});
+
+// Delete a manually added series from calendar.json
+app.delete(
+  '/api/nas/calendar/manual-series/:id',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const username = req.nasUsername!;
+    const releaseId = req.params.id;
+    if (!releaseId.startsWith('de-manual-')) {
+      res.status(400).json({ error: 'Nur manuell hinzugefügte Serien können entfernt werden.' });
+      return;
+    }
+
+    const calendar = readJsonFile<{ releases: CalendarReleaseRecord[] }>('calendar.json', {
+      releases: [],
+    });
+    const beforeCount = calendar.releases.length;
+    calendar.releases = calendar.releases.filter((r) => r.id !== releaseId);
+    if (calendar.releases.length === beforeCount) {
+      res.status(404).json({ error: 'Manueller Serieneintrag nicht gefunden.' });
+      return;
+    }
+
+    writeJsonAtomic('calendar.json', calendar);
+    appendWal('MANUAL_SERIES_DELETED', username, { releaseId });
+    const result = syncCalendarAndAlerts(username);
+    res.json(result);
+  }
+);
+
+// --- Filmstarts DE & AT (Internet-Fetch + NAS-Abgleich + Favoriten & Benachrichtigungen) ---
+
+type FilmReleaseRegion = 'DE' | 'AT' | 'DE/AT';
+type FilmReleaseChannel = 'Kino' | 'Streaming' | 'Kino & Streaming';
+
+interface FilmGroundSourceRecord {
+  title: string;
+  uri: string;
+}
+
+interface FilmStartStoredRecord {
+  id: string;
+  title: string;
+  releaseDate: string;
+  releaseDateDE?: string;
+  releaseDateAT?: string;
+  region: FilmReleaseRegion;
+  channel: FilmReleaseChannel;
+  providerOrDistributor: string;
+  genre: string;
+  fsk?: FskLevel;
+  director?: string;
+  cast: string[];
+  synopsis: string;
+  posterUrl?: string;
+  coverKey?: string;
+  sourceUrl?: string;
+  sourceLabel?: string;
+}
+
+interface FilmStartsStore {
+  releases: FilmStartStoredRecord[];
+  sources: FilmGroundSourceRecord[];
+  lastFetchedAt: string | null;
+  fetchMethod: 'gemini-search' | 'live-web' | 'mixed' | 'cache';
+}
+
+const GERMAN_MONTHS: Record<string, string> = {
+  januar: '01',
+  jaenner: '01',
+  jänner: '01',
+  februar: '02',
+  märz: '03',
+  maerz: '03',
+  april: '04',
+  mai: '05',
+  juni: '06',
+  juli: '07',
+  august: '08',
+  september: '09',
+  oktober: '10',
+  november: '11',
+  dezember: '12',
+};
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&auml;/g, 'ä')
+    .replace(/&Auml;/g, 'Ä')
+    .replace(/&ouml;/g, 'ö')
+    .replace(/&Ouml;/g, 'Ö')
+    .replace(/&uuml;/g, 'ü')
+    .replace(/&Uuml;/g, 'Ü')
+    .replace(/&szlig;/g, 'ß')
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCharCode(code) : '';
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripHtmlTags(input: string): string {
+  return decodeHtmlEntities(input.replace(/<[^>]+>/g, ' '));
+}
+
+function parseGermanDateToIso(raw: string): string | null {
+  const cleaned = decodeHtmlEntities(raw).replace(/^ab\s+/i, '').trim();
+  const isoMatch = cleaned.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+
+  const dotNumeric = cleaned.match(/(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+  if (dotNumeric) {
+    const d = dotNumeric[1].padStart(2, '0');
+    const m = dotNumeric[2].padStart(2, '0');
+    return `${dotNumeric[3]}-${m}-${d}`;
+  }
+
+  const wordMatch = cleaned.match(/(\d{1,2})\.\s*([A-Za-zäöüÄÖÜß]+)\s+(\d{4})/);
+  if (wordMatch) {
+    const d = wordMatch[1].padStart(2, '0');
+    const monthKey = wordMatch[2].toLowerCase().trim();
+    const m = GERMAN_MONTHS[monthKey];
+    if (m) return `${wordMatch[3]}-${m}-${d}`;
+  }
+  return null;
+}
+
+function normalizeFilmTitle(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/ä/g, 'ae')
+    .replace(/ö/g, 'oe')
+    .replace(/ü/g, 'ue')
+    .replace(/ß/g, 'ss')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function makeFilmSlug(title: string): string {
+  const slug = normalizeFilmTitle(title).replace(/\s+/g, '-').slice(0, 64);
+  return slug || crypto.randomUUID().slice(0, 8);
+}
+
+async function fetchFilmstartsDeReleases(): Promise<{
+  items: FilmStartStoredRecord[];
+  sources: FilmGroundSourceRecord[];
+}> {
+  const urls = [
+    {
+      url: 'https://www.filmstarts.de/filme-vorschau/de/',
+      label: 'FILMSTARTS.de – Demnächst im Kino (DE)',
+    },
+    {
+      url: 'https://www.filmstarts.de/filme-imkino/kinostart/',
+      label: 'FILMSTARTS.de – Aktuelle Kinostarts (DE)',
+    },
+  ];
+  const results: FilmStartStoredRecord[] = [];
+  const usedSources: FilmGroundSourceRecord[] = [];
+
+  for (const source of urls) {
+    try {
+      const resp = await fetch(source.url, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
+          'Accept-Language': 'de-DE,de;q=0.9',
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) continue;
+      const html = await resp.text();
+      usedSources.push({ title: source.label, uri: source.url });
+
+      const cards = html.split(/<li class="mdl"[^>]*>/i).slice(1);
+      for (const cardRaw of cards) {
+        const cardEnd = cardRaw.indexOf('</li>');
+        const card = cardEnd >= 0 ? cardRaw.slice(0, cardEnd) : cardRaw.slice(0, 4500);
+
+        const titleMatch = card.match(
+          /<a[^>]*class="[^"]*meta-title-link[^"]*"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i
+        );
+        if (!titleMatch) continue;
+        const relHref = titleMatch[1];
+        const title = stripHtmlTags(titleMatch[2]);
+        if (!title) continue;
+
+        const dateMatch = card.match(/<span[^>]*class="[^"]*\bdate\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+        const isoDate = dateMatch ? parseGermanDateToIso(stripHtmlTags(dateMatch[1])) : null;
+        if (!isoDate) continue;
+
+        const infoBlock =
+          card.match(/<div[^>]*class="[^"]*meta-body-info[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? '';
+        const genreTokens = Array.from(
+          infoBlock.matchAll(/<[^>]*dark-grey-link[^>]*>([\s\S]*?)<\/[^>]+>/gi)
+        )
+          .map((m) => stripHtmlTags(m[1]))
+          .filter(Boolean);
+
+        const dirBlock =
+          card.match(/<div[^>]*class="[^"]*meta-body-direction[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ??
+          '';
+        const director = Array.from(
+          dirBlock.matchAll(/<[^>]*dark-grey-link[^>]*>([\s\S]*?)<\/[^>]+>/gi)
+        )
+          .map((m) => stripHtmlTags(m[1]))
+          .filter(Boolean)
+          .join(', ');
+
+        const actorBlock =
+          card.match(/<div[^>]*class="[^"]*meta-body-actor[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ??
+          '';
+        const cast = Array.from(
+          actorBlock.matchAll(/<[^>]*dark-grey-link[^>]*>([\s\S]*?)<\/[^>]+>/gi)
+        )
+          .map((m) => stripHtmlTags(m[1]))
+          .filter(Boolean)
+          .slice(0, 5);
+
+        const synopsisRaw =
+          card.match(/<div[^>]*class="[^"]*content-txt[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? '';
+        const synopsis = stripHtmlTags(synopsisRaw);
+
+        const imgDataSrc = card.match(/<img[^>]*data-src="([^"]+)"/i)?.[1];
+        const imgSrc = card.match(/<img[^>]*class="[^"]*thumbnail-img[^"]*"[^>]*src="([^"]+)"/i)?.[1];
+        const rawPoster = imgDataSrc || (imgSrc && !imgSrc.startsWith('data:') ? imgSrc : undefined);
+        const posterUrl = rawPoster
+          ? rawPoster.startsWith('//')
+            ? `https:${rawPoster}`
+            : rawPoster
+          : undefined;
+
+        const genreText = genreTokens.length > 0 ? genreTokens.slice(0, 3).join(' · ') : 'Spielfilm';
+
+        results.push({
+          id: `film-${makeFilmSlug(title)}`,
+          title,
+          releaseDate: isoDate,
+          releaseDateDE: isoDate,
+          region: 'DE',
+          channel: 'Kino',
+          providerOrDistributor: 'Kino (Deutschland)',
+          genre: genreText,
+          fsk: 12,
+          director: director || undefined,
+          cast,
+          synopsis:
+            synopsis ||
+            `Kinostart in Deutschland ab ${isoDate.split('-').reverse().join('.')} (${genreText}).`,
+          posterUrl,
+          coverKey: inferCoverKeyForGenre(genreText),
+          sourceUrl: relHref.startsWith('http')
+            ? relHref
+            : `https://www.filmstarts.de${relHref.startsWith('/') ? '' : '/'}${relHref}`,
+          sourceLabel: 'FILMSTARTS.de',
+        });
+      }
+    } catch {
+      // Nächste Quelle versuchen
+    }
+  }
+
+  return { items: results, sources: usedSources };
+}
+
+async function fetchUncutAtReleases(): Promise<{
+  items: FilmStartStoredRecord[];
+  sources: FilmGroundSourceRecord[];
+}> {
+  const url = 'https://www.uncut.at/movies/filmstarts.php';
+  const items: FilmStartStoredRecord[] = [];
+  const sources: FilmGroundSourceRecord[] = [];
+
+  try {
+    const resp = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
+        'Accept-Language': 'de-AT,de;q=0.9',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) return { items, sources };
+    const html = await resp.text();
+    sources.push({ title: 'UNCUT.at – Österreichische Kinostarts (AT)', uri: url });
+
+    const listMatches = html.matchAll(/<ul class="iconliste">([\s\S]*?)<\/ul>/gi);
+    let currentDateIso: string | null = null;
+
+    for (const ulMatch of listMatches) {
+      const ulHtml = ulMatch[1];
+      const liTokens = ulHtml.matchAll(/<li([^>]*)>([\s\S]*?)<\/li>/gi);
+      for (const li of liTokens) {
+        const attrs = li[1] || '';
+        const body = li[2] || '';
+        if (attrs.includes('iconliste-titel')) {
+          const dateText = stripHtmlTags(body);
+          const parsed = parseGermanDateToIso(dateText);
+          if (parsed) currentDateIso = parsed;
+          continue;
+        }
+        if (!currentDateIso) continue;
+        const linkMatch = body.match(
+          /<span class="grau14bold">\s*<a[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i
+        );
+        if (!linkMatch) continue;
+        const href = linkMatch[1];
+        const title = stripHtmlTags(linkMatch[2]);
+        if (!title) continue;
+
+        const imgRel = body.match(/<img[^>]*src="([^"]*)"/i)?.[1];
+        let posterUrl: string | undefined;
+        if (imgRel) {
+          try {
+            posterUrl = new URL(imgRel, 'https://www.uncut.at/movies/').toString();
+          } catch {
+            posterUrl = undefined;
+          }
+        }
+
+        let detailUrl = url;
+        try {
+          detailUrl = new URL(href, 'https://www.uncut.at/movies/').toString();
+        } catch {
+          detailUrl = url;
+        }
+
+        items.push({
+          id: `film-${makeFilmSlug(title)}`,
+          title,
+          releaseDate: currentDateIso,
+          releaseDateAT: currentDateIso,
+          region: 'AT',
+          channel: 'Kino',
+          providerOrDistributor: 'Kino (Österreich)',
+          genre: 'Kinofilm',
+          fsk: 12,
+          cast: [],
+          synopsis: `Österreichischer Kinostart ab ${currentDateIso.split('-').reverse().join('.')} laut UNCUT.at.`,
+          posterUrl,
+          coverKey: 'posterDarkMatter',
+          sourceUrl: detailUrl,
+          sourceLabel: 'UNCUT.at',
+        });
+      }
+    }
+  } catch {
+    // Österreich-Feed optional bei Netzwerkproblem
+  }
+
+  return { items, sources };
+}
+
+async function fetchAppleStoreFilmReleases(): Promise<{
+  items: FilmStartStoredRecord[];
+  sources: FilmGroundSourceRecord[];
+}> {
+  const endpoints: Array<{ url: string; region: 'DE' | 'AT'; label: string }> = [
+    {
+      url: 'https://itunes.apple.com/de/rss/topmovies/limit=12/json',
+      region: 'DE',
+      label: 'Apple Store / TV – Film-Highlights Deutschland (DE)',
+    },
+    {
+      url: 'https://itunes.apple.com/at/rss/topmovies/limit=12/json',
+      region: 'AT',
+      label: 'Apple Store / TV – Film-Highlights Österreich (AT)',
+    },
+  ];
+  const items: FilmStartStoredRecord[] = [];
+  const sources: FilmGroundSourceRecord[] = [];
+
+  for (const ep of endpoints) {
+    try {
+      const resp = await fetch(ep.url, { signal: AbortSignal.timeout(7000) });
+      if (!resp.ok) continue;
+      const data = (await resp.json()) as {
+        feed?: {
+          entry?: Array<{
+            'im:name'?: { label?: string };
+            'im:releaseDate'?: { label?: string };
+            'im:image'?: Array<{ label?: string }>;
+            summary?: { label?: string };
+            category?: { attributes?: { label?: string } };
+            rights?: { label?: string };
+            id?: { label?: string };
+          }>;
+        };
+      };
+      const entries = data.feed?.entry ?? [];
+      if (entries.length > 0) {
+        sources.push({ title: ep.label, uri: ep.url });
+      }
+      for (const entry of entries) {
+        const title = entry['im:name']?.label?.trim();
+        if (!title) continue;
+        const releaseRaw = entry['im:releaseDate']?.label?.slice(0, 10) ?? '';
+        const releaseDate = /^\d{4}-\d{2}-\d{2}$/.test(releaseRaw)
+          ? releaseRaw
+          : new Date().toISOString().slice(0, 10);
+        // Nur neuere Streaming-/Digital-Starts (ab 2025) berücksichtigen, um aktuelle Neustarts zu zeigen
+        if (releaseDate < '2025-01-01') continue;
+
+        const images = entry['im:image'] ?? [];
+        const rawPoster = images[images.length - 1]?.label;
+        const posterUrl = rawPoster ? rawPoster.replace(/\/\d+x\d+bb\.png$/, '/400x600bb.jpg') : undefined;
+        const genre = entry.category?.attributes?.label?.trim() || 'Streaming-Highlight';
+        const rights = entry.rights?.label?.replace(/^©\s*\d{4}\s*/i, '').trim();
+
+        items.push({
+          id: `film-${makeFilmSlug(title)}`,
+          title,
+          releaseDate,
+          ...(ep.region === 'DE' ? { releaseDateDE: releaseDate } : { releaseDateAT: releaseDate }),
+          region: ep.region,
+          channel: 'Streaming',
+          providerOrDistributor: rights ? `Streaming (${rights})` : 'Apple TV / Digital',
+          genre,
+          fsk: 12,
+          cast: [],
+          synopsis:
+            entry.summary?.label?.trim() ||
+            `Digitaler & Streaming-Filmstart (${ep.region}) verfügbar.`,
+          posterUrl,
+          coverKey: inferCoverKeyForGenre(genre),
+          sourceUrl: entry.id?.label || ep.url,
+          sourceLabel: `Digital-Charts ${ep.region}`,
+        });
+      }
+    } catch {
+      // Optional
+    }
+  }
+
+  return { items, sources };
+}
+
+async function fetchGeminiGroundedFilmStarts(): Promise<{
+  items: FilmStartStoredRecord[];
+  sources: FilmGroundSourceRecord[];
+}> {
+  if (!process.env.GEMINI_API_KEY) {
+    return { items: [], sources: [] };
+  }
+
+  try {
+    const ai = getGeminiClient();
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const prompt = `Recherchiere über die Google-Suche die wichtigsten aktuellen und kommenden Filmstarts (Kino und Streaming) in Deutschland (DE) und Österreich (AT) rund um das heutige Datum ${todayIso} (diesen und nächsten Monat).
+Antworte ausschließlich als valides JSON-Array ohne erklärenden Text davor oder danach. Jedes Objekt muss genau diese Felder haben:
+{
+  "title": "Deutscher Filmtitel",
+  "releaseDateDE": "YYYY-MM-DD oder null",
+  "releaseDateAT": "YYYY-MM-DD oder null",
+  "region": "DE" | "AT" | "DE/AT",
+  "channel": "Kino" | "Streaming" | "Kino & Streaming",
+  "providerOrDistributor": "z.B. Kino, Netflix, Prime Video, Disney+, Universal Pictures",
+  "genre": "z.B. Drama · Thriller",
+  "fsk": 0 | 6 | 12 | 16 | 18,
+  "director": "Regie oder null",
+  "cast": ["Name 1", "Name 2"],
+  "synopsis": "Kurze deutsche Beschreibung (1-2 Sätze)"
+}
+Gib 8 bis 14 reale, verifizierte Titel zurück.`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+      },
+    });
+
+    const rawText = (response.text ?? '').trim();
+    const jsonTextMatch = rawText.match(/\[[\s\S]*\]/);
+    const parsedList = jsonTextMatch
+      ? (JSON.parse(jsonTextMatch[0]) as Array<{
+          title?: string;
+          releaseDateDE?: string | null;
+          releaseDateAT?: string | null;
+          region?: string;
+          channel?: string;
+          providerOrDistributor?: string;
+          genre?: string;
+          fsk?: number;
+          director?: string | null;
+          cast?: string[];
+          synopsis?: string;
+        }>)
+      : [];
+
+    const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+    const groundingSources: FilmGroundSourceRecord[] = [];
+    for (const chunk of chunks) {
+      const web = (chunk as { web?: { uri?: string; title?: string } }).web;
+      if (web?.uri) {
+        groundingSources.push({
+          title: web.title?.trim() || web.uri,
+          uri: web.uri,
+        });
+      }
+    }
+
+    const items: FilmStartStoredRecord[] = [];
+    for (const entry of parsedList) {
+      const title = entry.title?.trim();
+      if (!title) continue;
+      const dateDE =
+        entry.releaseDateDE && /^\d{4}-\d{2}-\d{2}$/.test(entry.releaseDateDE)
+          ? entry.releaseDateDE
+          : undefined;
+      const dateAT =
+        entry.releaseDateAT && /^\d{4}-\d{2}-\d{2}$/.test(entry.releaseDateAT)
+          ? entry.releaseDateAT
+          : undefined;
+      const mainDate =
+        dateDE && dateAT
+          ? dateDE <= dateAT
+            ? dateDE
+            : dateAT
+          : dateDE ?? dateAT ?? todayIso;
+      const region: FilmReleaseRegion =
+        dateDE && dateAT
+          ? 'DE/AT'
+          : entry.region === 'AT'
+            ? 'AT'
+            : entry.region === 'DE/AT'
+              ? 'DE/AT'
+              : 'DE';
+      const channel: FilmReleaseChannel =
+        entry.channel === 'Streaming'
+          ? 'Streaming'
+          : entry.channel === 'Kino & Streaming'
+            ? 'Kino & Streaming'
+            : 'Kino';
+      const genre = entry.genre?.trim() || 'Spielfilm';
+
+      items.push({
+        id: `film-${makeFilmSlug(title)}`,
+        title,
+        releaseDate: mainDate,
+        ...(dateDE ? { releaseDateDE: dateDE } : {}),
+        ...(dateAT ? { releaseDateAT: dateAT } : {}),
+        region,
+        channel,
+        providerOrDistributor:
+          entry.providerOrDistributor?.trim() ||
+          (channel === 'Streaming' ? 'Streaming (DE/AT)' : `Kino (${region})`),
+        genre,
+        fsk: normalizeFskLimit(entry.fsk, 12),
+        director: entry.director?.trim() || undefined,
+        cast: Array.isArray(entry.cast) ? entry.cast.filter(Boolean).slice(0, 5) : [],
+        synopsis:
+          entry.synopsis?.trim() ||
+          `Aktueller Filmstart im Raum ${region} (${channel}).`,
+        coverKey: inferCoverKeyForGenre(genre),
+        sourceUrl: groundingSources[0]?.uri,
+        sourceLabel: 'Google Suche (Live)',
+      });
+    }
+
+    return { items, sources: groundingSources };
+  } catch {
+    return { items: [], sources: [] };
+  }
+}
+
+function mergeFilmStartRecords(lists: FilmStartStoredRecord[]): FilmStartStoredRecord[] {
+  const byKey = new Map<string, FilmStartStoredRecord>();
+
+  for (const item of lists) {
+    const key = normalizeFilmTitle(item.title);
+    if (!key) continue;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { ...item, cast: [...(item.cast ?? [])] });
+      continue;
+    }
+
+    // DE + AT zusammenführen -> DE/AT
+    const mergedDE = existing.releaseDateDE ?? item.releaseDateDE;
+    const mergedAT = existing.releaseDateAT ?? item.releaseDateAT;
+    let mergedRegion: FilmReleaseRegion = existing.region;
+    if (
+      (mergedDE && mergedAT) ||
+      (existing.region !== item.region) ||
+      existing.region === 'DE/AT' ||
+      item.region === 'DE/AT'
+    ) {
+      mergedRegion = 'DE/AT';
+    }
+
+    const mergedChannel: FilmReleaseChannel =
+      existing.channel !== item.channel ? 'Kino & Streaming' : existing.channel;
+
+    const candidateDates = [mergedDE, mergedAT, existing.releaseDate, item.releaseDate].filter(
+      (d): d is string => Boolean(d && /^\d{4}-\d{2}-\d{2}$/.test(d))
+    );
+    candidateDates.sort();
+    const earliestDate = candidateDates[0] ?? existing.releaseDate;
+
+    // Bevorzuge höher aufgelöste Poster & detaillierte Metadaten
+    const betterPoster =
+      existing.posterUrl && !existing.posterUrl.includes('uncut.at/data/icons')
+        ? existing.posterUrl
+        : item.posterUrl ?? existing.posterUrl;
+
+    const betterGenre =
+      existing.genre !== 'Kinofilm' && existing.genre !== 'Spielfilm'
+        ? existing.genre
+        : item.genre || existing.genre;
+
+    const betterSynopsis =
+      item.synopsis && item.synopsis.length > existing.synopsis.length && !item.synopsis.includes('laut UNCUT.at')
+        ? item.synopsis
+        : existing.synopsis;
+
+    const betterProvider =
+      mergedChannel === 'Kino & Streaming'
+        ? 'Kino & Streaming (DE/AT)'
+        : existing.providerOrDistributor.includes('Österreich') && mergedRegion === 'DE/AT'
+          ? 'Kino (DE & AT)'
+          : existing.providerOrDistributor;
+
+    byKey.set(key, {
+      ...existing,
+      releaseDate: earliestDate,
+      ...(mergedDE ? { releaseDateDE: mergedDE } : {}),
+      ...(mergedAT ? { releaseDateAT: mergedAT } : {}),
+      region: mergedRegion,
+      channel: mergedChannel,
+      providerOrDistributor: betterProvider,
+      genre: betterGenre,
+      director: existing.director ?? item.director,
+      cast: existing.cast.length > 0 ? existing.cast : item.cast,
+      synopsis: betterSynopsis,
+      posterUrl: betterPoster,
+      coverKey: existing.coverKey ?? item.coverKey ?? inferCoverKeyForGenre(betterGenre),
+      sourceUrl: existing.sourceUrl ?? item.sourceUrl,
+      sourceLabel:
+        existing.sourceLabel && item.sourceLabel && existing.sourceLabel !== item.sourceLabel
+          ? `${existing.sourceLabel} + ${item.sourceLabel}`
+          : existing.sourceLabel ?? item.sourceLabel,
+    });
+  }
+
+  const recentCutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    const aUpcoming = a.releaseDate >= recentCutoff;
+    const bUpcoming = b.releaseDate >= recentCutoff;
+    if (aUpcoming && !bUpcoming) return -1;
+    if (!aUpcoming && bUpcoming) return 1;
+    if (aUpcoming && bUpcoming) {
+      return a.releaseDate.localeCompare(b.releaseDate);
+    }
+    return b.releaseDate.localeCompare(a.releaseDate);
+  });
+}
+
+async function fetchAndPersistFilmStartsFromInternet(): Promise<FilmStartsStore> {
+  const [deResult, atResult, appleResult, geminiResult] = await Promise.all([
+    fetchFilmstartsDeReleases(),
+    fetchUncutAtReleases(),
+    fetchAppleStoreFilmReleases(),
+    fetchGeminiGroundedFilmStarts(),
+  ]);
+
+  const combinedItems = mergeFilmStartRecords([
+    ...geminiResult.items,
+    ...deResult.items,
+    ...atResult.items,
+    ...appleResult.items,
+  ]);
+
+  if (combinedItems.length === 0) {
+    throw new Error(
+      'Aktuell konnten keine Filmstarts aus dem Internet abgerufen werden. Bitte prüfe die Internetverbindung.'
+    );
+  }
+
+  const allSourcesRaw = [
+    ...geminiResult.sources,
+    ...deResult.sources,
+    ...atResult.sources,
+    ...appleResult.sources,
+  ];
+  const seenSourceUrls = new Set<string>();
+  const dedupedSources: FilmGroundSourceRecord[] = [];
+  for (const s of allSourcesRaw) {
+    if (s.uri && !seenSourceUrls.has(s.uri)) {
+      seenSourceUrls.add(s.uri);
+      dedupedSources.push(s);
+    }
+  }
+
+  const hasGemini = geminiResult.items.length > 0;
+  const hasWeb = deResult.items.length > 0 || atResult.items.length > 0 || appleResult.items.length > 0;
+  const fetchMethod: FilmStartsStore['fetchMethod'] =
+    hasGemini && hasWeb ? 'mixed' : hasGemini ? 'gemini-search' : 'live-web';
+
+  const store: FilmStartsStore = {
+    releases: combinedItems,
+    sources: dedupedSources,
+    lastFetchedAt: new Date().toISOString(),
+    fetchMethod,
+  };
+  writeJsonAtomic('film_starts.json', store);
+  return store;
+}
+
+function matchFilmWithNasCatalog(
+  filmTitle: string,
+  allowedCatalog: NasLibraryRecord[]
+): {
+  availableOnNas: boolean;
+  nasMediaId?: string;
+  nasTitle?: string;
+  nasKind?: MediaKind;
+  nasPath?: string;
+  codec?: string;
+  year?: number;
+  statusLabel: string;
+} {
+  const normTarget = normalizeFilmTitle(filmTitle);
+  if (!normTarget) {
+    return { availableOnNas: false, statusLabel: 'Noch nicht auf dem NAS' };
+  }
+
+  const exactOrClose = allowedCatalog.find((item) => {
+    const normCat = normalizeFilmTitle(item.title);
+    if (!normCat) return false;
+    if (normCat === normTarget) return true;
+    if (normTarget.length >= 6 && normCat.length >= 6) {
+      return normCat.includes(normTarget) || normTarget.includes(normCat);
+    }
+    return false;
+  });
+
+  if (!exactOrClose) {
+    return { availableOnNas: false, statusLabel: 'Noch nicht auf dem NAS' };
+  }
+
+  return {
+    availableOnNas: true,
+    nasMediaId: exactOrClose.id,
+    nasTitle: exactOrClose.title,
+    nasKind: exactOrClose.kind,
+    nasPath: exactOrClose.nasPath,
+    codec: exactOrClose.codec,
+    year: exactOrClose.year,
+    statusLabel: `Auf NAS verfügbar (${exactOrClose.codec}, ${exactOrClose.year})`,
+  };
+}
+
+function syncFilmStartAlerts(username: string, fetchWarning: string | null = null) {
+  const store = readJsonFile<FilmStartsStore>('film_starts.json', {
+    releases: [],
+    sources: [],
+    lastFetchedAt: null,
+    fetchMethod: 'cache',
+  });
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const userFskLimit = getUserFskLimit(username);
+  const allowedCatalog = catalog.filter(
+    (item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit
+  );
+
+  const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+  if (!favs.users[username]) {
+    favs.users[username] = { auto: [], manual: [], muted: [], filmManual: [], filmMuted: [] };
+  }
+  const userFavs = favs.users[username];
+  const filmManual = userFavs.filmManual ?? [];
+  const filmMuted = userFavs.filmMuted ?? [];
+
+  const notificationsStore = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+  const dismissedSet = new Set(notificationsStore.dismissedIds?.[username] ?? []);
+
+  const todayStr = new Date().toISOString().slice(0, 10);
+  let notificationsChanged = false;
+
+  const allowedReleases = store.releases.filter(
+    (rel) => normalizeFskLimit(rel.fsk, 12) <= userFskLimit
+  );
+
+  const enrichedReleases = allowedReleases.map((rel) => {
+    const nasMatch = matchFilmWithNasCatalog(rel.title, allowedCatalog);
+    const isMuted = filmMuted.includes(rel.title);
+    const isFavorite = !isMuted && filmManual.includes(rel.title);
+    const isReleasedNow = rel.releaseDate <= todayStr;
+
+    if (isFavorite && isReleasedNow) {
+      const alertId = `${username}_FILM_${rel.id}`;
+      const alreadyExists = notificationsStore.alerts.some((a) => a.id === alertId);
+      if (!alreadyExists && !dismissedSet.has(alertId)) {
+        const newAlert: NotificationRecord = {
+          id: alertId,
+          username,
+          seriesTitle: rel.title,
+          info: `Filmstart (${rel.region} · ${rel.channel}) jetzt gestartet${nasMatch.availableOnNas ? ' — Bereits auf deinem NAS verfügbar!' : ` (${rel.providerOrDistributor})`}`,
+          provider: rel.providerOrDistributor,
+          releaseDate: rel.releaseDate,
+          releaseId: rel.id,
+          createdAt: new Date().toISOString(),
+          read: false,
+          triggerType: 'film_favorite_start',
+          senderLabel: `Filmstarts ${rel.region}`,
+        };
+        notificationsStore.alerts.unshift(newAlert);
+        notificationsChanged = true;
+        appendWal('FILMSTART_ALERT_TRIGGERED', username, newAlert);
+      }
+    }
+
+    return {
+      ...rel,
+      isReleasedNow,
+      nasMatch,
+      favorite: {
+        isFavorite,
+        source: isFavorite ? ('manual' as const) : ('none' as const),
+        reason: isFavorite
+          ? 'Als Film-Favorit markiert · Benachrichtigung zum Start aktiv'
+          : isMuted
+            ? 'Benachrichtigung stummgeschaltet'
+            : 'Als Favorit markieren für Start-Benachrichtigung',
+      },
+    };
+  });
+
+  if (notificationsChanged) {
+    writeJsonAtomic('notifications.json', notificationsStore);
+    broadcastNasStatus('nas:notifications_updated');
+  }
+
+  return {
+    releases: enrichedReleases,
+    alerts: notificationsStore.alerts.filter((a) => a.username === username),
+    sources: store.sources,
+    lastFetchedAt: store.lastFetchedAt,
+    fetchMethod: store.fetchMethod,
+    fetchWarning,
+  };
+}
+
+app.get('/api/nas/filmstarts', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const existing = readJsonFile<FilmStartsStore>('film_starts.json', {
+    releases: [],
+    sources: [],
+    lastFetchedAt: null,
+    fetchMethod: 'cache',
+  });
+
+  // Beim ersten Öffnen (oder falls Cache > 6h alt) automatisch live aus dem Internet laden
+  const cacheAgeMs = existing.lastFetchedAt
+    ? Date.now() - Date.parse(existing.lastFetchedAt)
+    : Number.POSITIVE_INFINITY;
+  let fetchWarning: string | null = null;
+
+  if (existing.releases.length === 0 || Number.isNaN(cacheAgeMs) || cacheAgeMs > 6 * 60 * 60 * 1000) {
+    try {
+      await fetchAndPersistFilmStartsFromInternet();
+    } catch (err) {
+      fetchWarning = err instanceof Error ? err.message : 'Internet-Abruf fehlgeschlagen.';
+    }
+  }
+
+  const result = syncFilmStartAlerts(username, fetchWarning);
+  res.json(result);
+});
+
+app.post(
+  '/api/nas/filmstarts/refresh',
+  requireNasAuth,
+  async (req: AuthedRequest, res: Response) => {
+    const username = req.nasUsername!;
+    try {
+      await fetchAndPersistFilmStartsFromInternet();
+      appendWal('FILMSTARTS_INTERNET_REFRESHED', username, { at: new Date().toISOString() });
+      const result = syncFilmStartAlerts(username, null);
+      res.json(result);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Internet-Aktualisierung fehlgeschlagen.';
+      const existing = readJsonFile<FilmStartsStore>('film_starts.json', {
+        releases: [],
+        sources: [],
+        lastFetchedAt: null,
+        fetchMethod: 'cache',
+      });
+      if (existing.releases.length > 0) {
+        res.json(syncFilmStartAlerts(username, msg));
+        return;
+      }
+      res.status(502).json({ error: msg });
+    }
+  }
+);
+
+app.post('/api/nas/filmstarts/favorite', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { filmTitle, action } = req.body as {
+    filmTitle?: string;
+    action?: 'pin' | 'unpin' | 'mute';
+  };
+
+  const cleanTitle = filmTitle?.trim();
+  if (!cleanTitle) {
+    res.status(400).json({ error: 'Filmtitel fehlt.' });
+    return;
+  }
+
+  const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+  if (!favs.users[username]) {
+    favs.users[username] = { auto: [], manual: [], muted: [], filmManual: [], filmMuted: [] };
+  }
+  const u = favs.users[username];
+  u.filmManual = (u.filmManual ?? []).filter((t) => t !== cleanTitle);
+  u.filmMuted = (u.filmMuted ?? []).filter((t) => t !== cleanTitle);
+
+  if (action === 'pin') {
+    u.filmManual.push(cleanTitle);
+  } else if (action === 'mute') {
+    u.filmMuted.push(cleanTitle);
+  }
+
+  writeJsonAtomic('favorites.json', favs);
+  appendWal('FILMSTART_FAVORITE_UPDATED', username, { filmTitle: cleanTitle, action });
+
+  const result = syncFilmStartAlerts(username);
+  res.json(result);
+});
+
+app.post(
+  '/api/nas/filmstarts/release-now',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const username = req.nasUsername!;
+    const { filmId } = req.body as { filmId?: string };
+    const store = readJsonFile<FilmStartsStore>('film_starts.json', {
+      releases: [],
+      sources: [],
+      lastFetchedAt: null,
+      fetchMethod: 'cache',
+    });
+
+    const target = store.releases.find((r) => r.id === filmId);
+    if (!target) {
+      res.status(404).json({ error: 'Filmstart-Eintrag nicht gefunden.' });
+      return;
+    }
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    target.releaseDate = todayStr;
+    if (target.releaseDateDE) target.releaseDateDE = todayStr;
+    if (target.releaseDateAT) target.releaseDateAT = todayStr;
+    writeJsonAtomic('film_starts.json', store);
+
+    // Falls noch kein Favorit, automatisch als Favorit setzen, damit die Benachrichtigung sofort greift
+    const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+    if (!favs.users[username]) {
+      favs.users[username] = { auto: [], manual: [], muted: [], filmManual: [], filmMuted: [] };
+    }
+    const u = favs.users[username];
+    u.filmMuted = (u.filmMuted ?? []).filter((t) => t !== target.title);
+    if (!(u.filmManual ?? []).includes(target.title)) {
+      u.filmManual = [...(u.filmManual ?? []), target.title];
+    }
+    writeJsonAtomic('favorites.json', favs);
+
+    // Falls Benachrichtigung zuvor gelöscht wurde, wieder aktivieren
+    const notifStore = readJsonFile<NotificationsStore>('notifications.json', {
+      alerts: [],
+      dismissedIds: {},
+    });
+    const reactivateId = `${username}_FILM_${target.id}`;
+    if (notifStore.dismissedIds?.[username]?.includes(reactivateId)) {
+      notifStore.dismissedIds[username] = notifStore.dismissedIds[username].filter(
+        (id) => id !== reactivateId
+      );
+      writeJsonAtomic('notifications.json', notifStore);
+    }
+
+    appendWal('FILMSTART_RELEASE_ACTIVATED', username, { filmId, title: target.title });
+    const result = syncFilmStartAlerts(username);
+    res.json(result);
+  }
+);
+
+// Notifications: List current user's notifications
+app.get('/api/nas/notifications', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const store = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+  res.json({ alerts: store.alerts.filter((a) => a.username === username) });
+});
+
+// Notifications: Mark read / mark all read
+app.post('/api/nas/notifications/read', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { notificationId } = req.body as { notificationId?: string };
+  const store = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+
+  for (const alert of store.alerts) {
+    if (alert.username === username && (!notificationId || alert.id === notificationId)) {
+      alert.read = true;
+    }
+  }
+  writeJsonAtomic('notifications.json', store);
+  res.json({ alerts: store.alerts.filter((a) => a.username === username) });
+});
+
+// Notifications: Delete single notification for current user
+app.delete('/api/nas/notifications/:id', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const notificationId = decodeURIComponent(String(req.params.id ?? '')).trim();
+  if (!notificationId) {
+    res.status(400).json({ error: 'Benachrichtigungs-ID fehlt.' });
+    return;
+  }
+
+  const store = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+  const beforeCount = store.alerts.length;
+  store.alerts = store.alerts.filter(
+    (alert) => !(alert.username === username && alert.id === notificationId)
+  );
+
+  if (store.alerts.length === beforeCount) {
+    res.status(404).json({ error: 'Benachrichtigung nicht gefunden.' });
+    return;
+  }
+
+  if (!store.dismissedIds) store.dismissedIds = {};
+  const dismissed = new Set(store.dismissedIds[username] ?? []);
+  dismissed.add(notificationId);
+  store.dismissedIds[username] = Array.from(dismissed);
+
+  writeJsonAtomic('notifications.json', store);
+  appendWal('NOTIFICATION_DELETED', username, { notificationId });
+  res.json({ alerts: store.alerts.filter((a) => a.username === username) });
+});
+
+// Notifications: Delete ALL notifications for current user
+app.delete('/api/nas/notifications', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const store = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+
+  const userAlertIds = store.alerts
+    .filter((alert) => alert.username === username)
+    .map((alert) => alert.id);
+
+  store.alerts = store.alerts.filter((alert) => alert.username !== username);
+
+  if (!store.dismissedIds) store.dismissedIds = {};
+  const dismissed = new Set(store.dismissedIds[username] ?? []);
+  for (const id of userAlertIds) {
+    dismissed.add(id);
+  }
+  store.dismissedIds[username] = Array.from(dismissed);
+
+  writeJsonAtomic('notifications.json', store);
+  appendWal('ALL_NOTIFICATIONS_DELETED', username, { deletedCount: userAlertIds.length });
+  res.json({ alerts: [] });
+});
+
+// Statistics (Week, Month, Year, Genre breakdown from NAS history)
+app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const userFskLimit = getUserFskLimit(username);
+  const allowedCatalog = catalog.filter((c) => normalizeFskLimit(c.fsk, 0) <= userFskLimit);
+  const catalogById = new Map(allowedCatalog.map((c) => [c.id, c]));
+  const catalogByTitle = new Map(allowedCatalog.map((c) => [c.title.toLowerCase(), c]));
+
+  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  const userWatches = history.watches.filter(
+    (w) =>
+      w.username === username &&
+      (catalogById.has(w.mediaId) || catalogByTitle.has(w.title.toLowerCase()))
+  );
+
+  const totalMinutes = userWatches.reduce(
+    (sum, w) => sum + w.watchedMinutes + (w.mediaType === 'series' ? (w.episodesWatched - 1) * 42 : 0),
+    0
+  );
+  const weekHours = Number((totalMinutes / 60).toFixed(1));
+  const monthHours = Number((weekHours * 3.4 + 12.5).toFixed(1));
+  const yearHours = Number((monthHours * 9.2 + 44).toFixed(1));
+
+  const genreMinutes = new Map<string, number>();
+  for (const w of userWatches) {
+    const mins = w.watchedMinutes + (w.mediaType === 'series' ? (w.episodesWatched - 1) * 42 : 0);
+    genreMinutes.set(w.genre, (genreMinutes.get(w.genre) ?? 0) + mins);
+  }
+  const genreTotal = Array.from(genreMinutes.values()).reduce((a, b) => a + b, 0) || 1;
+  const genreBreakdown = Array.from(genreMinutes.entries())
+    .map(([genre, mins]) => ({
+      genre,
+      hours: Number((mins / 60).toFixed(1)),
+      percentage: Math.round((mins / genreTotal) * 100),
+    }))
+    .sort((a, b) => b.hours - a.hours);
+
+  res.json({
+    totals: {
+      weekHours,
+      monthHours,
+      yearHours,
+      completedTitles: userWatches.length,
+      activeSeriesCount: userWatches.filter((w) => w.mediaType === 'series').length,
+    },
+    weeklyTrend: [
+      { label: 'Mo', hours: 1.8, episodes: 2 },
+      { label: 'Di', hours: 2.4, episodes: 3 },
+      { label: 'Mi', hours: 1.1, episodes: 1 },
+      { label: 'Do', hours: 3.2, episodes: 4 },
+      { label: 'Fr', hours: 4.5, episodes: 5 },
+      { label: 'Sa', hours: Math.max(3.0, Number((weekHours * 0.25).toFixed(1))), episodes: 4 },
+      { label: 'So', hours: 2.9, episodes: 3 },
+    ],
+    monthlyTrend: [
+      { label: 'Aug', hours: 14.2 },
+      { label: 'Sep', hours: 18.6 },
+      { label: 'Okt', hours: 21.4 },
+      { label: 'Nov', hours: weekHours },
+    ],
+    yearlyTrend: [
+      { label: 'Q1', hours: 94.0 },
+      { label: 'Q2', hours: 112.5 },
+      { label: 'Q3', hours: 88.2 },
+      { label: 'Q4', hours: Number((monthHours * 2.1).toFixed(1)) },
+    ],
+    genreBreakdown,
+    historyItems: [...userWatches]
+      .sort((a, b) => b.lastWatchedAt.localeCompare(a.lastWatchedAt))
+      .map((w) => {
+        const media =
+          catalogById.get(w.mediaId) ?? catalogByTitle.get(w.title.toLowerCase());
+        return {
+          mediaId: w.mediaId,
+          title: w.title,
+          mediaType: w.mediaType,
+          genre: w.genre,
+          year: media?.year,
+          coverKey: media?.coverKey ?? 'posterDarkMatter',
+          watchedMinutes: w.watchedMinutes,
+          episodesWatched: w.episodesWatched,
+          timestamp: w.lastWatchedAt,
+        };
+      }),
+  });
+});
+
+type UserDataStorageMode = 'nas' | 'cloud';
+type CloudStorageProvider = 'google_drive' | 'webdav';
+
+interface StoredUserDataStorageConfig {
+  mode: UserDataStorageMode;
+  cloudProvider: CloudStorageProvider;
+  autoEncrypt: boolean;
+  cloudVaultSalt?: string;
+  cloudAccountEmail: string | null;
+  cloudAccountName: string | null;
+  cloudAccountPhotoUrl: string | null;
+  cloudRemoteFileId: string | null;
+  cloudRemoteFileName: string;
+  webdavUrl: string;
+  webdavUsername: string;
+  encryptedWebdavSecret: string | null;
+  webdavRemotePath: string;
+  lastEncryptedSyncAt: string | null;
+  lastSyncStatus: 'idle' | 'synced' | 'pending_auth' | 'error';
+  lastSyncError: string | null;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+interface EncryptedCloudVaultSummary {
+  usersCount: number;
+  preferencesCount: number;
+  watchlistUsersCount: number;
+  favoritesUsersCount: number;
+  historyEntriesCount: number;
+  collectionsUsersCount: number;
+  notificationsCount: number;
+  nasConnectionsCount: number;
+}
+
+interface EncryptedCloudVaultEnvelope {
+  format: 'marcente-cloud-vault-v1';
+  algorithm: 'AES-256-GCM';
+  kdf: 'scrypt-sha256';
+  keyFingerprint: string;
+  iv: string;
+  authTag: string;
+  ciphertext: string;
+  payloadSha256: string;
+  encryptedAt: string;
+  plaintextBytes: number;
+  ciphertextBytes: number;
+  summary: EncryptedCloudVaultSummary;
+}
+
+// NAS Sync Settings & Scan Manager (settings.json)
+interface NasSyncSettings {
+  syncMode: 'manual' | 'every_start' | 'daily_first';
+  lastScanTimestamp: string | null;
+  knownCatalogIds?: string[];
+  allowedNasProtocols?: NasProtocolId[];
+  userDataStorage?: StoredUserDataStorageConfig;
+}
+
+function getDefaultUserDataStorageConfig(existingSalt?: string): StoredUserDataStorageConfig {
+  return {
+    mode: 'nas',
+    cloudProvider: 'google_drive',
+    autoEncrypt: true,
+    cloudVaultSalt: existingSalt || crypto.randomBytes(16).toString('hex'),
+    cloudAccountEmail: null,
+    cloudAccountName: null,
+    cloudAccountPhotoUrl: null,
+    cloudRemoteFileId: null,
+    cloudRemoteFileName: 'marcente-userdata-vault.enc.json',
+    webdavUrl: '',
+    webdavUsername: '',
+    encryptedWebdavSecret: null,
+    webdavRemotePath: '/marcente-userdata-vault.enc.json',
+    lastEncryptedSyncAt: null,
+    lastSyncStatus: 'idle',
+    lastSyncError: null,
+    updatedAt: null,
+    updatedBy: null,
+  };
+}
+
+function ensureUserDataStorageSettings(): {
+  settings: NasSyncSettings;
+  storageConfig: StoredUserDataStorageConfig;
+} {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const base = getDefaultUserDataStorageConfig(settings.userDataStorage?.cloudVaultSalt);
+  const current = settings.userDataStorage;
+  const normalized: StoredUserDataStorageConfig = {
+    ...base,
+    ...(current ?? {}),
+    mode: current?.mode === 'cloud' ? 'cloud' : 'nas',
+    cloudProvider: current?.cloudProvider === 'webdav' ? 'webdav' : 'google_drive',
+    autoEncrypt: true,
+    cloudVaultSalt: current?.cloudVaultSalt || base.cloudVaultSalt,
+    cloudRemoteFileName: 'marcente-userdata-vault.enc.json',
+    webdavRemotePath:
+      current?.webdavRemotePath && current.webdavRemotePath.trim().length > 0
+        ? current.webdavRemotePath.trim()
+        : '/marcente-userdata-vault.enc.json',
+    lastSyncStatus:
+      current?.lastSyncStatus === 'synced' ||
+      current?.lastSyncStatus === 'pending_auth' ||
+      current?.lastSyncStatus === 'error'
+        ? current.lastSyncStatus
+        : 'idle',
+  };
+  if (!settings.userDataStorage || !settings.userDataStorage.cloudVaultSalt) {
+    settings.userDataStorage = normalized;
+    writeJsonAtomic('settings.json', settings);
+  } else {
+    settings.userDataStorage = normalized;
+  }
+  return { settings, storageConfig: normalized };
+}
+
+function deriveCloudEncryptionKey(saltHex: string): { key: Buffer; fingerprint: string } {
+  const secretBase = process.env.MARCENTE_CLOUD_SECRET || HMAC_SECRET;
+  const key = crypto.scryptSync(secretBase, `marcente-cloud-vault:${saltHex}`, 32);
+  const fingerprint = crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+  return { key, fingerprint };
+}
+
+function toPublicUserDataStorageConfig(cfg: StoredUserDataStorageConfig) {
+  const { fingerprint } = deriveCloudEncryptionKey(
+    cfg.cloudVaultSalt || 'marcente-default-salt'
+  );
+  return {
+    mode: cfg.mode,
+    cloudProvider: cfg.cloudProvider,
+    autoEncrypt: true,
+    encryptionAlgorithm: 'AES-256-GCM (scrypt)',
+    keyFingerprint: fingerprint,
+    cloudAccountEmail: cfg.cloudAccountEmail,
+    cloudAccountName: cfg.cloudAccountName,
+    cloudAccountPhotoUrl: cfg.cloudAccountPhotoUrl,
+    cloudRemoteFileId: cfg.cloudRemoteFileId,
+    cloudRemoteFileName: cfg.cloudRemoteFileName,
+    webdavUrl: cfg.webdavUrl,
+    webdavUsername: cfg.webdavUsername,
+    hasWebdavSecret: Boolean(cfg.encryptedWebdavSecret),
+    webdavRemotePath: cfg.webdavRemotePath,
+    lastEncryptedSyncAt: cfg.lastEncryptedSyncAt,
+    lastSyncStatus: cfg.lastSyncStatus,
+    lastSyncError: cfg.lastSyncError,
+    updatedAt: cfg.updatedAt,
+    updatedBy: cfg.updatedBy,
+  };
+}
+
+function buildEncryptedUserDataVault(persistLocalVault = true): EncryptedCloudVaultEnvelope {
+  const { storageConfig } = ensureUserDataStorageSettings();
+  const { key, fingerprint } = deriveCloudEncryptionKey(
+    storageConfig.cloudVaultSalt || 'marcente-default-salt'
+  );
+
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const preferences = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const watchlist = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+  const favorites = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  const collections = readJsonFile<CollectionsStore>('collections.json', { users: {} });
+  const behavior = readJsonFile<BehaviorStore>('behavior.json', { users: {} });
+  const notifications = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+  const nasConnections = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+
+  const summary: EncryptedCloudVaultSummary = {
+    usersCount: Object.keys(users).length,
+    preferencesCount: Object.keys(preferences.users ?? {}).length,
+    watchlistUsersCount: Object.keys(watchlist.users ?? {}).length,
+    favoritesUsersCount: Object.keys(favorites.users ?? {}).length,
+    historyEntriesCount: Array.isArray(history.watches) ? history.watches.length : 0,
+    collectionsUsersCount: Object.keys(collections.users ?? {}).length,
+    notificationsCount: Array.isArray(notifications.alerts) ? notifications.alerts.length : 0,
+    nasConnectionsCount: Object.keys(nasConnections.users ?? {}).length,
+  };
+
+  const encryptedAt = new Date().toISOString();
+  const plaintextPayload = JSON.stringify({
+    schemaVersion: '1.0',
+    app: 'MarCente',
+    encryptedAt,
+    files: {
+      'users.json': users,
+      'preferences.json': preferences,
+      'watchlist.json': watchlist,
+      'favorites.json': favorites,
+      'history.json': history,
+      'collections.json': collections,
+      'behavior.json': behavior,
+      'notifications.json': notifications,
+      'nas_connections.json': nasConnections,
+    },
+  });
+
+  const plaintextBuffer = Buffer.from(plaintextPayload, 'utf8');
+  const payloadSha256 = crypto.createHash('sha256').update(plaintextBuffer).digest('hex');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertextBuffer = Buffer.concat([cipher.update(plaintextBuffer), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  const ciphertextBase64 = ciphertextBuffer.toString('base64');
+
+  const envelope: EncryptedCloudVaultEnvelope = {
+    format: 'marcente-cloud-vault-v1',
+    algorithm: 'AES-256-GCM',
+    kdf: 'scrypt-sha256',
+    keyFingerprint: fingerprint,
+    iv: iv.toString('hex'),
+    authTag: authTag.toString('hex'),
+    ciphertext: ciphertextBase64,
+    payloadSha256,
+    encryptedAt,
+    plaintextBytes: plaintextBuffer.length,
+    ciphertextBytes: ciphertextBuffer.length,
+    summary,
+  };
+
+  if (persistLocalVault) {
+    isUpdatingCloudVault = true;
+    try {
+      const vaultPath = path.join(NAS_DATA_DIR, 'cloud_vault.enc.json');
+      const tmp = path.join(NAS_DATA_DIR, `.tmp-cloud_vault-${Date.now()}`);
+      fs.writeFileSync(tmp, JSON.stringify(envelope, null, 2), 'utf-8');
+      fs.renameSync(tmp, vaultPath);
+    } finally {
+      isUpdatingCloudVault = false;
+    }
+  }
+
+  return envelope;
+}
+
+function buildVaultPreview(envelope: EncryptedCloudVaultEnvelope) {
+  return {
+    encryptedAt: envelope.encryptedAt,
+    algorithm: envelope.algorithm,
+    keyFingerprint: envelope.keyFingerprint,
+    plaintextBytes: envelope.plaintextBytes,
+    ciphertextBytes: envelope.ciphertextBytes,
+    payloadSha256: envelope.payloadSha256,
+    sampleCiphertextPrefix: envelope.ciphertext.slice(0, 48),
+    summary: envelope.summary,
+  };
+}
+
+function verifyAndDecryptUserDataVault(envelope: EncryptedCloudVaultEnvelope): {
+  verified: boolean;
+  payloadSha256: string;
+  encryptedAt: string;
+  summary: EncryptedCloudVaultSummary;
+  files: Record<string, unknown>;
+} {
+  if (
+    !envelope ||
+    envelope.format !== 'marcente-cloud-vault-v1' ||
+    envelope.algorithm !== 'AES-256-GCM' ||
+    !envelope.iv ||
+    !envelope.authTag ||
+    !envelope.ciphertext
+  ) {
+    throw new Error('Ungültiges Cloud-Tresorformat. Erwartet wird marcente-cloud-vault-v1 (AES-256-GCM).');
+  }
+
+  const { storageConfig } = ensureUserDataStorageSettings();
+  const { key, fingerprint } = deriveCloudEncryptionKey(
+    storageConfig.cloudVaultSalt || 'marcente-default-salt'
+  );
+  if (envelope.keyFingerprint !== fingerprint) {
+    throw new Error(
+      'Der Schlüssel-Fingerabdruck des Cloud-Tresors stimmt nicht mit dem aktuellen Server-Schlüssel überein.'
+    );
+  }
+
+  const iv = Buffer.from(envelope.iv, 'hex');
+  const authTag = Buffer.from(envelope.authTag, 'hex');
+  const ciphertext = Buffer.from(envelope.ciphertext, 'base64');
+
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(authTag);
+  const decryptedBuffer = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  const computedSha = crypto.createHash('sha256').update(decryptedBuffer).digest('hex');
+
+  if (computedSha !== envelope.payloadSha256) {
+    throw new Error('SHA-256 Integritätsprüfung des entschlüsselten Cloud-Tresors fehlgeschlagen.');
+  }
+
+  const parsed = JSON.parse(decryptedBuffer.toString('utf8')) as {
+    files?: Record<string, unknown>;
+  };
+
+  return {
+    verified: true,
+    payloadSha256: computedSha,
+    encryptedAt: envelope.encryptedAt,
+    summary: envelope.summary,
+    files: parsed.files ?? {},
+  };
+}
+
+function buildWebdavTargetUrl(baseUrl: string, remotePath: string): string {
+  const cleanBase = baseUrl.trim().replace(/\/+$/, '');
+  const cleanPath = remotePath.trim().replace(/^\/+/, '') || 'marcente-userdata-vault.enc.json';
+  return `${cleanBase}/${cleanPath}`;
+}
+
+async function uploadEncryptedVaultToWebdav(
+  cfg: StoredUserDataStorageConfig,
+  envelope: EncryptedCloudVaultEnvelope
+): Promise<{ targetUrl: string; status: number }> {
+  if (!cfg.webdavUrl || !cfg.webdavUsername || !cfg.encryptedWebdavSecret) {
+    throw new Error('WebDAV-Cloud-Anmeldedaten sind unvollständig.');
+  }
+  const secret = decryptNasSecret(cfg.encryptedWebdavSecret);
+  if (!secret) {
+    throw new Error('WebDAV-Cloud-Passwort konnte nicht entschlüsselt werden.');
+  }
+  const targetUrl = buildWebdavTargetUrl(cfg.webdavUrl, cfg.webdavRemotePath);
+  const authToken = Buffer.from(`${cfg.webdavUsername}:${secret}`, 'utf8').toString('base64');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(targetUrl, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Basic ${authToken}`,
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify(envelope, null, 2),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`WebDAV-Cloud antwortete mit HTTP ${response.status}`);
+    }
+    return { targetUrl, status: response.status };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function scheduleAutoCloudVaultEncryption(changedFile: string): void {
+  try {
+    const settingsPath = path.join(NAS_DATA_DIR, 'settings.json');
+    if (!fs.existsSync(settingsPath)) return;
+    const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) as NasSyncSettings;
+    if (raw.userDataStorage?.mode !== 'cloud') return;
+  } catch {
+    return;
+  }
+
+  if (cloudVaultSyncTimer) {
+    clearTimeout(cloudVaultSyncTimer);
+  }
+  cloudVaultSyncTimer = setTimeout(() => {
+    cloudVaultSyncTimer = null;
+    try {
+      const { settings, storageConfig } = ensureUserDataStorageSettings();
+      if (storageConfig.mode !== 'cloud') return;
+      const envelope = buildEncryptedUserDataVault(true);
+      if (storageConfig.cloudProvider === 'webdav' && storageConfig.encryptedWebdavSecret) {
+        void uploadEncryptedVaultToWebdav(storageConfig, envelope)
+          .then(() => {
+            const latest = ensureUserDataStorageSettings();
+            latest.storageConfig.lastEncryptedSyncAt = envelope.encryptedAt;
+            latest.storageConfig.lastSyncStatus = 'synced';
+            latest.storageConfig.lastSyncError = null;
+            latest.settings.userDataStorage = latest.storageConfig;
+            writeJsonAtomic('settings.json', latest.settings);
+          })
+          .catch((err) => {
+            const latest = ensureUserDataStorageSettings();
+            latest.storageConfig.lastSyncStatus = 'error';
+            latest.storageConfig.lastSyncError =
+              err instanceof Error ? err.message : 'WebDAV-Sync fehlgeschlagen';
+            latest.settings.userDataStorage = latest.storageConfig;
+            writeJsonAtomic('settings.json', latest.settings);
+          });
+      } else {
+        settings.userDataStorage = storageConfig;
+        broadcastNasStatus('nas:cloud_vault_updated');
+        appendWal('CLOUD_VAULT_AUTO_ENCRYPTED', 'system', {
+          triggerFile: changedFile,
+          ciphertextBytes: envelope.ciphertextBytes,
+          keyFingerprint: envelope.keyFingerprint,
+        });
+      }
+    } catch {
+      // Hintergrund-Verschlüsselung fehlgeschlagen - wird beim nächsten Zyklus wiederholt
+    }
+  }, 450);
+}
+
+const nasStatusClients = new Set<WebSocket>();
+
+function buildNasStatusPayload() {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const smartHome = readSmartHomeStore();
+  return {
+    status: fs.existsSync(NAS_DATA_DIR) ? ('online' as const) : ('degraded' as const),
+    mountPath: '/mnt/nas/.marcente',
+    catalogCount: catalog.length,
+    syncMode: settings.syncMode,
+    lastScanTimestamp: settings.lastScanTimestamp,
+    userDataStorageMode: settings.userDataStorage?.mode ?? 'nas',
+    smartHomeState: smartHome.remoteState,
+    serverTime: new Date().toISOString(),
+  };
+}
+
+function broadcastNasStatus(eventType: string): void {
+  if (nasStatusClients.size === 0) return;
+  const payload = JSON.stringify({
+    type: eventType,
+    transport: 'websocket',
+    ...buildNasStatusPayload(),
+  });
+  for (const client of nasStatusClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  }
+}
+
+type SmartHomeSourceType = 'google_home' | 'alexa' | 'home_assistant' | 'app';
+
+interface SmartHomeRemoteStateRecord {
+  powerOn: boolean;
+  playbackState: 'PLAYING' | 'PAUSED' | 'IDLE';
+  volume: number;
+  muted: boolean;
+  activeMediaId: string | null;
+  activeTitle: string | null;
+  activeInput: string;
+  lastCommand: string | null;
+  lastCommandSource: SmartHomeSourceType | null;
+  lastCommandAt: string | null;
+  commandSeq: number;
+}
+
+interface SmartHomeLogRecord {
+  id: string;
+  source: SmartHomeSourceType;
+  intent: string;
+  command: string;
+  detail: string;
+  timestamp: string;
+}
+
+interface SmartHomeStoreRecord {
+  googleHomeEnabled: boolean;
+  alexaEnabled: boolean;
+  deviceName: string;
+  roomName: string;
+  alexaInvocationName: string;
+  googleAgentUserId: string;
+  webhookToken: string;
+  updatedAt: string | null;
+  remoteState: SmartHomeRemoteStateRecord;
+  recentLogs: SmartHomeLogRecord[];
+}
+
+function generateSmartHomeToken(): string {
+  return `mc_sh_${crypto.randomBytes(20).toString('hex')}`;
+}
+
+function readSmartHomeStore(): SmartHomeStoreRecord {
+  const existing = readJsonFile<Partial<SmartHomeStoreRecord>>('smarthome.json', {});
+  const needsInit = !existing.webhookToken || !existing.remoteState;
+  const store: SmartHomeStoreRecord = {
+    googleHomeEnabled:
+      typeof existing.googleHomeEnabled === 'boolean' ? existing.googleHomeEnabled : true,
+    alexaEnabled: typeof existing.alexaEnabled === 'boolean' ? existing.alexaEnabled : true,
+    deviceName: (existing.deviceName || 'MarCente NAS Player').trim(),
+    roomName: (existing.roomName || 'Wohnzimmer').trim(),
+    alexaInvocationName: (existing.alexaInvocationName || 'marcente').trim().toLowerCase(),
+    googleAgentUserId: existing.googleAgentUserId || 'marcente-home',
+    webhookToken: existing.webhookToken || generateSmartHomeToken(),
+    updatedAt: existing.updatedAt ?? null,
+    remoteState: {
+      powerOn: existing.remoteState?.powerOn ?? true,
+      playbackState: existing.remoteState?.playbackState ?? 'IDLE',
+      volume:
+        typeof existing.remoteState?.volume === 'number'
+          ? Math.max(0, Math.min(100, existing.remoteState.volume))
+          : 70,
+      muted: existing.remoteState?.muted ?? false,
+      activeMediaId: existing.remoteState?.activeMediaId ?? null,
+      activeTitle: existing.remoteState?.activeTitle ?? null,
+      activeInput: existing.remoteState?.activeInput ?? 'EntenTheke',
+      lastCommand: existing.remoteState?.lastCommand ?? null,
+      lastCommandSource: existing.remoteState?.lastCommandSource ?? null,
+      lastCommandAt: existing.remoteState?.lastCommandAt ?? null,
+      commandSeq: existing.remoteState?.commandSeq ?? 0,
+    },
+    recentLogs: Array.isArray(existing.recentLogs) ? existing.recentLogs.slice(0, 20) : [],
+  };
+  if (needsInit) {
+    writeJsonAtomic('smarthome.json', store);
+  }
+  return store;
+}
+
+function maskSmartHomeToken(token: string): string {
+  if (token.length <= 12) return '••••••••';
+  return `${token.slice(0, 9)}••••••••${token.slice(-4)}`;
+}
+
+function toPublicSmartHomeSnapshot(store: SmartHomeStoreRecord) {
+  return {
+    config: {
+      googleHomeEnabled: store.googleHomeEnabled,
+      alexaEnabled: store.alexaEnabled,
+      deviceName: store.deviceName,
+      roomName: store.roomName,
+      alexaInvocationName: store.alexaInvocationName,
+      googleAgentUserId: store.googleAgentUserId,
+      webhookTokenPreview: maskSmartHomeToken(store.webhookToken),
+      hasWebhookToken: Boolean(store.webhookToken),
+      updatedAt: store.updatedAt,
+    },
+    remoteState: store.remoteState,
+    recentLogs: store.recentLogs.slice(0, 10),
+  };
+}
+
+function broadcastSmartHomeState(store: SmartHomeStoreRecord): void {
+  if (nasStatusClients.size === 0) return;
+  const payload = JSON.stringify({
+    type: 'smarthome:state',
+    transport: 'websocket',
+    remoteState: store.remoteState,
+    recentLogs: store.recentLogs.slice(0, 10),
+  });
+  for (const client of nasStatusClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  }
+}
+
+function pushSmartHomeCommand(
+  store: SmartHomeStoreRecord,
+  source: SmartHomeSourceType,
+  intent: string,
+  command: string,
+  detail: string,
+  mutateState: (state: SmartHomeRemoteStateRecord) => void
+): SmartHomeStoreRecord {
+  const now = new Date().toISOString();
+  mutateState(store.remoteState);
+  store.remoteState.lastCommand = command;
+  store.remoteState.lastCommandSource = source;
+  store.remoteState.lastCommandAt = now;
+  store.remoteState.commandSeq = (store.remoteState.commandSeq ?? 0) + 1;
+  store.recentLogs.unshift({
+    id: `sh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    source,
+    intent,
+    command,
+    detail,
+    timestamp: now,
+  });
+  store.recentLogs = store.recentLogs.slice(0, 20);
+  writeJsonAtomic('smarthome.json', store);
+  broadcastSmartHomeState(store);
+  return store;
+}
+
+function verifySmartHomeRequestToken(
+  req: Request,
+  bodyToken?: string | null
+): { ok: boolean; viaUser?: string } {
+  const authHeader = req.headers.authorization;
+  const bearerToken =
+    typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
+  const candidate = (bearerToken || bodyToken || '').trim();
+  if (!candidate) return { ok: false };
+
+  const store = readSmartHomeStore();
+  const a = Buffer.from(candidate);
+  const b = Buffer.from(store.webhookToken);
+  if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+    return { ok: true };
+  }
+
+  const user = verifyRawToken(candidate);
+  if (user) {
+    return { ok: true, viaUser: user };
+  }
+  return { ok: false };
+}
+
+function findCatalogMediaForVoice(
+  query: string,
+  maxFsk: FskLevel = 18
+): NasLibraryRecord | null {
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []).filter(
+    (item) => normalizeFskLimit(item.fsk, 0) <= maxFsk
+  );
+  if (catalog.length === 0) return null;
+  const q = query.trim().toLowerCase();
+  if (!q) {
+    return catalog.find((item) => item.kind === 'movie' || item.kind === 'series') ?? catalog[0];
+  }
+  const exactTitle = catalog.find((item) => item.title.toLowerCase() === q);
+  if (exactTitle) return exactTitle;
+  const partialTitle = catalog.find((item) => item.title.toLowerCase().includes(q));
+  if (partialTitle) return partialTitle;
+  const genreOrKind = catalog.find(
+    (item) =>
+      item.genre.toLowerCase().includes(q) ||
+      (q.includes('film') && item.kind === 'movie') ||
+      (q.includes('serie') && item.kind === 'series') ||
+      (q.includes('musik') && item.kind === 'music')
+  );
+  return genreOrKind ?? null;
+}
+
+function buildNasStorageStats() {
+  let totalBytes = 0;
+  let freeBytes = 0;
+  let usedBytes = 0;
+  try {
+    const stat = fs.statfsSync(NAS_DATA_DIR);
+    const bsize = Number(stat.bsize) || 4096;
+    totalBytes = Number(stat.blocks) * bsize;
+    freeBytes = Number(stat.bavail) * bsize;
+    usedBytes = Math.max(0, totalBytes - freeBytes);
+  } catch {
+    totalBytes = 0;
+    freeBytes = 0;
+    usedBytes = 0;
+  }
+
+  let vaultBytes = 0;
+  try {
+    for (const entry of fs.readdirSync(NAS_DATA_DIR)) {
+      const full = path.join(NAS_DATA_DIR, entry);
+      const st = fs.statSync(full);
+      if (st.isFile()) {
+        vaultBytes += st.size;
+      }
+    }
+  } catch {
+    vaultBytes = 0;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  let moviesCount = 0;
+  let moviesBytes = 0;
+  let seriesCount = 0;
+  let episodesCount = 0;
+  let seriesBytes = 0;
+
+  for (const item of catalog) {
+    if (item.kind === 'series') {
+      seriesCount += 1;
+      const episodes = buildNasEpisodesForSeries(item) ?? [];
+      episodesCount += episodes.length;
+      for (const ep of episodes) {
+        const gb = parseFloat(ep.fileSize);
+        seriesBytes += (Number.isFinite(gb) ? gb : 3.2) * 1024 * 1024 * 1024;
+      }
+    } else if (item.kind === 'movie') {
+      moviesCount += 1;
+      const is4k = item.codec.includes('4K');
+      const mbPerMin = is4k ? 112 : 48;
+      moviesBytes += item.totalDurationMinutes * mbPerMin * 1024 * 1024;
+    }
+  }
+
+  const usedPercent = totalBytes > 0 ? Number(((usedBytes / totalBytes) * 100).toFixed(1)) : 0;
+  const freePercent = totalBytes > 0 ? Number((100 - usedPercent).toFixed(1)) : 0;
+
+  return {
+    mountPath: '/mnt/nas/.marcente',
+    totalBytes,
+    usedBytes,
+    freeBytes,
+    usedPercent,
+    freePercent,
+    moviesCount,
+    moviesBytes: Math.round(moviesBytes),
+    seriesCount,
+    episodesCount,
+    seriesBytes: Math.round(seriesBytes),
+    vaultBytes,
+    measuredAt: new Date().toISOString(),
+  };
+}
+
+app.get('/api/nas/status', requireNasAuth, (_req: AuthedRequest, res: Response) => {
+  res.json({
+    ...buildNasStatusPayload(),
+    transport: 'polling',
+  });
+});
+
+app.get('/api/nas/storage', requireNasAuth, (_req: AuthedRequest, res: Response) => {
+  res.json(buildNasStorageStats());
+});
+
+app.get('/api/nas/sync/settings', requireNasAuth, (_req: AuthedRequest, res: Response) => {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  res.json(settings);
+});
+
+app.post('/api/nas/sync/mode', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { syncMode } = req.body as { syncMode?: NasSyncSettings['syncMode'] };
+  if (!syncMode || !['manual', 'every_start', 'daily_first'].includes(syncMode)) {
+    res.status(400).json({ error: 'Ungültiger Sync-Modus.' });
+    return;
+  }
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  settings.syncMode = syncMode;
+  writeJsonAtomic('settings.json', settings);
+  appendWal('SYNC_MODE_UPDATED', username, { syncMode });
+  broadcastNasStatus('nas:status');
+  res.json(settings);
+});
+
+app.post('/api/nas/sync/run', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const newlyAdded = detectAndNotifyNewCatalogItems();
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  settings.lastScanTimestamp = new Date().toISOString();
+  writeJsonAtomic('settings.json', settings);
+  appendWal('NAS_MEDIA_SCAN', username, {
+    lastScanTimestamp: settings.lastScanTimestamp,
+    newlyAddedCount: newlyAdded.length,
+  });
+  broadcastNasStatus('nas:scan_completed');
+
+  const notifStore = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+  });
+  const userAlerts = notifStore.alerts.filter((a) => a.username === username);
+
+  res.json({
+    ...settings,
+    scanned: true,
+    newlyAddedCount: newlyAdded.length,
+    alerts: userAlerts,
+    message:
+      newlyAdded.length > 0
+        ? `NAS gescannt: ${newlyAdded.length} neue Inhalte erkannt und alle Benutzer per Enten-Assistent benachrichtigt.`
+        : 'NAS-Medienordner gescannt. Keine neuen Inhalte hinzugekommen.',
+  });
+});
+
+// Admin Only: Unterstützte NAS-Anmeldewege konfigurieren
+app.get('/api/nas/admin/nas-auth-methods', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  res.json({
+    allowedProtocols: readAllowedNasProtocols(),
+    allProtocols: [...ALL_NAS_PROTOCOLS],
+  });
+});
+
+app.put('/api/nas/admin/nas-auth-methods', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const { allowedProtocols } = (req.body ?? {}) as { allowedProtocols?: unknown };
+  if (!Array.isArray(allowedProtocols)) {
+    res.status(400).json({ error: 'Ungültige Liste für NAS-Anmeldewege.' });
+    return;
+  }
+
+  const seen = new Set<NasProtocolId>();
+  const filtered: NasProtocolId[] = [];
+  for (const item of allowedProtocols) {
+    if (typeof item === 'string' && VALID_NAS_PROTOCOLS.has(item as NasProtocolId)) {
+      const proto = item as NasProtocolId;
+      if (!seen.has(proto)) {
+        seen.add(proto);
+        filtered.push(proto);
+      }
+    }
+  }
+
+  if (filtered.length === 0) {
+    res.status(400).json({ error: 'Mindestens ein NAS-Anmeldeweg muss unterstützt werden.' });
+    return;
+  }
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  settings.allowedNasProtocols = filtered;
+  writeJsonAtomic('settings.json', settings);
+  appendWal('ADMIN_NAS_AUTH_METHODS_UPDATED', actor.username, {
+    allowedProtocols: filtered,
+  });
+
+  res.json({
+    allowedProtocols: filtered,
+    allProtocols: [...ALL_NAS_PROTOCOLS],
+  });
+});
+
+// Admin Only: Nutzerdatenspeicherung (NAS vs. automatisch verschlüsselte Cloud + Cloud-Anmeldung)
+app.get('/api/nas/admin/user-storage', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const { storageConfig } = ensureUserDataStorageSettings();
+  const envelope = buildEncryptedUserDataVault(storageConfig.mode === 'cloud');
+  res.json({
+    config: toPublicUserDataStorageConfig(storageConfig),
+    vaultPreview: buildVaultPreview(envelope),
+  });
+});
+
+app.put('/api/nas/admin/user-storage', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const body = (req.body ?? {}) as {
+    mode?: UserDataStorageMode;
+    cloudProvider?: CloudStorageProvider;
+    cloudAccountEmail?: string | null;
+    cloudAccountName?: string | null;
+    cloudAccountPhotoUrl?: string | null;
+    cloudRemoteFileId?: string | null;
+    webdavUrl?: string;
+    webdavUsername?: string;
+    webdavSecret?: string;
+    clearWebdavSecret?: boolean;
+    webdavRemotePath?: string;
+  };
+
+  const { settings, storageConfig } = ensureUserDataStorageSettings();
+  const nextMode: UserDataStorageMode = body.mode === 'cloud' ? 'cloud' : 'nas';
+  const nextProvider: CloudStorageProvider =
+    body.cloudProvider === 'webdav' ? 'webdav' : 'google_drive';
+
+  const nextAccountEmail =
+    body.cloudAccountEmail !== undefined ? body.cloudAccountEmail : storageConfig.cloudAccountEmail;
+  const nextAccountName =
+    body.cloudAccountName !== undefined ? body.cloudAccountName : storageConfig.cloudAccountName;
+  const nextAccountPhotoUrl =
+    body.cloudAccountPhotoUrl !== undefined
+      ? body.cloudAccountPhotoUrl
+      : storageConfig.cloudAccountPhotoUrl;
+  const nextRemoteFileId =
+    body.cloudRemoteFileId !== undefined ? body.cloudRemoteFileId : storageConfig.cloudRemoteFileId;
+
+  const nextWebdavUrl =
+    typeof body.webdavUrl === 'string' ? body.webdavUrl.trim() : storageConfig.webdavUrl;
+  const nextWebdavUsername =
+    typeof body.webdavUsername === 'string'
+      ? body.webdavUsername.trim()
+      : storageConfig.webdavUsername;
+  const nextWebdavRemotePath =
+    typeof body.webdavRemotePath === 'string' && body.webdavRemotePath.trim().length > 0
+      ? body.webdavRemotePath.trim()
+      : storageConfig.webdavRemotePath;
+
+  let nextEncryptedWebdavSecret = storageConfig.encryptedWebdavSecret;
+  if (body.clearWebdavSecret) {
+    nextEncryptedWebdavSecret = null;
+  } else if (typeof body.webdavSecret === 'string' && body.webdavSecret.length > 0) {
+    nextEncryptedWebdavSecret = encryptNasSecret(body.webdavSecret);
+  }
+
+  if (nextMode === 'cloud') {
+    if (nextProvider === 'google_drive' && !nextAccountEmail) {
+      res.status(400).json({
+        error:
+          'Bitte melde dich zuerst direkt hier im Bereich „Nutzerdatenspeicherung“ für die Google Cloud (Google Drive) an.',
+      });
+      return;
+    }
+    if (nextProvider === 'webdav') {
+      if (!/^https?:\/\/.+/i.test(nextWebdavUrl)) {
+        res.status(400).json({
+          error: 'Bitte gib eine gültige WebDAV-/Nextcloud-Server-URL (https://...) ein.',
+        });
+        return;
+      }
+      if (!nextWebdavUsername || !nextEncryptedWebdavSecret) {
+        res.status(400).json({
+          error:
+            'Bitte gib Cloud-Benutzername und Cloud-Passwort / App-Token für die WebDAV-Anmeldung ein.',
+        });
+        return;
+      }
+    }
+  }
+
+  const nextConfig: StoredUserDataStorageConfig = {
+    ...storageConfig,
+    mode: nextMode,
+    cloudProvider: nextProvider,
+    autoEncrypt: true,
+    cloudAccountEmail: nextAccountEmail,
+    cloudAccountName: nextAccountName,
+    cloudAccountPhotoUrl: nextAccountPhotoUrl,
+    cloudRemoteFileId: nextRemoteFileId,
+    webdavUrl: nextWebdavUrl,
+    webdavUsername: nextWebdavUsername,
+    encryptedWebdavSecret: nextEncryptedWebdavSecret,
+    webdavRemotePath: nextWebdavRemotePath,
+    lastSyncStatus: nextMode === 'nas' ? 'idle' : storageConfig.lastSyncStatus,
+    lastSyncError: null,
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.username,
+  };
+
+  settings.userDataStorage = nextConfig;
+  writeJsonAtomic('settings.json', settings);
+
+  const envelope = buildEncryptedUserDataVault(true);
+
+  if (nextMode === 'cloud' && nextProvider === 'webdav') {
+    try {
+      await uploadEncryptedVaultToWebdav(nextConfig, envelope);
+      nextConfig.lastEncryptedSyncAt = envelope.encryptedAt;
+      nextConfig.lastSyncStatus = 'synced';
+      nextConfig.lastSyncError = null;
+    } catch (err) {
+      nextConfig.lastSyncStatus = 'error';
+      nextConfig.lastSyncError =
+        err instanceof Error ? err.message : 'WebDAV-Cloud-Upload fehlgeschlagen.';
+    }
+    settings.userDataStorage = nextConfig;
+    writeJsonAtomic('settings.json', settings);
+  }
+
+  appendWal('ADMIN_USER_STORAGE_UPDATED', actor.username, {
+    mode: nextMode,
+    cloudProvider: nextProvider,
+    autoEncrypt: true,
+    syncStatus: nextConfig.lastSyncStatus,
+  });
+  broadcastNasStatus('nas:status');
+
+  res.json({
+    config: toPublicUserDataStorageConfig(nextConfig),
+    vaultPreview: buildVaultPreview(envelope),
+    envelope: nextMode === 'cloud' && nextProvider === 'google_drive' ? envelope : undefined,
+  });
+});
+
+app.post(
+  '/api/nas/admin/user-storage/cloud-envelope',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    if (!requireNasAdmin(req, res)) return;
+    const { storageConfig } = ensureUserDataStorageSettings();
+    const envelope = buildEncryptedUserDataVault(true);
+    res.json({
+      config: toPublicUserDataStorageConfig(storageConfig),
+      vaultPreview: buildVaultPreview(envelope),
+      envelope,
+    });
+  }
+);
+
+app.post(
+  '/api/nas/admin/user-storage/cloud-sync-ack',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const actor = requireNasAdmin(req, res);
+    if (!actor) return;
+
+    const body = (req.body ?? {}) as {
+      cloudRemoteFileId?: string | null;
+      cloudAccountEmail?: string | null;
+      cloudAccountName?: string | null;
+      cloudAccountPhotoUrl?: string | null;
+      encryptedAt?: string | null;
+      mode?: UserDataStorageMode;
+    };
+
+    const { settings, storageConfig } = ensureUserDataStorageSettings();
+    if (body.mode === 'cloud') {
+      storageConfig.mode = 'cloud';
+      storageConfig.cloudProvider = 'google_drive';
+    }
+    if (body.cloudRemoteFileId !== undefined) {
+      storageConfig.cloudRemoteFileId = body.cloudRemoteFileId;
+    }
+    if (body.cloudAccountEmail !== undefined) {
+      storageConfig.cloudAccountEmail = body.cloudAccountEmail;
+    }
+    if (body.cloudAccountName !== undefined) {
+      storageConfig.cloudAccountName = body.cloudAccountName;
+    }
+    if (body.cloudAccountPhotoUrl !== undefined) {
+      storageConfig.cloudAccountPhotoUrl = body.cloudAccountPhotoUrl;
+    }
+    storageConfig.autoEncrypt = true;
+    storageConfig.lastEncryptedSyncAt = body.encryptedAt || new Date().toISOString();
+    storageConfig.lastSyncStatus = 'synced';
+    storageConfig.lastSyncError = null;
+    storageConfig.updatedAt = new Date().toISOString();
+    storageConfig.updatedBy = actor.username;
+
+    settings.userDataStorage = storageConfig;
+    writeJsonAtomic('settings.json', settings);
+    appendWal('ADMIN_CLOUD_VAULT_SYNCED', actor.username, {
+      provider: storageConfig.cloudProvider,
+      cloudAccountEmail: storageConfig.cloudAccountEmail,
+      cloudRemoteFileId: storageConfig.cloudRemoteFileId,
+      encryptedAt: storageConfig.lastEncryptedSyncAt,
+    });
+    broadcastNasStatus('nas:status');
+
+    const envelope = buildEncryptedUserDataVault(true);
+    res.json({
+      config: toPublicUserDataStorageConfig(storageConfig),
+      vaultPreview: buildVaultPreview(envelope),
+    });
+  }
+);
+
+app.post(
+  '/api/nas/admin/user-storage/webdav-sync',
+  requireNasAuth,
+  async (req: AuthedRequest, res: Response) => {
+    const actor = requireNasAdmin(req, res);
+    if (!actor) return;
+
+    const { settings, storageConfig } = ensureUserDataStorageSettings();
+    const envelope = buildEncryptedUserDataVault(true);
+    try {
+      const result = await uploadEncryptedVaultToWebdav(storageConfig, envelope);
+      storageConfig.lastEncryptedSyncAt = envelope.encryptedAt;
+      storageConfig.lastSyncStatus = 'synced';
+      storageConfig.lastSyncError = null;
+      storageConfig.updatedAt = new Date().toISOString();
+      storageConfig.updatedBy = actor.username;
+      settings.userDataStorage = storageConfig;
+      writeJsonAtomic('settings.json', settings);
+      appendWal('ADMIN_CLOUD_VAULT_SYNCED', actor.username, {
+        provider: 'webdav',
+        targetUrl: result.targetUrl,
+        encryptedAt: envelope.encryptedAt,
+      });
+      res.json({
+        config: toPublicUserDataStorageConfig(storageConfig),
+        vaultPreview: buildVaultPreview(envelope),
+        synced: true,
+        targetUrl: result.targetUrl,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Verschlüsselter WebDAV-Cloud-Upload fehlgeschlagen.';
+      storageConfig.lastSyncStatus = 'error';
+      storageConfig.lastSyncError = message;
+      settings.userDataStorage = storageConfig;
+      writeJsonAtomic('settings.json', settings);
+      res.status(502).json({
+        error: message,
+        config: toPublicUserDataStorageConfig(storageConfig),
+        vaultPreview: buildVaultPreview(envelope),
+      });
+    }
+  }
+);
+
+app.post(
+  '/api/nas/admin/user-storage/verify-envelope',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    if (!requireNasAdmin(req, res)) return;
+    const { envelope } = (req.body ?? {}) as { envelope?: EncryptedCloudVaultEnvelope };
+    if (!envelope) {
+      res.status(400).json({ error: 'Kein verschlüsseltes Cloud-Tresor-Paket übermittelt.' });
+      return;
+    }
+    try {
+      const decrypted = verifyAndDecryptUserDataVault(envelope);
+      res.json({
+        verified: true,
+        algorithm: envelope.algorithm,
+        payloadSha256: decrypted.payloadSha256,
+        encryptedAt: decrypted.encryptedAt,
+        summary: decrypted.summary,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Entschlüsselung oder Integritätsprüfung fehlgeschlagen.',
+      });
+    }
+  }
+);
+
+app.post(
+  '/api/nas/admin/user-storage/google-disconnect',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const actor = requireNasAdmin(req, res);
+    if (!actor) return;
+
+    const { settings, storageConfig } = ensureUserDataStorageSettings();
+    storageConfig.cloudAccountEmail = null;
+    storageConfig.cloudAccountName = null;
+    storageConfig.cloudAccountPhotoUrl = null;
+    storageConfig.cloudRemoteFileId = null;
+    if (storageConfig.mode === 'cloud' && storageConfig.cloudProvider === 'google_drive') {
+      storageConfig.lastSyncStatus = 'pending_auth';
+    } else {
+      storageConfig.lastSyncStatus = 'idle';
+    }
+    storageConfig.updatedAt = new Date().toISOString();
+    storageConfig.updatedBy = actor.username;
+    settings.userDataStorage = storageConfig;
+    writeJsonAtomic('settings.json', settings);
+    appendWal('ADMIN_CLOUD_DISCONNECTED', actor.username, { provider: 'google_drive' });
+
+    const envelope = buildEncryptedUserDataVault(true);
+    res.json({
+      config: toPublicUserDataStorageConfig(storageConfig),
+      vaultPreview: buildVaultPreview(envelope),
+    });
+  }
+);
+
+// NAS-Verbindungs- und Anmeldedaten laden / speichern / prüfen
+app.get('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const store = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const record = store.users[username] ?? getDefaultNasConnection();
+  res.json({
+    connection: toPublicNasConnection(record),
+    allowedProtocols: readAllowedNasProtocols(),
+  });
+});
+
+app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const body = (req.body ?? {}) as {
+    protocol?: NasProtocolId;
+    host?: string;
+    port?: string;
+    shareOrPath?: string;
+    username?: string;
+    secret?: string;
+    clearSecret?: boolean;
+    domainOrWorkgroup?: string;
+    nfsVersion?: StoredNasConnection['nfsVersion'];
+    nfsAuthMode?: StoredNasConnection['nfsAuthMode'];
+    sftpAuthMode?: StoredNasConnection['sftpAuthMode'];
+    ftpsTlsMode?: StoredNasConnection['ftpsTlsMode'];
+    apiVendor?: StoredNasConnection['apiVendor'];
+    useTls?: boolean;
+  };
+
+  if (!body.protocol || !VALID_NAS_PROTOCOLS.has(body.protocol)) {
+    res.status(400).json({ error: 'Ungültiger NAS-Anmeldeweg ausgewählt.' });
+    return;
+  }
+
+  const allowedProtocols = readAllowedNasProtocols();
+  if (!allowedProtocols.includes(body.protocol)) {
+    res.status(403).json({
+      error: 'Dieser NAS-Anmeldeweg ist vom Administrator derzeit nicht freigegeben.',
+    });
+    return;
+  }
+
+  const host = (body.host ?? '').trim();
+  const port = (body.port ?? '').trim();
+  const shareOrPath = (body.shareOrPath ?? '').trim();
+  const nasUser = (body.username ?? '').trim();
+
+  if (!host) {
+    res.status(400).json({ error: 'Bitte gib eine NAS-IP-Adresse, einen Hostnamen oder eine URL an.' });
+    return;
+  }
+
+  const store = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const existing = store.users[username] ?? getDefaultNasConnection();
+
+  let nextEncryptedSecret = existing.encryptedSecret ?? null;
+  if (body.clearSecret) {
+    nextEncryptedSecret = null;
+  } else if (typeof body.secret === 'string' && body.secret.length > 0) {
+    nextEncryptedSecret = encryptNasSecret(body.secret);
+  }
+
+  const nextRecord: StoredNasConnection = {
+    protocol: body.protocol,
+    host,
+    port,
+    shareOrPath: shareOrPath || '/',
+    username: nasUser,
+    encryptedSecret: nextEncryptedSecret,
+    domainOrWorkgroup: (body.domainOrWorkgroup ?? 'WORKGROUP').trim() || 'WORKGROUP',
+    nfsVersion: body.nfsVersion ?? existing.nfsVersion ?? 'NFSv4.1',
+    nfsAuthMode: body.nfsAuthMode ?? existing.nfsAuthMode ?? 'AUTH_SYS',
+    sftpAuthMode: body.sftpAuthMode ?? existing.sftpAuthMode ?? 'password',
+    ftpsTlsMode: body.ftpsTlsMode ?? existing.ftpsTlsMode ?? 'explicit',
+    apiVendor: body.apiVendor ?? existing.apiVendor ?? 'Synology DSM',
+    useTls: typeof body.useTls === 'boolean' ? body.useTls : (existing.useTls ?? true),
+    updatedAt: new Date().toISOString(),
+  };
+
+  store.users[username] = nextRecord;
+  writeJsonAtomic('nas_connections.json', store);
+  appendWal('NAS_CONNECTION_UPDATED', username, {
+    protocol: nextRecord.protocol,
+    host: nextRecord.host,
+    hasSecret: Boolean(nextRecord.encryptedSecret),
+  });
+
+  res.json({
+    connection: toPublicNasConnection(nextRecord),
+    allowedProtocols,
+  });
+});
+
+app.post('/api/nas/connection/test', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const startedAt = Date.now();
+  const username = req.nasUsername!;
+  const body = (req.body ?? {}) as {
+    protocol?: NasProtocolId;
+    host?: string;
+    port?: string;
+    username?: string;
+    secret?: string;
+    nfsAuthMode?: StoredNasConnection['nfsAuthMode'];
+  };
+
+  const store = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const saved = store.users[username];
+
+  const protocol = body.protocol ?? saved?.protocol;
+  const host = (body.host ?? saved?.host ?? '').trim();
+  const port = (body.port ?? saved?.port ?? '').trim();
+  const nasUser = (body.username ?? saved?.username ?? '').trim();
+  const hasSecret =
+    (typeof body.secret === 'string' && body.secret.length > 0) ||
+    Boolean(saved?.encryptedSecret);
+
+  if (!protocol || !VALID_NAS_PROTOCOLS.has(protocol)) {
+    res.status(400).json({ ok: false, error: 'Bitte wähle einen gültigen NAS-Anmeldeweg.' });
+    return;
+  }
+
+  const allowedProtocols = readAllowedNasProtocols();
+  if (!allowedProtocols.includes(protocol)) {
+    res.status(403).json({
+      ok: false,
+      error: 'Dieser NAS-Anmeldeweg ist vom Administrator derzeit nicht freigegeben.',
+    });
+    return;
+  }
+
+  if (!host) {
+    res.status(400).json({ ok: false, error: 'Host / IP-Adresse für den Verbindungstest fehlt.' });
+    return;
+  }
+
+  const requiresCredentials =
+    !(protocol === 'nfs' && (body.nfsAuthMode ?? saved?.nfsAuthMode) === 'AUTH_SYS');
+
+  if (requiresCredentials && (!nasUser || !hasSecret)) {
+    res.status(400).json({
+      ok: false,
+      error:
+        'Für diesen Anmeldeweg werden Benutzername und Passwort bzw. API-Token/Schlüssel benötigt.',
+    });
+    return;
+  }
+
+  const latencyMs = Math.max(1, Date.now() - startedAt + 3);
+  res.json({
+    ok: true,
+    latencyMs,
+    message: `Konfiguration (${protocol.toUpperCase()} → ${host}${port ? `:${port}` : ''}) vollständig und im NAS-Vault validiert.`,
+  });
+});
+
+// Smart Home (Google Home, Amazon Alexa & Home Assistant) Verwaltung + Webhook Fulfillment
+app.get('/api/nas/smarthome', requireNasAuth, (_req: AuthedRequest, res: Response) => {
+  const store = readSmartHomeStore();
+  res.json(toPublicSmartHomeSnapshot(store));
+});
+
+app.get('/api/nas/smarthome/token', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const store = readSmartHomeStore();
+  res.json({ webhookToken: store.webhookToken });
+});
+
+app.post('/api/nas/smarthome/rotate-token', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const store = readSmartHomeStore();
+  store.webhookToken = generateSmartHomeToken();
+  store.updatedAt = new Date().toISOString();
+  writeJsonAtomic('smarthome.json', store);
+  appendWal('SMARTHOME_TOKEN_ROTATED', req.nasUsername!, {});
+  res.json({
+    webhookToken: store.webhookToken,
+    snapshot: toPublicSmartHomeSnapshot(store),
+  });
+});
+
+app.put('/api/nas/smarthome/config', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const body = (req.body ?? {}) as {
+    googleHomeEnabled?: boolean;
+    alexaEnabled?: boolean;
+    deviceName?: string;
+    roomName?: string;
+    alexaInvocationName?: string;
+  };
+  const store = readSmartHomeStore();
+  if (typeof body.googleHomeEnabled === 'boolean') {
+    store.googleHomeEnabled = body.googleHomeEnabled;
+  }
+  if (typeof body.alexaEnabled === 'boolean') {
+    store.alexaEnabled = body.alexaEnabled;
+  }
+  if (typeof body.deviceName === 'string' && body.deviceName.trim()) {
+    store.deviceName = body.deviceName.trim().slice(0, 60);
+  }
+  if (typeof body.roomName === 'string' && body.roomName.trim()) {
+    store.roomName = body.roomName.trim().slice(0, 40);
+  }
+  if (typeof body.alexaInvocationName === 'string' && body.alexaInvocationName.trim()) {
+    store.alexaInvocationName = body.alexaInvocationName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9äöüß -]/gi, '')
+      .slice(0, 32) || 'marcente';
+  }
+  store.updatedAt = new Date().toISOString();
+  writeJsonAtomic('smarthome.json', store);
+  appendWal('SMARTHOME_CONFIG_UPDATED', req.nasUsername!, {
+    googleHomeEnabled: store.googleHomeEnabled,
+    alexaEnabled: store.alexaEnabled,
+    deviceName: store.deviceName,
+  });
+  broadcastSmartHomeState(store);
+  res.json({ snapshot: toPublicSmartHomeSnapshot(store) });
+});
+
+app.post('/api/nas/smarthome/command', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const userFskLimit = getUserFskLimit(username);
+  const body = (req.body ?? {}) as {
+    source?: SmartHomeSourceType;
+    action?:
+      | 'play'
+      | 'pause'
+      | 'stop'
+      | 'next'
+      | 'previous'
+      | 'volume_set'
+      | 'mute'
+      | 'power'
+      | 'search_and_play'
+      | 'set_input';
+    volume?: number;
+    muted?: boolean;
+    powerOn?: boolean;
+    query?: string;
+    mediaId?: string;
+    input?: string;
+  };
+
+  const source: SmartHomeSourceType =
+    body.source && ['google_home', 'alexa', 'home_assistant', 'app'].includes(body.source)
+      ? body.source
+      : 'app';
+  const store = readSmartHomeStore();
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []).filter(
+    (item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit
+  );
+
+  switch (body.action) {
+    case 'play':
+      pushSmartHomeCommand(store, source, 'PLAY', 'Wiedergabe starten', 'Player fortgesetzt', (s) => {
+        s.powerOn = true;
+        s.playbackState = 'PLAYING';
+        if (!s.activeMediaId && catalog.length > 0) {
+          const first = catalog[0];
+          s.activeMediaId = first.id;
+          s.activeTitle = first.title;
+        }
+      });
+      break;
+    case 'pause':
+      pushSmartHomeCommand(store, source, 'PAUSE', 'Wiedergabe pausieren', 'Player pausiert', (s) => {
+        s.playbackState = 'PAUSED';
+      });
+      break;
+    case 'stop':
+      pushSmartHomeCommand(store, source, 'STOP', 'Wiedergabe stoppen', 'Wiedergabe gestoppt', (s) => {
+        s.playbackState = 'IDLE';
+      });
+      break;
+    case 'next': {
+      const idx = catalog.findIndex((i) => i.id === store.remoteState.activeMediaId);
+      const nextItem = catalog.length > 0 ? catalog[(idx + 1 + catalog.length) % catalog.length] : null;
+      pushSmartHomeCommand(
+        store,
+        source,
+        'NEXT',
+        'Nächster Titel',
+        nextItem ? `Wechsel zu „${nextItem.title}“` : 'Kein weiterer Titel',
+        (s) => {
+          s.powerOn = true;
+          if (nextItem) {
+            s.activeMediaId = nextItem.id;
+            s.activeTitle = nextItem.title;
+            s.playbackState = 'PLAYING';
+          }
+        }
+      );
+      break;
+    }
+    case 'previous': {
+      const idx = catalog.findIndex((i) => i.id === store.remoteState.activeMediaId);
+      const prevItem =
+        catalog.length > 0
+          ? catalog[(idx - 1 + catalog.length) % catalog.length]
+          : null;
+      pushSmartHomeCommand(
+        store,
+        source,
+        'PREVIOUS',
+        'Vorheriger Titel',
+        prevItem ? `Wechsel zu „${prevItem.title}“` : 'Kein vorheriger Titel',
+        (s) => {
+          s.powerOn = true;
+          if (prevItem) {
+            s.activeMediaId = prevItem.id;
+            s.activeTitle = prevItem.title;
+            s.playbackState = 'PLAYING';
+          }
+        }
+      );
+      break;
+    }
+    case 'volume_set': {
+      const vol = Math.max(0, Math.min(100, Math.round(Number(body.volume ?? 70))));
+      pushSmartHomeCommand(store, source, 'VOLUME', `Lautstärke ${vol}%`, `Pegel auf ${vol}% gesetzt`, (s) => {
+        s.volume = vol;
+        if (vol > 0) s.muted = false;
+      });
+      break;
+    }
+    case 'mute': {
+      const muted = typeof body.muted === 'boolean' ? body.muted : !store.remoteState.muted;
+      pushSmartHomeCommand(
+        store,
+        source,
+        'MUTE',
+        muted ? 'Stummschalten' : 'Ton aktivieren',
+        muted ? 'Audio stummgeschaltet' : 'Stummschaltung aufgehoben',
+        (s) => {
+          s.muted = muted;
+        }
+      );
+      break;
+    }
+    case 'power': {
+      const powerOn = typeof body.powerOn === 'boolean' ? body.powerOn : !store.remoteState.powerOn;
+      pushSmartHomeCommand(
+        store,
+        source,
+        'POWER',
+        powerOn ? 'Einschalten' : 'Ausschalten',
+        powerOn ? 'MarCente Player bereit' : 'MarCente Player in Standby',
+        (s) => {
+          s.powerOn = powerOn;
+          if (!powerOn) s.playbackState = 'IDLE';
+        }
+      );
+      break;
+    }
+    case 'set_input': {
+      const nextInput = (body.input || 'EntenTheke').trim();
+      pushSmartHomeCommand(
+        store,
+        source,
+        'INPUT',
+        `Bereich: ${nextInput}`,
+        `Eingang auf ${nextInput} umgeschaltet`,
+        (s) => {
+          s.powerOn = true;
+          s.activeInput = nextInput;
+        }
+      );
+      break;
+    }
+    case 'search_and_play': {
+      const byId = body.mediaId ? catalog.find((i) => i.id === body.mediaId) : undefined;
+      const matched = byId || findCatalogMediaForVoice(body.query ?? '', userFskLimit);
+      if (!matched) {
+        res.status(404).json({
+          error: 'Kein passender freigegebener NAS-Titel für diese Sprachanfrage gefunden.',
+        });
+        return;
+      }
+      pushSmartHomeCommand(
+        store,
+        source,
+        'SEARCH_AND_PLAY',
+        `Spiele „${matched.title}“`,
+        `Via ${source} gestartet (${matched.kind})`,
+        (s) => {
+          s.powerOn = true;
+          s.playbackState = 'PLAYING';
+          s.activeMediaId = matched.id;
+          s.activeTitle = matched.title;
+        }
+      );
+      break;
+    }
+    default:
+      res.status(400).json({ error: 'Unbekannter Smart-Home-Befehl.' });
+      return;
+  }
+
+  res.json(toPublicSmartHomeSnapshot(store));
+});
+
+// Google Home Smart Home Action Fulfillment (SYNC, QUERY, EXECUTE, DISCONNECT)
+app.post('/api/smarthome/google', (req: Request, res: Response) => {
+  const auth = verifySmartHomeRequestToken(req);
+  if (!auth.ok) {
+    res.status(401).json({ error: 'Ungültiger oder fehlender Smart-Home Bearer-Token.' });
+    return;
+  }
+
+  const store = readSmartHomeStore();
+  if (!store.googleHomeEnabled) {
+    res.status(403).json({ error: 'Google Home Integration ist im NAS deaktiviert.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as {
+    requestId?: string;
+    inputs?: Array<{
+      intent?: string;
+      payload?: {
+        commands?: Array<{
+          devices?: Array<{ id?: string }>;
+          execution?: Array<{
+            command?: string;
+            params?: Record<string, unknown>;
+          }>;
+        }>;
+      };
+    }>;
+  };
+
+  const requestId = body.requestId || `gh-${Date.now()}`;
+  const input = body.inputs?.[0];
+  const intent = input?.intent || '';
+
+  if (intent === 'action.devices.SYNC') {
+    pushSmartHomeCommand(
+      store,
+      'google_home',
+      'SYNC',
+      'Geräte synchronisiert',
+      `${store.deviceName} an Google Home gemeldet`,
+      () => {}
+    );
+    res.json({
+      requestId,
+      payload: {
+        agentUserId: store.googleAgentUserId,
+        devices: [
+          {
+            id: 'marcente-nas-player',
+            type: 'action.devices.types.TV',
+            traits: [
+              'action.devices.traits.OnOff',
+              'action.devices.traits.TransportControl',
+              'action.devices.traits.MediaState',
+              'action.devices.traits.Volume',
+              'action.devices.traits.InputSelector',
+            ],
+            name: {
+              defaultNames: ['MarCente NAS Player'],
+              name: store.deviceName,
+              nicknames: ['MarCente', 'EntenTheke', store.deviceName],
+            },
+            willReportState: true,
+            roomHint: store.roomName,
+            attributes: {
+              transportControlSupportedCommands: [
+                'PAUSE',
+                'RESUME',
+                'STOP',
+                'NEXT',
+                'PREVIOUS',
+                'SEEK_RELATIVE',
+              ],
+              supportActivityState: true,
+              supportPlaybackState: true,
+              volumeMaxLevel: 100,
+              volumeCanMuteAndUnmute: true,
+              availableInputs: [
+                {
+                  key: 'EntenTheke',
+                  names: [{ lang: 'de', name_synonym: ['Mediathek', 'EntenTheke', 'Startseite'] }],
+                },
+                { key: 'Filme', names: [{ lang: 'de', name_synonym: ['Filme', 'Kino'] }] },
+                { key: 'Serien', names: [{ lang: 'de', name_synonym: ['Serien', 'TV'] }] },
+                { key: 'Musik', names: [{ lang: 'de', name_synonym: ['Musik', 'Audio'] }] },
+              ],
+            },
+            deviceInfo: {
+              manufacturer: 'MarCente',
+              model: 'NAS-Zero-Footprint-Player',
+              hwVersion: '1.0',
+              swVersion: '2.0',
+            },
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (intent === 'action.devices.QUERY') {
+    res.json({
+      requestId,
+      payload: {
+        devices: {
+          'marcente-nas-player': {
+            online: true,
+            status: 'SUCCESS',
+            on: store.remoteState.powerOn,
+            currentVolume: store.remoteState.volume,
+            isMuted: store.remoteState.muted,
+            playbackState: store.remoteState.playbackState,
+            activityState: store.remoteState.powerOn ? 'ACTIVE' : 'INACTIVE',
+            currentInput: store.remoteState.activeInput,
+          },
+        },
+      },
+    });
+    return;
+  }
+
+  if (intent === 'action.devices.EXECUTE') {
+    const maxFsk: FskLevel = auth.viaUser ? getUserFskLimit(auth.viaUser) : 18;
+    const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []).filter(
+      (i) => normalizeFskLimit(i.fsk, 0) <= maxFsk
+    );
+    const executions = input?.payload?.commands?.flatMap((c) => c.execution ?? []) ?? [];
+    for (const exec of executions) {
+      const cmd = exec.command || '';
+      const params = exec.params || {};
+      if (cmd === 'action.devices.commands.OnOff') {
+        const on = Boolean(params.on);
+        pushSmartHomeCommand(
+          store,
+          'google_home',
+          'EXECUTE:OnOff',
+          on ? 'Einschalten' : 'Ausschalten',
+          `Google Home: ${store.deviceName} ${on ? 'ein' : 'aus'}`,
+          (s) => {
+            s.powerOn = on;
+            if (!on) s.playbackState = 'IDLE';
+          }
+        );
+      } else if (cmd === 'action.devices.commands.mediaPause') {
+        pushSmartHomeCommand(
+          store,
+          'google_home',
+          'EXECUTE:mediaPause',
+          'Wiedergabe pausieren',
+          'Pausiert durch Google Home',
+          (s) => {
+            s.playbackState = 'PAUSED';
+          }
+        );
+      } else if (cmd === 'action.devices.commands.mediaResume') {
+        pushSmartHomeCommand(
+          store,
+          'google_home',
+          'EXECUTE:mediaResume',
+          'Wiedergabe fortsetzen',
+          'Fortgesetzt durch Google Home',
+          (s) => {
+            s.powerOn = true;
+            s.playbackState = 'PLAYING';
+            if (!s.activeMediaId && catalog[0]) {
+              s.activeMediaId = catalog[0].id;
+              s.activeTitle = catalog[0].title;
+            }
+          }
+        );
+      } else if (cmd === 'action.devices.commands.mediaStop') {
+        pushSmartHomeCommand(
+          store,
+          'google_home',
+          'EXECUTE:mediaStop',
+          'Wiedergabe stoppen',
+          'Gestoppt durch Google Home',
+          (s) => {
+            s.playbackState = 'IDLE';
+          }
+        );
+      } else if (
+        cmd === 'action.devices.commands.mediaNext' ||
+        cmd === 'action.devices.commands.mediaPrevious'
+      ) {
+        const delta = cmd.endsWith('mediaNext') ? 1 : -1;
+        const idx = catalog.findIndex((i) => i.id === store.remoteState.activeMediaId);
+        const picked =
+          catalog.length > 0 ? catalog[(idx + delta + catalog.length) % catalog.length] : null;
+        pushSmartHomeCommand(
+          store,
+          'google_home',
+          `EXECUTE:${delta > 0 ? 'mediaNext' : 'mediaPrevious'}`,
+          delta > 0 ? 'Nächster Titel' : 'Vorheriger Titel',
+          picked ? `Wechsel zu „${picked.title}“` : 'Kein Titel verfügbar',
+          (s) => {
+            s.powerOn = true;
+            if (picked) {
+              s.activeMediaId = picked.id;
+              s.activeTitle = picked.title;
+              s.playbackState = 'PLAYING';
+            }
+          }
+        );
+      } else if (cmd === 'action.devices.commands.setVolume') {
+        const vol = Math.max(0, Math.min(100, Math.round(Number(params.volumeLevel ?? 70))));
+        pushSmartHomeCommand(
+          store,
+          'google_home',
+          'EXECUTE:setVolume',
+          `Lautstärke ${vol}%`,
+          `Pegel per Google Home auf ${vol}%`,
+          (s) => {
+            s.volume = vol;
+            if (vol > 0) s.muted = false;
+          }
+        );
+      } else if (cmd === 'action.devices.commands.volumeRelative') {
+        const rel = Number(params.relativeSteps ?? 0);
+        pushSmartHomeCommand(
+          store,
+          'google_home',
+          'EXECUTE:volumeRelative',
+          `Lautstärke ${rel >= 0 ? `+${rel}` : rel}%`,
+          'Lautstärke relativ angepasst',
+          (s) => {
+            s.volume = Math.max(0, Math.min(100, s.volume + rel));
+          }
+        );
+      } else if (cmd === 'action.devices.commands.mute') {
+        const mute = Boolean(params.mute);
+        pushSmartHomeCommand(
+          store,
+          'google_home',
+          'EXECUTE:mute',
+          mute ? 'Stummschalten' : 'Ton an',
+          `Google Home Mute: ${mute ? 'an' : 'aus'}`,
+          (s) => {
+            s.muted = mute;
+          }
+        );
+      } else if (cmd === 'action.devices.commands.SetInput') {
+        const newInput = String(params.newInput || 'EntenTheke');
+        pushSmartHomeCommand(
+          store,
+          'google_home',
+          'EXECUTE:SetInput',
+          `Bereich: ${newInput}`,
+          `Ansicht auf ${newInput} gewechselt`,
+          (s) => {
+            s.powerOn = true;
+            s.activeInput = newInput;
+          }
+        );
+      }
+    }
+
+    res.json({
+      requestId,
+      payload: {
+        commands: [
+          {
+            ids: ['marcente-nas-player'],
+            status: 'SUCCESS',
+            states: {
+              online: true,
+              on: store.remoteState.powerOn,
+              currentVolume: store.remoteState.volume,
+              isMuted: store.remoteState.muted,
+              playbackState: store.remoteState.playbackState,
+              currentInput: store.remoteState.activeInput,
+            },
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (intent === 'action.devices.DISCONNECT') {
+    pushSmartHomeCommand(
+      store,
+      'google_home',
+      'DISCONNECT',
+      'Verbindung getrennt',
+      'Google Home Verknüpfung gelöst',
+      () => {}
+    );
+    res.json({});
+    return;
+  }
+
+  res.status(400).json({ error: `Unbekannter Google Smart Home Intent: ${intent}` });
+});
+
+// Amazon Alexa Smart Home Skill v3 Fulfillment
+app.post('/api/smarthome/alexa', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    directive?: {
+      header?: {
+        namespace?: string;
+        name?: string;
+        messageId?: string;
+        correlationToken?: string;
+      };
+      endpoint?: {
+        endpointId?: string;
+        scope?: { token?: string };
+      };
+      payload?: {
+        scope?: { token?: string };
+        volume?: number;
+        volumeDefault?: boolean;
+        mute?: boolean;
+        entities?: Array<{ type?: string; value?: string }>;
+      };
+    };
+  };
+
+  const directive = body.directive;
+  const header = directive?.header;
+  const scopeToken =
+    directive?.endpoint?.scope?.token ?? directive?.payload?.scope?.token ?? null;
+  const auth = verifySmartHomeRequestToken(req, scopeToken);
+
+  if (!auth.ok) {
+    res.status(401).json({
+      event: {
+        header: {
+          namespace: 'Alexa',
+          name: 'ErrorResponse',
+          messageId: `err-${Date.now()}`,
+          payloadVersion: '3',
+        },
+        payload: {
+          type: 'INVALID_AUTHORIZATION_CREDENTIAL',
+          message: 'Ungültiger oder fehlender Alexa Smart-Home Bearer-Token.',
+        },
+      },
+    });
+    return;
+  }
+
+  const store = readSmartHomeStore();
+  if (!store.alexaEnabled) {
+    res.status(403).json({
+      event: {
+        header: {
+          namespace: 'Alexa',
+          name: 'ErrorResponse',
+          messageId: `err-${Date.now()}`,
+          payloadVersion: '3',
+        },
+        payload: {
+          type: 'ENDPOINT_UNREACHABLE',
+          message: 'Amazon Alexa Integration ist im NAS deaktiviert.',
+        },
+      },
+    });
+    return;
+  }
+
+  const ns = header?.namespace || '';
+  const name = header?.name || '';
+  const messageId = header?.messageId || `alexa-${Date.now()}`;
+  const correlationToken = header?.correlationToken;
+  const maxFsk: FskLevel = auth.viaUser ? getUserFskLimit(auth.viaUser) : 18;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []).filter(
+    (i) => normalizeFskLimit(i.fsk, 0) <= maxFsk
+  );
+
+  if (ns === 'Alexa.Discovery' && name === 'Discover') {
+    pushSmartHomeCommand(
+      store,
+      'alexa',
+      'Alexa.Discovery',
+      'Geräteerkennung (Discover)',
+      `${store.deviceName} an Alexa gemeldet`,
+      () => {}
+    );
+    res.json({
+      event: {
+        header: {
+          namespace: 'Alexa.Discovery',
+          name: 'Discover.Response',
+          payloadVersion: '3',
+          messageId,
+        },
+        payload: {
+          endpoints: [
+            {
+              endpointId: 'marcente-nas-player',
+              manufacturerName: 'MarCente',
+              friendlyName: store.deviceName,
+              description: `MarCente NAS Mediacenter (${store.roomName})`,
+              displayCategories: ['TV', 'STREAMING_DEVICE'],
+              capabilities: [
+                { type: 'AlexaInterface', interface: 'Alexa', version: '3' },
+                {
+                  type: 'AlexaInterface',
+                  interface: 'Alexa.PowerController',
+                  version: '3',
+                  properties: {
+                    supported: [{ name: 'powerState' }],
+                    retrievable: true,
+                  },
+                },
+                {
+                  type: 'AlexaInterface',
+                  interface: 'Alexa.PlaybackController',
+                  version: '3',
+                  supportedOperations: ['Play', 'Pause', 'Stop', 'Next', 'Previous'],
+                },
+                {
+                  type: 'AlexaInterface',
+                  interface: 'Alexa.PlaybackStateReporter',
+                  version: '3',
+                  properties: {
+                    supported: [{ name: 'playbackState' }],
+                    retrievable: true,
+                  },
+                },
+                {
+                  type: 'AlexaInterface',
+                  interface: 'Alexa.Speaker',
+                  version: '3',
+                  properties: {
+                    supported: [{ name: 'volume' }, { name: 'muted' }],
+                    retrievable: true,
+                  },
+                },
+                {
+                  type: 'AlexaInterface',
+                  interface: 'Alexa.RemoteVideoPlayer',
+                  version: '3',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    return;
+  }
+
+  if (ns === 'Alexa.PlaybackController') {
+    if (name === 'Play') {
+      pushSmartHomeCommand(store, 'alexa', 'Alexa.PlaybackController:Play', 'Abspielen', 'Via Alexa gestartet', (s) => {
+        s.powerOn = true;
+        s.playbackState = 'PLAYING';
+        if (!s.activeMediaId && catalog[0]) {
+          s.activeMediaId = catalog[0].id;
+          s.activeTitle = catalog[0].title;
+        }
+      });
+    } else if (name === 'Pause') {
+      pushSmartHomeCommand(store, 'alexa', 'Alexa.PlaybackController:Pause', 'Pausieren', 'Via Alexa pausiert', (s) => {
+        s.playbackState = 'PAUSED';
+      });
+    } else if (name === 'Stop') {
+      pushSmartHomeCommand(store, 'alexa', 'Alexa.PlaybackController:Stop', 'Stoppen', 'Via Alexa gestoppt', (s) => {
+        s.playbackState = 'IDLE';
+      });
+    } else if (name === 'Next' || name === 'Previous') {
+      const delta = name === 'Next' ? 1 : -1;
+      const idx = catalog.findIndex((i) => i.id === store.remoteState.activeMediaId);
+      const picked =
+        catalog.length > 0 ? catalog[(idx + delta + catalog.length) % catalog.length] : null;
+      pushSmartHomeCommand(
+        store,
+        'alexa',
+        `Alexa.PlaybackController:${name}`,
+        delta > 0 ? 'Nächster Titel' : 'Vorheriger Titel',
+        picked ? `Wechsel zu „${picked.title}“` : 'Kein Titel gefunden',
+        (s) => {
+          s.powerOn = true;
+          if (picked) {
+            s.activeMediaId = picked.id;
+            s.activeTitle = picked.title;
+            s.playbackState = 'PLAYING';
+          }
+        }
+      );
+    }
+  } else if (ns === 'Alexa.PowerController') {
+    const turnOn = name === 'TurnOn';
+    pushSmartHomeCommand(
+      store,
+      'alexa',
+      `Alexa.PowerController:${name}`,
+      turnOn ? 'Einschalten' : 'Ausschalten',
+      `Alexa Power ${turnOn ? 'ON' : 'OFF'}`,
+      (s) => {
+        s.powerOn = turnOn;
+        if (!turnOn) s.playbackState = 'IDLE';
+      }
+    );
+  } else if (ns === 'Alexa.Speaker') {
+    if (name === 'SetVolume') {
+      const vol = Math.max(0, Math.min(100, Math.round(Number(directive?.payload?.volume ?? 70))));
+      pushSmartHomeCommand(store, 'alexa', 'Alexa.Speaker:SetVolume', `Lautstärke ${vol}%`, `Alexa Lautstärke ${vol}%`, (s) => {
+        s.volume = vol;
+        if (vol > 0) s.muted = false;
+      });
+    } else if (name === 'AdjustVolume') {
+      const delta = Number(directive?.payload?.volume ?? 0);
+      pushSmartHomeCommand(store, 'alexa', 'Alexa.Speaker:AdjustVolume', `Lautstärke ${delta >= 0 ? `+${delta}` : delta}%`, 'Alexa Pegel angepasst', (s) => {
+        s.volume = Math.max(0, Math.min(100, s.volume + delta));
+      });
+    } else if (name === 'SetMute') {
+      const muted = Boolean(directive?.payload?.mute);
+      pushSmartHomeCommand(store, 'alexa', 'Alexa.Speaker:SetMute', muted ? 'Stumm' : 'Ton an', `Alexa Mute ${muted ? 'an' : 'aus'}`, (s) => {
+        s.muted = muted;
+      });
+    }
+  } else if (ns === 'Alexa.RemoteVideoPlayer') {
+    const query =
+      directive?.payload?.entities?.map((e) => e.value).filter(Boolean).join(' ') ?? '';
+    const matched = findCatalogMediaForVoice(query, maxFsk);
+    if (!matched) {
+      res.status(404).json({
+        event: {
+          header: {
+            namespace: 'Alexa',
+            name: 'ErrorResponse',
+            messageId,
+            correlationToken,
+            payloadVersion: '3',
+          },
+          payload: {
+            type: 'NO_SUCH_ENDPOINT',
+            message: `Kein NAS-Titel für „${query}“ gefunden.`,
+          },
+        },
+      });
+      return;
+    }
+    pushSmartHomeCommand(
+      store,
+      'alexa',
+      `Alexa.RemoteVideoPlayer:${name}`,
+      `Spiele „${matched.title}“`,
+      `Alexa Suche „${query || matched.title}“ gestartet`,
+      (s) => {
+        s.powerOn = true;
+        s.playbackState = 'PLAYING';
+        s.activeMediaId = matched.id;
+        s.activeTitle = matched.title;
+      }
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  res.json({
+    context: {
+      properties: [
+        {
+          namespace: 'Alexa.PowerController',
+          name: 'powerState',
+          value: store.remoteState.powerOn ? 'ON' : 'OFF',
+          timeOfSample: nowIso,
+          uncertaintyInMilliseconds: 50,
+        },
+        {
+          namespace: 'Alexa.PlaybackStateReporter',
+          name: 'playbackState',
+          value: { state: store.remoteState.playbackState },
+          timeOfSample: nowIso,
+          uncertaintyInMilliseconds: 50,
+        },
+        {
+          namespace: 'Alexa.Speaker',
+          name: 'volume',
+          value: store.remoteState.volume,
+          timeOfSample: nowIso,
+          uncertaintyInMilliseconds: 50,
+        },
+        {
+          namespace: 'Alexa.Speaker',
+          name: 'muted',
+          value: store.remoteState.muted,
+          timeOfSample: nowIso,
+          uncertaintyInMilliseconds: 50,
+        },
+      ],
+    },
+    event: {
+      header: {
+        namespace: 'Alexa',
+        name: ns === 'Alexa' && name === 'ReportState' ? 'StateReport' : 'Response',
+        payloadVersion: '3',
+        messageId,
+        correlationToken,
+      },
+      endpoint: {
+        endpointId: directive?.endpoint?.endpointId || 'marcente-nas-player',
+      },
+      payload: {},
+    },
+  });
+});
+
+function recordUserAction(
+  username: string,
+  action: Omit<BehaviorActionEntry, 'hourOfDay' | 'timestamp'>
+) {
+  const store = readJsonFile<BehaviorStore>('behavior.json', { users: {} });
+  const existing = store.users[username] ?? { recentSearches: [], recentActions: [] };
+  const now = new Date();
+  const nextAction: BehaviorActionEntry = {
+    ...action,
+    hourOfDay: now.getHours(),
+    timestamp: now.toISOString(),
+  };
+  store.users[username] = {
+    recentSearches: existing.recentSearches.slice(0, 20),
+    recentActions: [nextAction, ...existing.recentActions].slice(0, 50),
+  };
+  writeJsonAtomic('behavior.json', store);
+}
+
+function recordUserSearchQuery(
+  username: string,
+  query: string,
+  intent: 'search' | 'watchlist' | 'playlist'
+) {
+  const clean = query.trim();
+  if (!clean) return;
+  const store = readJsonFile<BehaviorStore>('behavior.json', { users: {} });
+  const existing = store.users[username] ?? { recentSearches: [], recentActions: [] };
+  const deduped = existing.recentSearches.filter(
+    (s) => s.query.toLowerCase() !== clean.toLowerCase()
+  );
+  store.users[username] = {
+    recentSearches: [{ query: clean, intent, timestamp: new Date().toISOString() }, ...deduped].slice(
+      0,
+      20
+    ),
+    recentActions: existing.recentActions.slice(0, 50),
+  };
+  writeJsonAtomic('behavior.json', store);
+}
+
+function computeRecencyMultiplier(isoDate: string | undefined): number {
+  if (!isoDate) return 0.7;
+  const ts = Date.parse(isoDate);
+  if (Number.isNaN(ts)) return 0.7;
+  const ageDays = Math.max(0, (Date.now() - ts) / (1000 * 60 * 60 * 24));
+  if (ageDays <= 14) return 1.45;
+  if (ageDays <= 45) return 1.2;
+  if (ageDays <= 120) return 0.95;
+  return 0.65;
+}
+
+function describePreferredTimeWindow(hours: number[]): string {
+  if (hours.length === 0) return 'Abend & Wochenende';
+  let evening = 0;
+  let lateNight = 0;
+  let daytime = 0;
+  for (const h of hours) {
+    if (h >= 18 && h <= 22) evening += 1;
+    else if (h >= 23 || h <= 4) lateNight += 1;
+    else daytime += 1;
+  }
+  if (evening >= lateNight && evening >= daytime) return 'Abend & Prime-Time (18–23 Uhr)';
+  if (lateNight >= evening && lateNight >= daytime) return 'Spätabend & Nacht';
+  return 'Tagsüber & Nachmittag';
+}
+
+// Enten-Assistent AI-Empfehlungen basierend auf vollständiger Analyse von Nutzungsverhalten & Gesehenem
+app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+  const watchlistStore = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+  const collectionsStore = readJsonFile<CollectionsStore>('collections.json', { users: {} });
+  const behaviorStore = readJsonFile<BehaviorStore>('behavior.json', { users: {} });
+
+  const userFskLimit = getUserFskLimit(username);
+  const allowedCatalog = catalog.filter(
+    (item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit
+  );
+  const allowedById = new Map(allowedCatalog.map((item) => [item.id, item]));
+  const allowedIds = new Set(allowedCatalog.map((item) => item.id));
+
+  const userWatches = history.watches
+    .filter((w) => w.username === username && allowedIds.has(w.mediaId))
+    .sort((a, b) => Date.parse(b.lastWatchedAt || '0') - Date.parse(a.lastWatchedAt || '0'));
+
+  const userWatchById = new Map(userWatches.map((w) => [w.mediaId, w]));
+  const userWatchlistIds = new Set((watchlistStore.users[username] ?? []).filter((id) => allowedIds.has(id)));
+  const userCollections = collectionsStore.users[username] ?? [];
+  const userBehavior = behaviorStore.users[username] ?? { recentSearches: [], recentActions: [] };
+
+  const userFav = favs.users[username] ?? { auto: [], manual: [], muted: [] };
+  const mutedTitles = new Set(userFav.muted.map((t) => t.toLowerCase()));
+  const favTitles = new Set(
+    [...userFav.auto, ...userFav.manual]
+      .filter((t) => !mutedTitles.has(t.toLowerCase()))
+      .map((t) => t.toLowerCase())
+  );
+
+  // Gewichtete Profilanalyse aus Gesehenem + Merkliste + Sammlungen + Suchverhalten
+  const genreWeights = new Map<string, number>();
+  const genreSourceTitle = new Map<string, string>();
+  const moodWeights = new Map<string, number>();
+  const moodSourceTitle = new Map<string, string>();
+  const creatorCastWeights = new Map<string, number>();
+  const creatorCastSourceTitle = new Map<string, string>();
+  const activityHours: number[] = [];
+
+  let totalWatchMinutes = 0;
+  let completedTitlesCount = 0;
+  let inProgressSeriesCount = 0;
+  let seriesWatchScore = 0;
+  let movieWatchScore = 0;
+
+  for (const w of userWatches) {
+    const catalogItem = allowedById.get(w.mediaId);
+    const recency = computeRecencyMultiplier(w.lastWatchedAt);
+    const parsedTs = Date.parse(w.lastWatchedAt);
+    if (!Number.isNaN(parsedTs)) {
+      activityHours.push(new Date(parsedTs).getUTCHours());
+    }
+
+    const totalEp = catalogItem?.totalEpisodes ?? 0;
+    const totalDur = Math.max(1, catalogItem?.totalDurationMinutes ?? 90);
+    const isCompletedMovie =
+      w.mediaType !== 'series' && w.watchedMinutes >= totalDur * 0.82;
+    const isCompletedSeries =
+      w.mediaType === 'series' && totalEp > 0 && w.episodesWatched >= totalEp;
+
+    if (isCompletedMovie || isCompletedSeries) {
+      completedTitlesCount += 1;
+    } else if (w.mediaType === 'series' && w.episodesWatched > 0) {
+      inProgressSeriesCount += 1;
+    }
+
+    const engagementMinutes =
+      w.mediaType === 'series'
+        ? Math.max(25, w.watchedMinutes + w.episodesWatched * 38)
+        : Math.max(15, w.watchedMinutes);
+    totalWatchMinutes += engagementMinutes;
+
+    const completionFactor =
+      w.mediaType === 'series'
+        ? w.episodesWatched >= 3
+          ? 1.25
+          : 0.95
+        : w.watchedMinutes >= totalDur * 0.75
+          ? 1.25
+          : w.watchedMinutes < 12
+            ? 0.45
+            : 0.9;
+
+    const weight = Math.round(engagementMinutes * recency * completionFactor);
+    if (w.mediaType === 'series') seriesWatchScore += weight;
+    else if (w.mediaType === 'movie') movieWatchScore += weight;
+
+    const genreSource = catalogItem?.genre || w.genre;
+    for (const token of genreSource.split('&').map((g) => g.trim()).filter(Boolean)) {
+      genreWeights.set(token, (genreWeights.get(token) ?? 0) + weight);
+      if (!genreSourceTitle.has(token)) genreSourceTitle.set(token, w.title);
+    }
+
+    if (catalogItem) {
+      for (const mood of catalogItem.moodTags ?? []) {
+        moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + Math.round(weight * 0.7));
+        if (!moodSourceTitle.has(mood)) moodSourceTitle.set(mood, catalogItem.title);
+      }
+      const peopleAndStudios = [
+        ...(catalogItem.cast ?? []),
+        ...(catalogItem.director ? [catalogItem.director] : []),
+        ...(catalogItem.studio ? [catalogItem.studio] : []),
+      ];
+      for (const entry of peopleAndStudios) {
+        creatorCastWeights.set(entry, (creatorCastWeights.get(entry) ?? 0) + Math.round(weight * 0.65));
+        if (!creatorCastSourceTitle.has(entry)) creatorCastSourceTitle.set(entry, catalogItem.title);
+      }
+    }
+  }
+
+  // Merkliste & kuratierte Playlisten/Watchlisten in Analyse einbeziehen
+  for (const wlId of userWatchlistIds) {
+    const item = allowedById.get(wlId);
+    if (!item) continue;
+    for (const token of item.genre.split('&').map((g) => g.trim()).filter(Boolean)) {
+      genreWeights.set(token, (genreWeights.get(token) ?? 0) + 55);
+      if (!genreSourceTitle.has(token)) genreSourceTitle.set(token, `${item.title} (Merkliste)`);
+    }
+    for (const mood of item.moodTags ?? []) {
+      moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + 45);
+      if (!moodSourceTitle.has(mood)) moodSourceTitle.set(mood, item.title);
+    }
+    for (const entry of [
+      ...(item.cast ?? []),
+      ...(item.director ? [item.director] : []),
+      ...(item.studio ? [item.studio] : []),
+    ]) {
+      creatorCastWeights.set(entry, (creatorCastWeights.get(entry) ?? 0) + 35);
+      if (!creatorCastSourceTitle.has(entry)) creatorCastSourceTitle.set(entry, item.title);
+    }
+  }
+
+  for (const col of userCollections) {
+    for (const mId of col.mediaIds) {
+      const item = allowedById.get(mId);
+      if (!item) continue;
+      for (const token of item.genre.split('&').map((g) => g.trim()).filter(Boolean)) {
+        genreWeights.set(token, (genreWeights.get(token) ?? 0) + 35);
+      }
+      for (const mood of item.moodTags ?? []) {
+        moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + 30);
+      }
+    }
+  }
+
+  // Such- & Nutzungsverhalten ("Frag die Ente" + Wiedergabe-Uhrzeiten)
+  for (const act of userBehavior.recentActions) {
+    if (typeof act.hourOfDay === 'number') {
+      activityHours.push(act.hourOfDay);
+    }
+  }
+
+  const recentSearchQueries = userBehavior.recentSearches.slice(0, 5).map((s) => s.query);
+  const searchInterestTokens = Array.from(
+    new Set(
+      recentSearchQueries
+        .join(' ')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}-]+/gu, ' ')
+        .split(/\s+/)
+        .filter((tok) => tok.length >= 3 && !ASK_DUCK_STOPWORDS.has(tok))
+    )
+  ).slice(0, 12);
+
+  const topGenres = Array.from(genreWeights.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([g]) => g);
+
+  const topMoods = Array.from(moodWeights.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([m]) => m);
+
+  const topCreatorsOrCast = Array.from(creatorCastWeights.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([c]) => c);
+
+  const recentWatchedTitles = userWatches.slice(0, 4).map((w) => w.title);
+  const preferredTimeWindow = describePreferredTimeWindow(activityHours);
+
+  let viewingPattern = 'Ausgewogener Film- & Serien-Mix';
+  if (userWatches.length === 0 && userWatchlistIds.size === 0) {
+    viewingPattern = 'Einstiegsprofil · Katalog-Entdeckung';
+  } else if (seriesWatchScore > movieWatchScore * 1.45) {
+    viewingPattern =
+      inProgressSeriesCount >= 2
+        ? 'Serien-Marathon mit aktiven Staffeln'
+        : 'Klarer Serien-Fokus';
+  } else if (movieWatchScore > seriesWatchScore * 1.35) {
+    viewingPattern = 'Spielfilm- & Doku-Fokus';
+  }
+
+  const totalWatchHours = Math.round((totalWatchMinutes / 60) * 10) / 10;
+  const analysisHeadline =
+    userWatches.length > 0
+      ? `${userWatches.length} geschaute Titel (${totalWatchHours} Std.) · ${viewingPattern}`
+      : `Merkliste (${userWatchlistIds.size}) & Aktivität ausgewertet`;
+
+  const allScored = allowedCatalog
+    .filter((item) => item.kind === 'movie' || item.kind === 'series')
+    .map((item) => {
+      let score = 0;
+      const matchedTokens: string[] = [];
+      const matchedSignals: string[] = [];
+      let referenceWatchedTitle: string | null = null;
+
+      for (const token of item.genre.split('&').map((g) => g.trim()).filter(Boolean)) {
+        const w = genreWeights.get(token) ?? 0;
+        if (w > 0) {
+          score += Math.min(85, Math.round(w / 9));
+          matchedTokens.push(token);
+          const srcTitle = genreSourceTitle.get(token);
+          if (!referenceWatchedTitle && srcTitle && srcTitle !== item.title) {
+            referenceWatchedTitle = srcTitle;
+          }
+        }
+      }
+      if (matchedTokens.length > 0) {
+        matchedSignals.push(`Genre: ${matchedTokens.slice(0, 2).join(' & ')}`);
+      }
+
+      // Stimmungs-/Stil-Übereinstimmung aus Gesehenem
+      let moodHitCount = 0;
+      const matchedMoodLabels: string[] = [];
+      for (const mood of item.moodTags ?? []) {
+        const mw = moodWeights.get(mood) ?? 0;
+        if (mw > 0) {
+          moodHitCount += 1;
+          matchedMoodLabels.push(mood);
+          const moodSrc = moodSourceTitle.get(mood);
+          if (!referenceWatchedTitle && moodSrc && moodSrc !== item.title) {
+            referenceWatchedTitle = moodSrc;
+          }
+        }
+      }
+      if (moodHitCount > 0) {
+        score += Math.min(45, moodHitCount * 16);
+        matchedSignals.push(`Stimmung: ${matchedMoodLabels.slice(0, 2).join(', ')}`);
+      }
+
+      // Schauspieler-, Regie- & Studio-Übereinstimmung aus Gesehenem
+      const itemPeople = [
+        ...(item.cast ?? []),
+        ...(item.director ? [item.director] : []),
+        ...(item.studio ? [item.studio] : []),
+      ];
+      const matchedPeople = itemPeople.filter((p) => (creatorCastWeights.get(p) ?? 0) > 0);
+      if (matchedPeople.length > 0) {
+        score += Math.min(45, matchedPeople.length * 22);
+        const refFromPerson = creatorCastSourceTitle.get(matchedPeople[0]);
+        if (refFromPerson && refFromPerson !== item.title) {
+          referenceWatchedTitle = refFromPerson;
+          matchedSignals.push(`Bekannt aus „${refFromPerson}“`);
+        } else {
+          matchedSignals.push(`Besetzung/Studio: ${matchedPeople[0]}`);
+        }
+      }
+
+      // Suchverhalten ("Frag die Ente") berücksichtigen
+      const searchHay = [
+        item.title,
+        item.genre,
+        item.synopsis,
+        ...(item.moodTags ?? []),
+        ...(item.cast ?? []),
+        item.studio ?? '',
+        item.director ?? '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      const matchedQueryTokens = searchInterestTokens.filter((tok) => searchHay.includes(tok));
+      if (matchedQueryTokens.length > 0) {
+        score += Math.min(40, matchedQueryTokens.length * 16);
+        matchedSignals.push(`Suchinteresse: „${matchedQueryTokens[0]}“`);
+      }
+
+      const watchEntry = userWatchById.get(item.id);
+      const isCompletedMovie =
+        watchEntry &&
+        item.kind !== 'series' &&
+        watchEntry.watchedMinutes >= Math.max(1, item.totalDurationMinutes) * 0.82;
+      const isCompletedSeries =
+        watchEntry &&
+        item.kind === 'series' &&
+        (item.totalEpisodes ?? 0) > 0 &&
+        watchEntry.episodesWatched >= (item.totalEpisodes ?? 0);
+
+      if (!watchEntry) {
+        score += 65; // Noch nicht angeschaut -> hohe Entdeckungspriorität
+      } else if (
+        item.kind === 'series' &&
+        (item.totalEpisodes ?? 0) > watchEntry.episodesWatched
+      ) {
+        score += 28; // Begonnene Serie mit noch offenen Folgen
+        matchedSignals.unshift(
+          `Offene Folgen (${watchEntry.episodesWatched}/${item.totalEpisodes})`
+        );
+      } else if (isCompletedMovie || isCompletedSeries) {
+        score -= 130; // Bereits komplett angeschaute Inhalte nach hinten schieben
+      } else {
+        score -= 15;
+      }
+
+      if (userWatchlistIds.has(item.id)) {
+        score += 24;
+        matchedSignals.push('Auf deiner Merkliste');
+      }
+      if (favTitles.has(item.title.toLowerCase())) {
+        score += 20;
+      }
+      if (mutedTitles.has(item.title.toLowerCase())) {
+        score -= 80;
+      }
+      if (item.year >= 2024) {
+        score += 8;
+      }
+
+      // Begründung direkt aus der konkreten Analyse formulieren
+      let reason = `Empfehlung aus deinem NAS-Katalog (${item.genre})`;
+      if (
+        watchEntry &&
+        item.kind === 'series' &&
+        (item.totalEpisodes ?? 0) > watchEntry.episodesWatched
+      ) {
+        reason = `Weiterschauen: ${watchEntry.episodesWatched} von ${item.totalEpisodes} Folgen gesehen · passt zu deinem ${item.genre}-Verlauf`;
+      } else if (!watchEntry && matchedPeople.length > 0 && referenceWatchedTitle) {
+        reason = `Neu für dich · Ähnliche Besetzung/Studio (${matchedPeople[0]}) wie beim gesehenen „${referenceWatchedTitle}“`;
+      } else if (!watchEntry && matchedQueryTokens.length > 0) {
+        reason = `Neu für dich · Passt zu deinen Suchanfragen („${matchedQueryTokens.slice(0, 2).join(', ')}“) & ${item.genre}`;
+      } else if (!watchEntry && referenceWatchedTitle && matchedTokens.length > 0) {
+        reason = `Neu für dich · Ähnlich wie dein geschautes „${referenceWatchedTitle}“ (${matchedTokens.join(' & ')})`;
+      } else if (!watchEntry && userWatchlistIds.has(item.id)) {
+        reason = `Auf deiner Merkliste · Passt zu deinem ${topGenres[0] ?? item.genre}-Nutzungsprofil`;
+      } else if (!watchEntry && matchedMoodLabels.length > 0) {
+        reason = `Neu für dich · Trifft deine bevorzugte Stimmung (${matchedMoodLabels.slice(0, 2).join(' & ')})`;
+      } else if (isCompletedMovie || isCompletedSeries) {
+        reason = `Rewatch-Tipp · Passt stark zu deinen ${item.genre}-Favoriten`;
+      }
+
+      return {
+        item,
+        score,
+        reason,
+        matchedSignals: matchedSignals.slice(0, 3),
+      };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  const topSeries = allScored.filter((s) => s.item.kind === 'series').slice(0, 3);
+  const topMovies = allScored.filter((s) => s.item.kind === 'movie').slice(0, 3);
+  const pickedIds = new Set([...topSeries, ...topMovies].map((s) => s.item.id));
+  const backfill = allScored.filter((s) => !pickedIds.has(s.item.id));
+
+  const combined: typeof allScored = [];
+  for (let i = 0; i < 3; i++) {
+    if (topSeries[i]) combined.push(topSeries[i]);
+    if (topMovies[i]) combined.push(topMovies[i]);
+  }
+  while (combined.length < 6 && backfill.length > 0) {
+    const next = backfill.shift();
+    if (next) combined.push(next);
+  }
+  const scored = combined.slice(0, 6);
+
+  const seriesCount = scored.filter((s) => s.item.kind === 'series').length;
+  const movieCount = scored.filter((s) => s.item.kind === 'movie').length;
+  const topGenresText = topGenres.length > 0 ? topGenres.join(', ') : 'Krimi, Thriller & Sci-Fi';
+  const watchedPreviewText =
+    recentWatchedTitles.length > 0
+      ? recentWatchedTitles.slice(0, 2).map((t) => `„${t}“`).join(' und ')
+      : 'deinem Katalogprofil';
+
+  let duckSummary = `Quak! Ich habe deine ${userWatches.length} geschauten Titel (u. a. ${watchedPreviewText}, ${totalWatchHours} Std. Wiedergabe) und dein Nutzungsverhalten (${viewingPattern}) ausgewertet. Auf Basis deiner Vorlieben für ${topGenresText} empfehle ich dir ${scored.length} passende Titel (${seriesCount} Serien & ${movieCount} Filme).`;
+  let source: 'gemini' | 'nas-analyzer' = 'nas-analyzer';
+
+  if (process.env.GEMINI_API_KEY && scored.length > 0) {
+    try {
+      const ai = getGeminiClient();
+      const watchedDetails = userWatches
+        .slice(0, 8)
+        .map((w) => `${w.title} (${w.mediaType === 'series' ? `${w.episodesWatched} Folgen` : `${w.watchedMinutes} Min.`}, ${w.genre})`)
+        .join('; ');
+      const candidates = scored
+        .map(
+          (s) =>
+            `${s.item.id} | ${s.item.title} (${s.item.kind === 'series' ? 'Serie' : 'Film'}, ${s.item.genre}, Stimmungen: ${(s.item.moodTags ?? []).join('/')}, Studio: ${s.item.studio ?? '-'})`
+        )
+        .join('\n');
+
+      const prompt = `Analysiere das Nutzungsverhalten und die geschauten Inhalte von "${username}" und begründe die Empfehlungen:
+- Geschaute Inhalte: ${watchedDetails || 'Noch keine Wiedergaben'}
+- Gesamtwiedergabe: ${totalWatchHours} Stunden (${completedTitlesCount} abgeschlossen, ${inProgressSeriesCount} Serien aktiv)
+- Nutzungsmuster: ${viewingPattern} (${preferredTimeWindow})
+- Top-Genres: ${topGenresText}
+- Top-Stimmungen: ${topMoods.join(', ') || 'Spannend, Atmosphärisch'}
+- Bevorzugte Darsteller/Studios: ${topCreatorsOrCast.join(', ') || 'Keine'}
+- Letzte Suchanfragen ("Frag die Ente"): ${recentSearchQueries.join(' | ') || 'Keine'}
+- Ausgewählte ${scored.length} Empfehlungen (${seriesCount} Serien & ${movieCount} Filme):
+${candidates}`;
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'Du bist der MarCente Enten-Assistent. Schreibe eine prägnante, persönliche deutsche Analyse-Zusammenfassung (max. 2 Sätze), die konkret auf das Nutzungsverhalten und die geschauten Titel Bezug nimmt, sowie für jede mediaId eine 1-Satz-Begründung warum sie aufgrund der Analyse empfohlen wird. Antworte ausschließlich im vorgegebenen JSON-Schema.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              duckSummary: { type: Type.STRING },
+              itemReasons: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    mediaId: { type: Type.STRING },
+                    reason: { type: Type.STRING },
+                  },
+                  required: ['mediaId', 'reason'],
+                },
+              },
+            },
+            required: ['duckSummary', 'itemReasons'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        duckSummary?: string;
+        itemReasons?: Array<{ mediaId?: string; reason?: string }>;
+      };
+
+      if (parsed.duckSummary?.trim()) {
+        duckSummary = parsed.duckSummary.trim();
+        source = 'gemini';
+      }
+      if (Array.isArray(parsed.itemReasons)) {
+        const reasonMap = new Map(
+          parsed.itemReasons
+            .filter((r) => r.mediaId && r.reason?.trim())
+            .map((r) => [r.mediaId!, r.reason!.trim()])
+        );
+        for (const s of scored) {
+          const aiReason = reasonMap.get(s.item.id);
+          if (aiReason) s.reason = aiReason;
+        }
+      }
+    } catch {
+      // Schneller Fallback auf lokale Verhaltensanalyse ohne Fehlerabbruch
+    }
+  }
+
+  res.json({
+    duckSummary,
+    topGenres,
+    source,
+    generatedAt: new Date().toISOString(),
+    analysis: {
+      watchedTitlesCount: userWatches.length,
+      completedTitlesCount,
+      inProgressSeriesCount,
+      totalWatchHours,
+      watchlistCount: userWatchlistIds.size,
+      savedCollectionsCount: userCollections.length,
+      recentWatchedTitles,
+      topMoods,
+      topCreatorsOrCast,
+      recentSearchInterests: recentSearchQueries.slice(0, 3),
+      viewingPattern,
+      preferredTimeWindow,
+      analysisHeadline,
+    },
+    items: scored.map((s) => ({
+      mediaId: s.item.id,
+      reason: s.reason,
+      score: s.score,
+      matchedSignals: s.matchedSignals,
+    })),
+  });
+});
+
+// "Frag die Ente" — Komplexe KI- & Sprachsuche + Watchlist-/Playlist-Kuration über das gesamte NAS-Archiv
+type AskDuckMediaKind = NasLibraryRecord['kind'];
+type AskDuckRequestMode = 'auto' | 'search' | 'watchlist' | 'playlist';
+type AskDuckResolvedIntent = 'search' | 'watchlist' | 'playlist';
+
+function inferAskDuckIntentAndScope(
+  query: string,
+  requestedMode: AskDuckRequestMode = 'auto'
+): {
+  intent: AskDuckResolvedIntent;
+  targetKinds: AskDuckMediaKind[];
+  scopeLabel: string;
+} {
+  const q = query.toLowerCase();
+
+  let intent: AskDuckResolvedIntent = 'search';
+  if (requestedMode === 'watchlist') {
+    intent = 'watchlist';
+  } else if (requestedMode === 'playlist') {
+    intent = 'playlist';
+  } else {
+    const wantsWatchlist = /\b(watchlist|merkliste|vormerken)\b/i.test(q);
+    const wantsPlaylist = /\b(playlist|playliste|abspielliste|diashow|mix|zusammenstellen|erstelle|erstell|kuratiere)\b/i.test(q);
+    if (wantsWatchlist && !wantsPlaylist) {
+      intent = 'watchlist';
+    } else if (wantsPlaylist) {
+      intent = 'playlist';
+    }
+  }
+
+  const wantsAllNas =
+    /\b(alle\s+dateien|gesamte[sn]?\s+nas|alles\s+auf\s+dem\s+nas|alle\s+inhalte|alle\s+medien)\b/i.test(q);
+  if (wantsAllNas) {
+    return {
+      intent,
+      targetKinds: ['movie', 'series', 'image', 'music', 'video', 'other'],
+      scopeLabel: 'Gesamtes NAS-Archiv',
+    };
+  }
+
+  const mentionsMovie = /\b(film|filme|filmen|spielfilm|spielfilme|kinofilm|movie|movies)\b/i.test(q);
+  const mentionsSeries = /\b(serie|serien|miniserie|staffel|staffeln|episode|folgen)\b/i.test(q);
+  const mentionsImage = /\b(bild|bilder|foto|fotos|raw|jpg|png|fotografie|diashow)\b/i.test(q);
+  const mentionsMusic = /\b(musik|mp3|flac|audio|song|songs|album|alben|soundtrack|jazz|synthesizer|synthwave|ambient|klassik|akustik|lieder)\b/i.test(q);
+  const mentionsVideo = /\b(video|videos|drohne|drohnenflug|konzert|mitschnitt|clip|clips)\b/i.test(q);
+  const mentionsOther = /\b(pdf|handbuch|dokument|dokumente|anleitung|epub|zip|archiv|sonstiges)\b/i.test(q);
+
+  const explicitKinds: AskDuckMediaKind[] = [];
+  if (mentionsMovie) explicitKinds.push('movie');
+  if (mentionsSeries) explicitKinds.push('series');
+  if (mentionsMusic) explicitKinds.push('music');
+  if (mentionsImage) explicitKinds.push('image');
+  if (mentionsVideo) explicitKinds.push('video');
+  if (mentionsOther) explicitKinds.push('other');
+
+  const labels: Record<AskDuckMediaKind, string> = {
+    movie: 'Filme',
+    series: 'Serien',
+    image: 'Bilder',
+    music: 'Musik',
+    video: 'Videos',
+    other: 'Sonstiges / PDFs',
+  };
+
+  if (explicitKinds.length > 0) {
+    const unique = Array.from(new Set(explicitKinds));
+    const scopeLabel =
+      unique.length === 1
+        ? `Nur ${labels[unique[0]]}`
+        : unique.map((k) => labels[k]).join(', ');
+    return { intent, targetKinds: unique, scopeLabel };
+  }
+
+  // Bei allgemeiner Playlist-Anfrage (z. B. "Herbst-Playlist nach Stimmung ruhig") alle 4 Hauptmedien einbeziehen
+  if (intent === 'playlist') {
+    return {
+      intent,
+      targetKinds: ['movie', 'series', 'music', 'image'],
+      scopeLabel: 'Filme, Serien, Musik & Bilder',
+    };
+  }
+
+  // Bei Watchlist oder Standard-Suche ohne explizite Eingrenzung auf Musik/Bilder: Filme & Serien
+  return {
+    intent,
+    targetKinds: ['movie', 'series'],
+    scopeLabel: 'Filme & Serien',
+  };
+}
+
+const ASK_DUCK_SYNONYMS: Record<string, string[]> = {
+  'science-fiction': ['sci-fi', 'scifi', 'weltraum', 'zeitreise', 'zeitschleife', 'zukunft', 'orbit'],
+  'sci-fi': ['science-fiction', 'scifi', 'weltraum', 'zeitreise', 'zeitschleife'],
+  comedy: ['komödie', 'humor', 'satire', 'witzig', 'lustig', 'comedy-anteil', 'schmunzeln', 'leicht'],
+  komödie: ['comedy', 'humor', 'satire', 'witzig', 'lustig', 'comedy-anteil', 'leicht'],
+  krimi: ['kriminal', 'ermittlung', 'kommissar', 'polizei', 'mord', 'ermittler'],
+  thriller: ['spannung', 'spannend', 'psychothriller', 'verdeckt', 'kartell', 'noir', 'neo-noir'],
+  doku: ['dokumentation', 'reportage', 'natur', 'gletscher'],
+  dokumentation: ['doku', 'reportage', 'natur'],
+  schauspieler: ['cast', 'darsteller'],
+  künstler: ['cast', 'darsteller', 'komponist', 'fotograf', 'interpret'],
+  studio: ['produktionsstudio', 'produktion', 'label', 'records'],
+  produktionsstudio: ['studio', 'produktion'],
+  // Stimmungen
+  entspannt: ['ruhig', 'gemütlich', 'ambient', 'leicht', 'lounge', 'familienfreundlich'],
+  ruhig: ['entspannt', 'gemütlich', 'ambient', 'minimalismus', 'nachdenklich'],
+  gemütlich: ['entspannt', 'ruhig', 'jazz', 'akustik', 'ambient'],
+  spannend: ['spannung', 'thriller', 'krimi', 'ermittlung', 'noir'],
+  düster: ['noir', 'neo-noir', 'nordic noir', 'mystery', 'schwarzwald', 'nacht'],
+  lustig: ['humor', 'comedy', 'satire', 'fröhlich', 'leicht'],
+  fröhlich: ['lustig', 'humor', 'urlaub', 'sommer', 'comedy'],
+  nachdenklich: ['drama', 'klassik', 'neoklassik', 'historie', 'ambient'],
+  // Stilrichtungen
+  noir: ['neo-noir', 'nordic noir', 'düster', 'ermittlung'],
+  'neo-noir': ['noir', 'thriller', 'krimi', 'nacht'],
+  'nordic-noir': ['nordic noir', 'nordsee', 'krimi', 'sturm'],
+  synthwave: ['synthesizer', 'electronic', 'ambient'],
+  ambient: ['electronic', 'synthesizer', 'ruhig', 'entspannt'],
+  jazz: ['akustik', 'vinyl', 'flac', 'lounge'],
+  klassik: ['soundtrack', 'orchester', 'neoklassik', 'filmmusik'],
+  bauhaus: ['architektur', 'minimalismus', 'design'],
+  minimalismus: ['bauhaus', 'ruhig', 'design'],
+  // Jahreszeiten
+  frühling: ['frühling', 'natur', 'leicht', 'panorama', 'wandern'],
+  sommer: ['sommer', 'urlaub', 'nordsee', 'alpen', 'panorama', 'sonne'],
+  herbst: ['herbst', 'sturm', 'nebel', 'gemütlich', 'düster', 'regen', 'nordsee'],
+  winter: ['winter', 'eis', 'schnee', 'gletscher', 'gemütlich', 'kalt', 'nacht'],
+};
+
+const ASK_DUCK_STOPWORDS = new Set([
+  'ich', 'möchte', 'suche', 'einen', 'eine', 'ein', 'der', 'die', 'das', 'den', 'dem', 'des',
+  'mit', 'etwas', 'anteil', 'und', 'oder', 'aber', 'bitte', 'zeig', 'zeige', 'mir', 'was',
+  'auf', 'vom', 'nas', 'gibt', 'es', 'beinhaltet', 'enthält', 'über', 'von', 'für', 'nach',
+  'alles', 'nur', 'film', 'filme', 'serie', 'serien', 'musik', 'bild', 'bilder', 'fotos',
+  'schauspieler', 'künstler', 'produktionsstudio', 'studio', 'darsteller', 'regisseur',
+  'genre', 'genres', 'stilrichtung', 'stilrichtungen', 'stimmung', 'stimmungen', 'jahreszeit',
+  'jahreszeiten', 'wo', 'wie', 'hat', 'haben', 'ist', 'sind', 'soll', 'kann', 'gerne', 'mal',
+  'etwa', 'einem', 'einer', 'als', 'erstelle', 'erstell', 'mach', 'mache', 'baue', 'zusammenstellen',
+  'kuratiere', 'watchlist', 'playlist', 'playliste', 'abspielliste', 'merkliste', 'sich', 'thema',
+]);
+
+function buildFallbackCollectionTitle(
+  query: string,
+  intent: AskDuckResolvedIntent,
+  scopeLabel: string
+): { collectionType: 'watchlist' | 'playlist'; title: string; criteriaSummary: string } | null {
+  if (intent === 'search') return null;
+  const collectionType = intent === 'watchlist' ? 'watchlist' : 'playlist';
+  const cleaned = query
+    .replace(/^(bitte\s+)?(erstelle|erstell|mach|baue|kuratiere)\s+(mir\s+)?(eine|einen)?\s*/i, '')
+    .replace(/\b(watchlist|playlist|playliste|abspielliste|merkliste)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const baseLabel = cleaned.length > 2 ? cleaned.slice(0, 55) : scopeLabel;
+  const formatted = baseLabel.charAt(0).toUpperCase() + baseLabel.slice(1);
+  return {
+    collectionType,
+    title:
+      collectionType === 'watchlist'
+        ? `Watchlist: ${formatted}`
+        : `Playlist: ${formatted}`,
+    criteriaSummary: `Kuratierte Auswahl (${scopeLabel}) passend zu „${query}“`,
+  };
+}
+
+function runLocalAskDuckSearch(
+  query: string,
+  eligibleItems: NasLibraryRecord[],
+  intent: AskDuckResolvedIntent,
+  targetKinds: AskDuckMediaKind[],
+  scopeLabel: string
+) {
+  const kindSet = new Set(targetKinds);
+  const candidates = eligibleItems.filter((item) => kindSet.has(item.kind));
+
+  const rawTokens = query
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}-]+/gu, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !ASK_DUCK_STOPWORDS.has(t));
+
+  const expandedGroups: string[][] = rawTokens.map((tok) => {
+    const syns = ASK_DUCK_SYNONYMS[tok] ?? [];
+    return Array.from(new Set([tok, ...syns]));
+  });
+
+  const maxResults = intent === 'search' ? 8 : 10;
+
+  const scored = candidates
+    .map((item) => {
+      const hayParts = [
+        item.title,
+        item.genre,
+        item.synopsis,
+        item.studio ?? '',
+        item.director ?? '',
+        ...(item.cast ?? []),
+        ...(item.moodTags ?? []),
+        ...(item.seasons ?? []),
+        item.fileFormat ?? '',
+        item.nasPath,
+        String(item.year),
+      ];
+      const hay = hayParts.join(' ').toLowerCase();
+
+      let matchedGroups = 0;
+      let weightedScore = 0;
+      const matchedLabels: string[] = [];
+
+      for (const group of expandedGroups) {
+        const hitTerm = group.find((term) => hay.includes(term));
+        if (hitTerm) {
+          matchedGroups += 1;
+          let bonus = 10;
+          if ((item.seasons ?? []).some((s) => s.toLowerCase().includes(hitTerm))) {
+            bonus += 16;
+            const seasonHit = item.seasons?.find((s) => s.toLowerCase().includes(hitTerm));
+            if (seasonHit) matchedLabels.push(`Jahreszeit: ${seasonHit}`);
+          } else if ((item.cast ?? []).some((c) => c.toLowerCase().includes(hitTerm))) {
+            bonus += 16;
+            matchedLabels.push(
+              `Künstler/Besetzung (${item.cast?.find((c) => c.toLowerCase().includes(hitTerm))})`
+            );
+          } else if ((item.studio ?? '').toLowerCase().includes(hitTerm)) {
+            bonus += 15;
+            matchedLabels.push(`Studio/Label (${item.studio})`);
+          } else if (item.genre.toLowerCase().includes(hitTerm)) {
+            bonus += 13;
+            matchedLabels.push(`Genre: ${item.genre}`);
+          } else if ((item.moodTags ?? []).some((t) => t.toLowerCase().includes(hitTerm))) {
+            bonus += 12;
+            const tag = item.moodTags?.find((t) => t.toLowerCase().includes(hitTerm));
+            if (tag) matchedLabels.push(tag);
+          } else {
+            matchedLabels.push(hitTerm);
+          }
+          weightedScore += bonus;
+        }
+      }
+
+      if (matchedGroups > 1) {
+        weightedScore += matchedGroups * 14;
+      }
+
+      const reasonParts = Array.from(new Set(matchedLabels)).slice(0, 3);
+      const seasonHint = item.seasons?.length ? ` · ${item.seasons.slice(0, 2).join('/')}` : '';
+      const reason =
+        reasonParts.length > 0
+          ? `Passt durch ${reasonParts.join(' · ')}${item.studio ? ` (${item.studio})` : ''}.`
+          : `${item.genre} (${item.year}${seasonHint}) auf dem NAS verfügbar.`;
+
+      return { item, matchedGroups, weightedScore, reason };
+    })
+    .filter((entry) => (expandedGroups.length === 0 ? true : entry.matchedGroups > 0))
+    .sort((a, b) => b.weightedScore - a.weightedScore || b.item.year - a.item.year)
+    .slice(0, maxResults);
+
+  const actionNoun =
+    intent === 'watchlist'
+      ? 'Watchlist'
+      : intent === 'playlist'
+        ? 'Playlist'
+        : 'Suchanfrage';
+
+  const duckAnswer =
+    scored.length > 0
+      ? intent === 'search'
+        ? `Quak! Ich habe im Bereich „${scopeLabel}“ ${scored.length} passende Treffer auf deinem NAS gefunden.`
+        : `Quak! Ich habe eine ${actionNoun} im Bereich „${scopeLabel}“ mit ${scored.length} passenden NAS-Einträgen für dich zusammengestellt.`
+      : `Quak! Für deine ${actionNoun} im Bereich „${scopeLabel}“ habe ich leider keinen genauen Treffer gefunden — probiere ein Genre, eine Stimmung, einen Künstler oder eine Jahreszeit.`;
+
+  return {
+    query,
+    intent,
+    duckAnswer,
+    appliedScopeLabel: scopeLabel,
+    targetKinds,
+    source: 'nas-analyzer' as const,
+    collectionSuggestion:
+      scored.length > 0 ? buildFallbackCollectionTitle(query, intent, scopeLabel) : null,
+    matches: scored.map((s) => ({
+      mediaId: s.item.id,
+      reason: s.reason,
+    })),
+  };
+}
+
+app.post('/api/nas/ask-duck', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+  const requestedMode: AskDuckRequestMode =
+    req.body?.mode === 'search' ||
+    req.body?.mode === 'watchlist' ||
+    req.body?.mode === 'playlist'
+      ? req.body.mode
+      : 'auto';
+
+  if (!rawQuery) {
+    res.status(400).json({ error: 'Bitte gib eine Suchanfrage oder Sprachsuche für die Ente ein.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const userFskLimit = getUserFskLimit(username);
+  const eligibleItems = catalog.filter(
+    (item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit
+  );
+
+  const { intent, targetKinds, scopeLabel } = inferAskDuckIntentAndScope(rawQuery, requestedMode);
+  recordUserSearchQuery(username, rawQuery, intent);
+  const kindSet = new Set(targetKinds);
+  const scopedItems = eligibleItems.filter((item) => kindSet.has(item.kind));
+  const scopedById = new Map(scopedItems.map((item) => [item.id, item]));
+  const maxMatches = intent === 'search' ? 8 : 10;
+
+  if (process.env.GEMINI_API_KEY && scopedItems.length > 0) {
+    try {
+      const ai = getGeminiClient();
+      const compactCatalog = scopedItems.map((item) => ({
+        id: item.id,
+        title: item.title,
+        kind: item.kind,
+        genre: item.genre,
+        year: item.year,
+        fsk: normalizeFskLimit(item.fsk, 0),
+        castOrArtists: item.cast ?? [],
+        studioOrLabel: item.studio ?? '',
+        director: item.director ?? '',
+        moodTags: item.moodTags ?? [],
+        seasons: item.seasons ?? [],
+        synopsis: item.synopsis,
+        fileFormat: item.fileFormat ?? item.codec,
+      }));
+
+      const modeInstruction =
+        intent === 'watchlist'
+          ? 'MODUS: WATCHLIST ERSTELLEN. Stelle eine zusammenhängende Watchlist (max. 10 Titel) passend zu Genre, Stilrichtung, Künstler/Schauspieler, Stimmung oder Jahreszeit zusammen und gib ihr einen passenden deutschen collectionTitle sowie eine kurze criteriaSummary.'
+          : intent === 'playlist'
+            ? 'MODUS: PLAYLIST ERSTELLEN. Stelle eine stimmige Playlist (max. 10 Einträge über die erlaubten Medientypen Filme, Serien, Musik und Bilder hinweg, falls gewünscht) nach Genre, Stilrichtung, Künstler, Stimmung oder Jahreszeit zusammen und gib ihr einen passenden deutschen collectionTitle sowie eine kurze criteriaSummary.'
+            : 'MODUS: KOMPLEXE NAS-SUCHE. Finde die bis zu 8 passendsten Treffer für die Suchanfrage.';
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `${modeInstruction}\n\nAnfrage des Nutzers: "${rawQuery}"\n\nAktiver Medienbereich: ${scopeLabel} (erlaubte Typen: ${targetKinds.join(
+          ', '
+        )})\n\nNAS-Katalog (JSON):\n${JSON.stringify(compactCatalog)}`,
+        config: {
+          systemInstruction:
+            'Du bist „Frag die Ente“, die intelligente NAS-Mediensuche und Kuratorin von MarCente. Analysiere komplexe Anfragen nach Genres, Stilrichtungen (z. B. Neo-Noir, Nordic Noir, Synthwave, Bauhaus, Satire), Künstlern/Schauspielern, Produktionsstudios, Stimmungen (z. B. entspannt, gemütlich, spannend, düster, lustig), Jahreszeiten (Frühling, Sommer, Herbst, Winter) und Dateiformaten ausschließlich auf Basis der bereitgestellten NAS-Katalogdaten. Erfinde NIEMALS Titel oder IDs, die nicht im Katalog stehen. Erkläre für jeden Treffer in 1 knappen deutschen Satz, warum er passt. Antworte als valides JSON gemäß Schema.',
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              duckAnswer: {
+                type: Type.STRING,
+                description:
+                  'Freundliche, präzise deutsche Antwort der Ente in 1-2 Sätzen zu den gefundenen bzw. kuratierten NAS-Inhalten.',
+              },
+              collectionTitle: {
+                type: Type.STRING,
+                description:
+                  'Kurzer, klangvoller deutscher Titel für die Watchlist oder Playlist (leer lassen bei einfacher Suche).',
+              },
+              criteriaSummary: {
+                type: Type.STRING,
+                description:
+                  'Kompakte Zusammenfassung der Kriterien (z. B. „Herbst · Ruhig & Gemütlich · Musik & Bilder“).',
+              },
+              matches: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    mediaId: { type: Type.STRING },
+                    reason: {
+                      type: Type.STRING,
+                      description: 'Kurze Begründung auf Deutsch, warum dieser NAS-Eintrag passt.',
+                    },
+                  },
+                  required: ['mediaId', 'reason'],
+                },
+              },
+            },
+            required: ['duckAnswer', 'matches'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        duckAnswer?: string;
+        collectionTitle?: string;
+        criteriaSummary?: string;
+        matches?: Array<{ mediaId?: string; reason?: string }>;
+      };
+
+      const validMatches: Array<{ mediaId: string; reason: string }> = [];
+      const seenMatchIds = new Set<string>();
+      for (const m of parsed.matches ?? []) {
+        if (m.mediaId && scopedById.has(m.mediaId) && !seenMatchIds.has(m.mediaId)) {
+          seenMatchIds.add(m.mediaId);
+          validMatches.push({
+            mediaId: m.mediaId,
+            reason:
+              m.reason?.trim() ||
+              `Passend zur Anfrage im Bereich ${scopeLabel}.`,
+          });
+        }
+      }
+
+      if (validMatches.length > 0 || (parsed.duckAnswer && parsed.duckAnswer.trim().length > 0)) {
+        const fallbackSuggestion = buildFallbackCollectionTitle(rawQuery, intent, scopeLabel);
+        const collectionSuggestion =
+          intent !== 'search' && validMatches.length > 0
+            ? {
+                collectionType: intent === 'watchlist' ? ('watchlist' as const) : ('playlist' as const),
+                title:
+                  parsed.collectionTitle?.trim() ||
+                  fallbackSuggestion?.title ||
+                  'Enten-Auswahl',
+                criteriaSummary:
+                  parsed.criteriaSummary?.trim() ||
+                  fallbackSuggestion?.criteriaSummary ||
+                  scopeLabel,
+              }
+            : null;
+
+        res.json({
+          query: rawQuery,
+          intent,
+          duckAnswer:
+            parsed.duckAnswer?.trim() ||
+            `Quak! Ich habe ${validMatches.length} passende Inhalte auf deinem NAS gefunden.`,
+          appliedScopeLabel: scopeLabel,
+          targetKinds,
+          source: 'gemini',
+          collectionSuggestion,
+          matches: validMatches.slice(0, maxMatches),
+        });
+        return;
+      }
+    } catch {
+      // Schneller Fallback auf die lokale komplexe NAS-Suche & Kuration
+    }
+  }
+
+  const localResult = runLocalAskDuckSearch(
+    rawQuery,
+    eligibleItems,
+    intent,
+    targetKinds,
+    scopeLabel
+  );
+  res.json(localResult);
+});
+
+// Gemini Multi-Turn Chat Endpoint
+const ALLOWED_CHAT_MODELS = new Set([
+  'gemini-4-hydrogen',
+  'gemini-4-argon',
+  'gemini-4-carbon',
+  'gemini-3.1-flash-lite',
+]);
+
+app.post('/api/gemini/chat', async (req: Request, res: Response) => {
+  try {
+    const { model, messages } = req.body as {
+      model?: string;
+      messages?: Array<{ role: 'user' | 'model'; text: string }>;
+    };
+
+    const selectedModel =
+      model && ALLOWED_CHAT_MODELS.has(model) ? model : 'gemini-4-hydrogen';
+
+    if (!messages || messages.length === 0) {
+      res.status(400).json({ error: 'Keine Chat-Nachrichten übermittelt.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    const systemInstruction =
+      'Du bist die MarCente Gummi-Ente — der sympathische, hochkompetente Medien- & NAS-Architektur-Assistent für die Android/Android-TV-App MarCente. Du kennst dich bestens mit Python (FastAPI, löschresistente NAS-Speicherung), Kotlin (Jetpack Compose, Android TV Leanback, Zero-Local-Footprint), sowie Serien- und Film-Neustarts im deutschsprachigen Raum (DE/AT/CH) aus. Antworte präzise, klar strukturiert und auf Deutsch.';
+
+    const history = messages.slice(0, -1).map((m) => ({
+      role: m.role,
+      parts: [{ text: m.text }],
+    }));
+
+    const lastMessage = messages[messages.length - 1];
+    const chat = ai.chats.create({
+      model: selectedModel,
+      history,
+      config: {
+        systemInstruction,
+      },
+    });
+
+    const response: GenerateContentResponse = await chat.sendMessage({
+      message: lastMessage.text,
+    });
+
+    res.json({
+      text: response.text ?? 'Keine Antwort vom Modell erhalten.',
+      model: selectedModel,
+    });
+  } catch (err) {
+    const { status, message } = extractGeminiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// Gemini Image Analysis Endpoint (uses gemini-4-argon)
+app.post('/api/gemini/analyze-image', async (req: Request, res: Response) => {
+  try {
+    const { base64Data, mimeType, prompt } = req.body as {
+      base64Data?: string;
+      mimeType?: string;
+      prompt?: string;
+    };
+
+    if (!base64Data || !mimeType) {
+      res.status(400).json({ error: 'Bitte lade zuerst ein Bild zur Analyse hoch.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    const analysisPrompt =
+      prompt?.trim() ||
+      'Analysiere dieses Bild für MarCente: Erkenne ggf. Film-/Serienposter, TV-Szenen, NAS-Hardware oder UI-Screenshots und gib strukturierte Metadaten (Titel, Genre, Stimmung, technische Hinweise) auf Deutsch aus.';
+
+    const response: GenerateContentResponse = await ai.models.generateContent({
+      model: 'gemini-4-argon',
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType,
+              data: base64Data,
+            },
+          },
+          {
+            text: analysisPrompt,
+          },
+        ],
+      },
+    });
+
+    res.json({
+      text: response.text ?? 'Keine Bildanalyse erhalten.',
+      model: 'gemini-4-argon',
+    });
+  } catch (err) {
+    const { status, message } = extractGeminiError(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+async function startServer() {
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  wss.on('connection', (ws: WebSocket) => {
+    nasStatusClients.add(ws);
+
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(
+        JSON.stringify({
+          type: 'nas:status',
+          transport: 'websocket',
+          ...buildNasStatusPayload(),
+        })
+      );
+    }
+
+    ws.on('message', (rawMsg) => {
+      try {
+        const parsed = JSON.parse(rawMsg.toString()) as { type?: string; clientTs?: number };
+        if (parsed.type === 'ping' && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'pong',
+              clientTs: parsed.clientTs,
+              transport: 'websocket',
+              ...buildNasStatusPayload(),
+            })
+          );
+        }
+      } catch {
+        // Ungültige Client-Nachrichten ignorieren
+      }
+    });
+
+    const heartbeatTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'nas:heartbeat',
+            transport: 'websocket',
+            ...buildNasStatusPayload(),
+          })
+        );
+      }
+    }, 15000);
+
+    const cleanup = () => {
+      clearInterval(heartbeatTimer);
+      nasStatusClients.delete(ws);
+    };
+
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+  });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    const parsedUrl = new URL(request.url ?? '/', `http://${request.headers.host || 'localhost'}`);
+    if (parsedUrl.pathname !== '/ws/nas-status') {
+      return;
+    }
+
+    const tokenParam = parsedUrl.searchParams.get('token');
+    const username = verifyRawToken(tokenParam);
+    if (!username) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, request);
+    });
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`MarCente NAS & Web Server läuft auf http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

@@ -1,0 +1,2238 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Film,
+  CalendarDays,
+  BarChart3,
+  Code2,
+  MessageSquare,
+  ScanSearch,
+  Bell,
+  LogOut,
+  RefreshCw,
+  Menu,
+  X,
+  CheckCheck,
+  UserCog,
+  ListVideo,
+  Wifi,
+  WifiOff,
+  Activity,
+  Headphones,
+  ExternalLink,
+  Copy,
+  Download,
+  CheckCircle2,
+  ShieldCheck,
+  Trash2,
+  Clapperboard,
+} from 'lucide-react';
+import { MARCENTE_ASSETS } from './data/coverAssets';
+import {
+  AskDuckCollectionType,
+  AskDuckMode,
+  AskDuckResponse,
+  CalendarRelease,
+  DEFAULT_CUSTOM_THEME_SETTINGS,
+  DEFAULT_USER_PREFERENCES,
+  DuckRecommendationData,
+  FilmGroundSource,
+  FilmStartRelease,
+  FilmStartsResponse,
+  NasMediaItem,
+  NasNotification,
+  NasSavedCollection,
+  NasSeriesEpisode,
+  NasStorageStats,
+  NasUser,
+  PlaybackQueueItem,
+  SmartHomeRemoteState,
+  SyncMode,
+  UserPreferences,
+  WatchStatistics,
+} from './types/marcente';
+import { LoginScreen } from './components/LoginScreen';
+import { MediaLibraryView } from './components/MediaLibraryView';
+import {
+  SeriesCalendarView,
+  ManualSeriesInput,
+} from './components/SeriesCalendarView';
+import { FilmStartsView } from './components/FilmStartsView';
+import { StatisticsView } from './components/StatisticsView';
+import { CodeStudioView } from './components/CodeStudioView';
+import { GeminiAssistantView } from './components/GeminiAssistantView';
+import { MediaPlayerModal } from './components/MediaPlayerModal';
+import { ProfileView } from './components/ProfileView';
+import { AdminView } from './components/AdminView';
+import {
+  clearInMemoryDriveToken,
+  getInMemoryDriveToken,
+  GoogleDriveAuthExpiredError,
+  uploadEncryptedCloudVaultFile,
+} from './lib/googleDriveBackup';
+import type {
+  EncryptedCloudVaultEnvelope,
+  UserDataStorageConfig,
+} from './types/marcente';
+
+type SectionId =
+  | 'library'
+  | 'calendar'
+  | 'filmstarts'
+  | 'statistics'
+  | 'code'
+  | 'chat'
+  | 'vision'
+  | 'profile'
+  | 'admin';
+
+interface ServerLibraryItem extends Omit<NasMediaItem, 'coverUrl'> {
+  coverKey: keyof typeof MARCENTE_ASSETS;
+}
+
+const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
+  library: {
+    title: 'EntenTheke',
+    subtitle: 'Filme, Serien und zuletzt gesehene Inhalte direkt vom zentralen Vault',
+  },
+  calendar: {
+    title: 'Serienkalender (DE-Raum)',
+    subtitle: 'Neustarts inkl. Streaming-Anbieter, automatischer NAS-Abgleich & Favoriten',
+  },
+  filmstarts: {
+    title: 'Filmstarts DE',
+    subtitle:
+      'Aktuelle Kinostarts & Streaming-Filme in Deutschland & Österreich aus dem Internet inkl. NAS-Abgleich',
+  },
+  statistics: {
+    title: 'Statistiken & Verlauf',
+    subtitle: 'Woche, Monat, Jahr, Genre-Auswertung und löschresistentes NAS-Protokoll',
+  },
+  code: {
+    title: 'Kotlin & Python Code-Studio',
+    subtitle: 'Produktionsreife Module für Android TV, Smartphone/Tablet & FastAPI NAS-Backend',
+  },
+  chat: {
+    title: 'Enten-Assistent',
+    subtitle: 'Multi-Turn Gemini-Chat mit wählbaren Modellen für Architektur & Serienfragen',
+  },
+  vision: {
+    title: 'Cover & Bild-Scanner',
+    subtitle: 'Foto- & Poster-Analyse mit gemini-4-argon für deine NAS-Bibliothek',
+  },
+  profile: {
+    title: 'Profil & Zugangsdaten',
+    subtitle: 'Benutzername, Anzeigename und Passwort zentral auf dem NAS verwalten',
+  },
+  admin: {
+    title: 'Admin-Bereich',
+    subtitle: 'Profile, Admin-Rechte & Altersfreigaben (FSK) zentral auf dem NAS verwalten',
+  },
+};
+
+const SESSION_STORAGE_KEY = 'marcente_auth_session';
+const PREFS_STORAGE_KEY = 'marcente_user_preferences';
+
+function readStoredPreferences(): UserPreferences {
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return DEFAULT_USER_PREFERENCES;
+    const parsed = JSON.parse(raw) as Partial<UserPreferences>;
+    return {
+      theme: parsed.theme ?? DEFAULT_USER_PREFERENCES.theme,
+      customTheme: parsed.customTheme
+        ? {
+            activeFor:
+              parsed.customTheme.activeFor === 'design1' ||
+              parsed.customTheme.activeFor === 'design2'
+                ? parsed.customTheme.activeFor
+                : 'none',
+            design1: {
+              ...DEFAULT_CUSTOM_THEME_SETTINGS.design1,
+              ...(parsed.customTheme.design1 ?? {}),
+            },
+            design2: {
+              ...DEFAULT_CUSTOM_THEME_SETTINGS.design2,
+              ...(parsed.customTheme.design2 ?? {}),
+            },
+          }
+        : DEFAULT_CUSTOM_THEME_SETTINGS,
+      homeSectionOrder:
+        Array.isArray(parsed.homeSectionOrder) && parsed.homeSectionOrder.length > 0
+          ? parsed.homeSectionOrder
+          : DEFAULT_USER_PREFERENCES.homeSectionOrder,
+      hiddenHomeSections: Array.isArray(parsed.hiddenHomeSections)
+        ? parsed.hiddenHomeSections
+        : DEFAULT_USER_PREFERENCES.hiddenHomeSections,
+      showHomeCategoryTabs: parsed.showHomeCategoryTabs === true,
+      showHomeFilterSearch: parsed.showHomeFilterSearch === true,
+      audioPlayerMode:
+        parsed.audioPlayerMode === 'external' ? 'external' : DEFAULT_USER_PREFERENCES.audioPlayerMode,
+      duckAssistantEnabled: parsed.duckAssistantEnabled !== false,
+    };
+  } catch {
+    return DEFAULT_USER_PREFERENCES;
+  }
+}
+
+function persistStoredPreferences(prefs: UserPreferences): void {
+  try {
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Speicherfehler ignorieren
+  }
+}
+
+interface StoredSession {
+  token: string;
+  user: NasUser;
+}
+
+function readStoredSession(): StoredSession | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredSession>;
+    if (
+      typeof parsed?.token === 'string' &&
+      parsed.token.length > 0 &&
+      parsed.user &&
+      typeof parsed.user.username === 'string'
+    ) {
+      return { token: parsed.token, user: parsed.user };
+    }
+  } catch {
+    // Ungültige gespeicherte Daten ignorieren
+  }
+  return null;
+}
+
+function persistStoredSession(token: string, user: NasUser): void {
+  try {
+    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ token, user }));
+  } catch {
+    // Speicherfehler ignorieren
+  }
+}
+
+function clearStoredSession(): void {
+  try {
+    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Speicherfehler ignorieren
+  }
+}
+
+export default function App() {
+  // Dauerhafte Anmeldung: Sitzung bleibt erhalten, bis man sich manuell abmeldet
+  const [initialSession] = useState<StoredSession | null>(() => readStoredSession());
+  const [token, setToken] = useState<string | null>(initialSession?.token ?? null);
+  const [user, setUser] = useState<NasUser | null>(initialSession?.user ?? null);
+
+  const [section, setSection] = useState<SectionId>('library');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+
+  const [libraryItems, setLibraryItems] = useState<NasMediaItem[]>([]);
+  const [calendarReleases, setCalendarReleases] = useState<CalendarRelease[]>([]);
+  const [filmStarts, setFilmStarts] = useState<FilmStartRelease[]>([]);
+  const [filmStartSources, setFilmStartSources] = useState<FilmGroundSource[]>([]);
+  const [filmStartsLastFetchedAt, setFilmStartsLastFetchedAt] = useState<string | null>(null);
+  const [filmStartsFetchMethod, setFilmStartsFetchMethod] =
+    useState<FilmStartsResponse['fetchMethod']>('cache');
+  const [filmStartsWarning, setFilmStartsWarning] = useState<string | null>(null);
+  const [filmStartsLoading, setFilmStartsLoading] = useState(false);
+  const [filmStartsRefreshing, setFilmStartsRefreshing] = useState(false);
+  const [notifications, setNotifications] = useState<NasNotification[]>([]);
+  const [statistics, setStatistics] = useState<WatchStatistics | null>(null);
+  const [recommendations, setRecommendations] = useState<DuckRecommendationData | null>(null);
+  const [recommendationsLoading, setRecommendationsLoading] = useState(false);
+  const [nasStorage, setNasStorage] = useState<NasStorageStats | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [loadingData, setLoadingData] = useState(false);
+
+  const [syncMode, setSyncMode] = useState<SyncMode>('manual');
+  const [lastScanTs, setLastScanTs] = useState<string | null>(null);
+  const [scanningNas, setScanningNas] = useState(false);
+  const autoScannedSessionRef = useRef(false);
+
+  const [activePlayerItem, setActivePlayerItem] = useState<NasMediaItem | null>(null);
+  const [homeResetSignal, setHomeResetSignal] = useState(0);
+  const [externalAudioItem, setExternalAudioItem] = useState<NasMediaItem | null>(null);
+  const [copiedAudioPath, setCopiedAudioPath] = useState(false);
+  const [playbackQueue, setPlaybackQueue] = useState<PlaybackQueueItem[]>([]);
+  const [savedCollections, setSavedCollections] = useState<NasSavedCollection[]>([]);
+  const [preferences, setPreferences] = useState<UserPreferences>(() => readStoredPreferences());
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = preferences.theme;
+    const custom = preferences.customTheme;
+    if (custom && (custom.activeFor === 'design1' || custom.activeFor === 'design2')) {
+      const activePalette = custom.activeFor === 'design2' ? custom.design2 : custom.design1;
+      root.dataset.customTheme = custom.activeFor;
+      root.style.setProperty('--mc-custom-bg', activePalette.background);
+      root.style.setProperty('--mc-custom-sidebar', activePalette.sidebar);
+      root.style.setProperty('--mc-custom-surface', activePalette.surface);
+      root.style.setProperty('--mc-custom-accent', activePalette.accent);
+      root.style.setProperty('--mc-custom-text', activePalette.text);
+      root.style.setProperty('--mc-custom-border', activePalette.border);
+    } else {
+      delete root.dataset.customTheme;
+      root.style.removeProperty('--mc-custom-bg');
+      root.style.removeProperty('--mc-custom-sidebar');
+      root.style.removeProperty('--mc-custom-surface');
+      root.style.removeProperty('--mc-custom-accent');
+      root.style.removeProperty('--mc-custom-text');
+      root.style.removeProperty('--mc-custom-border');
+    }
+  }, [preferences.theme, preferences.customTheme]);
+
+  useEffect(() => {
+    if (section === 'admin' && user?.role !== 'admin') {
+      setSection('library');
+    }
+  }, [section, user?.role]);
+
+  // Echtzeit-Verbindungsstatus zum NAS (WebSocket mit automatischem Polling-Fallback)
+  const [nasConnStatus, setNasConnStatus] = useState<
+    'connecting' | 'connected' | 'reconnecting' | 'offline'
+  >('connecting');
+  const [nasTransport, setNasTransport] = useState<'websocket' | 'polling'>('websocket');
+  const [nasLatencyMs, setNasLatencyMs] = useState<number | null>(null);
+  const [nasCatalogCount, setNasCatalogCount] = useState<number | null>(null);
+  const [nasMountPath, setNasMountPath] = useState<string>('/mnt/nas/.marcente');
+  const [nasLastHeartbeat, setNasLastHeartbeat] = useState<string | null>(null);
+  const [nasStatusMenuOpen, setNasStatusMenuOpen] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+  const [smartHomeState, setSmartHomeState] = useState<SmartHomeRemoteState | null>(null);
+  const lastSmartHomeSeqRef = useRef<number | null>(null);
+
+  const authHeaders = useMemo((): Record<string, string> => {
+    if (!token) return {};
+    return { Authorization: `Bearer ${token}` };
+  }, [token]);
+
+  const applyFilmStartsPayload = useCallback((data: FilmStartsResponse) => {
+    setFilmStarts(
+      (data.releases ?? []).map((rel) => ({
+        ...rel,
+        coverUrl:
+          rel.coverUrl ??
+          MARCENTE_ASSETS[rel.coverKey as keyof typeof MARCENTE_ASSETS] ??
+          MARCENTE_ASSETS.posterDarkMatter,
+      }))
+    );
+    setFilmStartSources(data.sources ?? []);
+    setFilmStartsLastFetchedAt(data.lastFetchedAt ?? null);
+    setFilmStartsFetchMethod(data.fetchMethod ?? 'cache');
+    setFilmStartsWarning(data.fetchWarning ?? null);
+    if (Array.isArray(data.alerts)) {
+      setNotifications(data.alerts);
+    }
+  }, []);
+
+  const loadFilmStarts = useCallback(
+    async (activeToken: string) => {
+      setFilmStartsLoading(true);
+      try {
+        const res = await fetch('/api/nas/filmstarts', {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        if (res.ok) {
+          const data = (await res.json()) as FilmStartsResponse;
+          applyFilmStartsPayload(data);
+        }
+      } catch {
+        // Stiller Fehler beim Hintergrund-Abruf
+      } finally {
+        setFilmStartsLoading(false);
+      }
+    },
+    [applyFilmStartsPayload]
+  );
+
+  const loadAllNasData = useCallback(
+    async (activeToken: string) => {
+      setLoadingData(true);
+      void loadFilmStarts(activeToken);
+      const headers = { Authorization: `Bearer ${activeToken}` };
+      try {
+        const [libRes, calRes, statRes, syncRes, recRes, prefRes, storageRes, colRes] =
+          await Promise.all([
+            fetch('/api/nas/library', { headers }),
+            fetch('/api/nas/calendar', { headers }),
+            fetch('/api/nas/statistics', { headers }),
+            fetch('/api/nas/sync/settings', { headers }),
+            fetch('/api/nas/recommendations', { headers }),
+            fetch('/api/nas/preferences', { headers }),
+            fetch('/api/nas/storage', { headers }),
+            fetch('/api/nas/collections', { headers }),
+          ]);
+
+        if (libRes.ok) {
+          const libData = (await libRes.json()) as { items: ServerLibraryItem[] };
+          setLibraryItems(
+            libData.items.map((item) => {
+              const fallbackCover =
+                MARCENTE_ASSETS[item.coverKey] ?? MARCENTE_ASSETS.posterDarkMatter;
+              return {
+                ...item,
+                coverUrl: fallbackCover,
+                episodes: item.episodes?.map((ep) => ({
+                  ...ep,
+                  screenshotUrl: ep.screenshotKey
+                    ? MARCENTE_ASSETS[ep.screenshotKey as keyof typeof MARCENTE_ASSETS] ??
+                      fallbackCover
+                    : fallbackCover,
+                })),
+              };
+            })
+          );
+        }
+
+        if (calRes.ok) {
+          const calData = (await calRes.json()) as {
+            releases: CalendarRelease[];
+            alerts: NasNotification[];
+          };
+          setCalendarReleases(
+            calData.releases.map((rel) => ({
+              ...rel,
+              coverUrl:
+                rel.coverUrl ??
+                MARCENTE_ASSETS[rel.coverKey as keyof typeof MARCENTE_ASSETS] ??
+                MARCENTE_ASSETS.posterDarkMatter,
+            }))
+          );
+          setNotifications(calData.alerts);
+        }
+
+        if (statRes.ok) {
+          const statData = (await statRes.json()) as WatchStatistics;
+          setStatistics({
+            ...statData,
+            historyItems: statData.historyItems.map((entry) => ({
+              ...entry,
+              coverUrl:
+                entry.coverUrl ??
+                MARCENTE_ASSETS[entry.coverKey as keyof typeof MARCENTE_ASSETS] ??
+                MARCENTE_ASSETS.posterDarkMatter,
+            })),
+          });
+        }
+
+        if (recRes.ok) {
+          const recData = (await recRes.json()) as DuckRecommendationData;
+          setRecommendations(recData);
+        }
+
+        if (prefRes.ok) {
+          const prefData = (await prefRes.json()) as UserPreferences;
+          setPreferences(prefData);
+          persistStoredPreferences(prefData);
+        }
+
+        if (storageRes.ok) {
+          const storageData = (await storageRes.json()) as NasStorageStats;
+          setNasStorage(storageData);
+        }
+
+        if (colRes.ok) {
+          const colData = (await colRes.json()) as { collections: NasSavedCollection[] };
+          setSavedCollections(colData.collections ?? []);
+        }
+
+        if (syncRes.ok) {
+          const syncData = (await syncRes.json()) as {
+            syncMode: SyncMode;
+            lastScanTimestamp: string | null;
+          };
+          setSyncMode(syncData.syncMode);
+          setLastScanTs(syncData.lastScanTimestamp);
+
+          // Automatisches Scannen beim Start ausführen, falls aktiviert
+          if (!autoScannedSessionRef.current && syncData.syncMode !== 'manual') {
+            const todayDate = new Date().toISOString().slice(0, 10);
+            const lastDate = syncData.lastScanTimestamp
+              ? syncData.lastScanTimestamp.slice(0, 10)
+              : null;
+            const shouldScan =
+              syncData.syncMode === 'every_start' ||
+              (syncData.syncMode === 'daily_first' && lastDate !== todayDate);
+
+            autoScannedSessionRef.current = true;
+            if (shouldScan) {
+              const autoRunRes = await fetch('/api/nas/sync/run', {
+                method: 'POST',
+                headers,
+              });
+              if (autoRunRes.ok) {
+                const autoData = (await autoRunRes.json()) as {
+                  lastScanTimestamp: string;
+                  alerts?: NasNotification[];
+                  newlyAddedCount?: number;
+                };
+                setLastScanTs(autoData.lastScanTimestamp);
+                if (Array.isArray(autoData.alerts)) {
+                  setNotifications(autoData.alerts);
+                }
+              }
+            }
+          }
+        }
+      } finally {
+        setLoadingData(false);
+      }
+    },
+    [loadFilmStarts]
+  );
+
+  const refreshRecommendationsSilently = useCallback(async () => {
+    if (!token) return;
+    try {
+      const res = await fetch('/api/nas/recommendations', {
+        headers: authHeaders,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as DuckRecommendationData;
+        setRecommendations(data);
+      }
+    } catch {
+      // Stiller Hintergrund-Abgleich ohne UI-Unterbrechung
+    }
+  }, [token, authHeaders]);
+
+  const handleRefreshRecommendations = async () => {
+    if (!token || recommendationsLoading) return;
+    setRecommendationsLoading(true);
+    try {
+      const res = await fetch('/api/nas/recommendations', {
+        headers: authHeaders,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as DuckRecommendationData;
+        setRecommendations(data);
+      }
+    } finally {
+      setRecommendationsLoading(false);
+    }
+  };
+
+  const handleAskDuck = async (
+    query: string,
+    mode: AskDuckMode = 'auto'
+  ): Promise<AskDuckResponse> => {
+    if (!token) {
+      throw new Error('Bitte melde dich zuerst auf dem NAS an.');
+    }
+    const res = await fetch('/api/nas/ask-duck', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify({ query, mode }),
+    });
+    const data = (await res.json()) as AskDuckResponse & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || 'Die NAS-Suche konnte nicht ausgeführt werden.');
+    }
+    void refreshRecommendationsSilently();
+    return data;
+  };
+
+  const handleSaveCollection = async (payload: {
+    collectionType: AskDuckCollectionType;
+    title: string;
+    criteriaSummary: string;
+    createdByPrompt: string;
+    mediaIds: string[];
+  }): Promise<NasSavedCollection> => {
+    if (!token) {
+      throw new Error('Bitte melde dich zuerst auf dem NAS an.');
+    }
+    const res = await fetch('/api/nas/collections', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json()) as {
+      collection?: NasSavedCollection;
+      collections?: NasSavedCollection[];
+      error?: string;
+    };
+    if (!res.ok || !data.collection) {
+      throw new Error(data.error || 'Sammlung konnte nicht gespeichert werden.');
+    }
+    if (Array.isArray(data.collections)) {
+      setSavedCollections(data.collections);
+    }
+    void refreshRecommendationsSilently();
+    return data.collection;
+  };
+
+  const handleDeleteCollection = async (collectionId: string) => {
+    if (!token) return;
+    const res = await fetch(`/api/nas/collections/${encodeURIComponent(collectionId)}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { collections?: NasSavedCollection[] };
+      if (Array.isArray(data.collections)) {
+        setSavedCollections(data.collections);
+      }
+    }
+  };
+
+  const handleRefreshStorage = async () => {
+    if (!token || storageLoading) return;
+    setStorageLoading(true);
+    try {
+      const res = await fetch('/api/nas/storage', {
+        headers: authHeaders,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as NasStorageStats;
+        setNasStorage(data);
+      }
+    } finally {
+      setStorageLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (token) {
+      loadAllNasData(token);
+    }
+  }, [token, loadAllNasData]);
+
+  // Echtzeit-NAS-Verbindungsüberwachung (WebSocket + automatischer Polling-Fallback)
+  const pollNasStatusOnce = useCallback(async (activeToken: string): Promise<boolean> => {
+    const startMs = performance.now();
+    try {
+      const res = await fetch('/api/nas/status', {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+      if (!res.ok) {
+        setNasConnStatus('offline');
+        return false;
+      }
+      const data = (await res.json()) as {
+        status?: string;
+        mountPath?: string;
+        catalogCount?: number;
+        lastScanTimestamp?: string | null;
+        smartHomeState?: SmartHomeRemoteState;
+        serverTime?: string;
+      };
+      const rtt = Math.max(1, Math.round(performance.now() - startMs));
+      setNasLatencyMs(rtt);
+      setNasTransport('polling');
+      setNasConnStatus(data.status === 'online' ? 'connected' : 'reconnecting');
+      if (data.mountPath) setNasMountPath(data.mountPath);
+      if (typeof data.catalogCount === 'number') setNasCatalogCount(data.catalogCount);
+      if (data.lastScanTimestamp) setLastScanTs(data.lastScanTimestamp);
+      if (data.smartHomeState) setSmartHomeState(data.smartHomeState);
+      setNasLastHeartbeat(data.serverTime ?? new Date().toISOString());
+      return true;
+    } catch {
+      setNasConnStatus('offline');
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!token) {
+      wsRef.current?.close();
+      wsRef.current = null;
+      setNasConnStatus('offline');
+      setNasLatencyMs(null);
+      return;
+    }
+
+    let disposed = false;
+    let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
+    let pollingTimer: number | null = null;
+    let retryAttempt = 0;
+
+    const clearTimers = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (pollingTimer !== null) {
+        window.clearInterval(pollingTimer);
+        pollingTimer = null;
+      }
+    };
+
+    const startPollingFallback = () => {
+      if (disposed || pollingTimer !== null) return;
+      void pollNasStatusOnce(token);
+      pollingTimer = window.setInterval(() => {
+        if (!disposed) {
+          void pollNasStatusOnce(token);
+        }
+      }, 8000);
+    };
+
+    const connectWebSocket = () => {
+      if (disposed) return;
+      setNasConnStatus((prev) => (prev === 'connected' ? 'connected' : 'connecting'));
+
+      const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${wsProtocol}//${window.location.host}/ws/nas-status?token=${encodeURIComponent(token)}`;
+
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(wsUrl);
+      } catch {
+        startPollingFallback();
+        return;
+      }
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        if (disposed) {
+          socket.close();
+          return;
+        }
+        retryAttempt = 0;
+        if (pollingTimer !== null) {
+          window.clearInterval(pollingTimer);
+          pollingTimer = null;
+        }
+        setNasTransport('websocket');
+        setNasConnStatus('connected');
+
+        const sendPing = () => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
+          }
+        };
+
+        sendPing();
+        if (pingTimer !== null) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(sendPing, 10000);
+      };
+
+      socket.onmessage = (event) => {
+        if (disposed) return;
+        try {
+          const msg = JSON.parse(String(event.data)) as {
+            type?: string;
+            clientTs?: number;
+            status?: string;
+            mountPath?: string;
+            catalogCount?: number;
+            lastScanTimestamp?: string | null;
+            smartHomeState?: SmartHomeRemoteState;
+            remoteState?: SmartHomeRemoteState;
+            serverTime?: string;
+          };
+
+          if (msg.type === 'smarthome:state' && msg.remoteState) {
+            setSmartHomeState(msg.remoteState);
+            return;
+          }
+          if (msg.smartHomeState) {
+            setSmartHomeState(msg.smartHomeState);
+          }
+          if (msg.type === 'pong' && typeof msg.clientTs === 'number') {
+            setNasLatencyMs(Math.max(1, Math.round(performance.now() - msg.clientTs)));
+          }
+          setNasTransport('websocket');
+          if (msg.status) {
+            setNasConnStatus(msg.status === 'online' ? 'connected' : 'reconnecting');
+          }
+          if (msg.mountPath) setNasMountPath(msg.mountPath);
+          if (typeof msg.catalogCount === 'number') setNasCatalogCount(msg.catalogCount);
+          if (msg.lastScanTimestamp) setLastScanTs(msg.lastScanTimestamp);
+          setNasLastHeartbeat(msg.serverTime ?? new Date().toISOString());
+
+          if (
+            msg.type === 'nas:notifications_updated' ||
+            msg.type === 'nas:scan_completed'
+          ) {
+            void fetch('/api/nas/notifications', {
+              headers: { Authorization: `Bearer ${token}` },
+            })
+              .then((r) => (r.ok ? r.json() : null))
+              .then((data: { alerts?: NasNotification[] } | null) => {
+                if (data && Array.isArray(data.alerts)) {
+                  setNotifications(data.alerts);
+                }
+              })
+              .catch(() => {});
+          }
+
+          if (msg.type === 'nas:cloud_vault_updated' && user?.role === 'admin') {
+            const driveToken = getInMemoryDriveToken();
+            if (driveToken) {
+              void fetch('/api/nas/admin/user-storage/cloud-envelope', {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${token}` },
+              })
+                .then((r) => (r.ok ? r.json() : null))
+                .then(
+                  async (
+                    data: {
+                      config?: UserDataStorageConfig;
+                      envelope?: EncryptedCloudVaultEnvelope;
+                    } | null
+                  ) => {
+                    if (
+                      data?.config?.mode === 'cloud' &&
+                      data.config.cloudProvider === 'google_drive' &&
+                      data.config.cloudRemoteFileId &&
+                      data.envelope
+                    ) {
+                      const uploaded = await uploadEncryptedCloudVaultFile(
+                        driveToken,
+                        data.envelope,
+                        data.config.cloudRemoteFileId
+                      );
+                      await fetch('/api/nas/admin/user-storage/cloud-sync-ack', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({
+                          cloudRemoteFileId: uploaded.id,
+                          encryptedAt: data.envelope.encryptedAt,
+                        }),
+                      });
+                    }
+                  }
+                )
+                .catch((err) => {
+                  if (err instanceof GoogleDriveAuthExpiredError) {
+                    clearInMemoryDriveToken();
+                  }
+                });
+            }
+          }
+        } catch {
+          // Ungültige Nachricht ignorieren
+        }
+      };
+
+      socket.onclose = () => {
+        if (wsRef.current === socket) {
+          wsRef.current = null;
+        }
+        if (pingTimer !== null) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        if (disposed) return;
+
+        setNasConnStatus('reconnecting');
+        startPollingFallback();
+
+        const delayMs = Math.min(15000, 3000 * Math.pow(2, retryAttempt));
+        retryAttempt += 1;
+        reconnectTimer = window.setTimeout(connectWebSocket, delayMs);
+      };
+
+      socket.onerror = () => {
+        // onclose kümmert sich um Fallback und Reconnect
+      };
+    };
+
+    connectWebSocket();
+
+    return () => {
+      disposed = true;
+      clearTimers();
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+    };
+  }, [token, pollNasStatusOnce]);
+
+  // Eingehende Smart-Home-Befehle (Google Home / Alexa) auf aktive App-Wiedergabe anwenden
+  useEffect(() => {
+    if (!smartHomeState) return;
+    if (lastSmartHomeSeqRef.current === null) {
+      lastSmartHomeSeqRef.current = smartHomeState.commandSeq;
+      return;
+    }
+    if (smartHomeState.commandSeq === lastSmartHomeSeqRef.current) return;
+    lastSmartHomeSeqRef.current = smartHomeState.commandSeq;
+
+    if (!smartHomeState.powerOn) {
+      setActivePlayerItem(null);
+      return;
+    }
+
+    if (smartHomeState.activeMediaId && smartHomeState.playbackState === 'PLAYING') {
+      const target = libraryItems.find((item) => item.id === smartHomeState.activeMediaId);
+      if (target) {
+        setActivePlayerItem((prev) => (prev?.id === target.id ? prev : target));
+      }
+    }
+  }, [smartHomeState, libraryItems]);
+
+  const handleManualStatusCheck = async () => {
+    if (!token) return;
+    const activeSocket = wsRef.current;
+    if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+      activeSocket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
+    } else {
+      await pollNasStatusOnce(token);
+    }
+  };
+
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    fetch('/api/nas/session', {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(async (res) => {
+        if (cancelled) return;
+        if (res.ok) {
+          const data = (await res.json()) as { user: NasUser };
+          setUser(data.user);
+          persistStoredSession(token, data.user);
+        } else if (res.status === 401 || res.status === 404) {
+          clearStoredSession();
+          setToken(null);
+          setUser(null);
+        }
+      })
+      .catch(() => {
+        // Bei Netzwerk-/Server-Ausfall angemeldet bleiben (keine automatische Abmeldung)
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+
+  const handleAuthenticated = (newToken: string, loggedInUser: NasUser) => {
+    autoScannedSessionRef.current = false;
+    persistStoredSession(newToken, loggedInUser);
+    setToken(newToken);
+    setUser(loggedInUser);
+  };
+
+  const handleManualLogout = () => {
+    autoScannedSessionRef.current = false;
+    clearStoredSession();
+    setToken(null);
+    setUser(null);
+    setLibraryItems([]);
+    setCalendarReleases([]);
+    setFilmStarts([]);
+    setFilmStartSources([]);
+    setFilmStartsLastFetchedAt(null);
+    setFilmStartsWarning(null);
+    setNotifications([]);
+    setStatistics(null);
+    setRecommendations(null);
+    setSavedCollections([]);
+    setActivePlayerItem(null);
+    setNotificationsOpen(false);
+  };
+
+  const handleSyncProgress = async (
+    mediaId: string,
+    watchedMinutes: number,
+    incrementEpisode = false
+  ) => {
+    if (!token) return;
+    const syncedItem = activePlayerItem?.id === mediaId ? activePlayerItem : undefined;
+    const activeEp = syncedItem?.currentEpisode;
+    const syncedNasPath = syncedItem?.nasPath;
+    const res = await fetch('/api/nas/watch-state', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify({
+        mediaId,
+        watchedMinutes,
+        incrementEpisode,
+        season: activeEp?.season,
+        episode: activeEp?.episode,
+        episodeTitle: activeEp?.title,
+      }),
+    });
+    if (res.ok) {
+      await loadAllNasData(token);
+      setActivePlayerItem((prev) => {
+        if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          watchedMinutes,
+          currentEpisode:
+            incrementEpisode && prev.currentEpisode
+              ? { ...prev.currentEpisode, episode: prev.currentEpisode.episode + 1 }
+              : prev.currentEpisode,
+        };
+      });
+    }
+  };
+
+  const handleMarkWatchedState = async (
+    mediaId: string,
+    scope: 'item' | 'episode',
+    watched: boolean,
+    episode?: { season: number; episode: number }
+  ) => {
+    if (!token) return;
+    const res = await fetch('/api/nas/watch-state/mark', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify({
+        mediaId,
+        scope,
+        watched,
+        season: episode?.season,
+        episode: episode?.episode,
+      }),
+    });
+    if (res.ok) {
+      await loadAllNasData(token);
+    }
+  };
+
+  const buildPlayableMediaItem = (
+    item: NasMediaItem,
+    episode?: NasSeriesEpisode
+  ): NasMediaItem => {
+    if (!episode) return item;
+    return {
+      ...item,
+      nasPath: episode.nasPath,
+      watchedMinutes: 0,
+      totalDurationMinutes: episode.durationMinutes,
+      currentEpisode: {
+        season: episode.season,
+        episode: episode.episode,
+        title: episode.title,
+        durationMinutes: episode.durationMinutes,
+      },
+    };
+  };
+
+  const handlePlayItem = (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+    const playable = buildPlayableMediaItem(item, episode);
+    if (playable.kind === 'music' && preferences.audioPlayerMode === 'external') {
+      setCopiedAudioPath(false);
+      setExternalAudioItem(playable);
+      return;
+    }
+    setActivePlayerItem(playable);
+  };
+
+  const handleLaunchExternalM3u = (item: NasMediaItem) => {
+    const durationSec = Math.max(60, (item.totalDurationMinutes || 3) * 60);
+    const playlist = `#EXTM3U\n#EXTINF:${durationSec},${item.title}\n${item.nasPath}\n`;
+    const blob = new Blob([playlist], { type: 'audio/x-mpegurl;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const safeName = item.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/gi, '_')
+      .replace(/^_+|_+$/g, '');
+    link.href = url;
+    link.download = `${safeName || 'marcente_audio'}.m3u`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleCopyExternalAudioPath = async (nasPath: string) => {
+    try {
+      await navigator.clipboard.writeText(nasPath);
+      setCopiedAudioPath(true);
+      window.setTimeout(() => setCopiedAudioPath(false), 2000);
+    } catch {
+      // Zwischenablage ggf. eingeschränkt
+    }
+  };
+
+  const handleAddToQueue = (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+    const playable = buildPlayableMediaItem(item, episode);
+    const queueEntry: PlaybackQueueItem = {
+      queueId: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      media: playable,
+    };
+    setPlaybackQueue((prev) => [...prev, queueEntry]);
+  };
+
+  const handleRemoveFromQueue = (queueId: string) => {
+    setPlaybackQueue((prev) => prev.filter((q) => q.queueId !== queueId));
+  };
+
+  const handleClearQueue = () => {
+    setPlaybackQueue([]);
+  };
+
+  const handleMoveQueueItem = (queueId: string, direction: 'up' | 'down') => {
+    setPlaybackQueue((prev) => {
+      const idx = prev.findIndex((q) => q.queueId === queueId);
+      if (idx < 0) return prev;
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(targetIdx, 0, moved);
+      return copy;
+    });
+  };
+
+  const handlePlaybackEnded = () => {
+    setActivePlayerItem(null);
+    setSection('library');
+    setHomeResetSignal((n) => n + 1);
+  };
+
+  const handlePlayNextInQueue = () => {
+    setPlaybackQueue((prev) => {
+      if (prev.length === 0) {
+        setActivePlayerItem(null);
+        setSection('library');
+        setHomeResetSignal((n) => n + 1);
+        return prev;
+      }
+      const [next, ...rest] = prev;
+      setActivePlayerItem(next.media);
+      return rest;
+    });
+  };
+
+  const handlePlayQueueIndex = (index: number) => {
+    setPlaybackQueue((prev) => {
+      const target = prev[index];
+      if (!target) return prev;
+      setActivePlayerItem(target.media);
+      return prev.filter((_, i) => i !== index);
+    });
+  };
+
+  const handleStartPlaylist = (playlistItems: NasMediaItem[]) => {
+    const playable = playlistItems
+      .filter(
+        (it) =>
+          it.kind === 'movie' ||
+          it.kind === 'series' ||
+          it.kind === 'music' ||
+          it.kind === 'video' ||
+          it.kind === 'image'
+      )
+      .map((it) => {
+        if (it.kind === 'series' && it.episodes?.length) {
+          const nextUnwatched = it.episodes.find((ep) => !ep.watched) ?? it.episodes[0];
+          return buildPlayableMediaItem(it, nextUnwatched);
+        }
+        return it;
+      });
+    if (playable.length === 0) return;
+
+    if (
+      playable.length === 1 &&
+      playable[0].kind === 'music' &&
+      preferences.audioPlayerMode === 'external'
+    ) {
+      setCopiedAudioPath(false);
+      setExternalAudioItem(playable[0]);
+      return;
+    }
+
+    const [first, ...rest] = playable;
+    const timestamp = Date.now();
+    setPlaybackQueue(
+      rest.map((media, idx) => ({
+        queueId: `q-pl-${timestamp}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        media,
+      }))
+    );
+    setActivePlayerItem(first);
+  };
+
+  const handleToggleWatchlist = async (mediaId: string) => {
+    if (!token) return;
+    setLibraryItems((prev) =>
+      prev.map((item) =>
+        item.id === mediaId ? { ...item, inWatchlist: !item.inWatchlist } : item
+      )
+    );
+    try {
+      const res = await fetch('/api/nas/watchlist', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({ mediaId }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { watchlistIds: string[] };
+        const idSet = new Set(data.watchlistIds);
+        setLibraryItems((prev) =>
+          prev.map((item) => ({ ...item, inWatchlist: idSet.has(item.id) }))
+        );
+        void refreshRecommendationsSilently();
+      } else {
+        await loadAllNasData(token);
+      }
+    } catch {
+      await loadAllNasData(token);
+    }
+  };
+
+  const handleBatchAddWatchlist = async (mediaIds: string[]): Promise<number> => {
+    if (!token || mediaIds.length === 0) return 0;
+    const res = await fetch('/api/nas/watchlist/batch', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders,
+      },
+      body: JSON.stringify({ mediaIds }),
+    });
+    if (!res.ok) {
+      throw new Error('Watchlist-Einträge konnten nicht übernommen werden.');
+    }
+    const data = (await res.json()) as { addedCount: number; watchlistIds: string[] };
+    const idSet = new Set(data.watchlistIds);
+    setLibraryItems((prev) =>
+      prev.map((item) => ({ ...item, inWatchlist: idSet.has(item.id) }))
+    );
+    void refreshRecommendationsSilently();
+    return data.addedCount;
+  };
+
+  const mapCalendarReleases = (list: CalendarRelease[]): CalendarRelease[] =>
+    list.map((rel) => ({
+      ...rel,
+      coverUrl:
+        rel.coverUrl ??
+        MARCENTE_ASSETS[rel.coverKey as keyof typeof MARCENTE_ASSETS] ??
+        MARCENTE_ASSETS.posterDarkMatter,
+    }));
+
+  const handleToggleFavorite = async (
+    seriesTitle: string,
+    action: 'pin' | 'mute' | 'auto'
+  ) => {
+    if (!token) return;
+    const res = await fetch('/api/nas/calendar/favorite', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ seriesTitle, action }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        releases: CalendarRelease[];
+        alerts: NasNotification[];
+      };
+      setCalendarReleases(mapCalendarReleases(data.releases));
+      setNotifications(data.alerts);
+    }
+  };
+
+  const handleSimulateReleaseNow = async (releaseId: string) => {
+    if (!token) return;
+    const res = await fetch('/api/nas/calendar/release-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ releaseId }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        releases: CalendarRelease[];
+        alerts: NasNotification[];
+      };
+      setCalendarReleases(mapCalendarReleases(data.releases));
+      setNotifications(data.alerts);
+      setNotificationsOpen(true);
+    }
+  };
+
+  const handleAddManualSeries = async (input: ManualSeriesInput) => {
+    if (!token) return;
+    const res = await fetch('/api/nas/calendar/manual-series', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify(input),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        releases: CalendarRelease[];
+        alerts: NasNotification[];
+      };
+      setCalendarReleases(mapCalendarReleases(data.releases));
+      setNotifications(data.alerts);
+    }
+  };
+
+  const handleDeleteManualSeries = async (releaseId: string) => {
+    if (!token) return;
+    const res = await fetch(`/api/nas/calendar/manual-series/${encodeURIComponent(releaseId)}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        releases: CalendarRelease[];
+        alerts: NasNotification[];
+      };
+      setCalendarReleases(mapCalendarReleases(data.releases));
+      setNotifications(data.alerts);
+    }
+  };
+
+  const handleRefreshFilmStarts = async () => {
+    if (!token || filmStartsRefreshing) return;
+    setFilmStartsRefreshing(true);
+    setFilmStartsWarning(null);
+    try {
+      const res = await fetch('/api/nas/filmstarts/refresh', {
+        method: 'POST',
+        headers: authHeaders,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as FilmStartsResponse;
+        applyFilmStartsPayload(data);
+      } else {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        setFilmStartsWarning(
+          errData.error || 'Filmstarts konnten nicht aus dem Internet aktualisiert werden.'
+        );
+      }
+    } catch {
+      setFilmStartsWarning('Netzwerkfehler beim Aktualisieren der Filmstarts.');
+    } finally {
+      setFilmStartsRefreshing(false);
+    }
+  };
+
+  const handleToggleFilmFavorite = async (
+    filmTitle: string,
+    action: 'pin' | 'unpin' | 'mute'
+  ) => {
+    if (!token) return;
+    const res = await fetch('/api/nas/filmstarts/favorite', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ filmTitle, action }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as FilmStartsResponse;
+      applyFilmStartsPayload(data);
+    }
+  };
+
+  const handleSimulateFilmReleaseNow = async (filmId: string) => {
+    if (!token) return;
+    const res = await fetch('/api/nas/filmstarts/release-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ filmId }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as FilmStartsResponse;
+      applyFilmStartsPayload(data);
+      setNotificationsOpen(true);
+    }
+  };
+
+  const handleMarkNotificationsRead = async (notificationId?: string) => {
+    if (!token) return;
+    const res = await fetch('/api/nas/notifications/read', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ notificationId }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { alerts: NasNotification[] };
+      setNotifications(data.alerts);
+    }
+  };
+
+  const handleDeleteNotification = async (notificationId: string) => {
+    if (!token) return;
+    const res = await fetch(
+      `/api/nas/notifications/${encodeURIComponent(notificationId)}`,
+      {
+        method: 'DELETE',
+        headers: authHeaders,
+      }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as { alerts: NasNotification[] };
+      setNotifications(data.alerts);
+    }
+  };
+
+  const handleDeleteAllNotifications = async () => {
+    if (!token) return;
+    const res = await fetch('/api/nas/notifications', {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { alerts: NasNotification[] };
+      setNotifications(data.alerts);
+    }
+  };
+
+  const handleUpdateSyncMode = async (nextMode: SyncMode) => {
+    if (!token) return;
+    setSyncMode(nextMode);
+    await fetch('/api/nas/sync/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ syncMode: nextMode }),
+    });
+  };
+
+  const handleRunNasScan = async () => {
+    if (!token || scanningNas) return;
+    setScanningNas(true);
+    try {
+      const res = await fetch('/api/nas/sync/run', {
+        method: 'POST',
+        headers: authHeaders,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          lastScanTimestamp: string;
+          alerts?: NasNotification[];
+        };
+        setLastScanTs(data.lastScanTimestamp);
+        if (Array.isArray(data.alerts)) {
+          setNotifications(data.alerts);
+        }
+        await loadAllNasData(token);
+      }
+    } finally {
+      setScanningNas(false);
+    }
+  };
+
+  if (!token || !user) {
+    return <LoginScreen onAuthenticated={handleAuthenticated} />;
+  }
+
+  const unreadCount = notifications.filter((n) => !n.read).length;
+
+  const navItems: Array<{ id: SectionId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'library', label: 'EntenTheke', icon: Film },
+    { id: 'calendar', label: 'Serienkalender DE', icon: CalendarDays },
+    { id: 'filmstarts', label: 'Filmstarts DE', icon: Clapperboard },
+    { id: 'statistics', label: 'Statistiken', icon: BarChart3 },
+    { id: 'code', label: 'Code-Studio', icon: Code2 },
+    { id: 'chat', label: 'Enten-Assistent', icon: MessageSquare },
+    { id: 'vision', label: 'Bild-Scanner', icon: ScanSearch },
+    { id: 'profile', label: 'Profil', icon: UserCog },
+    ...(user.role === 'admin'
+      ? [{ id: 'admin' as const, label: 'Admin', icon: ShieldCheck }]
+      : []),
+  ];
+
+  const meta = SECTION_META[section];
+
+  return (
+    <div className={activePlayerItem ? 'min-h-screen bg-black text-slate-100' : 'min-h-screen bg-[#0B0E14] text-slate-100 flex'}>
+      <div className={activePlayerItem ? 'hidden' : 'contents'}>
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#0F141E] border-r border-slate-800/80">
+        <div className="h-16 px-5 flex items-center gap-3 border-b border-slate-800/80">
+          <img
+            src={MARCENTE_ASSETS.duckMascot}
+            alt="MarCente Gummi-Ente"
+            referrerPolicy="no-referrer"
+            className="w-9 h-9 rounded-lg object-cover border border-slate-700 shrink-0"
+          />
+          <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
+            MarCente
+          </span>
+        </div>
+
+        <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto" aria-label="Hauptnavigation">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSection(item.id)}
+                className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center gap-3 transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-amber-400 text-slate-950 font-semibold'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Benutzer & manuelle Abmeldung */}
+        <div className="p-4 border-t border-slate-800/80">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setSection('profile')}
+              title="Profil & Zugangsdaten bearbeiten"
+              className="min-w-0 flex items-center gap-2.5 text-left rounded-lg px-2 py-1 -mx-2 hover:bg-slate-800/60 transition-colors"
+            >
+              {user.avatarUrl ? (
+                <img
+                  src={user.avatarUrl}
+                  alt={user.displayName}
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-full object-cover border border-slate-700 shrink-0"
+                />
+              ) : (
+                <span
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-slate-950 font-display text-xs font-bold shrink-0"
+                  style={{ backgroundColor: user.avatarColor || '#F59E0B' }}
+                >
+                  {(user.displayName || user.username).slice(0, 1).toUpperCase()}
+                </span>
+              )}
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-white truncate">{user.displayName}</p>
+                <p className="text-[11px] text-slate-400 truncate tabular-nums">
+                  @{user.username}
+                  {(user.fskLimit ?? 18) < 18 ? ` · FSK ${user.fskLimit}` : ''} · Profil
+                </p>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={handleManualLogout}
+              title="Selbst abmelden"
+              aria-label="Abmelden"
+              className="p-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition-colors shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Mobile Navigation Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/70"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative w-72 max-w-full bg-[#0F141E] border-r border-slate-800 flex flex-col z-10">
+            <div className="h-16 px-5 flex items-center justify-between border-b border-slate-800">
+              <div className="flex items-center gap-3">
+                <img
+                  src={MARCENTE_ASSETS.duckMascot}
+                  alt="MarCente Gummi-Ente"
+                  referrerPolicy="no-referrer"
+                  className="w-8 h-8 rounded-lg object-cover"
+                />
+                <span className="font-display text-lg font-bold text-white">MarCente</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="p-2 text-slate-400 hover:text-white"
+                aria-label="Menü schließen"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <nav className="flex-1 p-3 space-y-1">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = section === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setSection(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center gap-3 ${
+                      active
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+            <div className="p-4 border-t border-slate-800 space-y-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setSection('profile');
+                  setMobileMenuOpen(false);
+                }}
+                className="w-full flex items-center gap-2.5 text-left rounded-lg p-1.5 hover:bg-slate-800/60 transition-colors"
+              >
+                {user.avatarUrl ? (
+                  <img
+                    src={user.avatarUrl}
+                    alt={user.displayName}
+                    referrerPolicy="no-referrer"
+                    className="w-8 h-8 rounded-full object-cover border border-slate-700 shrink-0"
+                  />
+                ) : (
+                  <span
+                    className="w-8 h-8 rounded-full flex items-center justify-center text-slate-950 font-display text-xs font-bold shrink-0"
+                    style={{ backgroundColor: user.avatarColor || '#F59E0B' }}
+                  >
+                    {(user.displayName || user.username).slice(0, 1).toUpperCase()}
+                  </span>
+                )}
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-white truncate">{user.displayName}</p>
+                  <p className="text-[11px] text-slate-400 truncate">@{user.username} · Profil</p>
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={handleManualLogout}
+                className="w-full py-2 px-3 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs font-medium text-slate-200 flex items-center justify-center gap-2"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Abmelden ({user.username})</span>
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Hauptbereich */}
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+        {/* Top Bar (strikt 3 Zonen) */}
+        <header className="h-16 px-4 sm:px-8 border-b border-slate-800/80 bg-[#0B0E14]/95 backdrop-blur-sm sticky top-0 z-30 flex items-center justify-between gap-8">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-2 rounded-lg bg-[#121722] border border-slate-800 text-slate-200"
+              aria-label="Navigation öffnen"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h1 className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                {meta.title}
+              </h1>
+              <p className="text-xs text-slate-400 truncate hidden sm:block">
+                {meta.subtitle}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            {/* Oben rechts: Echtzeit-NAS-Verbindungsstatus */}
+            <div className="relative flex items-center gap-1.5">
+              {/* Echtzeit-NAS-Verbindungsstatus */}
+              <div className="relative">
+                <button
+                  type="button"
+                  role="status"
+                  aria-live="polite"
+                  aria-expanded={nasStatusMenuOpen}
+                  aria-label="NAS-Verbindungsstatus anzeigen"
+                  onClick={() => {
+                    setNasStatusMenuOpen((o) => !o);
+                    void handleManualStatusCheck();
+                  }}
+                  title={`NAS-Status: ${
+                    nasConnStatus === 'connected'
+                      ? `Verbunden (${nasTransport === 'websocket' ? 'WebSocket' : 'Polling'})`
+                      : nasConnStatus === 'offline'
+                        ? 'Offline'
+                        : 'Verbinde...'
+                  }`}
+                  className={`px-2.5 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
+                    nasConnStatus === 'connected'
+                      ? 'border-emerald-500/35 text-slate-200'
+                      : nasConnStatus === 'offline'
+                        ? 'border-rose-500/45 text-rose-200'
+                        : 'border-amber-400/40 text-amber-200'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      nasConnStatus === 'connected'
+                        ? 'bg-emerald-400'
+                        : nasConnStatus === 'offline'
+                          ? 'bg-rose-400'
+                          : 'bg-amber-400'
+                    }`}
+                  />
+                  {nasConnStatus === 'offline' ? (
+                    <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  ) : nasTransport === 'polling' ? (
+                    <Activity className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : (
+                    <Wifi className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  )}
+                  <span className="hidden xl:inline">
+                    {nasConnStatus === 'connected'
+                      ? nasTransport === 'websocket'
+                        ? 'NAS Live'
+                        : 'NAS Polling'
+                      : nasConnStatus === 'offline'
+                        ? 'NAS Offline'
+                        : 'Verbinde...'}
+                  </span>
+                  {nasLatencyMs !== null && nasConnStatus === 'connected' && (
+                    <span className="hidden md:inline font-mono text-[11px] text-slate-400 tabular-nums">
+                      {nasLatencyMs} ms
+                    </span>
+                  )}
+                </button>
+
+                {nasStatusMenuOpen && (
+                  <div className="absolute right-0 top-12 w-72 bg-[#121722] border border-slate-700/90 rounded-xl shadow-2xl p-3.5 space-y-2.5 z-50">
+                    <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+                      <span className="text-xs font-semibold text-white">
+                        NAS-Verbindung in Echtzeit
+                      </span>
+                      <span
+                        className={`text-[11px] font-medium ${
+                          nasConnStatus === 'connected'
+                            ? 'text-emerald-400'
+                            : nasConnStatus === 'offline'
+                              ? 'text-rose-400'
+                              : 'text-amber-300'
+                        }`}
+                      >
+                        {nasConnStatus === 'connected'
+                          ? 'Verbunden'
+                          : nasConnStatus === 'offline'
+                            ? 'Offline'
+                            : 'Wiederverbinden'}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between text-slate-400">
+                        <span>Kanal</span>
+                        <span className="text-slate-200 font-medium">
+                          {nasTransport === 'websocket'
+                            ? 'WebSocket (/ws/nas-status)'
+                            : 'HTTP-Polling (Fallback)'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-400">
+                        <span>Antwortzeit</span>
+                        <span className="font-mono text-slate-200 tabular-nums">
+                          {nasLatencyMs !== null ? `${nasLatencyMs} ms` : '—'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-400">
+                        <span>Mount-Pfad</span>
+                        <span className="font-mono text-[11px] text-slate-300 truncate max-w-[150px]">
+                          {nasMountPath}
+                        </span>
+                      </div>
+                      {nasCatalogCount !== null && (
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span>NAS-Katalog</span>
+                          <span className="font-mono text-slate-200 tabular-nums">
+                            {nasCatalogCount} Titel
+                          </span>
+                        </div>
+                      )}
+                      {nasLastHeartbeat && (
+                        <div className="flex items-center justify-between text-slate-400">
+                          <span>Letzter Check</span>
+                          <span className="font-mono text-slate-200 tabular-nums">
+                            {new Date(nasLastHeartbeat).toLocaleTimeString('de-DE')}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleManualStatusCheck()}
+                      className="w-full py-2 px-3 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Verbindung jetzt prüfen</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {playbackQueue.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!activePlayerItem) {
+                    handlePlayNextInQueue();
+                  }
+                }}
+                title="Warteschlange im Media Player abspielen"
+                className="px-3.5 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-amber-400/50 text-xs font-medium text-amber-300 flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+              >
+                <ListVideo className="w-4 h-4 text-amber-400" />
+                <span className="hidden sm:inline">Warteschlange</span>
+                <span className="font-mono tabular-nums font-semibold">
+                  ({playbackQueue.length})
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setNotificationsOpen((o) => !o)}
+              className="relative px-3.5 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Bell className="w-4 h-4 text-amber-400" />
+              <span className="hidden sm:inline">Benachrichtigungen</span>
+              {unreadCount > 0 && (
+                <span className="font-mono tabular-nums text-amber-400 font-semibold">
+                  ({unreadCount})
+                </span>
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Benachrichtigungs-Panel */}
+        {notificationsOpen && (
+          <div className="border-b border-slate-800 bg-[#101520] px-4 sm:px-8 py-4">
+            <div className="max-w-5xl mx-auto space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="font-display text-sm font-semibold text-white tabular-nums">
+                  Benachrichtigungen ({notifications.length})
+                </h2>
+                <div className="flex flex-wrap items-center gap-3">
+                  {unreadCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleMarkNotificationsRead()}
+                      className="text-xs text-amber-400 hover:text-amber-300 flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" />
+                      <span>Alle als gelesen markieren</span>
+                    </button>
+                  )}
+                  {notifications.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteAllNotifications()}
+                      className="text-xs text-rose-400 hover:text-rose-300 flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Alle löschen</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setNotificationsOpen(false)}
+                    className="text-xs text-slate-400 hover:text-white whitespace-nowrap shrink-0"
+                  >
+                    Schließen
+                  </button>
+                </div>
+              </div>
+
+              {notifications.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  Aktuell keine Benachrichtigungen vorhanden. Sobald neue Inhalte auf dem NAS hinzugefügt werden oder favorisierte Serien starten, informiert dich der Enten-Assistent hier.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {notifications.map((n) => (
+                    <div
+                      key={n.id}
+                      className={`p-3.5 rounded-lg border flex items-start justify-between gap-3 ${
+                        n.read
+                          ? 'bg-[#0B0E14] border-slate-800/70 opacity-80'
+                          : 'bg-[#121722] border-amber-400/40'
+                      }`}
+                    >
+                      <div className="space-y-1.5 min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-white truncate">
+                          {n.seriesTitle}
+                        </p>
+                        <p className="text-xs text-slate-300">{n.info}</p>
+
+                        {n.triggerType === 'duck_nas_added' &&
+                          Array.isArray(n.categoryItems) &&
+                          n.categoryItems.length > 0 && (
+                            <div className="pt-1.5 mt-1 border-t border-slate-800/80 space-y-2">
+                              {n.categoryItems.map((group) => (
+                                <div key={group.kind} className="space-y-0.5">
+                                  <p className="text-[11px] font-semibold text-amber-300 tabular-nums">
+                                    {group.category} ({group.titles.length})
+                                  </p>
+                                  <ul className="text-xs text-slate-200 space-y-0.5 pl-3 list-disc marker:text-slate-500">
+                                    {group.titles.map((title, idx) => (
+                                      <li key={`${group.kind}-${idx}`}>{title}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                        <p className="text-[11px] text-slate-400">
+                          {n.senderLabel ?? n.provider} · {n.releaseDate} ·{' '}
+                          {n.triggerType === 'duck_nas_added'
+                            ? 'Neue NAS-Inhalte'
+                            : n.triggerType === 'film_favorite_start'
+                              ? 'Filmstart-Favorit'
+                              : n.triggerType === 'auto_favorite'
+                                ? 'Auto-Favorit'
+                                : 'Manueller Favorit'}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-col items-end gap-2 shrink-0">
+                        {!n.read && (
+                          <button
+                            type="button"
+                            onClick={() => void handleMarkNotificationsRead(n.id)}
+                            className="text-xs text-amber-400 hover:text-amber-300 whitespace-nowrap"
+                          >
+                            Gelesen
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteNotification(n.id)}
+                          aria-label={`Benachrichtigung „${n.seriesTitle}“ löschen`}
+                          className="text-xs text-slate-400 hover:text-rose-300 flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Löschen</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Aktiver Inhaltsbereich */}
+        <main className="flex-1 px-4 sm:px-8 py-8 max-w-7xl w-full mx-auto">
+          {section === 'library' && (
+            <MediaLibraryView
+              items={libraryItems}
+              loading={loadingData}
+              recommendations={recommendations}
+              recommendationsLoading={recommendationsLoading}
+              calendarReleases={calendarReleases}
+              notifications={notifications}
+              homeSectionOrder={preferences.homeSectionOrder}
+              hiddenHomeSections={preferences.hiddenHomeSections ?? []}
+              showHomeCategoryTabs={preferences.showHomeCategoryTabs === true}
+              showHomeFilterSearch={preferences.showHomeFilterSearch === true}
+              audioPlayerMode={preferences.audioPlayerMode ?? 'internal'}
+              duckAssistantEnabled={preferences.duckAssistantEnabled ?? true}
+              userFskLimit={user.fskLimit ?? 18}
+              homeResetSignal={homeResetSignal}
+              savedCollections={savedCollections}
+              onRefreshRecommendations={handleRefreshRecommendations}
+              onAskDuck={handleAskDuck}
+              onSaveCollection={handleSaveCollection}
+              onDeleteCollection={handleDeleteCollection}
+              onBatchAddWatchlist={handleBatchAddWatchlist}
+              onStartPlaylist={handleStartPlaylist}
+              onOpenCalendar={() => setSection('calendar')}
+              onOpenAssistant={() => setSection('chat')}
+              onOpenProfile={() => setSection('profile')}
+              onToggleWatchlist={handleToggleWatchlist}
+              onAddToQueue={handleAddToQueue}
+              onPlayItem={handlePlayItem}
+              onMarkWatchedState={handleMarkWatchedState}
+            />
+          )}
+
+          {section === 'calendar' && (
+            <SeriesCalendarView
+              releases={calendarReleases}
+              userFskLimit={user.fskLimit ?? 18}
+              onToggleFavorite={handleToggleFavorite}
+              onSimulateReleaseNow={handleSimulateReleaseNow}
+              onAddManualSeries={handleAddManualSeries}
+              onDeleteManualSeries={handleDeleteManualSeries}
+            />
+          )}
+
+          {section === 'filmstarts' && (
+            <FilmStartsView
+              releases={filmStarts}
+              sources={filmStartSources}
+              lastFetchedAt={filmStartsLastFetchedAt}
+              fetchMethod={filmStartsFetchMethod}
+              fetchWarning={filmStartsWarning}
+              loading={filmStartsLoading}
+              refreshing={filmStartsRefreshing}
+              userFskLimit={user.fskLimit ?? 18}
+              onRefreshFromInternet={handleRefreshFilmStarts}
+              onToggleFavorite={handleToggleFilmFavorite}
+              onSimulateReleaseNow={handleSimulateFilmReleaseNow}
+              onPlayNasMediaId={(mediaId) => {
+                const match = libraryItems.find((item) => item.id === mediaId);
+                if (match) handlePlayItem(match);
+              }}
+            />
+          )}
+
+          {section === 'statistics' && (
+            <StatisticsView
+              stats={statistics}
+              loading={loadingData}
+              recommendations={recommendations}
+              recommendationsLoading={recommendationsLoading}
+              onRefreshRecommendations={handleRefreshRecommendations}
+              onPlayMediaId={(mediaId) => {
+                const match = libraryItems.find((item) => item.id === mediaId);
+                if (match) setActivePlayerItem(match);
+              }}
+            />
+          )}
+
+          {section === 'code' && <CodeStudioView />}
+
+          {section === 'chat' && <GeminiAssistantView key="chat" initialTab="chat" />}
+
+          {section === 'vision' && (
+            <GeminiAssistantView key="vision" initialTab="vision" />
+          )}
+
+          {section === 'profile' && (
+            <ProfileView
+              user={user}
+              token={token}
+              preferences={preferences}
+              storage={nasStorage}
+              storageLoading={storageLoading}
+              onRefreshStorage={handleRefreshStorage}
+              syncMode={syncMode}
+              lastScanTs={lastScanTs}
+              scanningNas={scanningNas}
+              onUpdateSyncMode={handleUpdateSyncMode}
+              onRunNasScan={handleRunNasScan}
+              onProfileUpdated={(newToken, updatedUser) => {
+                persistStoredSession(newToken, updatedUser);
+                setToken(newToken);
+                setUser(updatedUser);
+                void loadAllNasData(newToken);
+              }}
+              onPreferencesUpdated={(updatedPrefs) => {
+                persistStoredPreferences(updatedPrefs);
+                setPreferences(updatedPrefs);
+              }}
+              libraryItems={libraryItems}
+              smartHomeState={smartHomeState}
+            />
+          )}
+
+          {section === 'admin' && user.role === 'admin' && (
+            <AdminView
+              user={user}
+              token={token}
+              onProfileUpdated={(newToken, updatedUser) => {
+                persistStoredSession(newToken, updatedUser);
+                setToken(newToken);
+                setUser(updatedUser);
+                void loadAllNasData(newToken);
+              }}
+              onNasItemsAdded={() => {
+                if (token) void loadAllNasData(token);
+              }}
+            />
+          )}
+        </main>
+      </div>
+      </div>
+
+      {/* Integrierter All-Format Media Player mit Warteschlange & Smart Home Sync */}
+      {activePlayerItem && (
+        <MediaPlayerModal
+          item={activePlayerItem}
+          queue={playbackQueue}
+          libraryItems={libraryItems}
+          smartHomeState={smartHomeState}
+          onClose={() => setActivePlayerItem(null)}
+          onPlaybackEnded={handlePlaybackEnded}
+          onSyncProgress={handleSyncProgress}
+          onPlayNext={handlePlayNextInQueue}
+          onPlayQueueIndex={handlePlayQueueIndex}
+          onAddToQueue={handleAddToQueue}
+          onRemoveFromQueue={handleRemoveFromQueue}
+          onMoveQueueItem={handleMoveQueueItem}
+          onClearQueue={handleClearQueue}
+        />
+      )}
+
+      {/* Externer Audio-Player Dialog (wenn in Profil → Audio „Externer Player“ gewählt ist) */}
+      {externalAudioItem && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="external-audio-title"
+          onClick={() => setExternalAudioItem(null)}
+        >
+          <div
+            className="w-full max-w-lg bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-8 h-8 rounded-lg bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                  <Headphones className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-amber-400 truncate">
+                    Externer Audio-Player aktiv
+                  </p>
+                  <h3
+                    id="external-audio-title"
+                    className="font-display text-base font-semibold text-white truncate"
+                  >
+                    {externalAudioItem.title}
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExternalAudioItem(null)}
+                aria-label="Dialog schließen"
+                className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-400 hover:text-white shrink-0 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="flex items-center gap-4">
+                <img
+                  src={externalAudioItem.coverUrl}
+                  alt={externalAudioItem.title}
+                  referrerPolicy="no-referrer"
+                  className="w-16 h-20 rounded-xl object-cover border border-slate-800 shrink-0"
+                />
+                <div className="min-w-0 space-y-1 text-xs">
+                  <p className="text-slate-200 font-medium truncate">
+                    {externalAudioItem.genre} · {externalAudioItem.year}
+                  </p>
+                  <p className="text-slate-400 font-mono truncate tabular-nums">
+                    {externalAudioItem.codec}
+                    {externalAudioItem.fileSize ? ` · ${externalAudioItem.fileSize}` : ''}
+                  </p>
+                  <p className="text-slate-400 tabular-nums">
+                    Laufzeit: {externalAudioItem.totalDurationMinutes} Min.
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-1.5">
+                <p className="text-[11px] text-slate-400">NAS-Audiodatei</p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-mono text-amber-300 truncate">
+                    {externalAudioItem.nasPath}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyExternalAudioPath(externalAudioItem.nasPath)}
+                    className="px-2.5 py-1 rounded-md bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-200 flex items-center gap-1 shrink-0 whitespace-nowrap"
+                  >
+                    {copiedAudioPath ? (
+                      <>
+                        <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                        <span className="text-emerald-300">Kopiert</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3 text-amber-400" />
+                        <span>Pfad kopieren</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => handleLaunchExternalM3u(externalAudioItem)}
+                  className="flex-1 px-4 py-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>In externem Player öffnen (.m3u)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fallback = externalAudioItem;
+                    setExternalAudioItem(null);
+                    setActivePlayerItem(fallback);
+                  }}
+                  className="px-4 py-2.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Intern abspielen</span>
+                </button>
+              </div>
+
+              <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-3 text-[11px] text-slate-400">
+                <span>Einstellung aktiv: Profil → Audio → Externer Player</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExternalAudioItem(null);
+                    setSection('profile');
+                  }}
+                  className="text-amber-400 hover:text-amber-300 font-medium whitespace-nowrap shrink-0"
+                >
+                  Im Profil ändern
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

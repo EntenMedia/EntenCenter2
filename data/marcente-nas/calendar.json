@@ -1,0 +1,100 @@
+{
+  "releases": [
+    {
+      "id": "de-manual-3d7ecd82",
+      "tmdbId": 699702,
+      "title": "Der Schwarm Test",
+      "season": 1,
+      "episode": 1,
+      "episodeTitle": "Auftakt",
+      "releaseDate": "2026-11-18",
+      "provider": "ARD Mediathek",
+      "genre": "Sci-Fi",
+      "isSeasonPremiere": true
+    },
+    {
+      "id": "de-70523-s4e1",
+      "tmdbId": 70523,
+      "title": "Schattenwald",
+      "season": 4,
+      "episode": 1,
+      "episodeTitle": "Rückkehr zum Ursprung",
+      "releaseDate": "2026-11-12",
+      "provider": "Netflix",
+      "genre": "Sci-Fi & Mystery",
+      "isSeasonPremiere": true
+    },
+    {
+      "id": "de-91244-s3e1",
+      "tmdbId": 91244,
+      "title": "Sturmfeuer Nordsee",
+      "season": 3,
+      "episode": 1,
+      "episodeTitle": "Winterflut",
+      "releaseDate": "2026-11-16",
+      "provider": "ARD Mediathek",
+      "genre": "Krimi & Thriller",
+      "isSeasonPremiere": true
+    },
+    {
+      "id": "de-99310-s2e1",
+      "tmdbId": 99310,
+      "title": "Code Null: Frankfurt",
+      "season": 2,
+      "episode": 1,
+      "episodeTitle": "Latenz Null",
+      "releaseDate": "2026-11-19",
+      "provider": "Prime Video",
+      "genre": "Drama & Wirtschaft",
+      "isSeasonPremiere": true
+    },
+    {
+      "id": "de-11882-s1e1",
+      "tmdbId": 11882,
+      "title": "Elbphilharmonie: Hinter den Kulissen",
+      "season": 1,
+      "episode": 1,
+      "episodeTitle": "Klangkörper",
+      "releaseDate": "2026-11-14",
+      "provider": "Disney+",
+      "genre": "Dokumentation",
+      "isSeasonPremiere": true
+    },
+    {
+      "id": "de-20491-s2e4",
+      "tmdbId": 20491,
+      "title": "Babylon Spree",
+      "season": 2,
+      "episode": 4,
+      "episodeTitle": "Goldene Zwanziger",
+      "releaseDate": "2026-11-12",
+      "provider": "WOW",
+      "genre": "Historie & Drama",
+      "isSeasonPremiere": false
+    },
+    {
+      "id": "de-30914-s1e1",
+      "tmdbId": 30914,
+      "title": "Rheinland Express",
+      "season": 1,
+      "episode": 1,
+      "episodeTitle": "Gleis 9",
+      "releaseDate": "2026-11-22",
+      "provider": "RTL+",
+      "genre": "Krimi & Thriller",
+      "isSeasonPremiere": true
+    },
+    {
+      "id": "de-41205-s3e2",
+      "tmdbId": 41205,
+      "title": "Silberne Spur",
+      "season": 3,
+      "episode": 2,
+      "episodeTitle": "Kaltstart",
+      "releaseDate": "2026-11-13",
+      "provider": "Apple TV+",
+      "genre": "Sci-Fi & Mystery",
+      "isSeasonPremiere": false
+    }
+  ]
+}

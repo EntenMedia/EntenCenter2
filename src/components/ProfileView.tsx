@@ -1,0 +1,4093 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { User as FirebaseUser } from 'firebase/auth';
+import {
+  User,
+  Lock,
+  Eye,
+  EyeOff,
+  CheckCircle2,
+  AlertCircle,
+  ShieldCheck,
+  HardDrive,
+  Save,
+  RotateCcw,
+  Palette,
+  LayoutList,
+  ArrowUp,
+  ArrowDown,
+  GripVertical,
+  Sparkles,
+  Film,
+  Tv,
+  PlayCircle,
+  Clock,
+  Bookmark,
+  ChevronDown,
+  Camera,
+  Trash2,
+  Cloud,
+  CloudUpload,
+  ExternalLink,
+  LogOut,
+  RefreshCw,
+  KeyRound,
+  Server,
+  Globe,
+  Image as ImageIcon,
+  Music,
+  Video,
+  FileText,
+  Headphones,
+  PlusCircle,
+  CalendarDays,
+  Mic,
+  SlidersHorizontal,
+  Pipette,
+  LayoutGrid,
+  Search,
+} from 'lucide-react';
+import {
+  ALL_NAS_PROTOCOLS,
+  AudioPlayerMode,
+  CustomThemePalette,
+  CustomThemeSettings,
+  DEFAULT_CUSTOM_THEME_SETTINGS,
+  DEFAULT_DESIGN1_CUSTOM_PALETTE,
+  DEFAULT_DESIGN2_CUSTOM_PALETTE,
+  DEFAULT_USER_PREFERENCES,
+  HomeRowKey,
+  HomeToggleKey,
+  NAS_PROTOCOL_CATALOG,
+  NasConnectionConfig,
+  NasMediaItem,
+  NasProtocolId,
+  NasStorageStats,
+  NasUser,
+  SmartHomeRemoteState,
+  SyncMode,
+  ThemePresetId,
+  UserPreferences,
+} from '../types/marcente';
+import { SmartHomeSection } from './SmartHomeSection';
+import {
+  buildProfileBackupPayload,
+  clearInMemoryDriveToken,
+  DriveBackupFileInfo,
+  findProfileBackupFile,
+  getProfileBackupFileName,
+  GoogleDriveAuthExpiredError,
+  ProfileBackupPayload,
+  signInWithGoogleForDrive,
+  signOutGoogleForDrive,
+  subscribeGoogleAuth,
+  uploadProfileBackupFile,
+} from '../lib/googleDriveBackup';
+
+async function resizeImageToAvatarDataUrl(file: File): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Bitte wähle eine gültige Bilddatei (PNG, JPG oder WebP).');
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('Bilddatei konnte nicht gelesen werden.'));
+      image.src = objectUrl;
+    });
+
+    const targetSize = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas-Kontext für Bildkomprimierung nicht verfügbar.');
+    }
+
+    // Quadratischer Center-Crop auf 256x256
+    const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+    const sx = Math.max(0, ((img.naturalWidth || img.width) - side) / 2);
+    const sy = Math.max(0, ((img.naturalHeight || img.height) - side) / 2);
+
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, targetSize, targetSize);
+    return canvas.toDataURL('image/jpeg', 0.85);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let value = bytes;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  const decimals = idx >= 4 ? 2 : idx >= 2 ? 1 : 0;
+  return `${value.toFixed(decimals).replace('.', ',')} ${units[idx]}`;
+}
+
+interface ProfileViewProps {
+  user: NasUser;
+  token: string;
+  preferences: UserPreferences;
+  storage: NasStorageStats | null;
+  storageLoading: boolean;
+  onRefreshStorage: () => void;
+  syncMode: SyncMode;
+  lastScanTs: string | null;
+  scanningNas: boolean;
+  onUpdateSyncMode: (nextMode: SyncMode) => Promise<void> | void;
+  onRunNasScan: () => Promise<void> | void;
+  onProfileUpdated: (newToken: string, updatedUser: NasUser) => void;
+  onPreferencesUpdated: (updated: UserPreferences) => void;
+  libraryItems?: NasMediaItem[];
+  smartHomeState?: SmartHomeRemoteState | null;
+}
+
+const THEME_OPTIONS: Array<{
+  id: ThemePresetId;
+  group: 'design1' | 'design2';
+  name: string;
+  description: string;
+  bgHex: string;
+  surfaceHex: string;
+  accentHex: string;
+}> = [
+  {
+    id: 'cinema-amber',
+    group: 'design1',
+    name: 'Cinema Gold',
+    description: 'Kino-Schwarz & warmes Gold',
+    bgHex: '#0B0E14',
+    surfaceHex: '#121722',
+    accentHex: '#FBBF24',
+  },
+  {
+    id: 'nordic-cyan',
+    group: 'design1',
+    name: 'Nordic Ice',
+    description: 'Mitternachtsblau & Polar-Cyan',
+    bgHex: '#060D18',
+    surfaceHex: '#0F1B2E',
+    accentHex: '#38BDF8',
+  },
+  {
+    id: 'emerald-vault',
+    group: 'design1',
+    name: 'Emerald NAS',
+    description: 'Schiefergrün & Smaragd',
+    bgHex: '#06100D',
+    surfaceHex: '#0E221B',
+    accentHex: '#34D399',
+  },
+  {
+    id: 'crimson-premiere',
+    group: 'design1',
+    name: 'Premiere Crimson',
+    description: 'Kino-Anthrazit & Rubin',
+    bgHex: '#11090D',
+    surfaceHex: '#21131A',
+    accentHex: '#FB7185',
+  },
+  {
+    id: 'amethyst-studio',
+    group: 'design1',
+    name: 'Amethyst Studio',
+    description: 'Obsidian & Violett',
+    bgHex: '#0B0914',
+    surfaceHex: '#171329',
+    accentHex: '#A78BFA',
+  },
+  {
+    id: 'silver-glass',
+    group: 'design2',
+    name: 'Design 2 — Silber Glass',
+    description: 'Grau, Silber & Glassy (Frosted Glass)',
+    bgHex: '#232832',
+    surfaceHex: '#525B6B',
+    accentHex: '#E2E8F0',
+  },
+];
+
+const DESIGN_1_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design1');
+const DESIGN_2_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design2');
+
+const CUSTOM_COLOR_COMPONENTS: Array<{
+  key: keyof CustomThemePalette;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: 'background',
+    label: 'Hintergrund',
+    description: 'App-Hintergrund & Eingabefelder',
+  },
+  {
+    key: 'sidebar',
+    label: 'Seitenleiste & Header',
+    description: 'Navigation & Kopfbereich',
+  },
+  {
+    key: 'surface',
+    label: 'Karten & Module',
+    description: 'Boxen, Modals & Paneele',
+  },
+  {
+    key: 'accent',
+    label: 'Akzent & Buttons',
+    description: 'Aktive Elemente, Icons & Fortschritt',
+  },
+  {
+    key: 'text',
+    label: 'Textfarbe',
+    description: 'Haupttexte & Überschriften',
+  },
+  {
+    key: 'border',
+    label: 'Rahmen & Linien',
+    description: 'Konturen & Trennlinien',
+  },
+];
+
+const COMPLETE_COLOR_PALETTE: string[] = [
+  '#0B0E14',
+  '#121722',
+  '#1E2229',
+  '#334155',
+  '#64748B',
+  '#94A3B8',
+  '#CBD5E1',
+  '#F8FAFC',
+  '#EF4444',
+  '#FB7185',
+  '#F97316',
+  '#F59E0B',
+  '#FBBF24',
+  '#EAB308',
+  '#84CC16',
+  '#22C55E',
+  '#34D399',
+  '#14B8A6',
+  '#06B6D4',
+  '#38BDF8',
+  '#3B82F6',
+  '#6366F1',
+  '#8B5CF6',
+  '#EC4899',
+];
+
+const HOME_ROW_META: Record<
+  HomeRowKey,
+  {
+    label: string;
+    description: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }
+> = {
+  ask_duck: {
+    label: 'Frag die Ente',
+    description: 'Komplexe KI- & Sprachsuche über das gesamte NAS-Archiv',
+    icon: Mic,
+  },
+  recommendations: {
+    label: 'Dein Enten Assistent empfiehlt',
+    description: 'KI-Empfehlungen & Spotlight-Slider nach deinem Sehverhalten',
+    icon: Sparkles,
+  },
+  favorite_radar: {
+    label: 'Favoritenradar',
+    description: 'Serienstarts & neue Folgen deiner Favoriten (DE-Raum)',
+    icon: CalendarDays,
+  },
+  movie: {
+    label: 'Filme',
+    description: 'Kino & Dokus direkt vom NAS',
+    icon: Film,
+  },
+  series: {
+    label: 'Serien',
+    description: 'Serien mit Staffeln & Episoden',
+    icon: Tv,
+  },
+  continue: {
+    label: 'Serie fortsetzen',
+    description: 'Begonnene Serien mit offenen Folgen',
+    icon: PlayCircle,
+  },
+  recent: {
+    label: 'Zuletzt angesehen',
+    description: 'Dein aktueller NAS-Wiedergabeverlauf',
+    icon: Clock,
+  },
+  watchlist: {
+    label: 'Watchlist',
+    description: 'Für später vorgemerkte Filme & Serien',
+    icon: Bookmark,
+  },
+  recently_added: {
+    label: 'Zuletzt hinzugefügt',
+    description: 'Neu zum NAS-Archiv hinzugefügte Titel & Dateien',
+    icon: PlusCircle,
+  },
+  image: {
+    label: 'Bilder',
+    description: 'Alle Bilddateien (JPG, PNG, RAW) auf dem NAS',
+    icon: ImageIcon,
+  },
+  music: {
+    label: 'Musik',
+    description: 'MP3, FLAC & andere Audiodateien auf dem NAS',
+    icon: Music,
+  },
+  video: {
+    label: 'Video',
+    description: 'Alle Videos außerhalb von Filmen & Serien',
+    icon: Video,
+  },
+  other: {
+    label: 'Sonstiges',
+    description: 'PDFs, Handbücher, Archive & Dokumente',
+    icon: FileText,
+  },
+};
+
+const NAS_PROTOCOL_OPTIONS = NAS_PROTOCOL_CATALOG;
+
+const DEFAULT_NAS_CONNECTION_FORM: NasConnectionConfig = {
+  protocol: 'smb',
+  host: '',
+  port: '445',
+  shareOrPath: '/Medien',
+  username: '',
+  hasSecret: false,
+  domainOrWorkgroup: 'WORKGROUP',
+  nfsVersion: 'NFSv4.1',
+  nfsAuthMode: 'AUTH_SYS',
+  sftpAuthMode: 'password',
+  ftpsTlsMode: 'explicit',
+  apiVendor: 'Synology DSM',
+  useTls: true,
+  updatedAt: null,
+};
+
+export const ProfileView: React.FC<ProfileViewProps> = ({
+  user,
+  token,
+  preferences,
+  storage,
+  storageLoading,
+  onRefreshStorage,
+  syncMode,
+  lastScanTs,
+  scanningNas,
+  onUpdateSyncMode,
+  onRunNasScan,
+  onProfileUpdated,
+  onPreferencesUpdated,
+  libraryItems = [],
+  smartHomeState = null,
+}) => {
+  const [newUsername, setNewUsername] = useState(user.username);
+  const [newDisplayName, setNewDisplayName] = useState(user.displayName);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+
+  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [savingPrefs, setSavingPrefs] = useState(false);
+  const [prefsNotice, setPrefsNotice] = useState<string | null>(null);
+  const [prefsError, setPrefsError] = useState<string | null>(null);
+  const [draggedKey, setDraggedKey] = useState<HomeRowKey | null>(null);
+  const [dragOverKey, setDragOverKey] = useState<HomeRowKey | null>(null);
+
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [avatarNotice, setAvatarNotice] = useState<string | null>(null);
+
+  const [googleUser, setGoogleUser] = useState<FirebaseUser | null>(null);
+  const [googleAccessToken, setGoogleAccessToken] = useState<string | null>(null);
+  const [driveAuthBusy, setDriveAuthBusy] = useState(false);
+  const [driveChecking, setDriveChecking] = useState(false);
+  const [driveSaving, setDriveSaving] = useState(false);
+  const [driveExistingFile, setDriveExistingFile] = useState<DriveBackupFileInfo | null>(null);
+  const [driveLastSavedFile, setDriveLastSavedFile] = useState<DriveBackupFileInfo | null>(null);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [driveNotice, setDriveNotice] = useState<string | null>(null);
+  const [pendingOverwrite, setPendingOverwrite] = useState<{
+    existingFile: DriveBackupFileInfo;
+    payload: ProfileBackupPayload;
+  } | null>(null);
+
+  type NasSubSectionKey = 'storage' | 'scan' | 'auth' | 'security';
+  const [nasSubOpen, setNasSubOpen] = useState<Record<NasSubSectionKey, boolean>>({
+    storage: false,
+    scan: false,
+    auth: false,
+    security: false,
+  });
+  const toggleNasSub = (key: NasSubSectionKey) => {
+    setNasSubOpen((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const [nasConn, setNasConn] = useState<NasConnectionConfig>(DEFAULT_NAS_CONNECTION_FORM);
+  const [allowedNasProtocols, setAllowedNasProtocols] = useState<NasProtocolId[]>([
+    ...ALL_NAS_PROTOCOLS,
+  ]);
+  const [nasConnSecret, setNasConnSecret] = useState('');
+  const [showNasConnSecret, setShowNasConnSecret] = useState(false);
+  const [nasConnLoading, setNasConnLoading] = useState(false);
+  const [nasConnSaving, setNasConnSaving] = useState(false);
+  const [nasConnTesting, setNasConnTesting] = useState(false);
+  const [nasConnError, setNasConnError] = useState<string | null>(null);
+  const [nasConnNotice, setNasConnNotice] = useState<string | null>(null);
+
+  const [duckAssistantMenuOpen, setDuckAssistantMenuOpen] = useState(true);
+  const [openCustomPicker, setOpenCustomPicker] = useState<{
+    design1: boolean;
+    design2: boolean;
+  }>({
+    design1: preferences.customTheme?.activeFor === 'design1',
+    design2: preferences.customTheme?.activeFor === 'design2',
+  });
+  const [hexDrafts, setHexDrafts] = useState<Record<string, string>>({});
+  const customSaveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (customSaveTimerRef.current !== null) {
+        window.clearTimeout(customSaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  type ProfileSectionKey =
+    | 'settings'
+    | 'credentials'
+    | 'theme'
+    | 'homeOrder'
+    | 'audio'
+    | 'smartHome'
+    | 'driveBackup'
+    | 'nasSettings';
+  const [openSections, setOpenSections] = useState<Record<ProfileSectionKey, boolean>>({
+    settings: false,
+    credentials: false,
+    theme: false,
+    homeOrder: false,
+    audio: false,
+    smartHome: false,
+    driveBackup: false,
+    nasSettings: false,
+  });
+
+  const toggleSection = (key: ProfileSectionKey) => {
+    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const allExpanded = Object.values(openSections).every(Boolean);
+  const toggleAllSections = () => {
+    const nextState = !allExpanded;
+    setOpenSections({
+      settings: nextState,
+      credentials: nextState,
+      theme: nextState,
+      homeOrder: nextState,
+      audio: nextState,
+      smartHome: nextState,
+      driveBackup: nextState,
+      nasSettings: nextState,
+    });
+    setNasSubOpen({
+      storage: nextState,
+      scan: nextState,
+      auth: nextState,
+      security: nextState,
+    });
+  };
+
+  const loadNasConnection = useCallback(async () => {
+    if (!token) return;
+    setNasConnLoading(true);
+    try {
+      const res = await fetch('/api/nas/connection', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          connection: NasConnectionConfig;
+          allowedProtocols?: NasProtocolId[];
+        };
+        const allowedList =
+          Array.isArray(data.allowedProtocols) && data.allowedProtocols.length > 0
+            ? data.allowedProtocols
+            : [...ALL_NAS_PROTOCOLS];
+        setAllowedNasProtocols(allowedList);
+        if (data.connection) {
+          if (!data.connection.host && !allowedList.includes(data.connection.protocol)) {
+            const firstMeta = NAS_PROTOCOL_OPTIONS.find((p) => p.id === allowedList[0]);
+            setNasConn({
+              ...data.connection,
+              protocol: allowedList[0],
+              port: firstMeta?.defaultPort ?? data.connection.port,
+              shareOrPath: firstMeta?.defaultPath ?? data.connection.shareOrPath,
+            });
+          } else {
+            setNasConn(data.connection);
+          }
+        }
+      }
+    } catch {
+      // Netzwerkfehler beim Laden still tolerieren
+    } finally {
+      setNasConnLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    void loadNasConnection();
+  }, [loadNasConnection]);
+
+  const visibleNasProtocolOptions = NAS_PROTOCOL_OPTIONS.filter((p) =>
+    allowedNasProtocols.includes(p.id)
+  );
+
+  const handleSelectNasProtocol = (nextProtocol: NasProtocolId) => {
+    const prevMeta = NAS_PROTOCOL_OPTIONS.find((p) => p.id === nasConn.protocol);
+    const nextMeta = NAS_PROTOCOL_OPTIONS.find((p) => p.id === nextProtocol);
+    if (!nextMeta) return;
+    setNasConnError(null);
+    setNasConnNotice(null);
+    setNasConn((prev) => ({
+      ...prev,
+      protocol: nextProtocol,
+      port:
+        !prev.port || (prevMeta && prev.port === prevMeta.defaultPort)
+          ? nextMeta.defaultPort
+          : prev.port,
+      shareOrPath:
+        !prev.shareOrPath || (prevMeta && prev.shareOrPath === prevMeta.defaultPath)
+          ? nextMeta.defaultPath
+          : prev.shareOrPath,
+    }));
+  };
+
+  const handleSaveNasConnection = async (
+    e: React.FormEvent,
+    clearSecret = false
+  ) => {
+    e.preventDefault();
+    setNasConnError(null);
+    setNasConnNotice(null);
+    if (!nasConn.host.trim()) {
+      setNasConnError('Bitte gib eine NAS-IP-Adresse, einen Hostnamen oder eine Server-URL ein.');
+      return;
+    }
+
+    setNasConnSaving(true);
+    try {
+      const res = await fetch('/api/nas/connection', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          protocol: nasConn.protocol,
+          host: nasConn.host.trim(),
+          port: nasConn.port.trim(),
+          shareOrPath: nasConn.shareOrPath.trim(),
+          username: nasConn.username.trim(),
+          secret: clearSecret ? undefined : nasConnSecret,
+          clearSecret,
+          domainOrWorkgroup: nasConn.domainOrWorkgroup,
+          nfsVersion: nasConn.nfsVersion,
+          nfsAuthMode: nasConn.nfsAuthMode,
+          sftpAuthMode: nasConn.sftpAuthMode,
+          ftpsTlsMode: nasConn.ftpsTlsMode,
+          apiVendor: nasConn.apiVendor,
+          useTls: nasConn.useTls,
+        }),
+      });
+      const data = (await res.json()) as {
+        connection?: NasConnectionConfig;
+        allowedProtocols?: NasProtocolId[];
+        error?: string;
+      };
+      if (!res.ok || !data.connection) {
+        setNasConnError(data.error || 'NAS-Anmeldedaten konnten nicht gespeichert werden.');
+        return;
+      }
+      if (Array.isArray(data.allowedProtocols) && data.allowedProtocols.length > 0) {
+        setAllowedNasProtocols(data.allowedProtocols);
+      }
+      setNasConn(data.connection);
+      setNasConnSecret('');
+      setNasConnNotice(
+        clearSecret
+          ? 'Gespeichertes NAS-Passwort/Token wurde entfernt.'
+          : 'NAS-Anmeldedaten wurden verschlüsselt im NAS-Vault gespeichert.'
+      );
+    } catch {
+      setNasConnError('Verbindung zum NAS-Server fehlgeschlagen.');
+    } finally {
+      setNasConnSaving(false);
+    }
+  };
+
+  const handleTestNasConnection = async () => {
+    setNasConnError(null);
+    setNasConnNotice(null);
+    setNasConnTesting(true);
+    try {
+      const res = await fetch('/api/nas/connection/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          protocol: nasConn.protocol,
+          host: nasConn.host.trim(),
+          port: nasConn.port.trim(),
+          username: nasConn.username.trim(),
+          secret: nasConnSecret,
+          nfsAuthMode: nasConn.nfsAuthMode,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        latencyMs?: number;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setNasConnError(data.error || 'Verbindungsprüfung fehlgeschlagen.');
+        return;
+      }
+      setNasConnNotice(
+        `${data.message ?? 'Verbindung erfolgreich geprüft.'}${
+          data.latencyMs ? ` (${data.latencyMs} ms)` : ''
+        }`
+      );
+    } catch {
+      setNasConnError('NAS-Verbindungstest konnte nicht durchgeführt werden.');
+    } finally {
+      setNasConnTesting(false);
+    }
+  };
+
+  useEffect(() => {
+    setNewUsername(user.username);
+    setNewDisplayName(user.displayName);
+  }, [user.username, user.displayName]);
+
+  useEffect(() => {
+    return subscribeGoogleAuth((fbUser, inMemoryToken) => {
+      setGoogleUser(fbUser);
+      setGoogleAccessToken(inMemoryToken);
+      if (!inMemoryToken) {
+        setDriveExistingFile(null);
+      }
+    });
+  }, []);
+
+  const refreshDriveFileStatus = useCallback(
+    async (accessToken: string) => {
+      setDriveChecking(true);
+      setDriveError(null);
+      try {
+        const found = await findProfileBackupFile(accessToken, user.username);
+        setDriveExistingFile(found);
+      } catch (err) {
+        if (err instanceof GoogleDriveAuthExpiredError) {
+          setGoogleAccessToken(null);
+          setDriveExistingFile(null);
+          setDriveError(err.message);
+        } else {
+          setDriveError(
+            err instanceof Error
+              ? err.message
+              : 'Status auf Google Drive konnte nicht geprüft werden.'
+          );
+        }
+      } finally {
+        setDriveChecking(false);
+      }
+    },
+    [user.username]
+  );
+
+  useEffect(() => {
+    if (googleAccessToken) {
+      void refreshDriveFileStatus(googleAccessToken);
+    }
+  }, [googleAccessToken, refreshDriveFileStatus]);
+
+  const handleAvatarFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setAvatarBusy(true);
+    setAvatarError(null);
+    setAvatarNotice(null);
+    try {
+      const compressedDataUrl = await resizeImageToAvatarDataUrl(file);
+      const res = await fetch('/api/nas/profile/avatar', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ avatarUrl: compressedDataUrl }),
+      });
+      const data = (await res.json()) as { error?: string; user?: NasUser };
+      if (!res.ok || !data.user) {
+        setAvatarError(data.error || 'Profilbild konnte nicht auf dem NAS gespeichert werden.');
+        return;
+      }
+      onProfileUpdated(token, data.user);
+      setAvatarNotice('Profilbild aktualisiert und zentral auf dem NAS gespeichert.');
+    } catch (err) {
+      setAvatarError(
+        err instanceof Error ? err.message : 'Profilbild konnte nicht verarbeitet werden.'
+      );
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    setAvatarBusy(true);
+    setAvatarError(null);
+    setAvatarNotice(null);
+    try {
+      const res = await fetch('/api/nas/profile/avatar', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ avatarUrl: null }),
+      });
+      const data = (await res.json()) as { error?: string; user?: NasUser };
+      if (!res.ok || !data.user) {
+        setAvatarError(data.error || 'Profilbild konnte nicht entfernt werden.');
+        return;
+      }
+      onProfileUpdated(token, data.user);
+      setAvatarNotice('Profilbild entfernt. Es wird wieder der Initial-Avatar verwendet.');
+    } catch {
+      setAvatarError('Verbindung zum NAS beim Entfernen des Profilbilds fehlgeschlagen.');
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const handleGoogleConnect = async () => {
+    setDriveAuthBusy(true);
+    setDriveError(null);
+    setDriveNotice(null);
+    try {
+      const { user: fbUser, accessToken } = await signInWithGoogleForDrive();
+      setGoogleUser(fbUser);
+      setGoogleAccessToken(accessToken);
+      setDriveNotice(
+        `Mit Google-Konto ${fbUser.email || fbUser.displayName || ''} verbunden.`
+      );
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/popup-closed-by-user') {
+        setDriveError('Google-Anmeldung wurde abgebrochen.');
+      } else {
+        setDriveError(
+          err instanceof Error ? err.message : 'Google-Anmeldung für Drive fehlgeschlagen.'
+        );
+      }
+    } finally {
+      setDriveAuthBusy(false);
+    }
+  };
+
+  const handleGoogleDisconnect = async () => {
+    setDriveAuthBusy(true);
+    setDriveError(null);
+    setDriveNotice(null);
+    try {
+      await signOutGoogleForDrive();
+      setGoogleUser(null);
+      setGoogleAccessToken(null);
+      setDriveExistingFile(null);
+      setDriveLastSavedFile(null);
+      setPendingOverwrite(null);
+    } finally {
+      setDriveAuthBusy(false);
+    }
+  };
+
+  const collectNasSummaryForBackup = async (): Promise<ProfileBackupPayload['nasSummary']> => {
+    const headers = { Authorization: `Bearer ${token}` };
+    let watchlistTitles: string[] = [];
+    let watchedTitlesCount = 0;
+    let favoriteSeries: string[] = [];
+
+    try {
+      const [libRes, calRes] = await Promise.all([
+        fetch('/api/nas/library', { headers }),
+        fetch('/api/nas/calendar', { headers }),
+      ]);
+      if (libRes.ok) {
+        const libData = (await libRes.json()) as {
+          items?: Array<{ title: string; inWatchlist?: boolean; watchedMinutes?: number }>;
+        };
+        const items = libData.items ?? [];
+        watchlistTitles = items.filter((i) => i.inWatchlist).map((i) => i.title);
+        watchedTitlesCount = items.filter((i) => (i.watchedMinutes ?? 0) > 0).length;
+      }
+      if (calRes.ok) {
+        const calData = (await calRes.json()) as {
+          releases?: Array<{ seriesTitle: string; favorite?: { isFavorite?: boolean } }>;
+        };
+        favoriteSeries = Array.from(
+          new Set(
+            (calData.releases ?? [])
+              .filter((r) => r.favorite?.isFavorite)
+              .map((r) => r.seriesTitle)
+          )
+        );
+      }
+    } catch {
+      // Fallback mit leeren Zusammenfassungsfeldern
+    }
+
+    return {
+      watchlistCount: watchlistTitles.length,
+      watchlistTitles,
+      favoriteSeries,
+      watchedTitlesCount,
+    };
+  };
+
+  const handleManualDriveBackup = async () => {
+    if (!googleAccessToken) {
+      setDriveError('Bitte verbinde dich zuerst mit Google, um auf Google Drive zu speichern.');
+      return;
+    }
+
+    setDriveSaving(true);
+    setDriveError(null);
+    setDriveNotice(null);
+
+    try {
+      const [nasSummary, existingFile] = await Promise.all([
+        collectNasSummaryForBackup(),
+        findProfileBackupFile(googleAccessToken, user.username),
+      ]);
+      const payload = buildProfileBackupPayload(user, preferences, nasSummary);
+
+      if (existingFile) {
+        setDriveExistingFile(existingFile);
+        setPendingOverwrite({ existingFile, payload });
+        return;
+      }
+
+      const created = await uploadProfileBackupFile(googleAccessToken, payload);
+      setDriveExistingFile(created);
+      setDriveLastSavedFile(created);
+      setDriveNotice(
+        `Profilinformationen als „${created.name}“ erfolgreich auf Google Drive gespeichert.`
+      );
+    } catch (err) {
+      if (err instanceof GoogleDriveAuthExpiredError) {
+        clearInMemoryDriveToken();
+        setGoogleAccessToken(null);
+        setDriveExistingFile(null);
+      }
+      setDriveError(
+        err instanceof Error
+          ? err.message
+          : 'Speichern auf Google Drive fehlgeschlagen.'
+      );
+    } finally {
+      setDriveSaving(false);
+    }
+  };
+
+  const handleConfirmOverwriteDriveBackup = async () => {
+    if (!pendingOverwrite || !googleAccessToken) return;
+    const { existingFile, payload } = pendingOverwrite;
+
+    setDriveSaving(true);
+    setDriveError(null);
+    setDriveNotice(null);
+
+    try {
+      const updated = await uploadProfileBackupFile(
+        googleAccessToken,
+        payload,
+        existingFile.id
+      );
+      setPendingOverwrite(null);
+      setDriveExistingFile(updated);
+      setDriveLastSavedFile(updated);
+      setDriveNotice(
+        `Bestehende Datei „${updated.name}“ erfolgreich auf Google Drive aktualisiert.`
+      );
+    } catch (err) {
+      setPendingOverwrite(null);
+      if (err instanceof GoogleDriveAuthExpiredError) {
+        clearInMemoryDriveToken();
+        setGoogleAccessToken(null);
+        setDriveExistingFile(null);
+      }
+      setDriveError(
+        err instanceof Error
+          ? err.message
+          : 'Überschreiben auf Google Drive fehlgeschlagen.'
+      );
+    } finally {
+      setDriveSaving(false);
+    }
+  };
+
+  const handleReset = () => {
+    setNewUsername(user.username);
+    setNewDisplayName(user.displayName);
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setError(null);
+    setSuccessMessage(null);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setSuccessMessage(null);
+
+    const cleanedUsername = newUsername
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '');
+
+    if (cleanedUsername.length < 2) {
+      setError(
+        'Der Benutzername muss mindestens 2 gültige Zeichen (a–z, 0–9, _ oder -) enthalten.'
+      );
+      return;
+    }
+
+    if (!currentPassword) {
+      setError('Bitte gib zur Bestätigung dein aktuelles Passwort ein.');
+      return;
+    }
+
+    if (newPassword.length > 0 && newPassword.length < 4) {
+      setError('Das neue Passwort muss mindestens 4 Zeichen lang sein.');
+      return;
+    }
+
+    if (newPassword !== confirmPassword) {
+      setError('Das neue Passwort und die Bestätigung stimmen nicht überein.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const res = await fetch('/api/nas/profile', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          currentPassword,
+          newUsername: cleanedUsername,
+          newDisplayName: newDisplayName.trim(),
+          newPassword: newPassword.length > 0 ? newPassword : undefined,
+        }),
+      });
+
+      const data = (await res.json()) as {
+        error?: string;
+        token?: string;
+        user?: NasUser;
+      };
+
+      if (!res.ok || !data.token || !data.user) {
+        setError(data.error || 'Profiländerungen konnten nicht auf dem NAS gespeichert werden.');
+        return;
+      }
+
+      const changedParts: string[] = [];
+      if (data.user.username !== user.username) {
+        changedParts.push(`Benutzername auf „${data.user.username}“`);
+      }
+      if (data.user.displayName !== user.displayName) {
+        changedParts.push(`Anzeigename auf „${data.user.displayName}“`);
+      }
+      if (newPassword.length > 0) {
+        changedParts.push('Passwort');
+      }
+
+      onProfileUpdated(data.token, data.user);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+
+      setSuccessMessage(
+        changedParts.length > 0
+          ? `Gespeichert: ${changedParts.join(', ')} erfolgreich auf dem NAS aktualisiert.`
+          : 'Profildaten erfolgreich bestätigt und auf dem NAS gesichert.'
+      );
+    } catch {
+      setError('Verbindung zum zentralen MarCente NAS nicht möglich.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const persistPreferences = async (nextPrefs: UserPreferences, noticeText: string) => {
+    // Sofort lokal anwenden für unmittelbares visuelles Feedback
+    onPreferencesUpdated(nextPrefs);
+    setPrefsError(null);
+    setSavingPrefs(true);
+    try {
+      const res = await fetch('/api/nas/preferences', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(nextPrefs),
+      });
+      if (!res.ok) {
+        setPrefsError('Einstellungen konnten nicht auf dem NAS gespeichert werden.');
+        return;
+      }
+      const saved = (await res.json()) as UserPreferences;
+      onPreferencesUpdated(saved);
+      setPrefsNotice(noticeText);
+    } catch {
+      setPrefsError('Verbindung zum NAS beim Speichern der Darstellung fehlgeschlagen.');
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
+  const customThemeSettings: CustomThemeSettings = {
+    activeFor: preferences.customTheme?.activeFor ?? 'none',
+    design1: {
+      ...DEFAULT_DESIGN1_CUSTOM_PALETTE,
+      ...(preferences.customTheme?.design1 ?? {}),
+    },
+    design2: {
+      ...DEFAULT_DESIGN2_CUSTOM_PALETTE,
+      ...(preferences.customTheme?.design2 ?? {}),
+    },
+  };
+
+  const resolveBaseThemeForTarget = (target: 'design1' | 'design2'): ThemePresetId => {
+    if (target === 'design2') return 'silver-glass';
+    return DESIGN_1_THEMES.some((t) => t.id === preferences.theme)
+      ? preferences.theme
+      : 'cinema-amber';
+  };
+
+  const handleSelectTheme = (themeId: ThemePresetId) => {
+    const label = THEME_OPTIONS.find((t) => t.id === themeId)?.name ?? themeId;
+    void persistPreferences(
+      {
+        ...preferences,
+        theme: themeId,
+        customTheme: {
+          ...customThemeSettings,
+          activeFor: 'none',
+        },
+      },
+      `Design „${label}“ aktiviert und auf dem NAS gespeichert.`
+    );
+  };
+
+  const scheduleCustomPrefsPersist = (nextPrefs: UserPreferences, noticeText: string) => {
+    onPreferencesUpdated(nextPrefs);
+    setPrefsError(null);
+    if (customSaveTimerRef.current !== null) {
+      window.clearTimeout(customSaveTimerRef.current);
+    }
+    customSaveTimerRef.current = window.setTimeout(() => {
+      customSaveTimerRef.current = null;
+      void persistPreferences(nextPrefs, noticeText);
+    }, 260);
+  };
+
+  const handleActivateCustomDesign = (target: 'design1' | 'design2') => {
+    setOpenCustomPicker((prev) => ({ ...prev, [target]: true }));
+    const nextTheme = resolveBaseThemeForTarget(target);
+    const label = target === 'design2' ? 'Design 2 (Glassy)' : 'Design 1';
+    void persistPreferences(
+      {
+        ...preferences,
+        theme: nextTheme,
+        customTheme: {
+          ...customThemeSettings,
+          activeFor: target,
+        },
+      },
+      `${label} · Freie Farbauswahl aktiviert und auf dem NAS gespeichert.`
+    );
+  };
+
+  const handleUpdateCustomColor = (
+    target: 'design1' | 'design2',
+    key: keyof CustomThemePalette,
+    rawHex: string,
+    immediate = false
+  ) => {
+    const cleaned = rawHex.trim().toUpperCase();
+    const normalized = cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
+    const draftKey = `${target}_${key}`;
+
+    if (!/^#[0-9A-F]{6}$/.test(normalized)) {
+      setHexDrafts((prev) => ({ ...prev, [draftKey]: rawHex }));
+      return;
+    }
+
+    setHexDrafts((prev) => {
+      if (!(draftKey in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[draftKey];
+      return copy;
+    });
+
+    const nextTheme = resolveBaseThemeForTarget(target);
+    const nextPrefs: UserPreferences = {
+      ...preferences,
+      theme: nextTheme,
+      customTheme: {
+        ...customThemeSettings,
+        activeFor: target,
+        [target]: {
+          ...customThemeSettings[target],
+          [key]: normalized,
+        },
+      },
+    };
+
+    const componentLabel =
+      CUSTOM_COLOR_COMPONENTS.find((item) => item.key === key)?.label ?? 'Komponente';
+    const designLabel = target === 'design2' ? 'Design 2' : 'Design 1';
+    const noticeText = `${designLabel}: Farbe für „${componentLabel}“ (${normalized}) gespeichert.`;
+
+    if (immediate) {
+      if (customSaveTimerRef.current !== null) {
+        window.clearTimeout(customSaveTimerRef.current);
+        customSaveTimerRef.current = null;
+      }
+      void persistPreferences(nextPrefs, noticeText);
+    } else {
+      scheduleCustomPrefsPersist(nextPrefs, noticeText);
+    }
+  };
+
+  const handleResetCustomColors = (target: 'design1' | 'design2') => {
+    const defaultPalette =
+      target === 'design2' ? DEFAULT_DESIGN2_CUSTOM_PALETTE : DEFAULT_DESIGN1_CUSTOM_PALETTE;
+    setHexDrafts((prev) => {
+      const next = { ...prev };
+      for (const comp of CUSTOM_COLOR_COMPONENTS) {
+        delete next[`${target}_${comp.key}`];
+      }
+      return next;
+    });
+
+    const nextTheme = resolveBaseThemeForTarget(target);
+    const label = target === 'design2' ? 'Design 2' : 'Design 1';
+    void persistPreferences(
+      {
+        ...preferences,
+        theme: nextTheme,
+        customTheme: {
+          ...customThemeSettings,
+          activeFor: target,
+          [target]: { ...defaultPalette },
+        },
+      },
+      `${label}: Standardfarben für freie Farbauswahl wiederhergestellt.`
+    );
+  };
+
+  const normalizedHomeOrder: HomeRowKey[] = (() => {
+    const valid = new Set<HomeRowKey>(DEFAULT_USER_PREFERENCES.homeSectionOrder);
+    const seen = new Set<HomeRowKey>();
+    const list: HomeRowKey[] = [];
+    for (const key of preferences.homeSectionOrder ?? []) {
+      if (valid.has(key) && !seen.has(key)) {
+        seen.add(key);
+        list.push(key);
+      }
+    }
+    const prependMissing: HomeRowKey[] = [];
+    for (const fallbackKey of DEFAULT_USER_PREFERENCES.homeSectionOrder) {
+      if (!seen.has(fallbackKey)) {
+        seen.add(fallbackKey);
+        if (
+          fallbackKey === 'ask_duck' ||
+          fallbackKey === 'recommendations' ||
+          fallbackKey === 'favorite_radar'
+        ) {
+          prependMissing.push(fallbackKey);
+          continue;
+        }
+        if (fallbackKey === 'recently_added') {
+          const wlIdx = list.indexOf('watchlist');
+          if (wlIdx >= 0) {
+            list.splice(wlIdx + 1, 0, fallbackKey);
+            continue;
+          }
+        }
+        list.push(fallbackKey);
+      }
+    }
+    if (prependMissing.length > 0) {
+      list.unshift(...prependMissing);
+    }
+    return list;
+  })();
+
+  const hiddenHomeSections: HomeToggleKey[] = preferences.hiddenHomeSections ?? [];
+  const hiddenHomeSet = new Set<HomeToggleKey>(hiddenHomeSections);
+  const duckAssistantEnabled = preferences.duckAssistantEnabled !== false;
+  const showHomeCategoryTabs = preferences.showHomeCategoryTabs === true;
+  const showHomeFilterSearch = preferences.showHomeFilterSearch === true;
+
+  const handleToggleHomeCategoryTabs = () => {
+    const nextValue = !showHomeCategoryTabs;
+    void persistPreferences(
+      {
+        ...preferences,
+        showHomeCategoryTabs: nextValue,
+      },
+      nextValue
+        ? 'Rubrikenauswahl oben auf der Startseite eingeblendet.'
+        : 'Rubrikenauswahl oben auf der Startseite ausgeblendet.'
+    );
+  };
+
+  const handleToggleHomeFilterSearch = () => {
+    const nextValue = !showHomeFilterSearch;
+    void persistPreferences(
+      {
+        ...preferences,
+        showHomeFilterSearch: nextValue,
+      },
+      nextValue
+        ? 'Suche, Genre-Filter & Sortierung auf der Startseite eingeblendet.'
+        : 'Suche, Genre-Filter & Sortierung auf der Startseite ausgeblendet.'
+    );
+  };
+
+  const handleToggleDuckAssistantEnabled = () => {
+    const nextEnabled = !duckAssistantEnabled;
+    void persistPreferences(
+      {
+        ...preferences,
+        duckAssistantEnabled: nextEnabled,
+      },
+      nextEnabled
+        ? 'Enten-Assistent eingeschaltet: „Frag die Ente“ und „Dein Enten Assistent empfiehlt“ werden auf der Startseite wieder angezeigt.'
+        : 'Enten-Assistent ausgeschaltet: Alle KI-Felder und Enten-Assistent-Felder wurden auf der Startseite ausgeblendet.'
+    );
+  };
+
+  const handleToggleHomeSectionVisibility = (key: HomeToggleKey, label: string) => {
+    const currentlyHidden = hiddenHomeSet.has(key);
+    const nextHidden = currentlyHidden
+      ? hiddenHomeSections.filter((item) => item !== key)
+      : [...hiddenHomeSections, key];
+    void persistPreferences(
+      {
+        ...preferences,
+        homeSectionOrder: normalizedHomeOrder,
+        hiddenHomeSections: nextHidden,
+      },
+      currentlyHidden
+        ? `„${label}“ wird wieder auf der Startseite angezeigt.`
+        : `„${label}“ auf der Startseite ausgeblendet.`
+    );
+  };
+
+  const handleShowAllHomeSections = () => {
+    void persistPreferences(
+      {
+        ...preferences,
+        homeSectionOrder: normalizedHomeOrder,
+        hiddenHomeSections: [],
+      },
+      'Alle Menüpunkte werden wieder auf der Startseite angezeigt.'
+    );
+  };
+
+  const handleMoveHomeRow = (index: number, direction: -1 | 1) => {
+    const target = index + direction;
+    if (target < 0 || target >= normalizedHomeOrder.length) return;
+    const nextOrder = [...normalizedHomeOrder];
+    const [moved] = nextOrder.splice(index, 1);
+    nextOrder.splice(target, 0, moved);
+    void persistPreferences(
+      {
+        ...preferences,
+        homeSectionOrder: nextOrder,
+      },
+      'Reihenfolge für den Startbildschirm aktualisiert.'
+    );
+  };
+
+  const handleDropHomeRow = (targetKey: HomeRowKey) => {
+    if (!draggedKey || draggedKey === targetKey) {
+      setDraggedKey(null);
+      setDragOverKey(null);
+      return;
+    }
+    const nextOrder = [...normalizedHomeOrder];
+    const fromIndex = nextOrder.indexOf(draggedKey);
+    const toIndex = nextOrder.indexOf(targetKey);
+    if (fromIndex === -1 || toIndex === -1) return;
+    const [moved] = nextOrder.splice(fromIndex, 1);
+    nextOrder.splice(toIndex, 0, moved);
+    setDraggedKey(null);
+    setDragOverKey(null);
+    void persistPreferences(
+      {
+        ...preferences,
+        homeSectionOrder: nextOrder,
+      },
+      'Startbildschirm-Reihenfolge per Drag & Drop gespeichert.'
+    );
+  };
+
+  const currentAudioMode: AudioPlayerMode =
+    preferences.audioPlayerMode === 'external' ? 'external' : 'internal';
+
+  const handleSelectAudioPlayerMode = (mode: AudioPlayerMode) => {
+    void persistPreferences(
+      {
+        ...preferences,
+        audioPlayerMode: mode,
+      },
+      mode === 'external'
+        ? 'MP3- und Musikwiedergabe auf externen Player umgestellt und auf dem NAS gespeichert.'
+        : 'MP3- und Musikwiedergabe auf internen MarCente-Player umgestellt und auf dem NAS gespeichert.'
+    );
+  };
+
+  const handleResetAppearance = () => {
+    void persistPreferences(
+      DEFAULT_USER_PREFERENCES,
+      'Standard-Design (Cinema Gold), Standard-Reihenfolge und Standard-Anzeige wiederhergestellt.'
+    );
+  };
+
+  const formattedCreatedAt = (() => {
+    const parsed = new Date(user.createdAt);
+    return Number.isNaN(parsed.getTime())
+      ? user.createdAt
+      : parsed.toLocaleDateString('de-DE', {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        });
+  })();
+
+  const activeThemeName =
+    customThemeSettings.activeFor === 'design1'
+      ? 'Design 1 · Freie Farbauswahl'
+      : customThemeSettings.activeFor === 'design2'
+        ? 'Design 2 · Freie Farbauswahl'
+        : (THEME_OPTIONS.find((t) => t.id === preferences.theme)?.name ?? 'Cinema Gold');
+
+  return (
+    <div className="max-w-5xl mx-auto space-y-5">
+      {/* Kompakte Profil-Kopfzeile mit Profilbild-Steuerung & Alle auf-/zuklappen */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="relative shrink-0">
+              {user.avatarUrl ? (
+                <img
+                  src={user.avatarUrl}
+                  alt={user.displayName}
+                  referrerPolicy="no-referrer"
+                  className="w-16 h-16 rounded-full object-cover border-2 border-amber-400/70"
+                />
+              ) : (
+                <div
+                  className="w-16 h-16 rounded-full flex items-center justify-center text-slate-950 font-display text-xl font-bold"
+                  style={{ backgroundColor: user.avatarColor || '#F59E0B' }}
+                >
+                  {(user.displayName || user.username).slice(0, 1).toUpperCase()}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => avatarInputRef.current?.click()}
+                disabled={avatarBusy}
+                title="Profilbild ändern"
+                aria-label="Profilbild ändern"
+                className="absolute -bottom-1 -right-1 w-7 h-7 rounded-full bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 flex items-center justify-center border-2 border-[#121722] transition-colors"
+              >
+                <Camera className="w-3.5 h-3.5" />
+              </button>
+              <input
+                ref={avatarInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={handleAvatarFileSelected}
+                className="hidden"
+              />
+            </div>
+
+            <div className="min-w-0">
+              <h2 className="font-display text-lg sm:text-xl font-semibold text-white truncate">
+                {user.displayName}
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5 truncate">
+                <span className="font-mono text-amber-400">@{user.username}</span>
+                <span className="mx-1.5 text-slate-600" aria-hidden="true">
+                  ·
+                </span>
+                <span>{user.role === 'admin' ? 'Administrator' : 'Familien-Konto'}</span>
+                <span className="mx-1.5 text-slate-600" aria-hidden="true">
+                  ·
+                </span>
+                <span className="tabular-nums">
+                  Altersfreigabe:{' '}
+                  {(user.fskLimit ?? 18) >= 18
+                    ? 'FSK 18 (Unbeschränkt)'
+                    : `Bis FSK ${user.fskLimit} (FSK 0–${user.fskLimit})`}
+                </span>
+                <span className="mx-1.5 text-slate-600" aria-hidden="true">
+                  ·
+                </span>
+                <span className="tabular-nums">seit {formattedCreatedAt}</span>
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 mt-2.5">
+                <button
+                  type="button"
+                  onClick={() => avatarInputRef.current?.click()}
+                  disabled={avatarBusy}
+                  className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Camera className="w-3.5 h-3.5 text-amber-400" />
+                  <span>
+                    {avatarBusy
+                      ? 'Speichere Bild...'
+                      : user.avatarUrl
+                        ? 'Profilbild ändern'
+                        : 'Profilbild hinzufügen'}
+                  </span>
+                </button>
+
+                {user.avatarUrl && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveAvatar}
+                    disabled={avatarBusy}
+                    className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-red-950/50 border border-slate-800 hover:border-red-800/70 text-xs font-medium text-slate-300 hover:text-red-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Entfernen</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={toggleAllSections}
+            className="px-3.5 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+          >
+            <ChevronDown
+              className={`w-3.5 h-3.5 text-amber-400 transition-transform duration-200 ${
+                allExpanded ? 'rotate-180' : ''
+              }`}
+            />
+            <span>{allExpanded ? 'Alle zuklappen' : 'Alle aufklappen'}</span>
+          </button>
+        </div>
+
+        {avatarError && (
+          <div
+            role="alert"
+            className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
+          >
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <span>{avatarError}</span>
+          </div>
+        )}
+
+        {avatarNotice && (
+          <div
+            role="status"
+            className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+          >
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            <span>{avatarNotice}</span>
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt: Einstellungen */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('settings')}
+          aria-expanded={openSections.settings}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <SlidersHorizontal className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Einstellungen
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5">
+                Enten-Assistent-Einstellungen · KI-Felder &amp; Startseiten-Assistent ({duckAssistantEnabled ? 'Ein' : 'Aus'})
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+              openSections.settings ? 'rotate-180 text-amber-400' : ''
+            }`}
+          />
+        </button>
+
+        {openSections.settings && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-4">
+            {/* Menüpunkt: Enten-Assistent-Einstellungen */}
+            <div className="rounded-xl bg-[#0B0E14] border border-slate-800/90 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setDuckAssistantMenuOpen((prev) => !prev)}
+                aria-expanded={duckAssistantMenuOpen}
+                className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-800/30 transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="w-8 h-8 rounded-lg bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                    <Sparkles className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h4 className="text-xs sm:text-sm font-semibold text-white truncate">
+                      Enten-Assistent-Einstellungen
+                    </h4>
+                    <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                      Untermenü Enten-Assistent &amp; KI-Bereiche auf der Startseite steuern
+                    </p>
+                  </div>
+                </div>
+                <ChevronDown
+                  className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                    duckAssistantMenuOpen ? 'rotate-180 text-amber-400' : ''
+                  }`}
+                />
+              </button>
+
+              {duckAssistantMenuOpen && (
+                <div className="px-4 pb-4 pt-3 border-t border-slate-800/80 space-y-3">
+                  {/* Untermenü: Enten-Assistent (Ein / Aus) */}
+                  <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800/80 flex items-center justify-between gap-4">
+                    <div className="min-w-0 space-y-1">
+                      <p className="text-xs sm:text-sm font-semibold text-white">
+                        Enten-Assistent
+                      </p>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        Standardmäßig auf <strong className="text-slate-200">Ein</strong> gestellt. Wenn ausgeschaltet, werden alle KI-Felder und Enten-Assistent-Felder („Frag die Ente“ &amp; „Dein Enten Assistent empfiehlt“) auf der Startseite automatisch ausgeblendet.
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={duckAssistantEnabled}
+                      aria-label="Enten-Assistent ein- oder ausschalten"
+                      disabled={savingPrefs}
+                      onClick={handleToggleDuckAssistantEnabled}
+                      className={`inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        duckAssistantEnabled
+                          ? 'bg-amber-400/15 border-amber-400/60 text-amber-300 hover:bg-amber-400/25'
+                          : 'bg-[#0B0E14] border-slate-700 text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      <span
+                        className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                          duckAssistantEnabled ? 'bg-amber-400' : 'bg-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-slate-950 transition-transform ${
+                            duckAssistantEnabled ? 'translate-x-4.5' : 'translate-x-1'
+                          }`}
+                        />
+                      </span>
+                      <span>{duckAssistantEnabled ? 'Ein' : 'Aus'}</span>
+                    </button>
+                  </div>
+
+                  {prefsError && (
+                    <div
+                      role="alert"
+                      className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
+                    >
+                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                      <span>{prefsError}</span>
+                    </div>
+                  )}
+
+                  {prefsNotice && (
+                    <div
+                      role="status"
+                      className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+                    >
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                      <span>{prefsNotice}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt 1: Benutzernamen & Passwort ändern */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('credentials')}
+          aria-expanded={openSections.credentials}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <User className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Benutzernamen &amp; Passwort ändern
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5">
+                @{user.username} · {user.displayName} · Passwort auf dem NAS aktualisieren
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+              openSections.credentials ? 'rotate-180 text-amber-400' : ''
+            }`}
+          />
+        </button>
+
+        {openSections.credentials && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
+            <p className="text-xs text-slate-400">
+              Zur Sicherheit ist bei jeder Änderung dein aktuelles NAS-Passwort erforderlich.
+            </p>
+
+            <form onSubmit={handleSubmit} className="space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="profile-username"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Benutzername (Login-Kürzel)
+                  </label>
+                  <div className="relative">
+                    <User className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="profile-username"
+                      type="text"
+                      required
+                      value={newUsername}
+                      onChange={(e) => setNewUsername(e.target.value)}
+                      placeholder="z. B. kevin"
+                      className="w-full pl-10 pr-4 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Erlaubt: Kleinbuchstaben, Ziffern, _ und -
+                  </p>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="profile-displayname"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Anzeigename
+                  </label>
+                  <input
+                    id="profile-displayname"
+                    type="text"
+                    value={newDisplayName}
+                    onChange={(e) => setNewDisplayName(e.target.value)}
+                    placeholder="z. B. Kevin (Wohnzimmer)"
+                    className="w-full px-4 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Wird bei „Wer schaut heute?“ angezeigt
+                  </p>
+                </div>
+              </div>
+
+              <div className="pt-4 border-t border-slate-800/80 space-y-4">
+                <div>
+                  <label
+                    htmlFor="profile-current-password"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Aktuelles Passwort (erforderlich)
+                  </label>
+                  <div className="relative">
+                    <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="profile-current-password"
+                      type={showCurrentPassword ? 'text' : 'password'}
+                      required
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      placeholder="Aktuelles Passwort eingeben"
+                      className="w-full pl-10 pr-10 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCurrentPassword((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                      aria-label={
+                        showCurrentPassword
+                          ? 'Aktuelles Passwort verbergen'
+                          : 'Aktuelles Passwort anzeigen'
+                      }
+                    >
+                      {showCurrentPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor="profile-new-password"
+                      className="block text-xs font-medium text-slate-300 mb-1.5"
+                    >
+                      Neues Passwort (optional)
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="profile-new-password"
+                        type={showNewPassword ? 'text' : 'password'}
+                        minLength={4}
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="Mind. 4 Zeichen (leer lassen = unverändert)"
+                        className="w-full pl-10 pr-10 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewPassword((v) => !v)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        aria-label={
+                          showNewPassword
+                            ? 'Neues Passwort verbergen'
+                            : 'Neues Passwort anzeigen'
+                        }
+                      >
+                        {showNewPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="profile-confirm-password"
+                      className="block text-xs font-medium text-slate-300 mb-1.5"
+                    >
+                      Neues Passwort bestätigen
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="profile-confirm-password"
+                        type={showNewPassword ? 'text' : 'password'}
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Neues Passwort wiederholen"
+                        className="w-full pl-10 pr-4 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="p-3.5 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2.5"
+                >
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              {successMessage && (
+                <div
+                  role="status"
+                  className="p-3.5 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2.5"
+                >
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <span>{successMessage}</span>
+                </div>
+              )}
+
+              <div className="pt-2 flex flex-wrap items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={handleReset}
+                  className="px-4 py-2.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Zurücksetzen</span>
+                </button>
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Save className="w-4 h-4" />
+                  <span>{saving ? 'Speichere auf NAS...' : 'Änderungen speichern'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt 2: Design & Farbthema */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('theme')}
+          aria-expanded={openSections.theme}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <Palette className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Design &amp; Farbthema
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5">
+                Aktives Design: <span className="text-amber-300 font-medium">{activeThemeName}</span>{' '}
+                · {THEME_OPTIONS.length} Themen verfügbar
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5 shrink-0">
+            {savingPrefs && (
+              <span className="text-[11px] text-amber-300 whitespace-nowrap">Speichere...</span>
+            )}
+            <ChevronDown
+              className={`w-4 h-4 text-slate-400 transition-transform duration-200 ${
+                openSections.theme ? 'rotate-180 text-amber-400' : ''
+              }`}
+            />
+          </div>
+        </button>
+
+        {openSections.theme && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
+            <p className="text-xs text-slate-400">
+              Passe Hintergrund, Kartenoberflächen und Akzentfarbe der gesamten App an.
+            </p>
+
+            {/* Bereich Design 1: Alle bisherigen Farbthemen + Freie Farbauswahl */}
+            <div className="rounded-xl bg-[#0B0E14]/60 border border-slate-800/80 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="font-display text-xs sm:text-sm font-semibold text-white">
+                    Design 1
+                  </h4>
+                  <p className="text-[11px] text-slate-400">
+                    Aktuelles Kino-Design mit {DESIGN_1_THEMES.length} Farbvarianten &amp; freier Farbauswahl
+                  </p>
+                </div>
+                {((DESIGN_1_THEMES.some((t) => t.id === preferences.theme) &&
+                  customThemeSettings.activeFor !== 'design2') ||
+                  customThemeSettings.activeFor === 'design1') && (
+                  <span className="text-[11px] font-semibold text-amber-400">Aktiv</span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {DESIGN_1_THEMES.map((themeOpt) => {
+                  const active =
+                    preferences.theme === themeOpt.id &&
+                    customThemeSettings.activeFor === 'none';
+                  return (
+                    <button
+                      key={themeOpt.id}
+                      type="button"
+                      onClick={() => handleSelectTheme(themeOpt.id)}
+                      aria-pressed={active}
+                      className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors ${
+                        active
+                          ? 'bg-[#0B0E14] border-amber-400 text-white'
+                          : 'bg-[#0B0E14]/70 border-slate-800/80 hover:border-slate-700 text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-slate-700/80 shrink-0"
+                          style={{ backgroundColor: themeOpt.bgHex }}
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm"
+                            style={{ backgroundColor: themeOpt.surfaceHex }}
+                          />
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm"
+                            style={{ backgroundColor: themeOpt.accentHex }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {themeOpt.name}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {themeOpt.description}
+                          </p>
+                        </div>
+                      </div>
+                      {active && (
+                        <span className="text-[11px] font-semibold text-amber-400 whitespace-nowrap shrink-0">
+                          Aktiv
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Freie Farbauswahl für Design 1 */}
+              {(() => {
+                const target = 'design1' as const;
+                const isCustomActive = customThemeSettings.activeFor === target;
+                const palette = customThemeSettings.design1;
+                const isExpanded = openCustomPicker.design1;
+                return (
+                  <div
+                    className={`rounded-xl border transition-colors ${
+                      isCustomActive
+                        ? 'bg-[#0B0E14] border-amber-400/80'
+                        : 'bg-[#0B0E14]/65 border-slate-800/80'
+                    }`}
+                  >
+                    <div className="p-3.5 flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenCustomPicker((prev) => ({
+                            ...prev,
+                            design1: !prev.design1,
+                          }))
+                        }
+                        aria-expanded={isExpanded}
+                        className="flex items-center gap-3 text-left min-w-0 flex-1"
+                      >
+                        <div
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-slate-700/80 shrink-0"
+                          style={{ backgroundColor: palette.background }}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: palette.sidebar }}
+                          />
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: palette.surface }}
+                          />
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: palette.accent }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-white">
+                              Freie Farbauswahl
+                            </span>
+                            {isCustomActive && (
+                              <span className="text-[10px] font-semibold text-amber-400">
+                                Aktiv
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            Alle 6 UI-Komponenten frei über die komplette Farbpalette einfärben
+                          </p>
+                        </div>
+                        <ChevronDown
+                          className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${
+                            isExpanded ? 'rotate-180 text-amber-400' : ''
+                          }`}
+                        />
+                      </button>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleActivateCustomDesign(target)}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1.5 ${
+                            isCustomActive
+                              ? 'bg-amber-400 text-slate-950 border-amber-400'
+                              : 'bg-slate-900/90 hover:bg-slate-800 text-slate-200 border-slate-700'
+                          }`}
+                        >
+                          <Pipette className="w-3 h-3" />
+                          {isCustomActive ? 'Aktiviert' : 'Aktivieren'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleResetCustomColors(target)}
+                          title="Standardfarben für Design 1 wiederherstellen"
+                          className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-900/80 hover:bg-slate-800 text-slate-300 border border-slate-800 inline-flex items-center gap-1 transition-colors"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Standard
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="px-3.5 pb-3.5 pt-3 border-t border-slate-800/80 grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {CUSTOM_COLOR_COMPONENTS.map((comp) => {
+                          const currentHex = palette[comp.key];
+                          const draftKey = `${target}_${comp.key}`;
+                          const inputVal = hexDrafts[draftKey] ?? currentHex;
+                          return (
+                            <div
+                              key={comp.key}
+                              className="p-3 rounded-xl bg-[#121722]/90 border border-slate-800/80 space-y-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-white truncate">
+                                    {comp.label}
+                                  </p>
+                                  <p className="text-[10px] text-slate-400 truncate">
+                                    {comp.description}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <label
+                                    title={`${comp.label}: Farbpalette öffnen`}
+                                    className="relative w-8 h-8 rounded-lg border border-slate-600/80 overflow-hidden cursor-pointer shadow-inner shrink-0"
+                                    style={{ backgroundColor: currentHex }}
+                                  >
+                                    <input
+                                      type="color"
+                                      value={currentHex}
+                                      onChange={(e) =>
+                                        handleUpdateCustomColor(
+                                          target,
+                                          comp.key,
+                                          e.target.value,
+                                          false
+                                        )
+                                      }
+                                      aria-label={`${comp.label} Farbwähler`}
+                                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                                    />
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={inputVal}
+                                    onChange={(e) =>
+                                      handleUpdateCustomColor(
+                                        target,
+                                        comp.key,
+                                        e.target.value,
+                                        false
+                                      )
+                                    }
+                                    maxLength={7}
+                                    spellCheck={false}
+                                    aria-label={`${comp.label} Hex-Wert`}
+                                    className="w-[78px] px-2 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-700/80 text-[11px] font-mono uppercase text-slate-200 focus:outline-none focus:border-amber-400"
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-12 gap-1">
+                                {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
+                                  const selected =
+                                    currentHex.toUpperCase() === swatchHex.toUpperCase();
+                                  return (
+                                    <button
+                                      key={swatchHex}
+                                      type="button"
+                                      onClick={() =>
+                                        handleUpdateCustomColor(
+                                          target,
+                                          comp.key,
+                                          swatchHex,
+                                          true
+                                        )
+                                      }
+                                      title={`${comp.label}: ${swatchHex}`}
+                                      aria-label={`${comp.label} ${swatchHex}`}
+                                      className={`h-5 rounded-md border transition-transform hover:scale-110 ${
+                                        selected
+                                          ? 'border-white ring-2 ring-amber-400/80 scale-105'
+                                          : 'border-white/15'
+                                      }`}
+                                      style={{ backgroundColor: swatchHex }}
+                                    />
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Bereich Design 2: Grau, Silber & Glassy + Freie Farbauswahl */}
+            <div className="rounded-xl bg-gradient-to-br from-slate-700/25 via-slate-800/35 to-slate-900/40 backdrop-blur-md border border-slate-400/25 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="font-display text-xs sm:text-sm font-semibold text-slate-100">
+                    Design 2
+                  </h4>
+                  <p className="text-[11px] text-slate-300">
+                    Grau, Silber &amp; Glassy — halbtransparente Glas-Optik mit freier Farbauswahl
+                  </p>
+                </div>
+                {((DESIGN_2_THEMES.some((t) => t.id === preferences.theme) &&
+                  customThemeSettings.activeFor !== 'design1') ||
+                  customThemeSettings.activeFor === 'design2') && (
+                  <span className="text-[11px] font-semibold text-slate-200">Aktiv</span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {DESIGN_2_THEMES.map((themeOpt) => {
+                  const active =
+                    preferences.theme === themeOpt.id &&
+                    customThemeSettings.activeFor === 'none';
+                  return (
+                    <button
+                      key={themeOpt.id}
+                      type="button"
+                      onClick={() => handleSelectTheme(themeOpt.id)}
+                      aria-pressed={active}
+                      className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 backdrop-blur-md transition-colors ${
+                        active
+                          ? 'bg-slate-600/40 border-slate-200/70 text-white shadow-lg'
+                          : 'bg-slate-700/25 border-slate-400/25 hover:border-slate-300/50 text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-slate-300/35 shrink-0 backdrop-blur-sm"
+                          style={{
+                            background:
+                              'linear-gradient(135deg, rgba(148,163,184,0.35), rgba(30,41,59,0.75))',
+                          }}
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm border border-white/25"
+                            style={{ backgroundColor: 'rgba(148, 163, 184, 0.45)' }}
+                          />
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm"
+                            style={{ backgroundColor: themeOpt.accentHex }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {themeOpt.name}
+                          </p>
+                          <p className="text-[11px] text-slate-300 truncate">
+                            {themeOpt.description}
+                          </p>
+                        </div>
+                      </div>
+                      {active && (
+                        <span className="text-[11px] font-semibold text-slate-100 whitespace-nowrap shrink-0">
+                          Aktiv
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Freie Farbauswahl für Design 2 (mit Glas-Effekt) */}
+              {(() => {
+                const target = 'design2' as const;
+                const isCustomActive = customThemeSettings.activeFor === target;
+                const palette = customThemeSettings.design2;
+                const isExpanded = openCustomPicker.design2;
+                return (
+                  <div
+                    className={`rounded-xl border backdrop-blur-md transition-colors ${
+                      isCustomActive
+                        ? 'bg-slate-600/35 border-slate-200/65 shadow-lg'
+                        : 'bg-slate-800/35 border-slate-400/25'
+                    }`}
+                  >
+                    <div className="p-3.5 flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenCustomPicker((prev) => ({
+                            ...prev,
+                            design2: !prev.design2,
+                          }))
+                        }
+                        aria-expanded={isExpanded}
+                        className="flex items-center gap-3 text-left min-w-0 flex-1"
+                      >
+                        <div
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-slate-300/35 shrink-0 backdrop-blur-sm"
+                          style={{ backgroundColor: palette.background }}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-sm border border-white/20"
+                            style={{ backgroundColor: palette.sidebar }}
+                          />
+                          <span
+                            className="w-3 h-3 rounded-sm border border-white/20"
+                            style={{ backgroundColor: palette.surface }}
+                          />
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: palette.accent }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-white">
+                              Freie Farbauswahl
+                            </span>
+                            {isCustomActive && (
+                              <span className="text-[10px] font-semibold text-slate-100">
+                                Aktiv
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-300 truncate">
+                            Alle 6 Glas-Komponenten frei über die komplette Farbpalette anpassen
+                          </p>
+                        </div>
+                        <ChevronDown
+                          className={`w-4 h-4 text-slate-300 shrink-0 transition-transform ${
+                            isExpanded ? 'rotate-180 text-white' : ''
+                          }`}
+                        />
+                      </button>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleActivateCustomDesign(target)}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1.5 ${
+                            isCustomActive
+                              ? 'bg-slate-100 text-slate-950 border-slate-100'
+                              : 'bg-slate-700/60 hover:bg-slate-600/70 text-slate-100 border-slate-300/30'
+                          }`}
+                        >
+                          <Pipette className="w-3 h-3" />
+                          {isCustomActive ? 'Aktiviert' : 'Aktivieren'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleResetCustomColors(target)}
+                          title="Standardfarben für Design 2 wiederherstellen"
+                          className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-slate-800/65 hover:bg-slate-700/75 text-slate-200 border border-slate-400/25 inline-flex items-center gap-1 transition-colors"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Standard
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="px-3.5 pb-3.5 pt-3 border-t border-slate-400/20 grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {CUSTOM_COLOR_COMPONENTS.map((comp) => {
+                          const currentHex = palette[comp.key];
+                          const draftKey = `${target}_${comp.key}`;
+                          const inputVal = hexDrafts[draftKey] ?? currentHex;
+                          return (
+                            <div
+                              key={comp.key}
+                              className="p-3 rounded-xl bg-slate-800/45 backdrop-blur-md border border-slate-400/20 space-y-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-white truncate">
+                                    {comp.label}
+                                  </p>
+                                  <p className="text-[10px] text-slate-300 truncate">
+                                    {comp.description}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <label
+                                    title={`${comp.label}: Farbpalette öffnen`}
+                                    className="relative w-8 h-8 rounded-lg border border-slate-300/40 overflow-hidden cursor-pointer shadow-inner shrink-0"
+                                    style={{ backgroundColor: currentHex }}
+                                  >
+                                    <input
+                                      type="color"
+                                      value={currentHex}
+                                      onChange={(e) =>
+                                        handleUpdateCustomColor(
+                                          target,
+                                          comp.key,
+                                          e.target.value,
+                                          false
+                                        )
+                                      }
+                                      aria-label={`${comp.label} Farbwähler`}
+                                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                                    />
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={inputVal}
+                                    onChange={(e) =>
+                                      handleUpdateCustomColor(
+                                        target,
+                                        comp.key,
+                                        e.target.value,
+                                        false
+                                      )
+                                    }
+                                    maxLength={7}
+                                    spellCheck={false}
+                                    aria-label={`${comp.label} Hex-Wert`}
+                                    className="w-[78px] px-2 py-1.5 rounded-lg bg-slate-900/60 border border-slate-400/30 text-[11px] font-mono uppercase text-slate-100 focus:outline-none focus:border-slate-200"
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-12 gap-1">
+                                {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
+                                  const selected =
+                                    currentHex.toUpperCase() === swatchHex.toUpperCase();
+                                  return (
+                                    <button
+                                      key={swatchHex}
+                                      type="button"
+                                      onClick={() =>
+                                        handleUpdateCustomColor(
+                                          target,
+                                          comp.key,
+                                          swatchHex,
+                                          true
+                                        )
+                                      }
+                                      title={`${comp.label}: ${swatchHex}`}
+                                      aria-label={`${comp.label} ${swatchHex}`}
+                                      className={`h-5 rounded-md border transition-transform hover:scale-110 ${
+                                        selected
+                                          ? 'border-white ring-2 ring-slate-200/90 scale-105'
+                                          : 'border-white/20'
+                                      }`}
+                                      style={{ backgroundColor: swatchHex }}
+                                    />
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt 3: Startbildschirm-Reihenfolge (alle Rubriken frei sortierbar & einzeln ausblendbar) */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('homeOrder')}
+          aria-expanded={openSections.homeOrder}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <LayoutList className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Startbildschirm-Reihenfolge
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5">
+                {hiddenHomeSections.length > 0
+                  ? `${hiddenHomeSections.length} ausgeblendet · `
+                  : 'Alle sichtbar · '}
+                {normalizedHomeOrder
+                  .filter((k) => !hiddenHomeSet.has(k))
+                  .map((k) => HOME_ROW_META[k]?.label)
+                  .filter(Boolean)
+                  .join(' → ') || 'Alle Rubriken ausgeblendet'}
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+              openSections.homeOrder ? 'rotate-180 text-amber-400' : ''
+            }`}
+          />
+        </button>
+
+        {openSections.homeOrder && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-400">
+                Sortiere alle Rubriken auf deiner Startseite per Pfeiltasten oder Drag &amp; Drop
+                und blende jeden Menüpunkt bei Bedarf einzeln aus.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {hiddenHomeSections.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleShowAllHomeSections}
+                    className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-amber-300 hover:text-amber-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Alle einblenden</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleResetAppearance}
+                  className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Standard</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800/80">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Kopfbereich auf der Startseite
+                </span>
+                <span className="text-[11px] text-slate-500">Standard: Aus</span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                <div
+                  className={`p-3 rounded-xl bg-[#121722] border flex items-center justify-between gap-3 transition-opacity ${
+                    showHomeCategoryTabs
+                      ? 'border-slate-700/80'
+                      : 'border-slate-800/70 opacity-80'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <LayoutGrid className="w-4 h-4 text-amber-400 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-white truncate">
+                        Rubrikenauswahl
+                      </p>
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {showHomeCategoryTabs
+                          ? 'Leiste (Alle Reihen, Filme, Serien, …) sichtbar'
+                          : 'Standardmäßig ausgeblendet'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleHomeCategoryTabs}
+                    aria-pressed={showHomeCategoryTabs}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                      !showHomeCategoryTabs
+                        ? 'bg-amber-400/15 border-amber-400/50 text-amber-300 hover:bg-amber-400/25'
+                        : 'bg-[#0B0E14] border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                    }`}
+                  >
+                    {showHomeCategoryTabs ? (
+                      <>
+                        <EyeOff className="w-3.5 h-3.5" />
+                        <span>Ausblenden</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Einblenden</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div
+                  className={`p-3 rounded-xl bg-[#121722] border flex items-center justify-between gap-3 transition-opacity ${
+                    showHomeFilterSearch
+                      ? 'border-slate-700/80'
+                      : 'border-slate-800/70 opacity-80'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Search className="w-4 h-4 text-amber-400 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-white truncate">
+                        Suche, Genre-Filter &amp; Sortierung
+                      </p>
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {showHomeFilterSearch
+                          ? 'Suchleiste unter der Rubrikenauswahl sichtbar'
+                          : 'Standardmäßig ausgeblendet'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleToggleHomeFilterSearch}
+                    aria-pressed={showHomeFilterSearch}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                      !showHomeFilterSearch
+                        ? 'bg-amber-400/15 border-amber-400/50 text-amber-300 hover:bg-amber-400/25'
+                        : 'bg-[#0B0E14] border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                    }`}
+                  >
+                    {showHomeFilterSearch ? (
+                      <>
+                        <EyeOff className="w-3.5 h-3.5" />
+                        <span>Ausblenden</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Einblenden</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              {/* Frei sortierbare Startbildschirm-Reihen */}
+              {normalizedHomeOrder.map((rowKey, idx) => {
+                const meta = HOME_ROW_META[rowKey];
+                if (!meta) return null;
+                const Icon = meta.icon;
+                const isDragged = draggedKey === rowKey;
+                const isDragOver = dragOverKey === rowKey && draggedKey !== rowKey;
+                const isHidden = hiddenHomeSet.has(rowKey);
+                const disabledByDuckSettings =
+                  !duckAssistantEnabled &&
+                  (rowKey === 'ask_duck' || rowKey === 'recommendations');
+                return (
+                  <div
+                    key={rowKey}
+                    draggable
+                    onDragStart={() => setDraggedKey(rowKey)}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (dragOverKey !== rowKey) setDragOverKey(rowKey);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverKey === rowKey) setDragOverKey(null);
+                    }}
+                    onDrop={() => handleDropHomeRow(rowKey)}
+                    onDragEnd={() => {
+                      setDraggedKey(null);
+                      setDragOverKey(null);
+                    }}
+                    className={`p-3.5 rounded-xl bg-[#0B0E14] border flex items-center justify-between gap-3 transition-all cursor-grab active:cursor-grabbing ${
+                      isDragOver
+                        ? 'border-amber-400 bg-amber-400/5'
+                        : isDragged
+                          ? 'border-amber-400/50 opacity-60'
+                          : isHidden || disabledByDuckSettings
+                            ? 'border-slate-800/60 opacity-60 hover:opacity-90'
+                            : 'border-slate-800/80 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-[#121722] border border-slate-800 text-slate-300 font-mono text-xs font-semibold flex items-center justify-center shrink-0 tabular-nums">
+                        {idx + 1}
+                      </span>
+                      <GripVertical className="w-4 h-4 text-slate-500 shrink-0" />
+                      <Icon className="w-4 h-4 text-amber-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">{meta.label}</p>
+                        <p className="text-[11px] text-slate-400 truncate">
+                          {disabledByDuckSettings
+                            ? 'Über Enten-Assistent-Einstellungen ausgeschaltet'
+                            : isHidden
+                              ? 'Auf der Startseite ausgeblendet'
+                              : meta.description}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleHomeSectionVisibility(rowKey, meta.label)}
+                        aria-pressed={!isHidden}
+                        title={
+                          isHidden
+                            ? `${meta.label} auf Startseite einblenden`
+                            : `${meta.label} auf Startseite ausblenden`
+                        }
+                        aria-label={
+                          isHidden
+                            ? `${meta.label} auf Startseite einblenden`
+                            : `${meta.label} auf Startseite ausblenden`
+                        }
+                        className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                          isHidden
+                            ? 'bg-amber-400/15 border-amber-400/50 text-amber-300 hover:bg-amber-400/25'
+                            : 'bg-[#121722] border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                        }`}
+                      >
+                        {isHidden ? (
+                          <>
+                            <Eye className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Einblenden</span>
+                          </>
+                        ) : (
+                          <>
+                            <EyeOff className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Ausblenden</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveHomeRow(idx, -1)}
+                        disabled={idx === 0}
+                        title={`${meta.label} nach oben verschieben`}
+                        aria-label={`${meta.label} nach oben verschieben`}
+                        className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-35 disabled:pointer-events-none border border-slate-800 text-slate-300 hover:text-white transition-colors"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveHomeRow(idx, 1)}
+                        disabled={idx === normalizedHomeOrder.length - 1}
+                        title={`${meta.label} nach unten verschieben`}
+                        aria-label={`${meta.label} nach unten verschieben`}
+                        className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-35 disabled:pointer-events-none border border-slate-800 text-slate-300 hover:text-white transition-colors"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {prefsError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{prefsError}</span>
+              </div>
+            )}
+
+            {prefsNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{prefsNotice}</span>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt 4: Audio- & MP3-Player-Einstellung */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('audio')}
+          aria-expanded={openSections.audio}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <Headphones className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Audio
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5">
+                MP3- &amp; Musikwiedergabe:{' '}
+                {currentAudioMode === 'external' ? 'Externer Player' : 'Interner Player'}
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+              openSections.audio ? 'rotate-180 text-amber-400' : ''
+            }`}
+          />
+        </button>
+
+        {openSections.audio && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-4">
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Lege fest, ob MP3s und andere Musikdateien direkt im integrierten MarCente-Player
+              oder über einen externen Audio-Player (z. B. VLC, foobar2000, AIMP oder
+              System-Player) abgespielt werden sollen.
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                disabled={savingPrefs}
+                onClick={() => handleSelectAudioPlayerMode('internal')}
+                aria-pressed={currentAudioMode === 'internal'}
+                className={`p-4 rounded-xl border text-left transition-all flex items-start gap-3 ${
+                  currentAudioMode === 'internal'
+                    ? 'bg-amber-400/10 border-amber-400 ring-1 ring-amber-400/35'
+                    : 'bg-[#0B0E14] border-slate-800/80 hover:border-slate-700'
+                }`}
+              >
+                <span
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border ${
+                    currentAudioMode === 'internal'
+                      ? 'bg-amber-400 border-amber-300 text-slate-950'
+                      : 'bg-[#121722] border-slate-800 text-amber-400'
+                  }`}
+                >
+                  <PlayCircle className="w-4 h-4" />
+                </span>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">Interner Player</span>
+                    {currentAudioMode === 'internal' && (
+                      <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Spielt MP3s und Alben direkt in MarCente ab — inklusive Warteschlange und
+                    Wiedergabefortschritt auf dem NAS.
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                disabled={savingPrefs}
+                onClick={() => handleSelectAudioPlayerMode('external')}
+                aria-pressed={currentAudioMode === 'external'}
+                className={`p-4 rounded-xl border text-left transition-all flex items-start gap-3 ${
+                  currentAudioMode === 'external'
+                    ? 'bg-amber-400/10 border-amber-400 ring-1 ring-amber-400/35'
+                    : 'bg-[#0B0E14] border-slate-800/80 hover:border-slate-700'
+                }`}
+              >
+                <span
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 border ${
+                    currentAudioMode === 'external'
+                      ? 'bg-amber-400 border-amber-300 text-slate-950'
+                      : 'bg-[#121722] border-slate-800 text-amber-400'
+                  }`}
+                >
+                  <ExternalLink className="w-4 h-4" />
+                </span>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">Externer Player</span>
+                    {currentAudioMode === 'external' && (
+                      <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Öffnet MP3-Dateien per M3U-Übergabe und NAS-Direktpfad in deinem installierten
+                    externen Musik-Player.
+                  </p>
+                </div>
+              </button>
+            </div>
+
+            {prefsError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{prefsError}</span>
+              </div>
+            )}
+
+            {prefsNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{prefsNotice}</span>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt 4: Google Drive Profil-Backup */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('driveBackup')}
+          aria-expanded={openSections.driveBackup}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <Cloud className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Google Drive Profil-Backup
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5">
+                {googleAccessToken
+                  ? `Verbunden mit ${googleUser?.email || googleUser?.displayName || 'Google'} · Manuell sichern`
+                  : 'Profilinformationen manuell als JSON auf Google Drive sichern'}
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+              openSections.driveBackup ? 'rotate-180 text-amber-400' : ''
+            }`}
+          />
+        </button>
+
+        {openSections.driveBackup && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Sichere deine Profilinformationen (Benutzername, Anzeigename, Rolle, Profilbild,
+              Design- &amp; Startbildschirm-Reihenfolge sowie Watchlist- und Favoriten-Übersicht)
+              jederzeit manuell als{' '}
+              <code className="font-mono text-amber-300">
+                {getProfileBackupFileName(user.username)}
+              </code>{' '}
+              auf deinem Google Drive. Passwörter werden niemals exportiert.
+            </p>
+
+            {!googleAccessToken ? (
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1 min-w-0">
+                  <p className="text-xs font-semibold text-white">
+                    {googleUser
+                      ? `Google-Konto (${googleUser.email || googleUser.displayName}) erneut autorisieren`
+                      : 'Mit Google Drive verbinden'}
+                  </p>
+                  <p className="text-[11px] text-slate-400">
+                    {googleUser
+                      ? 'Aus Sicherheitsgründen wird das Drive-Token nur im Arbeitsspeicher gehalten. Bitte kurz neu anmelden.'
+                      : 'Es wird ausschließlich Zugriff auf Dateien erteilt, die MarCente selbst auf Google Drive erstellt.'}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleGoogleConnect}
+                  disabled={driveAuthBusy}
+                  className="px-4 py-2.5 rounded-lg bg-white hover:bg-slate-100 disabled:opacity-60 border border-slate-300 text-slate-900 text-xs font-semibold flex items-center gap-2.5 shadow-sm transition-colors whitespace-nowrap shrink-0"
+                >
+                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="#4285F4"
+                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                    />
+                    <path
+                      fill="#34A853"
+                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                    />
+                    <path
+                      fill="#FBBC05"
+                      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                    />
+                    <path
+                      fill="#EA4335"
+                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                    />
+                  </svg>
+                  <span>
+                    {driveAuthBusy ? 'Verbinde mit Google...' : 'Sign in with Google'}
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {googleUser?.photoURL ? (
+                      <img
+                        src={googleUser.photoURL}
+                        alt={googleUser.displayName || 'Google Konto'}
+                        referrerPolicy="no-referrer"
+                        className="w-9 h-9 rounded-full object-cover border border-slate-700 shrink-0"
+                      />
+                    ) : (
+                      <span className="w-9 h-9 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 flex items-center justify-center shrink-0">
+                        <Cloud className="w-4 h-4" />
+                      </span>
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-white truncate">
+                        {googleUser?.displayName || 'Google-Konto verbunden'}
+                      </p>
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {googleUser?.email || 'Drive-Dateizugriff aktiv'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void refreshDriveFileStatus(googleAccessToken)}
+                      disabled={driveChecking || driveSaving}
+                      title="Google-Drive-Status aktualisieren"
+                      className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${driveChecking ? 'animate-spin text-amber-400' : ''}`}
+                      />
+                      <span>Prüfen</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleGoogleDisconnect}
+                      disabled={driveAuthBusy || driveSaving}
+                      className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Trennen</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-1 min-w-0">
+                    <p className="text-xs font-semibold text-white">
+                      {driveChecking
+                        ? 'Suche vorhandene Profil-Sicherung auf Google Drive...'
+                        : driveExistingFile
+                          ? `Vorhandene Sicherung: ${driveExistingFile.name}`
+                          : 'Noch keine Profil-Sicherung auf Google Drive vorhanden'}
+                    </p>
+                    <p className="text-[11px] text-slate-400 tabular-nums">
+                      {driveExistingFile?.modifiedTime
+                        ? `Zuletzt gesichert am ${new Date(
+                            driveExistingFile.modifiedTime
+                          ).toLocaleString('de-DE')}`
+                        : `Ziel-Dateiname: ${getProfileBackupFileName(user.username)}`}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleManualDriveBackup()}
+                    disabled={driveSaving || driveChecking}
+                    className="px-4 py-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <CloudUpload className="w-4 h-4" />
+                    <span>
+                      {driveSaving
+                        ? 'Speichere auf Google Drive...'
+                        : 'Profilinformationen auf Google Drive speichern'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {driveError && (
+              <div
+                role="alert"
+                className="p-3.5 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2.5"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{driveError}</span>
+              </div>
+            )}
+
+            {driveNotice && (
+              <div
+                role="status"
+                className="p-3.5 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  <span>{driveNotice}</span>
+                </div>
+                {driveLastSavedFile?.webViewLink && (
+                  <a
+                    href={driveLastSavedFile.webViewLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 rounded-lg bg-emerald-900/50 hover:bg-emerald-900/80 border border-emerald-700/70 text-xs font-medium text-emerald-100 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <span>In Google Drive öffnen</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Einziger gebündelter NAS-Punkt: NAS-Einstellungen mit auf- & zuklappbaren Unterpunkten */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('nasSettings')}
+          aria-expanded={openSections.nasSettings}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <Server className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                NAS-Einstellungen
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
+                {storage ? `${formatStorageBytes(storage.freeBytes)} frei` : 'Speicherbelegung'} ·{' '}
+                {syncMode === 'manual'
+                  ? 'Scan: Manuell'
+                  : syncMode === 'every_start'
+                    ? 'Scan: Bei jedem Start'
+                    : 'Scan: 1. Start/Tag'}{' '}
+                · {NAS_PROTOCOL_OPTIONS.find((p) => p.id === nasConn.protocol)?.shortLabel ?? 'SMB'} · Sicherheit
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+              openSections.nasSettings ? 'rotate-180 text-amber-400' : ''
+            }`}
+          />
+        </button>
+
+        {openSections.nasSettings && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80">
+            <div className="divide-y divide-slate-800/80 rounded-xl border border-slate-800/80 bg-[#0B0E14] overflow-hidden">
+              {/* NAS-Unterpunkt 1: NAS-Speicherbelegung */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => toggleNasSub('storage')}
+                  aria-expanded={nasSubOpen.storage}
+                  className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-800/30 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-8 h-8 rounded-lg bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                      <HardDrive className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-semibold text-white truncate">
+                        NAS-Speicherbelegung
+                      </h4>
+                      <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
+                        {storage
+                          ? `${formatStorageBytes(storage.freeBytes)} frei · ${formatStorageBytes(
+                              storage.usedBytes
+                            )} / ${formatStorageBytes(storage.totalBytes)} belegt`
+                          : 'Freier vs. belegter Speicher & Mediathek-Index'}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                      nasSubOpen.storage ? 'rotate-180 text-amber-400' : ''
+                    }`}
+                  />
+                </button>
+
+                {nasSubOpen.storage && (
+                  <div className="border-t border-slate-800/80">
+                    <div className="px-4 py-3 bg-[#0F141E] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-400 truncate tabular-nums">
+                <span className="font-mono text-slate-300">
+                  {storage?.mountPath ?? '/mnt/nas/.marcente'}
+                </span>
+                {storage?.measuredAt && (
+                  <>
+                    <span className="mx-1.5 text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <span>
+                      Stand {new Date(storage.measuredAt).toLocaleTimeString('de-DE')}
+                    </span>
+                  </>
+                )}
+              </p>
+
+              <button
+                type="button"
+                onClick={onRefreshStorage}
+                disabled={storageLoading}
+                className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-amber-400 ${storageLoading ? 'animate-spin' : ''}`}
+                />
+                <span>{storageLoading ? 'Messe...' : 'Aktualisieren'}</span>
+              </button>
+            </div>
+
+            {storage ? (
+              <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-800/80">
+                {/* Links: Physischer NAS-Speicher (Frei vs. Belegt) */}
+                <div className="lg:col-span-7 p-6 space-y-4">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <div>
+                      <p className="text-xs text-slate-400">Physisches NAS-Volume</p>
+                      <p className="font-display text-xl sm:text-2xl font-bold text-white tabular-nums mt-0.5">
+                        {formatStorageBytes(storage.freeBytes)}{' '}
+                        <span className="text-sm font-normal text-emerald-400">
+                          frei ({storage.freePercent.toFixed(1).replace('.', ',')} %)
+                        </span>
+                      </p>
+                    </div>
+                    <p className="text-xs font-mono text-slate-300 tabular-nums">
+                      {formatStorageBytes(storage.usedBytes)} /{' '}
+                      {formatStorageBytes(storage.totalBytes)} belegt
+                    </p>
+                  </div>
+
+                  {/* Dual-Track Balken: Belegter vs. Freier Speicher */}
+                  <div
+                    className="h-3 w-full rounded-full bg-[#0B0E14] border border-slate-800/90 overflow-hidden flex"
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={storage.usedPercent}
+                    aria-label="NAS Speicherbelegung"
+                  >
+                    <div
+                      className="h-full bg-amber-400 transition-all duration-300"
+                      style={{
+                        width:
+                          storage.usedBytes > 0
+                            ? `${Math.max(1.5, Math.min(100, storage.usedPercent))}%`
+                            : '0%',
+                      }}
+                    />
+                    <div className="h-full flex-1 bg-emerald-500/20" />
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-4 pt-1 text-xs">
+                    <div>
+                      <p className="text-slate-400 flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-sm bg-amber-400 shrink-0" />
+                        <span>Belegter Speicher</span>
+                      </p>
+                      <p className="font-mono text-sm font-semibold text-white tabular-nums mt-1">
+                        {formatStorageBytes(storage.usedBytes)}
+                      </p>
+                      <p className="text-[11px] font-mono text-slate-500 tabular-nums">
+                        {storage.usedPercent.toFixed(1).replace('.', ',')} % belegt
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-slate-400 flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-sm bg-emerald-400 shrink-0" />
+                        <span>Freier Speicher</span>
+                      </p>
+                      <p className="font-mono text-sm font-semibold text-emerald-300 tabular-nums mt-1">
+                        {formatStorageBytes(storage.freeBytes)}
+                      </p>
+                      <p className="text-[11px] font-mono text-slate-500 tabular-nums">
+                        {storage.freePercent.toFixed(1).replace('.', ',')} % verfügbar
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-slate-400">Gesamtkapazität</p>
+                      <p className="font-mono text-sm font-semibold text-slate-200 tabular-nums mt-1">
+                        {formatStorageBytes(storage.totalBytes)}
+                      </p>
+                      <p className="text-[11px] text-slate-500">NAS-Dateisystem</p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Rechts: Aufschlüsselung nach NAS-Medienkatalog & Vault */}
+                <div className="lg:col-span-5 p-6 bg-[#0F141E] space-y-4">
+                  {(() => {
+                    const catalogTotal = Math.max(
+                      1,
+                      storage.moviesBytes + storage.seriesBytes + storage.vaultBytes
+                    );
+                    const moviePct = (storage.moviesBytes / catalogTotal) * 100;
+                    const seriesPct = (storage.seriesBytes / catalogTotal) * 100;
+                    const vaultPct = (storage.vaultBytes / catalogTotal) * 100;
+
+                    return (
+                      <>
+                        <div className="flex items-baseline justify-between gap-2">
+                          <p className="text-xs font-semibold text-white">
+                            Mediathek-Index &amp; Vault
+                          </p>
+                          <span className="text-xs font-mono text-amber-300 tabular-nums">
+                            {formatStorageBytes(
+                              storage.moviesBytes + storage.seriesBytes + storage.vaultBytes
+                            )}{' '}
+                            indiziert
+                          </span>
+                        </div>
+
+                        <div className="h-2.5 w-full rounded-full bg-[#0B0E14] border border-slate-800/90 overflow-hidden flex">
+                          <div
+                            className="h-full bg-amber-400"
+                            style={{ width: `${moviePct}%` }}
+                            title={`Filme: ${formatStorageBytes(storage.moviesBytes)}`}
+                          />
+                          <div
+                            className="h-full bg-sky-400"
+                            style={{ width: `${seriesPct}%` }}
+                            title={`Serien: ${formatStorageBytes(storage.seriesBytes)}`}
+                          />
+                          <div
+                            className="h-full bg-emerald-400"
+                            style={{ width: `${Math.max(1, vaultPct)}%` }}
+                            title={`NAS-Vault: ${formatStorageBytes(storage.vaultBytes)}`}
+                          />
+                        </div>
+
+                        <div className="divide-y divide-slate-800/70 text-xs">
+                          <div className="py-2 flex items-center justify-between gap-3">
+                            <span className="text-slate-300 flex items-center gap-2 min-w-0 truncate">
+                              <span className="w-2 h-2 rounded-sm bg-amber-400 shrink-0" />
+                              <span className="truncate">
+                                Filme ({storage.moviesCount} Titel)
+                              </span>
+                            </span>
+                            <span className="font-mono text-white tabular-nums shrink-0">
+                              {formatStorageBytes(storage.moviesBytes)}
+                            </span>
+                          </div>
+
+                          <div className="py-2 flex items-center justify-between gap-3">
+                            <span className="text-slate-300 flex items-center gap-2 min-w-0 truncate">
+                              <span className="w-2 h-2 rounded-sm bg-sky-400 shrink-0" />
+                              <span className="truncate">
+                                Serien ({storage.seriesCount} · {storage.episodesCount} Folgen)
+                              </span>
+                            </span>
+                            <span className="font-mono text-white tabular-nums shrink-0">
+                              {formatStorageBytes(storage.seriesBytes)}
+                            </span>
+                          </div>
+
+                          <div className="pt-2 flex items-center justify-between gap-3">
+                            <span className="text-slate-300 flex items-center gap-2 min-w-0 truncate">
+                              <span className="w-2 h-2 rounded-sm bg-emerald-400 shrink-0" />
+                              <span className="truncate">NAS-Vault (JSON &amp; WAL)</span>
+                            </span>
+                            <span className="font-mono text-emerald-300 tabular-nums shrink-0">
+                              {formatStorageBytes(storage.vaultBytes)}
+                            </span>
+                          </div>
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+              </div>
+            ) : (
+              <div className="p-6 text-xs text-slate-400">
+                Speicherdaten des NAS werden geladen...
+              </div>
+            )}
+                  </div>
+                )}
+              </div>
+
+              {/* NAS-Unterpunkt 2: Synchronisation & Scan */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => toggleNasSub('scan')}
+                  aria-expanded={nasSubOpen.scan}
+                  className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-800/30 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-8 h-8 rounded-lg bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                      <RefreshCw className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-semibold text-white truncate">
+                        Synchronisation &amp; Scan
+                      </h4>
+                      <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
+                        {syncMode === 'manual'
+                          ? 'Modus: Manuell'
+                          : syncMode === 'every_start'
+                            ? 'Modus: Bei jedem App-Start'
+                            : 'Modus: Erster Start des Tages'}
+                        {lastScanTs && ` · Letzter Scan ${new Date(lastScanTs).toLocaleTimeString('de-DE')}`}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                      nasSubOpen.scan ? 'rotate-180 text-amber-400' : ''
+                    }`}
+                  />
+                </button>
+
+                {nasSubOpen.scan && (
+                  <div className="px-4 pb-5 pt-4 border-t border-slate-800/80 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <p className="text-xs text-slate-400">
+                        Lege fest, wann MarCente neue Filme und Serienfolgen automatisch auf deinem NAS einliest.
+                      </p>
+                      {lastScanTs && (
+                        <span className="text-xs font-mono text-slate-300 tabular-nums">
+                          Letzter Scan: {new Date(lastScanTs).toLocaleString('de-DE')}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {(
+                  [
+                    {
+                      id: 'manual',
+                      label: 'Manuelles Scannen',
+                      desc: 'Nur bei Klick auf „NAS jetzt scannen“',
+                    },
+                    {
+                      id: 'every_start',
+                      label: 'Bei jedem App-Start',
+                      desc: 'Scannt das NAS automatisch bei jedem Öffnen der App',
+                    },
+                    {
+                      id: 'daily_first',
+                      label: 'Erster Start des Tages',
+                      desc: 'Scannt automatisch einmal täglich beim ersten Öffnen',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = syncMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => void onUpdateSyncMode(opt.id)}
+                      aria-pressed={active}
+                      className={`text-left p-4 rounded-xl border transition-colors flex flex-col justify-between gap-2 ${
+                        active
+                          ? 'bg-amber-400/10 border-amber-400/70 text-white'
+                          : 'bg-[#0B0E14] border-slate-800 text-slate-300 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white">{opt.label}</span>
+                        {active && <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />}
+                      </div>
+                      <p className="text-xs text-slate-400 leading-relaxed">{opt.desc}</p>
+                    </button>
+                  );
+                })}
+              </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => void onRunNasScan()}
+                          disabled={scanningNas}
+                          className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${scanningNas ? 'animate-spin' : ''}`} />
+                          <span>{scanningNas ? 'Scanne NAS...' : 'NAS jetzt scannen'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+              {/* NAS-Unterpunkt 3: Anmeldung (gängigste NAS-Anmeldewege & Zugangsdaten) */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => toggleNasSub('auth')}
+                  aria-expanded={nasSubOpen.auth}
+                  className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-800/30 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-8 h-8 rounded-lg bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                      <KeyRound className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-semibold text-white truncate">Anmeldung</h4>
+                      <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
+                        {nasConnLoading
+                          ? 'Lade NAS-Anmeldedaten...'
+                          : nasConn.host
+                            ? `${
+                                NAS_PROTOCOL_OPTIONS.find((p) => p.id === nasConn.protocol)?.label ??
+                                nasConn.protocol.toUpperCase()
+                              } · ${nasConn.host}${nasConn.port ? `:${nasConn.port}` : ''}${
+                                nasConn.hasSecret ? ' · Zugangsdaten hinterlegt' : ''
+                              }`
+                            : `Unterstützte NAS-Anmeldewege (${visibleNasProtocolOptions
+                                .map((p) => p.shortLabel)
+                                .join(', ')})`}
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                      nasSubOpen.auth ? 'rotate-180 text-amber-400' : ''
+                    }`}
+                  />
+                </button>
+
+                {nasSubOpen.auth && (
+                  <form
+                    onSubmit={(e) => void handleSaveNasConnection(e, false)}
+                    className="px-4 pb-5 pt-4 border-t border-slate-800/80 space-y-5"
+                  >
+                  {/* Auswahl des Anmeldewegs */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-medium text-slate-300 block">
+                        Anmeldeweg / NAS-Protokoll wählen
+                      </label>
+                      <span className="text-[11px] text-slate-400">
+                        {visibleNasProtocolOptions.length} von {NAS_PROTOCOL_OPTIONS.length}{' '}
+                        freigegeben
+                      </span>
+                    </div>
+
+                    {!allowedNasProtocols.includes(nasConn.protocol) && (
+                      <div
+                        role="status"
+                        className="p-2.5 rounded-lg bg-amber-400/10 border border-amber-400/40 text-xs text-amber-200 flex items-center gap-2"
+                      >
+                        <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>
+                          Dein bisher gewählter Anmeldeweg ({nasConn.protocol.toUpperCase()}) wurde
+                          vom Administrator deaktiviert. Bitte wähle einen der freigegebenen Wege.
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {visibleNasProtocolOptions.map((proto) => {
+                        const selected = nasConn.protocol === proto.id;
+                        return (
+                          <button
+                            key={proto.id}
+                            type="button"
+                            onClick={() => handleSelectNasProtocol(proto.id)}
+                            aria-pressed={selected}
+                            className={`text-left p-3 rounded-xl border transition-colors flex flex-col justify-between gap-1.5 ${
+                              selected
+                                ? 'bg-amber-400/10 border-amber-400/70 text-white'
+                                : 'bg-[#121722] border-slate-800 text-slate-300 hover:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-white">
+                                {proto.label}
+                              </span>
+                              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                                :{proto.defaultPort}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 leading-snug">
+                              {proto.description}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Zugangsdaten-Formular */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="nas-conn-host"
+                        className="text-xs font-medium text-slate-300 flex items-center gap-1.5"
+                      >
+                        <Globe className="w-3.5 h-3.5 text-amber-400" />
+                        <span>
+                          {nasConn.protocol === 'webdav' || nasConn.protocol === 'api_token'
+                            ? 'NAS-Server-URL / Host'
+                            : 'NAS Host / IP-Adresse'}
+                        </span>
+                      </label>
+                      <input
+                        id="nas-conn-host"
+                        type="text"
+                        value={nasConn.host}
+                        onChange={(e) => setNasConn({ ...nasConn, host: e.target.value })}
+                        placeholder={
+                          nasConn.protocol === 'webdav'
+                            ? 'https://nas.mein-netz.de'
+                            : nasConn.protocol === 'api_token'
+                              ? 'https://192.168.178.50'
+                              : '192.168.178.50 oder marcente-nas.local'
+                        }
+                        className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="nas-conn-port"
+                          className="text-xs font-medium text-slate-300 block"
+                        >
+                          Port
+                        </label>
+                        <input
+                          id="nas-conn-port"
+                          type="text"
+                          value={nasConn.port}
+                          onChange={(e) => setNasConn({ ...nasConn, port: e.target.value })}
+                          placeholder="445"
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400 tabular-nums"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="nas-conn-path"
+                          className="text-xs font-medium text-slate-300 block"
+                        >
+                          {nasConn.protocol === 'smb'
+                            ? 'Freigabe (Share)'
+                            : nasConn.protocol === 'nfs'
+                              ? 'Export-Pfad'
+                              : 'Medien-Pfad'}
+                        </label>
+                        <input
+                          id="nas-conn-path"
+                          type="text"
+                          value={nasConn.shareOrPath}
+                          onChange={(e) => setNasConn({ ...nasConn, shareOrPath: e.target.value })}
+                          placeholder="/Medien"
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Protokoll-spezifische Felder */}
+                    {nasConn.protocol === 'smb' && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="nas-conn-domain"
+                          className="text-xs font-medium text-slate-300 block"
+                        >
+                          Arbeitsgruppe / Domäne
+                        </label>
+                        <input
+                          id="nas-conn-domain"
+                          type="text"
+                          value={nasConn.domainOrWorkgroup ?? 'WORKGROUP'}
+                          onChange={(e) =>
+                            setNasConn({ ...nasConn, domainOrWorkgroup: e.target.value })
+                          }
+                          placeholder="WORKGROUP"
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                        />
+                      </div>
+                    )}
+
+                    {nasConn.protocol === 'nfs' && (
+                      <>
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="nas-nfs-version"
+                            className="text-xs font-medium text-slate-300 block"
+                          >
+                            NFS-Version
+                          </label>
+                          <select
+                            id="nas-nfs-version"
+                            value={nasConn.nfsVersion ?? 'NFSv4.1'}
+                            onChange={(e) =>
+                              setNasConn({
+                                ...nasConn,
+                                nfsVersion: e.target.value as NasConnectionConfig['nfsVersion'],
+                              })
+                            }
+                            className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white focus:outline-none focus:border-amber-400"
+                          >
+                            <option value="NFSv4.1">NFSv4.1 (Empfohlen)</option>
+                            <option value="NFSv4">NFSv4</option>
+                            <option value="NFSv3">NFSv3</option>
+                          </select>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="nas-nfs-auth"
+                            className="text-xs font-medium text-slate-300 block"
+                          >
+                            NFS-Authentifizierung
+                          </label>
+                          <select
+                            id="nas-nfs-auth"
+                            value={nasConn.nfsAuthMode ?? 'AUTH_SYS'}
+                            onChange={(e) =>
+                              setNasConn({
+                                ...nasConn,
+                                nfsAuthMode: e.target.value as NasConnectionConfig['nfsAuthMode'],
+                              })
+                            }
+                            className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white focus:outline-none focus:border-amber-400"
+                          >
+                            <option value="AUTH_SYS">AUTH_SYS (UID/GID im LAN)</option>
+                            <option value="Kerberos (krb5p)">Kerberos (krb5p verschlüsselt)</option>
+                          </select>
+                        </div>
+                      </>
+                    )}
+
+                    {nasConn.protocol === 'webdav' && (
+                      <div className="space-y-1.5">
+                        <span className="text-xs font-medium text-slate-300 block">
+                          Transportverschlüsselung
+                        </span>
+                        <label className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-slate-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={nasConn.useTls ?? true}
+                            onChange={(e) => setNasConn({ ...nasConn, useTls: e.target.checked })}
+                            className="accent-amber-400 rounded"
+                          />
+                          <span>HTTPS / TLS-Zertifikat für WebDAV erzwingen</span>
+                        </label>
+                      </div>
+                    )}
+
+                    {nasConn.protocol === 'sftp' && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="nas-sftp-mode"
+                          className="text-xs font-medium text-slate-300 block"
+                        >
+                          SFTP-Anmeldeart
+                        </label>
+                        <select
+                          id="nas-sftp-mode"
+                          value={nasConn.sftpAuthMode ?? 'password'}
+                          onChange={(e) =>
+                            setNasConn({
+                              ...nasConn,
+                              sftpAuthMode: e.target.value as NasConnectionConfig['sftpAuthMode'],
+                            })
+                          }
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white focus:outline-none focus:border-amber-400"
+                        >
+                          <option value="password">Benutzername &amp; Passwort</option>
+                          <option value="ssh_key">SSH-Schlüssel (Ed25519 / RSA)</option>
+                        </select>
+                      </div>
+                    )}
+
+                    {nasConn.protocol === 'ftps' && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="nas-ftps-mode"
+                          className="text-xs font-medium text-slate-300 block"
+                        >
+                          FTPS-Verschlüsselung
+                        </label>
+                        <select
+                          id="nas-ftps-mode"
+                          value={nasConn.ftpsTlsMode ?? 'explicit'}
+                          onChange={(e) =>
+                            setNasConn({
+                              ...nasConn,
+                              ftpsTlsMode: e.target.value as NasConnectionConfig['ftpsTlsMode'],
+                            })
+                          }
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white focus:outline-none focus:border-amber-400"
+                        >
+                          <option value="explicit">Explizites TLS (FTPES · Port 21)</option>
+                          <option value="implicit">Implizites TLS (FTPS · Port 990)</option>
+                        </select>
+                      </div>
+                    )}
+
+                    {nasConn.protocol === 'api_token' && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="nas-api-vendor"
+                          className="text-xs font-medium text-slate-300 block"
+                        >
+                          NAS-Betriebssystem
+                        </label>
+                        <select
+                          id="nas-api-vendor"
+                          value={nasConn.apiVendor ?? 'Synology DSM'}
+                          onChange={(e) =>
+                            setNasConn({
+                              ...nasConn,
+                              apiVendor: e.target.value as NasConnectionConfig['apiVendor'],
+                            })
+                          }
+                          className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white focus:outline-none focus:border-amber-400"
+                        >
+                          <option value="Synology DSM">Synology DSM</option>
+                          <option value="QNAP QTS">QNAP QTS / QuTS hero</option>
+                          <option value="TrueNAS Scale">TrueNAS Scale / Core</option>
+                          <option value="Unraid">Unraid OS</option>
+                          <option value="OpenMediaVault">OpenMediaVault</option>
+                        </select>
+                      </div>
+                    )}
+
+                    {/* Benutzername */}
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="nas-conn-user"
+                        className="text-xs font-medium text-slate-300 flex items-center gap-1.5"
+                      >
+                        <User className="w-3.5 h-3.5 text-amber-400" />
+                        <span>
+                          {nasConn.protocol === 'api_token'
+                            ? 'NAS-Benutzer / Client-ID'
+                            : nasConn.protocol === 'nfs' && nasConn.nfsAuthMode === 'AUTH_SYS'
+                              ? 'Benutzer / UID:GID (optional bei AUTH_SYS)'
+                              : 'NAS-Benutzername'}
+                        </span>
+                      </label>
+                      <input
+                        id="nas-conn-user"
+                        type="text"
+                        value={nasConn.username}
+                        onChange={(e) => setNasConn({ ...nasConn, username: e.target.value })}
+                        placeholder={
+                          nasConn.protocol === 'nfs' && nasConn.nfsAuthMode === 'AUTH_SYS'
+                            ? '1000:1000'
+                            : 'z. B. marcente_nas'
+                        }
+                        autoComplete="off"
+                        className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+
+                    {/* Passwort / API-Token / SSH-Key */}
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="nas-conn-secret"
+                        className="text-xs font-medium text-slate-300 flex items-center justify-between gap-2"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-amber-400" />
+                          <span>
+                            {nasConn.protocol === 'api_token'
+                              ? 'API-Token / App-Schlüssel'
+                              : nasConn.protocol === 'sftp' && nasConn.sftpAuthMode === 'ssh_key'
+                                ? 'SSH-Private-Key / Passphrase'
+                                : 'NAS-Passwort'}
+                          </span>
+                        </span>
+                        {nasConn.hasSecret && (
+                          <span className="text-[11px] text-emerald-400">
+                            Verschlüsselt gespeichert
+                          </span>
+                        )}
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="nas-conn-secret"
+                          type={showNasConnSecret ? 'text' : 'password'}
+                          value={nasConnSecret}
+                          onChange={(e) => setNasConnSecret(e.target.value)}
+                          placeholder={
+                            nasConn.hasSecret
+                              ? '•••••••••••• (leer lassen, um bestehendes zu behalten)'
+                              : 'Zugangspasswort oder Token eingeben'
+                          }
+                          autoComplete="new-password"
+                          className="w-full px-3.5 py-2.5 pr-10 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNasConnSecret((s) => !s)}
+                          aria-label={
+                            showNasConnSecret ? 'Passwort verbergen' : 'Passwort anzeigen'
+                          }
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        >
+                          {showNasConnSecret ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {nasConnError && (
+                    <div
+                      role="alert"
+                      className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-center gap-2"
+                    >
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>{nasConnError}</span>
+                    </div>
+                  )}
+
+                  {nasConnNotice && (
+                    <div
+                      role="status"
+                      className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-center gap-2"
+                    >
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>{nasConnNotice}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {nasConn.hasSecret && (
+                        <button
+                          type="button"
+                          onClick={(e) => void handleSaveNasConnection(e, true)}
+                          disabled={nasConnSaving}
+                          className="px-3 py-2 rounded-lg bg-[#121722] hover:bg-rose-950/50 border border-slate-800 hover:border-rose-700/60 text-xs font-medium text-slate-300 hover:text-rose-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Passwort löschen</span>
+                        </button>
+                      )}
+                      {nasConn.updatedAt && (
+                        <span className="text-[11px] text-slate-500 tabular-nums">
+                          Zuletzt gespeichert:{' '}
+                          {new Date(nasConn.updatedAt).toLocaleString('de-DE')}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 ml-auto">
+                      <button
+                        type="button"
+                        onClick={() => void handleTestNasConnection()}
+                        disabled={nasConnTesting || nasConnSaving}
+                        className="px-3.5 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 text-amber-400 ${
+                            nasConnTesting ? 'animate-spin' : ''
+                          }`}
+                        />
+                        <span>{nasConnTesting ? 'Prüfe...' : 'Verbindung prüfen'}</span>
+                      </button>
+
+                      <button
+                        type="submit"
+                        disabled={nasConnSaving}
+                        className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>
+                          {nasConnSaving ? 'Speichere...' : 'Anmeldedaten speichern'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                  </form>
+                )}
+              </div>
+
+              {/* NAS-Unterpunkt 4: NAS-Speicherung & Sicherheitshinweise */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => toggleNasSub('security')}
+                  aria-expanded={nasSubOpen.security}
+                  className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-800/30 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-8 h-8 rounded-lg bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                      <ShieldCheck className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-semibold text-white truncate">
+                        NAS-Speicherung &amp; Sicherheitshinweise
+                      </h4>
+                      <p className="text-xs text-slate-400 truncate mt-0.5">
+                        Zentrale Datenmigration bei Namensänderung &amp; gesalzener scrypt-Hash
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                      nasSubOpen.security ? 'rotate-180 text-amber-400' : ''
+                    }`}
+                  />
+                </button>
+
+                {nasSubOpen.security && (
+                  <div className="px-4 pb-5 pt-4 border-t border-slate-800/80 space-y-3 text-xs text-slate-300 leading-relaxed">
+                    <div className="flex items-start gap-3">
+                      <HardDrive className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+                      <p>
+                        <span className="font-medium text-white">Zentrale NAS-Migration:</span> Bei einer
+                        Änderung des Benutzernamens werden Watch-Verlauf, Serienkalender-Favoriten, Watchlist,
+                        Darstellungs-Präferenzen und Benachrichtigungen automatisch auf das neue Kürzel
+                        übertragen.
+                      </p>
+                    </div>
+                    <div className="flex items-start gap-3">
+                      <ShieldCheck className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+                      <p>
+                        <span className="font-medium text-white">Sichere NAS-Speicherung:</span> Das neue
+                        Passwort wird ausschließlich als gesalzener scrypt-Hash auf dem NAS gespeichert; deine
+                        aktive Anmeldung bleibt dabei mit dem neuen Token erhalten.
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt: Smart Home (Google Home & Amazon Alexa) */}
+      <SmartHomeSection
+        user={user}
+        token={token}
+        isOpen={openSections.smartHome}
+        onToggleOpen={() => toggleSection('smartHome')}
+        libraryItems={libraryItems}
+        liveRemoteState={smartHomeState}
+      />
+
+      {/* Bestätigungsdialog vor Überschreiben einer bestehenden Google-Drive-Sicherung */}
+      {pendingOverwrite && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="drive-overwrite-title"
+        >
+          <div className="w-full max-w-md bg-[#121722] border border-slate-700 rounded-2xl p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                <CloudUpload className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <h3
+                  id="drive-overwrite-title"
+                  className="font-display text-base font-semibold text-white"
+                >
+                  Bestehende Sicherung überschreiben?
+                </h3>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Auf deinem Google Drive existiert bereits die Datei{' '}
+                  <span className="font-mono text-slate-200">
+                    {pendingOverwrite.existingFile.name}
+                  </span>
+                  {pendingOverwrite.existingFile.modifiedTime
+                    ? ` (Stand: ${new Date(
+                        pendingOverwrite.existingFile.modifiedTime
+                      ).toLocaleString('de-DE')})`
+                    : ''}
+                  . Möchtest du sie mit deinen aktuellen Profilinformationen überschreiben?
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingOverwrite(null)}
+                disabled={driveSaving}
+                className="px-4 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmOverwriteDriveBackup()}
+                disabled={driveSaving}
+                className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                {driveSaving ? 'Überschreibe...' : 'Jetzt überschreiben'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
