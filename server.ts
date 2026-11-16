@@ -10873,6 +10873,26 @@ app.post(
   }
 );
 
+const ANDROID_ICON_FILES: Record<string, string> = {
+  mdpi: path.resolve(process.cwd(), 'app/src/main/res/mipmap-mdpi/ic_launcher.png'),
+  hdpi: path.resolve(process.cwd(), 'app/src/main/res/mipmap-hdpi/ic_launcher.png'),
+  xhdpi: path.resolve(process.cwd(), 'app/src/main/res/mipmap-xhdpi/ic_launcher.png'),
+  xxhdpi: path.resolve(process.cwd(), 'app/src/main/res/mipmap-xxhdpi/ic_launcher.png'),
+  xxxhdpi: path.resolve(process.cwd(), 'app/src/main/res/mipmap-xxxhdpi/ic_launcher.png'),
+  master: path.resolve(process.cwd(), 'app/src/main/ic_launcher-playstore.png'),
+};
+
+app.get('/api/nas/system/android-icons/:variant', (req: Request, res: Response) => {
+  const variant = String(req.params.variant || '').toLowerCase();
+  const targetPath = ANDROID_ICON_FILES[variant];
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    res.status(404).json({ error: 'App-Icon nicht gefunden.' });
+    return;
+  }
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.sendFile(targetPath);
+});
+
 async function startServer() {
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {

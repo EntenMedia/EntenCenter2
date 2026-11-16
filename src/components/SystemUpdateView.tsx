@@ -14,6 +14,7 @@ import {
   Search,
   Settings2,
   SkipForward,
+  Smartphone,
   Trash2,
 } from 'lucide-react';
 import {
@@ -629,6 +630,96 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
             </div>
           </form>
         )}
+      </div>
+
+      {/* Eingebaute Android App-Icons Vorschau */}
+      <div className="p-5 bg-[#121722] border border-slate-800/80 rounded-xl space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Smartphone className="w-4 h-4 text-amber-400 shrink-0" />
+            <div>
+              <h3 className="font-display text-sm font-semibold text-white">
+                Eingebaute Android App-Icons
+              </h3>
+              <p className="text-[11px] text-slate-400 font-mono">
+                android:icon=&quot;@mipmap/ic_launcher&quot; · android:roundIcon=&quot;@mipmap/ic_launcher&quot;
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 text-[11px] text-slate-300 font-mono bg-[#0B0E14] border border-slate-800 px-2.5 py-1 rounded-lg">
+            <span
+              className="w-3 h-3 rounded-sm border border-slate-600 inline-block"
+              style={{ backgroundColor: '#030818' }}
+            />
+            <span>Hintergrund #030818</span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {/* Launcher-Vorschau: Standard & Rund */}
+          <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex items-center justify-around gap-4">
+            <div className="flex flex-col items-center gap-2">
+              <div className="w-20 h-20 rounded-2xl overflow-hidden border border-slate-700/80 bg-[#030818] shadow-lg">
+                <img
+                  src="/api/nas/system/android-icons/xxxhdpi"
+                  alt="EntenCenter Android Launcher Icon (Standard)"
+                  loading="lazy"
+                  decoding="async"
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <span className="text-[11px] text-slate-400">Launcher (Standard)</span>
+            </div>
+            <div className="flex flex-col items-center gap-2">
+              <div className="w-20 h-20 rounded-full overflow-hidden border border-slate-700/80 bg-[#030818] shadow-lg">
+                <img
+                  src="/api/nas/system/android-icons/xxxhdpi"
+                  alt="EntenCenter Android Launcher Icon (Rund)"
+                  loading="lazy"
+                  decoding="async"
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <span className="text-[11px] text-slate-400">Launcher (Rund)</span>
+            </div>
+          </div>
+
+          {/* Alle Mipmap-Dichten */}
+          <div className="md:col-span-2 p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3">
+            <p className="text-xs font-medium text-slate-300">
+              Installierte Auflösungen in <span className="font-mono text-amber-300">app/src/main/res</span>
+            </p>
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-3 items-end">
+              {(
+                [
+                  { id: 'mdpi', label: 'mdpi', size: '48×48', cls: 'w-8 h-8' },
+                  { id: 'hdpi', label: 'hdpi', size: '72×72', cls: 'w-10 h-10' },
+                  { id: 'xhdpi', label: 'xhdpi', size: '96×96', cls: 'w-12 h-12' },
+                  { id: 'xxhdpi', label: 'xxhdpi', size: '144×144', cls: 'w-14 h-14' },
+                  { id: 'xxxhdpi', label: 'xxxhdpi', size: '192×192', cls: 'w-16 h-16' },
+                  { id: 'master', label: 'Play Store', size: '1024×1024', cls: 'w-16 h-16' },
+                ] as const
+              ).map((icon) => (
+                <div
+                  key={icon.id}
+                  className="flex flex-col items-center gap-1.5 text-center p-2 rounded-lg bg-[#121722]/70 border border-slate-800/70"
+                >
+                  <img
+                    src={`/api/nas/system/android-icons/${icon.id}`}
+                    alt={`EntenCenter Icon ${icon.label} (${icon.size})`}
+                    loading="lazy"
+                    decoding="async"
+                    className={`${icon.cls} rounded-lg object-cover border border-slate-700/70`}
+                  />
+                  <span className="text-[11px] font-medium text-slate-200">{icon.label}</span>
+                  <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                    {icon.size}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* Über das EntenCenter Infokarte */}
