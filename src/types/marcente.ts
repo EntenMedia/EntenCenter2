@@ -454,6 +454,16 @@ export type HomeToggleKey = HomeRowKey;
 
 export type AudioPlayerMode = 'internal' | 'external';
 
+export type CalendarNotificationMode =
+  | 'favorites_all'
+  | 'favorites_new_series'
+  | 'favorites_new_episodes'
+  | 'all'
+  | 'all_new_series'
+  | 'all_new_episodes';
+
+export type FilmNotificationMode = 'favorites' | 'all';
+
 export interface UserPreferences {
   theme: ThemePresetId;
   customTheme?: CustomThemeSettings;
@@ -466,6 +476,8 @@ export interface UserPreferences {
   playerControlsTimeoutSec?: number;
   playerSeekBackwardSec?: number;
   playerSeekForwardSec?: number;
+  calendarNotificationMode?: CalendarNotificationMode;
+  filmNotificationMode?: FilmNotificationMode;
 }
 
 export const DEFAULT_HOME_ROW_ORDER: HomeRowKey[] = [
@@ -496,6 +508,8 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerControlsTimeoutSec: 3,
   playerSeekBackwardSec: 30,
   playerSeekForwardSec: 30,
+  calendarNotificationMode: 'favorites_all',
+  filmNotificationMode: 'favorites',
 };
 
 export interface NasStorageStats {
@@ -728,4 +742,45 @@ export interface UserDataVaultPreview {
   sampleCiphertextPrefix: string;
   summary: EncryptedCloudVaultSummary;
 }
+
+export interface AppUpdateConfig {
+  repository: string;
+  branch: string;
+  hasGithubToken: boolean;
+  installedVersion: string;
+  installedCommitSha: string | null;
+  installedAt: string | null;
+  lastCheckedAt: string | null;
+  skippedVersionOrSha: string | null;
+}
+
+export interface GithubUpdateCandidate {
+  updateAvailable: boolean;
+  sourceType: 'release' | 'commit';
+  repository: string;
+  branch: string;
+  currentVersion: string;
+  currentCommitSha: string | null;
+  latestVersion: string;
+  latestTag: string | null;
+  latestCommitSha: string | null;
+  releaseName: string;
+  changelog: string;
+  publishedAt: string | null;
+  htmlUrl: string;
+  downloadUrl: string | null;
+  checkedAt: string;
+  skipped: boolean;
+}
+
+export interface AppUpdateInstallResult {
+  ok: boolean;
+  installedVersion: string;
+  installedCommitSha: string | null;
+  installedAt: string;
+  updatedFilesCount: number;
+  dependenciesUpdated: boolean;
+  message: string;
+}
+
 

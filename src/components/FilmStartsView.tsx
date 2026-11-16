@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Bell,
   BellRing,
   Calendar,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clapperboard,
   ExternalLink,
   Film,
@@ -21,6 +24,7 @@ import {
 } from 'lucide-react';
 import {
   FilmGroundSource,
+  FilmNotificationMode,
   FilmReleaseChannel,
   FilmStartRelease,
   FskLevel,
@@ -36,11 +40,30 @@ interface FilmStartsViewProps {
   loading: boolean;
   refreshing: boolean;
   userFskLimit?: FskLevel;
+  notificationMode: FilmNotificationMode;
+  onUpdateNotificationMode: (mode: FilmNotificationMode) => Promise<void>;
   onRefreshFromInternet: () => Promise<void>;
   onToggleFavorite: (filmTitle: string, action: 'pin' | 'unpin' | 'mute') => Promise<void>;
   onSimulateReleaseNow: (filmId: string) => Promise<void>;
   onPlayNasMediaId: (mediaId: string) => void;
 }
+
+const FILM_NOTIFICATION_OPTIONS: Array<{
+  id: FilmNotificationMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: 'favorites',
+    label: 'Nur für Favoriten',
+    description: 'Benachrichtigungen nur für als Favorit markierte Filmstarts',
+  },
+  {
+    id: 'all',
+    label: 'Alle',
+    description: 'Benachrichtigungen für alle aktuellen Filmstarts in DE & AT',
+  },
+];
 
 type FilmTab = 'all' | 'de' | 'at' | 'nas' | 'favorites' | 'released';
 type ChannelFilter = 'Alle' | FilmReleaseChannel;
@@ -79,13 +102,18 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
   loading,
   refreshing,
   userFskLimit = 18,
+  notificationMode,
+  onUpdateNotificationMode,
   onRefreshFromInternet,
   onToggleFavorite,
   onSimulateReleaseNow,
   onPlayNasMediaId,
 }) => {
+  const [notifSettingsOpen, setNotifSettingsOpen] = useState(false);
+  const [savingNotifMode, setSavingNotifMode] = useState(false);
   const [tab, setTab] = useState<FilmTab>('all');
   const [channelFilter, setChannelFilter] = useState<ChannelFilter>('Alle');
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [selectedFilmId, setSelectedFilmId] = useState<string | null>(null);
@@ -129,6 +157,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
       if (tab === 'nas' && !rel.nasMatch.availableOnNas) return false;
       if (tab === 'favorites' && !rel.favorite.isFavorite) return false;
       if (tab === 'released' && !rel.isReleasedNow) return false;
+      if (onlyFavorites && !rel.favorite.isFavorite) return false;
 
       if (channelFilter !== 'Alle') {
         if (channelFilter === 'Kino' && rel.channel === 'Streaming') return false;
@@ -151,7 +180,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
       }
       return true;
     });
-  }, [releases, tab, channelFilter, searchQuery]);
+  }, [releases, tab, onlyFavorites, channelFilter, searchQuery]);
 
   const handleAction = async (id: string, fn: () => Promise<void>) => {
     setBusyId(id);
@@ -167,8 +196,125 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
     MARCENTE_ASSETS[rel.coverKey as keyof typeof MARCENTE_ASSETS] ??
     MARCENTE_ASSETS.posterDarkMatter;
 
+  const activeNotifOption =
+    FILM_NOTIFICATION_OPTIONS.find((opt) => opt.id === notificationMode) ??
+    FILM_NOTIFICATION_OPTIONS[0];
+
+  const handleSelectNotifMode = async (mode: FilmNotificationMode) => {
+    if (savingNotifMode || mode === notificationMode) return;
+    setSavingNotifMode(true);
+    try {
+      await onUpdateNotificationMode(mode);
+    } finally {
+      setSavingNotifMode(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
+      {/* Auf- und zuklappbare Benachrichtigungseinstellungen ganz oben */}
+      <div className="bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          aria-expanded={notifSettingsOpen}
+          onClick={() => setNotifSettingsOpen((prev) => !prev)}
+          className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-900/60 transition-colors"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-amber-400/15 border border-amber-400/35 flex items-center justify-center shrink-0">
+              <Bell className="w-4 h-4 text-amber-400" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-display text-sm font-semibold text-white">
+                  Benachrichtigungseinstellungen
+                </span>
+                <span className="px-2 py-0.5 rounded bg-amber-400/15 border border-amber-400/35 text-[11px] font-medium text-amber-300">
+                  {activeNotifOption.label}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 truncate mt-0.5">
+                Festlegen, für welche Filmstarts Benachrichtigungen erstellt werden
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs text-slate-400 shrink-0">
+            <span className="hidden sm:inline">
+              {notifSettingsOpen ? 'Zuklappen' : 'Aufklappen'}
+            </span>
+            {notifSettingsOpen ? (
+              <ChevronUp className="w-4 h-4 text-slate-300" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-slate-300" />
+            )}
+          </div>
+        </button>
+
+        {notifSettingsOpen && (
+          <div className="px-4 pb-4 pt-3 border-t border-slate-800/80 space-y-3 bg-[#0F141E]/60">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-slate-300 font-medium">
+                Benachrichtigungen erhalten für:
+              </p>
+              {savingNotifMode && (
+                <span className="text-[11px] text-amber-300 flex items-center gap-1.5">
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  <span>Speichere Auswahl...</span>
+                </span>
+              )}
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="Benachrichtigungseinstellungen für Filmstarts"
+              className="grid grid-cols-1 md:grid-cols-2 gap-2.5"
+            >
+              {FILM_NOTIFICATION_OPTIONS.map((option) => {
+                const isSelected = notificationMode === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    disabled={savingNotifMode}
+                    onClick={() => void handleSelectNotifMode(option.id)}
+                    className={`p-3 rounded-lg border text-left transition-colors flex items-start gap-2.5 disabled:opacity-70 ${
+                      isSelected
+                        ? 'bg-amber-400/15 border-amber-400/70 text-white'
+                        : 'bg-[#121722] border-slate-800/90 text-slate-300 hover:border-slate-700 hover:text-white'
+                    }`}
+                  >
+                    <span
+                      className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                        isSelected
+                          ? 'border-amber-400 bg-amber-400'
+                          : 'border-slate-600 bg-[#0B0E14]'
+                      }`}
+                    >
+                      {isSelected && <Check className="w-2.5 h-2.5 text-slate-950 stroke-[3]" />}
+                    </span>
+                    <span className="min-w-0">
+                      <span
+                        className={`block text-xs font-semibold ${
+                          isSelected ? 'text-amber-300' : 'text-white'
+                        }`}
+                      >
+                        {option.label}
+                      </span>
+                      <span className="block text-[11px] text-slate-400 mt-0.5">
+                        {option.description}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
       {userFskLimit < 18 && (
         <div
           role="status"
@@ -323,6 +469,25 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            aria-pressed={onlyFavorites}
+            onClick={() => setOnlyFavorites((prev) => !prev)}
+            className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+              onlyFavorites
+                ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
+                : 'bg-[#121722] border-slate-800/80 text-slate-300 hover:border-slate-700 hover:text-white'
+            }`}
+          >
+            <Star
+              className={`w-3.5 h-3.5 ${
+                onlyFavorites ? 'fill-amber-400 text-amber-400' : 'text-amber-400'
+              }`}
+            />
+            <span>Nur Favoriten</span>
+            <span className="tabular-nums opacity-80">({stats.favCount})</span>
+          </button>
+
           <div className="relative flex-1 sm:w-64">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input

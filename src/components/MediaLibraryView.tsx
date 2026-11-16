@@ -51,9 +51,11 @@ import {
   AskDuckMode,
   AskDuckResponse,
   AudioPlayerMode,
+  CalendarNotificationMode,
   CalendarRelease,
   DEFAULT_HOME_ROW_ORDER,
   DuckRecommendationData,
+  FilmNotificationMode,
   FilmStartRelease,
   FskLevel,
   HomeRowKey,
@@ -71,6 +73,8 @@ interface MediaLibraryViewProps {
   recommendationsLoading: boolean;
   calendarReleases: CalendarRelease[];
   filmStarts?: FilmStartRelease[];
+  calendarNotificationMode?: CalendarNotificationMode;
+  filmNotificationMode?: FilmNotificationMode;
   homeSectionOrder?: HomeRowKey[];
   hiddenHomeSections?: HomeToggleKey[];
   showHomeCategoryTabs?: boolean;
@@ -136,6 +140,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   recommendationsLoading,
   calendarReleases,
   filmStarts = [],
+  calendarNotificationMode = 'favorites_all',
+  filmNotificationMode = 'favorites',
   homeSectionOrder = DEFAULT_HOME_ROW_ORDER,
   hiddenHomeSections = [],
   showHomeCategoryTabs = false,
@@ -452,28 +458,56 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
   };
 
-  const duckRadarSeriesStarts = useMemo(
-    () =>
-      calendarReleases
-        .filter((rel) => (rel.fsk ?? 0) <= userFskLimit && (rel.isSeasonPremiere || !rel.isAvailableNow))
-        .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate)),
-    [calendarReleases, userFskLimit]
-  );
+  const seriesFavoritesOnly =
+    calendarNotificationMode === 'favorites_all' ||
+    calendarNotificationMode === 'favorites_new_series' ||
+    calendarNotificationMode === 'favorites_new_episodes';
+  const seriesOnlyNewSeries =
+    calendarNotificationMode === 'favorites_new_series' ||
+    calendarNotificationMode === 'all_new_series';
+  const seriesOnlyNewEpisodes =
+    calendarNotificationMode === 'favorites_new_episodes' ||
+    calendarNotificationMode === 'all_new_episodes';
+  const filmFavoritesOnly = filmNotificationMode === 'favorites';
 
-  const duckRadarNewEpisodes = useMemo(
-    () =>
-      calendarReleases
-        .filter((rel) => (rel.fsk ?? 0) <= userFskLimit && rel.isAvailableNow)
-        .sort((a, b) => b.releaseDate.localeCompare(a.releaseDate)),
-    [calendarReleases, userFskLimit]
-  );
+  const duckRadarSeriesStarts = useMemo(() => {
+    if (seriesOnlyNewEpisodes) return [];
+    return calendarReleases
+      .filter((rel) => {
+        if ((rel.fsk ?? 0) > userFskLimit) return false;
+        if (seriesFavoritesOnly && !rel.favorite.isFavorite) return false;
+        if (seriesOnlyNewSeries) {
+          return rel.seasonNumber === 1 && rel.episodeNumber === 1;
+        }
+        return rel.isSeasonPremiere || !rel.isAvailableNow;
+      })
+      .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate));
+  }, [calendarReleases, userFskLimit, seriesFavoritesOnly, seriesOnlyNewSeries, seriesOnlyNewEpisodes]);
+
+  const duckRadarNewEpisodes = useMemo(() => {
+    if (seriesOnlyNewSeries) return [];
+    return calendarReleases
+      .filter((rel) => {
+        if ((rel.fsk ?? 0) > userFskLimit) return false;
+        if (seriesFavoritesOnly && !rel.favorite.isFavorite) return false;
+        if (seriesOnlyNewEpisodes) {
+          return !(rel.seasonNumber === 1 && rel.episodeNumber === 1) && rel.isAvailableNow;
+        }
+        return rel.isAvailableNow;
+      })
+      .sort((a, b) => b.releaseDate.localeCompare(a.releaseDate));
+  }, [calendarReleases, userFskLimit, seriesFavoritesOnly, seriesOnlyNewSeries, seriesOnlyNewEpisodes]);
 
   const duckRadarFilmStarts = useMemo(
     () =>
       filmStarts
-        .filter((rel) => (rel.fsk ?? 0) <= userFskLimit)
+        .filter((rel) => {
+          if ((rel.fsk ?? 0) > userFskLimit) return false;
+          if (filmFavoritesOnly && !rel.favorite.isFavorite) return false;
+          return true;
+        })
         .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate)),
-    [filmStarts, userFskLimit]
+    [filmStarts, userFskLimit, filmFavoritesOnly]
   );
 
   const scrollDuckRadarToCard = (targetIndex: number) => {
@@ -2025,6 +2059,17 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   );
 
   const renderDuckRadarSection = () => {
+    const seriesNotifLabelMap: Record<CalendarNotificationMode, string> = {
+      favorites_all: 'Nur für Favoriten',
+      favorites_new_series: 'Nur für Favoriten neue Serien',
+      favorites_new_episodes: 'Nur für Favoriten neue Folgen',
+      all: 'Alle',
+      all_new_series: 'Alle nur neue Serien',
+      all_new_episodes: 'Alle nur neue Folgen',
+    };
+    const seriesNotifLabel = seriesNotifLabelMap[calendarNotificationMode];
+    const filmNotifLabel = filmFavoritesOnly ? 'Nur für Favoriten' : 'Alle';
+
     const radarCardTabs = [
       { idx: 0, label: 'Serienstarts', count: duckRadarSeriesStarts.length },
       { idx: 1, label: 'Neue Folgen', count: duckRadarNewEpisodes.length },
@@ -2043,9 +2088,17 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               <Sparkles className="w-3.5 h-3.5" />
               <span>Serienkalender &amp; Filmstarts im Überblick</span>
             </p>
-            <h2 className="font-display text-lg sm:text-xl font-bold text-white mt-0.5">
-              Enten-Radar
-            </h2>
+            <div className="flex flex-wrap items-center gap-2 mt-0.5">
+              <h2 className="font-display text-lg sm:text-xl font-bold text-white">
+                Enten-Radar
+              </h2>
+              <span className="px-2 py-0.5 rounded bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                Serien: <strong className="text-amber-300 font-medium">{seriesNotifLabel}</strong>
+              </span>
+              <span className="px-2 py-0.5 rounded bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                Filmstarts: <strong className="text-amber-300 font-medium">{filmNotifLabel}</strong>
+              </span>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -2129,7 +2182,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
               {duckRadarSeriesStarts.length === 0 ? (
                 <p className="text-xs text-slate-400 py-4">
-                  Aktuell keine Serienstarts im Serienkalender eingetragen.
+                  {seriesOnlyNewEpisodes
+                    ? `Ausgeblendet durch Benachrichtigungseinstellung („${seriesNotifLabel}“).`
+                    : seriesFavoritesOnly
+                      ? 'Aktuell keine favorisierten Serienstarts im Serienkalender.'
+                      : 'Aktuell keine Serienstarts im Serienkalender eingetragen.'}
                 </p>
               ) : (
                 <div className="space-y-2">
@@ -2217,7 +2274,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
               {duckRadarNewEpisodes.length === 0 ? (
                 <p className="text-xs text-slate-400 py-4">
-                  Aktuell keine neuen Folgen im Serienkalender verfügbar.
+                  {seriesOnlyNewSeries
+                    ? `Ausgeblendet durch Benachrichtigungseinstellung („${seriesNotifLabel}“).`
+                    : seriesFavoritesOnly
+                      ? 'Aktuell keine neuen Folgen deiner favorisierten Serien verfügbar.'
+                      : 'Aktuell keine neuen Folgen im Serienkalender verfügbar.'}
                 </p>
               ) : (
                 <div className="space-y-2">
@@ -2305,8 +2366,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
               {duckRadarFilmStarts.length === 0 ? (
                 <p className="text-xs text-slate-400 py-4">
-                  Aktuell noch keine Filmstarts geladen. Öffne Filmstarts, um aktuelle Kinostarts
-                  &amp; Streaming-Filme abzurufen.
+                  {filmFavoritesOnly && filmStarts.length > 0
+                    ? 'Aktuell keine favorisierten Filmstarts markiert. Markiere Titel unter Filmstarts als Favorit.'
+                    : 'Aktuell noch keine Filmstarts geladen. Öffne Filmstarts, um aktuelle Kinostarts & Streaming-Filme abzurufen.'}
                 </p>
               ) : (
                 <div className="space-y-2">

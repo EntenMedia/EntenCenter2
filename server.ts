@@ -2,10 +2,15 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, type GenerateContentResponse, ThinkingLevel, Type } from '@google/genai';
+
+const execFileAsync = promisify(execFile);
 
 const PORT = 3000;
 const NAS_DATA_DIR = path.resolve(process.cwd(), 'data', 'marcente-nas');
@@ -189,6 +194,25 @@ type HomeToggleKey = HomeRowKey;
 
 type AudioPlayerMode = 'internal' | 'external';
 
+type CalendarNotificationMode =
+  | 'favorites_all'
+  | 'favorites_new_series'
+  | 'favorites_new_episodes'
+  | 'all'
+  | 'all_new_series'
+  | 'all_new_episodes';
+
+const VALID_CALENDAR_NOTIFICATION_MODES = new Set<CalendarNotificationMode>([
+  'favorites_all',
+  'favorites_new_series',
+  'favorites_new_episodes',
+  'all',
+  'all_new_series',
+  'all_new_episodes',
+]);
+
+type FilmNotificationMode = 'favorites' | 'all';
+
 interface CustomThemePaletteRecord {
   background: string;
   sidebar: string;
@@ -216,6 +240,8 @@ interface UserPreferencesRecord {
   playerControlsTimeoutSec: number;
   playerSeekBackwardSec: number;
   playerSeekForwardSec: number;
+  calendarNotificationMode: CalendarNotificationMode;
+  filmNotificationMode: FilmNotificationMode;
 }
 
 const DEFAULT_DESIGN1_PALETTE: CustomThemePaletteRecord = {
@@ -382,6 +408,15 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
       ? Math.max(5, Math.min(3600, Math.round(rawForward)))
       : 30;
 
+  const calendarNotificationMode: CalendarNotificationMode =
+    input?.calendarNotificationMode &&
+    VALID_CALENDAR_NOTIFICATION_MODES.has(input.calendarNotificationMode)
+      ? input.calendarNotificationMode
+      : 'favorites_all';
+
+  const filmNotificationMode: FilmNotificationMode =
+    input?.filmNotificationMode === 'all' ? 'all' : 'favorites';
+
   return {
     theme,
     customTheme: sanitizeCustomTheme(input?.customTheme),
@@ -394,6 +429,8 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerControlsTimeoutSec,
     playerSeekBackwardSec,
     playerSeekForwardSec,
+    calendarNotificationMode,
+    filmNotificationMode,
   };
 }
 
@@ -2191,6 +2228,10 @@ function syncCalendarAndAlerts(username: string) {
     (rel) => normalizeFskLimit(rel.fsk, 12) <= userFskLimit
   );
 
+  const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const userPrefs = sanitizePreferences(prefsStore.users[username]);
+  const calNotifMode = userPrefs.calendarNotificationMode;
+
   const todayStr = '2026-11-12';
   const enrichedReleases = allowedReleases.map((rel) => {
     const nasEntry = watchedSeriesMap.get(rel.title.toLowerCase());
@@ -2208,8 +2249,32 @@ function syncCalendarAndAlerts(username: string) {
           : 'none';
 
     const isAvailableNow = rel.releaseDate <= todayStr;
+    const isNewSeries = rel.season === 1 && rel.episode === 1;
+    const isNewEpisode = !isNewSeries;
 
-    if (isFavorite && isAvailableNow) {
+    let shouldNotifyByRule = false;
+    switch (calNotifMode) {
+      case 'favorites_all':
+        shouldNotifyByRule = isFavorite;
+        break;
+      case 'favorites_new_series':
+        shouldNotifyByRule = isFavorite && isNewSeries;
+        break;
+      case 'favorites_new_episodes':
+        shouldNotifyByRule = isFavorite && isNewEpisode;
+        break;
+      case 'all':
+        shouldNotifyByRule = !isMuted;
+        break;
+      case 'all_new_series':
+        shouldNotifyByRule = !isMuted && isNewSeries;
+        break;
+      case 'all_new_episodes':
+        shouldNotifyByRule = !isMuted && isNewEpisode;
+        break;
+    }
+
+    if (shouldNotifyByRule && isAvailableNow) {
       const alertId = `${username}_${rel.title}_S${rel.season}E${rel.episode}`;
       const alreadyExists = notificationsStore.alerts.some((a) => a.id === alertId);
       if (!alreadyExists && !dismissedSet.has(alertId)) {
@@ -2217,7 +2282,9 @@ function syncCalendarAndAlerts(username: string) {
           id: alertId,
           username,
           seriesTitle: rel.title,
-          info: `Staffel ${rel.season}, Folge ${rel.episode} ("${rel.episodeTitle}") jetzt verfügbar`,
+          info: isNewSeries
+            ? `Neue Serie · Staffel ${rel.season}, Folge ${rel.episode} ("${rel.episodeTitle}") jetzt verfügbar`
+            : `Neue Folge · Staffel ${rel.season}, Folge ${rel.episode} ("${rel.episodeTitle}") jetzt verfügbar`,
           provider: rel.provider,
           releaseDate: rel.releaseDate,
           releaseId: rel.id,
@@ -3145,6 +3212,14 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.playerSeekForwardSec !== undefined
         ? body.playerSeekForwardSec
         : existing?.playerSeekForwardSec,
+    calendarNotificationMode:
+      body.calendarNotificationMode !== undefined
+        ? body.calendarNotificationMode
+        : existing?.calendarNotificationMode,
+    filmNotificationMode:
+      body.filmNotificationMode !== undefined
+        ? body.filmNotificationMode
+        : existing?.filmNotificationMode,
   });
   store.users[username] = merged;
   writeJsonAtomic('preferences.json', store);
@@ -3159,7 +3234,15 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
     playerControlsTimeoutSec: merged.playerControlsTimeoutSec,
     playerSeekBackwardSec: merged.playerSeekBackwardSec,
     playerSeekForwardSec: merged.playerSeekForwardSec,
+    calendarNotificationMode: merged.calendarNotificationMode,
+    filmNotificationMode: merged.filmNotificationMode,
   });
+  if (body.calendarNotificationMode !== undefined) {
+    syncCalendarAndAlerts(username);
+  }
+  if (body.filmNotificationMode !== undefined) {
+    syncFilmStartAlerts(username);
+  }
   res.json(merged);
 });
 
@@ -6063,6 +6146,10 @@ function syncFilmStartAlerts(username: string, fetchWarning: string | null = nul
   const todayStr = new Date().toISOString().slice(0, 10);
   let notificationsChanged = false;
 
+  const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const userPrefs = sanitizePreferences(prefsStore.users[username]);
+  const filmNotifMode = userPrefs.filmNotificationMode;
+
   const allowedReleases = store.releases.filter(
     (rel) => normalizeFskLimit(rel.fsk, 12) <= userFskLimit
   );
@@ -6072,8 +6159,9 @@ function syncFilmStartAlerts(username: string, fetchWarning: string | null = nul
     const isMuted = filmMuted.includes(rel.title);
     const isFavorite = !isMuted && filmManual.includes(rel.title);
     const isReleasedNow = rel.releaseDate <= todayStr;
+    const shouldNotifyFilm = filmNotifMode === 'all' ? !isMuted : isFavorite;
 
-    if (isFavorite && isReleasedNow) {
+    if (shouldNotifyFilm && isReleasedNow) {
       const alertId = `${username}_FILM_${rel.id}`;
       const alreadyExists = notificationsStore.alerts.some((a) => a.id === alertId);
       if (!alreadyExists && !dismissedSet.has(alertId)) {
@@ -6332,6 +6420,61 @@ app.delete('/api/nas/notifications/:id', requireNasAuth, (req: AuthedRequest, re
   appendWal('NOTIFICATION_DELETED', username, { notificationId });
   res.json({ alerts: store.alerts.filter((a) => a.username === username) });
 });
+
+// Notifications: Batch delete selected notifications for current user
+app.post(
+  '/api/nas/notifications/delete-batch',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const username = req.nasUsername!;
+    const { notificationIds } = req.body as { notificationIds?: unknown };
+    const idSet = new Set(
+      Array.isArray(notificationIds)
+        ? notificationIds
+            .map((id) => (typeof id === 'string' ? id.trim() : ''))
+            .filter(Boolean)
+        : []
+    );
+
+    if (idSet.size === 0) {
+      res.status(400).json({ error: 'Keine Benachrichtigungen zum Löschen ausgewählt.' });
+      return;
+    }
+
+    const store = readJsonFile<NotificationsStore>('notifications.json', {
+      alerts: [],
+      dismissedIds: {},
+    });
+
+    const deletedIds: string[] = [];
+    store.alerts = store.alerts.filter((alert) => {
+      if (alert.username === username && idSet.has(alert.id)) {
+        deletedIds.push(alert.id);
+        return false;
+      }
+      return true;
+    });
+
+    if (deletedIds.length > 0) {
+      if (!store.dismissedIds) store.dismissedIds = {};
+      const dismissed = new Set(store.dismissedIds[username] ?? []);
+      for (const id of deletedIds) {
+        dismissed.add(id);
+      }
+      store.dismissedIds[username] = Array.from(dismissed);
+      writeJsonAtomic('notifications.json', store);
+      appendWal('NOTIFICATIONS_BATCH_DELETED', username, {
+        deletedIds,
+        deletedCount: deletedIds.length,
+      });
+    }
+
+    res.json({
+      alerts: store.alerts.filter((a) => a.username === username),
+      deletedCount: deletedIds.length,
+    });
+  }
+);
 
 // Notifications: Delete ALL notifications for current user
 app.delete('/api/nas/notifications', requireNasAuth, (req: AuthedRequest, res: Response) => {
@@ -6675,6 +6818,17 @@ interface EncryptedCloudVaultEnvelope {
 // NAS Sync Settings & Scan Manager (settings.json)
 const DEFAULT_ASSISTANT_AVATAR_URL = '/assets/aistudio/1794819246328_b3d504db.jpg';
 
+interface StoredAppUpdateConfig {
+  repository: string;
+  branch: string;
+  encryptedGithubToken?: string | null;
+  installedVersion?: string;
+  installedCommitSha?: string | null;
+  installedAt?: string | null;
+  lastCheckedAt?: string | null;
+  skippedVersionOrSha?: string | null;
+}
+
 interface NasSyncSettings {
   syncMode: 'manual' | 'every_start' | 'daily_first';
   lastScanTimestamp: string | null;
@@ -6682,6 +6836,7 @@ interface NasSyncSettings {
   allowedNasProtocols?: NasProtocolId[];
   userDataStorage?: StoredUserDataStorageConfig;
   assistantAvatarUrl?: string | null;
+  appUpdate?: StoredAppUpdateConfig;
 }
 
 function resolveAssistantAvatar(settings?: Partial<NasSyncSettings>): {
@@ -10029,6 +10184,608 @@ app.post('/api/gemini/analyze-image', async (req: Request, res: Response) => {
     res.status(status).json({ error: message });
   }
 });
+
+// --- EntenCenter GitHub Update Check, Skip & Download/Install ---
+
+const DEFAULT_GITHUB_REPOSITORY = 'EntenMedia/EntenCenter2';
+const DEFAULT_GITHUB_BRANCH = 'main';
+
+function readPackageVersion(): string {
+  try {
+    const pkgRaw = fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8');
+    const pkg = JSON.parse(pkgRaw) as { version?: string };
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+function normalizeGithubRepoInput(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  let s = raw.trim();
+  s = s.replace(/^https?:\/\/(www\.)?github\.com\//i, '');
+  s = s.replace(/\.git$/i, '');
+  s = s.replace(/^\/+|\/+$/g, '');
+  const parts = s.split('/').filter(Boolean);
+  if (parts.length < 2) return null;
+  const owner = parts[0];
+  const repo = parts[1];
+  if (!/^[a-zA-Z0-9._-]+$/.test(owner) || !/^[a-zA-Z0-9._-]+$/.test(repo)) {
+    return null;
+  }
+  return `${owner}/${repo}`;
+}
+
+function getNormalizedAppUpdateState(settings: NasSyncSettings): StoredAppUpdateConfig {
+  const raw = settings.appUpdate;
+  return {
+    repository: normalizeGithubRepoInput(raw?.repository) ?? DEFAULT_GITHUB_REPOSITORY,
+    branch:
+      typeof raw?.branch === 'string' && raw.branch.trim()
+        ? raw.branch.trim()
+        : DEFAULT_GITHUB_BRANCH,
+    encryptedGithubToken: raw?.encryptedGithubToken ?? null,
+    installedVersion:
+      typeof raw?.installedVersion === 'string' && raw.installedVersion.trim()
+        ? raw.installedVersion.trim()
+        : readPackageVersion(),
+    installedCommitSha: raw?.installedCommitSha ?? null,
+    installedAt: raw?.installedAt ?? null,
+    lastCheckedAt: raw?.lastCheckedAt ?? null,
+    skippedVersionOrSha: raw?.skippedVersionOrSha ?? null,
+  };
+}
+
+function serializeAppUpdateConfig(state: StoredAppUpdateConfig) {
+  const envToken = process.env.GITHUB_TOKEN?.trim();
+  return {
+    repository: state.repository,
+    branch: state.branch,
+    hasGithubToken: Boolean(state.encryptedGithubToken || envToken),
+    installedVersion: state.installedVersion ?? readPackageVersion(),
+    installedCommitSha: state.installedCommitSha ?? null,
+    installedAt: state.installedAt ?? null,
+    lastCheckedAt: state.lastCheckedAt ?? null,
+    skippedVersionOrSha: state.skippedVersionOrSha ?? null,
+  };
+}
+
+function resolveGithubToken(state: StoredAppUpdateConfig): string | null {
+  const decrypted = decryptNasSecret(state.encryptedGithubToken);
+  if (decrypted && decrypted.trim()) return decrypted.trim();
+  const envToken = process.env.GITHUB_TOKEN?.trim();
+  return envToken || null;
+}
+
+function compareSemverStrings(aRaw: string, bRaw: string): number {
+  const clean = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const a = clean(aRaw);
+  const b = clean(bRaw);
+  const len = Math.max(a.length, b.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av > bv) return 1;
+    if (av < bv) return -1;
+  }
+  return 0;
+}
+
+async function githubApiRequest(url: string, token: string | null): Promise<globalThis.Response> {
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'EntenCenter-Updater/1.0',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return fetch(url, { headers });
+}
+
+app.get('/api/nas/system/update/status', requireNasAuth, (_req: AuthedRequest, res: Response) => {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const state = getNormalizedAppUpdateState(settings);
+  res.json(serializeAppUpdateConfig(state));
+});
+
+app.put('/api/nas/system/update/config', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const body = req.body as {
+    repository?: string;
+    branch?: string;
+    githubToken?: string;
+    clearGithubToken?: boolean;
+  };
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const current = getNormalizedAppUpdateState(settings);
+
+  let nextRepo = current.repository;
+  if (body.repository !== undefined) {
+    const normalized = normalizeGithubRepoInput(body.repository);
+    if (!normalized) {
+      res.status(400).json({
+        error: 'Bitte gib ein gültiges GitHub-Repository im Format „Besitzer/Repository“ an.',
+      });
+      return;
+    }
+    nextRepo = normalized;
+  }
+
+  let nextBranch = current.branch;
+  if (body.branch !== undefined) {
+    const cleanBranch = body.branch.trim();
+    if (!cleanBranch || !/^[a-zA-Z0-9._/-]+$/.test(cleanBranch)) {
+      res.status(400).json({ error: 'Ungültiger Branch-Name.' });
+      return;
+    }
+    nextBranch = cleanBranch;
+  }
+
+  let nextEncryptedToken = current.encryptedGithubToken ?? null;
+  if (body.clearGithubToken) {
+    nextEncryptedToken = null;
+  } else if (typeof body.githubToken === 'string' && body.githubToken.trim().length > 0) {
+    nextEncryptedToken = encryptNasSecret(body.githubToken.trim());
+  }
+
+  const nextState: StoredAppUpdateConfig = {
+    ...current,
+    repository: nextRepo,
+    branch: nextBranch,
+    encryptedGithubToken: nextEncryptedToken,
+  };
+  settings.appUpdate = nextState;
+  writeJsonAtomic('settings.json', settings);
+  appendWal('APP_UPDATE_CONFIG_UPDATED', username, {
+    repository: nextRepo,
+    branch: nextBranch,
+    hasToken: Boolean(nextEncryptedToken),
+  });
+
+  res.json(serializeAppUpdateConfig(nextState));
+});
+
+app.post(
+  '/api/nas/system/update/check',
+  requireNasAuth,
+  async (req: AuthedRequest, res: Response) => {
+    const username = req.nasUsername!;
+    const body = (req.body ?? {}) as { repository?: string; branch?: string };
+
+    const settings = readJsonFile<NasSyncSettings>('settings.json', {
+      syncMode: 'manual',
+      lastScanTimestamp: null,
+    });
+    const current = getNormalizedAppUpdateState(settings);
+
+    const targetRepo =
+      body.repository !== undefined
+        ? normalizeGithubRepoInput(body.repository)
+        : current.repository;
+
+    if (!targetRepo) {
+      res.status(400).json({
+        error: 'Bitte gib ein gültiges GitHub-Repository im Format „Besitzer/Repository“ an.',
+      });
+      return;
+    }
+
+    const token = resolveGithubToken(current);
+
+    try {
+      const repoRes = await githubApiRequest(`https://api.github.com/repos/${targetRepo}`, token);
+      if (repoRes.status === 404) {
+        res.status(404).json({
+          requiresGithubToken: !token,
+          error: token
+            ? `GitHub-Repository „${targetRepo}“ wurde nicht gefunden oder der hinterlegte Token hat keine Leserechte.`
+            : `GitHub-Repository „${targetRepo}“ wurde nicht gefunden oder ist privat. Bitte hinterlege bei einem privaten Repository einen GitHub Personal Access Token.`,
+        });
+        return;
+      }
+      if (repoRes.status === 401 || repoRes.status === 403) {
+        const errBody = (await repoRes.json().catch(() => ({}))) as { message?: string };
+        res.status(repoRes.status).json({
+          requiresGithubToken: true,
+          error: `GitHub-Zugriff verweigert (${repoRes.status}): ${errBody.message ?? 'Bitte GitHub-Token oder Rate-Limit prüfen.'}`,
+        });
+        return;
+      }
+      if (!repoRes.ok) {
+        res.status(502).json({
+          error: `GitHub-API antwortete mit Status ${repoRes.status}.`,
+        });
+        return;
+      }
+
+      const repoJson = (await repoRes.json()) as {
+        default_branch?: string;
+        html_url?: string;
+      };
+      const targetBranch =
+        (typeof body.branch === 'string' && body.branch.trim()) ||
+        current.branch ||
+        repoJson.default_branch ||
+        'main';
+
+      // 1. Check latest GitHub Release
+      interface GithubLatestReleaseRecord {
+        tag_name?: string;
+        name?: string;
+        body?: string;
+        published_at?: string;
+        html_url?: string;
+        tarball_url?: string;
+      }
+      let releaseData: GithubLatestReleaseRecord | null = null;
+      const releaseRes = await githubApiRequest(
+        `https://api.github.com/repos/${targetRepo}/releases/latest`,
+        token
+      );
+      if (releaseRes.ok) {
+        releaseData = (await releaseRes.json()) as GithubLatestReleaseRecord;
+      }
+
+      // 2. Check latest Commit on targetBranch
+      let latestCommitSha: string | null = null;
+      let latestCommitMessage = '';
+      let latestCommitDate: string | null = null;
+      let latestCommitHtmlUrl = `${repoJson.html_url || `https://github.com/${targetRepo}`}/tree/${encodeURIComponent(targetBranch)}`;
+
+      const commitRes = await githubApiRequest(
+        `https://api.github.com/repos/${targetRepo}/commits/${encodeURIComponent(targetBranch)}`,
+        token
+      );
+      if (commitRes.ok) {
+        const commitJson = (await commitRes.json()) as {
+          sha?: string;
+          html_url?: string;
+          commit?: { message?: string; author?: { date?: string } };
+        };
+        latestCommitSha = commitJson.sha ?? null;
+        latestCommitMessage = commitJson.commit?.message ?? '';
+        latestCommitDate = commitJson.commit?.author?.date ?? null;
+        if (commitJson.html_url) latestCommitHtmlUrl = commitJson.html_url;
+      }
+
+      // 3. Check remote package.json version when no Release exists
+      let remotePackageVersion: string | null = null;
+      const pkgRes = await githubApiRequest(
+        `https://api.github.com/repos/${targetRepo}/contents/package.json?ref=${encodeURIComponent(targetBranch)}`,
+        token
+      );
+      if (pkgRes.ok) {
+        const pkgFile = (await pkgRes.json()) as { content?: string; encoding?: string };
+        if (pkgFile.content && pkgFile.encoding === 'base64') {
+          try {
+            const decoded = Buffer.from(pkgFile.content, 'base64').toString('utf8');
+            const parsedPkg = JSON.parse(decoded) as { version?: string };
+            if (typeof parsedPkg.version === 'string' && parsedPkg.version.trim()) {
+              remotePackageVersion = parsedPkg.version.trim();
+            }
+          } catch {
+            // Ignorieren falls package.json auf GitHub nicht parsebar
+          }
+        }
+      }
+
+      const checkedAt = new Date().toISOString();
+      const installedVersion = current.installedVersion ?? readPackageVersion();
+      const installedSha = current.installedCommitSha ?? null;
+
+      let candidate;
+      if (releaseData && releaseData.tag_name) {
+        const cleanTagVersion = releaseData.tag_name.replace(/^v/i, '');
+        const semverCmp = compareSemverStrings(cleanTagVersion, installedVersion);
+        const updateAvailable =
+          semverCmp > 0 ||
+          (semverCmp === 0 && Boolean(latestCommitSha && installedSha !== latestCommitSha));
+
+        const targetKey = latestCommitSha || cleanTagVersion;
+        candidate = {
+          updateAvailable,
+          sourceType: 'release' as const,
+          repository: targetRepo,
+          branch: targetBranch,
+          currentVersion: installedVersion,
+          currentCommitSha: installedSha,
+          latestVersion: cleanTagVersion,
+          latestTag: releaseData.tag_name,
+          latestCommitSha,
+          releaseName: releaseData.name?.trim() || `Release ${releaseData.tag_name}`,
+          changelog: releaseData.body?.trim() || 'Keine Release-Notizen auf GitHub hinterlegt.',
+          publishedAt: releaseData.published_at ?? latestCommitDate,
+          htmlUrl: releaseData.html_url ?? latestCommitHtmlUrl,
+          downloadUrl:
+            releaseData.tarball_url ??
+            `https://api.github.com/repos/${targetRepo}/tarball/${encodeURIComponent(releaseData.tag_name)}`,
+          checkedAt,
+          skipped: Boolean(current.skippedVersionOrSha && current.skippedVersionOrSha === targetKey),
+        };
+      } else {
+        const latestVersion = remotePackageVersion ?? installedVersion;
+        const semverCmp = compareSemverStrings(latestVersion, installedVersion);
+        const updateAvailable =
+          semverCmp > 0 || Boolean(latestCommitSha && installedSha !== latestCommitSha);
+        const shortSha = latestCommitSha ? latestCommitSha.slice(0, 7) : targetBranch;
+        const targetKey = latestCommitSha || latestVersion;
+
+        candidate = {
+          updateAvailable,
+          sourceType: 'commit' as const,
+          repository: targetRepo,
+          branch: targetBranch,
+          currentVersion: installedVersion,
+          currentCommitSha: installedSha,
+          latestVersion,
+          latestTag: null,
+          latestCommitSha,
+          releaseName: `EntenCenter (${targetBranch} · ${shortSha})`,
+          changelog:
+            latestCommitMessage.trim() ||
+            `Aktueller Stand auf Branch „${targetBranch}“ (${shortSha}).`,
+          publishedAt: latestCommitDate,
+          htmlUrl: latestCommitHtmlUrl,
+          downloadUrl: `https://api.github.com/repos/${targetRepo}/tarball/${encodeURIComponent(latestCommitSha || targetBranch)}`,
+          checkedAt,
+          skipped: Boolean(current.skippedVersionOrSha && current.skippedVersionOrSha === targetKey),
+        };
+      }
+
+      const nextState: StoredAppUpdateConfig = {
+        ...current,
+        repository: targetRepo,
+        branch: targetBranch,
+        lastCheckedAt: checkedAt,
+      };
+      settings.appUpdate = nextState;
+      writeJsonAtomic('settings.json', settings);
+      appendWal('APP_UPDATE_CHECKED', username, {
+        repository: targetRepo,
+        branch: targetBranch,
+        updateAvailable: candidate.updateAvailable,
+        latestVersion: candidate.latestVersion,
+        latestCommitSha: candidate.latestCommitSha,
+      });
+
+      res.json({
+        candidate,
+        config: serializeAppUpdateConfig(nextState),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'GitHub-Verbindungsfehler.';
+      res.status(502).json({ error: `GitHub-Update-Suche fehlgeschlagen: ${message}` });
+    }
+  }
+);
+
+app.post('/api/nas/system/update/skip', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { versionOrSha } = req.body as { versionOrSha?: string };
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const current = getNormalizedAppUpdateState(settings);
+  const nextState: StoredAppUpdateConfig = {
+    ...current,
+    skippedVersionOrSha: versionOrSha?.trim() || null,
+  };
+  settings.appUpdate = nextState;
+  writeJsonAtomic('settings.json', settings);
+  appendWal('APP_UPDATE_SKIPPED', username, {
+    skippedVersionOrSha: nextState.skippedVersionOrSha,
+  });
+  res.json(serializeAppUpdateConfig(nextState));
+});
+
+const PROTECTED_UPDATE_TOP_LEVEL_ENTRIES = new Set([
+  'data',
+  'node_modules',
+  '.env',
+  '.env.local',
+  'firebase-applet-config.json',
+  '.git',
+  'dist',
+]);
+
+app.post(
+  '/api/nas/system/update/install',
+  requireNasAuth,
+  async (req: AuthedRequest, res: Response) => {
+    const username = req.nasUsername!;
+    const body = req.body as {
+      repository?: string;
+      branch?: string;
+      targetVersion?: string;
+      targetTag?: string | null;
+      targetCommitSha?: string | null;
+      downloadUrl?: string | null;
+    };
+
+    const settings = readJsonFile<NasSyncSettings>('settings.json', {
+      syncMode: 'manual',
+      lastScanTimestamp: null,
+    });
+    const current = getNormalizedAppUpdateState(settings);
+    const repo = normalizeGithubRepoInput(body.repository) ?? current.repository;
+    const branch = body.branch?.trim() || current.branch;
+    const ref = body.targetTag?.trim() || body.targetCommitSha?.trim() || branch;
+    const rawDownloadUrl =
+      body.downloadUrl?.trim() ||
+      `https://api.github.com/repos/${repo}/tarball/${encodeURIComponent(ref)}`;
+
+    let parsedDownloadUrl: URL;
+    try {
+      parsedDownloadUrl = new URL(rawDownloadUrl);
+    } catch {
+      res.status(400).json({ error: 'Ungültige GitHub-Download-URL.' });
+      return;
+    }
+
+    if (
+      parsedDownloadUrl.protocol !== 'https:' ||
+      !['api.github.com', 'github.com', 'codeload.github.com'].includes(parsedDownloadUrl.hostname)
+    ) {
+      res.status(400).json({ error: 'Download ist ausschließlich von GitHub-Domains erlaubt.' });
+      return;
+    }
+
+    const token = resolveGithubToken(current);
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'entencenter-update-'));
+    const archivePath = path.join(tmpRoot, 'update.tar.gz');
+    const extractDir = path.join(tmpRoot, 'extracted');
+    fs.mkdirSync(extractDir, { recursive: true });
+
+    try {
+      const headers: Record<string, string> = {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'EntenCenter-Updater/1.0',
+      };
+      if (token && parsedDownloadUrl.hostname === 'api.github.com') {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      const archiveRes = await fetch(parsedDownloadUrl.toString(), {
+        headers,
+        redirect: 'follow',
+      });
+      if (!archiveRes.ok) {
+        res.status(502).json({
+          error: `GitHub-Archiv konnte nicht heruntergeladen werden (Status ${archiveRes.status}).`,
+        });
+        return;
+      }
+
+      const arrayBuf = await archiveRes.arrayBuffer();
+      fs.writeFileSync(archivePath, Buffer.from(arrayBuf));
+
+      await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir]);
+
+      const extractedEntries = fs
+        .readdirSync(extractDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory());
+      if (extractedEntries.length === 0) {
+        res.status(500).json({ error: 'Heruntergeladenes Update-Archiv enthält keinen Ordner.' });
+        return;
+      }
+
+      const sourceRoot = path.join(extractDir, extractedEntries[0].name);
+      const workspaceRoot = process.cwd();
+
+      const oldPkgPath = path.join(workspaceRoot, 'package.json');
+      const newPkgPath = path.join(sourceRoot, 'package.json');
+      const oldPkgRaw = fs.existsSync(oldPkgPath) ? fs.readFileSync(oldPkgPath, 'utf8') : '';
+
+      let updatedFilesCount = 0;
+      const copyRecursive = (srcDir: string, destDir: string, isTopLevel: boolean) => {
+        const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (isTopLevel && PROTECTED_UPDATE_TOP_LEVEL_ENTRIES.has(entry.name)) {
+            continue;
+          }
+          const srcEntry = path.join(srcDir, entry.name);
+          const destEntry = path.join(destDir, entry.name);
+          if (entry.isDirectory()) {
+            fs.mkdirSync(destEntry, { recursive: true });
+            copyRecursive(srcEntry, destEntry, false);
+          } else if (entry.isFile()) {
+            fs.mkdirSync(path.dirname(destEntry), { recursive: true });
+            fs.copyFileSync(srcEntry, destEntry);
+            updatedFilesCount += 1;
+          }
+        }
+      };
+
+      copyRecursive(sourceRoot, workspaceRoot, true);
+
+      let dependenciesUpdated = false;
+      if (fs.existsSync(newPkgPath)) {
+        try {
+          const oldDeps = oldPkgRaw
+            ? JSON.stringify((JSON.parse(oldPkgRaw) as { dependencies?: unknown }).dependencies ?? {})
+            : '';
+          const newPkgParsed = JSON.parse(fs.readFileSync(newPkgPath, 'utf8')) as {
+            dependencies?: unknown;
+            version?: string;
+          };
+          const newDeps = JSON.stringify(newPkgParsed.dependencies ?? {});
+          if (oldDeps !== newDeps) {
+            await execFileAsync('npm', ['install', '--no-audit', '--no-fund'], {
+              cwd: workspaceRoot,
+            });
+            dependenciesUpdated = true;
+          }
+        } catch {
+          // Falls npm install nicht nötig oder fehlgeschlagen, weiter mit Update-Abschluss
+        }
+      }
+
+      const installedAt = new Date().toISOString();
+      const installedVersion =
+        body.targetVersion?.replace(/^v/i, '').trim() || readPackageVersion();
+      const installedCommitSha = body.targetCommitSha?.trim() || null;
+
+      const latestSettings = readJsonFile<NasSyncSettings>('settings.json', {
+        syncMode: 'manual',
+        lastScanTimestamp: null,
+      });
+      const nextState: StoredAppUpdateConfig = {
+        ...getNormalizedAppUpdateState(latestSettings),
+        repository: repo,
+        branch,
+        installedVersion,
+        installedCommitSha,
+        installedAt,
+        skippedVersionOrSha: null,
+      };
+      latestSettings.appUpdate = nextState;
+      writeJsonAtomic('settings.json', latestSettings);
+
+      appendWal('APP_UPDATE_INSTALLED', username, {
+        repository: repo,
+        branch,
+        installedVersion,
+        installedCommitSha,
+        updatedFilesCount,
+        dependenciesUpdated,
+      });
+
+      res.json({
+        result: {
+          ok: true,
+          installedVersion,
+          installedCommitSha,
+          installedAt,
+          updatedFilesCount,
+          dependenciesUpdated,
+          message:
+            'Update erfolgreich von GitHub heruntergeladen und installiert. Bitte starte die Anwendung bei Bedarf neu, um geänderte Server-Module zu aktivieren.',
+        },
+        config: serializeAppUpdateConfig(nextState),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unbekannter Installationsfehler.';
+      res.status(500).json({ error: `Installation fehlgeschlagen: ${msg}` });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+);
 
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {

@@ -20,8 +20,12 @@ import {
   Play,
   RefreshCw,
   Globe,
+  Bell,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import {
+  CalendarNotificationMode,
   CalendarRelease,
   FskLevel,
   SeriesLookupCandidate,
@@ -48,6 +52,8 @@ export interface ManualSeriesInput {
 interface SeriesCalendarViewProps {
   releases: CalendarRelease[];
   userFskLimit?: FskLevel;
+  notificationMode: CalendarNotificationMode;
+  onUpdateNotificationMode: (mode: CalendarNotificationMode) => Promise<void>;
   onToggleFavorite: (seriesTitle: string, action: 'pin' | 'mute' | 'auto') => Promise<void>;
   onSimulateReleaseNow: (releaseId: string) => Promise<void>;
   onSearchSeriesOnline: (query: string) => Promise<SeriesLookupCandidate[]>;
@@ -55,6 +61,43 @@ interface SeriesCalendarViewProps {
   onDeleteManualSeries: (releaseId: string) => Promise<void>;
   onPlayNasMediaId: (mediaId: string) => void;
 }
+
+const CALENDAR_NOTIFICATION_OPTIONS: Array<{
+  id: CalendarNotificationMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: 'favorites_all',
+    label: 'Nur für Favoriten',
+    description: 'Neue Serien und neue Folgen deiner favorisierten Serien',
+  },
+  {
+    id: 'favorites_new_series',
+    label: 'Nur für Favoriten neue Serien',
+    description: 'Nur Serien-Neustarts (Staffel 1, Folge 1) deiner Favoriten',
+  },
+  {
+    id: 'favorites_new_episodes',
+    label: 'Nur für Favoriten neue Folgen',
+    description: 'Nur neue Folgen & neue Staffeln deiner Favoriten',
+  },
+  {
+    id: 'all',
+    label: 'Alle',
+    description: 'Alle neuen Serien und neuen Folgen im Serienkalender',
+  },
+  {
+    id: 'all_new_series',
+    label: 'Alle nur neue Serien',
+    description: 'Alle Serien-Neustarts (Staffel 1, Folge 1) im Serienkalender',
+  },
+  {
+    id: 'all_new_episodes',
+    label: 'Alle nur neue Folgen',
+    description: 'Alle neuen Folgen & neuen Staffeln im Serienkalender',
+  },
+];
 
 type CalendarTab = 'all' | 'nas' | 'favorites' | 'available';
 
@@ -82,6 +125,8 @@ const STREAMING_PROVIDERS: StreamingProviderDE[] = [
 export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   releases,
   userFskLimit = 18,
+  notificationMode,
+  onUpdateNotificationMode,
   onToggleFavorite,
   onSimulateReleaseNow,
   onSearchSeriesOnline,
@@ -89,8 +134,11 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   onDeleteManualSeries,
   onPlayNasMediaId,
 }) => {
+  const [notifSettingsOpen, setNotifSettingsOpen] = useState(false);
+  const [savingNotifMode, setSavingNotifMode] = useState(false);
   const [tab, setTab] = useState<CalendarTab>('all');
   const [providerFilter, setProviderFilter] = useState<'Alle' | StreamingProviderDE>('Alle');
+  const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [selectedReleaseId, setSelectedReleaseId] = useState<string | null>(null);
 
@@ -126,10 +174,11 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       if (tab === 'nas' && !rel.nasMatch.availableOnNas && !rel.nasMatch.matched) return false;
       if (tab === 'favorites' && !rel.favorite.isFavorite) return false;
       if (tab === 'available' && !rel.isAvailableNow) return false;
+      if (onlyFavorites && !rel.favorite.isFavorite) return false;
       if (providerFilter !== 'Alle' && rel.provider !== providerFilter) return false;
       return true;
     });
-  }, [releases, tab, providerFilter]);
+  }, [releases, tab, onlyFavorites, providerFilter]);
 
   const stats = useMemo(() => {
     const matched = releases.filter((r) => r.nasMatch.availableOnNas || r.nasMatch.matched).length;
@@ -229,8 +278,125 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
     }
   };
 
+  const activeNotifOption =
+    CALENDAR_NOTIFICATION_OPTIONS.find((opt) => opt.id === notificationMode) ??
+    CALENDAR_NOTIFICATION_OPTIONS[0];
+
+  const handleSelectNotifMode = async (mode: CalendarNotificationMode) => {
+    if (savingNotifMode || mode === notificationMode) return;
+    setSavingNotifMode(true);
+    try {
+      await onUpdateNotificationMode(mode);
+    } finally {
+      setSavingNotifMode(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
+      {/* Auf- und zuklappbare Benachrichtigungseinstellungen ganz oben */}
+      <div className="bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden">
+        <button
+          type="button"
+          aria-expanded={notifSettingsOpen}
+          onClick={() => setNotifSettingsOpen((prev) => !prev)}
+          className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-900/60 transition-colors"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-amber-400/15 border border-amber-400/35 flex items-center justify-center shrink-0">
+              <Bell className="w-4 h-4 text-amber-400" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-display text-sm font-semibold text-white">
+                  Benachrichtigungseinstellungen
+                </span>
+                <span className="px-2 py-0.5 rounded bg-amber-400/15 border border-amber-400/35 text-[11px] font-medium text-amber-300">
+                  {activeNotifOption.label}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 truncate mt-0.5">
+                Festlegen, für welche Serien und Folgen Benachrichtigungen erstellt werden
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs text-slate-400 shrink-0">
+            <span className="hidden sm:inline">
+              {notifSettingsOpen ? 'Zuklappen' : 'Aufklappen'}
+            </span>
+            {notifSettingsOpen ? (
+              <ChevronUp className="w-4 h-4 text-slate-300" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-slate-300" />
+            )}
+          </div>
+        </button>
+
+        {notifSettingsOpen && (
+          <div className="px-4 pb-4 pt-3 border-t border-slate-800/80 space-y-3 bg-[#0F141E]/60">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-slate-300 font-medium">
+                Benachrichtigungen erhalten für:
+              </p>
+              {savingNotifMode && (
+                <span className="text-[11px] text-amber-300 flex items-center gap-1.5">
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  <span>Speichere Auswahl...</span>
+                </span>
+              )}
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label="Benachrichtigungseinstellungen für den Serienkalender"
+              className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5"
+            >
+              {CALENDAR_NOTIFICATION_OPTIONS.map((option) => {
+                const isSelected = notificationMode === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    disabled={savingNotifMode}
+                    onClick={() => void handleSelectNotifMode(option.id)}
+                    className={`p-3 rounded-lg border text-left transition-colors flex items-start gap-2.5 disabled:opacity-70 ${
+                      isSelected
+                        ? 'bg-amber-400/15 border-amber-400/70 text-white'
+                        : 'bg-[#121722] border-slate-800/90 text-slate-300 hover:border-slate-700 hover:text-white'
+                    }`}
+                  >
+                    <span
+                      className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                        isSelected
+                          ? 'border-amber-400 bg-amber-400'
+                          : 'border-slate-600 bg-[#0B0E14]'
+                      }`}
+                    >
+                      {isSelected && <Check className="w-2.5 h-2.5 text-slate-950 stroke-[3]" />}
+                    </span>
+                    <span className="min-w-0">
+                      <span
+                        className={`block text-xs font-semibold ${
+                          isSelected ? 'text-amber-300' : 'text-white'
+                        }`}
+                      >
+                        {option.label}
+                      </span>
+                      <span className="block text-[11px] text-slate-400 mt-0.5">
+                        {option.description}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
       {userFskLimit < 18 && (
         <div
           role="status"
@@ -302,6 +468,25 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            aria-pressed={onlyFavorites}
+            onClick={() => setOnlyFavorites((prev) => !prev)}
+            className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+              onlyFavorites
+                ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
+                : 'bg-[#121722] border-slate-800/80 text-slate-300 hover:border-slate-700 hover:text-white'
+            }`}
+          >
+            <Star
+              className={`w-3.5 h-3.5 ${
+                onlyFavorites ? 'fill-amber-400 text-amber-400' : 'text-amber-400'
+              }`}
+            />
+            <span>Nur Favoriten</span>
+            <span className="tabular-nums opacity-80">({stats.favorites})</span>
+          </button>
+
           <label className="flex items-center gap-2 text-xs text-slate-400">
             <span>Anbieter:</span>
             <select

@@ -32,6 +32,7 @@ import {
   Clapperboard,
   ChevronDown,
   ChevronRight,
+  Info,
   Tv,
 } from 'lucide-react';
 import {
@@ -42,11 +43,13 @@ import {
   AskDuckCollectionType,
   AskDuckMode,
   AskDuckResponse,
+  CalendarNotificationMode,
   CalendarRelease,
   DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_USER_PREFERENCES,
   DuckRecommendationData,
   FilmGroundSource,
+  FilmNotificationMode,
   FilmStartRelease,
   FilmStartsResponse,
   NasMediaItem,
@@ -75,6 +78,8 @@ import { GeminiAssistantView } from './components/GeminiAssistantView';
 import { MediaPlayerModal } from './components/MediaPlayerModal';
 import { ProfileView } from './components/ProfileView';
 import { AdminView } from './components/AdminView';
+import { NotificationsView } from './components/NotificationsView';
+import { SystemUpdateView } from './components/SystemUpdateView';
 import { LiveClockBadge } from './components/LiveClockBadge';
 import {
   clearInMemoryDriveToken,
@@ -92,11 +97,13 @@ type SectionId =
   | 'calendar'
   | 'filmstarts'
   | 'statistics'
+  | 'notifications'
   | 'code'
   | 'chat'
   | 'vision'
   | 'profile'
-  | 'admin';
+  | 'admin'
+  | 'about-update';
 
 interface ServerLibraryItem extends Omit<NasMediaItem, 'coverUrl'> {
   coverKey: keyof typeof MARCENTE_ASSETS;
@@ -120,6 +127,10 @@ const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
     title: 'Statistiken & Verlauf',
     subtitle: 'Woche, Monat, Jahr, Genre-Auswertung und löschresistentes NAS-Protokoll',
   },
+  notifications: {
+    title: 'Benachrichtigungen',
+    subtitle: 'Benachrichtigungen verwalten, einzeln oder mehrfach markieren und löschen',
+  },
   code: {
     title: 'Kotlin & Python Code-Studio',
     subtitle: 'Produktionsreife Module für Android TV, Smartphone/Tablet & FastAPI NAS-Backend',
@@ -140,6 +151,10 @@ const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
     title: 'Admin-Bereich',
     subtitle:
       'Profile, FSK, NAS-Inhalte & Datei-Upload, Anmeldewege & Cloud-Tresor zentral verwalten',
+  },
+  'about-update': {
+    title: 'Über das EntenCenter · Update',
+    subtitle: 'Versionsstand, GitHub-Update-Suche sowie Download & Installation',
   },
 };
 
@@ -198,6 +213,10 @@ function readStoredPreferences(): UserPreferences {
         typeof parsed.playerSeekForwardSec === 'number' && parsed.playerSeekForwardSec >= 5
           ? parsed.playerSeekForwardSec
           : DEFAULT_USER_PREFERENCES.playerSeekForwardSec,
+      calendarNotificationMode:
+        parsed.calendarNotificationMode ?? DEFAULT_USER_PREFERENCES.calendarNotificationMode,
+      filmNotificationMode:
+        parsed.filmNotificationMode ?? DEFAULT_USER_PREFERENCES.filmNotificationMode,
     };
   } catch {
     return DEFAULT_USER_PREFERENCES;
@@ -265,12 +284,16 @@ export default function App() {
 
   const [section, setSection] = useState<SectionId>('library');
   const [calendarMenuOpen, setCalendarMenuOpen] = useState(false);
+  const [aboutMenuOpen, setAboutMenuOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
 
   useEffect(() => {
     if (section === 'calendar' || section === 'filmstarts') {
       setCalendarMenuOpen(true);
+    }
+    if (section === 'about-update') {
+      setAboutMenuOpen(true);
     }
   }, [section]);
 
@@ -1413,6 +1436,48 @@ export default function App() {
     }
   };
 
+  const handleUpdateCalendarNotificationMode = async (mode: CalendarNotificationMode) => {
+    if (!token) return;
+    const res = await fetch('/api/nas/preferences', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ calendarNotificationMode: mode }),
+    });
+    if (res.ok) {
+      const savedPrefs = (await res.json()) as UserPreferences;
+      persistStoredPreferences(savedPrefs);
+      setPreferences(savedPrefs);
+      const calRes = await fetch('/api/nas/calendar', { headers: authHeaders });
+      if (calRes.ok) {
+        const calData = (await calRes.json()) as {
+          releases: CalendarRelease[];
+          alerts: NasNotification[];
+        };
+        setCalendarReleases(mapCalendarReleases(calData.releases));
+        setNotifications(calData.alerts);
+      }
+    }
+  };
+
+  const handleUpdateFilmNotificationMode = async (mode: FilmNotificationMode) => {
+    if (!token) return;
+    const res = await fetch('/api/nas/preferences', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ filmNotificationMode: mode }),
+    });
+    if (res.ok) {
+      const savedPrefs = (await res.json()) as UserPreferences;
+      persistStoredPreferences(savedPrefs);
+      setPreferences(savedPrefs);
+      const filmRes = await fetch('/api/nas/filmstarts', { headers: authHeaders });
+      if (filmRes.ok) {
+        const filmData = (await filmRes.json()) as FilmStartsResponse;
+        applyFilmStartsPayload(filmData);
+      }
+    }
+  };
+
   const handleRefreshFilmStarts = async () => {
     if (!token || filmStartsRefreshing) return;
     setFilmStartsRefreshing(true);
@@ -1508,6 +1573,19 @@ export default function App() {
     }
   };
 
+  const handleDeleteNotificationsBatch = async (notificationIds: string[]) => {
+    if (!token || notificationIds.length === 0) return;
+    const res = await fetch('/api/nas/notifications/delete-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ notificationIds }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { alerts: NasNotification[] };
+      setNotifications(data.alerts);
+    }
+  };
+
   const handleUpdateSyncMode = async (nextMode: SyncMode) => {
     if (!token) return;
     setSyncMode(nextMode);
@@ -1552,10 +1630,11 @@ export default function App() {
     id: SectionId;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
   };
 
   type NavGroupItem = {
-    id: 'calendar-group';
+    id: 'calendar-group' | 'about-group';
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     children: NavLeafItem[];
@@ -1573,6 +1652,12 @@ export default function App() {
       ],
     },
     { id: 'statistics', label: 'Statistiken', icon: BarChart3 },
+    {
+      id: 'notifications',
+      label: 'Benachrichtigungen',
+      icon: Bell,
+      badge: unreadCount > 0 ? unreadCount : undefined,
+    },
     { id: 'code', label: 'Code-Studio', icon: Code2 },
     { id: 'chat', label: 'Enten-Assistent', icon: MessageSquare },
     { id: 'vision', label: 'Bild-Scanner', icon: ScanSearch },
@@ -1580,6 +1665,12 @@ export default function App() {
     ...(user.role === 'admin'
       ? [{ id: 'admin' as const, label: 'Admin', icon: ShieldCheck }]
       : []),
+    {
+      id: 'about-group',
+      label: 'Über das EntenCenter',
+      icon: Info,
+      children: [{ id: 'about-update', label: 'Update', icon: Download }],
+    },
   ];
 
   const renderNavItems = (isMobile: boolean) =>
@@ -1587,12 +1678,20 @@ export default function App() {
       const Icon = item.icon;
       if ('children' in item) {
         const hasActiveChild = item.children.some((child) => child.id === section);
+        const isOpen = item.id === 'about-group' ? aboutMenuOpen : calendarMenuOpen;
+        const toggleOpen = () => {
+          if (item.id === 'about-group') {
+            setAboutMenuOpen((prev) => !prev);
+          } else {
+            setCalendarMenuOpen((prev) => !prev);
+          }
+        };
         return (
           <div key={item.id} className="space-y-1">
             <button
               type="button"
-              aria-expanded={calendarMenuOpen}
-              onClick={() => setCalendarMenuOpen((prev) => !prev)}
+              aria-expanded={isOpen}
+              onClick={toggleOpen}
               className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors whitespace-nowrap ${
                 hasActiveChild
                   ? 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
@@ -1605,14 +1704,14 @@ export default function App() {
                 <Icon className="w-4 h-4 shrink-0" />
                 <span>{item.label}</span>
               </span>
-              {calendarMenuOpen ? (
+              {isOpen ? (
                 <ChevronDown className="w-4 h-4 shrink-0 opacity-80" />
               ) : (
                 <ChevronRight className="w-4 h-4 shrink-0 opacity-80" />
               )}
             </button>
 
-            {calendarMenuOpen && (
+            {isOpen && (
               <div className="pl-3 ml-3.5 border-l border-slate-800/90 space-y-1">
                 {item.children.map((child) => {
                   const ChildIcon = child.icon;
@@ -1653,7 +1752,7 @@ export default function App() {
             setSection(item.id);
             if (isMobile) setMobileMenuOpen(false);
           }}
-          className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center gap-3 transition-colors whitespace-nowrap ${
+          className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors whitespace-nowrap ${
             active
               ? 'bg-amber-400 text-slate-950 font-semibold'
               : isMobile
@@ -1661,8 +1760,21 @@ export default function App() {
                 : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
           }`}
         >
-          <Icon className="w-4 h-4 shrink-0" />
-          <span>{item.label}</span>
+          <span className="flex items-center gap-3 min-w-0">
+            <Icon className="w-4 h-4 shrink-0" />
+            <span>{item.label}</span>
+          </span>
+          {typeof item.badge === 'number' && item.badge > 0 && (
+            <span
+              className={`px-1.5 py-0.5 rounded text-[11px] font-semibold tabular-nums ${
+                active
+                  ? 'bg-slate-950/20 text-slate-950'
+                  : 'bg-amber-400/20 text-amber-300'
+              }`}
+            >
+              {item.badge}
+            </span>
+          )}
         </button>
       );
     });
@@ -2035,6 +2147,16 @@ export default function App() {
                   )}
                   <button
                     type="button"
+                    onClick={() => {
+                      setSection('notifications');
+                      setNotificationsOpen(false);
+                    }}
+                    className="text-xs text-amber-300 hover:text-amber-200 font-medium whitespace-nowrap shrink-0"
+                  >
+                    Verwalten
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setNotificationsOpen(false)}
                     className="text-xs text-slate-400 hover:text-white whitespace-nowrap shrink-0"
                   >
@@ -2135,6 +2257,8 @@ export default function App() {
               recommendationsLoading={recommendationsLoading}
               calendarReleases={calendarReleases}
               filmStarts={filmStarts}
+              calendarNotificationMode={preferences.calendarNotificationMode ?? 'favorites_all'}
+              filmNotificationMode={preferences.filmNotificationMode ?? 'favorites'}
               homeSectionOrder={preferences.homeSectionOrder}
               hiddenHomeSections={preferences.hiddenHomeSections ?? []}
               showHomeCategoryTabs={preferences.showHomeCategoryTabs === true}
@@ -2166,6 +2290,8 @@ export default function App() {
             <SeriesCalendarView
               releases={calendarReleases}
               userFskLimit={user.fskLimit ?? 18}
+              notificationMode={preferences.calendarNotificationMode ?? 'favorites_all'}
+              onUpdateNotificationMode={handleUpdateCalendarNotificationMode}
               onToggleFavorite={handleToggleFavorite}
               onSimulateReleaseNow={handleSimulateReleaseNow}
               onSearchSeriesOnline={handleSearchSeriesOnline}
@@ -2188,6 +2314,8 @@ export default function App() {
               loading={filmStartsLoading}
               refreshing={filmStartsRefreshing}
               userFskLimit={user.fskLimit ?? 18}
+              notificationMode={preferences.filmNotificationMode ?? 'favorites'}
+              onUpdateNotificationMode={handleUpdateFilmNotificationMode}
               onRefreshFromInternet={handleRefreshFilmStarts}
               onToggleFavorite={handleToggleFilmFavorite}
               onSimulateReleaseNow={handleSimulateFilmReleaseNow}
@@ -2209,6 +2337,16 @@ export default function App() {
                 const match = libraryItems.find((item) => item.id === mediaId);
                 if (match) setActivePlayerItem(match);
               }}
+            />
+          )}
+
+          {section === 'notifications' && (
+            <NotificationsView
+              notifications={notifications}
+              onMarkRead={handleMarkNotificationsRead}
+              onDeleteSingle={handleDeleteNotification}
+              onDeleteBatch={handleDeleteNotificationsBatch}
+              onDeleteAll={handleDeleteAllNotifications}
             />
           )}
 
@@ -2298,6 +2436,8 @@ export default function App() {
               }}
             />
           )}
+
+          {section === 'about-update' && <SystemUpdateView token={token} />}
         </main>
       </div>
       </div>

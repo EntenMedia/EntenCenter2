@@ -183,7 +183,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [currentMin, setCurrentMin] = useState(initialStartMin);
   const [simulatedSec, setSimulatedSec] = useState(initialStartMin * 60);
   const [selectedAudio, setSelectedAudio] = useState(item.audioTracks[0] ?? 'Standard');
-  const [selectedSub, setSelectedSub] = useState(item.subtitles[0] ?? 'Aus');
+  const [selectedSub, setSelectedSub] = useState('Aus');
   const [syncing, setSyncing] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
 
@@ -358,7 +358,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setRealMediaDurationSec(0);
     setRealMediaFallback(false);
     setSelectedAudio(item.audioTracks[0] ?? 'Standard');
-    setSelectedSub(item.subtitles[0] ?? 'Aus');
+    setSelectedSub('Aus');
     autoFinishedPathRef.current = null;
     setControlsVisible(true);
   }, [item.id, item.nasPath, item.watchedMinutes, item.totalDurationMinutes, item.audioTracks, item.subtitles]);
