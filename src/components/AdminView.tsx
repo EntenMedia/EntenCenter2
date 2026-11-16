@@ -22,9 +22,30 @@ import {
   Plus,
   KeyRound,
   Save,
+  Upload,
+  FileUp,
+  Film,
+  Tv,
+  Image as ImageIcon,
+  Music,
+  Video,
+  FileText,
+  Play,
+  Download,
+  Pencil,
+  Search,
+  FolderOpen,
+  Loader2,
+  RotateCcw,
+  Sparkles,
+  Bell,
+  Send,
 } from 'lucide-react';
+import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
 import {
   ALL_NAS_PROTOCOLS,
+  AdminBroadcastNotificationSummary,
+  AdminNasCatalogItem,
   CloudStorageProvider,
   EncryptedCloudVaultEnvelope,
   FSK_LEVELS,
@@ -69,19 +90,166 @@ const FSK_DESCRIPTIONS: Record<FskLevel, string> = {
   18: 'FSK 18 · Alle Inhalte unbeschränkt freigegeben',
 };
 
+type AdminSectionTab =
+  | 'all'
+  | 'notifications'
+  | 'assistant'
+  | 'content'
+  | 'profiles'
+  | 'auth'
+  | 'storage';
+
+interface StagedUploadFile {
+  localId: string;
+  file: File;
+  title: string;
+  kind: MediaKind;
+  genre: string;
+  year: number;
+  fsk: FskLevel;
+  nasFolder: string;
+  durationMinutes: number;
+  totalEpisodes: number;
+  synopsis: string;
+  coverFile: File | null;
+  status: 'queued' | 'uploading' | 'done' | 'error';
+  progress: number;
+  loadedBytes: number;
+  errorMessage?: string;
+  uploadedItemId?: string;
+}
+
+const DEFAULT_NAS_FOLDER_BY_KIND: Record<MediaKind, string> = {
+  movie: '/mnt/nas/Filme',
+  series: '/mnt/nas/Serien',
+  image: '/mnt/nas/Bilder',
+  music: '/mnt/nas/Musik',
+  video: '/mnt/nas/Videos',
+  other: '/mnt/nas/Dokumente',
+};
+
+const MEDIA_KIND_LABELS: Record<MediaKind, string> = {
+  movie: 'Filme',
+  series: 'Serien',
+  image: 'Bilder',
+  music: 'Musik',
+  video: 'Video',
+  other: 'Sonstiges',
+};
+
+function formatFileSizeCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace('.', ',')} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace('.', ',')} GB`;
+}
+
+function inferKindFromBrowserFile(file: File): MediaKind {
+  const mime = (file.type || '').toLowerCase();
+  const name = file.name.toLowerCase();
+  if (mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp|heic)$/i.test(name)) {
+    return 'image';
+  }
+  if (mime.startsWith('audio/') || /\.(mp3|flac|wav|ogg|m4a|aac|opus)$/i.test(name)) {
+    return 'music';
+  }
+  if (mime.startsWith('video/') || /\.(mp4|mkv|webm|mov|avi|m4v|ts)$/i.test(name)) {
+    if (/s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(name)) return 'series';
+    if (/\.(mkv|m4v)$/i.test(name)) return 'movie';
+    return 'video';
+  }
+  return 'other';
+}
+
+function deriveTitleFromFileName(fileName: string): string {
+  const withoutExt = fileName.replace(/\.[^.]+$/, '');
+  return withoutExt.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim() || fileName;
+}
+
+async function resizeAssistantAvatarToDataUrl(file: File): Promise<string> {
+  const looksLikeImage =
+    file.type.startsWith('image/') ||
+    /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name || '');
+  if (!looksLikeImage) {
+    throw new Error('Bitte wähle eine gültige Bilddatei (PNG, JPG, WebP oder GIF).');
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('Bilddatei konnte nicht gelesen werden.'));
+      image.src = objectUrl;
+    });
+
+    const targetSize = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = targetSize;
+    canvas.height = targetSize;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas-Kontext für Bildoptimierung nicht verfügbar.');
+    }
+
+    const naturalW = img.naturalWidth || img.width;
+    const naturalH = img.naturalHeight || img.height;
+    const side = Math.min(naturalW, naturalH);
+    const sx = Math.max(0, (naturalW - side) / 2);
+    const sy = Math.max(0, (naturalH - side) / 2);
+
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, targetSize, targetSize);
+
+    if (file.type === 'image/png' || file.type === 'image/webp') {
+      const pngUrl = canvas.toDataURL('image/png');
+      if (pngUrl.length <= 1_400_000) {
+        return pngUrl;
+      }
+    }
+    return canvas.toDataURL('image/jpeg', 0.9);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 interface AdminViewProps {
   user: NasUser;
   token: string;
+  assistantAvatarUrl?: string;
+  onAssistantAvatarUpdated?: (nextAvatarUrl: string) => void;
+  onNotificationsBroadcasted?: () => void;
   onProfileUpdated: (newToken: string, updatedUser: NasUser) => void;
   onNasItemsAdded?: () => void;
+  onPlayMediaId?: (mediaId: string) => void;
 }
 
 export const AdminView: React.FC<AdminViewProps> = ({
   user,
   token,
+  assistantAvatarUrl,
+  onAssistantAvatarUpdated,
+  onNotificationsBroadcasted,
   onProfileUpdated,
   onNasItemsAdded,
+  onPlayMediaId,
 }) => {
+  const [activeTab, setActiveTab] = useState<AdminSectionTab>('all');
+
+  // Admin-Benachrichtigungen an alle Benutzer
+  const [broadcastTitle, setBroadcastTitle] = useState('');
+  const [broadcastMessage, setBroadcastMessage] = useState('');
+  const [sendingBroadcast, setSendingBroadcast] = useState(false);
+  const [broadcastError, setBroadcastError] = useState<string | null>(null);
+  const [broadcastNotice, setBroadcastNotice] = useState<string | null>(null);
+  const [broadcastHistory, setBroadcastHistory] = useState<
+    AdminBroadcastNotificationSummary[]
+  >([]);
+  const [loadingBroadcasts, setLoadingBroadcasts] = useState(true);
+  const [deletingBroadcastId, setDeletingBroadcastId] = useState<string | null>(null);
+
   const [profiles, setProfiles] = useState<AdminProfileEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [adminBusyUser, setAdminBusyUser] = useState<string | null>(null);
@@ -98,16 +266,54 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [createFskLimit, setCreateFskLimit] = useState<FskLevel>(12);
   const [creatingProfile, setCreatingProfile] = useState(false);
 
+  // Datei-Upload aufs NAS (Drag-and-Drop-Zone über /api/nas/upload)
+  const [isDragActive, setIsDragActive] = useState(false);
+  const [uploadQueue, setUploadQueue] = useState<StagedUploadFile[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [defaultUploadFolder, setDefaultUploadFolder] = useState('');
+  const [defaultUploadFsk, setDefaultUploadFsk] = useState<FskLevel>(0);
+  const [notifyAfterUpload, setNotifyAfterUpload] = useState(true);
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const activeUploadXhrRef = React.useRef<XMLHttpRequest | null>(null);
+  const dragDepthRef = React.useRef(0);
+
+  // Manuelle NAS-Inhalte hinzufügen
   const [nasItemTitle, setNasItemTitle] = useState('');
   const [nasItemKind, setNasItemKind] = useState<MediaKind>('movie');
   const [nasItemGenre, setNasItemGenre] = useState('');
+  const [nasItemYear, setNasItemYear] = useState<number>(new Date().getFullYear());
   const [nasItemFsk, setNasItemFsk] = useState<FskLevel>(0);
+  const [nasItemPath, setNasItemPath] = useState('');
+  const [nasItemDuration, setNasItemDuration] = useState<number>(108);
+  const [nasItemSynopsis, setNasItemSynopsis] = useState('');
   const [stagedNasItems, setStagedNasItems] = useState<
-    Array<{ title: string; kind: MediaKind; genre: string; fsk: FskLevel }>
+    Array<{
+      title: string;
+      kind: MediaKind;
+      genre: string;
+      year: number;
+      fsk: FskLevel;
+      nasPath?: string;
+      totalDurationMinutes?: number;
+      synopsis?: string;
+    }>
   >([]);
   const [addingNasItems, setAddingNasItems] = useState(false);
   const [nasAddError, setNasAddError] = useState<string | null>(null);
   const [nasAddNotice, setNasAddNotice] = useState<string | null>(null);
+
+  // Vorhandener NAS-Medienbestand (Admin-Verwaltung)
+  const [adminCatalog, setAdminCatalog] = useState<AdminNasCatalogItem[]>([]);
+  const [loadingCatalog, setLoadingCatalog] = useState(true);
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogKindFilter, setCatalogKindFilter] = useState<'all' | MediaKind>('all');
+  const [catalogBusyId, setCatalogBusyId] = useState<string | null>(null);
+  const [catalogDeleteTarget, setCatalogDeleteTarget] = useState<string | null>(null);
+  const [editingCatalogItem, setEditingCatalogItem] = useState<AdminNasCatalogItem | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogNotice, setCatalogNotice] = useState<string | null>(null);
 
   const [savedAllowedProtocols, setSavedAllowedProtocols] = useState<NasProtocolId[]>([
     ...ALL_NAS_PROTOCOLS,
@@ -133,7 +339,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [webdavSecretDraft, setWebdavSecretDraft] = useState('');
   const [showWebdavSecret, setShowWebdavSecret] = useState(false);
   const [webdavRemotePathDraft, setWebdavRemotePathDraft] = useState(
-    '/marcente-userdata-vault.enc.json'
+    '/entencenter-userdata-vault.enc.json'
   );
   const [userStorageError, setUserStorageError] = useState<string | null>(null);
   const [userStorageNotice, setUserStorageNotice] = useState<string | null>(null);
@@ -149,6 +355,34 @@ export const AdminView: React.FC<AdminViewProps> = ({
     envelope: EncryptedCloudVaultEnvelope;
     activateCloudMode: boolean;
   } | null>(null);
+
+  // Enten-Assistent Avatar-Set (Standard-Avatar vs. benutzerdefinierter Upload)
+  const [assistantAvatarState, setAssistantAvatarState] = useState<{
+    avatarUrl: string;
+    defaultAvatarUrl: string;
+    isCustom: boolean;
+  }>(() => ({
+    avatarUrl: assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL,
+    defaultAvatarUrl: DEFAULT_ASSISTANT_AVATAR_URL,
+    isCustom: Boolean(
+      assistantAvatarUrl && assistantAvatarUrl !== DEFAULT_ASSISTANT_AVATAR_URL
+    ),
+  }));
+  const [loadingAssistantAvatar, setLoadingAssistantAvatar] = useState(true);
+  const [savingAssistantAvatar, setSavingAssistantAvatar] = useState(false);
+  const [assistantAvatarDragActive, setAssistantAvatarDragActive] = useState(false);
+  const [assistantAvatarError, setAssistantAvatarError] = useState<string | null>(null);
+  const [assistantAvatarNotice, setAssistantAvatarNotice] = useState<string | null>(null);
+  const assistantAvatarInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!assistantAvatarUrl) return;
+    setAssistantAvatarState((prev) => ({
+      ...prev,
+      avatarUrl: assistantAvatarUrl,
+      isCustom: assistantAvatarUrl !== prev.defaultAvatarUrl,
+    }));
+  }, [assistantAvatarUrl]);
 
   const loadProfiles = useCallback(async () => {
     if (user.role !== 'admin') {
@@ -220,7 +454,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         setWebdavUrlDraft(data.config.webdavUrl || '');
         setWebdavUsernameDraft(data.config.webdavUsername || '');
         setWebdavRemotePathDraft(
-          data.config.webdavRemotePath || '/marcente-userdata-vault.enc.json'
+          data.config.webdavRemotePath || '/entencenter-userdata-vault.enc.json'
         );
       }
     } catch {
@@ -253,15 +487,279 @@ export const AdminView: React.FC<AdminViewProps> = ({
     };
   }, [googleAccessToken]);
 
+  const loadAdminCatalog = useCallback(async () => {
+    if (user.role !== 'admin') {
+      setAdminCatalog([]);
+      setLoadingCatalog(false);
+      return;
+    }
+    setLoadingCatalog(true);
+    try {
+      const res = await fetch('/api/nas/admin/library', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { items?: AdminNasCatalogItem[] };
+        setAdminCatalog(data.items ?? []);
+      }
+    } catch {
+      setCatalogError('NAS-Medienbestand konnte nicht geladen werden.');
+    } finally {
+      setLoadingCatalog(false);
+    }
+  }, [token, user.role]);
+
+  const loadAssistantAvatar = useCallback(async () => {
+    if (user.role !== 'admin') {
+      setLoadingAssistantAvatar(false);
+      return;
+    }
+    setLoadingAssistantAvatar(true);
+    try {
+      const res = await fetch('/api/nas/assistant-avatar', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          avatarUrl?: string;
+          defaultAvatarUrl?: string;
+          isCustom?: boolean;
+        };
+        const defaultUrl = data.defaultAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
+        const activeUrl = data.avatarUrl || defaultUrl;
+        setAssistantAvatarState({
+          avatarUrl: activeUrl,
+          defaultAvatarUrl: defaultUrl,
+          isCustom: Boolean(data.isCustom && activeUrl !== defaultUrl),
+        });
+      }
+    } catch {
+      setAssistantAvatarError('Avatar des Enten-Assistenten konnte nicht geladen werden.');
+    } finally {
+      setLoadingAssistantAvatar(false);
+    }
+  }, [token, user.role]);
+
+  const loadAdminBroadcasts = useCallback(async () => {
+    if (user.role !== 'admin') {
+      setBroadcastHistory([]);
+      setLoadingBroadcasts(false);
+      return;
+    }
+    setLoadingBroadcasts(true);
+    try {
+      const res = await fetch('/api/nas/admin/notifications', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          broadcasts?: AdminBroadcastNotificationSummary[];
+        };
+        setBroadcastHistory(data.broadcasts ?? []);
+      }
+    } catch {
+      setBroadcastError('Gesendete Admin-Benachrichtigungen konnten nicht geladen werden.');
+    } finally {
+      setLoadingBroadcasts(false);
+    }
+  }, [token, user.role]);
+
   useEffect(() => {
     void loadProfiles();
     void loadAllowedAuthMethods();
     void loadUserStorageSettings();
-  }, [loadProfiles, loadAllowedAuthMethods, loadUserStorageSettings]);
+    void loadAdminCatalog();
+    void loadAssistantAvatar();
+    void loadAdminBroadcasts();
+  }, [
+    loadProfiles,
+    loadAllowedAuthMethods,
+    loadUserStorageSettings,
+    loadAdminCatalog,
+    loadAssistantAvatar,
+    loadAdminBroadcasts,
+  ]);
 
   if (user.role !== 'admin') {
     return null;
   }
+
+  const handleSendAdminBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanTitle = broadcastTitle.trim();
+    const cleanMessage = broadcastMessage.trim();
+
+    if (cleanTitle.length < 2) {
+      setBroadcastError('Bitte gib einen Betreff mit mindestens 2 Zeichen ein.');
+      setBroadcastNotice(null);
+      return;
+    }
+    if (cleanMessage.length < 2) {
+      setBroadcastError('Bitte gib eine Nachricht mit mindestens 2 Zeichen ein.');
+      setBroadcastNotice(null);
+      return;
+    }
+
+    setSendingBroadcast(true);
+    setBroadcastError(null);
+    setBroadcastNotice(null);
+    try {
+      const res = await fetch('/api/nas/admin/notifications', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          title: cleanTitle,
+          message: cleanMessage,
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        notifiedUsers?: number;
+        broadcasts?: AdminBroadcastNotificationSummary[];
+      };
+      if (!res.ok) {
+        setBroadcastError(
+          data.error || 'Benachrichtigung konnte nicht an alle Benutzer gesendet werden.'
+        );
+        return;
+      }
+      if (Array.isArray(data.broadcasts)) {
+        setBroadcastHistory(data.broadcasts);
+      }
+      setBroadcastTitle('');
+      setBroadcastMessage('');
+      setBroadcastNotice(
+        `Benachrichtigung „${cleanTitle}“ erfolgreich an alle ${data.notifiedUsers ?? profiles.length} Benutzer gesendet.`
+      );
+      onNotificationsBroadcasted?.();
+    } catch {
+      setBroadcastError('Verbindung zum NAS beim Senden der Benachrichtigung fehlgeschlagen.');
+    } finally {
+      setSendingBroadcast(false);
+    }
+  };
+
+  const handleDeleteAdminBroadcast = async (broadcastId: string) => {
+    setDeletingBroadcastId(broadcastId);
+    setBroadcastError(null);
+    setBroadcastNotice(null);
+    try {
+      const res = await fetch(
+        `/api/nas/admin/notifications/${encodeURIComponent(broadcastId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      const data = (await res.json()) as {
+        error?: string;
+        broadcasts?: AdminBroadcastNotificationSummary[];
+      };
+      if (!res.ok) {
+        setBroadcastError(data.error || 'Benachrichtigung konnte nicht zurückgezogen werden.');
+        return;
+      }
+      if (Array.isArray(data.broadcasts)) {
+        setBroadcastHistory(data.broadcasts);
+      }
+      setBroadcastNotice('Benachrichtigung wurde für alle Benutzer zurückgezogen.');
+      onNotificationsBroadcasted?.();
+    } catch {
+      setBroadcastError('Verbindung zum NAS beim Entfernen der Benachrichtigung fehlgeschlagen.');
+    } finally {
+      setDeletingBroadcastId(null);
+    }
+  };
+
+  const handleUploadAssistantAvatarFile = async (file: File) => {
+    setSavingAssistantAvatar(true);
+    setAssistantAvatarError(null);
+    setAssistantAvatarNotice(null);
+    try {
+      const compressedDataUrl = await resizeAssistantAvatarToDataUrl(file);
+      const res = await fetch('/api/nas/admin/assistant-avatar', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ avatarUrl: compressedDataUrl }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        avatarUrl?: string;
+        defaultAvatarUrl?: string;
+        isCustom?: boolean;
+      };
+      if (!res.ok) {
+        setAssistantAvatarError(
+          data.error || 'Avatar des Enten-Assistenten konnte nicht gespeichert werden.'
+        );
+        return;
+      }
+      const nextUrl = data.avatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
+      const defaultUrl = data.defaultAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
+      setAssistantAvatarState({
+        avatarUrl: nextUrl,
+        defaultAvatarUrl: defaultUrl,
+        isCustom: Boolean(data.isCustom),
+      });
+      onAssistantAvatarUpdated?.(nextUrl);
+      setAssistantAvatarNotice(
+        'Neues Avatarbild für den Enten-Assistenten auf dem NAS gespeichert und für alle Profile aktiviert.'
+      );
+    } catch (err) {
+      setAssistantAvatarError(
+        err instanceof Error ? err.message : 'Bilddatei konnte nicht verarbeitet werden.'
+      );
+    } finally {
+      setSavingAssistantAvatar(false);
+    }
+  };
+
+  const handleResetAssistantAvatar = async () => {
+    setSavingAssistantAvatar(true);
+    setAssistantAvatarError(null);
+    setAssistantAvatarNotice(null);
+    try {
+      const res = await fetch('/api/nas/admin/assistant-avatar', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ avatarUrl: null }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        avatarUrl?: string;
+        defaultAvatarUrl?: string;
+        isCustom?: boolean;
+      };
+      if (!res.ok) {
+        setAssistantAvatarError(
+          data.error || 'Standard-Avatar konnte nicht wiederhergestellt werden.'
+        );
+        return;
+      }
+      const defaultUrl = data.defaultAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
+      const nextUrl = data.avatarUrl || defaultUrl;
+      setAssistantAvatarState({
+        avatarUrl: nextUrl,
+        defaultAvatarUrl: defaultUrl,
+        isCustom: false,
+      });
+      onAssistantAvatarUpdated?.(nextUrl);
+      setAssistantAvatarNotice('Standard-Avatar des Enten-Assistenten wurde wiederhergestellt.');
+    } catch {
+      setAssistantAvatarError('Verbindung zum NAS beim Zurücksetzen fehlgeschlagen.');
+    } finally {
+      setSavingAssistantAvatar(false);
+    }
+  };
 
   const handleAdminUpdateProfile = async (
     targetUsername: string,
@@ -779,7 +1277,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       } else {
         payload.webdavUrl = webdavUrlDraft.trim();
         payload.webdavUsername = webdavUsernameDraft.trim();
-        payload.webdavRemotePath = webdavRemotePathDraft.trim() || '/marcente-userdata-vault.enc.json';
+        payload.webdavRemotePath = webdavRemotePathDraft.trim() || '/entencenter-userdata-vault.enc.json';
         if (webdavSecretDraft.length > 0) {
           payload.webdavSecret = webdavSecretDraft;
         }
@@ -867,10 +1365,388 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   };
 
+  const uploadedCatalogCount = adminCatalog.filter((c) => c.hasUploadedFile).length;
+
+  const probeMediaDurationMinutes = (file: File, kind: MediaKind): Promise<number | null> =>
+    new Promise((resolve) => {
+      if (kind !== 'movie' && kind !== 'series' && kind !== 'video' && kind !== 'music') {
+        resolve(null);
+        return;
+      }
+      const objectUrl = URL.createObjectURL(file);
+      const el = document.createElement(kind === 'music' ? 'audio' : 'video');
+      el.preload = 'metadata';
+      const timer = window.setTimeout(() => {
+        URL.revokeObjectURL(objectUrl);
+        resolve(null);
+      }, 2500);
+      el.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        const dur = el.duration;
+        URL.revokeObjectURL(objectUrl);
+        if (Number.isFinite(dur) && dur > 0) {
+          resolve(Math.max(1, Math.round(dur / 60)));
+        } else {
+          resolve(null);
+        }
+      };
+      el.onerror = () => {
+        window.clearTimeout(timer);
+        URL.revokeObjectURL(objectUrl);
+        resolve(null);
+      };
+      el.src = objectUrl;
+    });
+
+  const enqueueFilesForNasUpload = (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    setUploadError(null);
+    setUploadNotice(null);
+
+    const newEntries: StagedUploadFile[] = files.map((file) => {
+      const detectedKind = inferKindFromBrowserFile(file);
+      const defaultDur =
+        detectedKind === 'movie'
+          ? 90
+          : detectedKind === 'series'
+            ? 45
+            : detectedKind === 'music'
+              ? 4
+              : detectedKind === 'video'
+                ? 5
+                : 1;
+      return {
+        localId: `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        title: deriveTitleFromFileName(file.name),
+        kind: detectedKind,
+        genre: MEDIA_KIND_LABELS[detectedKind],
+        year: new Date().getFullYear(),
+        fsk: defaultUploadFsk,
+        nasFolder: defaultUploadFolder.trim() || DEFAULT_NAS_FOLDER_BY_KIND[detectedKind],
+        durationMinutes: defaultDur,
+        totalEpisodes: 1,
+        synopsis: '',
+        coverFile: null,
+        status: 'queued',
+        progress: 0,
+        loadedBytes: 0,
+      };
+    });
+
+    setUploadQueue((prev) => [...prev, ...newEntries]);
+
+    // Dauer im Browser aus Video-/Audio-Metadaten ermitteln
+    for (const entry of newEntries) {
+      void probeMediaDurationMinutes(entry.file, entry.kind).then((mins) => {
+        if (mins !== null) {
+          setUploadQueue((prev) =>
+            prev.map((q) => (q.localId === entry.localId ? { ...q, durationMinutes: mins } : q))
+          );
+        }
+      });
+    }
+  };
+
+  const handleZoneDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDragActive(true);
+  };
+
+  const handleZoneDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isDragActive) setIsDragActive(true);
+  };
+
+  const handleZoneDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragActive(false);
+    }
+  };
+
+  const handleZoneDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDragActive(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      enqueueFilesForNasUpload(e.dataTransfer.files);
+    }
+  };
+
+  const uploadSingleFileWithProgress = (
+    entry: StagedUploadFile,
+    deferNotify: boolean
+  ): Promise<{ id: string; title: string }> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      activeUploadXhrRef.current = xhr;
+      xhr.open('POST', '/api/nas/upload', true);
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('x-nas-filename', encodeURIComponent(entry.file.name));
+      xhr.setRequestHeader('x-nas-mime', encodeURIComponent(entry.file.type || 'application/octet-stream'));
+      xhr.setRequestHeader('x-nas-title', encodeURIComponent(entry.title.trim() || entry.file.name));
+      xhr.setRequestHeader('x-nas-kind', encodeURIComponent(entry.kind));
+      xhr.setRequestHeader('x-nas-genre', encodeURIComponent(entry.genre.trim() || MEDIA_KIND_LABELS[entry.kind]));
+      xhr.setRequestHeader('x-nas-year', String(entry.year || new Date().getFullYear()));
+      xhr.setRequestHeader('x-nas-fsk', String(entry.fsk));
+      xhr.setRequestHeader('x-nas-folder', encodeURIComponent(entry.nasFolder.trim() || DEFAULT_NAS_FOLDER_BY_KIND[entry.kind]));
+      xhr.setRequestHeader('x-nas-duration', String(entry.durationMinutes || 1));
+      xhr.setRequestHeader('x-nas-episodes', String(entry.totalEpisodes || 1));
+      xhr.setRequestHeader('x-nas-synopsis', encodeURIComponent(entry.synopsis.trim()));
+      xhr.setRequestHeader('x-nas-defer-notify', deferNotify ? '1' : '0');
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          const pct = Math.min(99, Math.round((evt.loaded / evt.total) * 100));
+          setUploadQueue((prev) =>
+            prev.map((q) =>
+              q.localId === entry.localId
+                ? { ...q, status: 'uploading', progress: pct, loadedBytes: evt.loaded }
+                : q
+            )
+          );
+        }
+      };
+
+      xhr.onload = () => {
+        activeUploadXhrRef.current = null;
+        let parsed: { error?: string; item?: { id: string; title: string } } = {};
+        try {
+          parsed = JSON.parse(xhr.responseText || '{}') as {
+            error?: string;
+            item?: { id: string; title: string };
+          };
+        } catch {
+          // Ignorieren
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.item) {
+          resolve(parsed.item);
+        } else {
+          reject(new Error(parsed.error || `Upload fehlgeschlagen (HTTP ${xhr.status}).`));
+        }
+      };
+
+      xhr.onerror = () => {
+        activeUploadXhrRef.current = null;
+        reject(new Error('Netzwerkfehler während der Dateiübertragung zum NAS.'));
+      };
+
+      xhr.onabort = () => {
+        activeUploadXhrRef.current = null;
+        reject(new Error('Upload abgebrochen.'));
+      };
+
+      xhr.send(entry.file);
+    });
+
+  const handleStartNasUpload = async () => {
+    const pendingItems = uploadQueue.filter(
+      (item) => item.status === 'queued' || item.status === 'error'
+    );
+    if (pendingItems.length === 0 || uploadingFiles) return;
+
+    setUploadingFiles(true);
+    setUploadError(null);
+    setUploadNotice(null);
+
+    const createdIds: string[] = [];
+    let successCount = 0;
+    let errorCount = 0;
+
+    for (const entry of pendingItems) {
+      setUploadQueue((prev) =>
+        prev.map((q) =>
+          q.localId === entry.localId
+            ? { ...q, status: 'uploading', progress: 0, loadedBytes: 0, errorMessage: undefined }
+            : q
+        )
+      );
+
+      try {
+        const uploadedItem = await uploadSingleFileWithProgress(entry, true);
+
+        if (entry.coverFile) {
+          await fetch(`/api/nas/library/items/${encodeURIComponent(uploadedItem.id)}/cover`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': entry.coverFile.type || 'image/jpeg',
+              'x-nas-filename': encodeURIComponent(entry.coverFile.name),
+              'x-nas-mime': encodeURIComponent(entry.coverFile.type || 'image/jpeg'),
+            },
+            body: entry.coverFile,
+          });
+        }
+
+        createdIds.push(uploadedItem.id);
+        successCount += 1;
+        setUploadQueue((prev) =>
+          prev.map((q) =>
+            q.localId === entry.localId
+              ? {
+                  ...q,
+                  status: 'done',
+                  progress: 100,
+                  loadedBytes: entry.file.size,
+                  uploadedItemId: uploadedItem.id,
+                }
+              : q
+          )
+        );
+      } catch (err) {
+        errorCount += 1;
+        const msg = err instanceof Error ? err.message : 'Upload fehlgeschlagen.';
+        setUploadQueue((prev) =>
+          prev.map((q) =>
+            q.localId === entry.localId
+              ? { ...q, status: 'error', errorMessage: msg }
+              : q
+          )
+        );
+      }
+    }
+
+    let notifiedCount = 0;
+    if (createdIds.length > 0 && notifyAfterUpload) {
+      try {
+        const batchRes = await fetch('/api/nas/library/notify-batch', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ itemIds: createdIds }),
+        });
+        if (batchRes.ok) {
+          const batchData = (await batchRes.json()) as { notifiedUsers?: number };
+          notifiedCount = batchData.notifiedUsers ?? 0;
+        }
+      } catch {
+        // Ignorieren
+      }
+    }
+
+    setUploadingFiles(false);
+
+    if (successCount > 0) {
+      setUploadNotice(
+        notifyAfterUpload
+          ? `${successCount} Datei(en) erfolgreich über /api/nas/upload auf das NAS geladen. Der Enten-Assistent hat ${notifiedCount} Benutzer benachrichtigt.`
+          : `${successCount} Datei(en) erfolgreich über /api/nas/upload auf das NAS geladen.`
+      );
+      await loadAdminCatalog();
+      onNasItemsAdded?.();
+    }
+    if (errorCount > 0) {
+      setUploadError(`${errorCount} Datei(en) konnten nicht vollständig übertragen werden.`);
+    }
+  };
+
+  const handleAbortActiveUpload = () => {
+    activeUploadXhrRef.current?.abort();
+  };
+
+  const handleUpdateCatalogItem = async (
+    itemId: string,
+    updates: Partial<AdminNasCatalogItem>,
+    successMsg: string
+  ) => {
+    setCatalogBusyId(itemId);
+    setCatalogError(null);
+    setCatalogNotice(null);
+    try {
+      const res = await fetch(`/api/nas/admin/library/${encodeURIComponent(itemId)}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(updates),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setCatalogError(data.error || 'NAS-Eintrag konnte nicht aktualisiert werden.');
+        return;
+      }
+      setEditingCatalogItem(null);
+      setCatalogNotice(successMsg);
+      await loadAdminCatalog();
+      onNasItemsAdded?.();
+    } catch {
+      setCatalogError('Verbindung zum NAS beim Speichern fehlgeschlagen.');
+    } finally {
+      setCatalogBusyId(null);
+    }
+  };
+
+  const handleDeleteCatalogItem = async (itemId: string) => {
+    setCatalogBusyId(itemId);
+    setCatalogError(null);
+    setCatalogNotice(null);
+    try {
+      const res = await fetch(`/api/nas/admin/library/${encodeURIComponent(itemId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setCatalogError(data.error || 'Eintrag konnte nicht vom NAS entfernt werden.');
+        return;
+      }
+      setCatalogDeleteTarget(null);
+      setCatalogNotice('Inhalt und zugehörige Upload-Datei wurden vom NAS entfernt.');
+      await loadAdminCatalog();
+      onNasItemsAdded?.();
+    } catch {
+      setCatalogError('Verbindung zum NAS beim Löschen fehlgeschlagen.');
+    } finally {
+      setCatalogBusyId(null);
+    }
+  };
+
+  const totalQueueBytes = uploadQueue.reduce((acc, q) => acc + q.file.size, 0);
+  const loadedQueueBytes = uploadQueue.reduce(
+    (acc, q) => acc + (q.status === 'done' ? q.file.size : q.loadedBytes),
+    0
+  );
+  const overallUploadPercent =
+    totalQueueBytes > 0 ? Math.min(100, Math.round((loadedQueueBytes / totalQueueBytes) * 100)) : 0;
+  const pendingUploadCount = uploadQueue.filter(
+    (q) => q.status === 'queued' || q.status === 'error'
+  ).length;
+
+  const filteredAdminCatalog = adminCatalog.filter((entry) => {
+    if (catalogKindFilter !== 'all' && entry.kind !== catalogKindFilter) return false;
+    const q = catalogSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      entry.title.toLowerCase().includes(q) ||
+      entry.genre.toLowerCase().includes(q) ||
+      entry.nasPath.toLowerCase().includes(q)
+    );
+  });
+
+  const showNotificationsSection = activeTab === 'all' || activeTab === 'notifications';
+  const showAssistantSection = activeTab === 'all' || activeTab === 'assistant';
+  const showContentSection = activeTab === 'all' || activeTab === 'content';
+  const showProfilesSection = activeTab === 'all' || activeTab === 'profiles';
+  const showAuthSection = activeTab === 'all' || activeTab === 'auth';
+  const showStorageSection = activeTab === 'all' || activeTab === 'storage';
+
   return (
     <div className="max-w-5xl mx-auto space-y-6">
       {/* Übersichtskarten */}
-      <section className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-[#121722] border border-slate-800/80 rounded-2xl p-5">
           <p className="text-xs text-slate-400">Profile auf dem NAS</p>
           <p className="font-display text-2xl font-bold text-white mt-1 tabular-nums">
@@ -890,7 +1766,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
           </p>
         </div>
         <div className="bg-[#121722] border border-slate-800/80 rounded-2xl p-5">
-          <p className="text-xs text-slate-400">Profile mit Jugendschutz (&lt; FSK 18)</p>
+          <p className="text-xs text-slate-400">Jugendschutz (&lt; FSK 18)</p>
           <p className="font-display text-2xl font-bold text-sky-300 mt-1 tabular-nums">
             {protectedCount}
           </p>
@@ -898,9 +1774,437 @@ export const AdminView: React.FC<AdminViewProps> = ({
             Inhalte werden automatisch nach FSK gefiltert
           </p>
         </div>
+        <button
+          type="button"
+          onClick={() => setActiveTab('content')}
+          className="bg-[#121722] hover:bg-slate-800/40 border border-slate-800/80 hover:border-amber-400/50 rounded-2xl p-5 text-left transition-colors"
+        >
+          <p className="text-xs text-slate-400">NAS-Inhalte &amp; Uploads</p>
+          <p className="font-display text-2xl font-bold text-emerald-300 mt-1 tabular-nums">
+            {adminCatalog.length}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+            Davon {uploadedCatalogCount} direkt hochgeladene Datei(en)
+          </p>
+        </button>
       </section>
 
+      {/* Admin-Bereichsnavigation */}
+      <nav
+        aria-label="Admin-Bereiche"
+        className="flex flex-wrap items-center gap-2 p-1.5 rounded-xl bg-[#121722] border border-slate-800/80"
+      >
+        {(
+          [
+            { id: 'all', label: 'Alle Bereiche' },
+            { id: 'notifications', label: `Benachrichtigungen (${broadcastHistory.length})` },
+            { id: 'assistant', label: 'Enten-Assistent' },
+            { id: 'content', label: `NAS-Inhalte & Datei-Upload (${adminCatalog.length})` },
+            { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
+            { id: 'auth', label: 'NAS-Anmeldewege' },
+            { id: 'storage', label: 'Nutzerdaten & Cloud' },
+          ] as Array<{ id: AdminSectionTab; label: string }>
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveTab(tab.id)}
+            className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+              activeTab === tab.id
+                ? 'bg-amber-400 text-slate-950 font-semibold'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </nav>
+
+      {/* Benachrichtigungen an alle Benutzer */}
+      {showNotificationsSection && (
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+              <Bell className="w-5 h-5" />
+            </span>
+            <div className="min-w-0">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                Benachrichtigungen an alle Benutzer
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Verfasse eine Mitteilung vom Administrator, die sofort in der Benachrichtigungsglocke
+                aller registrierten NAS-Benutzer erscheint.
+              </p>
+            </div>
+          </div>
+
+          <span className="text-[11px] font-mono text-slate-300 bg-[#0B0E14] border border-slate-800 px-3 py-1 rounded-lg whitespace-nowrap tabular-nums">
+            Empfänger: {profiles.length} Benutzer
+          </span>
+        </div>
+
+        <div className="p-6 space-y-6">
+          <form onSubmit={(e) => void handleSendAdminBroadcast(e)} className="space-y-4">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="admin-broadcast-title"
+                className="block text-xs font-medium text-slate-300"
+              >
+                Betreff / Titel
+              </label>
+              <input
+                id="admin-broadcast-title"
+                type="text"
+                maxLength={120}
+                value={broadcastTitle}
+                onChange={(e) => setBroadcastTitle(e.target.value)}
+                placeholder="z. B. Wartungsfenster auf dem NAS oder Neue Filme verfügbar"
+                className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="admin-broadcast-message"
+                  className="block text-xs font-medium text-slate-300"
+                >
+                  Nachricht an alle Benutzer
+                </label>
+                <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                  {broadcastMessage.length} / 2000
+                </span>
+              </div>
+              <textarea
+                id="admin-broadcast-message"
+                rows={4}
+                maxLength={2000}
+                value={broadcastMessage}
+                onChange={(e) => setBroadcastMessage(e.target.value)}
+                placeholder="Schreibe hier deine Benachrichtigung für alle Benutzer von EntenCenter..."
+                className="w-full px-3.5 py-2.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 resize-y"
+              />
+            </div>
+
+            {broadcastError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-center gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{broadcastError}</span>
+              </div>
+            )}
+
+            {broadcastNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-center gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{broadcastNotice}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <p className="text-[11px] text-slate-400">
+                Wird zentral auf dem NAS gespeichert und per Echtzeit-Sync an alle angemeldeten
+                Profile zugestellt.
+              </p>
+
+              <button
+                type="submit"
+                disabled={sendingBroadcast}
+                className="px-4 py-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ml-auto"
+              >
+                {sendingBroadcast ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Send className="w-4 h-4" />
+                )}
+                <span>
+                  {sendingBroadcast
+                    ? 'Sende Benachrichtigung...'
+                    : `An alle Benutzer senden (${profiles.length})`}
+                </span>
+              </button>
+            </div>
+          </form>
+
+          {/* Verlauf gesendeter Admin-Benachrichtigungen */}
+          <div className="pt-5 border-t border-slate-800/80 space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Gesendete Admin-Benachrichtigungen ({broadcastHistory.length})
+              </h3>
+              <button
+                type="button"
+                onClick={() => void loadAdminBroadcasts()}
+                disabled={loadingBroadcasts}
+                className="text-xs text-slate-400 hover:text-white flex items-center gap-1.5 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingBroadcasts ? 'animate-spin' : ''}`} />
+                <span>Aktualisieren</span>
+              </button>
+            </div>
+
+            {loadingBroadcasts ? (
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 text-xs text-slate-400 flex items-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Lade gesendete Benachrichtigungen...</span>
+              </div>
+            ) : broadcastHistory.length === 0 ? (
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 text-xs text-slate-400">
+                Noch keine Admin-Benachrichtigungen an alle Benutzer gesendet.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {broadcastHistory.map((item) => (
+                  <div
+                    key={item.broadcastId}
+                    className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-col sm:flex-row sm:items-start justify-between gap-3"
+                  >
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-semibold text-white">{item.title}</p>
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded border border-slate-700 bg-slate-900 text-slate-300 tabular-nums">
+                          {item.readCount}/{item.recipientCount} gelesen
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-300 whitespace-pre-line">{item.message}</p>
+                      <p className="text-[11px] text-slate-500 tabular-nums">
+                        {item.senderLabel} ·{' '}
+                        {new Date(item.createdAt).toLocaleString('de-DE')}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={deletingBroadcastId === item.broadcastId}
+                      onClick={() => void handleDeleteAdminBroadcast(item.broadcastId)}
+                      className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-rose-950/60 border border-slate-800 hover:border-rose-700/70 text-xs text-slate-300 hover:text-rose-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Für alle entfernen</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+      )}
+
+      {/* Enten-Assistent: Avatar-Set & Standard-Avatar */}
+      {showAssistantSection && (
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5" />
+            </span>
+            <div className="min-w-0">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                Enten-Assistent · Avatar-Set verwalten
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Ändere das Avatarbild der KI („Frag die Ente“, Empfehlungen &amp; Assistent-Chat) per
+                Upload oder setze es jederzeit auf den hinterlegten Standard-Avatar zurück.
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`text-[11px] font-semibold px-3 py-1 rounded-lg border whitespace-nowrap ${
+              assistantAvatarState.isCustom
+                ? 'bg-sky-500/15 border-sky-400/50 text-sky-200'
+                : 'bg-amber-400/15 border-amber-400/40 text-amber-300'
+            }`}
+          >
+            {assistantAvatarState.isCustom ? 'Benutzerdefinierter Avatar aktiv' : 'Standard-Avatar aktiv'}
+          </span>
+        </div>
+
+        <div className="p-6 space-y-5">
+          <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-6 items-start">
+            {/* Vorschau: Aktiver Avatar & Standard-Avatar */}
+            <div className="space-y-3">
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-col items-center text-center gap-3">
+                <div className="relative w-32 h-32 rounded-2xl overflow-hidden bg-slate-900 border-2 border-amber-400/50 shadow-lg">
+                  {loadingAssistantAvatar ? (
+                    <div className="w-full h-full flex items-center justify-center text-slate-400">
+                      <Loader2 className="w-6 h-6 animate-spin" />
+                    </div>
+                  ) : (
+                    <img
+                      src={assistantAvatarState.avatarUrl}
+                      alt="Aktiver Enten-Assistent Avatar"
+                      className="w-full h-full object-cover"
+                      onError={(e) => {
+                        e.currentTarget.src = DEFAULT_ASSISTANT_AVATAR_URL;
+                      }}
+                    />
+                  )}
+                </div>
+
+                <div>
+                  <p className="text-xs font-semibold text-white">Aktives KI-Avatarbild</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {assistantAvatarState.isCustom
+                      ? 'Eigenes Bild auf dem NAS gespeichert'
+                      : 'Standard-Avatar von EntenCenter'}
+                  </p>
+                </div>
+
+                {/* Kompakte runde Darstellung wie in Assistent-Widgets */}
+                <div className="w-full pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2 text-left">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <img
+                      src={assistantAvatarState.defaultAvatarUrl}
+                      alt="Standard-Avatar Vorschau"
+                      className="w-9 h-9 rounded-full object-cover border border-slate-700 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-slate-200 truncate">
+                        Standard-Avatar
+                      </p>
+                      <p className="text-[10px] text-slate-500 truncate">
+                        Werksseitig hinterlegt
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Upload-Zone & Aktionen */}
+            <div className="space-y-4">
+              <input
+                ref={assistantAvatarInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                className="hidden"
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0];
+                  e.target.value = '';
+                  if (chosen) {
+                    void handleUploadAssistantAvatarFile(chosen);
+                  }
+                }}
+              />
+
+              <div
+                onDragEnter={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAssistantAvatarDragActive(true);
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!assistantAvatarDragActive) setAssistantAvatarDragActive(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAssistantAvatarDragActive(false);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAssistantAvatarDragActive(false);
+                  const droppedFile = e.dataTransfer?.files?.[0];
+                  if (droppedFile) {
+                    void handleUploadAssistantAvatarFile(droppedFile);
+                  }
+                }}
+                onClick={() => {
+                  if (!savingAssistantAvatar) assistantAvatarInputRef.current?.click();
+                }}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if ((e.key === 'Enter' || e.key === ' ') && !savingAssistantAvatar) {
+                    e.preventDefault();
+                    assistantAvatarInputRef.current?.click();
+                  }
+                }}
+                aria-label="Avatarbild für Enten-Assistent hochladen oder hierher ziehen"
+                className={`rounded-2xl border-2 border-dashed p-6 text-center transition-colors cursor-pointer ${
+                  assistantAvatarDragActive
+                    ? 'border-amber-400 bg-amber-400/10'
+                    : 'border-slate-700/80 bg-[#0B0E14] hover:border-amber-400/60 hover:bg-slate-900/60'
+                }`}
+              >
+                <div className="w-12 h-12 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center mx-auto mb-3">
+                  {savingAssistantAvatar ? (
+                    <Loader2 className="w-6 h-6 animate-spin" />
+                  ) : (
+                    <Upload className="w-6 h-6" />
+                  )}
+                </div>
+                <p className="text-sm font-semibold text-white">
+                  {savingAssistantAvatar
+                    ? 'Avatarbild wird optimiert und auf dem NAS gespeichert...'
+                    : 'Neues Avatar-Set per Klick oder Drag & Drop hochladen'}
+                </p>
+                <p className="text-xs text-slate-400 mt-1">
+                  Unterstützt PNG, JPG, WebP und GIF · Wird automatisch quadratisch auf 512×512 px
+                  optimiert und zentral gespeichert.
+                </p>
+              </div>
+
+              {assistantAvatarError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-center gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{assistantAvatarError}</span>
+                </div>
+              )}
+
+              {assistantAvatarNotice && (
+                <div
+                  role="status"
+                  className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-center gap-2"
+                >
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>{assistantAvatarNotice}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={savingAssistantAvatar}
+                  onClick={() => assistantAvatarInputRef.current?.click()}
+                  className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>Avatar-Bild hochladen</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={savingAssistantAvatar || !assistantAvatarState.isCustom}
+                  onClick={() => void handleResetAssistantAvatar()}
+                  className="px-4 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 disabled:opacity-45 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Standard-Avatar wiederherstellen</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+      )}
+
       {/* Profilverwaltung, Admin-Rechte & Altersfreigabe */}
+      {showProfilesSection && (
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
         <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
@@ -1280,8 +2584,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
           )}
         </div>
       </section>
+      )}
 
       {/* Unterstützte NAS-Anmeldewege für Benutzer & Registrierung */}
+      {showAuthSection && (
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
         <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
@@ -1409,8 +2715,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
           </div>
         </div>
       </section>
+      )}
 
       {/* Nutzerdatenspeicherung: NAS vs. automatisch verschlüsselte Cloud + integrierte Cloud-Anmeldung */}
+      {showStorageSection && (
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
         <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
@@ -1769,7 +3077,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                               type="text"
                               value={webdavRemotePathDraft}
                               onChange={(e) => setWebdavRemotePathDraft(e.target.value)}
-                              placeholder="/marcente-userdata-vault.enc.json"
+                              placeholder="/entencenter-userdata-vault.enc.json"
                               className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
                             />
                           </div>
@@ -1912,47 +3220,884 @@ export const AdminView: React.FC<AdminViewProps> = ({
           )}
         </div>
       </section>
+      )}
 
-      {/* Neue Inhalte auf dem NAS hinzufügen (Enten-Assistent benachrichtigt alle Benutzer) */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-800/80 flex items-center gap-3.5">
-          <span className="w-10 h-10 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
-            <HardDrive className="w-5 h-5" />
-          </span>
-          <div className="min-w-0">
-            <h3 className="font-display text-base font-semibold text-white">
-              Neue Inhalte zum NAS hinzufügen
-            </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Füge Filme, Serien, Bilder, Musik, Videos oder sonstige Dateien hinzu — der Enten-Assistent schreibt automatisch allen Benutzern eine nach Kategorien aufgelistete Benachrichtigung.
-            </p>
-          </div>
-        </div>
-
-        <div className="p-6 space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="sm:col-span-2 lg:col-span-1">
-              <label className="block text-[11px] font-medium text-slate-300 mb-1">
-                Titel / Dateiname
-              </label>
-              <input
-                type="text"
-                value={nasItemTitle}
-                onChange={(e) => setNasItemTitle(e.target.value)}
-                placeholder="z.B. Polarlichter 2026"
-                className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
-              />
+      {/* Dateien aufs NAS laden (Drag & Drop über /api/nas/upload) + Neue Inhalte hinzufügen + Bestand verwalten */}
+      {showContentSection && (
+      <div className="space-y-6">
+        {/* 1. Drag-and-Drop Datei-Upload aufs NAS */}
+        <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+          <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <span className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                <Upload className="w-5 h-5" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-semibold text-white">
+                  Dateien direkt aufs NAS laden
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Ziehe Filme, Serien, Musik, Bilder oder Dokumente in die Upload-Zone — Übertragung
+                  mit Fortschrittsanzeige über <span className="font-mono text-slate-300">/api/nas/upload</span>.
+                </p>
+              </div>
             </div>
 
-            <div>
-              <label className="block text-[11px] font-medium text-slate-300 mb-1">
-                Kategorie
-              </label>
-              <select
-                value={nasItemKind}
-                onChange={(e) => setNasItemKind(e.target.value as MediaKind)}
-                className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+            <span className="text-[11px] font-mono text-slate-300 bg-[#0B0E14] border border-slate-800 px-3 py-1 rounded-lg whitespace-nowrap">
+              Max. 500 MB / Datei
+            </span>
+          </div>
+
+          <div className="p-6 space-y-5">
+            {/* Standard-Vorgaben für neue Uploads */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Standard-Zielordner auf dem NAS (optional)
+                </label>
+                <input
+                  type="text"
+                  value={defaultUploadFolder}
+                  onChange={(e) => setDefaultUploadFolder(e.target.value)}
+                  placeholder="Automatisch nach Kategorie (z. B. /mnt/nas/Filme)"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Standard-FSK für neue Dateien
+                </label>
+                <select
+                  value={defaultUploadFsk}
+                  onChange={(e) => setDefaultUploadFsk(Number(e.target.value) as FskLevel)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                >
+                  {FSK_LEVELS.map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      {FSK_DESCRIPTIONS[lvl]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex items-end pb-1">
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={notifyAfterUpload}
+                    onChange={(e) => setNotifyAfterUpload(e.target.checked)}
+                    className="accent-amber-400 rounded w-4 h-4"
+                  />
+                  <span>Alle Benutzer per Enten-Assistent benachrichtigen</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Drag-and-Drop-Zone */}
+            <div
+              role="region"
+              aria-label="Drag-and-Drop-Upload-Zone für NAS-Dateien"
+              onDragEnter={handleZoneDragEnter}
+              onDragOver={handleZoneDragOver}
+              onDragLeave={handleZoneDragLeave}
+              onDrop={handleZoneDrop}
+              className={`relative rounded-2xl border-2 border-dashed p-8 text-center transition-all ${
+                isDragActive
+                  ? 'border-amber-400 bg-amber-400/10 shadow-[0_0_0_1px_rgba(251,191,36,0.3)]'
+                  : 'border-slate-700/90 bg-[#0B0E14] hover:border-amber-400/60'
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    enqueueFilesForNasUpload(e.target.files);
+                    e.target.value = '';
+                  }
+                }}
+                className="sr-only"
+                aria-label="Dateien für NAS-Upload auswählen"
+              />
+
+              <div className="max-w-md mx-auto space-y-3">
+                <div
+                  className={`w-12 h-12 rounded-2xl mx-auto flex items-center justify-center border transition-colors ${
+                    isDragActive
+                      ? 'bg-amber-400 text-slate-950 border-amber-300'
+                      : 'bg-[#121722] text-amber-400 border-slate-800'
+                  }`}
+                >
+                  <FileUp className="w-6 h-6" />
+                </div>
+                <div className="space-y-1">
+                  <p className="font-display text-sm sm:text-base font-semibold text-white">
+                    {isDragActive
+                      ? 'Dateien jetzt hier loslassen zum Übertragen'
+                      : 'Dateien hierher ziehen & ablegen'}
+                  </p>
+                  <p className="text-xs text-slate-400">
+                    Unterstützt Videos (MP4, MKV, WebM, MOV), Musik (MP3, FLAC, WAV), Bilder (JPG,
+                    PNG, WebP) sowie PDFs &amp; Archive.
+                  </p>
+                </div>
+                <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={uploadingFiles}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>Dateien vom Gerät auswählen</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Gesamt-Fortschrittsanzeige während des Uploads */}
+            {(uploadingFiles || (uploadQueue.length > 0 && loadedQueueBytes > 0)) && (
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-amber-400/35 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-white flex items-center gap-2">
+                    {uploadingFiles ? (
+                      <Loader2 className="w-4 h-4 text-amber-400 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                    )}
+                    <span>
+                      {uploadingFiles
+                        ? 'Übertrage Dateien auf das NAS (/api/nas/upload)...'
+                        : 'Upload-Durchlauf abgeschlossen'}
+                    </span>
+                  </span>
+                  <span className="font-mono text-amber-300 tabular-nums font-semibold">
+                    {overallUploadPercent}% · {formatFileSizeCompact(loadedQueueBytes)} /{' '}
+                    {formatFileSizeCompact(totalQueueBytes)}
+                  </span>
+                </div>
+                <div className="w-full h-2.5 rounded-full bg-slate-900 overflow-hidden border border-slate-800">
+                  <div
+                    className={`h-full transition-all duration-150 ${
+                      uploadingFiles ? 'bg-amber-400' : 'bg-emerald-400'
+                    }`}
+                    style={{ width: `${overallUploadPercent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Warteschlange der ausgewählten Dateien */}
+            {uploadQueue.length > 0 && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-white tabular-nums">
+                    Ausgewählte Dateien für das NAS ({uploadQueue.length})
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!uploadingFiles && (
+                      <button
+                        type="button"
+                        onClick={() => setUploadQueue([])}
+                        className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 hover:text-white transition-colors"
+                      >
+                        Liste leeren
+                      </button>
+                    )}
+                    {uploadingFiles ? (
+                      <button
+                        type="button"
+                        onClick={handleAbortActiveUpload}
+                        className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>Aktiven Upload abbrechen</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={pendingUploadCount === 0}
+                        onClick={() => void handleStartNasUpload()}
+                        className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>
+                          {pendingUploadCount > 0
+                            ? `${pendingUploadCount} Datei(en) jetzt aufs NAS hochladen`
+                            : 'Alle Dateien übertragen'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  {uploadQueue.map((entry) => {
+                    const isLocked = entry.status === 'uploading' || entry.status === 'done';
+                    return (
+                      <div
+                        key={entry.localId}
+                        className={`p-4 rounded-xl border space-y-3 ${
+                          entry.status === 'done'
+                            ? 'bg-emerald-950/20 border-emerald-700/50'
+                            : entry.status === 'error'
+                              ? 'bg-rose-950/25 border-rose-700/60'
+                              : entry.status === 'uploading'
+                                ? 'bg-[#0B0E14] border-amber-400/60'
+                                : 'bg-[#0B0E14] border-slate-800'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="w-8 h-8 rounded-lg bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                              {entry.kind === 'movie' ? (
+                                <Film className="w-4 h-4" />
+                              ) : entry.kind === 'series' ? (
+                                <Tv className="w-4 h-4" />
+                              ) : entry.kind === 'image' ? (
+                                <ImageIcon className="w-4 h-4" />
+                              ) : entry.kind === 'music' ? (
+                                <Music className="w-4 h-4" />
+                              ) : entry.kind === 'video' ? (
+                                <Video className="w-4 h-4" />
+                              ) : (
+                                <FileText className="w-4 h-4" />
+                              )}
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-white truncate">
+                                {entry.file.name}
+                              </p>
+                              <p className="text-[11px] font-mono text-slate-400 tabular-nums">
+                                {formatFileSizeCompact(entry.file.size)} ·{' '}
+                                {entry.file.type || 'Unbekannter Typ'}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              className={`text-[11px] font-semibold px-2.5 py-1 rounded-md border tabular-nums ${
+                                entry.status === 'done'
+                                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                  : entry.status === 'uploading'
+                                    ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
+                                    : entry.status === 'error'
+                                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                      : 'bg-slate-900 border-slate-700 text-slate-300'
+                              }`}
+                            >
+                              {entry.status === 'done'
+                                ? '100% · Auf NAS'
+                                : entry.status === 'uploading'
+                                  ? `Lädt hoch (${entry.progress}%)`
+                                  : entry.status === 'error'
+                                    ? 'Fehler'
+                                    : 'Bereit'}
+                            </span>
+                            {entry.status !== 'uploading' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setUploadQueue((prev) =>
+                                    prev.filter((q) => q.localId !== entry.localId)
+                                  )
+                                }
+                                aria-label={`${entry.file.name} aus Upload-Liste entfernen`}
+                                className="p-1.5 rounded-lg bg-[#121722] border border-slate-800 text-slate-400 hover:text-rose-300 transition-colors"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Einzeldatei-Fortschrittsbalken */}
+                        {(entry.status === 'uploading' || entry.status === 'done') && (
+                          <div className="space-y-1">
+                            <div className="w-full h-2 rounded-full bg-slate-900 overflow-hidden">
+                              <div
+                                className={`h-full transition-all duration-150 ${
+                                  entry.status === 'done' ? 'bg-emerald-400' : 'bg-amber-400'
+                                }`}
+                                style={{ width: `${entry.progress}%` }}
+                              />
+                            </div>
+                            <p className="text-[11px] font-mono text-slate-400 tabular-nums">
+                              {formatFileSizeCompact(entry.loadedBytes)} /{' '}
+                              {formatFileSizeCompact(entry.file.size)} ({entry.progress}%)
+                            </p>
+                          </div>
+                        )}
+
+                        {entry.errorMessage && (
+                          <p className="text-xs text-rose-300 flex items-center gap-1.5">
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span>{entry.errorMessage}</span>
+                          </p>
+                        )}
+
+                        {/* Editierbare Metadaten vor dem Upload */}
+                        {!isLocked && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">Titel</label>
+                              <input
+                                type="text"
+                                value={entry.title}
+                                onChange={(e) =>
+                                  setUploadQueue((prev) =>
+                                    prev.map((q) =>
+                                      q.localId === entry.localId
+                                        ? { ...q, title: e.target.value }
+                                        : q
+                                    )
+                                  )
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                Kategorie
+                              </label>
+                              <select
+                                value={entry.kind}
+                                onChange={(e) => {
+                                  const nextKind = e.target.value as MediaKind;
+                                  setUploadQueue((prev) =>
+                                    prev.map((q) =>
+                                      q.localId === entry.localId
+                                        ? {
+                                            ...q,
+                                            kind: nextKind,
+                                            genre: MEDIA_KIND_LABELS[nextKind],
+                                            nasFolder:
+                                              defaultUploadFolder.trim() ||
+                                              DEFAULT_NAS_FOLDER_BY_KIND[nextKind],
+                                          }
+                                        : q
+                                    )
+                                  );
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                              >
+                                <option value="movie">Filme</option>
+                                <option value="series">Serien</option>
+                                <option value="image">Bilder</option>
+                                <option value="music">Musik</option>
+                                <option value="video">Video</option>
+                                <option value="other">Sonstiges</option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                Genre / Thema
+                              </label>
+                              <input
+                                type="text"
+                                value={entry.genre}
+                                onChange={(e) =>
+                                  setUploadQueue((prev) =>
+                                    prev.map((q) =>
+                                      q.localId === entry.localId
+                                        ? { ...q, genre: e.target.value }
+                                        : q
+                                    )
+                                  )
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                FSK-Freigabe
+                              </label>
+                              <select
+                                value={entry.fsk}
+                                onChange={(e) =>
+                                  setUploadQueue((prev) =>
+                                    prev.map((q) =>
+                                      q.localId === entry.localId
+                                        ? { ...q, fsk: Number(e.target.value) as FskLevel }
+                                        : q
+                                    )
+                                  )
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                              >
+                                {FSK_LEVELS.map((lvl) => (
+                                  <option key={lvl} value={lvl}>
+                                    FSK {lvl}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="sm:col-span-2">
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                NAS-Zielordner
+                              </label>
+                              <input
+                                type="text"
+                                value={entry.nasFolder}
+                                onChange={(e) =>
+                                  setUploadQueue((prev) =>
+                                    prev.map((q) =>
+                                      q.localId === entry.localId
+                                        ? { ...q, nasFolder: e.target.value }
+                                        : q
+                                    )
+                                  )
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs font-mono text-white focus:outline-none focus:border-amber-400"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                Jahr / Laufzeit (Min.)
+                              </label>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                <input
+                                  type="number"
+                                  min={1950}
+                                  max={2035}
+                                  value={entry.year}
+                                  onChange={(e) =>
+                                    setUploadQueue((prev) =>
+                                      prev.map((q) =>
+                                        q.localId === entry.localId
+                                          ? { ...q, year: Number(e.target.value) || 2026 }
+                                          : q
+                                      )
+                                    )
+                                  }
+                                  className="w-full px-2 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white tabular-nums focus:outline-none focus:border-amber-400"
+                                />
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={999}
+                                  value={entry.durationMinutes}
+                                  onChange={(e) =>
+                                    setUploadQueue((prev) =>
+                                      prev.map((q) =>
+                                        q.localId === entry.localId
+                                          ? {
+                                              ...q,
+                                              durationMinutes: Math.max(1, Number(e.target.value) || 1),
+                                            }
+                                          : q
+                                      )
+                                    )
+                                  }
+                                  className="w-full px-2 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white tabular-nums focus:outline-none focus:border-amber-400"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-[10px] text-slate-400 mb-1">
+                                Eigenes Cover (optional)
+                              </label>
+                              <label className="w-full px-2.5 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 flex items-center justify-between gap-2 cursor-pointer truncate">
+                                <span className="truncate">
+                                  {entry.coverFile ? entry.coverFile.name : 'Cover wählen…'}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="sr-only"
+                                  onChange={(e) => {
+                                    const imgFile = e.target.files?.[0] ?? null;
+                                    setUploadQueue((prev) =>
+                                      prev.map((q) =>
+                                        q.localId === entry.localId
+                                          ? { ...q, coverFile: imgFile }
+                                          : q
+                                      )
+                                    );
+                                  }}
+                                />
+                              </label>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {uploadError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-start gap-2"
               >
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <span>{uploadError}</span>
+              </div>
+            )}
+
+            {uploadNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{uploadNotice}</span>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* 2. Manuelle Inhalte zum NAS-Katalog hinzufügen */}
+        <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+          <div className="px-6 py-5 border-b border-slate-800/80 flex items-center gap-3.5">
+            <span className="w-10 h-10 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <HardDrive className="w-5 h-5" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-base font-semibold text-white">
+                Manuell neue Inhalte zum NAS-Katalog hinzufügen
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Registriere bereits auf dem NAS liegende Filme, Serien, Bilder, Musik oder Dokumente
+                — der Enten-Assistent benachrichtigt automatisch alle Benutzer nach Kategorien.
+              </p>
+            </div>
+          </div>
+
+          <div className="p-6 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="sm:col-span-2 lg:col-span-1">
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Titel / Dateiname
+                </label>
+                <input
+                  type="text"
+                  value={nasItemTitle}
+                  onChange={(e) => setNasItemTitle(e.target.value)}
+                  placeholder="z.B. Polarlichter 2026"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Kategorie
+                </label>
+                <select
+                  value={nasItemKind}
+                  onChange={(e) => setNasItemKind(e.target.value as MediaKind)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                >
+                  <option value="movie">Filme</option>
+                  <option value="series">Serien</option>
+                  <option value="image">Bilder</option>
+                  <option value="music">Musik</option>
+                  <option value="video">Video</option>
+                  <option value="other">Sonstiges</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Genre / Thema
+                </label>
+                <input
+                  type="text"
+                  value={nasItemGenre}
+                  onChange={(e) => setNasItemGenre(e.target.value)}
+                  placeholder="z.B. Sci-Fi, Synthwave"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  FSK-Freigabe
+                </label>
+                <select
+                  value={nasItemFsk}
+                  onChange={(e) => setNasItemFsk(Number(e.target.value) as FskLevel)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                >
+                  {FSK_LEVELS.map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      FSK {lvl}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  NAS-Pfad (optional)
+                </label>
+                <input
+                  type="text"
+                  value={nasItemPath}
+                  onChange={(e) => setNasItemPath(e.target.value)}
+                  placeholder="z.B. /mnt/nas/Filme/Polarlichter_2026.mkv"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Jahr
+                </label>
+                <input
+                  type="number"
+                  min={1950}
+                  max={2035}
+                  value={nasItemYear}
+                  onChange={(e) => setNasItemYear(Number(e.target.value) || 2026)}
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white tabular-nums focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Laufzeit (Min.)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={999}
+                  value={nasItemDuration}
+                  onChange={(e) => setNasItemDuration(Math.max(1, Number(e.target.value) || 1))}
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white tabular-nums focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <div className="sm:col-span-2 lg:col-span-4">
+                <label className="block text-[11px] font-medium text-slate-300 mb-1">
+                  Kurzbeschreibung (optional)
+                </label>
+                <input
+                  type="text"
+                  value={nasItemSynopsis}
+                  onChange={(e) => setNasItemSynopsis(e.target.value)}
+                  placeholder="Kurze Inhaltsangabe für die EntenTheke"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const cleaned = nasItemTitle.trim();
+                  if (!cleaned) {
+                    setNasAddError('Bitte gib einen Titel ein.');
+                    return;
+                  }
+                  setNasAddError(null);
+                  setNasAddNotice(null);
+                  setStagedNasItems((prev) => [
+                    ...prev,
+                    {
+                      title: cleaned,
+                      kind: nasItemKind,
+                      genre: nasItemGenre.trim(),
+                      year: nasItemYear,
+                      fsk: nasItemFsk,
+                      nasPath: nasItemPath.trim() || undefined,
+                      totalDurationMinutes: nasItemDuration,
+                      synopsis: nasItemSynopsis.trim() || undefined,
+                    },
+                  ]);
+                  setNasItemTitle('');
+                  setNasItemGenre('');
+                  setNasItemPath('');
+                  setNasItemSynopsis('');
+                }}
+                className="px-3.5 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5 text-amber-400" />
+                <span>Zur Liste hinzufügen</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={addingNasItems}
+                onClick={async () => {
+                  const payloadItems = [...stagedNasItems];
+                  if (nasItemTitle.trim()) {
+                    payloadItems.push({
+                      title: nasItemTitle.trim(),
+                      kind: nasItemKind,
+                      genre: nasItemGenre.trim(),
+                      year: nasItemYear,
+                      fsk: nasItemFsk,
+                      nasPath: nasItemPath.trim() || undefined,
+                      totalDurationMinutes: nasItemDuration,
+                      synopsis: nasItemSynopsis.trim() || undefined,
+                    });
+                  }
+                  if (payloadItems.length === 0) {
+                    setNasAddError('Bitte mindestens einen neuen Inhalt angeben.');
+                    return;
+                  }
+                  setAddingNasItems(true);
+                  setNasAddError(null);
+                  setNasAddNotice(null);
+                  try {
+                    const res = await fetch('/api/nas/library/items', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${token}`,
+                      },
+                      body: JSON.stringify({ items: payloadItems }),
+                    });
+                    const data = (await res.json()) as {
+                      error?: string;
+                      addedItems?: Array<{ title: string }>;
+                      notifiedUsers?: number;
+                    };
+                    if (!res.ok) {
+                      setNasAddError(
+                        data.error || 'Inhalte konnten nicht zum NAS hinzugefügt werden.'
+                      );
+                      return;
+                    }
+                    setStagedNasItems([]);
+                    setNasItemTitle('');
+                    setNasItemGenre('');
+                    setNasItemPath('');
+                    setNasItemSynopsis('');
+                    setNasAddNotice(
+                      `${data.addedItems?.length ?? payloadItems.length} neue(r) Inhalt(e) auf dem NAS gespeichert. Der Enten-Assistent hat ${data.notifiedUsers ?? 0} Benutzer benachrichtigt.`
+                    );
+                    await loadAdminCatalog();
+                    onNasItemsAdded?.();
+                  } catch {
+                    setNasAddError('Verbindung zum NAS beim Hinzufügen fehlgeschlagen.');
+                  } finally {
+                    setAddingNasItems(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <HardDrive className="w-3.5 h-3.5" />
+                <span>
+                  {addingNasItems
+                    ? 'Speichere auf NAS...'
+                    : 'Auf NAS speichern & alle benachrichtigen'}
+                </span>
+              </button>
+            </div>
+
+            {stagedNasItems.length > 0 && (
+              <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-2">
+                <p className="text-[11px] font-medium text-slate-400">
+                  Vorgemerkte Inhalte ({stagedNasItems.length}):
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {stagedNasItems.map((entry, idx) => (
+                    <div
+                      key={`${entry.title}-${idx}`}
+                      className="px-2.5 py-1 rounded-lg bg-[#121722] border border-slate-800 text-xs text-slate-200 flex items-center gap-2"
+                    >
+                      <span>
+                        {entry.title} · {MEDIA_KIND_LABELS[entry.kind]} · FSK {entry.fsk}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setStagedNasItems((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label={`${entry.title} entfernen`}
+                        className="text-slate-400 hover:text-rose-300"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {nasAddError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{nasAddError}</span>
+              </div>
+            )}
+
+            {nasAddNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{nasAddNotice}</span>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* 3. Vorhandener NAS-Medienbestand & hochgeladene Dateien verwalten */}
+        <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+          <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <span className="w-10 h-10 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                <Database className="w-5 h-5" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-semibold text-white">
+                  NAS-Medienbestand verwalten ({adminCatalog.length})
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Bearbeite Metadaten &amp; FSK-Freigaben, lade hochgeladene Dateien herunter oder
+                  entferne Einträge vom NAS.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void loadAdminCatalog()}
+              disabled={loadingCatalog}
+              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
+              <span>Aktualisieren</span>
+            </button>
+          </div>
+
+          <div className="p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={catalogSearch}
+                  onChange={(e) => setCatalogSearch(e.target.value)}
+                  placeholder="Suche nach Titel, Genre oder NAS-Pfad..."
+                  className="w-full pl-9 pr-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              <select
+                value={catalogKindFilter}
+                onChange={(e) => setCatalogKindFilter(e.target.value as 'all' | MediaKind)}
+                aria-label="Nach Kategorie filtern"
+                className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+              >
+                <option value="all">Alle Kategorien</option>
                 <option value="movie">Filme</option>
                 <option value="series">Serien</option>
                 <option value="image">Bilder</option>
@@ -1962,189 +4107,366 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </select>
             </div>
 
-            <div>
-              <label className="block text-[11px] font-medium text-slate-300 mb-1">
-                Genre / Thema
-              </label>
-              <input
-                type="text"
-                value={nasItemGenre}
-                onChange={(e) => setNasItemGenre(e.target.value)}
-                placeholder="z.B. Sci-Fi, Synthwave"
-                className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-medium text-slate-300 mb-1">
-                FSK-Freigabe
-              </label>
-              <select
-                value={nasItemFsk}
-                onChange={(e) => setNasItemFsk(Number(e.target.value) as FskLevel)}
-                className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+            {catalogError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-center gap-2"
               >
-                {FSK_LEVELS.map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    FSK {lvl}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => {
-                const cleaned = nasItemTitle.trim();
-                if (!cleaned) {
-                  setNasAddError('Bitte gib einen Titel ein.');
-                  return;
-                }
-                setNasAddError(null);
-                setNasAddNotice(null);
-                setStagedNasItems((prev) => [
-                  ...prev,
-                  {
-                    title: cleaned,
-                    kind: nasItemKind,
-                    genre: nasItemGenre.trim(),
-                    fsk: nasItemFsk,
-                  },
-                ]);
-                setNasItemTitle('');
-                setNasItemGenre('');
-              }}
-              className="px-3.5 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5 text-amber-400" />
-              <span>Zur Liste hinzufügen</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={addingNasItems}
-              onClick={async () => {
-                const payloadItems = [...stagedNasItems];
-                if (nasItemTitle.trim()) {
-                  payloadItems.push({
-                    title: nasItemTitle.trim(),
-                    kind: nasItemKind,
-                    genre: nasItemGenre.trim(),
-                    fsk: nasItemFsk,
-                  });
-                }
-                if (payloadItems.length === 0) {
-                  setNasAddError('Bitte mindestens einen neuen Inhalt angeben.');
-                  return;
-                }
-                setAddingNasItems(true);
-                setNasAddError(null);
-                setNasAddNotice(null);
-                try {
-                  const res = await fetch('/api/nas/library/items', {
-                    method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      Authorization: `Bearer ${token}`,
-                    },
-                    body: JSON.stringify({ items: payloadItems }),
-                  });
-                  const data = (await res.json()) as {
-                    error?: string;
-                    addedItems?: Array<{ title: string }>;
-                    notifiedUsers?: number;
-                  };
-                  if (!res.ok) {
-                    setNasAddError(
-                      data.error || 'Inhalte konnten nicht zum NAS hinzugefügt werden.'
-                    );
-                    return;
-                  }
-                  setStagedNasItems([]);
-                  setNasItemTitle('');
-                  setNasItemGenre('');
-                  setNasAddNotice(
-                    `${data.addedItems?.length ?? payloadItems.length} neue(r) Inhalt(e) auf dem NAS gespeichert. Der Enten-Assistent hat ${data.notifiedUsers ?? 0} Benutzer benachrichtigt.`
-                  );
-                  onNasItemsAdded?.();
-                } catch {
-                  setNasAddError('Verbindung zum NAS beim Hinzufügen fehlgeschlagen.');
-                } finally {
-                  setAddingNasItems(false);
-                }
-              }}
-              className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
-            >
-              <HardDrive className="w-3.5 h-3.5" />
-              <span>
-                {addingNasItems
-                  ? 'Speichere auf NAS...'
-                  : 'Auf NAS speichern & alle benachrichtigen'}
-              </span>
-            </button>
-          </div>
-
-          {stagedNasItems.length > 0 && (
-            <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-2">
-              <p className="text-[11px] font-medium text-slate-400">
-                Vorgemerkte Inhalte ({stagedNasItems.length}):
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {stagedNasItems.map((entry, idx) => (
-                  <div
-                    key={`${entry.title}-${idx}`}
-                    className="px-2.5 py-1 rounded-lg bg-[#121722] border border-slate-800 text-xs text-slate-200 flex items-center gap-2"
-                  >
-                    <span>
-                      {entry.title} ·{' '}
-                      {{
-                        movie: 'Filme',
-                        series: 'Serien',
-                        image: 'Bilder',
-                        music: 'Musik',
-                        video: 'Video',
-                        other: 'Sonstiges',
-                      }[entry.kind]}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setStagedNasItems((prev) => prev.filter((_, i) => i !== idx))
-                      }
-                      aria-label={`${entry.title} entfernen`}
-                      className="text-slate-400 hover:text-rose-300"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                ))}
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{catalogError}</span>
               </div>
-            </div>
-          )}
+            )}
 
-          {nasAddError && (
-            <div
-              role="alert"
-              className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
-            >
-              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-              <span>{nasAddError}</span>
-            </div>
-          )}
+            {catalogNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-center gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{catalogNotice}</span>
+              </div>
+            )}
 
-          {nasAddNotice && (
-            <div
-              role="status"
-              className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
-            >
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-              <span>{nasAddNotice}</span>
-            </div>
-          )}
-        </div>
-      </section>
+            {editingCatalogItem && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleUpdateCatalogItem(
+                    editingCatalogItem.id,
+                    {
+                      title: editingCatalogItem.title,
+                      kind: editingCatalogItem.kind,
+                      genre: editingCatalogItem.genre,
+                      year: editingCatalogItem.year,
+                      fsk: editingCatalogItem.fsk,
+                      nasPath: editingCatalogItem.nasPath,
+                      totalDurationMinutes: editingCatalogItem.totalDurationMinutes,
+                      synopsis: editingCatalogItem.synopsis,
+                    },
+                    `Eintrag „${editingCatalogItem.title}“ aktualisiert.`
+                  );
+                }}
+                className="p-4 rounded-xl bg-[#0B0E14] border border-amber-400/50 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-amber-300">
+                    NAS-Eintrag bearbeiten: {editingCatalogItem.title}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setEditingCatalogItem(null)}
+                    className="text-slate-400 hover:text-white"
+                    aria-label="Bearbeitung schließen"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Titel</label>
+                    <input
+                      type="text"
+                      required
+                      value={editingCatalogItem.title}
+                      onChange={(e) =>
+                        setEditingCatalogItem({ ...editingCatalogItem, title: e.target.value })
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Kategorie</label>
+                    <select
+                      value={editingCatalogItem.kind}
+                      onChange={(e) =>
+                        setEditingCatalogItem({
+                          ...editingCatalogItem,
+                          kind: e.target.value as MediaKind,
+                        })
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white"
+                    >
+                      <option value="movie">Filme</option>
+                      <option value="series">Serien</option>
+                      <option value="image">Bilder</option>
+                      <option value="music">Musik</option>
+                      <option value="video">Video</option>
+                      <option value="other">Sonstiges</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Genre</label>
+                    <input
+                      type="text"
+                      value={editingCatalogItem.genre}
+                      onChange={(e) =>
+                        setEditingCatalogItem({ ...editingCatalogItem, genre: e.target.value })
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">FSK-Freigabe</label>
+                    <select
+                      value={editingCatalogItem.fsk}
+                      onChange={(e) =>
+                        setEditingCatalogItem({
+                          ...editingCatalogItem,
+                          fsk: Number(e.target.value) as FskLevel,
+                        })
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white"
+                    >
+                      {FSK_LEVELS.map((lvl) => (
+                        <option key={lvl} value={lvl}>
+                          FSK {lvl}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] text-slate-400 mb-1">NAS-Pfad</label>
+                    <input
+                      type="text"
+                      value={editingCatalogItem.nasPath}
+                      onChange={(e) =>
+                        setEditingCatalogItem({ ...editingCatalogItem, nasPath: e.target.value })
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs font-mono text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">Jahr</label>
+                    <input
+                      type="number"
+                      min={1950}
+                      max={2035}
+                      value={editingCatalogItem.year}
+                      onChange={(e) =>
+                        setEditingCatalogItem({
+                          ...editingCatalogItem,
+                          year: Number(e.target.value) || 2026,
+                        })
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Laufzeit (Min.)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={999}
+                      value={editingCatalogItem.totalDurationMinutes}
+                      onChange={(e) =>
+                        setEditingCatalogItem({
+                          ...editingCatalogItem,
+                          totalDurationMinutes: Math.max(1, Number(e.target.value) || 1),
+                        })
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white tabular-nums"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 lg:col-span-4">
+                    <label className="block text-[11px] text-slate-400 mb-1">Beschreibung</label>
+                    <input
+                      type="text"
+                      value={editingCatalogItem.synopsis}
+                      onChange={(e) =>
+                        setEditingCatalogItem({
+                          ...editingCatalogItem,
+                          synopsis: e.target.value,
+                        })
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingCatalogItem(null)}
+                    className="px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-slate-300 hover:text-white"
+                  >
+                    Abbrechen
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={catalogBusyId === editingCatalogItem.id}
+                    className="px-4 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold"
+                  >
+                    Änderungen speichern
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {loadingCatalog && adminCatalog.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                Lade NAS-Medienbestand...
+              </div>
+            ) : filteredAdminCatalog.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-400">
+                Keine passenden Inhalte gefunden.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-800/70 border border-slate-800/80 rounded-xl bg-[#0B0E14] px-4 max-h-[520px] overflow-y-auto">
+                {filteredAdminCatalog.map((item) => {
+                  const isBusy = catalogBusyId === item.id;
+                  const showingDelete = catalogDeleteTarget === item.id;
+                  return (
+                    <div key={item.id} className="py-3.5 space-y-2.5">
+                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0">
+                          <span className="w-9 h-9 rounded-lg bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0 mt-0.5">
+                            {item.kind === 'movie' ? (
+                              <Film className="w-4 h-4" />
+                            ) : item.kind === 'series' ? (
+                              <Tv className="w-4 h-4" />
+                            ) : item.kind === 'image' ? (
+                              <ImageIcon className="w-4 h-4" />
+                            ) : item.kind === 'music' ? (
+                              <Music className="w-4 h-4" />
+                            ) : item.kind === 'video' ? (
+                              <Video className="w-4 h-4" />
+                            ) : (
+                              <FileText className="w-4 h-4" />
+                            )}
+                          </span>
+
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <p className="text-xs sm:text-sm font-semibold text-white truncate">
+                                {item.title}
+                              </p>
+                              <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-[#121722] border border-slate-700 text-slate-300">
+                                {MEDIA_KIND_LABELS[item.kind]}
+                              </span>
+                              {item.hasUploadedFile && (
+                                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300">
+                                  Datei auf NAS
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                              {item.genre} · {item.year}
+                              {item.fileFormat ? ` · ${item.fileFormat}` : ''}
+                              {item.fileSize ? ` · ${item.fileSize}` : ''}
+                            </p>
+                            <p className="text-[11px] font-mono text-slate-500 truncate">
+                              {item.nasPath}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <select
+                            aria-label={`FSK-Freigabe für ${item.title}`}
+                            disabled={isBusy}
+                            value={item.fsk}
+                            onChange={(e) => {
+                              const nextFsk = Number(e.target.value) as FskLevel;
+                              void handleUpdateCatalogItem(
+                                item.id,
+                                { fsk: nextFsk },
+                                `FSK-Freigabe für „${item.title}“ auf FSK ${nextFsk} geändert.`
+                              );
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
+                          >
+                            {FSK_LEVELS.map((lvl) => (
+                              <option key={lvl} value={lvl}>
+                                FSK {lvl}
+                              </option>
+                            ))}
+                          </select>
+
+                          {onPlayMediaId && (
+                            <button
+                              type="button"
+                              onClick={() => onPlayMediaId(item.id)}
+                              title="Im Enten Player öffnen"
+                              className="px-2.5 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs text-amber-300 flex items-center gap-1 transition-colors"
+                            >
+                              <Play className="w-3 h-3 fill-current" />
+                              <span>Abspielen</span>
+                            </button>
+                          )}
+
+                          {item.hasUploadedFile && item.mediaUrl && (
+                            <a
+                              href={`${item.mediaUrl}?token=${encodeURIComponent(token)}&download=1`}
+                              download
+                              title="Hochgeladene Datei herunterladen"
+                              className="p-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition-colors"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setEditingCatalogItem(item)}
+                            title="Metadaten bearbeiten"
+                            aria-label={`${item.title} bearbeiten`}
+                            className="p-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition-colors"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              setCatalogDeleteTarget((prev) => (prev === item.id ? null : item.id))
+                            }
+                            title="Vom NAS entfernen"
+                            aria-label={`${item.title} löschen`}
+                            className="p-2 rounded-lg bg-[#121722] border border-slate-800 text-slate-400 hover:text-rose-300 hover:border-rose-800/70 transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {showingDelete && (
+                        <div className="p-3 rounded-lg bg-rose-950/35 border border-rose-500/45 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="text-rose-100">
+                            Inhalt <strong>{item.title}</strong> wirklich vom NAS löschen?
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setCatalogDeleteTarget(null)}
+                              className="px-3 py-1 rounded-lg bg-[#121722] border border-slate-700 text-slate-300 hover:text-white"
+                            >
+                              Abbrechen
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleDeleteCatalogItem(item.id)}
+                              className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold"
+                            >
+                              Ja, löschen
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+      )}
 
       {/* Bestätigungsdialog vor Überschreiben des vorhandenen verschlüsselten Cloud-Tresors auf Google Drive */}
       {pendingDriveOverwrite && (

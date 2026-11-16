@@ -39,12 +39,13 @@ import {
   FileText,
   Headphones,
   PlusCircle,
-  CalendarDays,
   Mic,
   SlidersHorizontal,
   Pipette,
   LayoutGrid,
   Search,
+  SkipBack,
+  SkipForward,
 } from 'lucide-react';
 import {
   ALL_NAS_PROTOCOLS,
@@ -147,6 +148,7 @@ interface ProfileViewProps {
   onPreferencesUpdated: (updated: UserPreferences) => void;
   libraryItems?: NasMediaItem[];
   smartHomeState?: SmartHomeRemoteState | null;
+  onSmartHomeStateChange?: (next: SmartHomeRemoteState) => void;
 }
 
 const THEME_OPTIONS: Array<{
@@ -299,10 +301,10 @@ const HOME_ROW_META: Record<
     description: 'KI-Empfehlungen & Spotlight-Slider nach deinem Sehverhalten',
     icon: Sparkles,
   },
-  favorite_radar: {
-    label: 'Favoritenradar',
-    description: 'Serienstarts & neue Folgen deiner Favoriten (DE-Raum)',
-    icon: CalendarDays,
+  duck_radar: {
+    label: 'Enten-Radar',
+    description: 'Slider mit Serienstarts, neuen Folgen & Filmstarts',
+    icon: Film,
   },
   movie: {
     label: 'Filme',
@@ -391,6 +393,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onPreferencesUpdated,
   libraryItems = [],
   smartHomeState = null,
+  onSmartHomeStateChange,
 }) => {
   const [newUsername, setNewUsername] = useState(user.username);
   const [newDisplayName, setNewDisplayName] = useState(user.displayName);
@@ -476,6 +479,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     | 'credentials'
     | 'theme'
     | 'homeOrder'
+    | 'entenPlayer'
     | 'audio'
     | 'smartHome'
     | 'driveBackup'
@@ -485,6 +489,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     credentials: false,
     theme: false,
     homeOrder: false,
+    entenPlayer: false,
     audio: false,
     smartHome: false,
     driveBackup: false,
@@ -503,6 +508,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       credentials: nextState,
       theme: nextState,
       homeOrder: nextState,
+      entenPlayer: nextState,
       audio: nextState,
       smartHome: nextState,
       driveBackup: nextState,
@@ -1052,7 +1058,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           : 'Profildaten erfolgreich bestätigt und auf dem NAS gesichert.'
       );
     } catch {
-      setError('Verbindung zum zentralen MarCente NAS nicht möglich.');
+      setError('Verbindung zum zentralen EntenCenter NAS nicht möglich.');
     } finally {
       setSaving(false);
     }
@@ -1242,11 +1248,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     for (const fallbackKey of DEFAULT_USER_PREFERENCES.homeSectionOrder) {
       if (!seen.has(fallbackKey)) {
         seen.add(fallbackKey);
-        if (
-          fallbackKey === 'ask_duck' ||
-          fallbackKey === 'recommendations' ||
-          fallbackKey === 'favorite_radar'
-        ) {
+        if (fallbackKey === 'ask_duck' || fallbackKey === 'recommendations') {
+          prependMissing.push(fallbackKey);
+          continue;
+        }
+        if (fallbackKey === 'duck_radar') {
+          const recIdx = list.indexOf('recommendations');
+          if (recIdx >= 0) {
+            list.splice(recIdx + 1, 0, fallbackKey);
+            continue;
+          }
           prependMissing.push(fallbackKey);
           continue;
         }
@@ -1380,6 +1391,73 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const currentAudioMode: AudioPlayerMode =
     preferences.audioPlayerMode === 'external' ? 'external' : 'internal';
 
+  const currentControlsTimeoutSec =
+    typeof preferences.playerControlsTimeoutSec === 'number' &&
+    preferences.playerControlsTimeoutSec >= 0
+      ? preferences.playerControlsTimeoutSec
+      : 3;
+  const currentSeekBackwardSec =
+    typeof preferences.playerSeekBackwardSec === 'number' &&
+    preferences.playerSeekBackwardSec >= 5
+      ? preferences.playerSeekBackwardSec
+      : 30;
+  const currentSeekForwardSec =
+    typeof preferences.playerSeekForwardSec === 'number' &&
+    preferences.playerSeekForwardSec >= 5
+      ? preferences.playerSeekForwardSec
+      : 30;
+
+  const CONTROLS_TIMEOUT_PRESETS: Array<{ seconds: number; label: string }> = [
+    { seconds: 2, label: '2 Sek.' },
+    { seconds: 3, label: '3 Sek.' },
+    { seconds: 5, label: '5 Sek.' },
+    { seconds: 8, label: '8 Sek.' },
+    { seconds: 10, label: '10 Sek.' },
+    { seconds: 15, label: '15 Sek.' },
+    { seconds: 30, label: '30 Sek.' },
+    { seconds: 0, label: 'Dauerhaft' },
+  ];
+
+  const SEEK_STEP_PRESETS: Array<{ seconds: number; label: string; shortLabel: string }> = [
+    { seconds: 10, label: '10 Sekunden', shortLabel: '10 Sek.' },
+    { seconds: 30, label: '30 Sekunden', shortLabel: '30 Sek.' },
+    { seconds: 60, label: '1 Minute', shortLabel: '1 Min.' },
+    { seconds: 120, label: '2 Minuten', shortLabel: '2 Min.' },
+    { seconds: 180, label: '3 Minuten', shortLabel: '3 Min.' },
+    { seconds: 300, label: '5 Minuten', shortLabel: '5 Min.' },
+    { seconds: 600, label: '10 Minuten', shortLabel: '10 Min.' },
+    { seconds: 900, label: '15 Minuten', shortLabel: '15 Min.' },
+    { seconds: 1200, label: '20 Minuten', shortLabel: '20 Min.' },
+    { seconds: 1800, label: '30 Minuten', shortLabel: '30 Min.' },
+  ];
+
+  const formatSeekDurationLabel = (seconds: number): string => {
+    const matched = SEEK_STEP_PRESETS.find((p) => p.seconds === seconds);
+    if (matched) return matched.shortLabel;
+    if (seconds < 60) return `${seconds} Sek.`;
+    const mins = Math.floor(seconds / 60);
+    const rem = seconds % 60;
+    return rem === 0 ? `${mins} Min.` : `${mins} Min. ${rem} Sek.`;
+  };
+
+  const handleUpdateEntenPlayerSettings = (
+    patch: Partial<
+      Pick<
+        UserPreferences,
+        'playerControlsTimeoutSec' | 'playerSeekBackwardSec' | 'playerSeekForwardSec'
+      >
+    >,
+    message: string
+  ) => {
+    void persistPreferences(
+      {
+        ...preferences,
+        ...patch,
+      },
+      message
+    );
+  };
+
   const handleSelectAudioPlayerMode = (mode: AudioPlayerMode) => {
     void persistPreferences(
       {
@@ -1388,7 +1466,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       },
       mode === 'external'
         ? 'MP3- und Musikwiedergabe auf externen Player umgestellt und auf dem NAS gespeichert.'
-        : 'MP3- und Musikwiedergabe auf internen MarCente-Player umgestellt und auf dem NAS gespeichert.'
+        : 'MP3- und Musikwiedergabe auf den Enten Player umgestellt und auf dem NAS gespeichert.'
     );
   };
 
@@ -2760,6 +2838,246 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         )}
       </section>
 
+      {/* Unterpunkt: Einstellung Enten Player */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('entenPlayer')}
+          aria-expanded={openSections.entenPlayer}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <PlayCircle className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Einstellung Enten Player
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
+                Bedienelemente:{' '}
+                {currentControlsTimeoutSec === 0
+                  ? 'Dauerhaft'
+                  : `${currentControlsTimeoutSec} Sek.`}{' '}
+                · Zurück: {formatSeekDurationLabel(currentSeekBackwardSec)} · Vor:{' '}
+                {formatSeekDurationLabel(currentSeekForwardSec)}
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+              openSections.entenPlayer ? 'rotate-180 text-amber-400' : ''
+            }`}
+          />
+        </button>
+
+        {openSections.entenPlayer && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Lege fest, wie lange die Bedienelemente im Enten Player eingeblendet bleiben und
+              welche Sprungweite beim Vorspulen und Zurückspulen verwendet wird.
+            </p>
+
+            {/* Anzeigedauer der Bedienelemente */}
+            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-semibold text-white">
+                      Anzeigedauer der Bedienelemente
+                    </h4>
+                    <p className="text-[11px] text-slate-400">
+                      Zeitspanne, bis sich Steuerung, Uhrzeit &amp; Endzeit im Enten Player bei
+                      laufender Wiedergabe automatisch ausblenden.
+                    </p>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-700 font-mono text-xs font-semibold text-amber-400 tabular-nums shrink-0">
+                  {currentControlsTimeoutSec === 0
+                    ? 'Immer sichtbar'
+                    : `${currentControlsTimeoutSec} Sek.`}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {CONTROLS_TIMEOUT_PRESETS.map((preset) => {
+                  const active = currentControlsTimeoutSec === preset.seconds;
+                  return (
+                    <button
+                      key={preset.seconds}
+                      type="button"
+                      disabled={savingPrefs}
+                      onClick={() =>
+                        handleUpdateEntenPlayerSettings(
+                          { playerControlsTimeoutSec: preset.seconds },
+                          preset.seconds === 0
+                            ? 'Bedienelemente im Enten Player bleiben jetzt dauerhaft sichtbar.'
+                            : `Anzeigedauer der Bedienelemente auf ${preset.seconds} Sekunden gesetzt.`
+                        )
+                      }
+                      className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                          : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Sprungweite beim Vorspulen und Zurückspulen */}
+            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-amber-400 shrink-0" />
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-semibold text-white">
+                      Sprungweite beim Vorspulen &amp; Zurückspulen
+                    </h4>
+                    <p className="text-[11px] text-slate-400">
+                      Bestimmt den Zeitsprung für die Player-Buttons und die Pfeiltasten (Links /
+                      Rechts).
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Schnellwahl für beide Richtungen */}
+              <div className="space-y-2">
+                <p className="text-[11px] font-medium text-slate-300">
+                  Schnellauswahl (für Vorspulen &amp; Zurückspulen gleichzeitig)
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {SEEK_STEP_PRESETS.map((step) => {
+                    const active =
+                      currentSeekBackwardSec === step.seconds &&
+                      currentSeekForwardSec === step.seconds;
+                    return (
+                      <button
+                        key={step.seconds}
+                        type="button"
+                        disabled={savingPrefs}
+                        onClick={() =>
+                          handleUpdateEntenPlayerSettings(
+                            {
+                              playerSeekBackwardSec: step.seconds,
+                              playerSeekForwardSec: step.seconds,
+                            },
+                            `Sprungweite für Vor- und Zurückspulen auf ${step.label} gesetzt.`
+                          )
+                        }
+                        className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                            : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                        }`}
+                      >
+                        {step.shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Individuelle Auswahl für Zurückspulen & Vorspulen */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-2">
+                  <label
+                    htmlFor="enten-player-seek-back"
+                    className="flex items-center justify-between gap-2 text-xs font-semibold text-white"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <SkipBack className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Zurückspulen-Sprung</span>
+                    </span>
+                    <span className="font-mono text-amber-400 tabular-nums">
+                      -{formatSeekDurationLabel(currentSeekBackwardSec)}
+                    </span>
+                  </label>
+                  <select
+                    id="enten-player-seek-back"
+                    disabled={savingPrefs}
+                    value={currentSeekBackwardSec}
+                    onChange={(e) => {
+                      const nextSec = Number(e.target.value);
+                      handleUpdateEntenPlayerSettings(
+                        { playerSeekBackwardSec: nextSec },
+                        `Zurückspulen-Sprung auf ${formatSeekDurationLabel(nextSec)} gesetzt.`
+                      );
+                    }}
+                    className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
+                  >
+                    {SEEK_STEP_PRESETS.map((step) => (
+                      <option key={step.seconds} value={step.seconds}>
+                        -{step.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-2">
+                  <label
+                    htmlFor="enten-player-seek-forward"
+                    className="flex items-center justify-between gap-2 text-xs font-semibold text-white"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <SkipForward className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Vorspulen-Sprung</span>
+                    </span>
+                    <span className="font-mono text-amber-400 tabular-nums">
+                      +{formatSeekDurationLabel(currentSeekForwardSec)}
+                    </span>
+                  </label>
+                  <select
+                    id="enten-player-seek-forward"
+                    disabled={savingPrefs}
+                    value={currentSeekForwardSec}
+                    onChange={(e) => {
+                      const nextSec = Number(e.target.value);
+                      handleUpdateEntenPlayerSettings(
+                        { playerSeekForwardSec: nextSec },
+                        `Vorspulen-Sprung auf ${formatSeekDurationLabel(nextSec)} gesetzt.`
+                      );
+                    }}
+                    className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
+                  >
+                    {SEEK_STEP_PRESETS.map((step) => (
+                      <option key={step.seconds} value={step.seconds}>
+                        +{step.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            {prefsError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{prefsError}</span>
+              </div>
+            )}
+
+            {prefsNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{prefsNotice}</span>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* Unterpunkt 4: Audio- & MP3-Player-Einstellung */}
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
         <button
@@ -2778,7 +3096,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               </h3>
               <p className="text-xs text-slate-400 truncate mt-0.5">
                 MP3- &amp; Musikwiedergabe:{' '}
-                {currentAudioMode === 'external' ? 'Externer Player' : 'Interner Player'}
+                {currentAudioMode === 'external' ? 'Externer Player' : 'Enten Player'}
               </p>
             </div>
           </div>
@@ -2792,9 +3110,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         {openSections.audio && (
           <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-4">
             <p className="text-xs text-slate-400 leading-relaxed">
-              Lege fest, ob MP3s und andere Musikdateien direkt im integrierten MarCente-Player
-              oder über einen externen Audio-Player (z. B. VLC, foobar2000, AIMP oder
-              System-Player) abgespielt werden sollen.
+              Lege fest, ob MP3s und andere Musikdateien direkt im integrierten Enten Player oder
+              über einen externen Audio-Player (z. B. VLC, foobar2000, AIMP oder System-Player)
+              abgespielt werden sollen.
             </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2820,13 +3138,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </span>
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-white">Interner Player</span>
+                    <span className="text-xs font-semibold text-white">Enten Player</span>
                     {currentAudioMode === 'internal' && (
                       <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
                     )}
                   </div>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Spielt MP3s und Alben direkt in MarCente ab — inklusive Warteschlange und
+                    Spielt MP3s und Alben direkt im Enten Player ab — inklusive Warteschlange und
                     Wiedergabefortschritt auf dem NAS.
                   </p>
                 </div>
@@ -2943,7 +3261,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <p className="text-[11px] text-slate-400">
                     {googleUser
                       ? 'Aus Sicherheitsgründen wird das Drive-Token nur im Arbeitsspeicher gehalten. Bitte kurz neu anmelden.'
-                      : 'Es wird ausschließlich Zugriff auf Dateien erteilt, die MarCente selbst auf Google Drive erstellt.'}
+                      : 'Es wird ausschließlich Zugriff auf Dateien erteilt, die EntenCenter selbst auf Google Drive erstellt.'}
                   </p>
                 </div>
 
@@ -3173,7 +3491,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <div className="px-4 py-3 bg-[#0F141E] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-slate-400 truncate tabular-nums">
                 <span className="font-mono text-slate-300">
-                  {storage?.mountPath ?? '/mnt/nas/.marcente'}
+                  {storage?.mountPath ?? '/mnt/nas/.entencenter'}
                 </span>
                 {storage?.measuredAt && (
                   <>
@@ -3407,7 +3725,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <div className="px-4 pb-5 pt-4 border-t border-slate-800/80 space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <p className="text-xs text-slate-400">
-                        Lege fest, wann MarCente neue Filme und Serienfolgen automatisch auf deinem NAS einliest.
+                        Lege fest, wann EntenCenter neue Filme und Serienfolgen automatisch auf deinem NAS einliest.
                       </p>
                       {lastScanTs && (
                         <span className="text-xs font-mono text-slate-300 tabular-nums">
@@ -3597,7 +3915,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                             ? 'https://nas.mein-netz.de'
                             : nasConn.protocol === 'api_token'
                               ? 'https://192.168.178.50'
-                              : '192.168.178.50 oder marcente-nas.local'
+                              : '192.168.178.50 oder entencenter-nas.local'
                         }
                         className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
                       />
@@ -3834,7 +4152,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         placeholder={
                           nasConn.protocol === 'nfs' && nasConn.nfsAuthMode === 'AUTH_SYS'
                             ? '1000:1000'
-                            : 'z. B. marcente_nas'
+                            : 'z. B. entencenter_nas'
                         }
                         autoComplete="off"
                         className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
@@ -4030,6 +4348,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         onToggleOpen={() => toggleSection('smartHome')}
         libraryItems={libraryItems}
         liveRemoteState={smartHomeState}
+        onRemoteStateChange={onSmartHomeStateChange}
       />
 
       {/* Bestätigungsdialog vor Überschreiben einer bestehenden Google-Drive-Sicherung */}

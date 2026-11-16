@@ -9,11 +9,12 @@ import {
   Mic,
   MicOff,
 } from 'lucide-react';
-import { MARCENTE_ASSETS } from '../data/coverAssets';
+import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
 import { ChatMessage, GeminiModelId } from '../types/marcente';
 
 interface GeminiAssistantViewProps {
   initialTab?: 'chat' | 'vision';
+  assistantAvatarUrl?: string;
 }
 
 const MODEL_OPTIONS: Array<{
@@ -44,7 +45,7 @@ const MODEL_OPTIONS: Array<{
 ];
 
 const STARTER_PROMPTS = [
-  'Wie erweitere ich MarCenteCalendarManager um TMDb-Abfragen für Deutschland?',
+  'Wie erweitere ich EntenCenterCalendarManager um TMDb-Abfragen für Deutschland?',
   'Wie implementiere ich D-Pad-Fokusnavigation auf Android TV für die Cover-Karten?',
   'Wie mache ich das NAS-JSON-Ledger noch ausfallsicherer gegen Stromausfälle?',
 ];
@@ -96,6 +97,7 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
 
 export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
   initialTab = 'chat',
+  assistantAvatarUrl = DEFAULT_ASSISTANT_AVATAR_URL,
 }) => {
   const [activeTab, setActiveTab] = useState<'chat' | 'vision'>(initialTab);
 
@@ -106,7 +108,7 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
       id: 'welcome-duck',
       role: 'model',
       model: 'gemini-4-hydrogen',
-      text: 'Quak! Ich bin deine MarCente Gummi-Ente. Frag mich alles zu deinem Python-NAS-Backend, der Kotlin-Android-TV-App oder den Serienstarts im DE-Raum.',
+      text: 'Quak! Ich bin deine EntenCenter Gummi-Ente. Frag mich alles zu deinem Python-NAS-Backend, der Kotlin-Android-TV-App oder den Serienstarts im DE-Raum.',
       timestamp: new Date().toLocaleTimeString('de-DE', {
         hour: '2-digit',
         minute: '2-digit',
@@ -219,7 +221,7 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
   const [imageBase64, setImageBase64] = useState<string | null>(null);
   const [imageMimeType, setImageMimeType] = useState<string>('image/jpeg');
   const [imagePrompt, setImagePrompt] = useState(
-    'Erkenne den Film oder die Serie bzw. analysiere dieses Bild für meine MarCente NAS-Mediathek (Titel, Genre, Stimmung und Metadaten).'
+    'Erkenne den Film oder die Serie bzw. analysiere dieses Bild für meine EntenCenter NAS-Mediathek (Titel, Genre, Stimmung und Metadaten).'
   );
   const [visionResult, setVisionResult] = useState<string | null>(null);
   const [visionLoading, setVisionLoading] = useState(false);
@@ -369,14 +371,20 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
           <div className="px-5 py-3.5 bg-[#0F141E] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <img
-                src={MARCENTE_ASSETS.duckMascot}
-                alt="MarCente Gummi-Ente"
+                src={assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL}
+                alt="EntenCenter Enten-Assistent"
                 referrerPolicy="no-referrer"
+                onError={(e) => {
+                  const target = e.currentTarget;
+                  if (target.src !== window.location.origin + DEFAULT_ASSISTANT_AVATAR_URL) {
+                    target.src = DEFAULT_ASSISTANT_AVATAR_URL;
+                  }
+                }}
                 className="w-9 h-9 rounded-lg object-cover border border-slate-700"
               />
               <div>
                 <h3 className="font-display text-sm font-semibold text-white">
-                  MarCente Enten-Assistent
+                  EntenCenter Enten-Assistent
                 </h3>
                 <p className="text-xs text-slate-400">
                   Architektur-, Kotlin/Python- &amp; DE-Serien-Berater
@@ -493,7 +501,7 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
                 placeholder={
                   isListening
                     ? 'Höre zu... jetzt sprechen'
-                    : 'Frage zur MarCente-App, Kotlin, Python oder DE-Serien stellen...'
+                    : 'Frage zur EntenCenter-App, Kotlin, Python oder DE-Serien stellen...'
                 }
                 className="flex-1 px-4 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
               />
@@ -625,7 +633,7 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
               <p className="text-sm text-slate-400">
                 Lade links ein Foto (z. B. ein Serien-Cover, eine Filmszene oder ein
                 NAS-Hardware-Bild) hoch und starte die Analyse, um erkannte Metadaten und
-                Empfehlungen für deine MarCente-Bibliothek zu erhalten.
+                Empfehlungen für deine EntenCenter-Bibliothek zu erhalten.
               </p>
             )}
           </div>

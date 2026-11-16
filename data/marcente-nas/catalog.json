@@ -435,7 +435,7 @@
     "cast": [
       "Archivfotograf Jan Martens"
     ],
-    "studio": "MarCente Fotoarchiv",
+    "studio": "EntenCenter Fotoarchiv",
     "director": "Jan Martens",
     "moodTags": [
       "Fotografie",
@@ -515,7 +515,7 @@
     "cast": [
       "Familie & Bergfotografie"
     ],
-    "studio": "MarCente Familienarchiv",
+    "studio": "EntenCenter Familienarchiv",
     "director": "Kevin",
     "moodTags": [
       "Alpen",
@@ -687,7 +687,7 @@
     "cast": [
       "Luftbild-Team Nord"
     ],
-    "studio": "MarCente Videoarchiv",
+    "studio": "EntenCenter Videoarchiv",
     "director": "Kevin",
     "moodTags": [
       "Video",
@@ -762,10 +762,10 @@
     "addedAt": "2026-11-12T11:20:00Z",
     "fsk": 0,
     "cast": [
-      "MarCente Technik-Team"
+      "EntenCenter Technik-Team"
     ],
-    "studio": "Synology / MarCente Docs",
-    "director": "MarCente Docs",
+    "studio": "Synology / EntenCenter Docs",
+    "director": "EntenCenter Docs",
     "moodTags": [
       "PDF",
       "Handbuch",
@@ -843,9 +843,9 @@
     "addedAt": "2026-10-12T09:45:00Z",
     "fsk": 0,
     "cast": [
-      "MarCente Redaktion"
+      "EntenCenter Redaktion"
     ],
-    "studio": "MarCente Archiv",
+    "studio": "EntenCenter Archiv",
     "director": "Redaktion",
     "moodTags": [
       "Archiv",

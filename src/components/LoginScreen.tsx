@@ -146,7 +146,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       }
       onAuthenticated(data.token, data.user);
     } catch {
-      setError('Verbindung zum zentralen MarCente NAS nicht möglich.');
+      setError('Verbindung zum zentralen EntenCenter NAS nicht möglich.');
     } finally {
       setLoading(false);
     }
@@ -195,7 +195,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       }
       onAuthenticated(data.token, data.user);
     } catch {
-      setError('Verbindung zum zentralen MarCente NAS nicht möglich.');
+      setError('Verbindung zum zentralen EntenCenter NAS nicht möglich.');
     } finally {
       setLoading(false);
     }
@@ -226,13 +226,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             <div className="flex items-center gap-4 mb-6">
               <img
                 src={MARCENTE_ASSETS.duckMascot}
-                alt="MarCente Gummi-Ente Maskottchen"
+                alt="EntenCenter Gummi-Ente Maskottchen"
                 referrerPolicy="no-referrer"
                 className="w-16 h-16 rounded-xl object-cover border border-slate-700/70 shrink-0"
               />
               <div>
                 <h1 className="font-display text-2xl font-bold tracking-tight text-white">
-                  MarCente
+                  EntenCenter
                 </h1>
                 <p className="text-xs text-slate-400 mt-0.5">
                   Android TV · Tablet · Smartphone
@@ -263,7 +263,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               <div className="text-xs text-slate-300 leading-relaxed">
                 <span className="font-medium text-white">Altersfreigabe &amp; Ledger:</span>{' '}
                 Zentrale FSK-Steuerung &amp; Write-Ahead-Log auf{' '}
-                <code className="font-mono text-amber-300">/mnt/nas/.marcente/</code>
+                <code className="font-mono text-amber-300">/mnt/nas/.entencenter/</code>
               </div>
             </div>
           </div>
@@ -394,7 +394,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 </p>
               </div>
 
-              {/* Teil 1: MarCente-Profil */}
+              {/* Teil 1: EntenCenter-Profil */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -528,7 +528,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                           ? 'https://nas.mein-netz.de'
                           : nasConn.protocol === 'api_token'
                             ? 'https://192.168.178.50'
-                            : '192.168.178.50 oder marcente-nas.local'
+                            : '192.168.178.50 oder entencenter-nas.local'
                       }
                       autoComplete="off"
                       className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
@@ -757,7 +757,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       placeholder={
                         nasConn.protocol === 'nfs' && nasConn.nfsAuthMode === 'AUTH_SYS'
                           ? '1000:1000'
-                          : 'z. B. marcente_nas'
+                          : 'z. B. entencenter_nas'
                       }
                       autoComplete="off"
                       className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"

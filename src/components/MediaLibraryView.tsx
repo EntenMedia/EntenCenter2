@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Search,
@@ -43,8 +43,9 @@ import {
   Trash2,
   ListVideo,
   Info,
+  Clapperboard,
 } from 'lucide-react';
-import { MARCENTE_ASSETS } from '../data/coverAssets';
+import { DEFAULT_ASSISTANT_AVATAR_URL, MARCENTE_ASSETS } from '../data/coverAssets';
 import {
   AskDuckCollectionType,
   AskDuckMode,
@@ -53,12 +54,12 @@ import {
   CalendarRelease,
   DEFAULT_HOME_ROW_ORDER,
   DuckRecommendationData,
+  FilmStartRelease,
   FskLevel,
   HomeRowKey,
   HomeToggleKey,
   MediaKind,
   NasMediaItem,
-  NasNotification,
   NasSavedCollection,
   NasSeriesEpisode,
 } from '../types/marcente';
@@ -69,13 +70,14 @@ interface MediaLibraryViewProps {
   recommendations: DuckRecommendationData | null;
   recommendationsLoading: boolean;
   calendarReleases: CalendarRelease[];
-  notifications: NasNotification[];
+  filmStarts?: FilmStartRelease[];
   homeSectionOrder?: HomeRowKey[];
   hiddenHomeSections?: HomeToggleKey[];
   showHomeCategoryTabs?: boolean;
   showHomeFilterSearch?: boolean;
   audioPlayerMode?: AudioPlayerMode;
   duckAssistantEnabled?: boolean;
+  assistantAvatarUrl?: string;
   userFskLimit?: FskLevel;
   homeResetSignal?: number;
   savedCollections?: NasSavedCollection[];
@@ -92,6 +94,7 @@ interface MediaLibraryViewProps {
   onBatchAddWatchlist?: (mediaIds: string[]) => Promise<number>;
   onStartPlaylist?: (playlistItems: NasMediaItem[]) => void;
   onOpenCalendar: () => void;
+  onOpenFilmStarts?: () => void;
   onOpenAssistant: () => void;
   onOpenProfile?: () => void;
   onPlayItem: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
@@ -105,7 +108,7 @@ interface MediaLibraryViewProps {
   ) => void;
 }
 
-type MediaRowKey = Exclude<HomeRowKey, 'ask_duck' | 'recommendations' | 'favorite_radar'>;
+type MediaRowKey = Exclude<HomeRowKey, 'ask_duck' | 'recommendations' | 'duck_radar'>;
 type CategoryKey = 'all' | MediaRowKey;
 type SortOption =
   | 'alpha_asc'
@@ -132,13 +135,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   recommendations,
   recommendationsLoading,
   calendarReleases,
-  notifications,
+  filmStarts = [],
   homeSectionOrder = DEFAULT_HOME_ROW_ORDER,
   hiddenHomeSections = [],
   showHomeCategoryTabs = false,
   showHomeFilterSearch = false,
   audioPlayerMode = 'internal',
   duckAssistantEnabled = true,
+  assistantAvatarUrl = DEFAULT_ASSISTANT_AVATAR_URL,
   userFskLimit = 18,
   homeResetSignal = 0,
   savedCollections = [],
@@ -149,6 +153,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onBatchAddWatchlist,
   onStartPlaylist,
   onOpenCalendar,
+  onOpenFilmStarts,
   onOpenAssistant,
   onOpenProfile,
   onPlayItem,
@@ -156,6 +161,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onAddToQueue,
   onMarkWatchedState,
 }) => {
+  const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
+  const [duckRadarIndex, setDuckRadarIndex] = useState(0);
   const [selectedCategory, setSelectedCategory] = useState<CategoryKey>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [sortOption, setSortOption] = useState<SortOption>('alpha_asc');
@@ -445,18 +452,43 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
   };
 
-  const favoritePremieres = useMemo(
+  const duckRadarSeriesStarts = useMemo(
     () =>
-      calendarReleases.filter(
-        (rel) => rel.favorite.isFavorite && (rel.isSeasonPremiere || !rel.isAvailableNow)
-      ),
-    [calendarReleases]
+      calendarReleases
+        .filter((rel) => (rel.fsk ?? 0) <= userFskLimit && (rel.isSeasonPremiere || !rel.isAvailableNow))
+        .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate)),
+    [calendarReleases, userFskLimit]
   );
 
-  const favoriteNewEpisodeReleases = useMemo(
-    () => calendarReleases.filter((rel) => rel.favorite.isFavorite && rel.isAvailableNow),
-    [calendarReleases]
+  const duckRadarNewEpisodes = useMemo(
+    () =>
+      calendarReleases
+        .filter((rel) => (rel.fsk ?? 0) <= userFskLimit && rel.isAvailableNow)
+        .sort((a, b) => b.releaseDate.localeCompare(a.releaseDate)),
+    [calendarReleases, userFskLimit]
   );
+
+  const duckRadarFilmStarts = useMemo(
+    () =>
+      filmStarts
+        .filter((rel) => (rel.fsk ?? 0) <= userFskLimit)
+        .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate)),
+    [filmStarts, userFskLimit]
+  );
+
+  const scrollDuckRadarToCard = (targetIndex: number) => {
+    const clamped = Math.max(0, Math.min(2, targetIndex));
+    setDuckRadarIndex(clamped);
+    const track = duckRadarTrackRef.current;
+    if (!track) return;
+    const cardEl = track.children.item(clamped) as HTMLElement | null;
+    if (cardEl) {
+      track.scrollTo({
+        left: Math.max(0, cardEl.offsetLeft - track.offsetLeft),
+        behavior: 'smooth',
+      });
+    }
+  };
 
   const sortItems = (list: NasMediaItem[], mode: SortOption): NasMediaItem[] => {
     return [...list].sort((a, b) => {
@@ -646,11 +678,16 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     for (const key of DEFAULT_HOME_ROW_ORDER) {
       if (!seen.has(key)) {
         seen.add(key);
-        if (
-          key === 'ask_duck' ||
-          key === 'recommendations' ||
-          key === 'favorite_radar'
-        ) {
+        if (key === 'ask_duck' || key === 'recommendations') {
+          prependMissing.push(key);
+          continue;
+        }
+        if (key === 'duck_radar') {
+          const recIdx = list.indexOf('recommendations');
+          if (recIdx >= 0) {
+            list.splice(recIdx + 1, 0, key);
+            continue;
+          }
           prependMissing.push(key);
           continue;
         }
@@ -1059,7 +1096,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const categoryRows = normalizedOrder
     .filter(
       (key): key is MediaRowKey =>
-        key !== 'ask_duck' && key !== 'recommendations' && key !== 'favorite_radar'
+        key !== 'ask_duck' && key !== 'recommendations' && key !== 'duck_radar'
     )
     .map((key) => rowMap[key])
     .filter((row) => !hiddenSet.has(row.key));
@@ -1191,9 +1228,15 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
             <img
-              src={MARCENTE_ASSETS.duckMascot}
+              src={assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL}
               alt="Frag die Ente"
               referrerPolicy="no-referrer"
+              onError={(e) => {
+                const target = e.currentTarget;
+                if (target.src !== window.location.origin + DEFAULT_ASSISTANT_AVATAR_URL) {
+                  target.src = DEFAULT_ASSISTANT_AVATAR_URL;
+                }
+              }}
               className="w-12 h-12 rounded-xl object-cover border border-amber-400/40 shrink-0"
             />
             <div className="min-w-0">
@@ -1741,9 +1784,15 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
             <img
-              src={MARCENTE_ASSETS.duckMascot}
-              alt="MarCente Enten-Assistent"
+              src={assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL}
+              alt="EntenCenter Enten-Assistent"
               referrerPolicy="no-referrer"
+              onError={(e) => {
+                const target = e.currentTarget;
+                if (target.src !== window.location.origin + DEFAULT_ASSISTANT_AVATAR_URL) {
+                  target.src = DEFAULT_ASSISTANT_AVATAR_URL;
+                }
+              }}
               className="w-12 h-12 rounded-xl object-cover border border-amber-400/40 shrink-0"
             />
             <div className="min-w-0">
@@ -1975,143 +2024,377 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     </section>
   );
 
-  const renderFavoriteRadarSection = () => (
-    <section
-      key="favorite_radar"
-      className="rounded-2xl border border-slate-800/80 bg-[#0F141E] p-6 sm:p-8 space-y-5"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <p className="text-xs font-medium text-amber-400 flex items-center gap-1.5">
-            <CalendarDays className="w-3.5 h-3.5" />
-            <span>Serienstarts &amp; neue Folgen (DE-Raum)</span>
-          </p>
-          <h2 className="font-display text-lg sm:text-xl font-bold text-white mt-0.5">
-            Favoritenradar
-          </h2>
+  const renderDuckRadarSection = () => {
+    const radarCardTabs = [
+      { idx: 0, label: 'Serienstarts', count: duckRadarSeriesStarts.length },
+      { idx: 1, label: 'Neue Folgen', count: duckRadarNewEpisodes.length },
+      { idx: 2, label: 'Filmstarts', count: duckRadarFilmStarts.length },
+    ];
+
+    return (
+      <section
+        key="duck_radar"
+        aria-label="Enten-Radar Slider"
+        className="rounded-2xl border border-slate-800/80 bg-[#0F141E] p-6 sm:p-8 space-y-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-medium text-amber-400 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Serienkalender &amp; Filmstarts im Überblick</span>
+            </p>
+            <h2 className="font-display text-lg sm:text-xl font-bold text-white mt-0.5">
+              Enten-Radar
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="hidden sm:flex items-center gap-1 bg-[#121722] border border-slate-800 rounded-lg p-1">
+              {radarCardTabs.map((tab) => (
+                <button
+                  key={tab.idx}
+                  type="button"
+                  onClick={() => scrollDuckRadarToCard(tab.idx)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap tabular-nums ${
+                    duckRadarIndex === tab.idx
+                      ? 'bg-amber-400 text-slate-950 font-semibold'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {tab.idx + 1}. {tab.label} ({tab.count})
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => scrollDuckRadarToCard((duckRadarIndex + 2) % 3)}
+                aria-label="Vorherige Enten-Radar-Karte"
+                className="w-8 h-8 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-200 flex items-center justify-center transition-colors"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => scrollDuckRadarToCard((duckRadarIndex + 1) % 3)}
+                aria-label="Nächste Enten-Radar-Karte"
+                className="w-8 h-8 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-200 flex items-center justify-center transition-colors"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={onOpenCalendar}
-          className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 whitespace-nowrap shrink-0"
+
+        {/* Horizontaler Slider mit den drei Enten-Radar-Karten */}
+        <div
+          ref={duckRadarTrackRef}
+          onScroll={(e) => {
+            const container = e.currentTarget;
+            const children = Array.from(container.children) as HTMLElement[];
+            if (children.length === 0) return;
+            let closestIdx = 0;
+            let bestDist = Number.POSITIVE_INFINITY;
+            children.forEach((child, idx) => {
+              const dist = Math.abs(child.offsetLeft - container.offsetLeft - container.scrollLeft);
+              if (dist < bestDist) {
+                bestDist = dist;
+                closestIdx = idx;
+              }
+            });
+            setDuckRadarIndex(closestIdx);
+          }}
+          className="flex gap-4 overflow-x-auto pb-2 snap-x snap-mandatory scroll-smooth"
         >
-          Zum Kalender
-        </button>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Favoriten: Neue Folgen Info */}
-        <div className="space-y-2.5">
-          <p className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-            <Bell className="w-3.5 h-3.5 text-amber-400" />
-            <span>Neue Folgen deiner Favoriten</span>
-          </p>
-          {notifications.length === 0 && favoriteNewEpisodeReleases.length === 0 ? (
-            <p className="text-xs text-slate-400 py-1.5">
-              Aktuell keine neuen Episoden-Meldungen. Sobald eine favorisierte Serie eine neue Folge
-              erhält, erscheint sie hier.
-            </p>
-          ) : (
-            <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-              {notifications.slice(0, 3).map((alert) => (
-                <button
-                  key={alert.id}
-                  type="button"
-                  onClick={onOpenCalendar}
-                  className="w-full text-left p-2.5 rounded-lg bg-[#121722] border border-amber-400/30 hover:border-amber-400/70 transition-colors flex items-start justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-white truncate">
-                      {alert.seriesTitle}
-                    </p>
-                    <p className="text-[11px] text-slate-300 truncate">{alert.info}</p>
-                  </div>
-                  <span className="text-[11px] font-mono text-amber-400 shrink-0 tabular-nums">
-                    {alert.provider}
+          {/* Karte 1: Serienstarts aus dem Serienkalender */}
+          <article className="w-[88%] sm:w-[70%] lg:w-[46%] xl:w-[38%] shrink-0 snap-start rounded-xl bg-[#121722] border border-slate-800/90 p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-3.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0">
+                    <Tv className="w-4 h-4" />
                   </span>
-                </button>
-              ))}
-              {notifications.length === 0 &&
-                favoriteNewEpisodeReleases.slice(0, 3).map((rel) => (
-                  <button
-                    key={`newep-${rel.id}`}
-                    type="button"
-                    onClick={onOpenCalendar}
-                    className="w-full text-left p-2.5 rounded-lg bg-[#121722] border border-amber-400/30 hover:border-amber-400/70 transition-colors flex items-center gap-3"
-                  >
-                    {rel.coverUrl && (
-                      <img
-                        src={rel.coverUrl}
-                        alt={rel.seriesTitle}
-                        referrerPolicy="no-referrer"
-                        className="w-8 h-11 rounded object-cover shrink-0"
-                      />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-semibold text-white truncate">
-                        {rel.seriesTitle}
-                      </p>
-                      <p className="text-[11px] text-amber-300 truncate tabular-nums">
-                        Neue Folge S{String(rel.seasonNumber).padStart(2, '0')}E
-                        {String(rel.episodeNumber).padStart(2, '0')} — {rel.episodeTitle}
-                      </p>
-                      <p className="text-[11px] text-slate-400 truncate">
-                        {rel.provider} · Ab sofort verfügbar
-                      </p>
-                    </div>
-                  </button>
-                ))}
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium text-amber-400">1 · Serienkalender</p>
+                    <h3 className="font-display text-sm sm:text-base font-bold text-white truncate">
+                      Serienstarts
+                    </h3>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-md bg-[#0B0E14] border border-slate-800 font-mono text-[11px] text-amber-300 tabular-nums shrink-0">
+                  {duckRadarSeriesStarts.length}
+                </span>
+              </div>
+
+              {duckRadarSeriesStarts.length === 0 ? (
+                <p className="text-xs text-slate-400 py-4">
+                  Aktuell keine Serienstarts im Serienkalender eingetragen.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {duckRadarSeriesStarts.slice(0, 3).map((rel) => {
+                    const matchedNasItem = rel.nasMatch.nasMediaId
+                      ? items.find((it) => it.id === rel.nasMatch.nasMediaId)
+                      : undefined;
+                    return (
+                      <div
+                        key={`dr-start-${rel.id}`}
+                        className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 hover:border-amber-400/50 transition-colors flex items-center gap-3"
+                      >
+                        {rel.coverUrl && (
+                          <img
+                            src={rel.coverUrl}
+                            alt={rel.seriesTitle}
+                            referrerPolicy="no-referrer"
+                            className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          onClick={onOpenCalendar}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <p className="text-xs font-semibold text-white truncate">
+                            {rel.seriesTitle}
+                          </p>
+                          <p className="text-[11px] text-amber-300 truncate tabular-nums">
+                            Start S{String(rel.seasonNumber).padStart(2, '0')}E
+                            {String(rel.episodeNumber).padStart(2, '0')} · {rel.releaseDate}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {rel.provider}
+                            {rel.nasMatch.availableOnNas ? ' · Auf NAS' : ''}
+                          </p>
+                        </button>
+                        {matchedNasItem && (
+                          <button
+                            type="button"
+                            onClick={() => onPlayItem(matchedNasItem)}
+                            title={`${rel.seriesTitle} im Enten Player starten`}
+                            aria-label={`${rel.seriesTitle} abspielen`}
+                            className="w-8 h-8 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shrink-0 transition-colors"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-          )}
+
+            <button
+              type="button"
+              onClick={onOpenCalendar}
+              className="w-full py-2 px-3 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              <span>Alle Serienstarts im Serienkalender</span>
+            </button>
+          </article>
+
+          {/* Karte 2: Neue Folgen aus dem Serienkalender */}
+          <article className="w-[88%] sm:w-[70%] lg:w-[46%] xl:w-[38%] shrink-0 snap-start rounded-xl bg-[#121722] border border-slate-800/90 p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-3.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0">
+                    <Bell className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium text-amber-400">2 · Serienkalender</p>
+                    <h3 className="font-display text-sm sm:text-base font-bold text-white truncate">
+                      Neue Folgen
+                    </h3>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-md bg-[#0B0E14] border border-slate-800 font-mono text-[11px] text-amber-300 tabular-nums shrink-0">
+                  {duckRadarNewEpisodes.length}
+                </span>
+              </div>
+
+              {duckRadarNewEpisodes.length === 0 ? (
+                <p className="text-xs text-slate-400 py-4">
+                  Aktuell keine neuen Folgen im Serienkalender verfügbar.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {duckRadarNewEpisodes.slice(0, 3).map((rel) => {
+                    const matchedNasItem = rel.nasMatch.nasMediaId
+                      ? items.find((it) => it.id === rel.nasMatch.nasMediaId)
+                      : undefined;
+                    return (
+                      <div
+                        key={`dr-ep-${rel.id}`}
+                        className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 hover:border-amber-400/50 transition-colors flex items-center gap-3"
+                      >
+                        {rel.coverUrl && (
+                          <img
+                            src={rel.coverUrl}
+                            alt={rel.seriesTitle}
+                            referrerPolicy="no-referrer"
+                            className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          onClick={onOpenCalendar}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <p className="text-xs font-semibold text-white truncate">
+                            {rel.seriesTitle}
+                          </p>
+                          <p className="text-[11px] text-amber-300 truncate tabular-nums">
+                            S{String(rel.seasonNumber).padStart(2, '0')}E
+                            {String(rel.episodeNumber).padStart(2, '0')} — {rel.episodeTitle}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {rel.provider} · {rel.releaseDate}
+                            {rel.nasMatch.availableOnNas ? ' · Auf NAS' : ''}
+                          </p>
+                        </button>
+                        {matchedNasItem && (
+                          <button
+                            type="button"
+                            onClick={() => onPlayItem(matchedNasItem)}
+                            title={`${rel.seriesTitle} im Enten Player starten`}
+                            aria-label={`${rel.seriesTitle} abspielen`}
+                            className="w-8 h-8 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shrink-0 transition-colors"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={onOpenCalendar}
+              className="w-full py-2 px-3 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              <span>Alle neuen Folgen im Serienkalender</span>
+            </button>
+          </article>
+
+          {/* Karte 3: Filmstarts aus Filmstarts */}
+          <article className="w-[88%] sm:w-[70%] lg:w-[46%] xl:w-[38%] shrink-0 snap-start rounded-xl bg-[#121722] border border-slate-800/90 p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-3.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0">
+                    <Clapperboard className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium text-amber-400">3 · Filmstarts</p>
+                    <h3 className="font-display text-sm sm:text-base font-bold text-white truncate">
+                      Filmstarts
+                    </h3>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-md bg-[#0B0E14] border border-slate-800 font-mono text-[11px] text-amber-300 tabular-nums shrink-0">
+                  {duckRadarFilmStarts.length}
+                </span>
+              </div>
+
+              {duckRadarFilmStarts.length === 0 ? (
+                <p className="text-xs text-slate-400 py-4">
+                  Aktuell noch keine Filmstarts geladen. Öffne Filmstarts, um aktuelle Kinostarts
+                  &amp; Streaming-Filme abzurufen.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {duckRadarFilmStarts.slice(0, 3).map((film) => {
+                    const matchedNasItem = film.nasMatch.nasMediaId
+                      ? items.find((it) => it.id === film.nasMatch.nasMediaId)
+                      : undefined;
+                    const thumbUrl = film.coverUrl || film.posterUrl;
+                    return (
+                      <div
+                        key={`dr-film-${film.id}`}
+                        className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 hover:border-amber-400/50 transition-colors flex items-center gap-3"
+                      >
+                        {thumbUrl && (
+                          <img
+                            src={thumbUrl}
+                            alt={film.title}
+                            referrerPolicy="no-referrer"
+                            className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenFilmStarts?.()}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <p className="text-xs font-semibold text-white truncate">{film.title}</p>
+                          <p className="text-[11px] text-amber-300 truncate tabular-nums">
+                            {film.releaseDate} · {film.channel}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {film.providerOrDistributor}
+                            {film.nasMatch.availableOnNas ? ' · Auf NAS' : ''}
+                          </p>
+                        </button>
+                        {matchedNasItem && (
+                          <button
+                            type="button"
+                            onClick={() => onPlayItem(matchedNasItem)}
+                            title={`${film.title} im Enten Player starten`}
+                            aria-label={`${film.title} abspielen`}
+                            className="w-8 h-8 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shrink-0 transition-colors"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onOpenFilmStarts?.()}
+              className="w-full py-2 px-3 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Clapperboard className="w-3.5 h-3.5" />
+              <span>Alle Filmstarts öffnen</span>
+            </button>
+          </article>
         </div>
 
-        {/* Favoriten: Serien-Neustarts */}
-        <div className="space-y-2.5 pt-4 lg:pt-0 border-t lg:border-t-0 lg:border-l border-slate-800/80 lg:pl-6">
-          <p className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
-            <Tv className="w-3.5 h-3.5 text-amber-400" />
-            <span>Serienstarts deiner Favoriten</span>
-          </p>
-          {favoritePremieres.length === 0 ? (
-            <p className="text-xs text-slate-400 py-1.5">
-              Noch keine favorisierten Serienstarts vorgemerkt. Markiere Serien im Serienkalender DE
-              als Favorit.
-            </p>
-          ) : (
-            <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-              {favoritePremieres.slice(0, 3).map((rel) => (
-                <button
-                  key={`prem-${rel.id}`}
-                  type="button"
-                  onClick={onOpenCalendar}
-                  className="w-full text-left p-2.5 rounded-lg bg-[#121722] border border-slate-800/80 hover:border-amber-400/60 transition-colors flex items-center gap-3"
-                >
-                  {rel.coverUrl && (
-                    <img
-                      src={rel.coverUrl}
-                      alt={rel.seriesTitle}
-                      referrerPolicy="no-referrer"
-                      className="w-8 h-11 rounded object-cover shrink-0"
-                    />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-white truncate">
-                      {rel.seriesTitle}
-                    </p>
-                    <p className="text-[11px] text-slate-300 truncate tabular-nums">
-                      Staffel {rel.seasonNumber} · Folge {rel.episodeNumber} — {rel.episodeTitle}
-                    </p>
-                    <p className="text-[11px] text-slate-400 truncate tabular-nums">
-                      {rel.releaseDate} · {rel.provider}
-                    </p>
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
+        {/* Mobile / Touch Slide-Indikator */}
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <div className="flex items-center gap-1.5">
+            {radarCardTabs.map((tab) => (
+              <button
+                key={`dot-${tab.idx}`}
+                type="button"
+                onClick={() => scrollDuckRadarToCard(tab.idx)}
+                aria-label={`${tab.label} anzeigen`}
+                className={`h-1.5 rounded-full transition-all duration-300 ${
+                  duckRadarIndex === tab.idx
+                    ? 'w-8 bg-amber-400'
+                    : 'w-4 bg-slate-700 hover:bg-slate-500'
+                }`}
+              />
+            ))}
+          </div>
+          <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+            {duckRadarIndex + 1} / 3 · {radarCardTabs[duckRadarIndex]?.label}
+          </span>
         </div>
-      </div>
-    </section>
-  );
+      </section>
+    );
+  };
 
   return (
     <div className="space-y-8">
@@ -2218,7 +2501,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         </div>
       )}
 
-      {/* Startseiten-Ansicht: Empfehlungen, Favoritenradar & Cover-Reihen in frei konfigurierbarer Reihenfolge */}
+      {/* Startseiten-Ansicht: Empfehlungen, Enten-Radar & Cover-Reihen in frei konfigurierbarer Reihenfolge */}
       {selectedCategory === 'all' ? (
         visibleHomeSections.length === 0 ? (
           <div className="p-10 text-center bg-[#121722] border border-slate-800/80 rounded-2xl space-y-4">
@@ -2251,8 +2534,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               if (sectionKey === 'recommendations') {
                 return renderRecommendationsSection();
               }
-              if (sectionKey === 'favorite_radar') {
-                return renderFavoriteRadarSection();
+              if (sectionKey === 'duck_radar') {
+                return renderDuckRadarSection();
               }
               const row = rowMap[sectionKey];
               const Icon = row.icon;

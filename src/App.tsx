@@ -34,7 +34,10 @@ import {
   ChevronRight,
   Tv,
 } from 'lucide-react';
-import { MARCENTE_ASSETS } from './data/coverAssets';
+import {
+  DEFAULT_ASSISTANT_AVATAR_URL,
+  MARCENTE_ASSETS,
+} from './data/coverAssets';
 import {
   AskDuckCollectionType,
   AskDuckMode,
@@ -53,6 +56,7 @@ import {
   NasStorageStats,
   NasUser,
   PlaybackQueueItem,
+  SeriesLookupCandidate,
   SmartHomeRemoteState,
   SyncMode,
   UserPreferences,
@@ -71,6 +75,7 @@ import { GeminiAssistantView } from './components/GeminiAssistantView';
 import { MediaPlayerModal } from './components/MediaPlayerModal';
 import { ProfileView } from './components/ProfileView';
 import { AdminView } from './components/AdminView';
+import { LiveClockBadge } from './components/LiveClockBadge';
 import {
   clearInMemoryDriveToken,
   getInMemoryDriveToken,
@@ -138,12 +143,16 @@ const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
   },
 };
 
-const SESSION_STORAGE_KEY = 'marcente_auth_session';
-const PREFS_STORAGE_KEY = 'marcente_user_preferences';
+const SESSION_STORAGE_KEY = 'entencenter_auth_session';
+const LEGACY_SESSION_STORAGE_KEY = 'marcente_auth_session';
+const PREFS_STORAGE_KEY = 'entencenter_user_preferences';
+const LEGACY_PREFS_STORAGE_KEY = 'marcente_user_preferences';
 
 function readStoredPreferences(): UserPreferences {
   try {
-    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(PREFS_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_PREFS_STORAGE_KEY);
     if (!raw) return DEFAULT_USER_PREFERENCES;
     const parsed = JSON.parse(raw) as Partial<UserPreferences>;
     return {
@@ -177,6 +186,18 @@ function readStoredPreferences(): UserPreferences {
       audioPlayerMode:
         parsed.audioPlayerMode === 'external' ? 'external' : DEFAULT_USER_PREFERENCES.audioPlayerMode,
       duckAssistantEnabled: parsed.duckAssistantEnabled !== false,
+      playerControlsTimeoutSec:
+        typeof parsed.playerControlsTimeoutSec === 'number' && parsed.playerControlsTimeoutSec >= 0
+          ? parsed.playerControlsTimeoutSec
+          : DEFAULT_USER_PREFERENCES.playerControlsTimeoutSec,
+      playerSeekBackwardSec:
+        typeof parsed.playerSeekBackwardSec === 'number' && parsed.playerSeekBackwardSec >= 5
+          ? parsed.playerSeekBackwardSec
+          : DEFAULT_USER_PREFERENCES.playerSeekBackwardSec,
+      playerSeekForwardSec:
+        typeof parsed.playerSeekForwardSec === 'number' && parsed.playerSeekForwardSec >= 5
+          ? parsed.playerSeekForwardSec
+          : DEFAULT_USER_PREFERENCES.playerSeekForwardSec,
     };
   } catch {
     return DEFAULT_USER_PREFERENCES;
@@ -186,6 +207,7 @@ function readStoredPreferences(): UserPreferences {
 function persistStoredPreferences(prefs: UserPreferences): void {
   try {
     window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    window.localStorage.removeItem(LEGACY_PREFS_STORAGE_KEY);
   } catch {
     // Speicherfehler ignorieren
   }
@@ -198,7 +220,9 @@ interface StoredSession {
 
 function readStoredSession(): StoredSession | null {
   try {
-    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(SESSION_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredSession>;
     if (
@@ -218,6 +242,7 @@ function readStoredSession(): StoredSession | null {
 function persistStoredSession(token: string, user: NasUser): void {
   try {
     window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ token, user }));
+    window.localStorage.removeItem(LEGACY_SESSION_STORAGE_KEY);
   } catch {
     // Speicherfehler ignorieren
   }
@@ -226,6 +251,7 @@ function persistStoredSession(token: string, user: NasUser): void {
 function clearStoredSession(): void {
   try {
     window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_SESSION_STORAGE_KEY);
   } catch {
     // Speicherfehler ignorieren
   }
@@ -278,6 +304,9 @@ export default function App() {
   const [playbackQueue, setPlaybackQueue] = useState<PlaybackQueueItem[]>([]);
   const [savedCollections, setSavedCollections] = useState<NasSavedCollection[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(() => readStoredPreferences());
+  const [assistantAvatarUrl, setAssistantAvatarUrl] = useState<string>(
+    DEFAULT_ASSISTANT_AVATAR_URL
+  );
 
   useEffect(() => {
     const root = document.documentElement;
@@ -316,7 +345,7 @@ export default function App() {
   const [nasTransport, setNasTransport] = useState<'websocket' | 'polling'>('websocket');
   const [nasLatencyMs, setNasLatencyMs] = useState<number | null>(null);
   const [nasCatalogCount, setNasCatalogCount] = useState<number | null>(null);
-  const [nasMountPath, setNasMountPath] = useState<string>('/mnt/nas/.marcente');
+  const [nasMountPath, setNasMountPath] = useState<string>('/mnt/nas/.entencenter');
   const [nasLastHeartbeat, setNasLastHeartbeat] = useState<string | null>(null);
   const [nasStatusMenuOpen, setNasStatusMenuOpen] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
@@ -471,9 +500,13 @@ export default function App() {
           const syncData = (await syncRes.json()) as {
             syncMode: SyncMode;
             lastScanTimestamp: string | null;
+            assistantAvatarUrl?: string;
           };
           setSyncMode(syncData.syncMode);
           setLastScanTs(syncData.lastScanTimestamp);
+          if (syncData.assistantAvatarUrl) {
+            setAssistantAvatarUrl(syncData.assistantAvatarUrl);
+          }
 
           // Automatisches Scannen beim Start ausführen, falls aktiviert
           if (!autoScannedSessionRef.current && syncData.syncMode !== 'manual') {
@@ -651,6 +684,7 @@ export default function App() {
         mountPath?: string;
         catalogCount?: number;
         lastScanTimestamp?: string | null;
+        assistantAvatarUrl?: string;
         smartHomeState?: SmartHomeRemoteState;
         serverTime?: string;
       };
@@ -661,6 +695,7 @@ export default function App() {
       if (data.mountPath) setNasMountPath(data.mountPath);
       if (typeof data.catalogCount === 'number') setNasCatalogCount(data.catalogCount);
       if (data.lastScanTimestamp) setLastScanTs(data.lastScanTimestamp);
+      if (data.assistantAvatarUrl) setAssistantAvatarUrl(data.assistantAvatarUrl);
       if (data.smartHomeState) setSmartHomeState(data.smartHomeState);
       setNasLastHeartbeat(data.serverTime ?? new Date().toISOString());
       return true;
@@ -760,6 +795,7 @@ export default function App() {
             mountPath?: string;
             catalogCount?: number;
             lastScanTimestamp?: string | null;
+            assistantAvatarUrl?: string;
             smartHomeState?: SmartHomeRemoteState;
             remoteState?: SmartHomeRemoteState;
             serverTime?: string;
@@ -782,6 +818,7 @@ export default function App() {
           if (msg.mountPath) setNasMountPath(msg.mountPath);
           if (typeof msg.catalogCount === 'number') setNasCatalogCount(msg.catalogCount);
           if (msg.lastScanTimestamp) setLastScanTs(msg.lastScanTimestamp);
+          if (msg.assistantAvatarUrl) setAssistantAvatarUrl(msg.assistantAvatarUrl);
           setNasLastHeartbeat(msg.serverTime ?? new Date().toISOString());
 
           if (
@@ -970,6 +1007,7 @@ export default function App() {
     setSavedCollections([]);
     setActivePlayerItem(null);
     setNotificationsOpen(false);
+    setAssistantAvatarUrl(DEFAULT_ASSISTANT_AVATAR_URL);
   };
 
   const handleSyncProgress = async (
@@ -1059,6 +1097,36 @@ export default function App() {
     };
   };
 
+  const syncActiveMediaToSmartHome = useCallback(
+    async (
+      mediaId: string | null,
+      title: string | null,
+      playbackState: 'PLAYING' | 'PAUSED' | 'IDLE'
+    ) => {
+      if (!token) return;
+      try {
+        const res = await fetch('/api/nas/smarthome/active-media', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ mediaId, title, playbackState }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { remoteState?: SmartHomeRemoteState };
+          if (data.remoteState) {
+            lastSmartHomeSeqRef.current = data.remoteState.commandSeq;
+            setSmartHomeState(data.remoteState);
+          }
+        }
+      } catch {
+        // Still tolerieren
+      }
+    },
+    [token]
+  );
+
   const handlePlayItem = (item: NasMediaItem, episode?: NasSeriesEpisode) => {
     const playable = buildPlayableMediaItem(item, episode);
     if (playable.kind === 'music' && preferences.audioPlayerMode === 'external') {
@@ -1067,6 +1135,7 @@ export default function App() {
       return;
     }
     setActivePlayerItem(playable);
+    void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
   };
 
   const handleLaunchExternalM3u = (item: NasMediaItem) => {
@@ -1080,7 +1149,7 @@ export default function App() {
       .replace(/[^a-z0-9]+/gi, '_')
       .replace(/^_+|_+$/g, '');
     link.href = url;
-    link.download = `${safeName || 'marcente_audio'}.m3u`;
+    link.download = `${safeName || 'entencenter_audio'}.m3u`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1294,6 +1363,21 @@ export default function App() {
       setNotifications(data.alerts);
       setNotificationsOpen(true);
     }
+  };
+
+  const handleSearchSeriesOnline = async (query: string): Promise<SeriesLookupCandidate[]> => {
+    if (!token) return [];
+    const res = await fetch('/api/nas/calendar/search-series', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ query }),
+    });
+    if (!res.ok) {
+      const payload = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(payload.error || 'Online-Seriensuche fehlgeschlagen.');
+    }
+    const data = (await res.json()) as { candidates?: SeriesLookupCandidate[] };
+    return data.candidates ?? [];
   };
 
   const handleAddManualSeries = async (input: ManualSeriesInput) => {
@@ -1593,12 +1677,12 @@ export default function App() {
         <div className="h-16 px-5 flex items-center gap-3 border-b border-slate-800/80">
           <img
             src={MARCENTE_ASSETS.duckMascot}
-            alt="MarCente Gummi-Ente"
+            alt="EntenCenter Gummi-Ente"
             referrerPolicy="no-referrer"
             className="w-9 h-9 rounded-lg object-cover border border-slate-700 shrink-0"
           />
           <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
-            MarCente
+            EntenCenter
           </span>
         </div>
 
@@ -1663,11 +1747,11 @@ export default function App() {
               <div className="flex items-center gap-3">
                 <img
                   src={MARCENTE_ASSETS.duckMascot}
-                  alt="MarCente Gummi-Ente"
+                  alt="EntenCenter Gummi-Ente"
                   referrerPolicy="no-referrer"
                   className="w-8 h-8 rounded-lg object-cover"
                 />
-                <span className="font-display text-lg font-bold text-white">MarCente</span>
+                <span className="font-display text-lg font-bold text-white">EntenCenter</span>
               </div>
               <button
                 type="button"
@@ -1891,7 +1975,7 @@ export default function App() {
                     handlePlayNextInQueue();
                   }
                 }}
-                title="Warteschlange im Media Player abspielen"
+                title="Warteschlange im Enten Player abspielen"
                 className="px-3.5 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-amber-400/50 text-xs font-medium text-amber-300 flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
               >
                 <ListVideo className="w-4 h-4 text-amber-400" />
@@ -1915,6 +1999,8 @@ export default function App() {
                 </span>
               )}
             </button>
+
+            <LiveClockBadge variant="header" />
           </div>
         </header>
 
@@ -1976,7 +2062,7 @@ export default function App() {
                         <p className="text-xs font-semibold text-white truncate">
                           {n.seriesTitle}
                         </p>
-                        <p className="text-xs text-slate-300">{n.info}</p>
+                        <p className="text-xs text-slate-300 whitespace-pre-line">{n.info}</p>
 
                         {n.triggerType === 'duck_nas_added' &&
                           Array.isArray(n.categoryItems) &&
@@ -1999,13 +2085,15 @@ export default function App() {
 
                         <p className="text-[11px] text-slate-400">
                           {n.senderLabel ?? n.provider} · {n.releaseDate} ·{' '}
-                          {n.triggerType === 'duck_nas_added'
-                            ? 'Neue NAS-Inhalte'
-                            : n.triggerType === 'film_favorite_start'
-                              ? 'Filmstart-Favorit'
-                              : n.triggerType === 'auto_favorite'
-                                ? 'Auto-Favorit'
-                                : 'Manueller Favorit'}
+                          {n.triggerType === 'admin_broadcast'
+                            ? 'Admin-Mitteilung'
+                            : n.triggerType === 'duck_nas_added'
+                              ? 'Neue NAS-Inhalte'
+                              : n.triggerType === 'film_favorite_start'
+                                ? 'Filmstart-Favorit'
+                                : n.triggerType === 'auto_favorite'
+                                  ? 'Auto-Favorit'
+                                  : 'Manueller Favorit'}
                         </p>
                       </div>
 
@@ -2046,13 +2134,14 @@ export default function App() {
               recommendations={recommendations}
               recommendationsLoading={recommendationsLoading}
               calendarReleases={calendarReleases}
-              notifications={notifications}
+              filmStarts={filmStarts}
               homeSectionOrder={preferences.homeSectionOrder}
               hiddenHomeSections={preferences.hiddenHomeSections ?? []}
               showHomeCategoryTabs={preferences.showHomeCategoryTabs === true}
               showHomeFilterSearch={preferences.showHomeFilterSearch === true}
               audioPlayerMode={preferences.audioPlayerMode ?? 'internal'}
               duckAssistantEnabled={preferences.duckAssistantEnabled ?? true}
+              assistantAvatarUrl={assistantAvatarUrl}
               userFskLimit={user.fskLimit ?? 18}
               homeResetSignal={homeResetSignal}
               savedCollections={savedCollections}
@@ -2063,6 +2152,7 @@ export default function App() {
               onBatchAddWatchlist={handleBatchAddWatchlist}
               onStartPlaylist={handleStartPlaylist}
               onOpenCalendar={() => setSection('calendar')}
+              onOpenFilmStarts={() => setSection('filmstarts')}
               onOpenAssistant={() => setSection('chat')}
               onOpenProfile={() => setSection('profile')}
               onToggleWatchlist={handleToggleWatchlist}
@@ -2078,8 +2168,13 @@ export default function App() {
               userFskLimit={user.fskLimit ?? 18}
               onToggleFavorite={handleToggleFavorite}
               onSimulateReleaseNow={handleSimulateReleaseNow}
+              onSearchSeriesOnline={handleSearchSeriesOnline}
               onAddManualSeries={handleAddManualSeries}
               onDeleteManualSeries={handleDeleteManualSeries}
+              onPlayNasMediaId={(mediaId) => {
+                const match = libraryItems.find((item) => item.id === mediaId);
+                if (match) handlePlayItem(match);
+              }}
             />
           )}
 
@@ -2119,10 +2214,20 @@ export default function App() {
 
           {section === 'code' && <CodeStudioView />}
 
-          {section === 'chat' && <GeminiAssistantView key="chat" initialTab="chat" />}
+          {section === 'chat' && (
+            <GeminiAssistantView
+              key="chat"
+              initialTab="chat"
+              assistantAvatarUrl={assistantAvatarUrl}
+            />
+          )}
 
           {section === 'vision' && (
-            <GeminiAssistantView key="vision" initialTab="vision" />
+            <GeminiAssistantView
+              key="vision"
+              initialTab="vision"
+              assistantAvatarUrl={assistantAvatarUrl}
+            />
           )}
 
           {section === 'profile' && (
@@ -2150,6 +2255,10 @@ export default function App() {
               }}
               libraryItems={libraryItems}
               smartHomeState={smartHomeState}
+              onSmartHomeStateChange={(next) => {
+                lastSmartHomeSeqRef.current = next.commandSeq;
+                setSmartHomeState(next);
+              }}
             />
           )}
 
@@ -2157,6 +2266,23 @@ export default function App() {
             <AdminView
               user={user}
               token={token}
+              assistantAvatarUrl={assistantAvatarUrl}
+              onAssistantAvatarUpdated={(nextAvatarUrl) => {
+                setAssistantAvatarUrl(nextAvatarUrl);
+              }}
+              onNotificationsBroadcasted={() => {
+                if (!token) return;
+                void fetch('/api/nas/notifications', {
+                  headers: { Authorization: `Bearer ${token}` },
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((data: { alerts?: NasNotification[] } | null) => {
+                    if (data && Array.isArray(data.alerts)) {
+                      setNotifications(data.alerts);
+                    }
+                  })
+                  .catch(() => {});
+              }}
               onProfileUpdated={(newToken, updatedUser) => {
                 persistStoredSession(newToken, updatedUser);
                 setToken(newToken);
@@ -2176,14 +2302,20 @@ export default function App() {
       </div>
       </div>
 
-      {/* Integrierter All-Format Media Player mit Warteschlange & Smart Home Sync */}
+      {/* Integrierter Enten Player mit Warteschlange & Smart Home Sync */}
       {activePlayerItem && (
         <MediaPlayerModal
           item={activePlayerItem}
           queue={playbackQueue}
           libraryItems={libraryItems}
           smartHomeState={smartHomeState}
-          onClose={() => setActivePlayerItem(null)}
+          controlsTimeoutSec={preferences.playerControlsTimeoutSec ?? 3}
+          seekBackwardSec={preferences.playerSeekBackwardSec ?? 30}
+          seekForwardSec={preferences.playerSeekForwardSec ?? 30}
+          onClose={() => {
+            setActivePlayerItem(null);
+            void syncActiveMediaToSmartHome(null, null, 'IDLE');
+          }}
           onPlaybackEnded={handlePlaybackEnded}
           onSyncProgress={handleSyncProgress}
           onPlayNext={handlePlayNextInQueue}

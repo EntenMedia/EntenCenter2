@@ -6,15 +6,21 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Gauge,
   Home,
   Mic,
+  Minus,
   Pause,
   Play,
+  Plus,
   Power,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   Save,
+  SlidersHorizontal,
   Volume2,
+  VolumeX,
 } from 'lucide-react';
 import {
   NasMediaItem,
@@ -31,13 +37,22 @@ interface SmartHomeSectionProps {
   onToggleOpen: () => void;
   libraryItems: NasMediaItem[];
   liveRemoteState?: SmartHomeRemoteState | null;
+  onRemoteStateChange?: (next: SmartHomeRemoteState) => void;
+}
+
+const SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+const VOLUME_PRESETS = [25, 50, 75, 100] as const;
+
+function formatSpeedLabel(rate: number): string {
+  const rounded = Math.round(rate * 100) / 100;
+  return `${Number.isInteger(rounded) ? `${rounded}.0` : rounded}x`;
 }
 
 const SOURCE_LABELS: Record<SmartHomeSource, string> = {
   google_home: 'Google Home',
   alexa: 'Amazon Alexa',
   home_assistant: 'Home Assistant',
-  app: 'MarCente App',
+  app: 'EntenCenter App',
 };
 
 export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
@@ -47,6 +62,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
   onToggleOpen,
   libraryItems,
   liveRemoteState,
+  onRemoteStateChange,
 }) => {
   const [snapshot, setSnapshot] = useState<SmartHomeSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
@@ -57,9 +73,9 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
 
   const [googleEnabled, setGoogleEnabled] = useState(true);
   const [alexaEnabled, setAlexaEnabled] = useState(true);
-  const [deviceName, setDeviceName] = useState('MarCente NAS Player');
+  const [deviceName, setDeviceName] = useState('EntenCenter NAS Player');
   const [roomName, setRoomName] = useState('Wohnzimmer');
-  const [invocationName, setInvocationName] = useState('marcente');
+  const [invocationName, setInvocationName] = useState('entencenter');
 
   const [fullWebhookToken, setFullWebhookToken] = useState<string | null>(null);
   const [showWebhookToken, setShowWebhookToken] = useState(false);
@@ -117,6 +133,56 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
   }, [liveRemoteState?.commandSeq, loadSmartHome]);
 
   const effectiveState = liveRemoteState ?? snapshot?.remoteState ?? null;
+  const syncedVolume = effectiveState?.volume ?? 70;
+  const syncedMuted = effectiveState?.muted ?? false;
+  const syncedSpeed = effectiveState?.playbackRate ?? 1;
+
+  const [draftVolume, setDraftVolume] = useState<number>(syncedVolume);
+  const [draftSpeed, setDraftSpeed] = useState<number>(syncedSpeed);
+
+  useEffect(() => {
+    setDraftVolume(syncedVolume);
+  }, [syncedVolume]);
+
+  useEffect(() => {
+    setDraftSpeed(syncedSpeed);
+  }, [syncedSpeed]);
+
+  const sendAppSmartHomeCommand = async (
+    commandKey: string,
+    payload: Record<string, unknown>,
+    successLabel?: string
+  ) => {
+    setTesting(commandKey);
+    setError(null);
+    if (successLabel) setNotice(null);
+    try {
+      const res = await fetch('/api/nas/smarthome/command', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ source: 'app', ...payload }),
+      });
+      const data = (await res.json()) as SmartHomeSnapshot & { error?: string };
+      if (!res.ok) {
+        setError(data.error || 'Smart-Home-Befehl konnte nicht ausgeführt werden.');
+        return;
+      }
+      if (data.config && data.remoteState) {
+        applySnapshot(data);
+        onRemoteStateChange?.(data.remoteState);
+      }
+      if (successLabel) {
+        setNotice(successLabel);
+      }
+    } catch {
+      setError('Smart-Home-Steuerung über das NAS fehlgeschlagen.');
+    } finally {
+      setTesting(null);
+    }
+  };
 
   const copyText = async (key: string, value: string) => {
     try {
@@ -197,9 +263,9 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
         body: JSON.stringify({
           googleHomeEnabled: googleEnabled,
           alexaEnabled,
-          deviceName: deviceName.trim() || 'MarCente NAS Player',
+          deviceName: deviceName.trim() || 'EntenCenter NAS Player',
           roomName: roomName.trim() || 'Wohnzimmer',
-          alexaInvocationName: invocationName.trim() || 'marcente',
+          alexaInvocationName: invocationName.trim() || 'entencenter',
         }),
       });
       const data = (await res.json()) as { snapshot?: SmartHomeSnapshot; error?: string };
@@ -281,20 +347,20 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
   };
 
   const homeAssistantYaml = `rest_command:
-  marcente_google_pause:
+  entencenter_google_pause:
     url: "${googleEndpointUrl}"
     method: POST
     headers:
       authorization: "Bearer ${fullWebhookToken || '<DEIN_SMARTHOME_TOKEN>'}"
       content-type: "application/json"
-    payload: '{"requestId":"ha-pause","inputs":[{"intent":"action.devices.EXECUTE","payload":{"commands":[{"devices":[{"id":"marcente-nas-player"}],"execution":[{"command":"action.devices.commands.mediaPause"}]}]}}]}'
-  marcente_alexa_play_title:
+    payload: '{"requestId":"ha-pause","inputs":[{"intent":"action.devices.EXECUTE","payload":{"commands":[{"devices":[{"id":"entencenter-nas-player"}],"execution":[{"command":"action.devices.commands.mediaPause"}]}]}}]}'
+  entencenter_alexa_play_title:
     url: "${alexaEndpointUrl}"
     method: POST
     headers:
       authorization: "Bearer ${fullWebhookToken || '<DEIN_SMARTHOME_TOKEN>'}"
       content-type: "application/json"
-    payload: '{"directive":{"header":{"namespace":"Alexa.RemoteVideoPlayer","name":"SearchAndPlay","messageId":"ha-play","payloadVersion":"3"},"endpoint":{"endpointId":"marcente-nas-player"},"payload":{"entities":[{"type":"Video","value":"${voiceMediaQuery || 'Nachtlinie Berlin'}"}]}}}'`;
+    payload: '{"directive":{"header":{"namespace":"Alexa.RemoteVideoPlayer","name":"SearchAndPlay","messageId":"ha-play","payloadVersion":"3"},"endpoint":{"endpointId":"entencenter-nas-player"},"payload":{"entities":[{"type":"Video","value":"${voiceMediaQuery || 'Nachtlinie Berlin'}"}]}}}'`;
 
   return (
     <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
@@ -328,7 +394,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
       {isOpen && (
         <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
           {/* Live-Statusleiste */}
-          <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+          <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs">
             <div>
               <p className="text-slate-400">Player-Status</p>
               <p className="font-semibold text-white mt-0.5 flex items-center gap-1.5">
@@ -351,12 +417,19 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
             <div>
               <p className="text-slate-400">Lautstärke</p>
               <p className="font-mono font-semibold text-amber-400 mt-0.5 tabular-nums flex items-center gap-1.5">
-                <Volume2 className="w-3.5 h-3.5" />
-                <span>
-                  {effectiveState?.muted
-                    ? 'Stumm'
-                    : `${effectiveState?.volume ?? 70}%`}
-                </span>
+                {syncedMuted ? (
+                  <VolumeX className="w-3.5 h-3.5 text-rose-400" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5" />
+                )}
+                <span>{syncedMuted ? 'Stumm' : `${syncedVolume}%`}</span>
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-400">Geschwindigkeit</p>
+              <p className="font-mono font-semibold text-amber-400 mt-0.5 tabular-nums flex items-center gap-1.5">
+                <Gauge className="w-3.5 h-3.5" />
+                <span>{formatSpeedLabel(syncedSpeed)}</span>
               </p>
             </div>
             <div>
@@ -365,8 +438,8 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
                 {effectiveState?.activeTitle || 'Kein Titel aktiv'}
               </p>
             </div>
-            <div>
-              <p className="text-slate-400">Letzter Sprachbefehl</p>
+            <div className="col-span-2 sm:col-span-1">
+              <p className="text-slate-400">Letzter Befehl</p>
               <p className="font-medium text-slate-200 mt-0.5 truncate">
                 {effectiveState?.lastCommand
                   ? `${
@@ -376,6 +449,283 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
                     }: ${effectiveState.lastCommand}`
                   : 'Noch keiner'}
               </p>
+            </div>
+          </div>
+
+          {/* Direkte Mediensteuerung über smartHomeState (Lautstärke & Wiedergabegeschwindigkeit) */}
+          <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <SlidersHorizontal className="w-4 h-4 text-amber-400 shrink-0" />
+                <div className="min-w-0">
+                  <h4 className="text-xs sm:text-sm font-semibold text-white">
+                    Aktive Medien direkt steuern
+                  </h4>
+                  <p className="text-[11px] text-slate-400 truncate">
+                    Synchronisiert Lautstärke &amp; Wiedergabegeschwindigkeit in Echtzeit über den{' '}
+                    <span className="font-mono text-slate-300">smartHomeState</span>
+                    {effectiveState?.activeTitle ? ` · Aktiv: ${effectiveState.activeTitle}` : ''}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={Boolean(testing)}
+                  onClick={() =>
+                    void sendAppSmartHomeCommand(
+                      'app_play',
+                      { action: 'play' },
+                      'Wiedergabe über Smart-Home-Steuerung gestartet.'
+                    )
+                  }
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+                    effectiveState?.playbackState === 'PLAYING'
+                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                      : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  <Play className="w-3 h-3" />
+                  <span>Abspielen</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(testing)}
+                  onClick={() =>
+                    void sendAppSmartHomeCommand(
+                      'app_pause',
+                      { action: 'pause' },
+                      'Wiedergabe über Smart-Home-Steuerung pausiert.'
+                    )
+                  }
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+                    effectiveState?.playbackState === 'PAUSED'
+                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                      : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  <Pause className="w-3 h-3" />
+                  <span>Pause</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Lautstärke-Steuerung */}
+              <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    {syncedMuted ? (
+                      <VolumeX className="w-4 h-4 text-rose-400 shrink-0" />
+                    ) : (
+                      <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    )}
+                    <span className="text-xs font-semibold text-white">Lautstärke</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">
+                      {syncedMuted ? 'Stumm' : `${draftVolume}%`}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={Boolean(testing)}
+                      onClick={() =>
+                        void sendAppSmartHomeCommand('app_mute', {
+                          action: 'mute',
+                          muted: !syncedMuted,
+                        })
+                      }
+                      className={`px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        syncedMuted
+                          ? 'bg-rose-500/20 border-rose-500/50 text-rose-200 hover:bg-rose-500/30'
+                          : 'bg-[#0B0E14] border-slate-700 text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {syncedMuted ? 'Ton an' : 'Stumm'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-label="Lautstärke um 10% verringern"
+                    disabled={Boolean(testing) || draftVolume <= 0}
+                    onClick={() => {
+                      const nextVol = Math.max(0, draftVolume - 10);
+                      setDraftVolume(nextVol);
+                      void sendAppSmartHomeCommand('app_vol_minus', {
+                        action: 'volume_set',
+                        volume: nextVol,
+                      });
+                    }}
+                    className="p-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 disabled:opacity-40 transition-colors"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+
+                  <input
+                    type="range"
+                    aria-label="Lautstärke aktiver Medien"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={draftVolume}
+                    onChange={(e) => setDraftVolume(Number(e.target.value))}
+                    onMouseUp={() =>
+                      void sendAppSmartHomeCommand('app_vol_slider', {
+                        action: 'volume_set',
+                        volume: draftVolume,
+                      })
+                    }
+                    onTouchEnd={() =>
+                      void sendAppSmartHomeCommand('app_vol_slider', {
+                        action: 'volume_set',
+                        volume: draftVolume,
+                      })
+                    }
+                    onKeyUp={() =>
+                      void sendAppSmartHomeCommand('app_vol_slider', {
+                        action: 'volume_set',
+                        volume: draftVolume,
+                      })
+                    }
+                    className="flex-1 h-1.5 accent-amber-400 cursor-pointer"
+                  />
+
+                  <button
+                    type="button"
+                    aria-label="Lautstärke um 10% erhöhen"
+                    disabled={Boolean(testing) || draftVolume >= 100}
+                    onClick={() => {
+                      const nextVol = Math.min(100, draftVolume + 10);
+                      setDraftVolume(nextVol);
+                      void sendAppSmartHomeCommand('app_vol_plus', {
+                        action: 'volume_set',
+                        volume: nextVol,
+                      });
+                    }}
+                    className="p-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 disabled:opacity-40 transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {VOLUME_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={Boolean(testing)}
+                      onClick={() => {
+                        setDraftVolume(preset);
+                        void sendAppSmartHomeCommand('app_vol_preset', {
+                          action: 'volume_set',
+                          volume: preset,
+                        });
+                      }}
+                      className={`px-2.5 py-1 rounded-md border text-[11px] font-mono tabular-nums transition-colors ${
+                        !syncedMuted && draftVolume === preset
+                          ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                          : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      {preset}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Wiedergabegeschwindigkeit */}
+              <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Gauge className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span className="text-xs font-semibold text-white">
+                      Wiedergabegeschwindigkeit
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">
+                      {formatSpeedLabel(draftSpeed)}
+                    </span>
+                    {draftSpeed !== 1 && (
+                      <button
+                        type="button"
+                        disabled={Boolean(testing)}
+                        onClick={() => {
+                          setDraftSpeed(1);
+                          void sendAppSmartHomeCommand('app_speed_reset', {
+                            action: 'speed_set',
+                            playbackRate: 1,
+                          });
+                        }}
+                        className="px-2 py-1 rounded-md bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3 h-3 text-amber-400" />
+                        <span>1.0x</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <input
+                  type="range"
+                  aria-label="Wiedergabegeschwindigkeit aktiver Medien"
+                  min={0.5}
+                  max={2}
+                  step={0.05}
+                  value={draftSpeed}
+                  onChange={(e) => setDraftSpeed(Number(e.target.value))}
+                  onMouseUp={() =>
+                    void sendAppSmartHomeCommand('app_speed_slider', {
+                      action: 'speed_set',
+                      playbackRate: draftSpeed,
+                    })
+                  }
+                  onTouchEnd={() =>
+                    void sendAppSmartHomeCommand('app_speed_slider', {
+                      action: 'speed_set',
+                      playbackRate: draftSpeed,
+                    })
+                  }
+                  onKeyUp={() =>
+                    void sendAppSmartHomeCommand('app_speed_slider', {
+                      action: 'speed_set',
+                      playbackRate: draftSpeed,
+                    })
+                  }
+                  className="w-full h-1.5 accent-amber-400 cursor-pointer"
+                />
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {SPEED_PRESETS.map((rate) => {
+                    const active = Math.abs(draftSpeed - rate) < 0.01;
+                    return (
+                      <button
+                        key={rate}
+                        type="button"
+                        disabled={Boolean(testing)}
+                        onClick={() => {
+                          setDraftSpeed(rate);
+                          void sendAppSmartHomeCommand('app_speed_preset', {
+                            action: 'speed_set',
+                            playbackRate: rate,
+                          });
+                        }}
+                        className={`px-2.5 py-1 rounded-md border text-[11px] font-mono tabular-nums transition-colors ${
+                          active
+                            ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                            : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {formatSpeedLabel(rate)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </div>
 
@@ -659,7 +1009,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
                         messageId: `msg-${Date.now()}`,
                         payloadVersion: '3',
                       },
-                      endpoint: { endpointId: 'marcente-nas-player' },
+                      endpoint: { endpointId: 'entencenter-nas-player' },
                       payload: {
                         entities: [{ type: 'Video', value: voiceMediaQuery }],
                       },
@@ -685,7 +1035,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
                       requestId: `sync-${Date.now()}`,
                       inputs: [{ intent: 'action.devices.SYNC' }],
                     },
-                    'Google Home SYNC erfolgreich: MarCente NAS Player an Google Assistant gemeldet.'
+                    'Google Home SYNC erfolgreich: EntenCenter NAS Player an Google Assistant gemeldet.'
                   )
                 }
                 className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 disabled:opacity-50 text-xs text-slate-200 whitespace-nowrap"
@@ -707,7 +1057,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
                           payload: {
                             commands: [
                               {
-                                devices: [{ id: 'marcente-nas-player' }],
+                                devices: [{ id: 'entencenter-nas-player' }],
                                 execution: [{ command: 'action.devices.commands.mediaPause' }],
                               },
                             ],
@@ -738,7 +1088,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
                           payload: {
                             commands: [
                               {
-                                devices: [{ id: 'marcente-nas-player' }],
+                                devices: [{ id: 'entencenter-nas-player' }],
                                 execution: [{ command: 'action.devices.commands.mediaResume' }],
                               },
                             ],
@@ -770,7 +1120,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
                       },
                       payload: {},
                     },
-                    'Amazon Alexa Discover erfolgreich: MarCente Endpunkt gemeldet.'
+                    'Amazon Alexa Discover erfolgreich: EntenCenter Endpunkt gemeldet.'
                   )
                 }
                 className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 disabled:opacity-50 text-xs text-slate-200 whitespace-nowrap"
@@ -791,7 +1141,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
                         messageId: `vol-${Date.now()}`,
                         payloadVersion: '3',
                       },
-                      endpoint: { endpointId: 'marcente-nas-player' },
+                      endpoint: { endpointId: 'entencenter-nas-player' },
                       payload: { volume: 50, volumeDefault: false },
                     },
                     'Alexa Befehl: Lautstärke auf 50 % gesetzt.'

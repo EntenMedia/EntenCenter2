@@ -10,7 +10,7 @@ export const KOTLIN_PYTHON_MODULES: CodeModuleFile[] = [
     summary:
       'Ruft Serien- und Staffelneustarts im DE-Raum (inkl. Streaming-Anbieter) ab, gleicht sie automatisch mit den auf dem NAS geschauten Serien ab und steuert das manuelle/automatische Favoriten-System samt Benachrichtigungen.',
     code: `"""
-MarCente NAS — Serienkalender-Modul (DE-Raum)
+EntenCenter NAS — Serienkalender-Modul (DE-Raum)
 ------------------------------------------------
 1. Abruf von Serien- & Staffelneustarts im deutschsprachigen Raum (DE/AT/CH) inkl. Streaming-Anbieter
 2. Automatischer Abgleich mit dem zentralen NAS-Watch-Verlauf (Zero-Local-Footprint)
@@ -29,11 +29,11 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-NAS_DATA_DIR = "/mnt/nas/.marcente/"
+NAS_DATA_DIR = "/mnt/nas/.entencenter/"
 router = APIRouter(prefix="/api/calendar", tags=["Serienkalender DE"])
 
 
-class MarCenteCalendarManager:
+class EntenCenterCalendarManager:
     """
     Zentrales Serienkalender-Modul (Zero-Local-Footprint auf Endgeräten).
     Speichert Favoriten, DE-Neustarts und Benachrichtigungen atomar auf dem NAS.
@@ -141,7 +141,7 @@ class MarCenteCalendarManager:
         return new_alerts
 
 
-manager = MarCenteCalendarManager()
+manager = EntenCenterCalendarManager()
 
 
 class FavoriteRequest(BaseModel):
@@ -204,7 +204,7 @@ def add_manual_series(username: str, body: ManualSeriesRequest):
     platform: 'Android / Android TV · Kotlin & Jetpack Compose',
     summary:
       'Zero-Local-Footprint ViewModel für Android TV, Tablet und Smartphone: lädt DE-Serienneustarts direkt vom NAS, zeigt den NAS-Abgleich an, verwaltet manuelle/automatische Favoriten und abonniert Benachrichtigungen.',
-    code: `package de.marcente.tv.calendar
+    code: `package de.entencenter.tv.calendar
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -270,7 +270,7 @@ data class ManualSeriesRequestUi(
     val pinAsFavorite: Boolean = true
 )
 
-interface MarCenteCalendarApi {
+interface EntenCenterCalendarApi {
     @GET("/api/nas/calendar")
     suspend fun fetchGermanCalendar(
         @Header("Authorization") bearerToken: String,
@@ -305,7 +305,7 @@ enum class CalendarFilter(val apiValue: String, val label: String) {
 }
 
 class SeriesCalendarViewModel(
-    private val api: MarCenteCalendarApi,
+    private val api: EntenCenterCalendarApi,
     private val sessionTokenProvider: () -> String?
 ) : ViewModel() {
 
@@ -398,12 +398,12 @@ class SeriesCalendarViewModel(
   {
     id: 'kt-calendar-screen',
     moduleGroup: 'calendar-sync',
-    filename: 'MarCenteCalendarScreen.kt',
+    filename: 'EntenCenterCalendarScreen.kt',
     language: 'kotlin',
     platform: 'Android / Android TV · Jetpack Compose & NotificationCompat',
     summary:
-      'Compose-UI für den DE-Serienkalender (Cinema Dark Mode #121212, Gold #FFD700, Streaming-Anbieter & Favoriten-Toggle) inklusive MarCenteNotifier für Android System-Benachrichtigungen.',
-    code: `package de.marcente.tv.calendar
+      'Compose-UI für den DE-Serienkalender (Cinema Dark Mode #121212, Gold #FFD700, Streaming-Anbieter & Favoriten-Toggle) inklusive EntenCenterNotifier für Android System-Benachrichtigungen.',
+    code: `package de.entencenter.tv.calendar
 
 import android.Manifest
 import android.app.NotificationChannel
@@ -447,7 +447,7 @@ data class SeriesReleaseItem(
 )
 
 @Composable
-fun MarCenteCalendarScreen(
+fun EntenCenterCalendarScreen(
     releases: List<SeriesReleaseItem>,
     onToggleFavorite: (String) -> Unit,
     onAddManualSeries: (title: String, season: Int, episode: Int, releaseDate: String, provider: String, pinFavorite: Boolean) -> Unit = { _, _, _, _, _, _ -> }
@@ -696,8 +696,8 @@ private fun AddManualSeriesDialog(
 }
 
 // --- Android System-Benachrichtigung für neue Favoriten-Folgen ---
-object MarCenteNotifier {
-    private const val CHANNEL_ID = "marcente_new_episodes"
+object EntenCenterNotifier {
+    private const val CHANNEL_ID = "entencenter_new_episodes"
 
     fun sendNewEpisodeNotification(
         context: Context,
@@ -712,7 +712,7 @@ object MarCenteNotifier {
                 "Neue Serienfolgen",
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Benachrichtigungen über neue Folgen deiner MarCente-Favoriten"
+                description = "Benachrichtigungen über neue Folgen deiner EntenCenter-Favoriten"
             }
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(channel)
@@ -745,7 +745,7 @@ object MarCenteNotifier {
     summary:
       'Löschresistente zentrale NAS-Speicherarchitektur (Append-Only Write-Ahead-Log + atomare Vault-Snapshots) sowie lokale Benutzerverwaltung mit Name, Passwort (scrypt) und HMAC-Session-Tokens.',
     code: `"""
-MarCente NAS-Backend — Zentraler Vault & Benutzerverwaltung
+EntenCenter NAS-Backend — Zentraler Vault & Benutzerverwaltung
 -----------------------------------------------------------
 Garantiert Zero-Local-Footprint auf Android TV, Tablet & Smartphone.
 Alle Benutzerkonten, Watch-States und Statistiken liegen ausschließlich
@@ -765,12 +765,12 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Header, Depends
 from pydantic import BaseModel
 
-NAS_VAULT_ROOT = Path(os.getenv("MARCENTE_NAS_VAULT", "/volume1/marcente_vault"))
+NAS_VAULT_ROOT = Path(os.getenv("ENTENCENTER_NAS_VAULT", "/volume1/entencenter_vault"))
 USERS_FILE = NAS_VAULT_ROOT / "users.json"
 WAL_FILE = NAS_VAULT_ROOT / "nas_events_wal.jsonl"
-SERVER_SECRET = os.getenv("MARCENTE_HMAC_SECRET", secrets.token_hex(32)).encode("utf-8")
+SERVER_SECRET = os.getenv("ENTENCENTER_HMAC_SECRET", secrets.token_hex(32)).encode("utf-8")
 
-app = FastAPI(title="MarCente NAS Core", version="1.0.0")
+app = FastAPI(title="EntenCenter NAS Core", version="1.0.0")
 
 
 class LoginRequest(BaseModel):
@@ -923,7 +923,7 @@ def save_watch_state(update: WatchStateUpdate, username: str = Depends(verify_se
     platform: 'Android / Android TV · Kotlin',
     summary:
       'Reiner RAM-basierter Session-Manager ohne lokale Datenbank (Room) oder SharedPreferences — garantiert Zero-Local-Footprint beim Beenden oder Gerätewechsel.',
-    code: `package de.marcente.tv.auth
+    code: `package de.entencenter.tv.auth
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -942,7 +942,7 @@ data class NasLoginResponse(
     val displayName: String
 )
 
-interface MarCenteAuthApi {
+interface EntenCenterAuthApi {
     @POST("/api/nas/login")
     suspend fun login(@Body request: NasLoginRequest): NasLoginResponse
 }
@@ -953,7 +953,7 @@ interface MarCenteAuthApi {
  * Nach Logout oder App-Neustart existiert auf dem Android TV / Handy keinerlei Datenspur.
  */
 class NasSessionRepository(
-    private val authApi: MarCenteAuthApi
+    private val authApi: EntenCenterAuthApi
 ) {
     private val _activeSession = MutableStateFlow<NasLoginResponse?>(null)
     val activeSession: StateFlow<NasLoginResponse?> = _activeSession.asStateFlow()
@@ -978,12 +978,12 @@ class NasSessionRepository(
   {
     id: 'kt-statistics-screen',
     moduleGroup: 'statistics',
-    filename: 'MarCenteStatisticsScreen.kt',
+    filename: 'EntenCenterStatisticsScreen.kt',
     language: 'kotlin',
     platform: 'Android / Android TV · Jetpack Compose',
     summary:
       'Vollständiger Compose-Statistik-Screen (Woche / Monat / Jahr, Genre-Auswertung, Cover-Anzeige in der Historie & Monats-/Jahresauswahl: August, September, Oktober, November, Nach dem Jahr).',
-    code: `package de.marcente.tv.stats
+    code: `package de.entencenter.tv.stats
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -1034,7 +1034,7 @@ private enum class HistoryFilterOption(val label: String, val monthPrefix: Strin
 }
 
 @Composable
-fun MarCenteStatisticsScreen(
+fun EntenCenterStatisticsScreen(
     stats: StatisticsUiModel,
     onPeriodSelected: (String) -> Unit
 ) {
@@ -1067,7 +1067,7 @@ fun MarCenteStatisticsScreen(
                     .padding(bottom = 24.dp)
             ) {
                 Text(
-                    text = "MarCente Statistiken",
+                    text = "EntenCenter Statistiken",
                     style = MaterialTheme.typography.headlineLarge,
                     color = Color(0xFFFFD700)
                 )
@@ -1268,9 +1268,9 @@ fun StatCard(
     language: 'python',
     platform: 'NAS Backend · Python 3.12 / FastAPI',
     summary:
-      'Steuert den NAS-Scan-Modus (manual, every_start, daily_first) über /mnt/nas/.marcente/settings.json und aktualisiert Medienindizes ohne Eingriff in history.json.',
+      'Steuert den NAS-Scan-Modus (manual, every_start, daily_first) über /mnt/nas/.entencenter/settings.json und aktualisiert Medienindizes ohne Eingriff in history.json.',
     code: `"""
-MarCente NAS Sync Manager
+EntenCenter NAS Sync Manager
 -------------------------
 Verwaltet Scan-Modi ("manual", "every_start", "daily_first") zentral auf dem NAS,
 damit gelöschte Dateien niemals aus der Statistik (history.json) verschwinden.
@@ -1282,13 +1282,13 @@ from datetime import datetime
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-NAS_DATA_DIR = "/mnt/nas/.marcente/"
+NAS_DATA_DIR = "/mnt/nas/.entencenter/"
 NAS_MEDIA_ROOT = "/mnt/nas/Medien/"
 
 router = APIRouter(prefix="/api/nas/sync", tags=["NAS Sync"])
 
 
-class MarCenteSyncManager:
+class EntenCenterSyncManager:
     def __init__(self):
         os.makedirs(NAS_DATA_DIR, exist_ok=True)
         self.settings_path = os.path.join(NAS_DATA_DIR, "settings.json")
@@ -1346,7 +1346,7 @@ class MarCenteSyncManager:
         return {"status": "success", "timestamp": settings["last_scan_timestamp"]}
 
 
-sync_manager = MarCenteSyncManager()
+sync_manager = EntenCenterSyncManager()
 
 
 class SyncModePayload(BaseModel):
@@ -1366,12 +1366,12 @@ def trigger_manual_scan():
   {
     id: 'kt-login-screen',
     moduleGroup: 'backend-auth',
-    filename: 'MarCenteLoginScreen.kt',
+    filename: 'EntenCenterLoginScreen.kt',
     language: 'kotlin',
     platform: 'Android / Android TV · Jetpack Compose',
     summary:
       'Vollständiger „Wer schaut heute?“ Profil- & Passwort-Login für Android TV (D-Pad focusable), Tablet und Smartphone inklusive Profil-Neuanlage.',
-    code: `package de.marcente.tv.auth
+    code: `package de.entencenter.tv.auth
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.focusable
@@ -1398,7 +1398,7 @@ data class UserProfile(
 )
 
 @Composable
-fun MarCenteLoginScreen(
+fun EntenCenterLoginScreen(
     profiles: List<UserProfile>,
     onVerifyLogin: (UserProfile, String) -> Unit,
     onCreateProfileClicked: (String, String) -> Unit
@@ -1424,7 +1424,7 @@ fun MarCenteLoginScreen(
                 modifier = Modifier.widthIn(max = 600.dp)
             ) {
                 Text(
-                    text = "MarCente",
+                    text = "EntenCenter",
                     style = MaterialTheme.typography.headlineLarge,
                     color = Color(0xFFFFD700)
                 )
@@ -1638,8 +1638,8 @@ fun ProfileCard(profile: UserProfile, onClick: () -> Unit) {
     language: 'kotlin',
     platform: 'Android / Android TV · MainActivity & NavigationRail',
     summary:
-      'Vollständiger App-Einstiegspunkt (MainActivity + MarCenteAppRoot) mit NavigationRail für TV/Tablet, Zero-Local-Footprint RAM-State, NAS-Sync-Einstellungen und Media3-Player-Routing.',
-    code: `package de.marcente.tv
+      'Vollständiger App-Einstiegspunkt (MainActivity + EntenCenterAppRoot) mit NavigationRail für TV/Tablet, Zero-Local-Footprint RAM-State, NAS-Sync-Einstellungen und Media3-Player-Routing.',
+    code: `package de.entencenter.tv
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -1654,11 +1654,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
-import de.marcente.tv.auth.MarCenteLoginScreen
-import de.marcente.tv.auth.UserProfile
-import de.marcente.tv.calendar.MarCenteCalendarScreen
-import de.marcente.tv.stats.MarCenteStatisticsScreen
-import de.marcente.tv.stats.StatisticsUiModel
+import de.entencenter.tv.auth.EntenCenterLoginScreen
+import de.entencenter.tv.auth.UserProfile
+import de.entencenter.tv.calendar.EntenCenterCalendarScreen
+import de.entencenter.tv.stats.EntenCenterStatisticsScreen
+import de.entencenter.tv.stats.StatisticsUiModel
 
 enum class NasSyncMode(val apiValue: String, val label: String) {
     MANUAL("manual", "Manuell (Standard)"),
@@ -1666,14 +1666,14 @@ enum class NasSyncMode(val apiValue: String, val label: String) {
     DAILY_FIRST("daily_first", "Täglich beim 1. Start")
 }
 
-sealed class MarCenteScreen(val title: String, val icon: ImageVector) {
-    object Home : MarCenteScreen("Mediathek", Icons.Default.Home)
-    object Calendar : MarCenteScreen("Serienkalender", Icons.Default.DateRange)
-    object Statistics : MarCenteScreen("Statistiken", Icons.Default.Info)
-    object Settings : MarCenteScreen("NAS-Sync", Icons.Default.Settings)
-    object Profile : MarCenteScreen("Profil", Icons.Default.Person)
+sealed class EntenCenterScreen(val title: String, val icon: ImageVector) {
+    object Home : EntenCenterScreen("Mediathek", Icons.Default.Home)
+    object Calendar : EntenCenterScreen("Serienkalender", Icons.Default.DateRange)
+    object Statistics : EntenCenterScreen("Statistiken", Icons.Default.Info)
+    object Settings : EntenCenterScreen("NAS-Sync", Icons.Default.Settings)
+    object Profile : EntenCenterScreen("Profil", Icons.Default.Person)
     data class Player(val videoUrl: String, val mediaTitle: String) :
-        MarCenteScreen("Player", Icons.Default.PlayArrow)
+        EntenCenterScreen("Player", Icons.Default.PlayArrow)
 }
 
 class MainActivity : ComponentActivity() {
@@ -1687,17 +1687,17 @@ class MainActivity : ComponentActivity() {
                     surface = Color(0xFF1E1E1E)
                 )
             ) {
-                MarCenteAppRoot()
+                EntenCenterAppRoot()
             }
         }
     }
 }
 
 @Composable
-fun MarCenteAppRoot() {
+fun EntenCenterAppRoot() {
     // Zero-Local-Footprint: Sämtliche Sitzungs- & Mediendaten leben nur im RAM und auf dem NAS
     var loggedInUser by remember { mutableStateOf<UserProfile?>(null) }
-    var currentScreen by remember { mutableStateOf<MarCenteScreen>(MarCenteScreen.Home) }
+    var currentScreen by remember { mutableStateOf<EntenCenterScreen>(EntenCenterScreen.Home) }
     var currentSyncMode by remember { mutableStateOf(NasSyncMode.MANUAL) }
     var isScanning by remember { mutableStateOf(false) }
     var lastScanText by remember { mutableStateOf("Noch nicht gescannt") }
@@ -1710,7 +1710,7 @@ fun MarCenteAppRoot() {
     }
 
     if (loggedInUser == null) {
-        MarCenteLoginScreen(
+        EntenCenterLoginScreen(
             profiles = demoProfiles,
             onVerifyLogin = { profile, _ ->
                 // Token-Austausch gegen POST /api/nas/login
@@ -1723,8 +1723,8 @@ fun MarCenteAppRoot() {
         return
     }
 
-    if (currentScreen is MarCenteScreen.Player) {
-        val playerScreen = currentScreen as MarCenteScreen.Player
+    if (currentScreen is EntenCenterScreen.Player) {
+        val playerScreen = currentScreen as EntenCenterScreen.Player
         Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
             Column(
                 modifier = Modifier.fillMaxSize().padding(32.dp),
@@ -1736,7 +1736,7 @@ fun MarCenteAppRoot() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(playerScreen.mediaTitle, color = Color.White, style = MaterialTheme.typography.headlineSmall)
-                    Button(onClick = { currentScreen = MarCenteScreen.Home }) {
+                    Button(onClick = { currentScreen = EntenCenterScreen.Home }) {
                         Text("Zurück zur Mediathek")
                     }
                 }
@@ -1750,11 +1750,11 @@ fun MarCenteAppRoot() {
     }
 
     val navTargets = listOf(
-        MarCenteScreen.Home,
-        MarCenteScreen.Calendar,
-        MarCenteScreen.Statistics,
-        MarCenteScreen.Settings,
-        MarCenteScreen.Profile
+        EntenCenterScreen.Home,
+        EntenCenterScreen.Calendar,
+        EntenCenterScreen.Statistics,
+        EntenCenterScreen.Settings,
+        EntenCenterScreen.Profile
     )
 
     Row(modifier = Modifier.fillMaxSize()) {
@@ -1777,7 +1777,7 @@ fun MarCenteAppRoot() {
                 onClick = {
                     // Zero-Local-Footprint Logout
                     loggedInUser = null
-                    currentScreen = MarCenteScreen.Home
+                    currentScreen = EntenCenterScreen.Home
                 },
                 icon = { Icon(Icons.Default.ExitToApp, contentDescription = "Abmelden") },
                 label = { Text("Logout") }
@@ -1787,24 +1787,24 @@ fun MarCenteAppRoot() {
 
         Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
             when (currentScreen) {
-                MarCenteScreen.Home -> {
-                    MarCenteHomeScreen(
+                EntenCenterScreen.Home -> {
+                    EntenCenterHomeScreen(
                         displayName = loggedInUser?.displayName ?: "",
                         items = emptyList(),
                         onPlayMedia = { title, path ->
-                            currentScreen = MarCenteScreen.Player(
+                            currentScreen = EntenCenterScreen.Player(
                                 videoUrl = "http://nas.local:8000/stream$path",
                                 mediaTitle = title
                             )
                         }
                     )
                 }
-                MarCenteScreen.Calendar -> MarCenteCalendarScreen(releases = emptyList(), onToggleFavorite = {})
-                MarCenteScreen.Statistics -> MarCenteStatisticsScreen(
+                EntenCenterScreen.Calendar -> EntenCenterCalendarScreen(releases = emptyList(), onToggleFavorite = {})
+                EntenCenterScreen.Statistics -> EntenCenterStatisticsScreen(
                     stats = StatisticsUiModel("week", 0, emptyMap(), emptyList()),
                     onPeriodSelected = {}
                 )
-                MarCenteScreen.Settings -> {
+                EntenCenterScreen.Settings -> {
                     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF121212)) {
                         Column(modifier = Modifier.padding(32.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text("NAS-Sync Einstellungen", style = MaterialTheme.typography.headlineMedium, color = Color(0xFFFFD700))
@@ -1828,7 +1828,7 @@ fun MarCenteAppRoot() {
                         }
                     }
                 }
-                MarCenteScreen.Profile -> {
+                EntenCenterScreen.Profile -> {
                     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF121212)) {
                         Column(modifier = Modifier.padding(32.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text("Profil & Zugangsdaten", style = MaterialTheme.typography.headlineMedium, color = Color(0xFFFFD700))
@@ -1847,12 +1847,12 @@ fun MarCenteAppRoot() {
   {
     id: 'kt-home-screen',
     moduleGroup: 'backend-auth',
-    filename: 'MarCenteHomeScreen.kt',
+    filename: 'EntenCenterHomeScreen.kt',
     language: 'kotlin',
     platform: 'Android / Android TV · Jetpack Compose (Netflix / Disney+ Layout)',
     summary:
       'Startseite im Netflix-/Disney+-Stil: Links die Icon-Buttons (Filme, Serien, Zuletzt), rechts direkt daneben die Cover-Reihen inklusive freier Sortierung (A–Z, Z–A, Erscheinungsjahr).',
-    code: `package de.marcente.tv
+    code: `package de.entencenter.tv
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.focusable
@@ -1903,7 +1903,7 @@ enum class MediaSortOrder(val label: String) {
 }
 
 @Composable
-fun MarCenteHomeScreen(
+fun EntenCenterHomeScreen(
     displayName: String,
     items: List<NasMediaCardUi>,
     onPlayMedia: (title: String, nasPath: String) -> Unit,
@@ -2138,12 +2138,12 @@ private fun CategorySplitRow(
   {
     id: 'kt-ktor-nas-client',
     moduleGroup: 'backend-auth',
-    filename: 'MarCenteNasClient.kt',
+    filename: 'EntenCenterNasClient.kt',
     language: 'kotlin',
     platform: 'Android / Android TV · Ktor Client & Kotlinx Serialization',
     summary:
       'Vollständiger Ktor-CIO Netzwerk-Client für die Kommunikation mit dem Python-NAS-Backend (Auth, Mediathek, Watch-State-Sync, DE-Serienkalender, Statistiken & NAS-Scan) inkl. In-Memory Bearer-Token.',
-    code: `package de.marcente.tv.network
+    code: `package de.entencenter.tv.network
 
 import io.ktor.client.*
 import io.ktor.client.call.*
@@ -2219,7 +2219,7 @@ data class SyncModePayload(
  * Zentraler Ktor-Client für Android TV, Tablet und Smartphone.
  * Hält NAS-URL und Session-Token ausschließlich flüchtig im RAM (Zero-Local-Footprint).
  */
-object MarCenteNasClient {
+object EntenCenterNasClient {
     @Volatile
     private var nasBaseUrl: String = "http://192.168.1.100:8000"
 

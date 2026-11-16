@@ -343,7 +343,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                 <span>Serie per Titel suchen &amp; hinzufügen</span>
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Es reicht, wenn du nur den Serientitel eingibst — MarCente sucht automatisch im Netz
+                Es reicht, wenn du nur den Serientitel eingibst — EntenCenter sucht automatisch im Netz
                 nach Staffel, Starttermin, Anbieter &amp; Beschreibung. Bei mehreren Treffern
                 erscheint ein Auswahlfenster.
               </p>

@@ -262,7 +262,7 @@ export async function requestChromecastSession(
     return {
       ok: false,
       message: isEmbeddedIframe()
-        ? 'Google Cast ist im eingebetteten Vorschau-Frame deaktiviert. Öffne MarCente direkt in Chrome/Edge im eigenen Tab, um Chromecast-Geräte im WLAN zu erkennen.'
+        ? 'Google Cast ist im eingebetteten Vorschau-Frame deaktiviert. Öffne EntenCenter direkt in Chrome/Edge im eigenen Tab, um Chromecast-Geräte im WLAN zu erkennen.'
         : 'Google Cast SDK ist in diesem Browser nicht verfügbar (bitte Google Chrome oder Microsoft Edge verwenden).',
     };
   }

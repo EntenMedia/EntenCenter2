@@ -14,7 +14,7 @@ const MAX_NAS_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB pro Datei
 const HMAC_SECRET =
   process.env.MARCENTE_HMAC_SECRET || 'marcente-nas-central-vault-key-2026';
 
-// --- Deletion-resistant NAS JSON storage helpers (mirrors /mnt/nas/.marcente/) ---
+// --- Deletion-resistant NAS JSON storage helpers (mirrors /mnt/nas/.entencenter/) ---
 
 type FskLevel = 0 | 6 | 12 | 16 | 18;
 const VALID_FSK_LEVELS = new Set<FskLevel>([0, 6, 12, 16, 18]);
@@ -173,7 +173,7 @@ type ThemePresetId =
 type HomeRowKey =
   | 'ask_duck'
   | 'recommendations'
-  | 'favorite_radar'
+  | 'duck_radar'
   | 'movie'
   | 'series'
   | 'continue'
@@ -213,6 +213,9 @@ interface UserPreferencesRecord {
   showHomeFilterSearch: boolean;
   audioPlayerMode: AudioPlayerMode;
   duckAssistantEnabled: boolean;
+  playerControlsTimeoutSec: number;
+  playerSeekBackwardSec: number;
+  playerSeekForwardSec: number;
 }
 
 const DEFAULT_DESIGN1_PALETTE: CustomThemePaletteRecord = {
@@ -282,7 +285,7 @@ const VALID_THEMES = new Set<ThemePresetId>([
 const DEFAULT_HOME_ORDER: HomeRowKey[] = [
   'ask_duck',
   'recommendations',
-  'favorite_radar',
+  'duck_radar',
   'movie',
   'series',
   'continue',
@@ -314,11 +317,16 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   for (const fallbackKey of DEFAULT_HOME_ORDER) {
     if (!seen.has(fallbackKey)) {
       seen.add(fallbackKey);
-      if (
-        fallbackKey === 'ask_duck' ||
-        fallbackKey === 'recommendations' ||
-        fallbackKey === 'favorite_radar'
-      ) {
+      if (fallbackKey === 'ask_duck' || fallbackKey === 'recommendations') {
+        prependMissing.push(fallbackKey);
+        continue;
+      }
+      if (fallbackKey === 'duck_radar') {
+        const recIdx = ordered.indexOf('recommendations');
+        if (recIdx >= 0) {
+          ordered.splice(recIdx + 1, 0, fallbackKey);
+          continue;
+        }
         prependMissing.push(fallbackKey);
         continue;
       }
@@ -354,6 +362,26 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   const showHomeCategoryTabs = input?.showHomeCategoryTabs === true;
   const showHomeFilterSearch = input?.showHomeFilterSearch === true;
 
+  const rawTimeout = Number(input?.playerControlsTimeoutSec);
+  const playerControlsTimeoutSec =
+    Number.isFinite(rawTimeout) && rawTimeout >= 0
+      ? rawTimeout === 0
+        ? 0
+        : Math.max(1, Math.min(120, Math.round(rawTimeout)))
+      : 3;
+
+  const rawBackward = Number(input?.playerSeekBackwardSec);
+  const playerSeekBackwardSec =
+    Number.isFinite(rawBackward) && rawBackward >= 5
+      ? Math.max(5, Math.min(3600, Math.round(rawBackward)))
+      : 30;
+
+  const rawForward = Number(input?.playerSeekForwardSec);
+  const playerSeekForwardSec =
+    Number.isFinite(rawForward) && rawForward >= 5
+      ? Math.max(5, Math.min(3600, Math.round(rawForward)))
+      : 30;
+
   return {
     theme,
     customTheme: sanitizeCustomTheme(input?.customTheme),
@@ -363,6 +391,9 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     showHomeFilterSearch,
     audioPlayerMode,
     duckAssistantEnabled,
+    playerControlsTimeoutSec,
+    playerSeekBackwardSec,
+    playerSeekForwardSec,
   };
 }
 
@@ -404,7 +435,7 @@ interface NotificationRecord {
   username: string;
   seriesTitle: string;
   info: string;
-  provider: CalendarReleaseRecord['provider'] | 'MarCente NAS' | string;
+  provider: CalendarReleaseRecord['provider'] | 'EntenCenter NAS' | string;
   releaseDate: string;
   releaseId: string;
   createdAt: string;
@@ -413,7 +444,8 @@ interface NotificationRecord {
     | 'auto_favorite'
     | 'manual_favorite'
     | 'duck_nas_added'
-    | 'film_favorite_start';
+    | 'film_favorite_start'
+    | 'admin_broadcast';
   senderLabel?: string;
   categoryItems?: NasAddedCategoryGroupRecord[];
   totalAddedCount?: number;
@@ -1199,7 +1231,7 @@ function ensureNasSeedData(): void {
     },
     'nas-img-nordsee-10': {
       cast: ['Jan Martens'],
-      studio: 'MarCente Fotoarchiv',
+      studio: 'EntenCenter Fotoarchiv',
       director: 'Jan Martens',
       moodTags: ['Fotografie', 'Bilder', 'RAW', 'Nordsee', 'Landschaft', 'Entspannt', 'Ruhig', 'Maritime Kunst'],
       seasons: ['Sommer', 'Herbst'],
@@ -1213,7 +1245,7 @@ function ensureNasSeedData(): void {
     },
     'nas-img-alpen-12': {
       cast: ['Kevin', 'Familie & Bergfotografie'],
-      studio: 'MarCente Familienarchiv',
+      studio: 'EntenCenter Familienarchiv',
       director: 'Kevin',
       moodTags: ['Alpen', 'Bilder', 'Panorama', 'Urlaub', 'Fröhlich', 'Entspannt', 'Naturfotografie'],
       seasons: ['Frühling', 'Sommer'],
@@ -1241,7 +1273,7 @@ function ensureNasSeedData(): void {
     },
     'nas-vid-drohne-16': {
       cast: ['Luftbild-Team Nord'],
-      studio: 'MarCente Videoarchiv',
+      studio: 'EntenCenter Videoarchiv',
       director: 'Kevin',
       moodTags: ['Video', 'Drohne', 'Norwegen', 'Lofoten', 'Entspannt', 'Natur', '4K60'],
       seasons: ['Sommer', 'Frühling'],
@@ -1254,9 +1286,9 @@ function ensureNasSeedData(): void {
       seasons: ['Herbst', 'Winter'],
     },
     'nas-other-handbuch-18': {
-      cast: ['MarCente Technik-Team'],
-      studio: 'Synology / MarCente Docs',
-      director: 'MarCente Docs',
+      cast: ['EntenCenter Technik-Team'],
+      studio: 'Synology / EntenCenter Docs',
+      director: 'EntenCenter Docs',
       moodTags: ['PDF', 'Handbuch', 'NAS', 'Dokumentation', 'RAID'],
       seasons: ['Frühling', 'Sommer', 'Herbst', 'Winter'],
     },
@@ -1268,8 +1300,8 @@ function ensureNasSeedData(): void {
       seasons: ['Frühling', 'Sommer', 'Herbst', 'Winter'],
     },
     'nas-other-archiv-20': {
-      cast: ['MarCente Redaktion'],
-      studio: 'MarCente Archiv',
+      cast: ['EntenCenter Redaktion'],
+      studio: 'EntenCenter Archiv',
       director: 'Redaktion',
       moodTags: ['Archiv', 'ZIP', 'EPUB', 'Untertitel', 'Begleitmaterial'],
       seasons: ['Frühling', 'Sommer', 'Herbst', 'Winter'],
@@ -1854,7 +1886,7 @@ function requireNasAdmin(req: AuthedRequest, res: Response): StoredUser | null {
   return user;
 }
 
-// --- Core Calendar + Auto-Favorite + Notification Sync Engine (matches Python MarCenteCalendarManager) ---
+// --- Core Calendar + Auto-Favorite + Notification Sync Engine (matches Python EntenCenterCalendarManager) ---
 
 function inferCoverKeyForGenre(genre: string): string {
   const g = genre.toLowerCase();
@@ -2317,7 +2349,7 @@ function notifyAllUsersNewNasItems(addedItems: NasLibraryRecord[]): number {
       username: u.username,
       seriesTitle: 'Enten-Assistent · Neue NAS-Inhalte',
       info: summaryText,
-      provider: 'MarCente NAS',
+      provider: 'EntenCenter NAS',
       releaseDate: dateStr,
       releaseId: `nas-batch-${batchId}`,
       createdAt: nowIso,
@@ -2409,7 +2441,17 @@ function extractGeminiError(err: unknown): { status: number; message: string } {
 // --- Express App ---
 
 const app = express();
-app.use(express.json({ limit: '15mb' }));
+const jsonParser = express.json({ limit: '15mb' });
+app.use((req, res, next) => {
+  if (
+    req.path === '/api/nas/upload' ||
+    req.path === '/api/nas/library/upload' ||
+    (req.path.startsWith('/api/nas/library/items/') && req.path.endsWith('/cover'))
+  ) {
+    return next();
+  }
+  return jsonParser(req, res, next);
+});
 
 // NAS Auth: Public bootstrap status (never leaks user profiles or names)
 app.get('/api/nas/auth/bootstrap', (_req: Request, res: Response) => {
@@ -3091,6 +3133,18 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.duckAssistantEnabled !== undefined
         ? body.duckAssistantEnabled
         : existing?.duckAssistantEnabled,
+    playerControlsTimeoutSec:
+      body.playerControlsTimeoutSec !== undefined
+        ? body.playerControlsTimeoutSec
+        : existing?.playerControlsTimeoutSec,
+    playerSeekBackwardSec:
+      body.playerSeekBackwardSec !== undefined
+        ? body.playerSeekBackwardSec
+        : existing?.playerSeekBackwardSec,
+    playerSeekForwardSec:
+      body.playerSeekForwardSec !== undefined
+        ? body.playerSeekForwardSec
+        : existing?.playerSeekForwardSec,
   });
   store.users[username] = merged;
   writeJsonAtomic('preferences.json', store);
@@ -3102,6 +3156,9 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
     showHomeFilterSearch: merged.showHomeFilterSearch,
     audioPlayerMode: merged.audioPlayerMode,
     duckAssistantEnabled: merged.duckAssistantEnabled,
+    playerControlsTimeoutSec: merged.playerControlsTimeoutSec,
+    playerSeekBackwardSec: merged.playerSeekBackwardSec,
+    playerSeekForwardSec: merged.playerSeekForwardSec,
   });
   res.json(merged);
 });
@@ -3573,8 +3630,8 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
   });
 });
 
-// Admin: Stream-upload a real file directly onto the NAS
-app.post('/api/nas/library/upload', requireNasAuth, (req: AuthedRequest, res: Response) => {
+// Admin: Stream-upload a real file directly onto the NAS (/api/nas/upload & /api/nas/library/upload)
+app.post(['/api/nas/upload', '/api/nas/library/upload'], requireNasAuth, (req: AuthedRequest, res: Response) => {
   const adminUser = requireNasAdmin(req, res);
   if (!adminUser) return;
 
@@ -3605,7 +3662,7 @@ app.post('/api/nas/library/upload', requireNasAuth, (req: AuthedRequest, res: Re
   const fsk = normalizeFskLimit(decodeHeaderParam(req.headers['x-nas-fsk']), 0);
   const synopsis =
     decodeHeaderParam(req.headers['x-nas-synopsis']).trim() ||
-    `Direkt auf das MarCente NAS hochgeladen (${NAS_CATEGORY_LABELS[kind]} · ${safeOriginalName}).`;
+    `Direkt auf das EntenCenter NAS hochgeladen (${NAS_CATEGORY_LABELS[kind]} · ${safeOriginalName}).`;
   const rawDuration = Number(decodeHeaderParam(req.headers['x-nas-duration']));
   const rawEpisodes = Number(decodeHeaderParam(req.headers['x-nas-episodes']));
   const deferNotify = decodeHeaderParam(req.headers['x-nas-defer-notify']) === '1';
@@ -6302,6 +6359,181 @@ app.delete('/api/nas/notifications', requireNasAuth, (req: AuthedRequest, res: R
   res.json({ alerts: [] });
 });
 
+function buildAdminBroadcastHistory(store: NotificationsStore) {
+  const grouped = new Map<
+    string,
+    {
+      broadcastId: string;
+      title: string;
+      message: string;
+      createdAt: string;
+      senderLabel: string;
+      recipientCount: number;
+      readCount: number;
+    }
+  >();
+
+  for (const alert of store.alerts) {
+    if (alert.triggerType !== 'admin_broadcast') continue;
+    const key = alert.releaseId || alert.id;
+    const existing = grouped.get(key);
+    if (!existing) {
+      grouped.set(key, {
+        broadcastId: key,
+        title: alert.seriesTitle,
+        message: alert.info,
+        createdAt: alert.createdAt,
+        senderLabel: alert.senderLabel || 'Admin',
+        recipientCount: 1,
+        readCount: alert.read ? 1 : 0,
+      });
+    } else {
+      existing.recipientCount += 1;
+      if (alert.read) existing.readCount += 1;
+    }
+  }
+
+  return Array.from(grouped.values()).sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt)
+  );
+}
+
+// Admin Only: Gesendete Admin-Benachrichtigungen abrufen
+app.get('/api/nas/admin/notifications', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const store = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+  res.json({ broadcasts: buildAdminBroadcastHistory(store) });
+});
+
+// Admin Only: Benachrichtigung an alle NAS-Benutzer senden
+app.post('/api/nas/admin/notifications', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const { title, message } = (req.body ?? {}) as {
+    title?: string;
+    message?: string;
+  };
+
+  const cleanTitle = typeof title === 'string' ? title.trim() : '';
+  const cleanMessage = typeof message === 'string' ? message.trim() : '';
+
+  if (cleanTitle.length < 2 || cleanTitle.length > 120) {
+    res.status(400).json({
+      error: 'Bitte gib einen Betreff zwischen 2 und 120 Zeichen ein.',
+    });
+    return;
+  }
+
+  if (cleanMessage.length < 2 || cleanMessage.length > 2000) {
+    res.status(400).json({
+      error: 'Bitte gib eine Nachricht zwischen 2 und 2000 Zeichen ein.',
+    });
+    return;
+  }
+
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const allUsers = Object.values(users);
+  if (allUsers.length === 0) {
+    res.status(400).json({ error: 'Keine Benutzerkonten auf dem NAS gefunden.' });
+    return;
+  }
+
+  const store = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+
+  const nowIso = new Date().toISOString();
+  const dateStr = nowIso.slice(0, 10);
+  const batchId = `admin_msg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const senderLabel = `Admin · ${actor.displayName || actor.username}`;
+
+  const createdAlerts: NotificationRecord[] = allUsers.map((u) => ({
+    id: `${batchId}_${u.username}`,
+    username: u.username,
+    seriesTitle: cleanTitle,
+    info: cleanMessage,
+    provider: 'EntenCenter Admin',
+    releaseDate: dateStr,
+    releaseId: batchId,
+    createdAt: nowIso,
+    read: false,
+    triggerType: 'admin_broadcast',
+    senderLabel,
+  }));
+
+  store.alerts = [...createdAlerts, ...store.alerts];
+  writeJsonAtomic('notifications.json', store);
+
+  appendWal('ADMIN_NOTIFICATION_BROADCAST', actor.username, {
+    broadcastId: batchId,
+    title: cleanTitle,
+    recipientCount: allUsers.length,
+  });
+  broadcastNasStatus('nas:notifications_updated');
+
+  res.json({
+    broadcast: {
+      broadcastId: batchId,
+      title: cleanTitle,
+      message: cleanMessage,
+      createdAt: nowIso,
+      senderLabel,
+      recipientCount: allUsers.length,
+      readCount: 0,
+    },
+    notifiedUsers: allUsers.length,
+    broadcasts: buildAdminBroadcastHistory(store),
+  });
+});
+
+// Admin Only: Gesendete Admin-Benachrichtigung für alle Benutzer zurückziehen
+app.delete(
+  '/api/nas/admin/notifications/:broadcastId',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const actor = requireNasAdmin(req, res);
+    if (!actor) return;
+
+    const broadcastId = decodeURIComponent(String(req.params.broadcastId ?? '')).trim();
+    if (!broadcastId) {
+      res.status(400).json({ error: 'Benachrichtigungs-ID fehlt.' });
+      return;
+    }
+
+    const store = readJsonFile<NotificationsStore>('notifications.json', {
+      alerts: [],
+      dismissedIds: {},
+    });
+    const beforeCount = store.alerts.length;
+    store.alerts = store.alerts.filter(
+      (alert) => !(alert.triggerType === 'admin_broadcast' && alert.releaseId === broadcastId)
+    );
+    const removedCount = beforeCount - store.alerts.length;
+
+    if (removedCount === 0) {
+      res.status(404).json({ error: 'Gesendete Admin-Benachrichtigung nicht gefunden.' });
+      return;
+    }
+
+    writeJsonAtomic('notifications.json', store);
+    appendWal('ADMIN_NOTIFICATION_RETRACTED', actor.username, {
+      broadcastId,
+      removedCount,
+    });
+    broadcastNasStatus('nas:notifications_updated');
+
+    res.json({
+      removedCount,
+      broadcasts: buildAdminBroadcastHistory(store),
+    });
+  }
+);
+
 // Statistics (Week, Month, Year, Genre breakdown from NAS history)
 app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
@@ -6426,7 +6658,7 @@ interface EncryptedCloudVaultSummary {
 }
 
 interface EncryptedCloudVaultEnvelope {
-  format: 'marcente-cloud-vault-v1';
+  format: 'entencenter-cloud-vault-v1' | 'marcente-cloud-vault-v1';
   algorithm: 'AES-256-GCM';
   kdf: 'scrypt-sha256';
   keyFingerprint: string;
@@ -6441,12 +6673,31 @@ interface EncryptedCloudVaultEnvelope {
 }
 
 // NAS Sync Settings & Scan Manager (settings.json)
+const DEFAULT_ASSISTANT_AVATAR_URL = '/assets/aistudio/1794819246328_b3d504db.jpg';
+
 interface NasSyncSettings {
   syncMode: 'manual' | 'every_start' | 'daily_first';
   lastScanTimestamp: string | null;
   knownCatalogIds?: string[];
   allowedNasProtocols?: NasProtocolId[];
   userDataStorage?: StoredUserDataStorageConfig;
+  assistantAvatarUrl?: string | null;
+}
+
+function resolveAssistantAvatar(settings?: Partial<NasSyncSettings>): {
+  avatarUrl: string;
+  defaultAvatarUrl: string;
+  isCustom: boolean;
+} {
+  const custom =
+    typeof settings?.assistantAvatarUrl === 'string' && settings.assistantAvatarUrl.trim().length > 0
+      ? settings.assistantAvatarUrl.trim()
+      : null;
+  return {
+    avatarUrl: custom ?? DEFAULT_ASSISTANT_AVATAR_URL,
+    defaultAvatarUrl: DEFAULT_ASSISTANT_AVATAR_URL,
+    isCustom: Boolean(custom),
+  };
 }
 
 function getDefaultUserDataStorageConfig(existingSalt?: string): StoredUserDataStorageConfig {
@@ -6459,11 +6710,11 @@ function getDefaultUserDataStorageConfig(existingSalt?: string): StoredUserDataS
     cloudAccountName: null,
     cloudAccountPhotoUrl: null,
     cloudRemoteFileId: null,
-    cloudRemoteFileName: 'marcente-userdata-vault.enc.json',
+    cloudRemoteFileName: 'entencenter-userdata-vault.enc.json',
     webdavUrl: '',
     webdavUsername: '',
     encryptedWebdavSecret: null,
-    webdavRemotePath: '/marcente-userdata-vault.enc.json',
+    webdavRemotePath: '/entencenter-userdata-vault.enc.json',
     lastEncryptedSyncAt: null,
     lastSyncStatus: 'idle',
     lastSyncError: null,
@@ -6489,11 +6740,13 @@ function ensureUserDataStorageSettings(): {
     cloudProvider: current?.cloudProvider === 'webdav' ? 'webdav' : 'google_drive',
     autoEncrypt: true,
     cloudVaultSalt: current?.cloudVaultSalt || base.cloudVaultSalt,
-    cloudRemoteFileName: 'marcente-userdata-vault.enc.json',
+    cloudRemoteFileName: 'entencenter-userdata-vault.enc.json',
     webdavRemotePath:
-      current?.webdavRemotePath && current.webdavRemotePath.trim().length > 0
+      current?.webdavRemotePath &&
+      current.webdavRemotePath.trim().length > 0 &&
+      current.webdavRemotePath.trim() !== '/marcente-userdata-vault.enc.json'
         ? current.webdavRemotePath.trim()
-        : '/marcente-userdata-vault.enc.json',
+        : '/entencenter-userdata-vault.enc.json',
     lastSyncStatus:
       current?.lastSyncStatus === 'synced' ||
       current?.lastSyncStatus === 'pending_auth' ||
@@ -6577,7 +6830,7 @@ function buildEncryptedUserDataVault(persistLocalVault = true): EncryptedCloudVa
   const encryptedAt = new Date().toISOString();
   const plaintextPayload = JSON.stringify({
     schemaVersion: '1.0',
-    app: 'MarCente',
+    app: 'EntenCenter',
     encryptedAt,
     files: {
       'users.json': users,
@@ -6601,7 +6854,7 @@ function buildEncryptedUserDataVault(persistLocalVault = true): EncryptedCloudVa
   const ciphertextBase64 = ciphertextBuffer.toString('base64');
 
   const envelope: EncryptedCloudVaultEnvelope = {
-    format: 'marcente-cloud-vault-v1',
+    format: 'entencenter-cloud-vault-v1',
     algorithm: 'AES-256-GCM',
     kdf: 'scrypt-sha256',
     keyFingerprint: fingerprint,
@@ -6652,13 +6905,14 @@ function verifyAndDecryptUserDataVault(envelope: EncryptedCloudVaultEnvelope): {
 } {
   if (
     !envelope ||
-    envelope.format !== 'marcente-cloud-vault-v1' ||
+    (envelope.format !== 'entencenter-cloud-vault-v1' &&
+      envelope.format !== 'marcente-cloud-vault-v1') ||
     envelope.algorithm !== 'AES-256-GCM' ||
     !envelope.iv ||
     !envelope.authTag ||
     !envelope.ciphertext
   ) {
-    throw new Error('Ungültiges Cloud-Tresorformat. Erwartet wird marcente-cloud-vault-v1 (AES-256-GCM).');
+    throw new Error('Ungültiges Cloud-Tresorformat. Erwartet wird entencenter-cloud-vault-v1 (AES-256-GCM).');
   }
 
   const { storageConfig } = ensureUserDataStorageSettings();
@@ -6699,7 +6953,7 @@ function verifyAndDecryptUserDataVault(envelope: EncryptedCloudVaultEnvelope): {
 
 function buildWebdavTargetUrl(baseUrl: string, remotePath: string): string {
   const cleanBase = baseUrl.trim().replace(/\/+$/, '');
-  const cleanPath = remotePath.trim().replace(/^\/+/, '') || 'marcente-userdata-vault.enc.json';
+  const cleanPath = remotePath.trim().replace(/^\/+/, '') || 'entencenter-userdata-vault.enc.json';
   return `${cleanBase}/${cleanPath}`;
 }
 
@@ -6798,13 +7052,16 @@ function buildNasStatusPayload() {
   });
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
   const smartHome = readSmartHomeStore();
+  const assistantAvatar = resolveAssistantAvatar(settings);
   return {
     status: fs.existsSync(NAS_DATA_DIR) ? ('online' as const) : ('degraded' as const),
-    mountPath: '/mnt/nas/.marcente',
+    mountPath: '/mnt/nas/.entencenter',
     catalogCount: catalog.length,
     syncMode: settings.syncMode,
     lastScanTimestamp: settings.lastScanTimestamp,
     userDataStorageMode: settings.userDataStorage?.mode ?? 'nas',
+    assistantAvatarUrl: assistantAvatar.avatarUrl,
+    isCustomAssistantAvatar: assistantAvatar.isCustom,
     smartHomeState: smartHome.remoteState,
     serverTime: new Date().toISOString(),
   };
@@ -6831,6 +7088,7 @@ interface SmartHomeRemoteStateRecord {
   playbackState: 'PLAYING' | 'PAUSED' | 'IDLE';
   volume: number;
   muted: boolean;
+  playbackRate: number;
   activeMediaId: string | null;
   activeTitle: string | null;
   activeInput: string;
@@ -6873,10 +7131,19 @@ function readSmartHomeStore(): SmartHomeStoreRecord {
     googleHomeEnabled:
       typeof existing.googleHomeEnabled === 'boolean' ? existing.googleHomeEnabled : true,
     alexaEnabled: typeof existing.alexaEnabled === 'boolean' ? existing.alexaEnabled : true,
-    deviceName: (existing.deviceName || 'MarCente NAS Player').trim(),
+    deviceName:
+      !existing.deviceName || existing.deviceName.trim() === 'MarCente NAS Player'
+        ? 'EntenCenter NAS Player'
+        : existing.deviceName.trim(),
     roomName: (existing.roomName || 'Wohnzimmer').trim(),
-    alexaInvocationName: (existing.alexaInvocationName || 'marcente').trim().toLowerCase(),
-    googleAgentUserId: existing.googleAgentUserId || 'marcente-home',
+    alexaInvocationName:
+      !existing.alexaInvocationName || existing.alexaInvocationName.trim().toLowerCase() === 'marcente'
+        ? 'entencenter'
+        : existing.alexaInvocationName.trim().toLowerCase(),
+    googleAgentUserId:
+      !existing.googleAgentUserId || existing.googleAgentUserId === 'marcente-home'
+        ? 'entencenter-home'
+        : existing.googleAgentUserId,
     webhookToken: existing.webhookToken || generateSmartHomeToken(),
     updatedAt: existing.updatedAt ?? null,
     remoteState: {
@@ -6887,6 +7154,11 @@ function readSmartHomeStore(): SmartHomeStoreRecord {
           ? Math.max(0, Math.min(100, existing.remoteState.volume))
           : 70,
       muted: existing.remoteState?.muted ?? false,
+      playbackRate:
+        typeof existing.remoteState?.playbackRate === 'number' &&
+        Number.isFinite(existing.remoteState.playbackRate)
+          ? Math.max(0.5, Math.min(2, Math.round(existing.remoteState.playbackRate * 100) / 100))
+          : 1,
       activeMediaId: existing.remoteState?.activeMediaId ?? null,
       activeTitle: existing.remoteState?.activeTitle ?? null,
       activeInput: existing.remoteState?.activeInput ?? 'EntenTheke',
@@ -7087,7 +7359,7 @@ function buildNasStorageStats() {
   const freePercent = totalBytes > 0 ? Number((100 - usedPercent).toFixed(1)) : 0;
 
   return {
-    mountPath: '/mnt/nas/.marcente',
+    mountPath: '/mnt/nas/.entencenter',
     totalBytes,
     usedBytes,
     freeBytes,
@@ -7119,7 +7391,60 @@ app.get('/api/nas/sync/settings', requireNasAuth, (_req: AuthedRequest, res: Res
     syncMode: 'manual',
     lastScanTimestamp: null,
   });
-  res.json(settings);
+  const assistantAvatar = resolveAssistantAvatar(settings);
+  res.json({
+    ...settings,
+    assistantAvatarUrl: assistantAvatar.avatarUrl,
+    defaultAssistantAvatarUrl: assistantAvatar.defaultAvatarUrl,
+    isCustomAssistantAvatar: assistantAvatar.isCustom,
+  });
+});
+
+app.get('/api/nas/assistant-avatar', requireNasAuth, (_req: AuthedRequest, res: Response) => {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  res.json(resolveAssistantAvatar(settings));
+});
+
+app.put('/api/nas/admin/assistant-avatar', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const { avatarUrl } = (req.body ?? {}) as { avatarUrl?: string | null };
+  let normalizedAvatar: string | null = null;
+
+  if (typeof avatarUrl === 'string' && avatarUrl.trim().length > 0) {
+    const trimmed = avatarUrl.trim();
+    if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+      res.status(400).json({
+        error: 'Ungültiges Bildformat. Erlaubt sind PNG-, JPEG-, WebP- oder GIF-Bilder.',
+      });
+      return;
+    }
+    if (trimmed.length > 1_800_000) {
+      res.status(400).json({
+        error: 'Das Avatarbild ist zu groß (maximal ca. 1,3 MB nach Komprimierung).',
+      });
+      return;
+    }
+    normalizedAvatar = trimmed;
+  }
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  settings.assistantAvatarUrl = normalizedAvatar;
+  writeJsonAtomic('settings.json', settings);
+
+  const resolved = resolveAssistantAvatar(settings);
+  appendWal('ADMIN_ASSISTANT_AVATAR_UPDATED', actor.username, {
+    isCustom: resolved.isCustom,
+  });
+  broadcastNasStatus('nas:assistant_avatar_updated');
+  res.json(resolved);
 });
 
 app.post('/api/nas/sync/mode', requireNasAuth, (req: AuthedRequest, res: Response) => {
@@ -7753,7 +8078,7 @@ app.put('/api/nas/smarthome/config', requireNasAuth, (req: AuthedRequest, res: R
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9äöüß -]/gi, '')
-      .slice(0, 32) || 'marcente';
+      .slice(0, 32) || 'entencenter';
   }
   store.updatedAt = new Date().toISOString();
   writeJsonAtomic('smarthome.json', store);
@@ -7779,11 +8104,13 @@ app.post('/api/nas/smarthome/command', requireNasAuth, (req: AuthedRequest, res:
       | 'previous'
       | 'volume_set'
       | 'mute'
+      | 'speed_set'
       | 'power'
       | 'search_and_play'
       | 'set_input';
     volume?: number;
     muted?: boolean;
+    playbackRate?: number;
     powerOn?: boolean;
     query?: string;
     mediaId?: string;
@@ -7886,6 +8213,24 @@ app.post('/api/nas/smarthome/command', requireNasAuth, (req: AuthedRequest, res:
       );
       break;
     }
+    case 'speed_set': {
+      const rawRate = Number(body.playbackRate ?? 1);
+      const rate = Number.isFinite(rawRate)
+        ? Math.max(0.5, Math.min(2, Math.round(rawRate * 100) / 100))
+        : 1;
+      const rateLabel = `${Number.isInteger(rate) ? `${rate}.0` : rate}x`;
+      pushSmartHomeCommand(
+        store,
+        source,
+        'PLAYBACK_RATE',
+        `Tempo ${rateLabel}`,
+        `Wiedergabegeschwindigkeit auf ${rateLabel} gesetzt`,
+        (s) => {
+          s.playbackRate = rate;
+        }
+      );
+      break;
+    }
     case 'power': {
       const powerOn = typeof body.powerOn === 'boolean' ? body.powerOn : !store.remoteState.powerOn;
       pushSmartHomeCommand(
@@ -7893,7 +8238,7 @@ app.post('/api/nas/smarthome/command', requireNasAuth, (req: AuthedRequest, res:
         source,
         'POWER',
         powerOn ? 'Einschalten' : 'Ausschalten',
-        powerOn ? 'MarCente Player bereit' : 'MarCente Player in Standby',
+        powerOn ? 'EntenCenter Player bereit' : 'EntenCenter Player in Standby',
         (s) => {
           s.powerOn = powerOn;
           if (!powerOn) s.playbackState = 'IDLE';
@@ -7948,6 +8293,28 @@ app.post('/api/nas/smarthome/command', requireNasAuth, (req: AuthedRequest, res:
   res.json(toPublicSmartHomeSnapshot(store));
 });
 
+// Quiet sync of currently active app media so Smart-Home UI reflects active playback without log spam
+app.post('/api/nas/smarthome/active-media', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const { mediaId, title, playbackState } = (req.body ?? {}) as {
+    mediaId?: string | null;
+    title?: string | null;
+    playbackState?: 'PLAYING' | 'PAUSED' | 'IDLE';
+  };
+  const store = readSmartHomeStore();
+  store.remoteState.activeMediaId = mediaId ?? null;
+  store.remoteState.activeTitle = title ?? null;
+  if (playbackState && ['PLAYING', 'PAUSED', 'IDLE'].includes(playbackState)) {
+    store.remoteState.playbackState = playbackState;
+    if (playbackState === 'PLAYING') {
+      store.remoteState.powerOn = true;
+    }
+  }
+  store.remoteState.commandSeq = (store.remoteState.commandSeq ?? 0) + 1;
+  writeJsonAtomic('smarthome.json', store);
+  broadcastSmartHomeState(store);
+  res.json({ remoteState: store.remoteState });
+});
+
 // Google Home Smart Home Action Fulfillment (SYNC, QUERY, EXECUTE, DISCONNECT)
 app.post('/api/smarthome/google', (req: Request, res: Response) => {
   const auth = verifySmartHomeRequestToken(req);
@@ -7997,7 +8364,7 @@ app.post('/api/smarthome/google', (req: Request, res: Response) => {
         agentUserId: store.googleAgentUserId,
         devices: [
           {
-            id: 'marcente-nas-player',
+            id: 'entencenter-nas-player',
             type: 'action.devices.types.TV',
             traits: [
               'action.devices.traits.OnOff',
@@ -8007,9 +8374,9 @@ app.post('/api/smarthome/google', (req: Request, res: Response) => {
               'action.devices.traits.InputSelector',
             ],
             name: {
-              defaultNames: ['MarCente NAS Player'],
+              defaultNames: ['EntenCenter NAS Player'],
               name: store.deviceName,
-              nicknames: ['MarCente', 'EntenTheke', store.deviceName],
+              nicknames: ['EntenCenter', 'EntenTheke', store.deviceName],
             },
             willReportState: true,
             roomHint: store.roomName,
@@ -8037,7 +8404,7 @@ app.post('/api/smarthome/google', (req: Request, res: Response) => {
               ],
             },
             deviceInfo: {
-              manufacturer: 'MarCente',
+              manufacturer: 'EntenCenter',
               model: 'NAS-Zero-Footprint-Player',
               hwVersion: '1.0',
               swVersion: '2.0',
@@ -8054,7 +8421,7 @@ app.post('/api/smarthome/google', (req: Request, res: Response) => {
       requestId,
       payload: {
         devices: {
-          'marcente-nas-player': {
+          'entencenter-nas-player': {
             online: true,
             status: 'SUCCESS',
             on: store.remoteState.powerOn,
@@ -8211,7 +8578,7 @@ app.post('/api/smarthome/google', (req: Request, res: Response) => {
       payload: {
         commands: [
           {
-            ids: ['marcente-nas-player'],
+            ids: ['entencenter-nas-player'],
             status: 'SUCCESS',
             states: {
               online: true,
@@ -8340,10 +8707,10 @@ app.post('/api/smarthome/alexa', (req: Request, res: Response) => {
         payload: {
           endpoints: [
             {
-              endpointId: 'marcente-nas-player',
-              manufacturerName: 'MarCente',
+              endpointId: 'entencenter-nas-player',
+              manufacturerName: 'EntenCenter',
               friendlyName: store.deviceName,
-              description: `MarCente NAS Mediacenter (${store.roomName})`,
+              description: `EntenCenter NAS Mediacenter (${store.roomName})`,
               displayCategories: ['TV', 'STREAMING_DEVICE'],
               capabilities: [
                 { type: 'AlexaInterface', interface: 'Alexa', version: '3' },
@@ -8544,7 +8911,7 @@ app.post('/api/smarthome/alexa', (req: Request, res: Response) => {
         correlationToken,
       },
       endpoint: {
-        endpointId: directive?.endpoint?.endpointId || 'marcente-nas-player',
+        endpointId: directive?.endpoint?.endpointId || 'entencenter-nas-player',
       },
       payload: {},
     },
@@ -9029,7 +9396,7 @@ ${candidates}`;
         contents: prompt,
         config: {
           systemInstruction:
-            'Du bist der MarCente Enten-Assistent. Schreibe eine prägnante, persönliche deutsche Analyse-Zusammenfassung (max. 2 Sätze), die konkret auf das Nutzungsverhalten und die geschauten Titel Bezug nimmt, sowie für jede mediaId eine 1-Satz-Begründung warum sie aufgrund der Analyse empfohlen wird. Antworte ausschließlich im vorgegebenen JSON-Schema.',
+            'Du bist der EntenCenter Enten-Assistent. Schreibe eine prägnante, persönliche deutsche Analyse-Zusammenfassung (max. 2 Sätze), die konkret auf das Nutzungsverhalten und die geschauten Titel Bezug nimmt, sowie für jede mediaId eine 1-Satz-Begründung warum sie aufgrund der Analyse empfohlen wird. Antworte ausschließlich im vorgegebenen JSON-Schema.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -9454,7 +9821,7 @@ app.post('/api/nas/ask-duck', requireNasAuth, async (req: AuthedRequest, res: Re
         )})\n\nNAS-Katalog (JSON):\n${JSON.stringify(compactCatalog)}`,
         config: {
           systemInstruction:
-            'Du bist „Frag die Ente“, die intelligente NAS-Mediensuche und Kuratorin von MarCente. Analysiere komplexe Anfragen nach Genres, Stilrichtungen (z. B. Neo-Noir, Nordic Noir, Synthwave, Bauhaus, Satire), Künstlern/Schauspielern, Produktionsstudios, Stimmungen (z. B. entspannt, gemütlich, spannend, düster, lustig), Jahreszeiten (Frühling, Sommer, Herbst, Winter) und Dateiformaten ausschließlich auf Basis der bereitgestellten NAS-Katalogdaten. Erfinde NIEMALS Titel oder IDs, die nicht im Katalog stehen. Erkläre für jeden Treffer in 1 knappen deutschen Satz, warum er passt. Antworte als valides JSON gemäß Schema.',
+            'Du bist „Frag die Ente“, die intelligente NAS-Mediensuche und Kuratorin von EntenCenter. Analysiere komplexe Anfragen nach Genres, Stilrichtungen (z. B. Neo-Noir, Nordic Noir, Synthwave, Bauhaus, Satire), Künstlern/Schauspielern, Produktionsstudios, Stimmungen (z. B. entspannt, gemütlich, spannend, düster, lustig), Jahreszeiten (Frühling, Sommer, Herbst, Winter) und Dateiformaten ausschließlich auf Basis der bereitgestellten NAS-Katalogdaten. Erfinde NIEMALS Titel oder IDs, die nicht im Katalog stehen. Erkläre für jeden Treffer in 1 knappen deutschen Satz, warum er passt. Antworte als valides JSON gemäß Schema.',
           responseMimeType: 'application/json',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseSchema: {
@@ -9587,7 +9954,7 @@ app.post('/api/gemini/chat', async (req: Request, res: Response) => {
 
     const ai = getGeminiClient();
     const systemInstruction =
-      'Du bist die MarCente Gummi-Ente — der sympathische, hochkompetente Medien- & NAS-Architektur-Assistent für die Android/Android-TV-App MarCente. Du kennst dich bestens mit Python (FastAPI, löschresistente NAS-Speicherung), Kotlin (Jetpack Compose, Android TV Leanback, Zero-Local-Footprint), sowie Serien- und Film-Neustarts im deutschsprachigen Raum (DE/AT/CH) aus. Antworte präzise, klar strukturiert und auf Deutsch.';
+      'Du bist die EntenCenter Gummi-Ente — der sympathische, hochkompetente Medien- & NAS-Architektur-Assistent für die Android/Android-TV-App EntenCenter. Du kennst dich bestens mit Python (FastAPI, löschresistente NAS-Speicherung), Kotlin (Jetpack Compose, Android TV Leanback, Zero-Local-Footprint), sowie Serien- und Film-Neustarts im deutschsprachigen Raum (DE/AT/CH) aus. Antworte präzise, klar strukturiert und auf Deutsch.';
 
     const history = messages.slice(0, -1).map((m) => ({
       role: m.role,
@@ -9634,7 +10001,7 @@ app.post('/api/gemini/analyze-image', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
     const analysisPrompt =
       prompt?.trim() ||
-      'Analysiere dieses Bild für MarCente: Erkenne ggf. Film-/Serienposter, TV-Szenen, NAS-Hardware oder UI-Screenshots und gib strukturierte Metadaten (Titel, Genre, Stimmung, technische Hinweise) auf Deutsch aus.';
+      'Analysiere dieses Bild für EntenCenter: Erkenne ggf. Film-/Serienposter, TV-Szenen, NAS-Hardware oder UI-Screenshots und gib strukturierte Metadaten (Titel, Genre, Stimmung, technische Hinweise) auf Deutsch aus.';
 
     const response: GenerateContentResponse = await ai.models.generateContent({
       model: 'gemini-4-argon',
@@ -9754,7 +10121,7 @@ async function startServer() {
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`MarCente NAS & Web Server läuft auf http://0.0.0.0:${PORT}`);
+    console.log(`EntenCenter NAS & Web Server läuft auf http://0.0.0.0:${PORT}`);
   });
 }
 

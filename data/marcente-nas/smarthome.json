@@ -1,10 +1,10 @@
 {
   "googleHomeEnabled": true,
   "alexaEnabled": true,
-  "deviceName": "MarCente NAS Player",
+  "deviceName": "EntenCenter NAS Player",
   "roomName": "Wohnzimmer",
-  "alexaInvocationName": "marcente",
-  "googleAgentUserId": "marcente-home",
+  "alexaInvocationName": "entencenter",
+  "googleAgentUserId": "entencenter-home",
   "webhookToken": "mc_sh_686c3a6d8c36857c3a57d10138e34ecd3b15be30",
   "updatedAt": null,
   "remoteState": {
@@ -42,7 +42,7 @@
       "source": "alexa",
       "intent": "Alexa.Discovery",
       "command": "Geräteerkennung (Discover)",
-      "detail": "MarCente NAS Player an Alexa gemeldet",
+      "detail": "EntenCenter NAS Player an Alexa gemeldet",
       "timestamp": "2026-11-14T08:55:14.285Z"
     },
     {
@@ -66,7 +66,7 @@
       "source": "google_home",
       "intent": "SYNC",
       "command": "Geräte synchronisiert",
-      "detail": "MarCente NAS Player an Google Home gemeldet",
+      "detail": "EntenCenter NAS Player an Google Home gemeldet",
       "timestamp": "2026-11-14T08:55:14.265Z"
     }
   ]

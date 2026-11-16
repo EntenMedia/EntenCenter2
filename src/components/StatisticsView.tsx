@@ -486,7 +486,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
                 Unveränderlicher Verlauf aus{' '}
-                <code className="font-mono text-amber-300">/mnt/nas/.marcente/history.json</code>
+                <code className="font-mono text-amber-300">/mnt/nas/.entencenter/history.json</code>
               </p>
             </div>
             <span className="text-xs font-mono tabular-nums text-slate-400">

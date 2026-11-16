@@ -187,7 +187,7 @@ export interface NasNotification {
   username?: string;
   seriesTitle: string;
   info: string;
-  provider: StreamingProviderDE | 'MarCente NAS' | string;
+  provider: StreamingProviderDE | 'EntenCenter NAS' | 'EntenCenter Admin' | string;
   releaseDate: string;
   releaseId: string;
   createdAt: string;
@@ -196,10 +196,21 @@ export interface NasNotification {
     | 'auto_favorite'
     | 'manual_favorite'
     | 'duck_nas_added'
-    | 'film_favorite_start';
+    | 'film_favorite_start'
+    | 'admin_broadcast';
   senderLabel?: string;
   categoryItems?: NasAddedCategoryGroup[];
   totalAddedCount?: number;
+}
+
+export interface AdminBroadcastNotificationSummary {
+  broadcastId: string;
+  title: string;
+  message: string;
+  createdAt: string;
+  senderLabel: string;
+  recipientCount: number;
+  readCount: number;
 }
 
 export type FilmReleaseRegion = 'DE' | 'AT' | 'DE/AT';
@@ -427,7 +438,7 @@ export const DEFAULT_CUSTOM_THEME_SETTINGS: CustomThemeSettings = {
 export type HomeRowKey =
   | 'ask_duck'
   | 'recommendations'
-  | 'favorite_radar'
+  | 'duck_radar'
   | 'movie'
   | 'series'
   | 'continue'
@@ -452,12 +463,15 @@ export interface UserPreferences {
   showHomeFilterSearch?: boolean;
   audioPlayerMode: AudioPlayerMode;
   duckAssistantEnabled: boolean;
+  playerControlsTimeoutSec?: number;
+  playerSeekBackwardSec?: number;
+  playerSeekForwardSec?: number;
 }
 
 export const DEFAULT_HOME_ROW_ORDER: HomeRowKey[] = [
   'ask_duck',
   'recommendations',
-  'favorite_radar',
+  'duck_radar',
   'movie',
   'series',
   'continue',
@@ -479,6 +493,9 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   showHomeFilterSearch: false,
   audioPlayerMode: 'internal',
   duckAssistantEnabled: true,
+  playerControlsTimeoutSec: 3,
+  playerSeekBackwardSec: 30,
+  playerSeekForwardSec: 30,
 };
 
 export interface NasStorageStats {
@@ -612,6 +629,7 @@ export interface SmartHomeRemoteState {
   playbackState: SmartHomePlaybackStatus;
   volume: number;
   muted: boolean;
+  playbackRate: number;
   activeMediaId: string | null;
   activeTitle: string | null;
   activeInput: string;
@@ -664,7 +682,7 @@ export interface EncryptedCloudVaultSummary {
 }
 
 export interface EncryptedCloudVaultEnvelope {
-  format: 'marcente-cloud-vault-v1';
+  format: 'entencenter-cloud-vault-v1' | 'marcente-cloud-vault-v1';
   algorithm: 'AES-256-GCM';
   kdf: 'scrypt-sha256';
   keyFingerprint: string;

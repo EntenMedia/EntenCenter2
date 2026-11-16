@@ -13,8 +13,11 @@ import coverNasMusik from '../assets/images/cover_nas_musik_1794644219223.jpg';
 import coverNasVideo from '../assets/images/cover_nas_video_1794644220724.jpg';
 import coverNasSonstiges from '../assets/images/cover_nas_sonstiges_1794644220792.jpg';
 
+export const DEFAULT_ASSISTANT_AVATAR_URL = '/assets/aistudio/1794819246328_b3d504db.jpg';
+
 export const MARCENTE_ASSETS = {
   duckMascot: marcenteDuckMascot,
+  assistantAvatar: DEFAULT_ASSISTANT_AVATAR_URL,
   posterDarkMatter,
   posterNordicCrime,
   posterCyberBerlin,

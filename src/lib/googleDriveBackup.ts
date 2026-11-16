@@ -12,7 +12,7 @@ import { EncryptedCloudVaultEnvelope, NasUser, UserPreferences } from '../types/
 
 const GOOGLE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 
-export const CLOUD_VAULT_FILE_NAME = 'marcente-userdata-vault.enc.json';
+export const CLOUD_VAULT_FILE_NAME = 'entencenter-userdata-vault.enc.json';
 
 const firebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(firebaseApp);
@@ -38,7 +38,7 @@ export interface DriveBackupFileInfo {
 
 export interface ProfileBackupPayload {
   schemaVersion: '1.0';
-  app: 'MarCente NAS Mediacenter';
+  app: 'EntenCenter NAS Mediacenter';
   exportedAt: string;
   profile: {
     id: string;
@@ -120,7 +120,7 @@ export async function signOutGoogleForDrive(): Promise<void> {
 
 export function getProfileBackupFileName(username: string): string {
   const safeUsername = username.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return `marcente-profil-${safeUsername}.json`;
+  return `entencenter-profil-${safeUsername}.json`;
 }
 
 function escapeDriveQueryLiteral(value: string): string {
@@ -181,15 +181,15 @@ export async function uploadProfileBackupFile(
   const metadata = existingFileId
     ? {
         name: fileName,
-        description: `MarCente Profil-Backup für @${payload.profile.username}`,
+        description: `EntenCenter Profil-Backup für @${payload.profile.username}`,
       }
     : {
         name: fileName,
         mimeType: 'application/json',
-        description: `MarCente Profil-Backup für @${payload.profile.username}`,
+        description: `EntenCenter Profil-Backup für @${payload.profile.username}`,
       };
 
-  const boundary = `marcente_drive_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const boundary = `entencenter_drive_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const body =
     `--${boundary}\r\n` +
     `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
@@ -226,7 +226,7 @@ export function buildProfileBackupPayload(
 ): ProfileBackupPayload {
   return {
     schemaVersion: '1.0',
-    app: 'MarCente NAS Mediacenter',
+    app: 'EntenCenter NAS Mediacenter',
     exportedAt: new Date().toISOString(),
     profile: {
       id: user.id,
@@ -277,15 +277,15 @@ export async function uploadEncryptedCloudVaultFile(
   const metadata = existingFileId
     ? {
         name: CLOUD_VAULT_FILE_NAME,
-        description: 'MarCente AES-256-GCM verschlüsselter Nutzerdaten-Tresor',
+        description: 'EntenCenter AES-256-GCM verschlüsselter Nutzerdaten-Tresor',
       }
     : {
         name: CLOUD_VAULT_FILE_NAME,
         mimeType: 'application/json',
-        description: 'MarCente AES-256-GCM verschlüsselter Nutzerdaten-Tresor',
+        description: 'EntenCenter AES-256-GCM verschlüsselter Nutzerdaten-Tresor',
       };
 
-  const boundary = `marcente_vault_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const boundary = `entencenter_vault_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const body =
     `--${boundary}\r\n` +
     `Content-Type: application/json; charset=UTF-8\r\n\r\n` +

@@ -22,6 +22,11 @@ import {
   AlertCircle,
   Camera,
   SlidersHorizontal,
+  Download,
+  FileText,
+  Gauge,
+  Music,
+  VolumeX,
 } from 'lucide-react';
 import {
   NasMediaItem,
@@ -38,6 +43,7 @@ import {
   subscribeCastState,
   syncChromecastPlayback,
 } from '../lib/chromecast';
+import { LiveClockBadge } from './LiveClockBadge';
 
 export type PlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
 
@@ -100,6 +106,34 @@ const DEVICE_LABELS: Record<PlayerDeviceMode, string> = {
   desktop: 'Kino-Modus',
 };
 
+function formatSeekBadge(seconds: number): string {
+  const abs = Math.max(1, Math.round(Math.abs(seconds)));
+  if (abs < 60) return `${abs}s`;
+  const mins = Math.floor(abs / 60);
+  const rem = abs % 60;
+  return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
+}
+
+function formatSeekAria(seconds: number): string {
+  const abs = Math.max(1, Math.round(Math.abs(seconds)));
+  if (abs < 60) return `${abs} Sekunden`;
+  const mins = Math.floor(abs / 60);
+  const rem = abs % 60;
+  if (rem === 0) return mins === 1 ? '1 Minute' : `${mins} Minuten`;
+  return `${mins} Min. ${rem} Sek.`;
+}
+
+function formatDurationClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 interface MediaPlayerModalProps {
   item: NasMediaItem;
   queue: PlaybackQueueItem[];
@@ -118,6 +152,9 @@ interface MediaPlayerModalProps {
   onMoveQueueItem: (queueId: string, direction: 'up' | 'down') => void;
   onClearQueue: () => void;
   smartHomeState?: SmartHomeRemoteState | null;
+  controlsTimeoutSec?: number;
+  seekBackwardSec?: number;
+  seekForwardSec?: number;
 }
 
 export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
@@ -134,6 +171,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   onMoveQueueItem,
   onClearQueue,
   smartHomeState = null,
+  controlsTimeoutSec = 3,
+  seekBackwardSec = 30,
+  seekForwardSec = 30,
 }) => {
   const initialStartMin =
     item.watchedMinutes >= item.totalDurationMinutes ? 0 : item.watchedMinutes;
@@ -141,6 +181,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [deviceMode, setDeviceMode] = useState<PlayerDeviceMode>(() => detectPlayerDeviceMode());
   const [isPlaying, setIsPlaying] = useState(true);
   const [currentMin, setCurrentMin] = useState(initialStartMin);
+  const [simulatedSec, setSimulatedSec] = useState(initialStartMin * 60);
   const [selectedAudio, setSelectedAudio] = useState(item.audioTracks[0] ?? 'Standard');
   const [selectedSub, setSelectedSub] = useState(item.subtitles[0] ?? 'Aus');
   const [syncing, setSyncing] = useState(false);
@@ -164,9 +205,38 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [screenshotError, setScreenshotError] = useState<string | null>(null);
 
   const mediaImgRef = useRef<HTMLImageElement | null>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
   const playPauseBtnRef = useRef<HTMLButtonElement | null>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
   const screenshotNoticeTimerRef = useRef<number | null>(null);
+
+  const [realMediaSec, setRealMediaSec] = useState(0);
+  const [realMediaDurationSec, setRealMediaDurationSec] = useState(0);
+  const [realMediaFallback, setRealMediaFallback] = useState(false);
+
+  const isUploadedVideo = Boolean(
+    item.mediaUrl &&
+      !realMediaFallback &&
+      (item.uploadedMimeType?.startsWith('video/') ||
+        /\.(mp4|webm|mov|m4v)(\?|$)/i.test(item.mediaUrl)) &&
+      item.kind !== 'image' &&
+      item.kind !== 'music' &&
+      item.kind !== 'other'
+  );
+  const isUploadedAudio = Boolean(
+    item.mediaUrl &&
+      !realMediaFallback &&
+      (item.uploadedMimeType?.startsWith('audio/') || item.kind === 'music')
+  );
+  const isUploadedOtherFile = Boolean(
+    item.mediaUrl &&
+      item.kind === 'other' &&
+      !item.uploadedMimeType?.startsWith('image/') &&
+      !item.uploadedMimeType?.startsWith('video/') &&
+      !item.uploadedMimeType?.startsWith('audio/')
+  );
+  const hasRealTimeMedia = isUploadedVideo || isUploadedAudio;
 
   // Aktives Bild für Episode oder Film bestimmen
   const activeFrameUrl = useMemo(() => {
@@ -215,22 +285,22 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const isCastConnected = castSnapshot.castState === 'CONNECTED';
   const lastSmartHomeSeqRef = useRef<number>(smartHomeState?.commandSeq ?? 0);
 
-  // Auto-Hide Timer für die Player-Steuerung: während der Wiedergabe werden alle UI-Anzeigen ausgeblendet
+  // Auto-Hide Timer für die Enten Player-Steuerung anhand Profil-Einstellung
   const wakeControls = useCallback(() => {
     setControlsVisible(true);
     if (hideControlsTimerRef.current !== null) {
       window.clearTimeout(hideControlsTimerRef.current);
       hideControlsTimerRef.current = null;
     }
-    if (isPlaying && activeSheet === 'none') {
+    if (controlsTimeoutSec > 0 && isPlaying && activeSheet === 'none') {
       hideControlsTimerRef.current = window.setTimeout(() => {
         setControlsVisible(false);
-      }, 3200);
+      }, Math.max(1, controlsTimeoutSec) * 1000);
     }
-  }, [isPlaying, activeSheet]);
+  }, [isPlaying, activeSheet, controlsTimeoutSec]);
 
   useEffect(() => {
-    if (!isPlaying || activeSheet !== 'none') {
+    if (controlsTimeoutSec <= 0 || !isPlaying || activeSheet !== 'none') {
       setControlsVisible(true);
       if (hideControlsTimerRef.current !== null) {
         window.clearTimeout(hideControlsTimerRef.current);
@@ -245,7 +315,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         hideControlsTimerRef.current = null;
       }
     };
-  }, [isPlaying, activeSheet, wakeControls]);
+  }, [isPlaying, activeSheet, controlsTimeoutSec, wakeControls]);
 
   useEffect(() => {
     if (deviceMode === 'tv' && controlsVisible && activeSheet === 'none') {
@@ -283,11 +353,41 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       item.watchedMinutes >= item.totalDurationMinutes ? 0 : item.watchedMinutes;
     setIsPlaying(true);
     setCurrentMin(startAt);
+    setSimulatedSec(startAt * 60);
+    setRealMediaSec(0);
+    setRealMediaDurationSec(0);
+    setRealMediaFallback(false);
     setSelectedAudio(item.audioTracks[0] ?? 'Standard');
     setSelectedSub(item.subtitles[0] ?? 'Aus');
     autoFinishedPathRef.current = null;
     setControlsVisible(true);
   }, [item.id, item.nasPath, item.watchedMinutes, item.totalDurationMinutes, item.audioTracks, item.subtitles]);
+
+  const smartVolume = Math.max(0, Math.min(100, smartHomeState?.volume ?? 70));
+  const smartMuted = smartHomeState?.muted ?? false;
+  const smartPlaybackRate = Math.max(0.5, Math.min(2, smartHomeState?.playbackRate ?? 1));
+
+  // Lautstärke, Stummschaltung und Wiedergabegeschwindigkeit aus smartHomeState anwenden
+  useEffect(() => {
+    const mediaEl = isUploadedVideo ? videoElRef.current : isUploadedAudio ? audioElRef.current : null;
+    if (!mediaEl) return;
+    mediaEl.playbackRate = smartPlaybackRate;
+    mediaEl.muted = smartMuted;
+    mediaEl.volume = Math.max(0, Math.min(1, smartVolume / 100));
+  }, [smartPlaybackRate, smartMuted, smartVolume, isUploadedVideo, isUploadedAudio, item.mediaUrl]);
+
+  // Play/Pause mit echtem HTML5 Video/Audio synchronisieren
+  useEffect(() => {
+    const mediaEl = isUploadedVideo ? videoElRef.current : isUploadedAudio ? audioElRef.current : null;
+    if (!mediaEl) return;
+    if (isPlaying) {
+      void mediaEl.play().catch(() => {
+        // Autoplay ggf. vom Browser blockiert — Nutzer kann Play drücken
+      });
+    } else {
+      mediaEl.pause();
+    }
+  }, [isPlaying, isUploadedVideo, isUploadedAudio, item.mediaUrl]);
 
   // Wenn eine Chromecast-Sitzung aktiv ist, neuen Titel/Folge automatisch auf das Gerät laden
   useEffect(() => {
@@ -321,21 +421,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
   }, [quickAddMedia]);
 
-  // Fortschrittstimer während Wiedergabe
+  const totalSimulatedSec = Math.max(60, item.totalDurationMinutes * 60);
+
+  // Fortschrittstimer während Wiedergabe (nur für Katalog-Einträge ohne direkte HTML5-Zeitachse)
   useEffect(() => {
-    if (!isPlaying) return;
+    if (!isPlaying || hasRealTimeMedia) return;
+    const intervalMs = Math.max(400, Math.round(1000 / Math.max(0.5, smartPlaybackRate)));
     const timer = window.setInterval(() => {
-      setCurrentMin((prev) => {
-        if (prev >= item.totalDurationMinutes) return item.totalDurationMinutes;
-        return prev + 1;
+      setSimulatedSec((prev) => {
+        if (prev >= totalSimulatedSec) return totalSimulatedSec;
+        const next = Math.min(totalSimulatedSec, prev + 1);
+        setCurrentMin(Math.floor(next / 60));
+        return next;
       });
-    }, 3000);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isPlaying, item.totalDurationMinutes]);
+  }, [isPlaying, hasRealTimeMedia, totalSimulatedSec, smartPlaybackRate]);
 
   // Bei Ende der Datei: Warteschlange fortsetzen oder automatisch zurück zur Startseite
   useEffect(() => {
-    if (!isPlaying || currentMin < item.totalDurationMinutes) {
+    if (hasRealTimeMedia || !isPlaying || simulatedSec < totalSimulatedSec) {
       return;
     }
     if (autoFinishedPathRef.current === item.nasPath) return;
@@ -361,10 +466,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
     return () => window.clearTimeout(finishTimer);
   }, [
+    hasRealTimeMedia,
     isPlaying,
     autoPlayNext,
     queue.length,
-    currentMin,
+    simulatedSec,
+    totalSimulatedSec,
     item.totalDurationMinutes,
     item.id,
     item.kind,
@@ -418,6 +525,40 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     wakeControls();
   }, [isCastConnected, wakeControls]);
 
+  const handleSeekRelative = useCallback(
+    (deltaSeconds: number) => {
+      if (hasRealTimeMedia) {
+        const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
+        const maxSec = realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
+        const baseSec = mediaEl ? mediaEl.currentTime : realMediaSec;
+        const nextSec = Math.max(0, Math.min(maxSec, Math.round(baseSec + deltaSeconds)));
+        if (mediaEl) {
+          mediaEl.currentTime = nextSec;
+        }
+        setRealMediaSec(nextSec);
+        setCurrentMin(Math.floor(nextSec / 60));
+        void handleSaveProgress(Math.floor(nextSec / 60));
+      } else {
+        const nextSec = Math.max(0, Math.min(totalSimulatedSec, simulatedSec + deltaSeconds));
+        setSimulatedSec(nextSec);
+        const nextMin = Math.floor(nextSec / 60);
+        setCurrentMin(nextMin);
+        void handleSaveProgress(nextMin);
+      }
+      wakeControls();
+    },
+    [
+      hasRealTimeMedia,
+      isUploadedVideo,
+      realMediaDurationSec,
+      totalSimulatedSec,
+      realMediaSec,
+      simulatedSec,
+      handleSaveProgress,
+      wakeControls,
+    ]
+  );
+
   // Lokaler Screenshot: reines Videobild ohne Player-UI auf dem Gerät speichern
   const handleTakeScreenshot = useCallback(async () => {
     if (screenshotBusy) return;
@@ -451,35 +592,54 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         });
 
       let drawn = false;
-      try {
-        const loadedImg = await loadImageForCanvas(activeFrameUrl);
-        const srcW = loadedImg.naturalWidth || targetWidth;
-        const srcH = loadedImg.naturalHeight || targetHeight;
-        // Original-Seitenverhältnis sauber einpassen ohne UI-Elemente
+      const activeVideo = isUploadedVideo ? videoElRef.current : null;
+      if (activeVideo && activeVideo.videoWidth > 0 && activeVideo.videoHeight > 0) {
+        const srcW = activeVideo.videoWidth;
+        const srcH = activeVideo.videoHeight;
         const scale = Math.min(targetWidth / srcW, targetHeight / srcH);
         const drawW = srcW * scale;
         const drawH = srcH * scale;
-        const dx = (targetWidth - drawW) / 2;
-        const dy = (targetHeight - drawH) / 2;
-        ctx.drawImage(loadedImg, dx, dy, drawW, drawH);
+        ctx.drawImage(
+          activeVideo,
+          (targetWidth - drawW) / 2,
+          (targetHeight - drawH) / 2,
+          drawW,
+          drawH
+        );
         drawn = true;
-      } catch {
-        // Fallback falls vorhandenes <img>-Element geladen ist
-        const existingImg = mediaImgRef.current;
-        if (existingImg && existingImg.complete && existingImg.naturalWidth > 0) {
-          const srcW = existingImg.naturalWidth;
-          const srcH = existingImg.naturalHeight;
+      }
+
+      if (!drawn) {
+        try {
+          const loadedImg = await loadImageForCanvas(activeFrameUrl);
+          const srcW = loadedImg.naturalWidth || targetWidth;
+          const srcH = loadedImg.naturalHeight || targetHeight;
+          // Original-Seitenverhältnis sauber einpassen ohne UI-Elemente
           const scale = Math.min(targetWidth / srcW, targetHeight / srcH);
           const drawW = srcW * scale;
           const drawH = srcH * scale;
-          ctx.drawImage(
-            existingImg,
-            (targetWidth - drawW) / 2,
-            (targetHeight - drawH) / 2,
-            drawW,
-            drawH
-          );
+          const dx = (targetWidth - drawW) / 2;
+          const dy = (targetHeight - drawH) / 2;
+          ctx.drawImage(loadedImg, dx, dy, drawW, drawH);
           drawn = true;
+        } catch {
+          // Fallback falls vorhandenes <img>-Element geladen ist
+          const existingImg = mediaImgRef.current;
+          if (existingImg && existingImg.complete && existingImg.naturalWidth > 0) {
+            const srcW = existingImg.naturalWidth;
+            const srcH = existingImg.naturalHeight;
+            const scale = Math.min(targetWidth / srcW, targetHeight / srcH);
+            const drawW = srcW * scale;
+            const drawH = srcH * scale;
+            ctx.drawImage(
+              existingImg,
+              (targetWidth - drawW) / 2,
+              (targetHeight - drawH) / 2,
+              drawW,
+              drawH
+            );
+            drawn = true;
+          }
         }
       }
 
@@ -505,7 +665,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           ).padStart(2, '0')}`
         : '';
       const timeTag = item.kind === 'image' ? '' : `_${currentMin}min`;
-      const filename = `marcente_${slug || 'screenshot'}${epTag}${timeTag}.png`;
+      const filename = `entencenter_${slug || 'screenshot'}${epTag}${timeTag}.png`;
 
       const objectUrl = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -567,13 +727,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
       if (e.key === 'ArrowRight' && item.kind !== 'image') {
         e.preventDefault();
-        void handleSaveProgress(Math.min(item.totalDurationMinutes, currentMin + 5));
+        handleSeekRelative(seekForwardSec);
         return;
       }
 
       if (e.key === 'ArrowLeft' && item.kind !== 'image') {
         e.preventDefault();
-        void handleSaveProgress(Math.max(0, currentMin - 5));
+        handleSeekRelative(-seekBackwardSec);
         return;
       }
 
@@ -589,12 +749,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     deviceMode,
     activeSheet,
     item.kind,
-    item.totalDurationMinutes,
-    currentMin,
+    seekForwardSec,
+    seekBackwardSec,
     wakeControls,
     onClose,
     handleTogglePlayPause,
-    handleSaveProgress,
+    handleSeekRelative,
     handleTakeScreenshot,
   ]);
 
@@ -657,11 +817,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setActiveSheet('queue');
   };
 
-  const progressPct = Math.min(
-    100,
-    Math.round((currentMin / Math.max(1, item.totalDurationMinutes)) * 100)
-  );
-
   const isTv = deviceMode === 'tv';
   const isMobile = deviceMode === 'mobile';
   const isTablet = deviceMode === 'tablet';
@@ -706,12 +861,36 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     ? 'focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-amber-400'
     : 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400';
 
+  const totalActiveSec =
+    hasRealTimeMedia && realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
+  const elapsedActiveSec =
+    hasRealTimeMedia && realMediaDurationSec > 0 ? realMediaSec : simulatedSec;
+  const remainingRealSec =
+    item.kind === 'image'
+      ? null
+      : Math.max(0, totalActiveSec - elapsedActiveSec) / Math.max(0.5, smartPlaybackRate);
+
+  const endTimePreview =
+    remainingRealSec !== null
+      ? (() => {
+          const endAt = new Date(Date.now() + remainingRealSec * 1000);
+          return `${String(endAt.getHours()).padStart(2, '0')}:${String(
+            endAt.getMinutes()
+          ).padStart(2, '0')}`;
+        })()
+      : null;
+
+  const progressPct = Math.min(
+    100,
+    Math.round((elapsedActiveSec / Math.max(1, totalActiveSec)) * 100)
+  );
+
   return (
     <div
       className="fixed inset-0 z-[100] bg-black text-white flex flex-col overflow-hidden select-none"
       role="dialog"
       aria-modal="true"
-      aria-label={`Player für ${item.title}`}
+      aria-label={`Enten Player für ${item.title}`}
       onMouseMove={() => {
         if (!isTouchDevice) wakeControls();
       }}
@@ -721,15 +900,114 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         className="relative flex-1 w-full h-full bg-black flex items-center justify-center overflow-hidden"
         onClick={handleStageTap}
       >
-        <img
-          ref={mediaImgRef}
-          src={activeFrameUrl}
-          alt={item.title}
-          referrerPolicy="no-referrer"
-          className={`w-full h-full object-contain transition-opacity duration-300 ${
-            isPlaying ? 'opacity-100' : 'opacity-80'
-          }`}
-        />
+        {isUploadedVideo && item.mediaUrl ? (
+          <video
+            ref={videoElRef}
+            src={item.mediaUrl}
+            poster={activeFrameUrl}
+            playsInline
+            onLoadedMetadata={(e) => {
+              const dur = e.currentTarget.duration;
+              if (Number.isFinite(dur) && dur > 0) {
+                setRealMediaDurationSec(Math.round(dur));
+              }
+              e.currentTarget.playbackRate = smartPlaybackRate;
+              e.currentTarget.muted = smartMuted;
+              e.currentTarget.volume = Math.max(0, Math.min(1, smartVolume / 100));
+            }}
+            onTimeUpdate={(e) => {
+              const t = e.currentTarget.currentTime;
+              if (Number.isFinite(t)) {
+                setRealMediaSec(Math.floor(t));
+                setCurrentMin(Math.floor(t / 60));
+              }
+            }}
+            onEnded={() => {
+              setIsPlaying(false);
+              void handleSaveProgress(item.totalDurationMinutes, item.kind === 'series');
+              if (autoPlayNext && queue.length > 0) {
+                onPlayNext();
+              } else {
+                onPlaybackEnded();
+              }
+            }}
+            onError={() => setRealMediaFallback(true)}
+            className="w-full h-full object-contain"
+          />
+        ) : (
+          <img
+            ref={mediaImgRef}
+            src={activeFrameUrl}
+            alt={item.title}
+            referrerPolicy="no-referrer"
+            className={`w-full h-full object-contain transition-opacity duration-300 ${
+              isPlaying ? 'opacity-100' : 'opacity-80'
+            }`}
+          />
+        )}
+
+        {isUploadedAudio && item.mediaUrl && (
+          <>
+            <audio
+              ref={audioElRef}
+              src={item.mediaUrl}
+              onLoadedMetadata={(e) => {
+                const dur = e.currentTarget.duration;
+                if (Number.isFinite(dur) && dur > 0) {
+                  setRealMediaDurationSec(Math.round(dur));
+                }
+                e.currentTarget.playbackRate = smartPlaybackRate;
+                e.currentTarget.muted = smartMuted;
+                e.currentTarget.volume = Math.max(0, Math.min(1, smartVolume / 100));
+              }}
+              onTimeUpdate={(e) => {
+                const t = e.currentTarget.currentTime;
+                if (Number.isFinite(t)) {
+                  setRealMediaSec(Math.floor(t));
+                  setCurrentMin(Math.floor(t / 60));
+                }
+              }}
+              onEnded={() => {
+                setIsPlaying(false);
+                if (autoPlayNext && queue.length > 0) {
+                  onPlayNext();
+                } else {
+                  onPlaybackEnded();
+                }
+              }}
+              onError={() => setRealMediaFallback(true)}
+            />
+            <div className="absolute bottom-32 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl bg-black/80 border border-amber-400/40 text-xs text-amber-200 flex items-center gap-2 pointer-events-none">
+              <Music className="w-4 h-4 text-amber-400" />
+              <span>Direkte NAS-Audiowiedergabe · {item.fileFormat || 'Audio'}</span>
+            </div>
+          </>
+        )}
+
+        {isUploadedOtherFile && item.mediaUrl && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute inset-x-4 max-w-md mx-auto p-6 rounded-2xl bg-[#121722]/95 border border-slate-700/90 shadow-2xl text-center space-y-4 z-10"
+          >
+            <div className="w-12 h-12 rounded-2xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center mx-auto">
+              <FileText className="w-6 h-6" />
+            </div>
+            <div className="space-y-1">
+              <h4 className="font-display text-base font-semibold text-white">{item.title}</h4>
+              <p className="text-xs text-slate-400 font-mono truncate">
+                {item.nasPath} {item.fileSize ? `· ${item.fileSize}` : ''}
+              </p>
+            </div>
+            <a
+              href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
+              download
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
+            >
+              <Download className="w-4 h-4" />
+              <span>Datei vom NAS herunterladen / öffnen</span>
+            </a>
+          </div>
+        )}
 
         {/* Kurzer Kamera-Blitz beim lokalen Screenshot */}
         <div
@@ -785,6 +1063,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2 text-slate-300 text-xs mb-0.5">
                 <DeviceIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="font-semibold text-amber-300 shrink-0">Enten Player</span>
+                <span aria-hidden="true">·</span>
                 <span className="truncate">{DEVICE_LABELS[deviceMode]}</span>
                 {item.currentEpisode && (
                   <>
@@ -812,6 +1092,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              <LiveClockBadge
+                variant="player"
+                sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
+                remainingSeconds={remainingRealSec}
+              />
+
               <button
                 type="button"
                 disabled={screenshotBusy}
@@ -878,8 +1164,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             </div>
           </div>
 
-          {/* Lokale Screenshot-Rückmeldung oder Chromecast-Hinweis nur im HUD */}
-          {(screenshotNotice || screenshotError || isCastConnected) && (
+          {/* Lokale Screenshot-Rückmeldung, Chromecast- oder Smart-Home-Hinweis nur im HUD */}
+          {(screenshotNotice ||
+            screenshotError ||
+            isCastConnected ||
+            smartPlaybackRate !== 1 ||
+            smartMuted ||
+            smartVolume !== 70) && (
             <div className="mt-2.5 flex flex-wrap items-center gap-2">
               {screenshotNotice && (
                 <div
@@ -907,6 +1198,27 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   </span>
                 </div>
               )}
+              {smartPlaybackRate !== 1 && (
+                <div className="px-3 py-1.5 rounded-lg bg-black/80 border border-slate-700/90 text-xs text-slate-200 flex items-center gap-1.5 font-mono tabular-nums">
+                  <Gauge className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Tempo {Number.isInteger(smartPlaybackRate) ? `${smartPlaybackRate}.0` : smartPlaybackRate}x</span>
+                </div>
+              )}
+              {(smartMuted || smartVolume !== 70) && (
+                <div className="px-3 py-1.5 rounded-lg bg-black/80 border border-slate-700/90 text-xs text-slate-200 flex items-center gap-1.5 font-mono tabular-nums">
+                  {smartMuted ? (
+                    <>
+                      <VolumeX className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                      <span>Stumm</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span>Lautstärke {smartVolume}%</span>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -928,30 +1240,85 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         >
           {/* Scrubber / Fortschritt */}
           <div className="space-y-1.5">
-            <input
-              type="range"
-              min={0}
-              max={item.totalDurationMinutes}
-              value={currentMin}
-              onChange={(e) => {
-                setCurrentMin(Number(e.target.value));
-                wakeControls();
-              }}
-              onMouseUp={() => void handleSaveProgress(currentMin)}
-              onTouchEnd={() => void handleSaveProgress(currentMin)}
-              className={`w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
-              aria-label="Wiedergabeposition"
-            />
-            <div
-              className={`flex items-center justify-between font-mono tabular-nums text-slate-300 ${
-                isTv ? 'text-sm' : 'text-xs'
-              }`}
-            >
-              <span>
-                {currentMin} Min. / {item.totalDurationMinutes} Min. ({progressPct}%)
-              </span>
-              {syncing && <span className="text-amber-300">Synchronisiere…</span>}
-            </div>
+            {hasRealTimeMedia && realMediaDurationSec > 0 ? (
+              <>
+                <input
+                  type="range"
+                  min={0}
+                  max={realMediaDurationSec}
+                  value={Math.min(realMediaSec, realMediaDurationSec)}
+                  onChange={(e) => {
+                    const nextSec = Number(e.target.value);
+                    setRealMediaSec(nextSec);
+                    setCurrentMin(Math.floor(nextSec / 60));
+                    const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
+                    if (mediaEl) mediaEl.currentTime = nextSec;
+                    wakeControls();
+                  }}
+                  onMouseUp={() => void handleSaveProgress(Math.floor(realMediaSec / 60))}
+                  onTouchEnd={() => void handleSaveProgress(Math.floor(realMediaSec / 60))}
+                  className={`w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
+                  aria-label="Wiedergabeposition"
+                />
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-slate-300 ${
+                    isTv ? 'text-sm' : 'text-xs'
+                  }`}
+                >
+                  <span>
+                    {formatDurationClock(realMediaSec)} /{' '}
+                    {formatDurationClock(realMediaDurationSec)} (
+                    {Math.min(100, Math.round((realMediaSec / Math.max(1, realMediaDurationSec)) * 100))}
+                    %)
+                  </span>
+                  <div className="flex items-center gap-3">
+                    {endTimePreview && (
+                      <span className="text-amber-300 font-semibold">
+                        Läuft bis {endTimePreview} Uhr
+                      </span>
+                    )}
+                    {syncing && <span className="text-amber-300">Synchronisiere…</span>}
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <input
+                  type="range"
+                  min={0}
+                  max={totalSimulatedSec}
+                  value={Math.min(simulatedSec, totalSimulatedSec)}
+                  onChange={(e) => {
+                    const nextSec = Number(e.target.value);
+                    setSimulatedSec(nextSec);
+                    setCurrentMin(Math.floor(nextSec / 60));
+                    wakeControls();
+                  }}
+                  onMouseUp={() => void handleSaveProgress(Math.floor(simulatedSec / 60))}
+                  onTouchEnd={() => void handleSaveProgress(Math.floor(simulatedSec / 60))}
+                  className={`w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
+                  aria-label="Wiedergabeposition"
+                />
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-slate-300 ${
+                    isTv ? 'text-sm' : 'text-xs'
+                  }`}
+                >
+                  <span>
+                    {formatDurationClock(simulatedSec)} / {formatDurationClock(totalSimulatedSec)} (
+                    {progressPct}%)
+                  </span>
+                  <div className="flex items-center gap-3">
+                    {endTimePreview && (
+                      <span className="text-amber-300 font-semibold">
+                        Läuft bis {endTimePreview} Uhr
+                      </span>
+                    )}
+                    {syncing && <span className="text-amber-300">Synchronisiere…</span>}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Steuerungsbuttons nach Geräteklasse */}
@@ -986,25 +1353,25 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   <button
                     type="button"
                     disabled={syncing}
-                    onClick={() => void handleSaveProgress(Math.max(0, currentMin - 5))}
-                    aria-label="5 Minuten zurück"
+                    onClick={() => handleSeekRelative(-seekBackwardSec)}
+                    aria-label={`${formatSeekAria(seekBackwardSec)} zurück`}
+                    title={`${formatSeekAria(seekBackwardSec)} zurückspulen`}
                     className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
                   >
                     <SkipBack className="w-4 h-4" />
-                    <span>-5m</span>
+                    <span>-{formatSeekBadge(seekBackwardSec)}</span>
                   </button>
 
                   <button
                     type="button"
                     disabled={syncing}
-                    onClick={() =>
-                      void handleSaveProgress(Math.min(item.totalDurationMinutes, currentMin + 15))
-                    }
-                    aria-label="15 Minuten vorspulen"
+                    onClick={() => handleSeekRelative(seekForwardSec)}
+                    aria-label={`${formatSeekAria(seekForwardSec)} vorspulen`}
+                    title={`${formatSeekAria(seekForwardSec)} vorspulen`}
                     className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
                   >
                     <SkipForward className="w-4 h-4" />
-                    <span>+15m</span>
+                    <span>+{formatSeekBadge(seekForwardSec)}</span>
                   </button>
                 </>
               )}
