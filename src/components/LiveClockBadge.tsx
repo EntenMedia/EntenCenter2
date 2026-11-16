@@ -8,7 +8,7 @@ interface LiveClockBadgeProps {
   className?: string;
 }
 
-export const LiveClockBadge: React.FC<LiveClockBadgeProps> = ({
+export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
   variant = 'header',
   sizeMode = 'default',
   remainingSeconds = null,
@@ -17,11 +17,39 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = ({
   const [now, setNow] = useState<Date>(() => new Date());
 
   useEffect(() => {
-    const intervalId = window.setInterval(() => {
+    const tickMs = variant === 'player' && sizeMode === 'mobile' ? 15000 : 1000;
+    let intervalId: number | null = null;
+
+    const startClock = () => {
+      if (intervalId !== null || document.visibilityState === 'hidden') return;
       setNow(new Date());
-    }, 1000);
-    return () => window.clearInterval(intervalId);
-  }, []);
+      intervalId = window.setInterval(() => {
+        setNow(new Date());
+      }, tickMs);
+    };
+
+    const stopClock = () => {
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        stopClock();
+      } else {
+        startClock();
+      }
+    };
+
+    startClock();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      stopClock();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [variant, sizeMode]);
 
   const hours = String(now.getHours()).padStart(2, '0');
   const minutes = String(now.getMinutes()).padStart(2, '0');
@@ -109,4 +137,4 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = ({
       <span className="hidden md:inline text-slate-400">Uhr</span>
     </time>
   );
-};
+});

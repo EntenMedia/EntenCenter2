@@ -657,6 +657,8 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                         src={rel.coverUrl}
                         alt={rel.seriesTitle}
                         referrerPolicy="no-referrer"
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                       />
                     ) : (
@@ -924,6 +926,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                     src={selectedRelease.coverUrl}
                     alt={selectedRelease.seriesTitle}
                     referrerPolicy="no-referrer"
+                    decoding="async"
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -1257,6 +1260,8 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                         src={cand.coverUrl}
                         alt={cand.title}
                         referrerPolicy="no-referrer"
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover"
                       />
                     ) : (

@@ -557,6 +557,8 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                     src={poster}
                     alt={`Filmplakat von ${rel.title}`}
                     referrerPolicy="no-referrer"
+                    loading="lazy"
+                    decoding="async"
                     onError={(e) => {
                       const fallback = getFallbackCover(rel);
                       if (e.currentTarget.src !== fallback) {
@@ -736,6 +738,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                   src={selectedFilm.posterUrl || getFallbackCover(selectedFilm)}
                   alt={`Poster von ${selectedFilm.title}`}
                   referrerPolicy="no-referrer"
+                  decoding="async"
                   onError={(e) => {
                     const fallback = getFallbackCover(selectedFilm);
                     if (e.currentTarget.src !== fallback) {

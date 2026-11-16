@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Film,
   CalendarDays,
@@ -67,30 +67,52 @@ import {
 } from './types/marcente';
 import { LoginScreen } from './components/LoginScreen';
 import { MediaLibraryView } from './components/MediaLibraryView';
-import {
-  SeriesCalendarView,
-  ManualSeriesInput,
-} from './components/SeriesCalendarView';
-import { FilmStartsView } from './components/FilmStartsView';
-import { StatisticsView } from './components/StatisticsView';
-import { CodeStudioView } from './components/CodeStudioView';
-import { GeminiAssistantView } from './components/GeminiAssistantView';
-import { MediaPlayerModal } from './components/MediaPlayerModal';
-import { ProfileView } from './components/ProfileView';
-import { AdminView } from './components/AdminView';
-import { NotificationsView } from './components/NotificationsView';
-import { SystemUpdateView } from './components/SystemUpdateView';
+import type { ManualSeriesInput } from './components/SeriesCalendarView';
 import { LiveClockBadge } from './components/LiveClockBadge';
-import {
-  clearInMemoryDriveToken,
-  getInMemoryDriveToken,
-  GoogleDriveAuthExpiredError,
-  uploadEncryptedCloudVaultFile,
-} from './lib/googleDriveBackup';
 import type {
   EncryptedCloudVaultEnvelope,
   UserDataStorageConfig,
 } from './types/marcente';
+
+const SeriesCalendarView = lazy(() =>
+  import('./components/SeriesCalendarView').then((m) => ({ default: m.SeriesCalendarView }))
+);
+const FilmStartsView = lazy(() =>
+  import('./components/FilmStartsView').then((m) => ({ default: m.FilmStartsView }))
+);
+const StatisticsView = lazy(() =>
+  import('./components/StatisticsView').then((m) => ({ default: m.StatisticsView }))
+);
+const CodeStudioView = lazy(() =>
+  import('./components/CodeStudioView').then((m) => ({ default: m.CodeStudioView }))
+);
+const GeminiAssistantView = lazy(() =>
+  import('./components/GeminiAssistantView').then((m) => ({ default: m.GeminiAssistantView }))
+);
+const MediaPlayerModal = lazy(() =>
+  import('./components/MediaPlayerModal').then((m) => ({ default: m.MediaPlayerModal }))
+);
+const ProfileView = lazy(() =>
+  import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const AdminView = lazy(() =>
+  import('./components/AdminView').then((m) => ({ default: m.AdminView }))
+);
+const NotificationsView = lazy(() =>
+  import('./components/NotificationsView').then((m) => ({ default: m.NotificationsView }))
+);
+const SystemUpdateView = lazy(() =>
+  import('./components/SystemUpdateView').then((m) => ({ default: m.SystemUpdateView }))
+);
+
+const ViewLoadingFallback: React.FC = () => (
+  <div className="flex items-center justify-center py-20 text-xs text-slate-400">
+    <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl bg-[#121722] border border-slate-800">
+      <RefreshCw className="w-4 h-4 text-amber-400 animate-spin" />
+      <span>Ansicht wird geladen…</span>
+    </div>
+  </div>
+);
 
 type SectionId =
   | 'library'
@@ -760,12 +782,14 @@ export default function App() {
 
     const startPollingFallback = () => {
       if (disposed || pollingTimer !== null) return;
-      void pollNasStatusOnce(token);
+      if (document.visibilityState !== 'hidden') {
+        void pollNasStatusOnce(token);
+      }
       pollingTimer = window.setInterval(() => {
-        if (!disposed) {
+        if (!disposed && document.visibilityState !== 'hidden') {
           void pollNasStatusOnce(token);
         }
-      }, 8000);
+      }, 20000);
     };
 
     const connectWebSocket = () => {
@@ -798,14 +822,17 @@ export default function App() {
         setNasConnStatus('connected');
 
         const sendPing = () => {
-          if (socket.readyState === WebSocket.OPEN) {
+          if (
+            document.visibilityState !== 'hidden' &&
+            socket.readyState === WebSocket.OPEN
+          ) {
             socket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
           }
         };
 
         sendPing();
         if (pingTimer !== null) window.clearInterval(pingTimer);
-        pingTimer = window.setInterval(sendPing, 10000);
+        pingTimer = window.setInterval(sendPing, 25000);
       };
 
       socket.onmessage = (event) => {
@@ -861,20 +888,27 @@ export default function App() {
           }
 
           if (msg.type === 'nas:cloud_vault_updated' && user?.role === 'admin') {
-            const driveToken = getInMemoryDriveToken();
-            if (driveToken) {
-              void fetch('/api/nas/admin/user-storage/cloud-envelope', {
-                method: 'POST',
-                headers: { Authorization: `Bearer ${token}` },
-              })
-                .then((r) => (r.ok ? r.json() : null))
-                .then(
-                  async (
-                    data: {
-                      config?: UserDataStorageConfig;
-                      envelope?: EncryptedCloudVaultEnvelope;
-                    } | null
-                  ) => {
+            void import('./lib/googleDriveBackup')
+              .then(
+                async ({
+                  clearInMemoryDriveToken,
+                  getInMemoryDriveToken,
+                  GoogleDriveAuthExpiredError,
+                  uploadEncryptedCloudVaultFile,
+                }) => {
+                  const driveToken = getInMemoryDriveToken();
+                  if (!driveToken) return;
+                  try {
+                    const r = await fetch('/api/nas/admin/user-storage/cloud-envelope', {
+                      method: 'POST',
+                      headers: { Authorization: `Bearer ${token}` },
+                    });
+                    const data = r.ok
+                      ? ((await r.json()) as {
+                          config?: UserDataStorageConfig;
+                          envelope?: EncryptedCloudVaultEnvelope;
+                        })
+                      : null;
                     if (
                       data?.config?.mode === 'cloud' &&
                       data.config.cloudProvider === 'google_drive' &&
@@ -898,14 +932,14 @@ export default function App() {
                         }),
                       });
                     }
+                  } catch (err) {
+                    if (err instanceof GoogleDriveAuthExpiredError) {
+                      clearInMemoryDriveToken();
+                    }
                   }
-                )
-                .catch((err) => {
-                  if (err instanceof GoogleDriveAuthExpiredError) {
-                    clearInMemoryDriveToken();
-                  }
-                });
-            }
+                }
+              )
+              .catch(() => {});
           }
         } catch {
           // Ungültige Nachricht ignorieren
@@ -925,9 +959,13 @@ export default function App() {
         setNasConnStatus('reconnecting');
         startPollingFallback();
 
-        const delayMs = Math.min(15000, 3000 * Math.pow(2, retryAttempt));
+        const delayMs = Math.min(30000, 3000 * Math.pow(2, retryAttempt));
         retryAttempt += 1;
-        reconnectTimer = window.setTimeout(connectWebSocket, delayMs);
+        reconnectTimer = window.setTimeout(() => {
+          if (!disposed && document.visibilityState !== 'hidden') {
+            connectWebSocket();
+          }
+        }, delayMs);
       };
 
       socket.onerror = () => {
@@ -935,10 +973,28 @@ export default function App() {
       };
     };
 
+    const handleVisibilityChange = () => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      const activeSocket = wsRef.current;
+      if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+        activeSocket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
+      } else {
+        if (pollingTimer !== null) {
+          void pollNasStatusOnce(token);
+        }
+        if (!activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
+          retryAttempt = 0;
+          connectWebSocket();
+        }
+      }
+    };
+
     connectWebSocket();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       clearTimers();
       if (wsRef.current) {
         wsRef.current.close();
@@ -1791,6 +1847,7 @@ export default function App() {
             src={MARCENTE_ASSETS.duckMascot}
             alt="EntenCenter Gummi-Ente"
             referrerPolicy="no-referrer"
+            decoding="async"
             className="w-9 h-9 rounded-lg object-cover border border-slate-700 shrink-0"
           />
           <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
@@ -1816,6 +1873,8 @@ export default function App() {
                   src={user.avatarUrl}
                   alt={user.displayName}
                   referrerPolicy="no-referrer"
+                  loading="lazy"
+                  decoding="async"
                   className="w-8 h-8 rounded-full object-cover border border-slate-700 shrink-0"
                 />
               ) : (
@@ -1861,6 +1920,7 @@ export default function App() {
                   src={MARCENTE_ASSETS.duckMascot}
                   alt="EntenCenter Gummi-Ente"
                   referrerPolicy="no-referrer"
+                  decoding="async"
                   className="w-8 h-8 rounded-lg object-cover"
                 />
                 <span className="font-display text-lg font-bold text-white">EntenCenter</span>
@@ -1891,6 +1951,8 @@ export default function App() {
                     src={user.avatarUrl}
                     alt={user.displayName}
                     referrerPolicy="no-referrer"
+                    loading="lazy"
+                    decoding="async"
                     className="w-8 h-8 rounded-full object-cover border border-slate-700 shrink-0"
                   />
                 ) : (
@@ -2286,185 +2348,189 @@ export default function App() {
             />
           )}
 
-          {section === 'calendar' && (
-            <SeriesCalendarView
-              releases={calendarReleases}
-              userFskLimit={user.fskLimit ?? 18}
-              notificationMode={preferences.calendarNotificationMode ?? 'favorites_all'}
-              onUpdateNotificationMode={handleUpdateCalendarNotificationMode}
-              onToggleFavorite={handleToggleFavorite}
-              onSimulateReleaseNow={handleSimulateReleaseNow}
-              onSearchSeriesOnline={handleSearchSeriesOnline}
-              onAddManualSeries={handleAddManualSeries}
-              onDeleteManualSeries={handleDeleteManualSeries}
-              onPlayNasMediaId={(mediaId) => {
-                const match = libraryItems.find((item) => item.id === mediaId);
-                if (match) handlePlayItem(match);
-              }}
-            />
-          )}
+          <Suspense fallback={<ViewLoadingFallback />}>
+            {section === 'calendar' && (
+              <SeriesCalendarView
+                releases={calendarReleases}
+                userFskLimit={user.fskLimit ?? 18}
+                notificationMode={preferences.calendarNotificationMode ?? 'favorites_all'}
+                onUpdateNotificationMode={handleUpdateCalendarNotificationMode}
+                onToggleFavorite={handleToggleFavorite}
+                onSimulateReleaseNow={handleSimulateReleaseNow}
+                onSearchSeriesOnline={handleSearchSeriesOnline}
+                onAddManualSeries={handleAddManualSeries}
+                onDeleteManualSeries={handleDeleteManualSeries}
+                onPlayNasMediaId={(mediaId) => {
+                  const match = libraryItems.find((item) => item.id === mediaId);
+                  if (match) handlePlayItem(match);
+                }}
+              />
+            )}
 
-          {section === 'filmstarts' && (
-            <FilmStartsView
-              releases={filmStarts}
-              sources={filmStartSources}
-              lastFetchedAt={filmStartsLastFetchedAt}
-              fetchMethod={filmStartsFetchMethod}
-              fetchWarning={filmStartsWarning}
-              loading={filmStartsLoading}
-              refreshing={filmStartsRefreshing}
-              userFskLimit={user.fskLimit ?? 18}
-              notificationMode={preferences.filmNotificationMode ?? 'favorites'}
-              onUpdateNotificationMode={handleUpdateFilmNotificationMode}
-              onRefreshFromInternet={handleRefreshFilmStarts}
-              onToggleFavorite={handleToggleFilmFavorite}
-              onSimulateReleaseNow={handleSimulateFilmReleaseNow}
-              onPlayNasMediaId={(mediaId) => {
-                const match = libraryItems.find((item) => item.id === mediaId);
-                if (match) handlePlayItem(match);
-              }}
-            />
-          )}
+            {section === 'filmstarts' && (
+              <FilmStartsView
+                releases={filmStarts}
+                sources={filmStartSources}
+                lastFetchedAt={filmStartsLastFetchedAt}
+                fetchMethod={filmStartsFetchMethod}
+                fetchWarning={filmStartsWarning}
+                loading={filmStartsLoading}
+                refreshing={filmStartsRefreshing}
+                userFskLimit={user.fskLimit ?? 18}
+                notificationMode={preferences.filmNotificationMode ?? 'favorites'}
+                onUpdateNotificationMode={handleUpdateFilmNotificationMode}
+                onRefreshFromInternet={handleRefreshFilmStarts}
+                onToggleFavorite={handleToggleFilmFavorite}
+                onSimulateReleaseNow={handleSimulateFilmReleaseNow}
+                onPlayNasMediaId={(mediaId) => {
+                  const match = libraryItems.find((item) => item.id === mediaId);
+                  if (match) handlePlayItem(match);
+                }}
+              />
+            )}
 
-          {section === 'statistics' && (
-            <StatisticsView
-              stats={statistics}
-              loading={loadingData}
-              recommendations={recommendations}
-              recommendationsLoading={recommendationsLoading}
-              onRefreshRecommendations={handleRefreshRecommendations}
-              onPlayMediaId={(mediaId) => {
-                const match = libraryItems.find((item) => item.id === mediaId);
-                if (match) setActivePlayerItem(match);
-              }}
-            />
-          )}
+            {section === 'statistics' && (
+              <StatisticsView
+                stats={statistics}
+                loading={loadingData}
+                recommendations={recommendations}
+                recommendationsLoading={recommendationsLoading}
+                onRefreshRecommendations={handleRefreshRecommendations}
+                onPlayMediaId={(mediaId) => {
+                  const match = libraryItems.find((item) => item.id === mediaId);
+                  if (match) setActivePlayerItem(match);
+                }}
+              />
+            )}
 
-          {section === 'notifications' && (
-            <NotificationsView
-              notifications={notifications}
-              onMarkRead={handleMarkNotificationsRead}
-              onDeleteSingle={handleDeleteNotification}
-              onDeleteBatch={handleDeleteNotificationsBatch}
-              onDeleteAll={handleDeleteAllNotifications}
-            />
-          )}
+            {section === 'notifications' && (
+              <NotificationsView
+                notifications={notifications}
+                onMarkRead={handleMarkNotificationsRead}
+                onDeleteSingle={handleDeleteNotification}
+                onDeleteBatch={handleDeleteNotificationsBatch}
+                onDeleteAll={handleDeleteAllNotifications}
+              />
+            )}
 
-          {section === 'code' && <CodeStudioView />}
+            {section === 'code' && <CodeStudioView />}
 
-          {section === 'chat' && (
-            <GeminiAssistantView
-              key="chat"
-              initialTab="chat"
-              assistantAvatarUrl={assistantAvatarUrl}
-            />
-          )}
+            {section === 'chat' && (
+              <GeminiAssistantView
+                key="chat"
+                initialTab="chat"
+                assistantAvatarUrl={assistantAvatarUrl}
+              />
+            )}
 
-          {section === 'vision' && (
-            <GeminiAssistantView
-              key="vision"
-              initialTab="vision"
-              assistantAvatarUrl={assistantAvatarUrl}
-            />
-          )}
+            {section === 'vision' && (
+              <GeminiAssistantView
+                key="vision"
+                initialTab="vision"
+                assistantAvatarUrl={assistantAvatarUrl}
+              />
+            )}
 
-          {section === 'profile' && (
-            <ProfileView
-              user={user}
-              token={token}
-              preferences={preferences}
-              storage={nasStorage}
-              storageLoading={storageLoading}
-              onRefreshStorage={handleRefreshStorage}
-              syncMode={syncMode}
-              lastScanTs={lastScanTs}
-              scanningNas={scanningNas}
-              onUpdateSyncMode={handleUpdateSyncMode}
-              onRunNasScan={handleRunNasScan}
-              onProfileUpdated={(newToken, updatedUser) => {
-                persistStoredSession(newToken, updatedUser);
-                setToken(newToken);
-                setUser(updatedUser);
-                void loadAllNasData(newToken);
-              }}
-              onPreferencesUpdated={(updatedPrefs) => {
-                persistStoredPreferences(updatedPrefs);
-                setPreferences(updatedPrefs);
-              }}
-              libraryItems={libraryItems}
-              smartHomeState={smartHomeState}
-              onSmartHomeStateChange={(next) => {
-                lastSmartHomeSeqRef.current = next.commandSeq;
-                setSmartHomeState(next);
-              }}
-            />
-          )}
+            {section === 'profile' && (
+              <ProfileView
+                user={user}
+                token={token}
+                preferences={preferences}
+                storage={nasStorage}
+                storageLoading={storageLoading}
+                onRefreshStorage={handleRefreshStorage}
+                syncMode={syncMode}
+                lastScanTs={lastScanTs}
+                scanningNas={scanningNas}
+                onUpdateSyncMode={handleUpdateSyncMode}
+                onRunNasScan={handleRunNasScan}
+                onProfileUpdated={(newToken, updatedUser) => {
+                  persistStoredSession(newToken, updatedUser);
+                  setToken(newToken);
+                  setUser(updatedUser);
+                  void loadAllNasData(newToken);
+                }}
+                onPreferencesUpdated={(updatedPrefs) => {
+                  persistStoredPreferences(updatedPrefs);
+                  setPreferences(updatedPrefs);
+                }}
+                libraryItems={libraryItems}
+                smartHomeState={smartHomeState}
+                onSmartHomeStateChange={(next) => {
+                  lastSmartHomeSeqRef.current = next.commandSeq;
+                  setSmartHomeState(next);
+                }}
+              />
+            )}
 
-          {section === 'admin' && user.role === 'admin' && (
-            <AdminView
-              user={user}
-              token={token}
-              assistantAvatarUrl={assistantAvatarUrl}
-              onAssistantAvatarUpdated={(nextAvatarUrl) => {
-                setAssistantAvatarUrl(nextAvatarUrl);
-              }}
-              onNotificationsBroadcasted={() => {
-                if (!token) return;
-                void fetch('/api/nas/notifications', {
-                  headers: { Authorization: `Bearer ${token}` },
-                })
-                  .then((r) => (r.ok ? r.json() : null))
-                  .then((data: { alerts?: NasNotification[] } | null) => {
-                    if (data && Array.isArray(data.alerts)) {
-                      setNotifications(data.alerts);
-                    }
+            {section === 'admin' && user.role === 'admin' && (
+              <AdminView
+                user={user}
+                token={token}
+                assistantAvatarUrl={assistantAvatarUrl}
+                onAssistantAvatarUpdated={(nextAvatarUrl) => {
+                  setAssistantAvatarUrl(nextAvatarUrl);
+                }}
+                onNotificationsBroadcasted={() => {
+                  if (!token) return;
+                  void fetch('/api/nas/notifications', {
+                    headers: { Authorization: `Bearer ${token}` },
                   })
-                  .catch(() => {});
-              }}
-              onProfileUpdated={(newToken, updatedUser) => {
-                persistStoredSession(newToken, updatedUser);
-                setToken(newToken);
-                setUser(updatedUser);
-                void loadAllNasData(newToken);
-              }}
-              onNasItemsAdded={() => {
-                if (token) void loadAllNasData(token);
-              }}
-              onPlayMediaId={(mediaId) => {
-                const match = libraryItems.find((item) => item.id === mediaId);
-                if (match) handlePlayItem(match);
-              }}
-            />
-          )}
+                    .then((r) => (r.ok ? r.json() : null))
+                    .then((data: { alerts?: NasNotification[] } | null) => {
+                      if (data && Array.isArray(data.alerts)) {
+                        setNotifications(data.alerts);
+                      }
+                    })
+                    .catch(() => {});
+                }}
+                onProfileUpdated={(newToken, updatedUser) => {
+                  persistStoredSession(newToken, updatedUser);
+                  setToken(newToken);
+                  setUser(updatedUser);
+                  void loadAllNasData(newToken);
+                }}
+                onNasItemsAdded={() => {
+                  if (token) void loadAllNasData(token);
+                }}
+                onPlayMediaId={(mediaId) => {
+                  const match = libraryItems.find((item) => item.id === mediaId);
+                  if (match) handlePlayItem(match);
+                }}
+              />
+            )}
 
-          {section === 'about-update' && <SystemUpdateView token={token} />}
+            {section === 'about-update' && <SystemUpdateView token={token} />}
+          </Suspense>
         </main>
       </div>
       </div>
 
       {/* Integrierter Enten Player mit Warteschlange & Smart Home Sync */}
       {activePlayerItem && (
-        <MediaPlayerModal
-          item={activePlayerItem}
-          queue={playbackQueue}
-          libraryItems={libraryItems}
-          smartHomeState={smartHomeState}
-          controlsTimeoutSec={preferences.playerControlsTimeoutSec ?? 3}
-          seekBackwardSec={preferences.playerSeekBackwardSec ?? 30}
-          seekForwardSec={preferences.playerSeekForwardSec ?? 30}
-          onClose={() => {
-            setActivePlayerItem(null);
-            void syncActiveMediaToSmartHome(null, null, 'IDLE');
-          }}
-          onPlaybackEnded={handlePlaybackEnded}
-          onSyncProgress={handleSyncProgress}
-          onPlayNext={handlePlayNextInQueue}
-          onPlayQueueIndex={handlePlayQueueIndex}
-          onAddToQueue={handleAddToQueue}
-          onRemoveFromQueue={handleRemoveFromQueue}
-          onMoveQueueItem={handleMoveQueueItem}
-          onClearQueue={handleClearQueue}
-        />
+        <Suspense fallback={null}>
+          <MediaPlayerModal
+            item={activePlayerItem}
+            queue={playbackQueue}
+            libraryItems={libraryItems}
+            smartHomeState={smartHomeState}
+            controlsTimeoutSec={preferences.playerControlsTimeoutSec ?? 3}
+            seekBackwardSec={preferences.playerSeekBackwardSec ?? 30}
+            seekForwardSec={preferences.playerSeekForwardSec ?? 30}
+            onClose={() => {
+              setActivePlayerItem(null);
+              void syncActiveMediaToSmartHome(null, null, 'IDLE');
+            }}
+            onPlaybackEnded={handlePlaybackEnded}
+            onSyncProgress={handleSyncProgress}
+            onPlayNext={handlePlayNextInQueue}
+            onPlayQueueIndex={handlePlayQueueIndex}
+            onAddToQueue={handleAddToQueue}
+            onRemoveFromQueue={handleRemoveFromQueue}
+            onMoveQueueItem={handleMoveQueueItem}
+            onClearQueue={handleClearQueue}
+          />
+        </Suspense>
       )}
 
       {/* Externer Audio-Player Dialog (wenn in Profil → Audio „Externer Player“ gewählt ist) */}
@@ -2513,6 +2579,8 @@ export default function App() {
                   src={externalAudioItem.coverUrl}
                   alt={externalAudioItem.title}
                   referrerPolicy="no-referrer"
+                  loading="lazy"
+                  decoding="async"
                   className="w-16 h-20 rounded-xl object-cover border border-slate-800 shrink-0"
                 />
                 <div className="min-w-0 space-y-1 text-xs">

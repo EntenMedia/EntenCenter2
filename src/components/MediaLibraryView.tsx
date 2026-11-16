@@ -436,10 +436,36 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
   useEffect(() => {
     if (isSliderPaused || recommendedEntries.length <= 1) return;
-    const timer = window.setInterval(() => {
-      setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
-    }, 5500);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+
+    const startSlider = () => {
+      if (timer !== null || document.visibilityState === 'hidden') return;
+      timer = window.setInterval(() => {
+        setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
+      }, 5500);
+    };
+
+    const stopSlider = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        stopSlider();
+      } else {
+        startSlider();
+      }
+    };
+
+    startSlider();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      stopSlider();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [isSliderPaused, recommendedEntries.length]);
 
   const safeSlideIndex =
@@ -843,6 +869,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               src={item.coverUrl}
               alt={item.title}
               referrerPolicy="no-referrer"
+              loading="lazy"
+              decoding="async"
               className="w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-300"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
@@ -1265,6 +1293,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               src={assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL}
               alt="Frag die Ente"
               referrerPolicy="no-referrer"
+              loading="lazy"
+              decoding="async"
               onError={(e) => {
                 const target = e.currentTarget;
                 if (target.src !== window.location.origin + DEFAULT_ASSISTANT_AVATAR_URL) {
@@ -1624,6 +1654,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                           src={mediaItem.coverUrl}
                           alt={mediaItem.title}
                           referrerPolicy="no-referrer"
+                          loading="lazy"
+                          decoding="async"
                           className="w-full h-full object-cover"
                         />
                       </button>
@@ -1821,6 +1853,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               src={assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL}
               alt="EntenCenter Enten-Assistent"
               referrerPolicy="no-referrer"
+              loading="lazy"
+              decoding="async"
               onError={(e) => {
                 const target = e.currentTarget;
                 if (target.src !== window.location.origin + DEFAULT_ASSISTANT_AVATAR_URL) {
@@ -1886,6 +1920,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             src={currentRecommendedEntry.item.coverUrl}
             alt={currentRecommendedEntry.item.title}
             referrerPolicy="no-referrer"
+            decoding="async"
             className="absolute inset-0 w-full h-full object-cover object-center opacity-55 group-hover:scale-[1.02] transition-all duration-700"
           />
           <div className="absolute inset-0 bg-gradient-to-r from-[#0B0E14] via-[#0B0E14]/90 to-[#0B0E14]/25" />
@@ -1950,6 +1985,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 src={currentRecommendedEntry.item.coverUrl}
                 alt={currentRecommendedEntry.item.title}
                 referrerPolicy="no-referrer"
+                decoding="async"
                 className="w-20 h-28 object-cover"
               />
             </button>
@@ -2204,6 +2240,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             src={rel.coverUrl}
                             alt={rel.seriesTitle}
                             referrerPolicy="no-referrer"
+                            loading="lazy"
+                            decoding="async"
                             className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
                           />
                         )}
@@ -2296,6 +2334,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             src={rel.coverUrl}
                             alt={rel.seriesTitle}
                             referrerPolicy="no-referrer"
+                            loading="lazy"
+                            decoding="async"
                             className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
                           />
                         )}
@@ -2387,6 +2427,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             src={thumbUrl}
                             alt={film.title}
                             referrerPolicy="no-referrer"
+                            loading="lazy"
+                            decoding="async"
                             className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
                           />
                         )}
@@ -2805,6 +2847,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                     src={selectedMedia.coverUrl}
                     alt={selectedMedia.title}
                     referrerPolicy="no-referrer"
+                    decoding="async"
                     className="w-full h-full object-cover"
                   />
                 </div>
@@ -3108,6 +3151,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                   '0'
                                 )}E${String(ep.episode).padStart(2, '0')} ${ep.title}`}
                                 referrerPolicy="no-referrer"
+                                loading="lazy"
+                                decoding="async"
                                 className="w-full h-full object-cover group-hover/still:scale-105 transition-transform duration-300"
                               />
                               <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-transparent flex items-center justify-center">

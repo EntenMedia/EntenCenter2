@@ -123,3 +123,4 @@
 {"ts":"2026-11-15T13:14:24.045Z","event":"NOTIFICATION_DELETED","username":"kevin","payload":{"notificationId":"kevin_FILM_film-the-cycle-die-wiederkehr"}}
 {"ts":"2026-11-15T13:14:24.052Z","event":"FILMSTART_FAVORITE_UPDATED","username":"kevin","payload":{"filmTitle":"The Cycle: Die Wiederkehr","action":"unpin"}}
 {"ts":"2026-11-15T13:14:24.238Z","event":"FILMSTARTS_INTERNET_REFRESHED","username":"kevin","payload":{"at":"2026-11-15T13:14:24.238Z"}}
+{"ts":"2026-11-16T10:32:47.532Z","event":"USER_LOGIN","username":"kevin","payload":{"zeroLocalFootprint":true}}

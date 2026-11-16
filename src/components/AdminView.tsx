@@ -2041,6 +2041,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     <img
                       src={assistantAvatarState.avatarUrl}
                       alt="Aktiver Enten-Assistent Avatar"
+                      loading="lazy"
+                      decoding="async"
                       className="w-full h-full object-cover"
                       onError={(e) => {
                         e.currentTarget.src = DEFAULT_ASSISTANT_AVATAR_URL;
@@ -2064,6 +2066,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     <img
                       src={assistantAvatarState.defaultAvatarUrl}
                       alt="Standard-Avatar Vorschau"
+                      loading="lazy"
+                      decoding="async"
                       className="w-9 h-9 rounded-full object-cover border border-slate-700 shrink-0"
                     />
                     <div className="min-w-0">
@@ -2382,6 +2386,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                             src={p.avatarUrl}
                             alt={p.displayName}
                             referrerPolicy="no-referrer"
+                            loading="lazy"
+                            decoding="async"
                             className="w-9 h-9 rounded-full object-cover border border-slate-700 shrink-0"
                           />
                         ) : (
@@ -2956,6 +2962,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                                     src={googleUser.photoURL}
                                     alt={googleUser.displayName || 'Google Cloud'}
                                     referrerPolicy="no-referrer"
+                                    loading="lazy"
+                                    decoding="async"
                                     className="w-9 h-9 rounded-full object-cover border border-slate-700 shrink-0"
                                   />
                                 ) : (

@@ -1,15 +1,1 @@
-{
-  "alerts": [],
-  "dismissedIds": {
-    "elena": [
-      "duck_nas_1794732249355_b826db_elena"
-    ],
-    "kevin": [
-      "duck_nas_1794732249355_b826db_kevin",
-      "kevin_Elbphilharmonie: Hinter den Kulissen_S1E1",
-      "kevin_Babylon Spree_S2E4",
-      "kevin_Schattenwald_S4E1",
-      "kevin_FILM_film-the-cycle-die-wiederkehr"
-    ]
-  }
-}
+{"alerts":[],"dismissedIds":{"elena":["duck_nas_1794732249355_b826db_elena"],"kevin":["duck_nas_1794732249355_b826db_kevin","kevin_Elbphilharmonie: Hinter den Kulissen_S1E1","kevin_Babylon Spree_S2E4","kevin_Schattenwald_S4E1","kevin_FILM_film-the-cycle-die-wiederkehr"]}}

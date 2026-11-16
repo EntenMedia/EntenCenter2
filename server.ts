@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import express, { type Request, type Response, type NextFunction } from 'express';
@@ -641,21 +642,76 @@ function toPublicNasConnection(record: StoredNasConnection) {
   };
 }
 
+let nasDataDirReady = false;
+function ensureNasDataDir(): void {
+  if (nasDataDirReady) return;
+  fs.mkdirSync(NAS_DATA_DIR, { recursive: true });
+  nasDataDirReady = true;
+}
+
+const COMPACT_JSON_FILES = new Set([
+  'catalog.json',
+  'film_starts.json',
+  'history.json',
+  'behavior.json',
+  'notifications.json',
+  'calendar.json',
+]);
+
+const jsonFileCache = new Map<string, { mtimeMs: number; size: number; data: unknown }>();
+
 function readJsonFile<T>(filename: string, fallback: T): T {
   const filePath = path.join(NAS_DATA_DIR, filename);
-  if (!fs.existsSync(filePath)) {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
     writeJsonAtomic(filename, fallback);
-    return fallback;
+    return structuredClone(fallback);
   }
-  return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
+
+  const cached = jsonFileCache.get(filename);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return structuredClone(cached.data) as T;
+  }
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
+    jsonFileCache.set(filename, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      data: parsed,
+    });
+    return structuredClone(parsed);
+  } catch (err) {
+    console.warn(`Warnung: Konnte ${filename} nicht parsen, verwende Fallback:`, err);
+    return structuredClone(fallback);
+  }
 }
 
 function writeJsonAtomic(filename: string, data: unknown): void {
-  fs.mkdirSync(NAS_DATA_DIR, { recursive: true });
+  ensureNasDataDir();
   const target = path.join(NAS_DATA_DIR, filename);
-  const tmp = path.join(NAS_DATA_DIR, `.tmp-${filename}-${Date.now()}`);
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+  const tmp = path.join(
+    NAS_DATA_DIR,
+    `.tmp-${filename}-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`
+  );
+  const serialized = COMPACT_JSON_FILES.has(filename)
+    ? JSON.stringify(data)
+    : JSON.stringify(data, null, 2);
+  fs.writeFileSync(tmp, serialized, 'utf-8');
   fs.renameSync(tmp, target);
+
+  try {
+    const stat = fs.statSync(target);
+    jsonFileCache.set(filename, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      data: structuredClone(data),
+    });
+  } catch {
+    jsonFileCache.delete(filename);
+  }
 
   if (cloudAutoSyncReady && !isUpdatingCloudVault && USER_DATA_FILES.has(filename)) {
     scheduleAutoCloudVaultEncryption(filename);
@@ -663,7 +719,7 @@ function writeJsonAtomic(filename: string, data: unknown): void {
 }
 
 function appendWal(event: string, username: string, payload: unknown): void {
-  fs.mkdirSync(NAS_DATA_DIR, { recursive: true });
+  ensureNasDataDir();
   const walPath = path.join(NAS_DATA_DIR, 'nas_wal.jsonl');
   const line = JSON.stringify({
     ts: new Date().toISOString(),
@@ -2508,6 +2564,36 @@ function extractGeminiError(err: unknown): { status: number; message: string } {
 // --- Express App ---
 
 const app = express();
+app.disable('x-powered-by');
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (!acceptEncoding.includes('gzip') || req.method === 'HEAD') {
+    return next();
+  }
+  const originalJson = res.json.bind(res);
+  res.json = ((body?: unknown) => {
+    if (res.headersSent || res.getHeader('Content-Encoding')) {
+      return originalJson(body);
+    }
+    const serialized = JSON.stringify(body ?? null);
+    if (!serialized || Buffer.byteLength(serialized, 'utf-8') < 1024) {
+      return originalJson(body);
+    }
+    try {
+      const compressed = zlib.gzipSync(serialized, { level: zlib.constants.Z_BEST_SPEED });
+      if (!res.getHeader('Content-Type')) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.setHeader('Content-Length', compressed.length);
+      return res.send(compressed);
+    } catch {
+      return originalJson(body);
+    }
+  }) as Response['json'];
+  next();
+});
 const jsonParser = express.json({ limit: '15mb' });
 app.use((req, res, next) => {
   if (
@@ -10788,6 +10874,18 @@ app.post(
 );
 
 async function startServer() {
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    console.error('Unbehandelter Express-Fehler:', err);
+    if (req.path.startsWith('/api/')) {
+      res.status(500).json({ error: 'Interner Serverfehler bei der Verarbeitung.' });
+      return;
+    }
+    res.status(500).send('Interner Serverfehler');
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -10797,7 +10895,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { maxAge: '7d', etag: true }));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
@@ -10805,6 +10903,24 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
+
+  // Gemeinsamer Heartbeat-Timer für alle aktiven Clients (O(1) statt N Timer)
+  const sharedHeartbeatTimer = setInterval(() => {
+    if (nasStatusClients.size === 0) return;
+    const payload = JSON.stringify({
+      type: 'nas:heartbeat',
+      transport: 'websocket',
+      ...buildNasStatusPayload(),
+    });
+    for (const client of nasStatusClients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      } else if (client.readyState === WebSocket.CLOSED || client.readyState === WebSocket.CLOSING) {
+        nasStatusClients.delete(client);
+      }
+    }
+  }, 30000);
+  sharedHeartbeatTimer.unref?.();
 
   wss.on('connection', (ws: WebSocket) => {
     nasStatusClients.add(ws);
@@ -10837,20 +10953,7 @@ async function startServer() {
       }
     });
 
-    const heartbeatTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(
-          JSON.stringify({
-            type: 'nas:heartbeat',
-            transport: 'websocket',
-            ...buildNasStatusPayload(),
-          })
-        );
-      }
-    }, 15000);
-
     const cleanup = () => {
-      clearInterval(heartbeatTimer);
       nasStatusClients.delete(ws);
     };
 
@@ -10881,5 +10984,13 @@ async function startServer() {
     console.log(`EntenCenter NAS & Web Server läuft auf http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unbehandelte Promise-Rejection abgefangen:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Unbehandelte Exception abgefangen:', err);
+});
 
 startServer();
