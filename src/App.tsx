@@ -158,7 +158,7 @@ const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
     subtitle: 'Produktionsreife Module für Android TV, Smartphone/Tablet & FastAPI NAS-Backend',
   },
   chat: {
-    title: 'Enten-Assistent',
+    title: 'Enten Assistent',
     subtitle: 'Multi-Turn Gemini-Chat mit wählbaren Modellen für Architektur & Serienfragen',
   },
   vision: {
