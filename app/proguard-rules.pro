@@ -2,3 +2,6 @@
 -keepclassmembers class de.entencenter.app.MainActivity {
     public *;
 }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

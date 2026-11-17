@@ -22,7 +22,7 @@ jobs:
 
     steps:
       - name: Repository auschecken
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Java JDK 17 einrichten
         uses: actions/setup-java@v5
@@ -30,25 +30,32 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Android SDK, Lizenzen & Build-Tools (>= 35.0.0) einrichten
-        uses: android-actions/setup-android@v4
-        with:
-          accept-android-sdk-licenses: 'true'
-          log-accepted-android-sdk-licenses: 'false'
-          packages: 'platforms;android-35 build-tools;35.0.0 platform-tools'
-
-      - name: Build-Tools & zipalign Pfade in PATH exportieren
+      - name: Android SDK & Build-Tools (35.0.0) direkt einrichten
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "$SDK_ROOT/platforms/android-35" ] || [ ! -d "$SDK_ROOT/build-tools/35.0.0" ]; then
-            (set +o pipefail; printf 'y\n%.0s' {1..30} | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true)
-            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
 
-          LATEST_BT="$(ls -1 "$SDK_ROOT/build-tools" | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "Fehler: sdkmanager wurde unter $SDK_ROOT/cmdline-tools nicht gefunden."
+            exit 1
+          fi
+
+          if [ ! -d "$SDK_ROOT/platforms/android-35" ] || [ ! -d "$SDK_ROOT/build-tools/35.0.0" ] || [ ! -d "$SDK_ROOT/platform-tools" ]; then
+            (set +o pipefail; yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true)
+            "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          else
+            (set +o pipefail; yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true)
+          fi
+
           if [ -d "$SDK_ROOT/build-tools/35.0.0" ]; then
             BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/35.0.0"
           else
+            LATEST_BT="$(ls -1 "$SDK_ROOT/build-tools" | sort -V | tail -n 1)"
             BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/$LATEST_BT"
           fi
 
@@ -62,11 +69,13 @@ jobs:
           echo "ANDROID_BUILD_TOOLS_DIR=$BUILD_TOOLS_DIR" >> "$GITHUB_ENV"
           echo "$BUILD_TOOLS_DIR" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
-      - name: zipalign & Build-Tools im PATH verifizieren
+      - name: Android SDK & Build-Tools verifizieren
         run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
           echo "Aktive Build-Tools: $ANDROID_BUILD_TOOLS_DIR"
+          command -v sdkmanager
           command -v zipalign
           command -v apksigner
 
@@ -74,7 +83,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Gradle einrichten
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@v4
         with:
           cache-provider: 'basic'
 
@@ -90,13 +99,17 @@ jobs:
             -storepass "meinSicheresPasswort123" \
             -keypass "meinSicheresPasswort123" \
             -dname "CN=EntenCenter, O=EntenCenter, C=DE"
-          echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          {
+            echo "KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "KEYSTORE_PASSWORD=meinSicheresPasswort123"
+            echo "KEY_ALIAS=my-app-alias"
+            echo "KEY_PASSWORD=meinSicheresPasswort123"
+          } >> "$GITHUB_ENV"
 
       - name: Node.js 22 für Web-UI-Build einrichten
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v4
         with:
           node-version: '22'
-          package-manager-cache: false
 
       - name: Web-UI für Heim-NAS-App bauen und in APK einbetten
         run: |
@@ -108,42 +121,45 @@ jobs:
           npm run build
           rm -rf app/src/main/assets/www
           mkdir -p app/src/main/assets/www
-          cp -r dist/* app/src/main/assets/www/
+          cp -r dist/. app/src/main/assets/www/
           rm -rf app/src/main/assets/www/assets/aistudio
 
       - name: Release-APK bauen
         run: ./gradlew :app:assembleRelease --no-daemon
 
-      - name: APK mit zipalign ausrichten und mit apksigner signieren
+      - name: APK-Signatur sicherstellen und verifizieren
         run: |
-          UNSIGNED_APK="$(ls -1 app/build/outputs/apk/release/*-unsigned.apk 2>/dev/null | head -n 1 || true)"
-          if [ -z "$UNSIGNED_APK" ]; then
-            UNSIGNED_APK="$(ls -1 app/build/outputs/apk/release/*.apk 2>/dev/null | head -n 1 || true)"
-          fi
-          if [ -z "$UNSIGNED_APK" ] || [ ! -f "$UNSIGNED_APK" ]; then
-            echo "Fehler: Keine unsignierte Release-APK gefunden."
-            ls -la app/build/outputs/apk/release || true
-            exit 1
-          fi
-
-          ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
           SIGNED_APK="app/build/outputs/apk/release/EntenCenter-release-signed.apk"
-          rm -f "$ALIGNED_APK" "$SIGNED_APK"
+          rm -f "$SIGNED_APK"
+          UNSIGNED_APK="$(ls -1 app/build/outputs/apk/release/*-unsigned.apk 2>/dev/null | head -n 1 || true)"
 
-          zipalign -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
-          apksigner sign \
-            --ks "$KEYSTORE_PATH" \
-            --ks-key-alias my-app-alias \
-            --ks-pass pass:meinSicheresPasswort123 \
-            --key-pass pass:meinSicheresPasswort123 \
-            --out "$SIGNED_APK" \
-            "$ALIGNED_APK"
+          if [ -n "$UNSIGNED_APK" ] && [ -f "$UNSIGNED_APK" ]; then
+            ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
+            rm -f "$ALIGNED_APK"
+            zipalign -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            apksigner sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEYSTORE_PASSWORD" \
+              --key-pass "pass:$KEY_PASSWORD" \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+            rm -f "$ALIGNED_APK"
+          else
+            GRADLE_APK="$(ls -1 app/build/outputs/apk/release/*.apk 2>/dev/null | head -n 1 || true)"
+            if [ -z "$GRADLE_APK" ] || [ ! -f "$GRADLE_APK" ]; then
+              echo "Fehler: Keine Release-APK gefunden."
+              ls -la app/build/outputs/apk/release || true
+              exit 1
+            fi
+            cp "$GRADLE_APK" "$SIGNED_APK"
+          fi
+
           apksigner verify --verbose "$SIGNED_APK"
-          rm -f "$ALIGNED_APK"
           echo "SIGNED_APK_PATH=$SIGNED_APK" >> "$GITHUB_ENV"
 
       - name: Signierte APK als Artefakt hochladen
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: signed-release-apk
           path: ${{ env.SIGNED_APK_PATH }}
