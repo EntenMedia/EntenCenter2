@@ -12,6 +12,7 @@ import { promisify } from 'node:util';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, type GenerateContentResponse, ThinkingLevel, Type } from '@google/genai';
+import { createNasJsonStore, type WriteJsonOptions } from './src/server/nasJsonStore.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -655,80 +656,43 @@ function toPublicNasConnection(record: StoredNasConnection) {
   };
 }
 
-let nasDataDirReady = false;
+const nasStore = createNasJsonStore(NAS_DATA_DIR, {
+  onBackupRestored: (filename, source) => {
+    try {
+      appendWal('NAS_AUTO_RECOVERED', 'system', { filename, source });
+    } catch {
+      // WAL-Fehler beim Boot/Recovery ignorieren
+    }
+  },
+  onWriteBlocked: (filename, reason, existingCount, incomingCount) => {
+    try {
+      appendWal('NAS_WRITE_BLOCKED_ANTI_WIPE', 'system', {
+        filename,
+        reason,
+        existingCount,
+        incomingCount,
+      });
+    } catch {
+      // WAL-Fehler ignorieren
+    }
+  },
+  onAfterWrite: (filename) => {
+    if (cloudAutoSyncReady && !isUpdatingCloudVault && USER_DATA_FILES.has(filename)) {
+      scheduleAutoCloudVaultEncryption(filename);
+    }
+  },
+});
+
 function ensureNasDataDir(): void {
-  if (nasDataDirReady) return;
-  fs.mkdirSync(NAS_DATA_DIR, { recursive: true });
-  nasDataDirReady = true;
+  nasStore.ensureDirs();
 }
-
-const COMPACT_JSON_FILES = new Set([
-  'catalog.json',
-  'film_starts.json',
-  'history.json',
-  'behavior.json',
-  'notifications.json',
-  'calendar.json',
-]);
-
-const jsonFileCache = new Map<string, { mtimeMs: number; size: number; data: unknown }>();
 
 function readJsonFile<T>(filename: string, fallback: T): T {
-  const filePath = path.join(NAS_DATA_DIR, filename);
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(filePath);
-  } catch {
-    writeJsonAtomic(filename, fallback);
-    return structuredClone(fallback);
-  }
-
-  const cached = jsonFileCache.get(filename);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return structuredClone(cached.data) as T;
-  }
-
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as T;
-    jsonFileCache.set(filename, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      data: parsed,
-    });
-    return structuredClone(parsed);
-  } catch (err) {
-    console.warn(`Warnung: Konnte ${filename} nicht parsen, verwende Fallback:`, err);
-    return structuredClone(fallback);
-  }
+  return nasStore.readJsonFile<T>(filename, fallback);
 }
 
-function writeJsonAtomic(filename: string, data: unknown): void {
-  ensureNasDataDir();
-  const target = path.join(NAS_DATA_DIR, filename);
-  const tmp = path.join(
-    NAS_DATA_DIR,
-    `.tmp-${filename}-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`
-  );
-  const serialized = COMPACT_JSON_FILES.has(filename)
-    ? JSON.stringify(data)
-    : JSON.stringify(data, null, 2);
-  fs.writeFileSync(tmp, serialized, 'utf-8');
-  fs.renameSync(tmp, target);
-
-  try {
-    const stat = fs.statSync(target);
-    jsonFileCache.set(filename, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      data: structuredClone(data),
-    });
-  } catch {
-    jsonFileCache.delete(filename);
-  }
-
-  if (cloudAutoSyncReady && !isUpdatingCloudVault && USER_DATA_FILES.has(filename)) {
-    scheduleAutoCloudVaultEncryption(filename);
-  }
+function writeJsonAtomic(filename: string, data: unknown, options: WriteJsonOptions = {}): void {
+  nasStore.writeJsonAtomic(filename, data, options);
 }
 
 function appendWal(event: string, username: string, payload: unknown): void {
@@ -744,10 +708,9 @@ function appendWal(event: string, username: string, payload: unknown): void {
 }
 
 function ensureNasSeedData(): void {
-  fs.mkdirSync(NAS_DATA_DIR, { recursive: true });
+  ensureNasDataDir();
 
-  const usersPath = path.join(NAS_DATA_DIR, 'users.json');
-  if (!fs.existsSync(usersPath)) {
+  if (nasStore.isStoreDefinitelyMissing('users.json')) {
     const demoPass = hashPassword('marcente123');
     const familyPass = hashPassword('ente2026');
     const initialUsers: Record<string, StoredUser> = {
@@ -774,32 +737,35 @@ function ensureNasSeedData(): void {
         avatarColor: '#38BDF8',
       },
     };
-    writeJsonAtomic('users.json', initialUsers);
+    writeJsonAtomic('users.json', initialUsers, { allowEmptyOverwrite: true, skipBackup: true });
   } else {
-    const existingUsers = readJsonFile<Record<string, StoredUser>>('users.json', {});
-    const userEntries = Object.entries(existingUsers);
-    let usersChanged = false;
-    const hasAdmin = userEntries.some(([, u]) => u.role === 'admin');
-    const earliestUsername = userEntries
-      .slice()
-      .sort((a, b) => a[1].createdAt.localeCompare(b[1].createdAt))[0]?.[0];
+    try {
+      const existingUsers = readJsonFile<Record<string, StoredUser>>('users.json', {});
+      const userEntries = Object.entries(existingUsers);
+      let usersChanged = false;
+      const hasAdmin = userEntries.some(([, u]) => u.role === 'admin');
+      const earliestUsername = userEntries
+        .slice()
+        .sort((a, b) => a[1].createdAt.localeCompare(b[1].createdAt))[0]?.[0];
 
-    for (const [uname, u] of userEntries) {
-      if (u.fskLimit === undefined) {
-        u.fskLimit = 18;
-        usersChanged = true;
+      for (const [uname, u] of userEntries) {
+        if (u.fskLimit === undefined) {
+          u.fskLimit = 18;
+          usersChanged = true;
+        }
+        if (!hasAdmin && uname === earliestUsername) {
+          u.role = 'admin';
+          usersChanged = true;
+        }
       }
-      if (!hasAdmin && uname === earliestUsername) {
-        u.role = 'admin';
-        usersChanged = true;
+      if (usersChanged) {
+        writeJsonAtomic('users.json', existingUsers);
       }
-    }
-    if (usersChanged) {
-      writeJsonAtomic('users.json', existingUsers);
+    } catch (err) {
+      console.error('[NAS-SCHUTZ] Konnte bestehende users.json beim Start nicht prüfen — unverändert belassen:', err);
     }
   }
 
-  const catalogPath = path.join(NAS_DATA_DIR, 'catalog.json');
   const seedCatalog: NasLibraryRecord[] = [
     {
       id: 'nas-dark-01',
@@ -1448,58 +1414,61 @@ function ensureNasSeedData(): void {
     }
   }
 
-  if (!fs.existsSync(catalogPath)) {
-    writeJsonAtomic('catalog.json', seedCatalog);
+  if (nasStore.isStoreDefinitelyMissing('catalog.json')) {
+    writeJsonAtomic('catalog.json', seedCatalog, { allowEmptyOverwrite: true, skipBackup: true });
   } else {
-    const existing = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
-    const seedCatalogById = new Map(seedCatalog.map((item) => [item.id, item]));
-    let changed = false;
-    const enriched = existing.map((item) => {
-      const seedMatch = seedCatalogById.get(item.id);
-      const richMatch = SEED_RICH_META[item.id];
-      const needsAddedAt = !item.addedAt;
-      const needsSeriesStatus =
-        item.seriesStatus === undefined && seedMatch?.seriesStatus !== undefined;
-      const needsFsk = item.fsk === undefined;
-      const needsSeasons = richMatch !== undefined && !item.seasons;
-      const needsRichMeta =
-        richMatch !== undefined &&
-        (!item.cast || !item.studio || !item.director || !item.moodTags || !item.seasons);
-      if (!needsAddedAt && !needsSeriesStatus && !needsFsk && !needsRichMeta && !needsSeasons) {
-        return item;
+    try {
+      const existing = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+      const seedCatalogById = new Map(seedCatalog.map((item) => [item.id, item]));
+      let changed = false;
+      const enriched = existing.map((item) => {
+        const seedMatch = seedCatalogById.get(item.id);
+        const richMatch = SEED_RICH_META[item.id];
+        const needsAddedAt = !item.addedAt;
+        const needsSeriesStatus =
+          item.seriesStatus === undefined && seedMatch?.seriesStatus !== undefined;
+        const needsFsk = item.fsk === undefined;
+        const needsSeasons = richMatch !== undefined && !item.seasons;
+        const needsRichMeta =
+          richMatch !== undefined &&
+          (!item.cast || !item.studio || !item.director || !item.moodTags || !item.seasons);
+        if (!needsAddedAt && !needsSeriesStatus && !needsFsk && !needsRichMeta && !needsSeasons) {
+          return item;
+        }
+        changed = true;
+        return {
+          ...item,
+          addedAt: item.addedAt ?? SEED_ADDED_DATES[item.id] ?? `${item.year}-06-01T12:00:00Z`,
+          fsk: item.fsk ?? seedMatch?.fsk ?? 0,
+          ...(needsSeriesStatus
+            ? {
+                seriesStatus: seedMatch!.seriesStatus,
+                seriesStatusDetail: seedMatch!.seriesStatusDetail,
+              }
+            : {}),
+          ...(richMatch
+            ? {
+                cast: item.cast ?? richMatch.cast,
+                studio: item.studio ?? richMatch.studio,
+                director: item.director ?? richMatch.director,
+                moodTags: needsSeasons
+                  ? Array.from(new Set([...(item.moodTags ?? []), ...richMatch.moodTags]))
+                  : (item.moodTags ?? richMatch.moodTags),
+                seasons: item.seasons ?? richMatch.seasons,
+              }
+            : {}),
+        };
+      });
+      const existingIds = new Set(enriched.map((item) => item.id));
+      const missing = seedCatalog.filter((item) => !existingIds.has(item.id));
+      if (missing.length > 0 || changed) {
+        writeJsonAtomic('catalog.json', [...enriched, ...missing]);
       }
-      changed = true;
-      return {
-        ...item,
-        addedAt: item.addedAt ?? SEED_ADDED_DATES[item.id] ?? `${item.year}-06-01T12:00:00Z`,
-        fsk: item.fsk ?? seedMatch?.fsk ?? 0,
-        ...(needsSeriesStatus
-          ? {
-              seriesStatus: seedMatch!.seriesStatus,
-              seriesStatusDetail: seedMatch!.seriesStatusDetail,
-            }
-          : {}),
-        ...(richMatch
-          ? {
-              cast: item.cast ?? richMatch.cast,
-              studio: item.studio ?? richMatch.studio,
-              director: item.director ?? richMatch.director,
-              moodTags: needsSeasons
-                ? Array.from(new Set([...(item.moodTags ?? []), ...richMatch.moodTags]))
-                : (item.moodTags ?? richMatch.moodTags),
-              seasons: item.seasons ?? richMatch.seasons,
-            }
-          : {}),
-      };
-    });
-    const existingIds = new Set(enriched.map((item) => item.id));
-    const missing = seedCatalog.filter((item) => !existingIds.has(item.id));
-    if (missing.length > 0 || changed) {
-      writeJsonAtomic('catalog.json', [...enriched, ...missing]);
+    } catch (err) {
+      console.error('[NAS-SCHUTZ] Konnte bestehende catalog.json beim Start nicht prüfen — unverändert belassen:', err);
     }
   }
 
-  const historyPath = path.join(NAS_DATA_DIR, 'history.json');
   const seedWatches: WatchHistoryEntry[] = [
     {
       username: 'kevin',
@@ -1667,26 +1636,29 @@ function ensureNasSeedData(): void {
     },
   ];
 
-  if (!fs.existsSync(historyPath)) {
-    writeJsonAtomic('history.json', { watches: seedWatches });
+  if (nasStore.isStoreDefinitelyMissing('history.json')) {
+    writeJsonAtomic('history.json', { watches: seedWatches }, { allowEmptyOverwrite: true, skipBackup: true });
   } else {
-    const existingHistory = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', {
-      watches: [],
-    });
-    const existingKeys = new Set(
-      existingHistory.watches.map((w) => `${w.username}::${w.mediaId}`)
-    );
-    const missingWatches = seedWatches.filter(
-      (w) => !existingKeys.has(`${w.username}::${w.mediaId}`)
-    );
-    if (missingWatches.length > 0) {
-      writeJsonAtomic('history.json', {
-        watches: [...existingHistory.watches, ...missingWatches],
+    try {
+      const existingHistory = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', {
+        watches: [],
       });
+      const existingKeys = new Set(
+        existingHistory.watches.map((w) => `${w.username}::${w.mediaId}`)
+      );
+      const missingWatches = seedWatches.filter(
+        (w) => !existingKeys.has(`${w.username}::${w.mediaId}`)
+      );
+      if (missingWatches.length > 0) {
+        writeJsonAtomic('history.json', {
+          watches: [...existingHistory.watches, ...missingWatches],
+        });
+      }
+    } catch (err) {
+      console.error('[NAS-SCHUTZ] Konnte bestehende history.json beim Start nicht prüfen — unverändert belassen:', err);
     }
   }
 
-  const calendarPath = path.join(NAS_DATA_DIR, 'calendar.json');
   const seedReleases: CalendarReleaseRecord[] = [
     {
       id: 'de-70523-s4e1',
@@ -1824,45 +1796,48 @@ function ensureNasSeedData(): void {
     rel.fsk = SEED_CALENDAR_FSK_MAP[rel.id] ?? 12;
   }
 
-  if (!fs.existsSync(calendarPath)) {
-    writeJsonAtomic('calendar.json', { releases: seedReleases });
+  if (nasStore.isStoreDefinitelyMissing('calendar.json')) {
+    writeJsonAtomic('calendar.json', { releases: seedReleases }, { allowEmptyOverwrite: true, skipBackup: true });
   } else {
-    const existingCal = readJsonFile<{ releases: CalendarReleaseRecord[] }>('calendar.json', {
-      releases: [],
-    });
-    const seedById = new Map(seedReleases.map((s) => [s.id, s]));
-    let changed = false;
-    const enriched = existingCal.releases.map((rel) => {
-      const seed = seedById.get(rel.id);
-      const needsBase = seed && (!rel.coverKey || !rel.synopsis || !rel.cast?.length);
-      const needsStatus =
-        seed && rel.seriesStatus === undefined && seed.seriesStatus !== undefined;
-      const needsFsk = rel.fsk === undefined;
-      if (needsBase || needsStatus || needsFsk) {
-        changed = true;
-        return {
-          ...rel,
-          coverKey: rel.coverKey ?? seed?.coverKey,
-          synopsis: rel.synopsis ?? seed?.synopsis,
-          cast: rel.cast?.length ? rel.cast : seed?.cast,
-          fsk: rel.fsk ?? seed?.fsk ?? 12,
-          ...(needsStatus && seed
-            ? {
-                seriesStatus: seed.seriesStatus,
-                seriesStatusDetail: seed.seriesStatusDetail,
-              }
-            : {}),
-        };
+    try {
+      const existingCal = readJsonFile<{ releases: CalendarReleaseRecord[] }>('calendar.json', {
+        releases: [],
+      });
+      const seedById = new Map(seedReleases.map((s) => [s.id, s]));
+      let changed = false;
+      const enriched = existingCal.releases.map((rel) => {
+        const seed = seedById.get(rel.id);
+        const needsBase = seed && (!rel.coverKey || !rel.synopsis || !rel.cast?.length);
+        const needsStatus =
+          seed && rel.seriesStatus === undefined && seed.seriesStatus !== undefined;
+        const needsFsk = rel.fsk === undefined;
+        if (needsBase || needsStatus || needsFsk) {
+          changed = true;
+          return {
+            ...rel,
+            coverKey: rel.coverKey ?? seed?.coverKey,
+            synopsis: rel.synopsis ?? seed?.synopsis,
+            cast: rel.cast?.length ? rel.cast : seed?.cast,
+            fsk: rel.fsk ?? seed?.fsk ?? 12,
+            ...(needsStatus && seed
+              ? {
+                  seriesStatus: seed.seriesStatus,
+                  seriesStatusDetail: seed.seriesStatusDetail,
+                }
+              : {}),
+          };
+        }
+        return rel;
+      });
+      if (changed) {
+        writeJsonAtomic('calendar.json', { releases: enriched });
       }
-      return rel;
-    });
-    if (changed) {
-      writeJsonAtomic('calendar.json', { releases: enriched });
+    } catch (err) {
+      console.error('[NAS-SCHUTZ] Konnte bestehende calendar.json beim Start nicht prüfen — unverändert belassen:', err);
     }
   }
 
-  const favPath = path.join(NAS_DATA_DIR, 'favorites.json');
-  if (!fs.existsSync(favPath)) {
+  if (nasStore.isStoreDefinitelyMissing('favorites.json')) {
     const initialFavs: FavoritesStore = {
       users: {
         kevin: {
@@ -1872,74 +1847,94 @@ function ensureNasSeedData(): void {
         },
       },
     };
-    writeJsonAtomic('favorites.json', initialFavs);
+    writeJsonAtomic('favorites.json', initialFavs, { allowEmptyOverwrite: true, skipBackup: true });
   }
 
-  const notifPath = path.join(NAS_DATA_DIR, 'notifications.json');
-  if (!fs.existsSync(notifPath)) {
-    writeJsonAtomic('notifications.json', {
-      alerts: [] as NotificationRecord[],
-      dismissedIds: {} as Record<string, string[]>,
-    });
+  if (nasStore.isStoreDefinitelyMissing('notifications.json')) {
+    writeJsonAtomic(
+      'notifications.json',
+      {
+        alerts: [] as NotificationRecord[],
+        dismissedIds: {} as Record<string, string[]>,
+      },
+      { allowEmptyOverwrite: true, skipBackup: true }
+    );
   }
 
-  const settingsPath = path.join(NAS_DATA_DIR, 'settings.json');
-  const currentCatalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
-  if (!fs.existsSync(settingsPath)) {
-    writeJsonAtomic('settings.json', {
-      syncMode: 'manual',
-      lastScanTimestamp: null,
-      knownCatalogIds: currentCatalog.map((item) => item.id),
-      allowedNasProtocols: [...ALL_NAS_PROTOCOLS],
-      fritzUpnpMigrationApplied: true,
-      userDataStorage: getDefaultUserDataStorageConfig(),
-    });
+  if (nasStore.isStoreDefinitelyMissing('settings.json')) {
+    let currentCatalogIds: string[] = [];
+    try {
+      currentCatalogIds = readJsonFile<NasLibraryRecord[]>('catalog.json', []).map((item) => item.id);
+    } catch {
+      currentCatalogIds = [];
+    }
+    writeJsonAtomic(
+      'settings.json',
+      {
+        syncMode: 'manual',
+        lastScanTimestamp: null,
+        knownCatalogIds: currentCatalogIds,
+        allowedNasProtocols: [...ALL_NAS_PROTOCOLS],
+        fritzUpnpMigrationApplied: true,
+        userDataStorage: getDefaultUserDataStorageConfig(),
+      },
+      { allowEmptyOverwrite: true, skipBackup: true }
+    );
   } else {
-    const existingSettings = readJsonFile<NasSyncSettings>('settings.json', {
-      syncMode: 'manual',
-      lastScanTimestamp: null,
-    });
-    let settingsChanged = false;
-    if (!Array.isArray(existingSettings.knownCatalogIds)) {
-      existingSettings.knownCatalogIds = currentCatalog.map((item) => item.id);
-      settingsChanged = true;
-    }
-    if (!Array.isArray(existingSettings.allowedNasProtocols) || existingSettings.allowedNasProtocols.length === 0) {
-      existingSettings.allowedNasProtocols = [...ALL_NAS_PROTOCOLS];
-      existingSettings.fritzUpnpMigrationApplied = true;
-      settingsChanged = true;
-    } else if (!existingSettings.fritzUpnpMigrationApplied) {
-      if (!existingSettings.allowedNasProtocols.includes('fritz_upnp')) {
-        existingSettings.allowedNasProtocols = [
-          ...existingSettings.allowedNasProtocols,
-          'fritz_upnp',
-        ];
+    try {
+      const existingSettings = readJsonFile<NasSyncSettings>('settings.json', {
+        syncMode: 'manual',
+        lastScanTimestamp: null,
+      });
+      let settingsChanged = false;
+      if (!Array.isArray(existingSettings.knownCatalogIds)) {
+        try {
+          existingSettings.knownCatalogIds = readJsonFile<NasLibraryRecord[]>('catalog.json', []).map(
+            (item) => item.id
+          );
+          settingsChanged = true;
+        } catch {
+          // knownCatalogIds nicht überschreiben, wenn catalog.json nicht lesbar
+        }
       }
-      existingSettings.fritzUpnpMigrationApplied = true;
-      settingsChanged = true;
-    }
-    if (!existingSettings.userDataStorage) {
-      existingSettings.userDataStorage = getDefaultUserDataStorageConfig();
-      settingsChanged = true;
-    }
-    if (!existingSettings.fritzDiscovery) {
-      existingSettings.fritzDiscovery = getDefaultFritzDiscoveryConfig();
-      settingsChanged = true;
-    }
-    if (settingsChanged) {
-      writeJsonAtomic('settings.json', existingSettings);
+      if (!Array.isArray(existingSettings.allowedNasProtocols) || existingSettings.allowedNasProtocols.length === 0) {
+        existingSettings.allowedNasProtocols = [...ALL_NAS_PROTOCOLS];
+        existingSettings.fritzUpnpMigrationApplied = true;
+        settingsChanged = true;
+      } else if (!existingSettings.fritzUpnpMigrationApplied) {
+        if (!existingSettings.allowedNasProtocols.includes('fritz_upnp')) {
+          existingSettings.allowedNasProtocols = [
+            ...existingSettings.allowedNasProtocols,
+            'fritz_upnp',
+          ];
+        }
+        existingSettings.fritzUpnpMigrationApplied = true;
+        settingsChanged = true;
+      }
+      if (!existingSettings.userDataStorage) {
+        existingSettings.userDataStorage = getDefaultUserDataStorageConfig();
+        settingsChanged = true;
+      }
+      if (!existingSettings.fritzDiscovery) {
+        existingSettings.fritzDiscovery = getDefaultFritzDiscoveryConfig();
+        settingsChanged = true;
+      }
+      if (settingsChanged) {
+        writeJsonAtomic('settings.json', existingSettings);
+      }
+    } catch (err) {
+      console.error('[NAS-SCHUTZ] Konnte bestehende settings.json beim Start nicht prüfen — unverändert belassen:', err);
     }
   }
 
-  const watchlistPath = path.join(NAS_DATA_DIR, 'watchlist.json');
-  if (!fs.existsSync(watchlistPath)) {
+  if (nasStore.isStoreDefinitelyMissing('watchlist.json')) {
     const initialWatchlist: WatchlistStore = {
       users: {
         kevin: ['nas-alpen-04', 'nas-bergwacht-06'],
         elena: ['nas-berlin-03'],
       },
     };
-    writeJsonAtomic('watchlist.json', initialWatchlist);
+    writeJsonAtomic('watchlist.json', initialWatchlist, { allowEmptyOverwrite: true, skipBackup: true });
   }
 }
 
@@ -2280,8 +2275,10 @@ function syncCalendarAndAlerts(username: string) {
   });
   const dismissedSet = new Set(notificationsStore.dismissedIds?.[username] ?? []);
 
+  let favsChanged = false;
   if (!favs.users[username]) {
     favs.users[username] = { auto: [], manual: [], muted: [] };
+    favsChanged = true;
   }
   const userFavs = favs.users[username];
 
@@ -2299,10 +2296,14 @@ function syncCalendarAndAlerts(username: string) {
         !userFavs.muted.includes(w.title)
       ) {
         userFavs.auto.push(w.title);
+        favsChanged = true;
       }
     }
   }
-  writeJsonAtomic('favorites.json', favs);
+  if (favsChanged) {
+    writeJsonAtomic('favorites.json', favs);
+  }
+  let notificationsChanged = false;
 
   const userFskLimit = getUserFskLimit(username);
   const allowedCatalog = catalog.filter(
@@ -2377,6 +2378,7 @@ function syncCalendarAndAlerts(username: string) {
           triggerType: source === 'manual' ? 'manual_favorite' : 'auto_favorite',
         };
         notificationsStore.alerts.unshift(newAlert);
+        notificationsChanged = true;
         appendWal('CALENDAR_ALERT_TRIGGERED', username, newAlert);
       }
     }
@@ -2421,7 +2423,9 @@ function syncCalendarAndAlerts(username: string) {
     };
   });
 
-  writeJsonAtomic('notifications.json', notificationsStore);
+  if (notificationsChanged) {
+    writeJsonAtomic('notifications.json', notificationsStore);
+  }
   const userAlerts = notificationsStore.alerts.filter((a) => a.username === username);
 
   return { releases: enrichedReleases, alerts: userAlerts };
@@ -3358,7 +3362,7 @@ app.delete(
     }
 
     delete users[targetUsername];
-    writeJsonAtomic('users.json', users);
+    writeJsonAtomic('users.json', users, { allowShrink: true });
     appendWal('ADMIN_PROFILE_DELETED', actor.username, { targetUsername });
 
     res.json({
@@ -3463,7 +3467,7 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
       return entry;
     });
     if (historyChanged) {
-      writeJsonAtomic('history.json', history);
+      writeJsonAtomic('history.json', history, { allowShrink: true });
     }
 
     // Favoriten-Regeln auf neuen Benutzernamen migrieren
@@ -3471,7 +3475,7 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
     if (favs.users[currentUsername]) {
       favs.users[finalUsername] = favs.users[currentUsername];
       delete favs.users[currentUsername];
-      writeJsonAtomic('favorites.json', favs);
+      writeJsonAtomic('favorites.json', favs, { allowShrink: true });
     }
 
     // Benachrichtigungen auf neuen Benutzernamen migrieren
@@ -3494,7 +3498,7 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
       alertsChanged = true;
     }
     if (alertsChanged) {
-      writeJsonAtomic('notifications.json', notificationsStore);
+      writeJsonAtomic('notifications.json', notificationsStore, { allowShrink: true });
     }
 
     // Watchlist auf neuen Benutzernamen migrieren
@@ -3502,7 +3506,7 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
     if (watchlist.users[currentUsername]) {
       watchlist.users[finalUsername] = watchlist.users[currentUsername];
       delete watchlist.users[currentUsername];
-      writeJsonAtomic('watchlist.json', watchlist);
+      writeJsonAtomic('watchlist.json', watchlist, { allowShrink: true });
     }
 
     // Design- & Startbildschirm-Präferenzen auf neuen Benutzernamen migrieren
@@ -3510,7 +3514,7 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
     if (prefs.users[currentUsername]) {
       prefs.users[finalUsername] = prefs.users[currentUsername];
       delete prefs.users[currentUsername];
-      writeJsonAtomic('preferences.json', prefs);
+      writeJsonAtomic('preferences.json', prefs, { allowShrink: true });
     }
 
     // NAS-Anmeldedaten auf neuen Benutzernamen migrieren
@@ -3518,7 +3522,7 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
     if (nasConns.users[currentUsername]) {
       nasConns.users[finalUsername] = nasConns.users[currentUsername];
       delete nasConns.users[currentUsername];
-      writeJsonAtomic('nas_connections.json', nasConns);
+      writeJsonAtomic('nas_connections.json', nasConns, { allowShrink: true });
     }
 
     // Gespeicherte Enten-Watchlisten & -Playlisten migrieren
@@ -3526,7 +3530,7 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
     if (collections.users[currentUsername]) {
       collections.users[finalUsername] = collections.users[currentUsername];
       delete collections.users[currentUsername];
-      writeJsonAtomic('collections.json', collections);
+      writeJsonAtomic('collections.json', collections, { allowShrink: true });
     }
 
     // Nutzungsverhalten-Analyse auf neuen Benutzernamen migrieren
@@ -3534,13 +3538,13 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
     if (behavior.users[currentUsername]) {
       behavior.users[finalUsername] = behavior.users[currentUsername];
       delete behavior.users[currentUsername];
-      writeJsonAtomic('behavior.json', behavior);
+      writeJsonAtomic('behavior.json', behavior, { allowShrink: true });
     }
   } else {
     users[currentUsername] = updatedUser;
   }
 
-  writeJsonAtomic('users.json', users);
+  writeJsonAtomic('users.json', users, { allowShrink: true });
   appendWal('USER_PROFILE_UPDATED', finalUsername, {
     previousUsername: currentUsername,
     usernameChanged: finalUsername !== currentUsername,
@@ -4533,14 +4537,14 @@ app.delete('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, re
   }
 
   const nextCatalog = catalog.filter((item) => item.id !== targetId);
-  writeJsonAtomic('catalog.json', nextCatalog);
+  writeJsonAtomic('catalog.json', nextCatalog, { allowEmptyOverwrite: true, allowShrink: true });
 
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
     lastScanTimestamp: null,
   });
   settings.knownCatalogIds = nextCatalog.map((item) => item.id);
-  writeJsonAtomic('settings.json', settings);
+  writeJsonAtomic('settings.json', settings, { allowShrink: true });
 
   // Hochgeladene Dateien auf dem NAS mit aufräumen, falls nicht anderweitig referenziert
   if (
@@ -4893,7 +4897,7 @@ app.delete('/api/nas/collections/:id', requireNasAuth, (req: AuthedRequest, res:
     return;
   }
   store.users[username] = next;
-  writeJsonAtomic('collections.json', store);
+  writeJsonAtomic('collections.json', store, { allowEmptyOverwrite: true, allowShrink: true });
   appendWal('DUCK_COLLECTION_DELETED', username, { id: collectionId });
   res.json({
     collections: filterCollectionsForUser(username, next),
@@ -5800,7 +5804,7 @@ app.delete(
       return;
     }
 
-    writeJsonAtomic('calendar.json', calendar);
+    writeJsonAtomic('calendar.json', calendar, { allowShrink: true });
     appendWal('MANUAL_SERIES_DELETED', username, { releaseId });
     const result = syncCalendarAndAlerts(username);
     res.json(result);
@@ -6847,7 +6851,7 @@ app.delete('/api/nas/notifications/:id', requireNasAuth, (req: AuthedRequest, re
   dismissed.add(notificationId);
   store.dismissedIds[username] = Array.from(dismissed);
 
-  writeJsonAtomic('notifications.json', store);
+  writeJsonAtomic('notifications.json', store, { allowEmptyOverwrite: true, allowShrink: true });
   appendWal('NOTIFICATION_DELETED', username, { notificationId });
   res.json({ alerts: store.alerts.filter((a) => a.username === username) });
 });
@@ -6893,7 +6897,7 @@ app.post(
         dismissed.add(id);
       }
       store.dismissedIds[username] = Array.from(dismissed);
-      writeJsonAtomic('notifications.json', store);
+      writeJsonAtomic('notifications.json', store, { allowEmptyOverwrite: true, allowShrink: true });
       appendWal('NOTIFICATIONS_BATCH_DELETED', username, {
         deletedIds,
         deletedCount: deletedIds.length,
@@ -6928,7 +6932,7 @@ app.delete('/api/nas/notifications', requireNasAuth, (req: AuthedRequest, res: R
   }
   store.dismissedIds[username] = Array.from(dismissed);
 
-  writeJsonAtomic('notifications.json', store);
+  writeJsonAtomic('notifications.json', store, { allowEmptyOverwrite: true, allowShrink: true });
   appendWal('ALL_NOTIFICATIONS_DELETED', username, { deletedCount: userAlertIds.length });
   res.json({ alerts: [] });
 });
@@ -7156,7 +7160,7 @@ app.delete(
       return;
     }
 
-    writeJsonAtomic('notifications.json', store);
+    writeJsonAtomic('notifications.json', store, { allowEmptyOverwrite: true, allowShrink: true });
     appendWal('ADMIN_NOTIFICATION_RETRACTED', actor.username, {
       broadcastId,
       removedCount,
@@ -8481,18 +8485,28 @@ function buildNasStorageStats() {
   let vaultBytes = 0;
   try {
     for (const entry of fs.readdirSync(NAS_DATA_DIR)) {
-      const full = path.join(NAS_DATA_DIR, entry);
-      const st = fs.statSync(full);
-      if (st.isFile()) {
-        vaultBytes += st.size;
+      if (entry.startsWith('.tmp-')) continue;
+      try {
+        const full = path.join(NAS_DATA_DIR, entry);
+        const st = fs.statSync(full);
+        if (st.isFile()) {
+          vaultBytes += st.size;
+        }
+      } catch {
+        // Flüchtige Datei überspringen
       }
     }
     if (fs.existsSync(NAS_UPLOADS_DIR)) {
       for (const entry of fs.readdirSync(NAS_UPLOADS_DIR)) {
-        const full = path.join(NAS_UPLOADS_DIR, entry);
-        const st = fs.statSync(full);
-        if (st.isFile()) {
-          vaultBytes += st.size;
+        if (entry.startsWith('.tmp-')) continue;
+        try {
+          const full = path.join(NAS_UPLOADS_DIR, entry);
+          const st = fs.statSync(full);
+          if (st.isFile()) {
+            vaultBytes += st.size;
+          }
+        } catch {
+          // Flüchtige Datei überspringen
         }
       }
     }
@@ -11754,6 +11768,8 @@ app.post('/api/nas/system/update/skip', requireNasAuth, (req: AuthedRequest, res
 
 const PROTECTED_UPDATE_TOP_LEVEL_ENTRIES = new Set([
   'data',
+  '.backups',
+  'uploads',
   'node_modules',
   '.env',
   '.env.local',
@@ -11844,7 +11860,7 @@ app.post(
       }
 
       const sourceRoot = path.join(extractDir, extractedEntries[0].name);
-      const workspaceRoot = process.cwd();
+      const workspaceRoot = path.resolve(process.cwd());
 
       const oldPkgPath = path.join(workspaceRoot, 'package.json');
       const newPkgPath = path.join(sourceRoot, 'package.json');
@@ -11854,11 +11870,27 @@ app.post(
       const copyRecursive = (srcDir: string, destDir: string, isTopLevel: boolean) => {
         const entries = fs.readdirSync(srcDir, { withFileTypes: true });
         for (const entry of entries) {
-          if (isTopLevel && PROTECTED_UPDATE_TOP_LEVEL_ENTRIES.has(entry.name)) {
+          if (entry.isSymbolicLink()) {
+            continue;
+          }
+          const lowerName = entry.name.toLowerCase();
+          if (
+            isTopLevel &&
+            (PROTECTED_UPDATE_TOP_LEVEL_ENTRIES.has(lowerName) || lowerName.startsWith('.env'))
+          ) {
             continue;
           }
           const srcEntry = path.join(srcDir, entry.name);
-          const destEntry = path.join(destDir, entry.name);
+          const destEntry = path.resolve(destDir, entry.name);
+          if (
+            !destEntry.startsWith(workspaceRoot + path.sep) ||
+            destEntry === NAS_DATA_DIR ||
+            destEntry.startsWith(NAS_DATA_DIR + path.sep) ||
+            destEntry === NAS_UPLOADS_DIR ||
+            destEntry.startsWith(NAS_UPLOADS_DIR + path.sep)
+          ) {
+            continue;
+          }
           if (entry.isDirectory()) {
             fs.mkdirSync(destEntry, { recursive: true });
             copyRecursive(srcEntry, destEntry, false);

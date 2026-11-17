@@ -1307,8 +1307,29 @@ class EntenCenterSyncManager:
             return json.load(f)
 
     def _save_settings(self, data):
-        with open(self.settings_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4, ensure_ascii=False)
+        import shutil
+        import tempfile
+
+        backup_dir = os.path.join(NAS_DATA_DIR, ".backups")
+        os.makedirs(backup_dir, exist_ok=True)
+        if os.path.exists(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as existing_f:
+                    json.load(existing_f)
+                shutil.copy2(self.settings_path, os.path.join(backup_dir, "settings.json.bak"))
+            except Exception:
+                pass
+        fd, tmp_path = tempfile.mkstemp(dir=NAS_DATA_DIR, prefix=".tmp-settings-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.settings_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
 
     def set_sync_mode(self, mode: str):
         if mode not in ["manual", "every_start", "daily_first"]:
