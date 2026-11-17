@@ -182,6 +182,45 @@ export interface NasAddedCategoryGroup {
   titles: string[];
 }
 
+export type AdminNotificationMessageType = 'maintenance' | 'new_content' | 'general';
+
+export const ADMIN_NOTIFICATION_TYPE_OPTIONS: Array<{
+  id: AdminNotificationMessageType;
+  label: string;
+  description: string;
+  providerLabel: string;
+  titlePlaceholder: string;
+  messagePlaceholder: string;
+}> = [
+  {
+    id: 'maintenance',
+    label: 'Wartung',
+    description: 'Systemupdates, NAS-Neustarts oder geplante Wartungsfenster',
+    providerLabel: 'EntenCenter Wartung',
+    titlePlaceholder: 'z. B. Geplantes NAS-Wartungsfenster heute 23:00 Uhr',
+    messagePlaceholder:
+      'Beschreibe Zeitraum, betroffene Dienste und erwartete Dauer der Wartung...',
+  },
+  {
+    id: 'new_content',
+    label: 'Neue Inhalte',
+    description: 'Hinweise auf neue Filme, Serien, Musik oder Bilder',
+    providerLabel: 'EntenCenter Mediathek',
+    titlePlaceholder: 'z. B. Neue 4K-Filme & Serienstaffeln hinzugefügt',
+    messagePlaceholder:
+      'Nenne neu verfügbare Titel, Staffeln oder Highlights in der Mediathek...',
+  },
+  {
+    id: 'general',
+    label: 'Allgemein',
+    description: 'Allgemeine Ankündigungen und Familien-Hinweise',
+    providerLabel: 'EntenCenter Admin',
+    titlePlaceholder: 'z. B. Wichtiger Hinweis zur Nutzung von EntenCenter',
+    messagePlaceholder:
+      'Schreibe hier deine allgemeine Benachrichtigung für alle Benutzer von EntenCenter...',
+  },
+];
+
 export interface NasNotification {
   id: string;
   username?: string;
@@ -198,6 +237,7 @@ export interface NasNotification {
     | 'duck_nas_added'
     | 'film_favorite_start'
     | 'admin_broadcast';
+  messageType?: AdminNotificationMessageType;
   senderLabel?: string;
   categoryItems?: NasAddedCategoryGroup[];
   totalAddedCount?: number;
@@ -207,6 +247,7 @@ export interface AdminBroadcastNotificationSummary {
   broadcastId: string;
   title: string;
   message: string;
+  messageType: AdminNotificationMessageType;
   createdAt: string;
   senderLabel: string;
   recipientCount: number;
@@ -783,4 +824,33 @@ export interface AppUpdateInstallResult {
   message: string;
 }
 
+export interface AndroidApkArtifactCandidate {
+  artifactId: number;
+  artifactName: string;
+  suggestedFilename: string;
+  sizeInBytes: number;
+  createdAt: string;
+  expiresAt: string | null;
+  expired: boolean;
+  isSignedRelease: boolean;
+  archiveDownloadUrl: string;
+  workflowRunId: number;
+  workflowRunNumber: number;
+  workflowName: string;
+  workflowEvent: string;
+  headBranch: string;
+  headSha: string;
+  commitMessage: string;
+  actorLogin: string | null;
+  runHtmlUrl: string;
+  proxyDownloadPath: string;
+}
 
+export interface AndroidApkArtifactsResponse {
+  repository: string;
+  checkedAt: string;
+  hasGithubToken: boolean;
+  actionsHtmlUrl: string;
+  latest: AndroidApkArtifactCandidate | null;
+  recentArtifacts: AndroidApkArtifactCandidate[];
+}

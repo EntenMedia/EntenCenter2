@@ -1,0 +1,114 @@
+name: Android APK Build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'app/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - 'gradlew'
+      - '.github/workflows/android.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Java JDK 17 einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Android SDK einrichten
+        uses: android-actions/setup-android@v3
+
+      - name: Android SDK Platform 35 & Build-Tools (>= 35.0.0) vorab installieren
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Build-Tools & zipalign Pfade in PATH exportieren
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          LATEST_BT="$(ls -1 "$SDK_ROOT/build-tools" | sort -V | tail -n 1)"
+          if [ -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/35.0.0"
+          else
+            BUILD_TOOLS_DIR="$SDK_ROOT/build-tools/$LATEST_BT"
+          fi
+
+          if [ ! -x "$BUILD_TOOLS_DIR/zipalign" ] || [ ! -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            echo "Fehler: zipalign oder apksigner wurde in $BUILD_TOOLS_DIR nicht gefunden."
+            exit 1
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS_DIR=$BUILD_TOOLS_DIR" >> "$GITHUB_ENV"
+          echo "$BUILD_TOOLS_DIR" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+
+      - name: zipalign & Build-Tools im PATH verifizieren
+        run: |
+          echo "Aktive Build-Tools: $ANDROID_BUILD_TOOLS_DIR"
+          command -v zipalign
+          command -v apksigner
+
+      - name: Gradle Wrapper berechtigen
+        run: chmod +x gradlew
+
+      - name: Gradle einrichten
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Keystore auf Runner generieren
+        run: |
+          KEYSTORE_PATH="${{ runner.temp }}/release-key.jks"
+          rm -f "$KEYSTORE_PATH"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE_PATH" \
+            -keyalg RSA -keysize 2048 \
+            -validity 10000 \
+            -alias my-app-alias \
+            -storepass "meinSicheresPasswort123" \
+            -keypass "meinSicheresPasswort123" \
+            -dname "CN=EntenCenter, O=EntenCenter, C=DE"
+          echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Release-APK bauen
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: APK mit zipalign ausrichten und mit apksigner signieren
+        run: |
+          UNSIGNED_APK="$(ls -1 app/build/outputs/apk/release/*-unsigned.apk 2>/dev/null | head -n 1 || true)"
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK="$(ls -1 app/build/outputs/apk/release/*.apk | head -n 1)"
+          fi
+
+          ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
+          SIGNED_APK="app/build/outputs/apk/release/EntenCenter-release-signed.apk"
+
+          zipalign -v -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          apksigner sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias my-app-alias \
+            --ks-pass pass:meinSicheresPasswort123 \
+            --key-pass pass:meinSicheresPasswort123 \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+          apksigner verify --verbose "$SIGNED_APK"
+          rm -f "$ALIGNED_APK"
+          echo "SIGNED_APK_PATH=$SIGNED_APK" >> "$GITHUB_ENV"
+
+      - name: Signierte APK als Artefakt hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-release-apk
+          path: ${{ env.SIGNED_APK_PATH }}

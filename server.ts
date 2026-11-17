@@ -468,6 +468,8 @@ interface NasAddedCategoryGroupRecord {
   titles: string[];
 }
 
+type AdminNotificationMessageType = 'maintenance' | 'new_content' | 'general';
+
 interface NotificationRecord {
   id: string;
   username: string;
@@ -484,6 +486,7 @@ interface NotificationRecord {
     | 'duck_nas_added'
     | 'film_favorite_start'
     | 'admin_broadcast';
+  messageType?: AdminNotificationMessageType;
   senderLabel?: string;
   categoryItems?: NasAddedCategoryGroupRecord[];
   totalAddedCount?: number;
@@ -6588,6 +6591,59 @@ app.delete('/api/nas/notifications', requireNasAuth, (req: AuthedRequest, res: R
   res.json({ alerts: [] });
 });
 
+function normalizeAdminNotificationType(raw?: unknown): AdminNotificationMessageType {
+  if (typeof raw !== 'string') return 'general';
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'maintenance' || normalized === 'wartung') return 'maintenance';
+  if (normalized === 'new_content' || normalized === 'neue_inhalte' || normalized === 'neue inhalte') {
+    return 'new_content';
+  }
+  return 'general';
+}
+
+function formatAdminBroadcastNotification(
+  messageType: AdminNotificationMessageType,
+  rawTitle: string,
+  rawMessage: string,
+  actorName: string
+): {
+  formattedTitle: string;
+  formattedMessage: string;
+  provider: string;
+  senderLabel: string;
+} {
+  if (messageType === 'maintenance') {
+    const hasPrefix = /^(\[?wartung\]?:?\s*)/i.test(rawTitle);
+    const formattedTitle = hasPrefix ? rawTitle : `[Wartung] ${rawTitle}`;
+    const formattedMessage = `Wartungshinweis · System & NAS\n${rawMessage}`;
+    return {
+      formattedTitle,
+      formattedMessage,
+      provider: 'EntenCenter Wartung',
+      senderLabel: `Wartung · Admin (${actorName})`,
+    };
+  }
+
+  if (messageType === 'new_content') {
+    const hasPrefix = /^(\[?neue\s+inhalte\]?:?\s*)/i.test(rawTitle);
+    const formattedTitle = hasPrefix ? rawTitle : `[Neue Inhalte] ${rawTitle}`;
+    const formattedMessage = `Neu in der Mediathek verfügbar\n${rawMessage}`;
+    return {
+      formattedTitle,
+      formattedMessage,
+      provider: 'EntenCenter Mediathek',
+      senderLabel: `Neue Inhalte · Admin (${actorName})`,
+    };
+  }
+
+  return {
+    formattedTitle: rawTitle,
+    formattedMessage: rawMessage,
+    provider: 'EntenCenter Admin',
+    senderLabel: `Allgemein · Admin (${actorName})`,
+  };
+}
+
 function buildAdminBroadcastHistory(store: NotificationsStore) {
   const grouped = new Map<
     string,
@@ -6595,6 +6651,7 @@ function buildAdminBroadcastHistory(store: NotificationsStore) {
       broadcastId: string;
       title: string;
       message: string;
+      messageType: AdminNotificationMessageType;
       createdAt: string;
       senderLabel: string;
       recipientCount: number;
@@ -6611,6 +6668,7 @@ function buildAdminBroadcastHistory(store: NotificationsStore) {
         broadcastId: key,
         title: alert.seriesTitle,
         message: alert.info,
+        messageType: normalizeAdminNotificationType(alert.messageType),
         createdAt: alert.createdAt,
         senderLabel: alert.senderLabel || 'Admin',
         recipientCount: 1,
@@ -6642,13 +6700,15 @@ app.post('/api/nas/admin/notifications', requireNasAuth, (req: AuthedRequest, re
   const actor = requireNasAdmin(req, res);
   if (!actor) return;
 
-  const { title, message } = (req.body ?? {}) as {
+  const { title, message, messageType } = (req.body ?? {}) as {
     title?: string;
     message?: string;
+    messageType?: unknown;
   };
 
   const cleanTitle = typeof title === 'string' ? title.trim() : '';
   const cleanMessage = typeof message === 'string' ? message.trim() : '';
+  const normalizedType = normalizeAdminNotificationType(messageType);
 
   if (cleanTitle.length < 2 || cleanTitle.length > 120) {
     res.status(400).json({
@@ -6679,19 +6739,22 @@ app.post('/api/nas/admin/notifications', requireNasAuth, (req: AuthedRequest, re
   const nowIso = new Date().toISOString();
   const dateStr = nowIso.slice(0, 10);
   const batchId = `admin_msg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-  const senderLabel = `Admin · ${actor.displayName || actor.username}`;
+  const actorDisplayName = actor.displayName || actor.username;
+  const { formattedTitle, formattedMessage, provider, senderLabel } =
+    formatAdminBroadcastNotification(normalizedType, cleanTitle, cleanMessage, actorDisplayName);
 
   const createdAlerts: NotificationRecord[] = allUsers.map((u) => ({
     id: `${batchId}_${u.username}`,
     username: u.username,
-    seriesTitle: cleanTitle,
-    info: cleanMessage,
-    provider: 'EntenCenter Admin',
+    seriesTitle: formattedTitle,
+    info: formattedMessage,
+    provider,
     releaseDate: dateStr,
     releaseId: batchId,
     createdAt: nowIso,
     read: false,
     triggerType: 'admin_broadcast',
+    messageType: normalizedType,
     senderLabel,
   }));
 
@@ -6700,7 +6763,8 @@ app.post('/api/nas/admin/notifications', requireNasAuth, (req: AuthedRequest, re
 
   appendWal('ADMIN_NOTIFICATION_BROADCAST', actor.username, {
     broadcastId: batchId,
-    title: cleanTitle,
+    messageType: normalizedType,
+    title: formattedTitle,
     recipientCount: allUsers.length,
   });
   broadcastNasStatus('nas:notifications_updated');
@@ -6708,8 +6772,9 @@ app.post('/api/nas/admin/notifications', requireNasAuth, (req: AuthedRequest, re
   res.json({
     broadcast: {
       broadcastId: batchId,
-      title: cleanTitle,
-      message: cleanMessage,
+      title: formattedTitle,
+      message: formattedMessage,
+      messageType: normalizedType,
       createdAt: nowIso,
       senderLabel,
       recipientCount: allUsers.length,
@@ -10872,6 +10937,412 @@ app.post(
     }
   }
 );
+
+function isApkArtifactName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.includes('apk') || lower.includes('android-release') || lower.includes('android-debug');
+}
+
+function isSignedReleaseArtifactName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.includes('release') || lower.includes('signed');
+}
+
+function sanitizeApkFilename(artifactName: string, rawFileName?: string): string {
+  const candidate = (rawFileName || '').trim();
+  if (candidate && candidate.toLowerCase().endsWith('.apk')) {
+    return candidate.replace(/[^a-zA-Z0-9._-]/g, '-');
+  }
+  const lower = artifactName.toLowerCase();
+  if (lower === 'signed-release-apk') return 'EntenCenter-release-signed.apk';
+  if (lower === 'entencenter-debug-apk') return 'EntenCenter-debug.apk';
+  const cleaned = artifactName.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^-+|-+$/g, '') || 'EntenCenter';
+  return cleaned.toLowerCase().endsWith('.apk') ? cleaned : `${cleaned}.apk`;
+}
+
+function findExtractedApkFiles(dir: string): string[] {
+  const matches: string[] = [];
+  const walk = (currentDir: string) => {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.apk')) {
+        matches.push(fullPath);
+      }
+    }
+  };
+  walk(dir);
+  matches.sort((a, b) => {
+    const aLower = path.basename(a).toLowerCase();
+    const bLower = path.basename(b).toLowerCase();
+    const aScore = (aLower.includes('release') ? 2 : 0) + (aLower.includes('signed') ? 1 : 0);
+    const bScore = (bLower.includes('release') ? 2 : 0) + (bLower.includes('signed') ? 1 : 0);
+    return bScore - aScore;
+  });
+  return matches;
+}
+
+interface GithubWorkflowRunRecord {
+  id: number;
+  name?: string;
+  path?: string;
+  run_number?: number;
+  event?: string;
+  status?: string;
+  conclusion?: string | null;
+  head_branch?: string;
+  head_sha?: string;
+  html_url?: string;
+  created_at?: string;
+  updated_at?: string;
+  actor?: { login?: string | null } | null;
+  head_commit?: { message?: string | null } | null;
+}
+
+interface GithubArtifactRecord {
+  id: number;
+  name: string;
+  size_in_bytes: number;
+  archive_download_url: string;
+  expired: boolean;
+  created_at: string;
+  expires_at?: string | null;
+  workflow_run?: {
+    id?: number;
+    head_branch?: string;
+    head_sha?: string;
+  } | null;
+}
+
+app.get(
+  '/api/nas/system/update/apk/latest',
+  requireNasAuth,
+  async (req: AuthedRequest, res: Response) => {
+    const settings = readJsonFile<NasSyncSettings>('settings.json', {
+      syncMode: 'manual',
+      lastScanTimestamp: null,
+    });
+    const current = getNormalizedAppUpdateState(settings);
+
+    const queryRepo = typeof req.query.repository === 'string' ? req.query.repository : undefined;
+    const targetRepo = queryRepo ? normalizeGithubRepoInput(queryRepo) : current.repository;
+    if (!targetRepo) {
+      res.status(400).json({
+        error: 'Bitte gib ein gültiges GitHub-Repository im Format „Besitzer/Repository“ an.',
+      });
+      return;
+    }
+
+    const branchFilter =
+      typeof req.query.branch === 'string' && req.query.branch.trim()
+        ? req.query.branch.trim()
+        : null;
+    const token = resolveGithubToken(current);
+
+    try {
+      const runsRes = await githubApiRequest(
+        `https://api.github.com/repos/${targetRepo}/actions/runs?status=success&per_page=30`,
+        token
+      );
+
+      if (runsRes.status === 404) {
+        res.status(404).json({
+          requiresGithubToken: !token,
+          error: token
+            ? `GitHub Actions für „${targetRepo}“ wurden nicht gefunden oder der Token hat keine Actions-Leserechte.`
+            : `GitHub-Repository „${targetRepo}“ wurde nicht gefunden oder ist privat. Bitte hinterlege einen GitHub Personal Access Token.`,
+        });
+        return;
+      }
+
+      if (runsRes.status === 401 || runsRes.status === 403) {
+        const errBody = (await runsRes.json().catch(() => ({}))) as { message?: string };
+        res.status(runsRes.status).json({
+          requiresGithubToken: true,
+          error: `GitHub Actions API verweigert den Zugriff (${runsRes.status}): ${errBody.message ?? 'Bitte GitHub-Token oder Rate-Limit prüfen.'}`,
+        });
+        return;
+      }
+
+      if (!runsRes.ok) {
+        res.status(502).json({
+          error: `GitHub Actions API antwortete mit Status ${runsRes.status}.`,
+        });
+        return;
+      }
+
+      const runsPayload = (await runsRes.json()) as {
+        workflow_runs?: GithubWorkflowRunRecord[];
+      };
+
+      const successfulRuns = (runsPayload.workflow_runs ?? []).filter(
+        (run) =>
+          (run.conclusion === 'success' || (!run.conclusion && run.status === 'completed')) &&
+          (!branchFilter || run.head_branch === branchFilter)
+      );
+
+      const runById = new Map<number, GithubWorkflowRunRecord>();
+      for (const run of successfulRuns) {
+        runById.set(run.id, run);
+      }
+
+      const collected: Array<{ artifact: GithubArtifactRecord; run: GithubWorkflowRunRecord }> = [];
+      const seenArtifactIds = new Set<number>();
+
+      // 1. Repo-wide artifacts endpoint (fast single call)
+      const artifactsRes = await githubApiRequest(
+        `https://api.github.com/repos/${targetRepo}/actions/artifacts?per_page=60`,
+        token
+      );
+      if (artifactsRes.ok) {
+        const artifactsPayload = (await artifactsRes.json()) as {
+          artifacts?: GithubArtifactRecord[];
+        };
+        for (const artifact of artifactsPayload.artifacts ?? []) {
+          if (artifact.expired || !isApkArtifactName(artifact.name)) continue;
+          const runId = artifact.workflow_run?.id;
+          if (!runId) continue;
+          const matchedRun = runById.get(runId);
+          if (!matchedRun) continue;
+          if (!seenArtifactIds.has(artifact.id)) {
+            seenArtifactIds.add(artifact.id);
+            collected.push({ artifact, run: matchedRun });
+          }
+        }
+      }
+
+      // 2. Fallback: inspect top successful Android/APK runs directly if needed
+      if (collected.length === 0 && successfulRuns.length > 0) {
+        const prioritizedRuns = [...successfulRuns]
+          .sort((a, b) => {
+            const aLikely = /apk|android|keystore/i.test(`${a.name ?? ''} ${a.path ?? ''}`) ? 1 : 0;
+            const bLikely = /apk|android|keystore/i.test(`${b.name ?? ''} ${b.path ?? ''}`) ? 1 : 0;
+            return bLikely - aLikely;
+          })
+          .slice(0, 6);
+
+        const perRunResults = await Promise.all(
+          prioritizedRuns.map(async (run) => {
+            const r = await githubApiRequest(
+              `https://api.github.com/repos/${targetRepo}/actions/runs/${run.id}/artifacts?per_page=20`,
+              token
+            );
+            if (!r.ok) return [] as Array<{ artifact: GithubArtifactRecord; run: GithubWorkflowRunRecord }>;
+            const data = (await r.json()) as { artifacts?: GithubArtifactRecord[] };
+            return (data.artifacts ?? [])
+              .filter((a) => !a.expired && isApkArtifactName(a.name))
+              .map((artifact) => ({ artifact, run }));
+          })
+        );
+
+        for (const batch of perRunResults) {
+          for (const entry of batch) {
+            if (!seenArtifactIds.has(entry.artifact.id)) {
+              seenArtifactIds.add(entry.artifact.id);
+              collected.push(entry);
+            }
+          }
+        }
+      }
+
+      collected.sort((a, b) => {
+        const tsDiff = Date.parse(b.artifact.created_at) - Date.parse(a.artifact.created_at);
+        if (Math.abs(tsDiff) > 60_000) return tsDiff;
+        const aSigned = isSignedReleaseArtifactName(a.artifact.name) ? 1 : 0;
+        const bSigned = isSignedReleaseArtifactName(b.artifact.name) ? 1 : 0;
+        if (bSigned !== aSigned) return bSigned - aSigned;
+        return tsDiff;
+      });
+
+      const candidates = collected.slice(0, 6).map(({ artifact, run }) => {
+        const commitFirstLine = (run.head_commit?.message || '').split(/\r?\n/)[0]?.trim() || '';
+        return {
+          artifactId: artifact.id,
+          artifactName: artifact.name,
+          suggestedFilename: sanitizeApkFilename(artifact.name),
+          sizeInBytes: artifact.size_in_bytes,
+          createdAt: artifact.created_at,
+          expiresAt: artifact.expires_at ?? null,
+          expired: artifact.expired,
+          isSignedRelease: isSignedReleaseArtifactName(artifact.name),
+          archiveDownloadUrl: artifact.archive_download_url,
+          workflowRunId: run.id,
+          workflowRunNumber: run.run_number ?? run.id,
+          workflowName: run.name?.trim() || 'Android APK Build',
+          workflowEvent: run.event ?? 'workflow_dispatch',
+          headBranch: run.head_branch ?? artifact.workflow_run?.head_branch ?? current.branch,
+          headSha: run.head_sha ?? artifact.workflow_run?.head_sha ?? '',
+          commitMessage: commitFirstLine,
+          actorLogin: run.actor?.login ?? null,
+          runHtmlUrl:
+            run.html_url ??
+            `https://github.com/${targetRepo}/actions/runs/${run.id}`,
+          proxyDownloadPath: `/api/nas/system/update/apk/download?artifactId=${artifact.id}&repository=${encodeURIComponent(targetRepo)}`,
+        };
+      });
+
+      res.json({
+        repository: targetRepo,
+        checkedAt: new Date().toISOString(),
+        hasGithubToken: Boolean(token),
+        actionsHtmlUrl: `https://github.com/${targetRepo}/actions`,
+        latest: candidates[0] ?? null,
+        recentArtifacts: candidates,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'GitHub Actions API Verbindungsfehler.';
+      res.status(502).json({ error: `GitHub Actions Abfrage fehlgeschlagen: ${msg}` });
+    }
+  }
+);
+
+app.get('/api/nas/system/update/apk/download', async (req: Request, res: Response) => {
+  const username = resolveTokenFromRequest(req);
+  if (!username) {
+    res.status(401).json({ error: 'Ungültige oder fehlende NAS-Session.' });
+    return;
+  }
+
+  const rawArtifactId = typeof req.query.artifactId === 'string' ? req.query.artifactId.trim() : '';
+  if (!/^\d+$/.test(rawArtifactId)) {
+    res.status(400).json({ error: 'Ungültige GitHub Artifact-ID.' });
+    return;
+  }
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const current = getNormalizedAppUpdateState(settings);
+  const queryRepo = typeof req.query.repository === 'string' ? req.query.repository : undefined;
+  const repo = queryRepo ? normalizeGithubRepoInput(queryRepo) : current.repository;
+  if (!repo) {
+    res.status(400).json({ error: 'Ungültiges GitHub-Repository.' });
+    return;
+  }
+
+  const token = resolveGithubToken(current);
+  if (!token) {
+    res.status(401).json({
+      requiresGithubToken: true,
+      error:
+        'Für den direkten APK-Download über GitHub Actions ist ein GitHub Personal Access Token (mit actions:read / repo) erforderlich.',
+    });
+    return;
+  }
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'entencenter-apk-'));
+  let cleanupDone = false;
+  const cleanupTemp = () => {
+    if (cleanupDone) return;
+    cleanupDone = true;
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    } catch {
+      // Ignorieren falls bereits bereinigt
+    }
+  };
+
+  try {
+    const metaRes = await githubApiRequest(
+      `https://api.github.com/repos/${repo}/actions/artifacts/${rawArtifactId}`,
+      token
+    );
+    if (!metaRes.ok) {
+      cleanupTemp();
+      res.status(metaRes.status === 404 ? 404 : 502).json({
+        error: `GitHub Actions Artefakt #${rawArtifactId} konnte nicht abgerufen werden (Status ${metaRes.status}).`,
+      });
+      return;
+    }
+
+    const meta = (await metaRes.json()) as GithubArtifactRecord;
+    if (meta.expired) {
+      cleanupTemp();
+      res.status(410).json({
+        error: 'Dieses GitHub Actions Build-Artefakt ist abgelaufen. Bitte starte einen neuen Build auf GitHub.',
+      });
+      return;
+    }
+
+    const zipRes = await fetch(
+      `https://api.github.com/repos/${repo}/actions/artifacts/${rawArtifactId}/zip`,
+      {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${token}`,
+          'User-Agent': 'EntenCenter-Updater/1.0',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+        redirect: 'follow',
+      }
+    );
+
+    if (!zipRes.ok) {
+      cleanupTemp();
+      res.status(zipRes.status === 401 || zipRes.status === 403 ? zipRes.status : 502).json({
+        requiresGithubToken: zipRes.status === 401 || zipRes.status === 403,
+        error: `GitHub-Artefakt-Download fehlgeschlagen (Status ${zipRes.status}).`,
+      });
+      return;
+    }
+
+    const zipPath = path.join(tmpRoot, 'artifact.zip');
+    const extractDir = path.join(tmpRoot, 'extracted');
+    fs.mkdirSync(extractDir, { recursive: true });
+    const arrayBuf = await zipRes.arrayBuffer();
+    fs.writeFileSync(zipPath, Buffer.from(arrayBuf));
+
+    let sendPath = zipPath;
+    let downloadName = `${meta.name.replace(/[^a-zA-Z0-9._-]/g, '-')}.zip`;
+    let contentType = 'application/zip';
+
+    try {
+      await execFileAsync('unzip', ['-o', '-q', zipPath, '-d', extractDir]);
+      const apkFiles = findExtractedApkFiles(extractDir);
+      if (apkFiles.length > 0) {
+        sendPath = apkFiles[0];
+        downloadName = sanitizeApkFilename(meta.name, path.basename(sendPath));
+        contentType = 'application/vnd.android.package-archive';
+      }
+    } catch {
+      // Fallback: ZIP-Archiv unverändert ausliefern, falls unzip scheitert
+    }
+
+    const stat = fs.statSync(sendPath);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Cache-Control', 'no-store');
+
+    appendWal('ANDROID_APK_DOWNLOADED', username, {
+      repository: repo,
+      artifactId: meta.id,
+      artifactName: meta.name,
+      filename: downloadName,
+    });
+
+    const stream = fs.createReadStream(sendPath);
+    res.on('finish', cleanupTemp);
+    res.on('close', cleanupTemp);
+    stream.on('error', (streamErr) => {
+      console.error('Fehler beim Senden der APK:', streamErr);
+      cleanupTemp();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Fehler beim Streamen der APK-Datei.' });
+      }
+    });
+    stream.pipe(res);
+  } catch (err) {
+    cleanupTemp();
+    const msg = err instanceof Error ? err.message : 'Unbekannter Downloadfehler.';
+    if (!res.headersSent) {
+      res.status(500).json({ error: `APK-Download fehlgeschlagen: ${msg}` });
+    }
+  }
+});
 
 const ANDROID_ICON_FILES: Record<string, string> = {
   mdpi: path.resolve(process.cwd(), 'app/src/main/res/mipmap-mdpi/ic_launcher.png'),

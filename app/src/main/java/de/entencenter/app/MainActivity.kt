@@ -30,6 +30,16 @@ class MainActivity : AppCompatActivity() {
             "https://ais-pre-ii5lexc2ebcftvjgslcen5-970238530367.europe-west2.run.app"
     }
 
+    private fun hideCustomView() {
+        val activeCustomView = customView ?: return
+        rootContainer.removeView(activeCustomView)
+        customView = null
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+        webView.visibility = View.VISIBLE
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -86,13 +96,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onHideCustomView() {
-                    val activeCustomView = customView ?: return
-                    rootContainer.removeView(activeCustomView)
-                    customView = null
-                    customViewCallback?.onCustomViewHidden()
-                    customViewCallback = null
-                    webView.visibility = View.VISIBLE
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    hideCustomView()
                 }
             }
         }
@@ -103,7 +107,7 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (customView != null) {
-                    webView.webChromeClient?.onHideCustomView()
+                    hideCustomView()
                 } else if (webView.canGoBack()) {
                     webView.goBack()
                 } else {

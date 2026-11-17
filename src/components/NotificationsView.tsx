@@ -19,9 +19,12 @@ interface NotificationsViewProps {
 
 type NotificationFilter = 'all' | 'unread' | 'read';
 
-function getTriggerLabel(triggerType: NasNotification['triggerType']): string {
-  switch (triggerType) {
+function getTriggerLabel(n: NasNotification): string {
+  switch (n.triggerType) {
     case 'admin_broadcast':
+      if (n.messageType === 'maintenance') return 'Admin · Wartung';
+      if (n.messageType === 'new_content') return 'Admin · Neue Inhalte';
+      if (n.messageType === 'general') return 'Admin · Allgemein';
       return 'Admin-Mitteilung';
     case 'duck_nas_added':
       return 'Neue NAS-Inhalte';
@@ -86,7 +89,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           n.provider,
           n.senderLabel ?? '',
           n.releaseDate,
-          getTriggerLabel(n.triggerType),
+          getTriggerLabel(n),
         ]
           .join(' ')
           .toLowerCase();
@@ -382,16 +385,27 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                   </button>
 
                   <div className="space-y-1.5 min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] tabular-nums">
                       {!n.read && (
-                        <span className="px-2 py-0.5 rounded bg-amber-400/20 border border-amber-400/40 text-[11px] font-semibold text-amber-300">
-                          Neu
+                        <span className="font-semibold text-amber-300">
+                          Neu ·
                         </span>
                       )}
-                      <span className="px-2 py-0.5 rounded bg-[#0B0E14] border border-slate-800 text-[11px] text-slate-300">
-                        {getTriggerLabel(n.triggerType)}
+                      <span
+                        className={
+                          n.triggerType === 'admin_broadcast'
+                            ? n.messageType === 'maintenance'
+                              ? 'font-semibold text-amber-300'
+                              : n.messageType === 'new_content'
+                                ? 'font-semibold text-emerald-300'
+                                : 'font-semibold text-sky-300'
+                            : 'font-medium text-slate-300'
+                        }
+                      >
+                        {getTriggerLabel(n)}
                       </span>
-                      <span className="text-[11px] text-slate-400 tabular-nums">
+                      <span aria-hidden="true" className="text-slate-600">·</span>
+                      <span className="text-slate-400">
                         {n.senderLabel ?? n.provider} · {n.releaseDate}
                       </span>
                     </div>

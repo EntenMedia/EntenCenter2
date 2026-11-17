@@ -18,6 +18,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  AndroidApkArtifactCandidate,
+  AndroidApkArtifactsResponse,
   AppUpdateConfig,
   AppUpdateInstallResult,
   GithubUpdateCandidate,
@@ -32,6 +34,16 @@ function formatDateTime(iso: string | null): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
   return new Date(ts).toLocaleString('de-DE');
+}
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) {
+    return `${mb.toFixed(1).replace('.', ',')} MB`;
+  }
+  const kb = Math.max(1, Math.round(bytes / 1024));
+  return `${kb} KB`;
 }
 
 export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => {
@@ -53,6 +65,62 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
   const [repoInput, setRepoInput] = useState('EntenMedia/EntenCenter2');
   const [branchInput, setBranchInput] = useState('main');
   const [tokenInput, setTokenInput] = useState('');
+
+  const [apkData, setApkData] = useState<AndroidApkArtifactsResponse | null>(null);
+  const [apkLoading, setApkLoading] = useState(true);
+  const [apkRefreshing, setApkRefreshing] = useState(false);
+  const [apkError, setApkError] = useState<string | null>(null);
+  const [apkRequiresToken, setApkRequiresToken] = useState(false);
+  const apkLoadedRef = React.useRef(false);
+
+  const loadLatestApkBuild = useCallback(
+    async (options?: { repository?: string; silent?: boolean }) => {
+      const isInitial = !options?.silent && !apkLoadedRef.current;
+      if (isInitial) {
+        setApkLoading(true);
+      } else {
+        setApkRefreshing(true);
+      }
+      setApkError(null);
+      setApkRequiresToken(false);
+
+      try {
+        const params = new URLSearchParams();
+        if (options?.repository?.trim()) {
+          params.set('repository', options.repository.trim());
+        }
+        const qs = params.toString();
+        const res = await fetch(
+          `/api/nas/system/update/apk/latest${qs ? `?${qs}` : ''}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const payload = (await res.json().catch(() => ({}))) as AndroidApkArtifactsResponse & {
+          error?: string;
+          requiresGithubToken?: boolean;
+        };
+
+        if (!res.ok) {
+          setApkData(null);
+          setApkRequiresToken(Boolean(payload.requiresGithubToken));
+          setApkError(
+            payload.error || 'GitHub Actions Builds konnten nicht abgerufen werden.'
+          );
+          return;
+        }
+
+        setApkData(payload);
+      } catch {
+        setApkError('Verbindung zur GitHub Actions API fehlgeschlagen.');
+      } finally {
+        apkLoadedRef.current = true;
+        setApkLoading(false);
+        setApkRefreshing(false);
+      }
+    },
+    [token]
+  );
 
   const loadStatus = useCallback(async () => {
     setLoadingConfig(true);
@@ -78,7 +146,8 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
 
   useEffect(() => {
     void loadStatus();
-  }, [loadStatus]);
+    void loadLatestApkBuild();
+  }, [loadStatus, loadLatestApkBuild]);
 
   const handleCheckForUpdates = async () => {
     if (checking || installing) return;
@@ -239,6 +308,7 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
       setBranchInput(data.branch);
       setTokenInput('');
       setSettingsNotice('GitHub-Einstellungen gespeichert.');
+      void loadLatestApkBuild({ repository: data.repository, silent: true });
     } catch {
       setErrorMessage('Verbindung zum NAS beim Speichern fehlgeschlagen.');
     } finally {
@@ -265,10 +335,18 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
         setConfig(data);
         setTokenInput('');
         setSettingsNotice('GitHub-Token entfernt.');
+        void loadLatestApkBuild({ repository: data.repository, silent: true });
       }
     } finally {
       setSavingSettings(false);
     }
+  };
+
+  const buildDirectApkHref = (artifact: AndroidApkArtifactCandidate, hasGithubToken: boolean): string => {
+    if (hasGithubToken) {
+      return `${artifact.proxyDownloadPath}&token=${encodeURIComponent(token)}`;
+    }
+    return artifact.runHtmlUrl;
   };
 
   return (
@@ -508,6 +586,214 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
                   </button>
                 </div>
               </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Android App Update: Direkter APK-Download vom neuesten erfolgreichen GitHub Actions Build */}
+      <div className="p-5 sm:p-6 bg-[#121722] border border-slate-800/80 rounded-xl space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Smartphone className="w-4 h-4 text-amber-400 shrink-0" />
+              <h2 className="font-display text-base font-semibold text-white">
+                Android App Update (GitHub Actions APK)
+              </h2>
+            </div>
+            <p className="text-xs text-slate-400">
+              Ruft über die GitHub Actions API das neueste erfolgreich erstellte APK-Artefakt für{' '}
+              <span className="text-slate-200 font-mono">{config?.repository ?? repoInput}</span> ab,
+              damit du die Android-App direkt manuell aktualisieren kannst.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void loadLatestApkBuild({ repository: repoInput.trim() || undefined, silent: true })}
+            disabled={apkLoading || apkRefreshing}
+            className="px-4 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 disabled:opacity-60 text-slate-200 text-xs font-medium flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${apkLoading || apkRefreshing ? 'animate-spin' : ''}`} />
+            <span>{apkLoading || apkRefreshing ? 'Prüfe Builds...' : 'Builds aktualisieren'}</span>
+          </button>
+        </div>
+
+        {apkLoading ? (
+          <div className="p-5 rounded-xl bg-[#0F141E] border border-slate-800/80 space-y-3 animate-pulse">
+            <div className="h-4 w-48 rounded bg-slate-800/80" />
+            <div className="h-3 w-80 max-w-full rounded bg-slate-800/60" />
+            <div className="h-9 w-36 rounded-lg bg-slate-800/70" />
+          </div>
+        ) : apkError ? (
+          <div
+            role="alert"
+            className="p-4 rounded-xl bg-rose-950/35 border border-rose-500/40 text-xs text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-medium text-rose-100">{apkError}</p>
+                {apkRequiresToken && (
+                  <p className="text-rose-200/80">
+                    Hinterlege in der GitHub-Konfiguration unten einen Personal Access Token mit Leserechten.
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {apkRequiresToken && (
+                <button
+                  type="button"
+                  onClick={() => setRepoSettingsOpen(true)}
+                  className="px-3 py-1.5 rounded-lg bg-rose-900/50 hover:bg-rose-800/60 border border-rose-400/40 text-xs font-medium text-rose-100 whitespace-nowrap"
+                >
+                  Token konfigurieren
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void loadLatestApkBuild({ repository: repoInput.trim() || undefined, silent: true })}
+                className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 whitespace-nowrap"
+              >
+                Erneut prüfen
+              </button>
+            </div>
+          </div>
+        ) : apkData?.latest ? (
+          <div className="p-5 rounded-xl bg-[#0F141E] border border-amber-400/40 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="space-y-1.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400 tabular-nums">
+                  <span className="font-semibold text-amber-300">
+                    {apkData.latest.isSignedRelease ? 'Signierte Release-APK' : 'Android APK Build'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-slate-200">
+                    Build #{apkData.latest.workflowRunNumber}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono">Branch {apkData.latest.headBranch}</span>
+                  {apkData.latest.headSha && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">{apkData.latest.headSha.slice(0, 7)}</span>
+                    </>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span>{formatByteSize(apkData.latest.sizeInBytes)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{formatDateTime(apkData.latest.createdAt)}</span>
+                </div>
+
+                <h3 className="font-display text-base font-bold text-white truncate">
+                  {apkData.latest.suggestedFilename}
+                </h3>
+
+                <p className="text-xs text-slate-400 truncate">
+                  Workflow: <span className="text-slate-200">{apkData.latest.workflowName}</span>
+                  {apkData.latest.commitMessage ? ` — ${apkData.latest.commitMessage}` : ''}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <a
+                  href={apkData.latest.runHtmlUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3.5 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 hover:text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Build auf GitHub</span>
+                </a>
+
+                <a
+                  href={buildDirectApkHref(apkData.latest, apkData.hasGithubToken)}
+                  download={apkData.hasGithubToken ? apkData.latest.suggestedFilename : undefined}
+                  target={apkData.hasGithubToken ? undefined : '_blank'}
+                  rel={apkData.hasGithubToken ? undefined : 'noopener noreferrer'}
+                  className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download APK</span>
+                </a>
+              </div>
+            </div>
+
+            {!apkData.hasGithubToken && (
+              <div className="pt-3 border-t border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span>
+                  Hinweis: GitHub verlangt für den direkten Artefakt-Dateidownload eine Authentifizierung.
+                  Ohne hinterlegten Token öffnet „Download APK“ direkt den erfolgreichen GitHub-Build; mit Token
+                  lädt EntenCenter die fertige <span className="font-mono text-slate-300">.apk</span>-Datei direkt herunter.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRepoSettingsOpen(true)}
+                  className="text-amber-300 hover:text-amber-200 font-medium underline underline-offset-2 whitespace-nowrap shrink-0 self-start sm:self-auto"
+                >
+                  GitHub-Token hinterlegen
+                </button>
+              </div>
+            )}
+
+            {apkData.recentArtifacts.length > 1 && (
+              <div className="pt-3 border-t border-slate-800/80 space-y-2">
+                <p className="text-[11px] font-medium text-slate-400">
+                  Weitere erfolgreiche APK-Builds auf GitHub Actions
+                </p>
+                <div className="divide-y divide-slate-800/70">
+                  {apkData.recentArtifacts.slice(1).map((item) => (
+                    <div
+                      key={item.artifactId}
+                      className="py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-medium text-slate-200 truncate">
+                          {item.suggestedFilename}
+                        </p>
+                        <p className="text-[11px] text-slate-400 tabular-nums font-mono truncate">
+                          Build #{item.workflowRunNumber} · {item.workflowName} · {item.headBranch} ·{' '}
+                          {formatByteSize(item.sizeInBytes)} · {formatDateTime(item.createdAt)}
+                        </p>
+                      </div>
+                      <a
+                        href={buildDirectApkHref(item, apkData.hasGithubToken)}
+                        download={apkData.hasGithubToken ? item.suggestedFilename : undefined}
+                        target={apkData.hasGithubToken ? undefined : '_blank'}
+                        rel={apkData.hasGithubToken ? undefined : 'noopener noreferrer'}
+                        className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 hover:text-amber-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 w-fit"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download APK</span>
+                      </a>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="p-5 rounded-xl bg-[#0F141E] border border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-slate-200">
+                Kein aktives APK-Build-Artefakt in den letzten erfolgreichen GitHub Actions Runs gefunden.
+              </p>
+              <p className="text-[11px] text-slate-400">
+                Starte auf GitHub den Workflow „Auto-Generate Keystore &amp; Build Signed APK“ oder „Build EntenCenter Android APK“,
+                damit hier ein direkter Download-Link erscheint.
+              </p>
+            </div>
+            {apkData?.actionsHtmlUrl && (
+              <a
+                href={apkData.actionsHtmlUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3.5 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 whitespace-nowrap shrink-0 w-fit"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                <span>GitHub Actions öffnen</span>
+              </a>
             )}
           </div>
         )}

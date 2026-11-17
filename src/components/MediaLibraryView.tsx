@@ -200,6 +200,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       setSelectedCategory('all');
       setSelectedMediaId(null);
       setSearchQuery('');
+      setSelectedGenre('all');
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      window.requestAnimationFrame(() => {
+        window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      });
     }
   }, [homeResetSignal]);
 

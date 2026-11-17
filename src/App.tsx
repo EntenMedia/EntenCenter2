@@ -383,6 +383,36 @@ export default function App() {
     }
   }, [section, user?.role]);
 
+  const scrollViewportToTop = useCallback(() => {
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    document.documentElement.scrollTop = 0;
+    document.body.scrollTop = 0;
+  }, []);
+
+  useEffect(() => {
+    scrollViewportToTop();
+    const rafId = window.requestAnimationFrame(() => {
+      scrollViewportToTop();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [section, homeResetSignal, scrollViewportToTop]);
+
+  const navigateToSection = useCallback(
+    (targetSection: SectionId, closeMobile = false) => {
+      setNotificationsOpen(false);
+      setNasStatusMenuOpen(false);
+      setSection(targetSection);
+      if (targetSection === 'library') {
+        setHomeResetSignal((n) => n + 1);
+      }
+      if (closeMobile) {
+        setMobileMenuOpen(false);
+      }
+      scrollViewportToTop();
+    },
+    [scrollViewportToTop]
+  );
+
   // Echtzeit-Verbindungsstatus zum NAS (WebSocket mit automatischem Polling-Fallback)
   const [nasConnStatus, setNasConnStatus] = useState<
     'connecting' | 'connected' | 'reconnecting' | 'offline'
@@ -1067,6 +1097,9 @@ export default function App() {
     persistStoredSession(newToken, loggedInUser);
     setToken(newToken);
     setUser(loggedInUser);
+    setSection('library');
+    setHomeResetSignal((n) => n + 1);
+    scrollViewportToTop();
   };
 
   const handleManualLogout = () => {
@@ -1074,6 +1107,8 @@ export default function App() {
     clearStoredSession();
     setToken(null);
     setUser(null);
+    setSection('library');
+    setHomeResetSignal((n) => n + 1);
     setLibraryItems([]);
     setCalendarReleases([]);
     setFilmStarts([]);
@@ -1086,6 +1121,7 @@ export default function App() {
     setSavedCollections([]);
     setActivePlayerItem(null);
     setNotificationsOpen(false);
+    setNasStatusMenuOpen(false);
     setAssistantAvatarUrl(DEFAULT_ASSISTANT_AVATAR_URL);
   };
 
@@ -1776,10 +1812,7 @@ export default function App() {
                     <button
                       key={child.id}
                       type="button"
-                      onClick={() => {
-                        setSection(child.id);
-                        if (isMobile) setMobileMenuOpen(false);
-                      }}
+                      onClick={() => navigateToSection(child.id, isMobile)}
                       className={`w-full px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-colors whitespace-nowrap ${
                         childActive
                           ? 'bg-amber-400 text-slate-950 font-semibold'
@@ -1804,10 +1837,7 @@ export default function App() {
         <button
           key={item.id}
           type="button"
-          onClick={() => {
-            setSection(item.id);
-            if (isMobile) setMobileMenuOpen(false);
-          }}
+          onClick={() => navigateToSection(item.id, isMobile)}
           className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors whitespace-nowrap ${
             active
               ? 'bg-amber-400 text-slate-950 font-semibold'
@@ -1842,17 +1872,24 @@ export default function App() {
       <div className={activePlayerItem ? 'hidden' : 'contents'}>
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#0F141E] border-r border-slate-800/80">
-        <div className="h-16 px-5 flex items-center gap-3 border-b border-slate-800/80">
-          <img
-            src={MARCENTE_ASSETS.duckMascot}
-            alt="EntenCenter Gummi-Ente"
-            referrerPolicy="no-referrer"
-            decoding="async"
-            className="w-9 h-9 rounded-lg object-cover border border-slate-700 shrink-0"
-          />
-          <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
-            EntenCenter
-          </span>
+        <div className="h-16 px-5 flex items-center border-b border-slate-800/80">
+          <button
+            type="button"
+            onClick={() => navigateToSection('library')}
+            title="Zur EntenTheke (Startseite)"
+            className="flex items-center gap-3 text-left rounded-lg py-1 -mx-1 px-1 hover:bg-slate-800/50 transition-colors"
+          >
+            <img
+              src={MARCENTE_ASSETS.duckMascot}
+              alt="EntenCenter Gummi-Ente"
+              referrerPolicy="no-referrer"
+              decoding="async"
+              className="w-9 h-9 rounded-lg object-cover border border-slate-700 shrink-0"
+            />
+            <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
+              EntenCenter
+            </span>
+          </button>
         </div>
 
         <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto" aria-label="Hauptnavigation">
@@ -1915,7 +1952,12 @@ export default function App() {
           />
           <aside className="relative w-72 max-w-full bg-[#0F141E] border-r border-slate-800 flex flex-col z-10">
             <div className="h-16 px-5 flex items-center justify-between border-b border-slate-800">
-              <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => navigateToSection('library', true)}
+                title="Zur EntenTheke (Startseite)"
+                className="flex items-center gap-3 text-left rounded-lg py-1 -mx-1 px-1 hover:bg-slate-800/50 transition-colors"
+              >
                 <img
                   src={MARCENTE_ASSETS.duckMascot}
                   alt="EntenCenter Gummi-Ente"
@@ -1924,7 +1966,7 @@ export default function App() {
                   className="w-8 h-8 rounded-lg object-cover"
                 />
                 <span className="font-display text-lg font-bold text-white">EntenCenter</span>
-              </div>
+              </button>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
@@ -2270,7 +2312,11 @@ export default function App() {
                         <p className="text-[11px] text-slate-400">
                           {n.senderLabel ?? n.provider} · {n.releaseDate} ·{' '}
                           {n.triggerType === 'admin_broadcast'
-                            ? 'Admin-Mitteilung'
+                            ? n.messageType === 'maintenance'
+                              ? 'Admin · Wartung'
+                              : n.messageType === 'new_content'
+                                ? 'Admin · Neue Inhalte'
+                                : 'Admin · Allgemein'
                             : n.triggerType === 'duck_nas_added'
                               ? 'Neue NAS-Inhalte'
                               : n.triggerType === 'film_favorite_start'
