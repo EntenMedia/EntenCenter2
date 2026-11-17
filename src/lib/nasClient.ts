@@ -120,40 +120,81 @@ export function installNasApiInterceptor(): void {
   if (typeof window === 'undefined' || interceptorInstalled) return;
   interceptorInstalled = true;
 
-  const originalFetch = window.fetch.bind(window);
-  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    if (typeof input === 'string') {
-      const rewritten = resolveNasUrl(input);
-      return originalFetch(rewritten, init);
-    }
-    if (input instanceof URL) {
-      const rewritten = resolveNasUrl(input.toString());
-      return originalFetch(rewritten, init);
-    }
-    if (input instanceof Request) {
-      const rewritten = resolveNasUrl(input.url);
-      if (rewritten !== input.url) {
-        return originalFetch(new Request(rewritten, input), init);
+  try {
+    const originalFetch = window.fetch.bind(window);
+    const patchedFetch: typeof window.fetch = (
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      if (!getNasBaseUrl()) {
+        return originalFetch(input, init);
       }
-    }
-    return originalFetch(input, init);
-  };
-
-  if (typeof XMLHttpRequest !== 'undefined') {
-    const originalOpen = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function (
-      method: string,
-      url: string | URL,
-      asyncFlag?: boolean,
-      username?: string | null,
-      password?: string | null
-    ) {
-      const rawUrl = typeof url === 'string' ? url : url.toString();
-      const rewritten = resolveNasUrl(rawUrl);
-      if (asyncFlag === undefined) {
-        return originalOpen.call(this, method, rewritten, true);
+      if (typeof input === 'string') {
+        const rewritten = resolveNasUrl(input);
+        return originalFetch(rewritten, init);
       }
-      return originalOpen.call(this, method, rewritten, asyncFlag, username ?? null, password ?? null);
+      if (input instanceof URL) {
+        const rewritten = resolveNasUrl(input.toString());
+        return originalFetch(rewritten, init);
+      }
+      if (input instanceof Request) {
+        const rewritten = resolveNasUrl(input.url);
+        if (rewritten !== input.url) {
+          return originalFetch(new Request(rewritten, input), init);
+        }
+      }
+      return originalFetch(input, init);
     };
+
+    const ownDesc = Object.getOwnPropertyDescriptor(window, 'fetch');
+    if (!ownDesc || ownDesc.configurable) {
+      Object.defineProperty(window, 'fetch', {
+        value: patchedFetch,
+        writable: true,
+        configurable: true,
+      });
+    } else if (ownDesc.writable) {
+      window.fetch = patchedFetch;
+    } else if (typeof globalThis !== 'undefined' && globalThis !== window) {
+      const globalDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+      if (!globalDesc || globalDesc.configurable) {
+        Object.defineProperty(globalThis, 'fetch', {
+          value: patchedFetch,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+  } catch {
+    // Host-Umgebung erlaubt kein Überschreiben von window.fetch (z. B. schreibgeschützter Getter)
+  }
+
+  try {
+    if (typeof XMLHttpRequest !== 'undefined') {
+      const originalOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function (
+        method: string,
+        url: string | URL,
+        asyncFlag?: boolean,
+        username?: string | null,
+        password?: string | null
+      ) {
+        const rawUrl = typeof url === 'string' ? url : url.toString();
+        const rewritten = resolveNasUrl(rawUrl);
+        if (asyncFlag === undefined) {
+          return originalOpen.call(this, method, rewritten, true);
+        }
+        return originalOpen.call(
+          this,
+          method,
+          rewritten,
+          asyncFlag,
+          username ?? null,
+          password ?? null
+        );
+      };
+    }
+  } catch {
+    // XMLHttpRequest-Override optional
   }
 }
