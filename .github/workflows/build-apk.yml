@@ -64,9 +64,19 @@ jobs:
         with:
           cache-provider: 'basic'
 
+      - name: Set up Node.js 22 for Web UI Build
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
       - name: Build and Bundle EntenCenter Web UI into APK
         run: |
-          npm ci
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
           npm run build
           rm -rf app/src/main/assets/www
           mkdir -p app/src/main/assets/www
