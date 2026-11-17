@@ -13,10 +13,11 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, type GenerateContentResponse, ThinkingLevel, Type } from '@google/genai';
 import { createNasJsonStore, type WriteJsonOptions } from './src/server/nasJsonStore.ts';
+import { discoverLocalNasDevices, startMdnsResponder } from './src/server/nasDiscovery.ts';
 
 const execFileAsync = promisify(execFile);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const NAS_DATA_DIR = path.resolve(process.cwd(), 'data', 'marcente-nas');
 const NAS_UPLOADS_DIR = path.resolve(NAS_DATA_DIR, 'uploads');
 const MAX_NAS_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB pro Datei
@@ -2737,6 +2738,29 @@ app.get('/api/nas/fritz-discovery/probe', async (req: Request, res: Response) =>
   res.json(probe);
 });
 
+// Pre-Login & In-App Netzwerk-Discovery: mDNS / Bonjour + SSDP + LAN Port-Scan für NAS-Geräte
+app.get('/api/nas/discovery/scan', async (req: Request, res: Response) => {
+  try {
+    const includeSubnetProbe = req.query.subnetProbe !== '0' && req.query.subnetProbe !== 'false';
+    const result = await discoverLocalNasDevices(req, {
+      includeSubnetProbe,
+      serverPort: PORT,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error: 'Netzwerk-Discovery konnte nicht ausgeführt werden.',
+      detail: err instanceof Error ? err.message : 'Unbekannter Fehler',
+      devices: [],
+      localSubnets: [],
+      methodsUsed: [],
+      durationMs: 0,
+      scannedAt: new Date().toISOString(),
+      summary: 'Netzwerk-Scan fehlgeschlagen.',
+    });
+  }
+});
+
 // Tokenlose Anmeldung über Fritzbox UPnP/DLNA-Discovery im selben Subnetz
 app.post('/api/nas/auth/fritz-tokenless', async (req: Request, res: Response) => {
   const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
@@ -3086,12 +3110,12 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
   const rawNasUser = isFritzUpnpSelected ? '' : (nasConnection?.username ?? '').trim();
   const rawNasSecret =
     !isFritzUpnpSelected && typeof nasConnection?.secret === 'string' ? nasConnection.secret : '';
-  const hasAnyNasDetails = Boolean(rawNasHost || rawNasUser || rawNasSecret || isFritzUpnpSelected);
+  const hasAnyNasDetails = Boolean(rawNasHost || rawNasUser || rawNasSecret);
 
   let nasRecordToSave: StoredNasConnection | null = null;
   if (hasAnyNasDetails) {
-    const reqProto = nasConnection?.protocol;
-    if (!reqProto || !VALID_NAS_PROTOCOLS.has(reqProto)) {
+    const reqProto = nasConnection?.protocol ?? 'smb';
+    if (!VALID_NAS_PROTOCOLS.has(reqProto)) {
       res.status(400).json({ error: 'Bitte wähle einen gültigen NAS-Anmeldeweg.' });
       return;
     }
@@ -3103,7 +3127,7 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
     }
     if (!rawNasHost) {
       res.status(400).json({
-        error: 'Bitte gib eine NAS-IP-Adresse, einen Hostnamen oder eine Server-URL ein.',
+        error: 'Bitte gib für deine optionalen NAS-Zugangsdaten noch einen NAS-Hostnamen oder eine IP-Adresse an (oder lasse beides leer).',
       });
       return;
     }
@@ -12513,6 +12537,7 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`EntenCenter NAS & Web Server läuft auf http://0.0.0.0:${PORT}`);
+    startMdnsResponder({ port: PORT });
   });
 }
 

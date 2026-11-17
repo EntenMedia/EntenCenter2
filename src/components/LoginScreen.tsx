@@ -17,16 +17,21 @@ import {
   WifiOff,
   Wifi,
   Radar,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
 } from 'lucide-react';
 import { MARCENTE_ASSETS } from '../data/coverAssets';
 import {
-  DEFAULT_LOCAL_NAS_URL,
+  buildNasProbeCandidates,
   discoverFritzboxNas,
+  discoverLocalNasDevices,
   FritzboxNasDiscoveryResult,
+  getAndroidDefaultServerUrl,
   getNasBaseUrl,
   hasSavedNasBaseUrl,
+  isMixedContentBlocked,
   isNativeAndroidShell,
-  LOCAL_NAS_PRESETS,
   normalizeNasBaseUrl,
   resolveNasUrl,
   setNasBaseUrl,
@@ -34,6 +39,8 @@ import {
 import {
   ALL_NAS_PROTOCOLS,
   AuthBootstrapResponse,
+  DiscoveredNasDevice,
+  DiscoveredNasService,
   FritzUpnpProbeResult,
   NAS_PROTOCOL_CATALOG,
   NasProtocolId,
@@ -48,11 +55,11 @@ interface LoginScreenProps {
 const INITIAL_NAS_FORM: NasRegistrationConnectionPayload = {
   protocol: 'smb',
   host: '',
-  port: '445',
-  shareOrPath: '/Medien',
+  port: '',
+  shareOrPath: '',
   username: '',
   secret: '',
-  domainOrWorkgroup: 'WORKGROUP',
+  domainOrWorkgroup: '',
   nfsVersion: 'NFSv4.1',
   nfsAuthMode: 'AUTH_SYS',
   sftpAuthMode: 'password',
@@ -67,18 +74,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [bootstrap, setBootstrap] = useState<AuthBootstrapResponse | null>(null);
 
   const [useCustomHomeNas, setUseCustomHomeNas] = useState<boolean>(
-    () => nativeShell || hasSavedNasBaseUrl()
+    () => hasSavedNasBaseUrl()
   );
-  const [homeNasInput, setHomeNasInput] = useState<string>(() => {
-    const existing = getNasBaseUrl();
-    return existing || DEFAULT_LOCAL_NAS_URL;
-  });
+  const [homeNasInput, setHomeNasInput] = useState<string>(() =>
+    hasSavedNasBaseUrl() ? getNasBaseUrl() : ''
+  );
   const [nasStatus, setNasStatus] = useState<'idle' | 'checking' | 'online' | 'unreachable'>('idle');
+  const [mixedContentDirectUrl, setMixedContentDirectUrl] = useState<string | null>(null);
 
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
 
+  const [showOptionalNasSetup, setShowOptionalNasSetup] = useState(false);
   const [nasConn, setNasConn] = useState<NasRegistrationConnectionPayload>(INITIAL_NAS_FORM);
   const [showNasSecret, setShowNasSecret] = useState(false);
 
@@ -88,6 +96,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [discoveryResult, setDiscoveryResult] = useState<FritzboxNasDiscoveryResult | null>(null);
   const [discoveryScanning, setDiscoveryScanning] = useState(false);
   const autoTokenlessAttemptedRef = React.useRef(false);
+  const initialBootstrapRanRef = React.useRef(false);
+
+  const [networkScanDevices, setNetworkScanDevices] = useState<DiscoveredNasDevice[]>([]);
+  const [networkScanning, setNetworkScanning] = useState(false);
+  const [networkScanSummary, setNetworkScanSummary] = useState<string | null>(null);
+  const [networkScanExpanded, setNetworkScanExpanded] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -214,83 +228,224 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     ]
   );
 
-  const fetchBootstrap = useCallback(
-    async (explicitBaseUrl?: string): Promise<boolean> => {
-      const targetBase =
-        explicitBaseUrl !== undefined
-          ? normalizeNasBaseUrl(explicitBaseUrl)
-          : useCustomHomeNas
-            ? normalizeNasBaseUrl(homeNasInput)
-            : '';
-
-      if (nativeShell && !targetBase) {
-        setNasStatus('idle');
-        setBootstrap(null);
-        return false;
-      }
-
-      setNasStatus('checking');
+  const probeSingleBootstrap = useCallback(
+    async (baseTarget: string): Promise<{ ok: boolean; data?: AuthBootstrapResponse }> => {
+      const endpoint = baseTarget
+        ? `${baseTarget}/api/nas/auth/bootstrap`
+        : resolveNasUrl('/api/nas/auth/bootstrap');
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 8000);
       try {
-        const endpoint = targetBase
-          ? `${targetBase}/api/nas/auth/bootstrap`
-          : resolveNasUrl('/api/nas/auth/bootstrap');
-        const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 5000);
         const res = await fetch(endpoint, { signal: controller.signal });
-        window.clearTimeout(timeoutId);
-        if (!res.ok) {
-          setNasStatus('unreachable');
-          setBootstrap(null);
-          return false;
-        }
+        if (!res.ok) return { ok: false };
         const data = (await res.json()) as AuthBootstrapResponse;
-        setBootstrap(data);
-        setNasStatus('online');
-        if (!data.hasUsers) {
-          setMode('register');
+        if (typeof data?.hasUsers !== 'boolean') {
+          return { ok: false };
         }
-        if (data.fritzDiscovery?.enabled) {
-          void runFritzDiscoveryCheck(targetBase, true);
-        } else {
-          setDiscoveryProbe(null);
-        }
-        return true;
+        return { ok: true, data };
       } catch {
-        setBootstrap(null);
-        setNasStatus('unreachable');
-        return false;
+        return { ok: false };
+      } finally {
+        window.clearTimeout(timeoutId);
       }
     },
-    [homeNasInput, nativeShell, runFritzDiscoveryCheck, useCustomHomeNas]
+    []
+  );
+
+  const fetchBootstrap = useCallback(
+    async (explicitBaseUrl?: string): Promise<string | null> => {
+      setMixedContentDirectUrl(null);
+      const useExplicit = explicitBaseUrl !== undefined;
+      const rawTarget = useExplicit
+        ? explicitBaseUrl.trim()
+        : useCustomHomeNas
+          ? homeNasInput.trim()
+          : '';
+
+      const candidates = rawTarget
+        ? buildNasProbeCandidates(rawTarget)
+        : [nativeShell ? getAndroidDefaultServerUrl() : ''];
+
+      setNasStatus('checking');
+      for (const candidate of candidates) {
+        const result = await probeSingleBootstrap(candidate);
+        if (result.ok && result.data) {
+          if (rawTarget && candidate) {
+            setHomeNasInput(candidate);
+            setNasBaseUrl(candidate);
+          }
+          setBootstrap(result.data);
+          setNasStatus('online');
+          if (!result.data.hasUsers) {
+            setMode('register');
+          }
+          if (result.data.fritzDiscovery?.enabled) {
+            void runFritzDiscoveryCheck(candidate, true);
+          } else {
+            setDiscoveryProbe(null);
+          }
+          return candidate;
+        }
+      }
+
+      const mixedCandidate = candidates.find((c) => isMixedContentBlocked(c)) ?? null;
+      setMixedContentDirectUrl(mixedCandidate);
+      setBootstrap(null);
+      setNasStatus('unreachable');
+      return null;
+    },
+    [homeNasInput, nativeShell, probeSingleBootstrap, runFritzDiscoveryCheck, useCustomHomeNas]
   );
 
   useEffect(() => {
-    // Im nativen Tablet-APK oder bei bereits gespeichertem Heim-NAS still vorprüfen, ohne den Login zu blockieren
-    if (!nativeShell || hasSavedNasBaseUrl()) {
-      void fetchBootstrap();
-    }
-  }, [fetchBootstrap, nativeShell]);
+    if (initialBootstrapRanRef.current) return;
+    initialBootstrapRanRef.current = true;
+    void fetchBootstrap();
+  }, [fetchBootstrap]);
 
   const applyHomeNasTarget = useCallback((): string => {
-    if (!useCustomHomeNas && !nativeShell) {
+    if (!useCustomHomeNas || !homeNasInput.trim()) {
       setNasBaseUrl('');
-      return '';
+      return nativeShell ? getAndroidDefaultServerUrl() : '';
     }
-    const normalized = normalizeNasBaseUrl(homeNasInput) || DEFAULT_LOCAL_NAS_URL;
+    const normalized = normalizeNasBaseUrl(homeNasInput);
+    if (!normalized) {
+      setNasBaseUrl('');
+      return nativeShell ? getAndroidDefaultServerUrl() : '';
+    }
     setHomeNasInput(normalized);
     setNasBaseUrl(normalized);
     return normalized;
   }, [homeNasInput, nativeShell, useCustomHomeNas]);
 
+  const formatUnreachableError = useCallback(
+    (target: string): string => {
+      if (target && isMixedContentBlocked(target)) {
+        return `Dein Browser blockiert direkte http://-Verbindungen (wie ${target}) von einer HTTPS-Seite aus (Mixed-Content-Schutz). Öffne die Adresse direkt unten im neuen Tab oder verwende die Android-APK.`;
+      }
+      if (/^:?\d{1,5}$/.test(homeNasInput.trim()) && nativeShell) {
+        return 'Bitte gib zusammen mit dem Port noch die IP-Adresse oder den Hostnamen deines Servers ein (z. B. 192.168.x.x:3000) oder nutze den Standard-Server.';
+      }
+      const shownTarget = target || (typeof window !== 'undefined' ? window.location.origin : '');
+      return `Server unter "${shownTarget}" nicht erreichbar. Prüfe Adresse, Firewall/Port-Freigabe (z. B. Port 3000) oder schalte auf "Standard-Server (Ohne Vorgabe)" um.`;
+    },
+    [homeNasInput, nativeShell]
+  );
+
   const handleTestHomeNas = async () => {
     setError(null);
-    const activeTarget = applyHomeNasTarget();
-    const ok = await fetchBootstrap(activeTarget);
-    if (!ok) {
-      setError(
-        `Lokales Heim-NAS unter "${activeTarget || window.location.origin}" aktuell nicht erreichbar. Prüfe IP-Adresse, Port (Standard :3000) und WLAN-Verbindung.`
-      );
+    if (useCustomHomeNas && homeNasInput.trim()) {
+      const normalized = normalizeNasBaseUrl(homeNasInput);
+      if (!normalized) {
+        setError(formatUnreachableError(homeNasInput.trim()));
+        return;
+      }
+      const reachable = await fetchBootstrap(homeNasInput);
+      if (reachable === null) {
+        setError(formatUnreachableError(normalized));
+      }
+      return;
     }
+
+    const activeTarget = applyHomeNasTarget();
+    const reachable = await fetchBootstrap('');
+    if (reachable === null) {
+      setError(formatUnreachableError(activeTarget));
+    }
+  };
+
+  const mapVendorToApiVendor = (
+    vendor: DiscoveredNasDevice['vendor']
+  ): NonNullable<NasRegistrationConnectionPayload['apiVendor']> => {
+    switch (vendor) {
+      case 'Synology':
+        return 'Synology DSM';
+      case 'QNAP':
+        return 'QNAP QTS';
+      case 'TrueNAS':
+        return 'TrueNAS Scale';
+      case 'Unraid':
+        return 'Unraid';
+      case 'OpenMediaVault':
+        return 'OpenMediaVault';
+      default:
+        return 'Synology DSM';
+    }
+  };
+
+  const runNetworkNasScan = useCallback(async () => {
+    setNetworkScanning(true);
+    setNetworkScanExpanded(true);
+    setError(null);
+    try {
+      const targetBase = useCustomHomeNas ? homeNasInput : '';
+      const result = await discoverLocalNasDevices({
+        baseUrl: targetBase,
+        includeSubnetProbe: true,
+      });
+      setNetworkScanDevices(result.devices);
+      setNetworkScanSummary(result.summary);
+    } catch {
+      setNetworkScanSummary('Netzwerk-Suche konnte nicht ausgeführt werden.');
+    } finally {
+      setNetworkScanning(false);
+    }
+  }, [homeNasInput, useCustomHomeNas]);
+
+  const handleSelectDiscoveredServer = async (device: DiscoveredNasDevice) => {
+    const entenSvc = device.services.find((s) => s.protocol === 'entencenter');
+    const targetUrl =
+      device.baseUrl || `http://${device.ip}:${entenSvc?.port || device.port || '3000'}`;
+    setError(null);
+    setUseCustomHomeNas(true);
+    setHomeNasInput(targetUrl);
+    setNasBaseUrl(targetUrl);
+    if (isMixedContentBlocked(targetUrl)) {
+      setMixedContentDirectUrl(targetUrl);
+      setNasStatus('unreachable');
+      setError(formatUnreachableError(targetUrl));
+      return;
+    }
+    const reachable = await fetchBootstrap(targetUrl);
+    if (reachable === null) {
+      setError(formatUnreachableError(targetUrl));
+    }
+  };
+
+  const handleSelectDiscoveredNasStorage = (
+    device: DiscoveredNasDevice,
+    chosenService?: DiscoveredNasService
+  ) => {
+    const fallbackService =
+      chosenService ??
+      device.services.find((s) => s.protocol !== 'entencenter') ??
+      device.services[0];
+    const nextProtocol: NasProtocolId =
+      fallbackService && fallbackService.protocol !== 'entencenter'
+        ? fallbackService.protocol
+        : device.suggestedProtocol;
+    const protoMeta = NAS_PROTOCOL_CATALOG.find((p) => p.id === nextProtocol);
+    const chosenHost = device.ip || device.hostname;
+    const chosenPort = fallbackService?.port || protoMeta?.defaultPort || device.port || '';
+    const chosenPath = fallbackService?.path || device.suggestedShareOrPath || protoMeta?.defaultPath || '/Medien';
+
+    setError(null);
+    setMode('register');
+    setShowOptionalNasSetup(true);
+    setNasConn((prev) => ({
+      ...prev,
+      protocol: nextProtocol,
+      host: chosenHost,
+      port: chosenPort,
+      shareOrPath: chosenPath,
+      useTls:
+        nextProtocol === 'fritz_upnp'
+          ? false
+          : fallbackService?.scheme
+            ? fallbackService.scheme === 'https'
+            : prev.useTls,
+      apiVendor: mapVendorToApiVendor(device.vendor),
+    }));
   };
 
   const isFirstUser = Boolean(
@@ -400,14 +555,39 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     }
   };
 
+  const resolveSubmissionTarget = async (): Promise<string | null> => {
+    if (!useCustomHomeNas || !homeNasInput.trim()) {
+      return applyHomeNasTarget();
+    }
+    const normalized = normalizeNasBaseUrl(homeNasInput);
+    if (!normalized) {
+      return null;
+    }
+    if (nasStatus === 'online') {
+      return applyHomeNasTarget();
+    }
+    const reachable = await fetchBootstrap(homeNasInput);
+    if (reachable !== null) {
+      return reachable;
+    }
+    return applyHomeNasTarget();
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password) return;
 
-    const targetNas = applyHomeNasTarget();
     setError(null);
     setLoading(true);
+    let targetNas = '';
     try {
+      const resolved = await resolveSubmissionTarget();
+      if (resolved === null) {
+        setNasStatus('unreachable');
+        setError(formatUnreachableError(homeNasInput.trim()));
+        return;
+      }
+      targetNas = resolved;
       const loginEndpoint = targetNas ? `${targetNas}/api/nas/login` : '/api/nas/login';
       const res = await fetch(loginEndpoint, {
         method: 'POST',
@@ -423,9 +603,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       onAuthenticated(data.token, data.user);
     } catch {
       setNasStatus('unreachable');
-      setError(
-        `Verbindung zum lokalen Heim-NAS (${targetNas || window.location.origin}) fehlgeschlagen. Bitte prüfe NAS-Adresse, Port (:3000) und ob das Heim-NAS läuft.`
-      );
+      setError(formatUnreachableError(targetNas));
     } finally {
       setLoading(false);
     }
@@ -435,22 +613,30 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     e.preventDefault();
     setError(null);
 
-    const targetNas = applyHomeNasTarget();
     const isFritzUpnp = nasConn.protocol === 'fritz_upnp';
-    const trimmedHost = nasConn.host.trim() || (isFritzUpnp ? 'fritz.box' : '');
+    const trimmedHost = nasConn.host.trim() || (showOptionalNasSetup && isFritzUpnp ? 'fritz.box' : '');
     const trimmedNasUser = isFritzUpnp ? '' : nasConn.username.trim();
     const hasNasSecret = !isFritzUpnp && Boolean(nasConn.secret && nasConn.secret.length > 0);
-    const hasAnyNasDetails = Boolean(trimmedHost || trimmedNasUser || hasNasSecret || isFritzUpnp);
+    const hasAnyNasDetails =
+      showOptionalNasSetup && Boolean(trimmedHost || trimmedNasUser || hasNasSecret);
 
     if (hasAnyNasDetails && !trimmedHost) {
       setError(
-        'Bitte gib eine NAS-IP-Adresse, einen Hostnamen oder eine Server-URL für die NAS-Anmeldedaten ein.'
+        'Bitte gib für die optionalen NAS-Zugangsdaten noch einen NAS-Hostnamen oder eine IP-Adresse ein — oder klappe den optionalen NAS-Bereich einfach zu.'
       );
       return;
     }
 
     setLoading(true);
+    let targetNas = '';
     try {
+      const resolved = await resolveSubmissionTarget();
+      if (resolved === null) {
+        setNasStatus('unreachable');
+        setError(formatUnreachableError(homeNasInput.trim()));
+        return;
+      }
+      targetNas = resolved;
       const registerEndpoint = targetNas ? `${targetNas}/api/nas/register` : '/api/nas/register';
       const res = await fetch(registerEndpoint, {
         method: 'POST',
@@ -480,9 +666,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       onAuthenticated(data.token, data.user);
     } catch {
       setNasStatus('unreachable');
-      setError(
-        `Verbindung zum lokalen Heim-NAS (${targetNas || window.location.origin}) fehlgeschlagen. Bitte prüfe NAS-Adresse und Port (:3000).`
-      );
+      setError(formatUnreachableError(targetNas));
     } finally {
       setLoading(false);
     }
@@ -491,7 +675,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const switchMode = (nextMode: 'login' | 'register') => {
     setMode(nextMode);
     setError(null);
-    if (nextMode === 'register') {
+    if (nextMode === 'register' && !bootstrap) {
       void fetchBootstrap();
     }
   };
@@ -562,18 +746,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             mode === 'register' ? 'lg:col-span-8' : 'lg:col-span-7'
           } p-6 sm:p-8 lg:p-10 flex flex-col justify-center space-y-5`}
         >
-          {/* Lokales Heim-NAS Zielauswahl (direkt in der App vor/bei der Anmeldung) */}
+          {/* Server-Verbindung (bei Erstanmeldung ohne IP/Port-Vorgabe direkt nutzbar) */}
           <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Server className="w-4 h-4 text-amber-400 shrink-0" />
-                <span className="text-xs font-semibold text-white">Lokales Heim-NAS</span>
+                <span className="text-xs font-semibold text-white">App- &amp; NAS-Verbindung</span>
               </div>
               <div className="flex items-center gap-2">
                 {nasStatus === 'online' ? (
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    Heim-NAS erreichbar
+                    Server verbunden
                   </span>
                 ) : nasStatus === 'checking' ? (
                   <span className="inline-flex items-center gap-1 text-[11px] text-amber-300">
@@ -581,55 +765,160 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                     Prüfe Verbindung…
                   </span>
                 ) : nasStatus === 'unreachable' ? (
-                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
-                    <WifiOff className="w-3 h-3 text-slate-500" />
-                    Anmeldung beim Einloggen
+                  <span className="inline-flex items-center gap-1 text-[11px] text-amber-300">
+                    <WifiOff className="w-3 h-3" />
+                    Verbindung prüfen
                   </span>
                 ) : (
                   <span className="text-[11px] text-slate-400">
-                    Verbindung beim Anmelden
+                    Bereit zur Anmeldung
                   </span>
                 )}
               </div>
             </div>
 
-            {!nativeShell && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUseCustomHomeNas(true);
-                    setError(null);
-                  }}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                    useCustomHomeNas
-                      ? 'bg-amber-400/15 text-amber-300 border border-amber-400/50'
-                      : 'bg-[#121722] text-slate-400 border border-slate-800 hover:text-slate-200'
-                  }`}
-                >
-                  Lokales Heim-NAS (IP / Host)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUseCustomHomeNas(false);
-                    setNasBaseUrl('');
-                    setError(null);
-                    void fetchBootstrap('');
-                  }}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                    !useCustomHomeNas
-                      ? 'bg-amber-400/15 text-amber-300 border border-amber-400/50'
-                      : 'bg-[#121722] text-slate-400 border border-slate-800 hover:text-slate-200'
-                  }`}
-                >
-                  Dieser Server (Standard)
-                </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setUseCustomHomeNas(false);
+                  setHomeNasInput('');
+                  setNasBaseUrl('');
+                  setMixedContentDirectUrl(null);
+                  setError(null);
+                  void fetchBootstrap('');
+                }}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                  !useCustomHomeNas
+                    ? 'bg-amber-400/15 text-amber-300 border border-amber-400/50'
+                    : 'bg-[#121722] text-slate-400 border border-slate-800 hover:text-slate-200'
+                }`}
+              >
+                Standard-Server (Ohne Vorgabe)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUseCustomHomeNas(true);
+                  setError(null);
+                }}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                  useCustomHomeNas
+                    ? 'bg-amber-400/15 text-amber-300 border border-amber-400/50'
+                    : 'bg-[#121722] text-slate-400 border border-slate-800 hover:text-slate-200'
+                }`}
+              >
+                Eigene Server-Adresse (Optional)
+              </button>
+              <button
+                type="button"
+                onClick={() => void runNetworkNasScan()}
+                disabled={networkScanning}
+                className="px-2.5 py-1 rounded-md text-[11px] font-medium bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              >
+                <Radar className={`w-3.5 h-3.5 ${networkScanning ? 'animate-spin' : ''}`} />
+                <span>
+                  {networkScanning ? 'Scanne mDNS / Heimnetz...' : 'Im Netzwerk suchen (mDNS)'}
+                </span>
+              </button>
+            </div>
+
+            {networkScanExpanded && (
+              <div className="rounded-lg bg-[#121722] border border-slate-800 p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Radar
+                      className={`w-3.5 h-3.5 text-emerald-400 ${networkScanning ? 'animate-spin' : ''}`}
+                    />
+                    <span className="text-[11px] font-semibold text-white">
+                      Automatische NAS-Erkennung (mDNS / Bonjour &amp; SSDP)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setNetworkScanExpanded(false)}
+                    className="text-[11px] text-slate-400 hover:text-white"
+                  >
+                    Schließen
+                  </button>
+                </div>
+
+                {networkScanning ? (
+                  <p className="text-[11px] text-slate-400">
+                    Durchsuche lokales Netzwerk per mDNS/Bonjour, SSDP und NAS-Ports…
+                  </p>
+                ) : (
+                  <>
+                    {networkScanSummary && (
+                      <p className="text-[11px] text-slate-300">{networkScanSummary}</p>
+                    )}
+                    {networkScanDevices.length > 0 && (
+                      <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
+                        {networkScanDevices.map((dev) => {
+                          const storageServices = dev.services.filter(
+                            (s) => s.protocol !== 'entencenter'
+                          );
+                          return (
+                            <div
+                              key={dev.id}
+                              className="rounded-lg bg-[#0B0E14] border border-slate-800 p-2.5 flex flex-col gap-2"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-white truncate">
+                                      {dev.name}
+                                    </span>
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                                      {dev.vendor}
+                                    </span>
+                                    <span className="text-[10px] font-mono text-emerald-300">
+                                      {dev.discoveryMethods.join(' · ').toUpperCase()}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] font-mono text-slate-400 truncate mt-0.5">
+                                    {dev.hostname !== dev.ip ? `${dev.hostname} · ${dev.ip}` : dev.ip}
+                                  </p>
+                                </div>
+
+                                {dev.isEntenCenterServer && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSelectDiscoveredServer(dev)}
+                                    className="px-2.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold transition-colors whitespace-nowrap"
+                                  >
+                                    Als Server verbinden ({dev.port || '3000'})
+                                  </button>
+                                )}
+                              </div>
+
+                              {storageServices.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[10px] text-slate-500">NAS-Dienste:</span>
+                                  {storageServices.map((svc) => (
+                                    <button
+                                      key={`${dev.id}-${svc.protocol}-${svc.port}`}
+                                      type="button"
+                                      onClick={() => handleSelectDiscoveredNasStorage(dev, svc)}
+                                      className="px-2 py-0.5 rounded bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[10px] font-mono text-amber-200 transition-colors"
+                                    >
+                                      {svc.label} :{svc.port}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             )}
 
-            {(useCustomHomeNas || nativeShell) ? (
-              <div className="space-y-2.5">
+            {useCustomHomeNas ? (
+              <div className="space-y-2">
                 <div className="flex flex-col sm:flex-row gap-2">
                   <div className="relative flex-1">
                     <Globe className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -640,11 +929,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       onChange={(e) => {
                         setHomeNasInput(e.target.value);
                         setNasStatus('idle');
+                        setMixedContentDirectUrl(null);
                       }}
-                      placeholder="http://192.168.178.10:3000"
+                      placeholder="Frei wählbar: IP, Domain oder Port (z. B. https://... oder http://ip:3000)"
                       autoComplete="url"
-                      aria-label="Lokales Heim-NAS Server-Adresse"
-                      className="w-full pl-8 pr-3 py-2 bg-[#121722] border border-slate-800 rounded-lg text-xs sm:text-sm font-mono text-white placeholder-slate-600 focus:outline-none focus:border-amber-400 transition-colors"
+                      aria-label="Eigene NAS- oder Server-Adresse (optional)"
+                      className="w-full pl-8 pr-3 py-2 bg-[#121722] border border-slate-800 rounded-lg text-xs sm:text-sm font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
                     />
                   </div>
                   <button
@@ -660,29 +950,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-slate-500 mr-1">Schnellwahl:</span>
-                  {LOCAL_NAS_PRESETS.map((preset) => (
-                    <button
-                      key={preset.url}
-                      type="button"
-                      onClick={() => {
-                        setHomeNasInput(preset.url);
-                        setNasStatus('idle');
-                        setError(null);
-                      }}
-                      title={preset.hint}
-                      className="px-2 py-0.5 rounded bg-[#121722] hover:bg-slate-800 border border-slate-800 text-[11px] font-mono text-slate-300 hover:text-amber-300 transition-colors"
+                <p className="text-[11px] text-slate-400">
+                  Keine feste IP oder Port-Vorgabe nötig: Feld leer lassen nutzt den Standard-Server.
+                  Beliebige Ports (wie <code className="font-mono text-slate-300">:3000</code>) oder Domains werden ohne Vorgabe akzeptiert.
+                </p>
+
+                {mixedContentDirectUrl && (
+                  <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      HTTPS-Browser blockieren direkte HTTP-Zugriffe auf{' '}
+                      <code className="font-mono">{mixedContentDirectUrl}</code>.
+                    </span>
+                    <a
+                      href={mixedContentDirectUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-400 text-slate-950 font-semibold hover:bg-amber-300 transition-colors"
                     >
-                      {preset.url.replace(/^http:\/\//, '')}
-                    </button>
-                  ))}
-                </div>
+                      <span>Direkt öffnen</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                )}
               </div>
             ) : (
               <p className="text-[11px] text-slate-400">
-                Verbunden über aktuellen EntenCenter-Host ({window.location.origin}). Optional oben
-                auf eine andere Heim-NAS IP im WLAN umschalten.
+                Direkte Anmeldung &amp; Erstregistrierung ohne feste IP- oder Port-Eingabe
+                {nativeShell ? '.' : ` (${window.location.origin}).`}{' '}
+                Bei Bedarf kannst du oben optional eine eigene Server-Adresse angeben.
               </p>
             )}
           </div>
@@ -1002,32 +1297,86 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 </div>
               </div>
 
-              {/* Teil 2: NAS-Anmeldedaten & unterstützte Anmeldewege */}
+              {/* Teil 2: Optionale NAS-Freigabe (eingeklappt bei Erstanmeldung, keine Vorgaben nötig) */}
               <div className="rounded-xl bg-[#0B0E14]/80 border border-slate-800 p-4 space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowOptionalNasSetup((open) => !open)}
+                  aria-expanded={showOptionalNasSetup}
+                  className="w-full flex flex-wrap items-center justify-between gap-2 text-left"
+                >
                   <div className="flex items-start gap-2.5 min-w-0">
                     <KeyRound className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                     <div className="min-w-0">
                       <h4 className="text-xs sm:text-sm font-semibold text-white">
-                        NAS-Anmeldedaten gleichzeitig hinterlegen
+                        Optional: NAS-Freigabe direkt mit einrichten
                       </h4>
                       <p className="text-[11px] text-slate-400 mt-0.5">
-                        {isFirstUser
-                          ? 'Erstbenutzer: Alle verfügbaren NAS-Anmeldewege stehen dir zur Auswahl.'
-                          : `Vom Administrator freigegebene Anmeldewege (${availableProtocols.length} unterstützt) — optional jetzt oder später im Profil.`}
+                        Für die Erstanmeldung nicht erforderlich — IP, Port und Protokoll können jederzeit später im Profil ergänzt werden.
                       </p>
                     </div>
                   </div>
-                  <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-slate-800/90 text-slate-300 border border-slate-700/80 whitespace-nowrap">
-                    AES-256-GCM Vault
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded bg-slate-800/90 text-slate-200 border border-slate-700/80 whitespace-nowrap">
+                    <span>{showOptionalNasSetup ? 'Ausblenden' : 'Optional konfigurieren'}</span>
+                    {showOptionalNasSetup ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
                   </span>
-                </div>
+                </button>
 
-                {/* Auswahl des Anmeldewegs */}
-                <div className="space-y-1.5">
-                  <span className="text-[11px] font-medium text-slate-300 block">
-                    Anmeldeweg / NAS-Protokoll
-                  </span>
+                {showOptionalNasSetup && (
+                  <>
+                    <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-400">
+                          NAS-Gerät automatisch per mDNS / Bonjour übernehmen statt manuell einzutippen:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void runNetworkNasScan()}
+                          disabled={networkScanning}
+                          className="px-2.5 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] font-medium text-emerald-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <Radar className={`w-3.5 h-3.5 ${networkScanning ? 'animate-spin' : ''}`} />
+                          <span>{networkScanning ? 'Suche läuft...' : 'NAS automatisch erkennen'}</span>
+                        </button>
+                      </div>
+                      {networkScanExpanded && (networkScanning || networkScanDevices.length > 0 || networkScanSummary) && (
+                        <div className="rounded-lg bg-[#121722] border border-slate-800 p-2.5 space-y-1.5">
+                          {networkScanning ? (
+                            <p className="text-[11px] text-slate-400">Scanne lokales Netz nach NAS-Geräten…</p>
+                          ) : (
+                            <>
+                              {networkScanSummary && (
+                                <p className="text-[11px] text-slate-300">{networkScanSummary}</p>
+                              )}
+                              {networkScanDevices.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {networkScanDevices.map((dev) => (
+                                    <button
+                                      key={`reg-pick-${dev.id}`}
+                                      type="button"
+                                      onClick={() => handleSelectDiscoveredNasStorage(dev)}
+                                      className="px-2.5 py-1 rounded bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/40 text-[11px] font-mono text-emerald-200 transition-colors"
+                                    >
+                                      {dev.name} · {dev.ip}:{dev.port || '445'} ({dev.suggestedProtocol.toUpperCase()})
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Auswahl des Anmeldewegs */}
+                    <div className="space-y-1.5 pt-1">
+                      <span className="text-[11px] font-medium text-slate-300 block">
+                        Anmeldeweg / NAS-Protokoll
+                      </span>
                   <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
                     {availableProtocols.map((proto) => {
                       const selected = nasConn.protocol === proto.id;
@@ -1077,58 +1426,56 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       type="text"
                       value={nasConn.host}
                       onChange={(e) => setNasConn({ ...nasConn, host: e.target.value })}
-                      placeholder={
-                        nasConn.protocol === 'fritz_upnp'
-                          ? 'fritz.box oder 192.168.178.1'
-                          : nasConn.protocol === 'webdav'
-                            ? 'https://nas.mein-netz.de'
-                            : nasConn.protocol === 'api_token'
-                              ? 'https://192.168.178.50'
-                              : '192.168.178.50 oder entencenter-nas.local'
-                      }
-                      autoComplete="off"
-                      className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
-                    />
-                  </div>
+                        placeholder={
+                          nasConn.protocol === 'fritz_upnp'
+                            ? 'Optional (z. B. fritz.box)'
+                            : nasConn.protocol === 'webdav'
+                              ? 'https://...'
+                              : 'IP-Adresse oder Hostname (optional)'
+                        }
+                        autoComplete="off"
+                        className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
 
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label
-                        htmlFor="reg-nas-port"
-                        className="text-[11px] font-medium text-slate-300 block mb-1"
-                      >
-                        Port
-                      </label>
-                      <input
-                        id="reg-nas-port"
-                        type="text"
-                        value={nasConn.port}
-                        onChange={(e) => setNasConn({ ...nasConn, port: e.target.value })}
-                        placeholder="445"
-                        className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400 tabular-nums"
-                      />
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="reg-nas-port"
+                          className="text-[11px] font-medium text-slate-300 block mb-1"
+                        >
+                          Port (optional)
+                        </label>
+                        <input
+                          id="reg-nas-port"
+                          type="text"
+                          value={nasConn.port}
+                          onChange={(e) => setNasConn({ ...nasConn, port: e.target.value })}
+                          placeholder="frei wählbar (z. B. 3000)"
+                          className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400 tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="reg-nas-path"
+                          className="text-[11px] font-medium text-slate-300 block mb-1"
+                        >
+                          {nasConn.protocol === 'smb'
+                            ? 'Freigabe (optional)'
+                            : nasConn.protocol === 'nfs'
+                              ? 'Export-Pfad (optional)'
+                              : 'Medien-Pfad (optional)'}
+                        </label>
+                        <input
+                          id="reg-nas-path"
+                          type="text"
+                          value={nasConn.shareOrPath}
+                          onChange={(e) => setNasConn({ ...nasConn, shareOrPath: e.target.value })}
+                          placeholder="/Medien"
+                          className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label
-                        htmlFor="reg-nas-path"
-                        className="text-[11px] font-medium text-slate-300 block mb-1"
-                      >
-                        {nasConn.protocol === 'smb'
-                          ? 'Freigabe (Share)'
-                          : nasConn.protocol === 'nfs'
-                            ? 'Export-Pfad'
-                            : 'Medien-Pfad'}
-                      </label>
-                      <input
-                        id="reg-nas-path"
-                        type="text"
-                        value={nasConn.shareOrPath}
-                        onChange={(e) => setNasConn({ ...nasConn, shareOrPath: e.target.value })}
-                        placeholder="/Medien"
-                        className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
-                      />
-                    </div>
-                  </div>
 
                   {/* Protokoll-spezifische Optionen */}
                   {nasConn.protocol === 'smb' && (
@@ -1405,6 +1752,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                     </>
                   )}
                 </div>
+                  </>
+                )}
               </div>
 
               {error && (

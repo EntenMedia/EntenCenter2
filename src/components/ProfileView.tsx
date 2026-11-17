@@ -47,6 +47,7 @@ import {
   SkipBack,
   SkipForward,
   Wifi,
+  Radar,
 } from 'lucide-react';
 import {
   ALL_NAS_PROTOCOLS,
@@ -57,6 +58,8 @@ import {
   DEFAULT_DESIGN1_CUSTOM_PALETTE,
   DEFAULT_DESIGN2_CUSTOM_PALETTE,
   DEFAULT_USER_PREFERENCES,
+  DiscoveredNasDevice,
+  DiscoveredNasService,
   HomeRowKey,
   HomeToggleKey,
   NAS_PROTOCOL_CATALOG,
@@ -70,6 +73,7 @@ import {
   ThemePresetId,
   UserPreferences,
 } from '../types/marcente';
+import { discoverLocalNasDevices } from '../lib/nasClient';
 import { SmartHomeSection } from './SmartHomeSection';
 import {
   buildProfileBackupPayload,
@@ -455,6 +459,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [nasConnTesting, setNasConnTesting] = useState(false);
   const [nasConnError, setNasConnError] = useState<string | null>(null);
   const [nasConnNotice, setNasConnNotice] = useState<string | null>(null);
+  const [nasDiscoveryScanning, setNasDiscoveryScanning] = useState(false);
+  const [nasDiscoveryDevices, setNasDiscoveryDevices] = useState<DiscoveredNasDevice[]>([]);
+  const [nasDiscoverySummary, setNasDiscoverySummary] = useState<string | null>(null);
 
   const [duckAssistantMenuOpen, setDuckAssistantMenuOpen] = useState(true);
   const [openCustomPicker, setOpenCustomPicker] = useState<{
@@ -709,6 +716,65 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     } finally {
       setNasConnTesting(false);
     }
+  };
+
+  const handleRunNasNetworkDiscovery = async () => {
+    setNasDiscoveryScanning(true);
+    setNasDiscoverySummary(null);
+    setNasConnError(null);
+    try {
+      const result = await discoverLocalNasDevices({ includeSubnetProbe: true });
+      setNasDiscoveryDevices(result.devices);
+      setNasDiscoverySummary(result.summary);
+    } catch {
+      setNasDiscoverySummary('Netzwerk-Discovery (mDNS/Bonjour) fehlgeschlagen.');
+    } finally {
+      setNasDiscoveryScanning(false);
+    }
+  };
+
+  const applyDiscoveredNasToForm = (
+    device: DiscoveredNasDevice,
+    chosenService?: DiscoveredNasService
+  ) => {
+    const svc =
+      chosenService ??
+      device.services.find((s) => s.protocol !== 'entencenter') ??
+      device.services[0];
+    let nextProtocol: NasProtocolId =
+      svc && svc.protocol !== 'entencenter' ? svc.protocol : device.suggestedProtocol;
+    if (!allowedNasProtocols.includes(nextProtocol) && allowedNasProtocols.length > 0) {
+      nextProtocol = allowedNasProtocols[0];
+    }
+    const meta = NAS_PROTOCOL_CATALOG.find((p) => p.id === nextProtocol);
+    const vendorMap: Record<DiscoveredNasDevice['vendor'], NasConnectionConfig['apiVendor']> = {
+      EntenCenter: 'Synology DSM',
+      Synology: 'Synology DSM',
+      QNAP: 'QNAP QTS',
+      TrueNAS: 'TrueNAS Scale',
+      Unraid: 'Unraid',
+      OpenMediaVault: 'OpenMediaVault',
+      'FRITZ!Box': 'Synology DSM',
+      'Standard NAS': 'Synology DSM',
+    };
+
+    setNasConn((prev) => ({
+      ...prev,
+      protocol: nextProtocol,
+      host: device.ip || device.hostname,
+      port: svc?.port || meta?.defaultPort || device.port || '',
+      shareOrPath: svc?.path || device.suggestedShareOrPath || meta?.defaultPath || '/Medien',
+      useTls:
+        nextProtocol === 'fritz_upnp'
+          ? false
+          : svc?.scheme
+            ? svc.scheme === 'https'
+            : prev.useTls,
+      apiVendor: vendorMap[device.vendor] ?? prev.apiVendor,
+    }));
+    setNasConnNotice(
+      `Erkanntes NAS "${device.name}" (${device.ip}:${svc?.port || device.port || meta?.defaultPort || '445'}) in das Formular übernommen.`
+    );
   };
 
   useEffect(() => {
@@ -3852,6 +3918,83 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     onSubmit={(e) => void handleSaveNasConnection(e, false)}
                     className="px-4 pb-5 pt-4 border-t border-slate-800/80 space-y-5"
                   >
+                  {/* Automatische NAS-Erkennung im Heimnetz (mDNS / Bonjour & SSDP) */}
+                  <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                          <Radar className={`w-3.5 h-3.5 text-emerald-400 ${nasDiscoveryScanning ? 'animate-spin' : ''}`} />
+                          <span>Automatische Netzwerk-Erkennung (mDNS / Bonjour)</span>
+                        </span>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Findet verfügbare NAS-Geräte (Synology, QNAP, TrueNAS, Unraid, FRITZ!Box, EntenCenter) inklusive passender Ports automatisch.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleRunNasNetworkDiscovery()}
+                        disabled={nasDiscoveryScanning}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 border border-emerald-500/40 text-xs font-medium text-emerald-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <Radar className={`w-3.5 h-3.5 ${nasDiscoveryScanning ? 'animate-spin' : ''}`} />
+                        <span>{nasDiscoveryScanning ? 'Suche NAS...' : 'Heimnetz scannen'}</span>
+                      </button>
+                    </div>
+
+                    {nasDiscoverySummary && (
+                      <p className="text-[11px] text-slate-300">{nasDiscoverySummary}</p>
+                    )}
+
+                    {nasDiscoveryDevices.length > 0 && (
+                      <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
+                        {nasDiscoveryDevices.map((dev) => {
+                          const storageServices = dev.services.filter((s) => s.protocol !== 'entencenter');
+                          return (
+                            <div
+                              key={`profile-disc-${dev.id}`}
+                              className="rounded-lg bg-[#121722] border border-slate-800 p-2.5 flex flex-col gap-2"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-white">{dev.name}</span>
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                                      {dev.vendor}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+                                    {dev.hostname !== dev.ip ? `${dev.hostname} · ${dev.ip}` : dev.ip}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => applyDiscoveredNasToForm(dev)}
+                                  className="px-2.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold transition-colors whitespace-nowrap"
+                                >
+                                  Übernehmen
+                                </button>
+                              </div>
+                              {storageServices.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {storageServices.map((svc) => (
+                                    <button
+                                      key={`profile-svc-${dev.id}-${svc.protocol}-${svc.port}`}
+                                      type="button"
+                                      onClick={() => applyDiscoveredNasToForm(dev, svc)}
+                                      className="px-2 py-0.5 rounded bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[10px] font-mono text-amber-200 transition-colors"
+                                    >
+                                      {svc.label} :{svc.port}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Auswahl des Anmeldewegs */}
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">

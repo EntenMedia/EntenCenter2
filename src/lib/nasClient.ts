@@ -1,16 +1,17 @@
 import type {
+  DiscoveredNasDevice,
+  DiscoveredNasService,
   FritzUpnpDiscoveredDevice,
   FritzUpnpProbeResult,
+  NasProtocolId,
+  NetworkDiscoveryMethod,
+  NetworkNasDiscoveryResponse,
 } from '../types/marcente';
 
 const NAS_BASE_URL_STORAGE_KEY = 'entencenter_nas_base_url';
-export const DEFAULT_LOCAL_NAS_URL = 'http://192.168.178.10:3000';
+export const DEFAULT_LOCAL_NAS_URL = '';
 
-export const LOCAL_NAS_PRESETS: Array<{ label: string; url: string; hint: string }> = [
-  { label: 'Fritz!Box / LAN IP', url: 'http://192.168.178.10:3000', hint: 'Standard-LAN (:3000)' },
-  { label: 'mDNS (.local)', url: 'http://entencenter.local:3000', hint: 'Lokaler Hostname' },
-  { label: 'Router-Netz (.1.x)', url: 'http://192.168.1.100:3000', hint: 'Subnetz 192.168.1.x' },
-];
+export const LOCAL_NAS_PRESETS: Array<{ label: string; url: string; hint: string }> = [];
 
 export const FRITZBOX_UPNP_DEFAULT_PORT = '49000';
 export const FRITZBOX_UPNP_PROFILE_HOSTS = [
@@ -51,7 +52,10 @@ interface AndroidBridgeWindow extends Window {
   EntenCenterAndroid?: {
     isNativeApp?: () => boolean;
     getPlatform?: () => string;
+    getDefaultServerUrl?: () => string;
     scanFritzUpnp?: () => string;
+    startLocalNetworkScan?: () => boolean;
+    getLocalNetworkScanResult?: () => string;
   };
 }
 
@@ -67,13 +71,115 @@ export function isNativeAndroidShell(): boolean {
   }
 }
 
-export function normalizeNasBaseUrl(raw: string): string {
-  const cleaned = raw.trim().replace(/\/+$/, '');
-  if (!cleaned) return '';
-  if (/^https?:\/\//i.test(cleaned)) {
-    return cleaned;
+export function getAndroidDefaultServerUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = (window as AndroidBridgeWindow).EntenCenterAndroid?.getDefaultServerUrl?.();
+    if (raw && raw.trim()) {
+      return raw.trim().replace(/\/+$/, '');
+    }
+  } catch {
+    // Bridge-Methode nicht verfügbar
   }
-  return `http://${cleaned}`;
+  return '';
+}
+
+export function normalizeNasBaseUrl(raw: string): string {
+  let cleaned = raw.trim().replace(/\s*:\s*/g, ':').replace(/\/+$/, '');
+  if (!cleaned) return '';
+
+  if (/^wss?:\/\//i.test(cleaned)) {
+    cleaned = cleaned.replace(/^ws/i, 'http');
+  }
+
+  // Falls nur ein Port eingegeben wurde (z. B. "3000" oder ":3000"), im Web-Kontext aktuellen Host nutzen
+  const portOnlyMatch = /^:?(\d{1,5})$/.exec(cleaned);
+  if (portOnlyMatch) {
+    const portNum = Number(portOnlyMatch[1]);
+    if (
+      portNum >= 1 &&
+      portNum <= 65535 &&
+      typeof window !== 'undefined' &&
+      window.location.hostname &&
+      window.location.hostname !== 'app.entencenter.local'
+    ) {
+      return `${window.location.protocol}//${window.location.hostname}:${portNum}`;
+    }
+    return '';
+  }
+
+  const withScheme = /^https?:\/\//i.test(cleaned)
+    ? cleaned
+    : `${
+        typeof window !== 'undefined' &&
+        window.location.protocol === 'https:' &&
+        !isNativeAndroidShell() &&
+        !/^(localhost|127\.0\.0\.1|\d{1,3}(\.\d{1,3}){3}|\[::1\]|[^:/]+\.local)(:|\/|$)/i.test(
+          cleaned
+        )
+          ? 'https://'
+          : 'http://'
+      }${cleaned}`;
+
+  try {
+    const parsed = new URL(withScheme);
+    if (!parsed.hostname) return '';
+    return parsed.origin;
+  } catch {
+    return /^https?:\/\//i.test(cleaned) ? cleaned : `http://${cleaned}`;
+  }
+}
+
+export function buildNasProbeCandidates(rawInput: string): string[] {
+  const cleaned = rawInput.trim().replace(/\s*:\s*/g, ':').replace(/\/+$/, '');
+  if (!cleaned) return [];
+
+  const primary = normalizeNasBaseUrl(cleaned);
+  if (!primary) return [];
+
+  const candidates = new Set<string>([primary]);
+  const hadExplicitScheme = /^https?:\/\//i.test(cleaned);
+  const native = isNativeAndroidShell();
+  const isHttpsPage =
+    typeof window !== 'undefined' && window.location.protocol === 'https:' && !native;
+
+  try {
+    const parsed = new URL(primary);
+    const hasExplicitPort = Boolean(parsed.port);
+    const hostname = parsed.hostname;
+    const isPort3000 = parsed.port === '3000';
+
+    // Ohne Port angegeben -> auch Standard-Serverport :3000 prüfen
+    if (!hasExplicitPort) {
+      candidates.add(`${parsed.protocol}//${hostname}:3000`);
+    }
+
+    if (!hadExplicitScheme) {
+      const altProto = parsed.protocol === 'https:' ? 'http:' : 'https:';
+      if (!(isHttpsPage && altProto === 'http:')) {
+        candidates.add(`${altProto}//${hostname}${parsed.port ? `:${parsed.port}` : ''}`);
+        if (!hasExplicitPort) {
+          candidates.add(`${altProto}//${hostname}:3000`);
+        }
+      }
+    } else if (parsed.protocol === 'https:' && isPort3000 && !isHttpsPage) {
+      // Viele Nutzer geben https://ip:3000 ein, obwohl der lokale Server auf :3000 per HTTP läuft
+      candidates.add(`http://${hostname}:3000`);
+    }
+  } catch {
+    // Primärkandidat beibehalten
+  }
+
+  return Array.from(candidates);
+}
+
+export function isMixedContentBlocked(targetBaseUrl: string): boolean {
+  if (typeof window === 'undefined' || !targetBaseUrl) return false;
+  return (
+    window.location.protocol === 'https:' &&
+    !isNativeAndroidShell() &&
+    /^http:\/\//i.test(targetBaseUrl)
+  );
 }
 
 export function hasSavedNasBaseUrl(): boolean {
@@ -95,16 +201,16 @@ export function getNasBaseUrl(): string {
   } catch {
     // localStorage nicht verfügbar
   }
-  return isNativeAndroidShell() ? DEFAULT_LOCAL_NAS_URL : '';
+  return isNativeAndroidShell() ? getAndroidDefaultServerUrl() : '';
 }
 
 export function setNasBaseUrl(rawUrl: string): string {
   const normalized = normalizeNasBaseUrl(rawUrl);
   if (typeof window === 'undefined') return normalized;
   try {
-    if (!normalized && !isNativeAndroidShell()) {
+    if (!normalized) {
       window.localStorage.removeItem(NAS_BASE_URL_STORAGE_KEY);
-    } else if (normalized) {
+    } else {
       window.localStorage.setItem(NAS_BASE_URL_STORAGE_KEY, normalized);
     }
   } catch {
@@ -117,7 +223,7 @@ export function getEffectiveNasOrigin(): string {
   const base = getNasBaseUrl();
   if (base) return base;
   if (typeof window !== 'undefined') return window.location.origin;
-  return DEFAULT_LOCAL_NAS_URL;
+  return '';
 }
 
 export function resolveNasUrl(urlOrPath: string): string {
@@ -577,6 +683,309 @@ export async function discoverFritzboxNas(
     localSubnets,
     probeResult,
     scannedAt,
+    summary,
+  };
+}
+
+const CLIENT_MDNS_HTTP_CANDIDATES = [
+  'http://entencenter.local:3000',
+  'http://nas.local:3000',
+  'http://diskstation.local:3000',
+  'http://synology.local:3000',
+  'http://qnap.local:3000',
+  'http://truenas.local:3000',
+];
+
+function inferVendorFromDevice(
+  name: string,
+  hostname: string,
+  services: DiscoveredNasService[]
+): DiscoveredNasDevice['vendor'] {
+  const lower = `${name} ${hostname} ${services.map((s) => `${s.label} ${s.serviceType}`).join(' ')}`.toLowerCase();
+  if (lower.includes('entencenter') || services.some((s) => s.protocol === 'entencenter')) {
+    return 'EntenCenter';
+  }
+  if (lower.includes('synology') || lower.includes('diskstation') || services.some((s) => s.port === '5000' || s.port === '5001')) {
+    return 'Synology';
+  }
+  if (lower.includes('qnap') || lower.includes('qts') || services.some((s) => s.port === '8080')) {
+    return 'QNAP';
+  }
+  if (lower.includes('truenas') || lower.includes('freenas')) return 'TrueNAS';
+  if (lower.includes('unraid') || lower.includes('tower')) return 'Unraid';
+  if (lower.includes('openmediavault') || lower.includes('omv')) return 'OpenMediaVault';
+  if (lower.includes('fritz') || lower.includes('avm') || services.some((s) => s.protocol === 'fritz_upnp')) {
+    return 'FRITZ!Box';
+  }
+  return 'Standard NAS';
+}
+
+function normalizeAndroidDiscoveredDevices(rawList: unknown): DiscoveredNasDevice[] {
+  if (!Array.isArray(rawList)) return [];
+  const nowIso = new Date().toISOString();
+  const mapped: DiscoveredNasDevice[] = [];
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const ip = typeof obj.ip === 'string' ? obj.ip.trim() : '';
+    if (!ip) continue;
+
+    const servicesRaw = Array.isArray(obj.services) ? obj.services : [];
+    const services: DiscoveredNasService[] = [];
+    for (const svc of servicesRaw) {
+      if (!svc || typeof svc !== 'object') continue;
+      const s = svc as Record<string, unknown>;
+      const proto = typeof s.protocol === 'string' ? s.protocol : 'smb';
+      const port = typeof s.port === 'string' ? s.port : '445';
+      services.push({
+        protocol: proto as DiscoveredNasService['protocol'],
+        serviceType: typeof s.serviceType === 'string' ? s.serviceType : '_smb._tcp.',
+        port,
+        label: typeof s.label === 'string' ? s.label : proto.toUpperCase(),
+        scheme: s.scheme === 'https' || s.scheme === 'http' ? s.scheme : undefined,
+        path: typeof s.path === 'string' ? s.path : '/Medien',
+      });
+    }
+
+    const methodsRaw = Array.isArray(obj.discoveryMethods) ? obj.discoveryMethods : ['android_nsd'];
+    const discoveryMethods = methodsRaw.filter(
+      (m): m is NetworkDiscoveryMethod =>
+        m === 'mdns' || m === 'ssdp' || m === 'port_probe' || m === 'android_nsd'
+    );
+
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : `NAS (${ip})`;
+    const hostname =
+      typeof obj.hostname === 'string' && obj.hostname.trim() ? obj.hostname.trim() : ip;
+    const vendor = inferVendorFromDevice(name, hostname, services);
+    const primarySvc = services.find((s) => s.protocol !== 'entencenter') ?? services[0];
+    const isEnten =
+      Boolean(obj.isEntenCenterServer) || services.some((s) => s.protocol === 'entencenter');
+    const entenSvc = services.find((s) => s.protocol === 'entencenter');
+    const suggestedProtocol: NasProtocolId =
+      primarySvc && primarySvc.protocol !== 'entencenter'
+        ? primarySvc.protocol
+        : vendor === 'FRITZ!Box'
+          ? 'fritz_upnp'
+          : 'smb';
+
+    mapped.push({
+      id: typeof obj.id === 'string' ? obj.id : `nas-${ip}`,
+      name,
+      hostname,
+      ip,
+      port: entenSvc?.port || primarySvc?.port || (typeof obj.port === 'string' ? obj.port : '445'),
+      baseUrl:
+        typeof obj.baseUrl === 'string' && obj.baseUrl.trim()
+          ? obj.baseUrl.trim()
+          : isEnten
+            ? `http://${ip}:${entenSvc?.port || '3000'}`
+            : undefined,
+      isEntenCenterServer: isEnten,
+      vendor,
+      suggestedProtocol,
+      suggestedShareOrPath: primarySvc?.path || '/Medien',
+      services,
+      discoveryMethods: discoveryMethods.length > 0 ? discoveryMethods : ['android_nsd'],
+      sameSubnet: obj.sameSubnet !== false,
+      discoveredAt: nowIso,
+    });
+  }
+
+  return mapped;
+}
+
+async function runAndroidBridgeDiscovery(): Promise<DiscoveredNasDevice[]> {
+  if (typeof window === 'undefined') return [];
+  const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+  if (!bridge?.startLocalNetworkScan || !bridge?.getLocalNetworkScanResult) return [];
+
+  try {
+    bridge.startLocalNetworkScan();
+  } catch {
+    return [];
+  }
+
+  const deadline = Date.now() + 3400;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => window.setTimeout(resolve, 250));
+    try {
+      const raw = bridge.getLocalNetworkScanResult();
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { scanning?: boolean; devices?: unknown };
+      if (parsed && parsed.scanning === false) {
+        return normalizeAndroidDiscoveredDevices(parsed.devices);
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  try {
+    const fallbackRaw = bridge.getLocalNetworkScanResult();
+    const parsed = JSON.parse(fallbackRaw) as { devices?: unknown };
+    return normalizeAndroidDiscoveredDevices(parsed?.devices);
+  } catch {
+    return [];
+  }
+}
+
+async function probeClientLocalMdnsUrls(): Promise<DiscoveredNasDevice[]> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return [];
+  const canProbeHttp = window.location.protocol !== 'https:' || isNativeAndroidShell();
+  if (!canProbeHttp) return [];
+
+  const found: DiscoveredNasDevice[] = [];
+  await Promise.all(
+    CLIENT_MDNS_HTTP_CANDIDATES.map(async (baseUrl) => {
+      try {
+        const res = await fetch(`${baseUrl}/api/nas/auth/bootstrap`, {
+          method: 'GET',
+          signal: AbortSignal.timeout(700),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { hasUsers?: unknown };
+        if (typeof data?.hasUsers !== 'boolean') return;
+        const parsed = new URL(baseUrl);
+        found.push({
+          id: `nas-${parsed.hostname}`,
+          name: `EntenCenter (${parsed.hostname})`,
+          hostname: parsed.hostname,
+          ip: parsed.hostname,
+          port: parsed.port || '3000',
+          baseUrl,
+          isEntenCenterServer: true,
+          vendor: 'EntenCenter',
+          suggestedProtocol: 'smb',
+          suggestedShareOrPath: '/Medien',
+          services: [
+            {
+              protocol: 'entencenter',
+              serviceType: '_entencenter._tcp.local',
+              port: parsed.port || '3000',
+              label: 'EntenCenter Server',
+              scheme: 'http',
+              path: '/',
+            },
+          ],
+          discoveryMethods: ['mdns'],
+          sameSubnet: true,
+          discoveredAt: new Date().toISOString(),
+        });
+      } catch {
+        // Host nicht im lokalen Netzwerk vorhanden
+      }
+    })
+  );
+  return found;
+}
+
+export async function discoverLocalNasDevices(
+  options: {
+    baseUrl?: string;
+    includeSubnetProbe?: boolean;
+  } = {}
+): Promise<NetworkNasDiscoveryResponse> {
+  const startedAt = Date.now();
+  const effectiveBase =
+    options.baseUrl !== undefined ? normalizeNasBaseUrl(options.baseUrl) : getNasBaseUrl();
+  const includeSubnetProbe = options.includeSubnetProbe ?? true;
+
+  const serverScanPromise = (async (): Promise<NetworkNasDiscoveryResponse | null> => {
+    try {
+      const query = includeSubnetProbe ? '?subnetProbe=1' : '?subnetProbe=0';
+      const endpoint = effectiveBase
+        ? `${effectiveBase}/api/nas/discovery/scan${query}`
+        : resolveNasUrl(`/api/nas/discovery/scan${query}`);
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as NetworkNasDiscoveryResponse;
+    } catch {
+      return null;
+    }
+  })();
+
+  const [androidDevices, serverScan, clientMdnsDevices] = await Promise.all([
+    runAndroidBridgeDiscovery(),
+    serverScanPromise,
+    probeClientLocalMdnsUrls(),
+  ]);
+
+  const byKey = new Map<string, DiscoveredNasDevice>();
+  const methodsUsed = new Set<NetworkDiscoveryMethod>(serverScan?.methodsUsed ?? []);
+  if (androidDevices.length > 0) methodsUsed.add('android_nsd');
+  if (clientMdnsDevices.length > 0) methodsUsed.add('mdns');
+
+  const mergeDevice = (incoming: DiscoveredNasDevice) => {
+    const key = incoming.ip || incoming.hostname;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        ...incoming,
+        services: [...incoming.services],
+        discoveryMethods: [...incoming.discoveryMethods],
+      });
+      return;
+    }
+
+    for (const m of incoming.discoveryMethods) {
+      if (!existing.discoveryMethods.includes(m)) {
+        existing.discoveryMethods.push(m);
+      }
+    }
+    for (const svc of incoming.services) {
+      if (!existing.services.some((s) => s.protocol === svc.protocol && s.port === svc.port)) {
+        existing.services.push(svc);
+      }
+    }
+    if (incoming.hostname && incoming.hostname.endsWith('.local') && !existing.hostname.endsWith('.local')) {
+      existing.hostname = incoming.hostname;
+    }
+    if (incoming.name && !incoming.name.startsWith('Heim-NAS (') && existing.name.startsWith('Heim-NAS (')) {
+      existing.name = incoming.name;
+    }
+    if (incoming.isEntenCenterServer && !existing.isEntenCenterServer) {
+      existing.isEntenCenterServer = true;
+      existing.baseUrl = incoming.baseUrl || existing.baseUrl;
+    }
+    if (existing.vendor === 'Standard NAS' && incoming.vendor !== 'Standard NAS') {
+      existing.vendor = incoming.vendor;
+    }
+    existing.sameSubnet = existing.sameSubnet || incoming.sameSubnet;
+  };
+
+  for (const dev of [...androidDevices, ...(serverScan?.devices ?? []), ...clientMdnsDevices]) {
+    mergeDevice(dev);
+  }
+
+  const devices = Array.from(byKey.values());
+  devices.sort((a, b) => {
+    if (a.isEntenCenterServer !== b.isEntenCenterServer) return a.isEntenCenterServer ? -1 : 1;
+    if (a.sameSubnet !== b.sameSubnet) return a.sameSubnet ? -1 : 1;
+    const aMdns = a.discoveryMethods.includes('mdns') || a.discoveryMethods.includes('android_nsd');
+    const bMdns = b.discoveryMethods.includes('mdns') || b.discoveryMethods.includes('android_nsd');
+    if (aMdns !== bMdns) return aMdns ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  const durationMs = Date.now() - startedAt;
+  const entenCount = devices.filter((d) => d.isEntenCenterServer).length;
+  const summary =
+    devices.length === 0
+      ? 'Keine NAS-Geräte im lokalen Netzwerk gefunden. Prüfe WLAN/LAN oder stelle sicher, dass mDNS/Bonjour auf dem NAS aktiv ist.'
+      : `${devices.length} Gerät${devices.length === 1 ? '' : 'e'} im Heimnetz gefunden${
+          entenCount > 0 ? ` (${entenCount} EntenCenter-Server)` : ''
+        }.`;
+
+  return {
+    devices,
+    localSubnets: serverScan?.localSubnets ?? [],
+    methodsUsed: Array.from(methodsUsed),
+    durationMs,
+    scannedAt: new Date().toISOString(),
     summary,
   };
 }

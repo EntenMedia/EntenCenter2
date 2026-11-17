@@ -750,6 +750,52 @@ export interface AuthBootstrapResponse {
   };
 }
 
+export type NetworkDiscoveryMethod = 'mdns' | 'ssdp' | 'port_probe' | 'android_nsd';
+
+export interface DiscoveredNasService {
+  protocol: NasProtocolId | 'entencenter';
+  serviceType: string;
+  port: string;
+  label: string;
+  scheme?: 'http' | 'https';
+  path?: string;
+}
+
+export interface DiscoveredNasDevice {
+  id: string;
+  name: string;
+  hostname: string;
+  ip: string;
+  port: string;
+  baseUrl?: string;
+  isEntenCenterServer: boolean;
+  vendor:
+    | 'EntenCenter'
+    | 'Synology'
+    | 'QNAP'
+    | 'TrueNAS'
+    | 'Unraid'
+    | 'OpenMediaVault'
+    | 'FRITZ!Box'
+    | 'Standard NAS';
+  suggestedProtocol: NasProtocolId;
+  suggestedShareOrPath: string;
+  services: DiscoveredNasService[];
+  discoveryMethods: NetworkDiscoveryMethod[];
+  sameSubnet: boolean;
+  txtRecords?: Record<string, string>;
+  discoveredAt: string;
+}
+
+export interface NetworkNasDiscoveryResponse {
+  devices: DiscoveredNasDevice[];
+  localSubnets: string[];
+  methodsUsed: NetworkDiscoveryMethod[];
+  durationMs: number;
+  scannedAt: string;
+  summary: string;
+}
+
 export type SmartHomeSource = 'google_home' | 'alexa' | 'home_assistant' | 'app';
 
 export type SmartHomePlaybackStatus = 'PLAYING' | 'PAUSED' | 'IDLE';
