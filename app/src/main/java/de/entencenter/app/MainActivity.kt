@@ -39,6 +39,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLException
 
 class MainActivity : AppCompatActivity() {
 
@@ -57,8 +58,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_SERVER_URL = "server_url"
         private const val LOCAL_APP_HOST = "app.entencenter.local"
         private const val LOCAL_APP_ENTRY = "https://$LOCAL_APP_HOST/index.html"
-        private const val DEFAULT_SERVER_URL =
-            "https://ais-pre-ii5lexc2ebcftvjgslcen5-970238530367.europe-west2.run.app"
+        private const val DEFAULT_SERVER_URL = ""
     }
 
     private inner class AndroidBridge {
@@ -70,6 +70,29 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getDefaultServerUrl(): String = DEFAULT_SERVER_URL
+
+        @JavascriptInterface
+        fun getSavedServerUrl(): String {
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(KEY_SERVER_URL, "") ?: ""
+        }
+
+        @JavascriptInterface
+        fun setSavedServerUrl(url: String?): Boolean {
+            val clean = url?.trim()?.trimEnd('/') ?: ""
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .apply {
+                    if (clean.isEmpty()) remove(KEY_SERVER_URL) else putString(KEY_SERVER_URL, clean)
+                }
+                .apply()
+            return true
+        }
+
+        @JavascriptInterface
+        fun diagnoseServerConnection(rawUrl: String?): String {
+            return performServerDiagnosis(rawUrl ?: "")
+        }
 
         @JavascriptInterface
         fun startLocalNetworkScan(): Boolean {
@@ -100,6 +123,123 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getLocalNetworkScanResult(): String = lastScanResultJson
+    }
+
+    private fun performServerDiagnosis(rawUrl: String): String {
+        val result = JSONObject()
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) {
+            return result
+                .put("ok", false)
+                .put("errorKind", "empty_url")
+                .put("detail", "Keine Server-Adresse angegeben.")
+                .toString()
+        }
+
+        return try {
+            val parsed = URL(trimmed)
+            val host = parsed.host?.trim() ?: ""
+            if (host.isBlank()) {
+                return result
+                    .put("ok", false)
+                    .put("dnsOk", false)
+                    .put("errorKind", "invalid_url")
+                    .put("detail", "Ungültige Server-Adresse: Hostname fehlt.")
+                    .toString()
+            }
+            val port = when {
+                parsed.port > 0 -> parsed.port
+                parsed.protocol.equals("https", ignoreCase = true) -> 443
+                else -> 80
+            }
+            result.put("host", host).put("port", port).put("protocol", parsed.protocol)
+
+            val resolvedAddr = try {
+                InetAddress.getByName(host)
+            } catch (e: Exception) {
+                return result
+                    .put("ok", false)
+                    .put("dnsOk", false)
+                    .put("errorKind", "dns_failed")
+                    .put("detail", "Hostname \"$host\" konnte nicht aufgelöst werden (${e.message ?: "DNS"}).")
+                    .toString()
+            }
+
+            result.put("dnsOk", true).put("resolvedIp", resolvedAddr.hostAddress ?: host)
+
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(resolvedAddr, port), 3500)
+                }
+                result.put("tcpOk", true)
+            } catch (e: Exception) {
+                return result
+                    .put("ok", false)
+                    .put("tcpOk", false)
+                    .put("errorKind", "tcp_unreachable")
+                    .put(
+                        "detail",
+                        "Port $port auf $host (${resolvedAddr.hostAddress}) ist nicht erreichbar (${e.message ?: "Timeout/Verbindung abgelehnt"})."
+                    )
+                    .toString()
+            }
+
+            val base = trimmed.trimEnd('/')
+            val conn = (URL("$base/api/nas/auth/bootstrap").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4000
+                readTimeout = 4000
+                instanceFollowRedirects = false
+            }
+            try {
+                val code = conn.responseCode
+                result.put("httpStatus", code)
+                val body = try {
+                    (if (code in 200..399) conn.inputStream else conn.errorStream)
+                        ?.bufferedReader()
+                        ?.use { it.readText() }
+                        ?: ""
+                } catch (_: Exception) {
+                    ""
+                }
+                val isBootstrap = code in 200..299 &&
+                    body.contains("\"hasUsers\"") &&
+                    body.contains("\"allowedNasProtocols\"")
+                result.put("bootstrapOk", isBootstrap)
+                result.put("ok", isBootstrap)
+                if (!isBootstrap) {
+                    val kind = if (code in 300..399 || code == 401 || code == 403) "auth_redirect" else "not_entencenter"
+                    result.put("errorKind", kind)
+                    result.put(
+                        "detail",
+                        when (kind) {
+                            "auth_redirect" -> "Der Server unter $base verlangt eine vorgeschaltete Proxy-Anmeldung (HTTP $code) und ist kein direkter EntenCenter-Endpunkt."
+                            else -> "Port $port antwortet (HTTP $code), aber dort läuft kein EntenCenter-NAS-Backend."
+                        }
+                    )
+                }
+            } finally {
+                conn.disconnect()
+            }
+
+            result.toString()
+        } catch (ssl: SSLException) {
+            result
+                .put("ok", false)
+                .put("tlsError", true)
+                .put("errorKind", "tls_error")
+                .put(
+                    "detail",
+                    "HTTPS-Zertifikat nicht vertrauenswürdig oder TLS-Fehler (${ssl.message ?: "SSL"}). Nutze ein gültiges Zertifikat, installiere das NAS-Zertifikat auf dem Tablet oder verbinde per http://."
+                )
+                .toString()
+        } catch (e: Exception) {
+            result
+                .put("ok", false)
+                .put("errorKind", "network_error")
+                .put("detail", e.message ?: "Verbindung fehlgeschlagen.")
+                .toString()
+        }
     }
 
     private fun mapServiceProtocol(serviceType: String, port: Int): Triple<String, String, String> {
@@ -631,7 +771,7 @@ class MainActivity : AppCompatActivity() {
         val startUrl = when {
             hasBundledWebAssets() -> LOCAL_APP_ENTRY
             !savedUrl.isNullOrBlank() -> savedUrl
-            else -> DEFAULT_SERVER_URL
+            else -> LOCAL_APP_ENTRY
         }
         webView.loadUrl(startUrl)
     }

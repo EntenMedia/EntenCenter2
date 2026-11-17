@@ -694,6 +694,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           username: nasConn.protocol === 'fritz_upnp' ? '' : nasConn.username.trim(),
           secret: nasConn.protocol === 'fritz_upnp' ? '' : nasConnSecret,
           nfsAuthMode: nasConn.nfsAuthMode,
+          ftpsTlsMode: nasConn.ftpsTlsMode,
+          useTls: nasConn.protocol === 'fritz_upnp' ? false : nasConn.useTls,
         }),
       });
       const data = (await res.json()) as {

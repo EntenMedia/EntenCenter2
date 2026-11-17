@@ -24,12 +24,15 @@ import {
 import { MARCENTE_ASSETS } from '../data/coverAssets';
 import {
   buildNasProbeCandidates,
+  diagnoseNativeServerConnection,
   discoverFritzboxNas,
   discoverLocalNasDevices,
   FritzboxNasDiscoveryResult,
   getAndroidDefaultServerUrl,
   getNasBaseUrl,
   hasSavedNasBaseUrl,
+  isAiStudioPreviewUrl,
+  isLocalOrLanHost,
   isMixedContentBlocked,
   isNativeAndroidShell,
   normalizeNasBaseUrl,
@@ -74,13 +77,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [bootstrap, setBootstrap] = useState<AuthBootstrapResponse | null>(null);
 
   const [useCustomHomeNas, setUseCustomHomeNas] = useState<boolean>(
-    () => hasSavedNasBaseUrl()
+    () => isNativeAndroidShell() || hasSavedNasBaseUrl()
   );
-  const [homeNasInput, setHomeNasInput] = useState<string>(() =>
-    hasSavedNasBaseUrl() ? getNasBaseUrl() : ''
-  );
+  const [connectionScope, setConnectionScope] = useState<'lan' | 'internet'>(() => {
+    const saved = hasSavedNasBaseUrl() ? getNasBaseUrl() : '';
+    if (saved && !isLocalOrLanHost(saved)) return 'internet';
+    return 'lan';
+  });
+  const [homeNasInput, setHomeNasInput] = useState<string>(() => {
+    const saved = hasSavedNasBaseUrl() ? getNasBaseUrl() : '';
+    return isNativeAndroidShell() && isAiStudioPreviewUrl(saved) ? '' : saved;
+  });
   const [nasStatus, setNasStatus] = useState<'idle' | 'checking' | 'online' | 'unreachable'>('idle');
   const [mixedContentDirectUrl, setMixedContentDirectUrl] = useState<string | null>(null);
+  const [nativeDiagnosisText, setNativeDiagnosisText] = useState<string | null>(null);
 
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -118,6 +128,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           : useCustomHomeNas
             ? normalizeNasBaseUrl(homeNasInput)
             : '';
+      if (nativeShell && !targetBase) {
+        return false;
+      }
       const endpoint = targetBase
         ? `${targetBase}/api/nas/auth/fritz-tokenless`
         : resolveNasUrl('/api/nas/auth/fritz-tokenless');
@@ -166,7 +179,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         setFritzLoading(false);
       }
     },
-    [discoveryResult?.matchedProfileDevice, homeNasInput, onAuthenticated, useCustomHomeNas]
+    [discoveryResult?.matchedProfileDevice, homeNasInput, nativeShell, onAuthenticated, useCustomHomeNas]
   );
 
   const runFritzDiscoveryCheck = useCallback(
@@ -234,7 +247,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         ? `${baseTarget}/api/nas/auth/bootstrap`
         : resolveNasUrl('/api/nas/auth/bootstrap');
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 8000);
+      const timeoutId = window.setTimeout(() => controller.abort(), 6500);
       try {
         const res = await fetch(endpoint, { signal: controller.signal });
         if (!res.ok) return { ok: false };
@@ -255,6 +268,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const fetchBootstrap = useCallback(
     async (explicitBaseUrl?: string): Promise<string | null> => {
       setMixedContentDirectUrl(null);
+      setNativeDiagnosisText(null);
       const useExplicit = explicitBaseUrl !== undefined;
       const rawTarget = useExplicit
         ? explicitBaseUrl.trim()
@@ -262,34 +276,62 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           ? homeNasInput.trim()
           : '';
 
+      if (nativeShell && !rawTarget) {
+        const defaultUrl = getAndroidDefaultServerUrl();
+        if (!defaultUrl) {
+          setBootstrap(null);
+          setNasStatus('idle');
+          return null;
+        }
+      }
+
       const candidates = rawTarget
         ? buildNasProbeCandidates(rawTarget)
         : [nativeShell ? getAndroidDefaultServerUrl() : ''];
 
+      const usableCandidates = candidates.filter((c) => !(nativeShell && !c));
+      if (usableCandidates.length === 0 && nativeShell) {
+        setBootstrap(null);
+        setNasStatus('idle');
+        return null;
+      }
+
       setNasStatus('checking');
-      for (const candidate of candidates) {
-        const result = await probeSingleBootstrap(candidate);
-        if (result.ok && result.data) {
-          if (rawTarget && candidate) {
-            setHomeNasInput(candidate);
-            setNasBaseUrl(candidate);
-          }
-          setBootstrap(result.data);
-          setNasStatus('online');
-          if (!result.data.hasUsers) {
-            setMode('register');
-          }
-          if (result.data.fritzDiscovery?.enabled) {
-            void runFritzDiscoveryCheck(candidate, true);
-          } else {
-            setDiscoveryProbe(null);
-          }
-          return candidate;
+      const results = await Promise.all(
+        usableCandidates.map(async (candidate) => ({
+          candidate,
+          ...(await probeSingleBootstrap(candidate)),
+        }))
+      );
+      const winner = results.find((r) => r.ok && r.data);
+
+      if (winner && winner.data) {
+        if (rawTarget && winner.candidate) {
+          setHomeNasInput(winner.candidate);
+          setNasBaseUrl(winner.candidate);
+          setConnectionScope(isLocalOrLanHost(winner.candidate) ? 'lan' : 'internet');
         }
+        setBootstrap(winner.data);
+        setNasStatus('online');
+        if (!winner.data.hasUsers) {
+          setMode('register');
+        }
+        if (winner.data.fritzDiscovery?.enabled) {
+          void runFritzDiscoveryCheck(winner.candidate, true);
+        } else {
+          setDiscoveryProbe(null);
+        }
+        return winner.candidate;
       }
 
       const mixedCandidate = candidates.find((c) => isMixedContentBlocked(c)) ?? null;
       setMixedContentDirectUrl(mixedCandidate);
+      if (nativeShell && candidates[0]) {
+        const diag = diagnoseNativeServerConnection(candidates[0]);
+        if (diag?.detail) {
+          setNativeDiagnosisText(diag.detail);
+        }
+      }
       setBootstrap(null);
       setNasStatus('unreachable');
       return null;
@@ -300,8 +342,37 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   useEffect(() => {
     if (initialBootstrapRanRef.current) return;
     initialBootstrapRanRef.current = true;
-    void fetchBootstrap();
-  }, [fetchBootstrap]);
+
+    const initialTarget = getNasBaseUrl();
+    if (!nativeShell || initialTarget) {
+      void fetchBootstrap(initialTarget);
+      return;
+    }
+
+    // In der Android-APK ohne gespeicherte Server-Adresse automatisch per mDNS / WLAN suchen
+    setNetworkScanning(true);
+    setNetworkScanExpanded(true);
+    void discoverLocalNasDevices({ baseUrl: '', includeSubnetProbe: true })
+      .then((res) => {
+        setNetworkScanDevices(res.devices);
+        setNetworkScanSummary(res.summary);
+        const firstServer = res.devices.find((d) => d.isEntenCenterServer && d.baseUrl);
+        if (firstServer?.baseUrl) {
+          setUseCustomHomeNas(true);
+          setHomeNasInput(firstServer.baseUrl);
+          setNasBaseUrl(firstServer.baseUrl);
+          void fetchBootstrap(firstServer.baseUrl);
+        }
+      })
+      .catch(() => {
+        setNetworkScanSummary(
+          'Automatische WLAN-Suche abgeschlossen. Verbinde dich per Heimnetz-Adresse oder über das Internet.'
+        );
+      })
+      .finally(() => {
+        setNetworkScanning(false);
+      });
+  }, [fetchBootstrap, nativeShell]);
 
   const applyHomeNasTarget = useCallback((): string => {
     if (!useCustomHomeNas || !homeNasInput.trim()) {
@@ -323,11 +394,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       if (target && isMixedContentBlocked(target)) {
         return `Dein Browser blockiert direkte http://-Verbindungen (wie ${target}) von einer HTTPS-Seite aus (Mixed-Content-Schutz). Öffne die Adresse direkt unten im neuen Tab oder verwende die Android-APK.`;
       }
+      if (!target && nativeShell) {
+        return 'Noch kein NAS-Server ausgewählt. Nutze "Im Netzwerk suchen (mDNS)" für dein lokales WLAN oder gib unter "Über das Internet (Fernzugriff)" deine NAS-Adresse (z. B. DynDNS / MyFRITZ / Port) ein.';
+      }
       if (/^:?\d{1,5}$/.test(homeNasInput.trim()) && nativeShell) {
-        return 'Bitte gib zusammen mit dem Port noch die IP-Adresse oder den Hostnamen deines Servers ein (z. B. 192.168.x.x:3000) oder nutze den Standard-Server.';
+        return 'Bitte gib zusammen mit dem Port noch die IP-Adresse oder Domain deines Servers ein (z. B. 192.168.178.50:3000 oder mein-nas.dyndns.org:3000).';
       }
       const shownTarget = target || (typeof window !== 'undefined' ? window.location.origin : '');
-      return `Server unter "${shownTarget}" nicht erreichbar. Prüfe Adresse, Firewall/Port-Freigabe (z. B. Port 3000) oder schalte auf "Standard-Server (Ohne Vorgabe)" um.`;
+      if (nativeShell) {
+        const diag = shownTarget ? diagnoseNativeServerConnection(shownTarget) : null;
+        if (diag?.detail) {
+          return `${diag.detail} (Geprüft: ${shownTarget})`;
+        }
+      }
+      if (nativeShell && !isLocalOrLanHost(shownTarget)) {
+        return `Externer NAS-Server unter "${shownTarget}" nicht erreichbar. Prüfe Internetverbindung, DynDNS/Domain, Port-Freigabe im Router (z. B. Port 3000 / 443) oder HTTPS-Zertifikat.`;
+      }
+      return `Server unter "${shownTarget}" nicht erreichbar. Prüfe Adresse, WLAN-Verbindung sowie Firewall/Port-Freigabe (z. B. Port 3000).`;
     },
     [homeNasInput, nativeShell]
   );
@@ -344,6 +427,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       if (reachable === null) {
         setError(formatUnreachableError(normalized));
       }
+      return;
+    }
+
+    if (nativeShell) {
+      await runNetworkNasScan();
       return;
     }
 
@@ -524,6 +612,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
   const handleFritzUpnpAccess = async (customHost?: string) => {
     const targetNas = applyHomeNasTarget();
+    if (nativeShell && !targetNas) {
+      setError(formatUnreachableError(''));
+      return;
+    }
     setError(null);
     setFritzLoading(true);
     try {
@@ -557,7 +649,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
   const resolveSubmissionTarget = async (): Promise<string | null> => {
     if (!useCustomHomeNas || !homeNasInput.trim()) {
-      return applyHomeNasTarget();
+      const base = applyHomeNasTarget();
+      if (nativeShell && !base) {
+        return null;
+      }
+      return base;
     }
     const normalized = normalizeNasBaseUrl(homeNasInput);
     if (!normalized) {
@@ -582,8 +678,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     let targetNas = '';
     try {
       const resolved = await resolveSubmissionTarget();
-      if (resolved === null) {
-        setNasStatus('unreachable');
+      if (resolved === null || (nativeShell && !resolved)) {
+        setNasStatus(homeNasInput.trim() ? 'unreachable' : 'idle');
         setError(formatUnreachableError(homeNasInput.trim()));
         return;
       }
@@ -631,8 +727,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     let targetNas = '';
     try {
       const resolved = await resolveSubmissionTarget();
-      if (resolved === null) {
-        setNasStatus('unreachable');
+      if (resolved === null || (nativeShell && !resolved)) {
+        setNasStatus(homeNasInput.trim() ? 'unreachable' : 'idle');
         setError(formatUnreachableError(homeNasInput.trim()));
         return;
       }
@@ -778,37 +874,56 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {!nativeShell && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseCustomHomeNas(false);
+                    setHomeNasInput('');
+                    setNasBaseUrl('');
+                    setMixedContentDirectUrl(null);
+                    setNativeDiagnosisText(null);
+                    setError(null);
+                    void fetchBootstrap('');
+                  }}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                    !useCustomHomeNas
+                      ? 'bg-amber-400/15 text-amber-300 border border-amber-400/50'
+                      : 'bg-[#121722] text-slate-400 border border-slate-800 hover:text-slate-200'
+                  }`}
+                >
+                  Standard-Server (Ohne Vorgabe)
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
-                  setUseCustomHomeNas(false);
-                  setHomeNasInput('');
-                  setNasBaseUrl('');
-                  setMixedContentDirectUrl(null);
+                  setUseCustomHomeNas(true);
+                  setConnectionScope('lan');
                   setError(null);
-                  void fetchBootstrap('');
                 }}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                  !useCustomHomeNas
+                  useCustomHomeNas && connectionScope === 'lan'
                     ? 'bg-amber-400/15 text-amber-300 border border-amber-400/50'
                     : 'bg-[#121722] text-slate-400 border border-slate-800 hover:text-slate-200'
                 }`}
               >
-                Standard-Server (Ohne Vorgabe)
+                Lokal (Heimnetz / WLAN)
               </button>
               <button
                 type="button"
                 onClick={() => {
                   setUseCustomHomeNas(true);
+                  setConnectionScope('internet');
                   setError(null);
                 }}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
-                  useCustomHomeNas
+                  useCustomHomeNas && connectionScope === 'internet'
                     ? 'bg-amber-400/15 text-amber-300 border border-amber-400/50'
                     : 'bg-[#121722] text-slate-400 border border-slate-800 hover:text-slate-200'
                 }`}
               >
-                Eigene Server-Adresse (Optional)
+                Über das Internet (Fernzugriff)
               </button>
               <button
                 type="button"
@@ -930,10 +1045,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                         setHomeNasInput(e.target.value);
                         setNasStatus('idle');
                         setMixedContentDirectUrl(null);
+                        setNativeDiagnosisText(null);
                       }}
-                      placeholder="Frei wählbar: IP, Domain oder Port (z. B. https://... oder http://ip:3000)"
+                      placeholder={
+                        connectionScope === 'internet'
+                          ? 'Externes NAS: https://mein-nas.myfritz.net oder https://domain.de:3000'
+                          : 'Lokales NAS: http://192.168.178.50:3000 oder entencenter.local'
+                      }
                       autoComplete="url"
-                      aria-label="Eigene NAS- oder Server-Adresse (optional)"
+                      aria-label="NAS- oder Server-Adresse"
                       className="w-full pl-8 pr-3 py-2 bg-[#121722] border border-slate-800 rounded-lg text-xs sm:text-sm font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
                     />
                   </div>
@@ -946,14 +1066,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                     <RefreshCw
                       className={`w-3.5 h-3.5 text-amber-400 ${nasStatus === 'checking' ? 'animate-spin' : ''}`}
                     />
-                    <span>Verbindung testen</span>
+                    <span>Verbinden &amp; testen</span>
                   </button>
                 </div>
 
                 <p className="text-[11px] text-slate-400">
-                  Keine feste IP oder Port-Vorgabe nötig: Feld leer lassen nutzt den Standard-Server.
-                  Beliebige Ports (wie <code className="font-mono text-slate-300">:3000</code>) oder Domains werden ohne Vorgabe akzeptiert.
+                  {connectionScope === 'internet' ? (
+                    <>
+                      Für NAS-Geräte außerhalb deines Netzwerks: Gib deine öffentliche Domain, DynDNS/MyFRITZ-Adresse, Reverse-Proxy-URL (inkl. Unterpfad) oder VPN-IP mit Port ein.
+                    </>
+                  ) : (
+                    <>
+                      Für lokales WLAN/LAN: Nutze oben <strong className="text-slate-300">„Im Netzwerk suchen (mDNS)“</strong> oder gib IP, Hostname (z. B. <code className="font-mono text-slate-300">.local</code>) bzw. Port (z. B. <code className="font-mono text-slate-300">:3000</code>) ein.
+                    </>
+                  )}
                 </p>
+
+                {nativeDiagnosisText && (
+                  <p className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/35 rounded-lg p-2.5">
+                    {nativeDiagnosisText}
+                  </p>
+                )}
 
                 {mixedContentDirectUrl && (
                   <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[11px] text-amber-200 flex flex-wrap items-center justify-between gap-2">

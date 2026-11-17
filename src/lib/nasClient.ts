@@ -48,11 +48,26 @@ export interface FritzboxNasDiscoveryResult {
   summary: string;
 }
 
+export interface NativeServerDiagnosis {
+  ok: boolean;
+  dnsOk?: boolean;
+  resolvedIp?: string;
+  tcpOk?: boolean;
+  tlsError?: boolean;
+  httpStatus?: number;
+  bootstrapOk?: boolean;
+  errorKind?: string;
+  detail?: string;
+}
+
 interface AndroidBridgeWindow extends Window {
   EntenCenterAndroid?: {
     isNativeApp?: () => boolean;
     getPlatform?: () => string;
     getDefaultServerUrl?: () => string;
+    getSavedServerUrl?: () => string;
+    setSavedServerUrl?: (url: string) => boolean;
+    diagnoseServerConnection?: (url: string) => string;
     scanFritzUpnp?: () => string;
     startLocalNetworkScan?: () => boolean;
     getLocalNetworkScanResult?: () => string;
@@ -60,6 +75,30 @@ interface AndroidBridgeWindow extends Window {
 }
 
 let interceptorInstalled = false;
+
+export function isAiStudioPreviewUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  return /^https?:\/\/ais-(dev|pre)-[a-z0-9-]+\.[^/]+\.run\.app\b/i.test(rawUrl.trim());
+}
+
+export function isLocalOrLanHost(hostOrInput: string): boolean {
+  const clean = hostOrInput.trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
+  if (!clean) return false;
+  if (
+    clean === 'localhost' ||
+    clean === '127.0.0.1' ||
+    clean === '[::1]' ||
+    clean === '::1' ||
+    clean.endsWith('.local') ||
+    clean.endsWith('.box') ||
+    clean.endsWith('.fritz.nas') ||
+    clean.endsWith('.lan') ||
+    clean.endsWith('.home')
+  ) {
+    return true;
+  }
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(clean);
+}
 
 export function isNativeAndroidShell(): boolean {
   if (typeof window === 'undefined') return false;
@@ -74,9 +113,14 @@ export function isNativeAndroidShell(): boolean {
 export function getAndroidDefaultServerUrl(): string {
   if (typeof window === 'undefined') return '';
   try {
-    const raw = (window as AndroidBridgeWindow).EntenCenterAndroid?.getDefaultServerUrl?.();
-    if (raw && raw.trim()) {
-      return raw.trim().replace(/\/+$/, '');
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    const saved = bridge?.getSavedServerUrl?.()?.trim() || '';
+    if (saved && !isAiStudioPreviewUrl(saved)) {
+      return saved.replace(/\/+$/, '');
+    }
+    const raw = bridge?.getDefaultServerUrl?.()?.trim() || '';
+    if (raw && !isAiStudioPreviewUrl(raw)) {
+      return raw.replace(/\/+$/, '');
     }
   } catch {
     // Bridge-Methode nicht verfügbar
@@ -108,23 +152,41 @@ export function normalizeNasBaseUrl(raw: string): string {
     return '';
   }
 
-  const withScheme = /^https?:\/\//i.test(cleaned)
-    ? cleaned
-    : `${
-        typeof window !== 'undefined' &&
-        window.location.protocol === 'https:' &&
-        !isNativeAndroidShell() &&
-        !/^(localhost|127\.0\.0\.1|\d{1,3}(\.\d{1,3}){3}|\[::1\]|[^:/]+\.local)(:|\/|$)/i.test(
-          cleaned
-        )
+  let defaultScheme = 'http://';
+  if (!/^https?:\/\//i.test(cleaned)) {
+    const hostPortPart = cleaned.split('/')[0];
+    const portMatch = /:(\d{1,5})$/.exec(hostPortPart);
+    const explicitPort = portMatch?.[1];
+    if (explicitPort === '443' || explicitPort === '8443' || explicitPort === '5001' || explicitPort === '5006') {
+      defaultScheme = 'https://';
+    } else if (explicitPort === '3000' || explicitPort === '80') {
+      defaultScheme =
+        typeof window !== 'undefined' && window.location.protocol === 'https:' && !isNativeAndroidShell() && !isLocalOrLanHost(cleaned)
           ? 'https://'
-          : 'http://'
-      }${cleaned}`;
+          : 'http://';
+    } else if (!isLocalOrLanHost(cleaned)) {
+      // Internet-Domain / DynDNS / MyFRITZ ohne Port -> HTTPS bevorzugen
+      defaultScheme = 'https://';
+    } else if (
+      typeof window !== 'undefined' &&
+      window.location.protocol === 'https:' &&
+      !isNativeAndroidShell() &&
+      !isLocalOrLanHost(cleaned)
+    ) {
+      defaultScheme = 'https://';
+    }
+  }
+
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `${defaultScheme}${cleaned}`;
 
   try {
     const parsed = new URL(withScheme);
     if (!parsed.hostname) return '';
-    return parsed.origin;
+    // Reverse-Proxy Unterpfad beibehalten (z. B. /entencenter), aber /api/*, /login, /register abschneiden
+    const cleanPath = parsed.pathname
+      .replace(/\/+(api\/.*|login|register|index\.html)?$/i, '')
+      .replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
   } catch {
     return /^https?:\/\//i.test(cleaned) ? cleaned : `http://${cleaned}`;
   }
@@ -147,24 +209,46 @@ export function buildNasProbeCandidates(rawInput: string): string[] {
     const parsed = new URL(primary);
     const hasExplicitPort = Boolean(parsed.port);
     const hostname = parsed.hostname;
+    const basePath = parsed.pathname.replace(/\/+$/, '');
     const isPort3000 = parsed.port === '3000';
+    const isLan = isLocalOrLanHost(hostname);
+
+    if (basePath && basePath !== '/') {
+      candidates.add(parsed.origin);
+    }
+
+    const addWithScheme = (scheme: 'http:' | 'https:', port?: string) => {
+      if (isHttpsPage && scheme === 'http:') return;
+      const portSuffix = port ? `:${port}` : '';
+      if (basePath && basePath !== '/') {
+        candidates.add(`${scheme}//${hostname}${portSuffix}${basePath}`);
+      }
+      candidates.add(`${scheme}//${hostname}${portSuffix}`);
+    };
 
     // Ohne Port angegeben -> auch Standard-Serverport :3000 prüfen
     if (!hasExplicitPort) {
-      candidates.add(`${parsed.protocol}//${hostname}:3000`);
+      addWithScheme(parsed.protocol as 'http:' | 'https:', '3000');
+      if (!isLan) {
+        addWithScheme('https:', '8443');
+      }
     }
 
     if (!hadExplicitScheme) {
       const altProto = parsed.protocol === 'https:' ? 'http:' : 'https:';
-      if (!(isHttpsPage && altProto === 'http:')) {
-        candidates.add(`${altProto}//${hostname}${parsed.port ? `:${parsed.port}` : ''}`);
-        if (!hasExplicitPort) {
-          candidates.add(`${altProto}//${hostname}:3000`);
-        }
+      addWithScheme(altProto, parsed.port || undefined);
+      if (!hasExplicitPort) {
+        addWithScheme(altProto, '3000');
       }
-    } else if (parsed.protocol === 'https:' && isPort3000 && !isHttpsPage) {
-      // Viele Nutzer geben https://ip:3000 ein, obwohl der lokale Server auf :3000 per HTTP läuft
-      candidates.add(`http://${hostname}:3000`);
+    } else if (parsed.protocol === 'https:') {
+      if (isPort3000 || !hasExplicitPort) {
+        addWithScheme('http:', parsed.port || '3000');
+      }
+    } else if (parsed.protocol === 'http:') {
+      addWithScheme('https:', parsed.port || undefined);
+      if (!hasExplicitPort) {
+        addWithScheme('https:', '3000');
+      }
     }
   } catch {
     // Primärkandidat beibehalten
@@ -185,7 +269,14 @@ export function isMixedContentBlocked(targetBaseUrl: string): boolean {
 export function hasSavedNasBaseUrl(): boolean {
   if (typeof window === 'undefined') return false;
   try {
-    return Boolean(window.localStorage.getItem(NAS_BASE_URL_STORAGE_KEY)?.trim());
+    const stored = window.localStorage.getItem(NAS_BASE_URL_STORAGE_KEY)?.trim() || '';
+    if (stored && !(isNativeAndroidShell() && isAiStudioPreviewUrl(stored))) {
+      return true;
+    }
+    if (isNativeAndroidShell()) {
+      return Boolean(getAndroidDefaultServerUrl());
+    }
+    return false;
   } catch {
     return false;
   }
@@ -194,9 +285,13 @@ export function hasSavedNasBaseUrl(): boolean {
 export function getNasBaseUrl(): string {
   if (typeof window === 'undefined') return '';
   try {
-    const stored = window.localStorage.getItem(NAS_BASE_URL_STORAGE_KEY);
-    if (stored && stored.trim()) {
-      return normalizeNasBaseUrl(stored);
+    const stored = window.localStorage.getItem(NAS_BASE_URL_STORAGE_KEY)?.trim() || '';
+    if (stored) {
+      if (isNativeAndroidShell() && isAiStudioPreviewUrl(stored)) {
+        window.localStorage.removeItem(NAS_BASE_URL_STORAGE_KEY);
+      } else {
+        return normalizeNasBaseUrl(stored);
+      }
     }
   } catch {
     // localStorage nicht verfügbar
@@ -206,17 +301,37 @@ export function getNasBaseUrl(): string {
 
 export function setNasBaseUrl(rawUrl: string): string {
   const normalized = normalizeNasBaseUrl(rawUrl);
-  if (typeof window === 'undefined') return normalized;
+  const safeNormalized =
+    isNativeAndroidShell() && isAiStudioPreviewUrl(normalized) ? '' : normalized;
+  if (typeof window === 'undefined') return safeNormalized;
   try {
-    if (!normalized) {
+    if (!safeNormalized) {
       window.localStorage.removeItem(NAS_BASE_URL_STORAGE_KEY);
     } else {
-      window.localStorage.setItem(NAS_BASE_URL_STORAGE_KEY, normalized);
+      window.localStorage.setItem(NAS_BASE_URL_STORAGE_KEY, safeNormalized);
     }
   } catch {
     // Speicherfehler ignorieren
   }
-  return normalized;
+  if (isNativeAndroidShell()) {
+    try {
+      (window as AndroidBridgeWindow).EntenCenterAndroid?.setSavedServerUrl?.(safeNormalized);
+    } catch {
+      // Optional
+    }
+  }
+  return safeNormalized;
+}
+
+export function diagnoseNativeServerConnection(rawUrl: string): NativeServerDiagnosis | null {
+  if (typeof window === 'undefined' || !rawUrl) return null;
+  try {
+    const raw = (window as AndroidBridgeWindow).EntenCenterAndroid?.diagnoseServerConnection?.(rawUrl);
+    if (!raw) return null;
+    return JSON.parse(raw) as NativeServerDiagnosis;
+  } catch {
+    return null;
+  }
 }
 
 export function getEffectiveNasOrigin(): string {

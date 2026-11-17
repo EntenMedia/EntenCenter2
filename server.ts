@@ -4,6 +4,7 @@ import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -9223,6 +9224,140 @@ app.get('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
   });
 });
 
+interface ParsedNasEndpoint {
+  hostname: string;
+  port: string;
+  path: string;
+  explicitScheme: 'http' | 'https' | null;
+}
+
+function parseNasHostInput(rawHost: string, rawPort = '', rawPath = ''): ParsedNasEndpoint {
+  const trimmedHost = rawHost.trim();
+  const trimmedPort = rawPort.trim();
+  const trimmedPath = rawPath.trim();
+
+  if (!trimmedHost) {
+    return { hostname: '', port: trimmedPort, path: trimmedPath, explicitScheme: null };
+  }
+
+  let explicitScheme: 'http' | 'https' | null = null;
+  if (/^https:\/\//i.test(trimmedHost)) explicitScheme = 'https';
+  else if (/^http:\/\//i.test(trimmedHost)) explicitScheme = 'http';
+
+  const candidate = explicitScheme ? trimmedHost : `http://${trimmedHost}`;
+  try {
+    const parsed = new URL(candidate);
+    const parsedPath = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+    return {
+      hostname: parsed.hostname || trimmedHost,
+      port: trimmedPort || parsed.port || '',
+      path: trimmedPath || parsedPath,
+      explicitScheme,
+    };
+  } catch {
+    const noScheme = trimmedHost.replace(/^https?:\/\//i, '').split('/')[0];
+    const colonIdx = noScheme.lastIndexOf(':');
+    if (colonIdx > 0 && /^\d{1,5}$/.test(noScheme.slice(colonIdx + 1))) {
+      return {
+        hostname: noScheme.slice(0, colonIdx),
+        port: trimmedPort || noScheme.slice(colonIdx + 1),
+        path: trimmedPath,
+        explicitScheme,
+      };
+    }
+    return { hostname: noScheme, port: trimmedPort, path: trimmedPath, explicitScheme };
+  }
+}
+
+function isLocalOrLanAddress(hostname: string, resolvedIp: string): boolean {
+  const hostLower = hostname.trim().toLowerCase();
+  if (
+    hostLower === 'localhost' ||
+    hostLower.endsWith('.local') ||
+    hostLower.endsWith('.box') ||
+    hostLower.endsWith('.fritz.nas') ||
+    hostLower.endsWith('.lan') ||
+    hostLower.endsWith('.home')
+  ) {
+    return true;
+  }
+  if (resolvedIp === '127.0.0.1' || resolvedIp === '::1') return true;
+  if (resolvedIp.startsWith('10.') || resolvedIp.startsWith('192.168.')) return true;
+  if (resolvedIp.startsWith('172.')) {
+    const second = Number(resolvedIp.split('.')[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (resolvedIp.startsWith('169.254.')) return true;
+  const ipLower = resolvedIp.toLowerCase();
+  return ipLower.startsWith('fc') || ipLower.startsWith('fd') || ipLower.startsWith('fe80:');
+}
+
+function getDefaultPortForNasProtocol(
+  protocol: NasProtocolId,
+  useTls: boolean,
+  ftpsTlsMode: StoredNasConnection['ftpsTlsMode'] = 'explicit'
+): number {
+  switch (protocol) {
+    case 'smb':
+      return 445;
+    case 'nfs':
+      return 2049;
+    case 'webdav':
+      return useTls ? 5006 : 5005;
+    case 'sftp':
+      return 22;
+    case 'ftps':
+      return ftpsTlsMode === 'implicit' ? 990 : 21;
+    case 'api_token':
+      return useTls ? 5001 : 5000;
+    case 'fritz_upnp':
+      return 49000;
+    default:
+      return 445;
+  }
+}
+
+function probeTcpConnection(
+  ip: string,
+  port: number,
+  timeoutMs = 4000
+): Promise<{ ok: boolean; latencyMs: number; errorCode?: string; errorMessage?: string }> {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const socket = new net.Socket();
+    let settled = false;
+
+    const finish = (result: { ok: boolean; errorCode?: string; errorMessage?: string }) => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve({
+        ...result,
+        latencyMs: Math.max(1, Date.now() - started),
+      });
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish({ ok: true }));
+    socket.once('timeout', () =>
+      finish({ ok: false, errorCode: 'ETIMEDOUT', errorMessage: `Zeitüberschreitung nach ${timeoutMs} ms` })
+    );
+    socket.once('error', (err: NodeJS.ErrnoException) =>
+      finish({ ok: false, errorCode: err.code, errorMessage: err.message })
+    );
+
+    try {
+      socket.connect(port, ip);
+    } catch (err) {
+      finish({
+        ok: false,
+        errorMessage: err instanceof Error ? err.message : 'TCP-Verbindung fehlgeschlagen',
+      });
+    }
+  });
+}
+
 app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
   const body = (req.body ?? {}) as {
@@ -9256,9 +9391,14 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
   }
 
   const isFritzUpnp = body.protocol === 'fritz_upnp';
-  const host = (body.host ?? '').trim() || (isFritzUpnp ? 'fritz.box' : '');
-  const port = (body.port ?? '').trim() || (isFritzUpnp ? '49000' : '');
-  const shareOrPath = (body.shareOrPath ?? '').trim() || (isFritzUpnp ? '/MediaServer' : '');
+  const parsedEndpoint = parseNasHostInput(
+    (body.host ?? '').trim() || (isFritzUpnp ? 'fritz.box' : ''),
+    body.port ?? '',
+    body.shareOrPath ?? ''
+  );
+  const host = parsedEndpoint.hostname;
+  const port = parsedEndpoint.port || (isFritzUpnp ? '49000' : '');
+  const shareOrPath = parsedEndpoint.path || (isFritzUpnp ? '/MediaServer' : '');
   const nasUser = isFritzUpnp ? '' : (body.username ?? '').trim();
 
   if (!host) {
@@ -9276,6 +9416,14 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
     nextEncryptedSecret = encryptNasSecret(body.secret);
   }
 
+  const resolvedUseTls = isFritzUpnp
+    ? false
+    : typeof body.useTls === 'boolean'
+      ? body.useTls
+      : parsedEndpoint.explicitScheme
+        ? parsedEndpoint.explicitScheme === 'https'
+        : (existing.useTls ?? true);
+
   const nextRecord: StoredNasConnection = {
     protocol: body.protocol,
     host,
@@ -9289,11 +9437,7 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
     sftpAuthMode: body.sftpAuthMode ?? existing.sftpAuthMode ?? 'password',
     ftpsTlsMode: body.ftpsTlsMode ?? existing.ftpsTlsMode ?? 'explicit',
     apiVendor: body.apiVendor ?? existing.apiVendor ?? 'Synology DSM',
-    useTls: isFritzUpnp
-      ? false
-      : typeof body.useTls === 'boolean'
-        ? body.useTls
-        : (existing.useTls ?? true),
+    useTls: resolvedUseTls,
     updatedAt: new Date().toISOString(),
   };
 
@@ -9311,7 +9455,7 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
   });
 });
 
-app.post('/api/nas/connection/test', requireNasAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const startedAt = Date.now();
   const username = req.nasUsername!;
   const body = (req.body ?? {}) as {
@@ -9321,6 +9465,8 @@ app.post('/api/nas/connection/test', requireNasAuth, (req: AuthedRequest, res: R
     username?: string;
     secret?: string;
     nfsAuthMode?: StoredNasConnection['nfsAuthMode'];
+    ftpsTlsMode?: StoredNasConnection['ftpsTlsMode'];
+    useTls?: boolean;
   };
 
   const store = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
@@ -9328,8 +9474,8 @@ app.post('/api/nas/connection/test', requireNasAuth, (req: AuthedRequest, res: R
 
   const protocol = body.protocol ?? saved?.protocol;
   const isFritzUpnp = protocol === 'fritz_upnp';
-  const host = (body.host ?? saved?.host ?? '').trim() || (isFritzUpnp ? 'fritz.box' : '');
-  const port = (body.port ?? saved?.port ?? '').trim() || (isFritzUpnp ? '49000' : '');
+  const rawHost = (body.host ?? saved?.host ?? '').trim() || (isFritzUpnp ? 'fritz.box' : '');
+  const rawPort = (body.port ?? saved?.port ?? '').trim() || (isFritzUpnp ? '49000' : '');
   const nasUser = (body.username ?? saved?.username ?? '').trim();
   const hasSecret =
     (typeof body.secret === 'string' && body.secret.length > 0) ||
@@ -9349,7 +9495,9 @@ app.post('/api/nas/connection/test', requireNasAuth, (req: AuthedRequest, res: R
     return;
   }
 
-  if (!host) {
+  const parsedEndpoint = parseNasHostInput(rawHost, rawPort);
+  const hostname = parsedEndpoint.hostname;
+  if (!hostname) {
     res.status(400).json({ ok: false, error: 'Host / IP-Adresse für den Verbindungstest fehlt.' });
     return;
   }
@@ -9368,13 +9516,102 @@ app.post('/api/nas/connection/test', requireNasAuth, (req: AuthedRequest, res: R
     return;
   }
 
-  const latencyMs = Math.max(1, Date.now() - startedAt + 3);
+  const effectiveUseTls = isFritzUpnp
+    ? false
+    : typeof body.useTls === 'boolean'
+      ? body.useTls
+      : parsedEndpoint.explicitScheme
+        ? parsedEndpoint.explicitScheme === 'https'
+        : (saved?.useTls ?? true);
+  const effectiveFtpsMode = body.ftpsTlsMode ?? saved?.ftpsTlsMode ?? 'explicit';
+  const defaultPort = getDefaultPortForNasProtocol(protocol, effectiveUseTls, effectiveFtpsMode);
+  const numericPort = parsedEndpoint.port ? Number(parsedEndpoint.port) : defaultPort;
+
+  if (!Number.isInteger(numericPort) || numericPort < 1 || numericPort > 65535) {
+    res.status(400).json({ ok: false, error: `Ungültiger Port "${parsedEndpoint.port}".` });
+    return;
+  }
+
+  let resolvedIp = hostname;
+  if (net.isIP(hostname) === 0) {
+    try {
+      const lookup4 = await dns.lookup(hostname, { family: 4 }).catch(() => null);
+      if (lookup4?.address) {
+        resolvedIp = lookup4.address;
+      } else {
+        const lookupAny = await dns.lookup(hostname);
+        resolvedIp = lookupAny.address;
+      }
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: `DNS-Auflösung für "${hostname}" fehlgeschlagen. Prüfe Hostname, DynDNS/MyFRITZ-Domain oder Netzwerkverbindung.`,
+      });
+      return;
+    }
+  }
+
+  const isLan = isLocalOrLanAddress(hostname, resolvedIp);
+  const scopeLabel = isLan ? 'Lokales Netzwerk (LAN)' : 'Internet-Fernzugriff (Extern)';
+
+  const tcp = await probeTcpConnection(resolvedIp, numericPort, 4000);
+  if (!tcp.ok) {
+    const hint = isLan
+      ? `Prüfe Firewall und ob der ${protocol.toUpperCase()}-Dienst auf Port ${numericPort} läuft.`
+      : `Prüfe Router-Portweiterleitung (Port ${numericPort}), DynDNS/IPv4-Freigabe oder Firewall des externen NAS.`;
+    res.status(502).json({
+      ok: false,
+      latencyMs: tcp.latencyMs,
+      scope: isLan ? 'lan' : 'internet',
+      resolvedIp,
+      error: `NAS unter ${hostname}:${numericPort} (${resolvedIp}) nicht erreichbar (${tcp.errorMessage || tcp.errorCode || 'Fehler'}). ${hint}`,
+    });
+    return;
+  }
+
+  let httpNote = '';
+  if (protocol === 'webdav' || protocol === 'api_token' || protocol === 'fritz_upnp') {
+    const scheme =
+      protocol === 'fritz_upnp'
+        ? 'http'
+        : parsedEndpoint.explicitScheme ?? (effectiveUseTls ? 'https' : 'http');
+    const probePath =
+      protocol === 'fritz_upnp'
+        ? '/MediaServerDevDesc.xml'
+        : parsedEndpoint.path || '/';
+    const probeUrl = `${scheme}://${hostname}:${numericPort}${probePath.startsWith('/') ? probePath : `/${probePath}`}`;
+    try {
+      const httpRes = await fetch(probeUrl, {
+        method: protocol === 'fritz_upnp' ? 'GET' : 'HEAD',
+        signal: AbortSignal.timeout(4000),
+        redirect: 'manual',
+      });
+      httpNote = ` · ${scheme.toUpperCase()} Status ${httpRes.status}`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      const causeCode = (err as { cause?: { code?: string } })?.cause?.code ?? '';
+      if (
+        causeCode.includes('CERT') ||
+        causeCode.includes('SSL') ||
+        msg.toLowerCase().includes('certificate') ||
+        msg.toLowerCase().includes('self-signed')
+      ) {
+        httpNote = ' · TLS-Port offen (selbstsigniertes Zertifikat erkannt)';
+      } else {
+        httpNote = ` · TCP-Port ${numericPort} offen`;
+      }
+    }
+  }
+
+  const totalLatencyMs = Math.max(1, Date.now() - startedAt);
   res.json({
     ok: true,
-    latencyMs,
+    latencyMs: totalLatencyMs,
+    scope: isLan ? 'lan' : 'internet',
+    resolvedIp,
     message: isFritzUpnp
-      ? `FRITZ!Box UPnP/DLNA (${host}:${port || '49000'}) im Heimnetz ohne extra Anmeldung validiert.`
-      : `Konfiguration (${protocol.toUpperCase()} → ${host}${port ? `:${port}` : ''}) vollständig und im NAS-Vault validiert.`,
+      ? `FRITZ!Box UPnP/DLNA (${hostname}:${numericPort}) über ${scopeLabel} erreichbar${httpNote}.`
+      : `${protocol.toUpperCase()} unter ${hostname}:${numericPort} (${resolvedIp}) über ${scopeLabel} erreichbar & Zugangsdaten im NAS-Vault validiert${httpNote}.`,
   });
 });
 
