@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { resolveNasUrl } from '../lib/nasClient';
 import {
   AlertCircle,
   CheckCircle2,
@@ -947,7 +948,7 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
             <div className="flex flex-col items-center gap-2">
               <div className="w-20 h-20 rounded-2xl overflow-hidden border border-slate-700/80 bg-[#030818] shadow-lg">
                 <img
-                  src="/api/nas/system/android-icons/xxxhdpi"
+                  src={resolveNasUrl('/api/nas/system/android-icons/xxxhdpi')}
                   alt="EntenCenter Android Launcher Icon (Standard)"
                   loading="lazy"
                   decoding="async"
@@ -959,7 +960,7 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
             <div className="flex flex-col items-center gap-2">
               <div className="w-20 h-20 rounded-full overflow-hidden border border-slate-700/80 bg-[#030818] shadow-lg">
                 <img
-                  src="/api/nas/system/android-icons/xxxhdpi"
+                  src={resolveNasUrl('/api/nas/system/android-icons/xxxhdpi')}
                   alt="EntenCenter Android Launcher Icon (Rund)"
                   loading="lazy"
                   decoding="async"
@@ -991,7 +992,7 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
                   className="flex flex-col items-center gap-1.5 text-center p-2 rounded-lg bg-[#121722]/70 border border-slate-800/70"
                 >
                   <img
-                    src={`/api/nas/system/android-icons/${icon.id}`}
+                    src={resolveNasUrl(`/api/nas/system/android-icons/${icon.id}`)}
                     alt={`EntenCenter Icon ${icon.label} (${icon.size})`}
                     loading="lazy"
                     decoding="async"

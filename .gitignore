@@ -6,3 +6,4 @@ coverage/
 *.log
 .env*
 !.env.example
+app/src/main/assets/www/

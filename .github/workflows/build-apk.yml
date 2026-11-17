@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - 'src/**'
+      - 'index.html'
+      - 'package.json'
+      - 'vite.config.ts'
       - 'app/**'
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
@@ -59,6 +63,15 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           cache-provider: 'basic'
+
+      - name: Build and Bundle EntenCenter Web UI into APK
+        run: |
+          npm ci
+          npm run build
+          rm -rf app/src/main/assets/www
+          mkdir -p app/src/main/assets/www
+          cp -r dist/* app/src/main/assets/www/
+          rm -rf app/src/main/assets/www/assets/aistudio
 
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon

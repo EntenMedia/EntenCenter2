@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { getEffectiveNasOrigin } from '../lib/nasClient';
 import {
   AlertCircle,
   CheckCircle2,
@@ -85,7 +86,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
   );
 
   const isAdmin = user.role === 'admin';
-  const originUrl = typeof window !== 'undefined' ? window.location.origin : '';
+  const originUrl = getEffectiveNasOrigin();
   const googleEndpointUrl = `${originUrl}/api/smarthome/google`;
   const alexaEndpointUrl = `${originUrl}/api/smarthome/alexa`;
 

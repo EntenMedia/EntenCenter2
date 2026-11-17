@@ -69,6 +69,11 @@ import { LoginScreen } from './components/LoginScreen';
 import { MediaLibraryView } from './components/MediaLibraryView';
 import type { ManualSeriesInput } from './components/SeriesCalendarView';
 import { LiveClockBadge } from './components/LiveClockBadge';
+import {
+  getEffectiveNasOrigin,
+  resolveNasUrl,
+  resolveNasWsUrl,
+} from './lib/nasClient';
 import type {
   EncryptedCloudVaultEnvelope,
   UserDataStorageConfig,
@@ -494,7 +499,8 @@ export default function App() {
           const tokenSuffix = `token=${encodeURIComponent(activeToken)}`;
           const withToken = (rawUrl?: string) => {
             if (!rawUrl) return undefined;
-            return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}${tokenSuffix}`;
+            const resolved = resolveNasUrl(rawUrl);
+            return `${resolved}${resolved.includes('?') ? '&' : '?'}${tokenSuffix}`;
           };
           setLibraryItems(
             libData.items.map((item) => {
@@ -826,8 +832,7 @@ export default function App() {
       if (disposed) return;
       setNasConnStatus((prev) => (prev === 'connected' ? 'connected' : 'connecting'));
 
-      const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${wsProtocol}//${window.location.host}/ws/nas-status?token=${encodeURIComponent(token)}`;
+      const wsUrl = resolveNasWsUrl(`/ws/nas-status?token=${encodeURIComponent(token)}`);
 
       let socket: WebSocket;
       try {
@@ -1907,7 +1912,7 @@ export default function App() {
             >
               {user.avatarUrl ? (
                 <img
-                  src={user.avatarUrl}
+                  src={resolveNasUrl(user.avatarUrl)}
                   alt={user.displayName}
                   referrerPolicy="no-referrer"
                   loading="lazy"
@@ -1990,7 +1995,7 @@ export default function App() {
               >
                 {user.avatarUrl ? (
                   <img
-                    src={user.avatarUrl}
+                    src={resolveNasUrl(user.avatarUrl)}
                     alt={user.displayName}
                     referrerPolicy="no-referrer"
                     loading="lazy"
@@ -2144,6 +2149,15 @@ export default function App() {
                         <span>Antwortzeit</span>
                         <span className="font-mono text-slate-200 tabular-nums">
                           {nasLatencyMs !== null ? `${nasLatencyMs} ms` : '—'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-400">
+                        <span>Heim-NAS</span>
+                        <span
+                          title={getEffectiveNasOrigin()}
+                          className="font-mono text-[11px] text-amber-300 truncate max-w-[155px]"
+                        >
+                          {getEffectiveNasOrigin().replace(/^https?:\/\//, '')}
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-slate-400">

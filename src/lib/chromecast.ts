@@ -1,4 +1,5 @@
 import { NasMediaItem } from '../types/marcente';
+import { getEffectiveNasOrigin, resolveNasUrl } from './nasClient';
 
 export type CastConnectionState =
   | 'UNAVAILABLE'
@@ -243,14 +244,17 @@ function resolveCastContentUrl(item: NasMediaItem): string {
   if (item.nasPath.startsWith('http://') || item.nasPath.startsWith('https://')) {
     return item.nasPath;
   }
-  return `${window.location.origin}/api/nas/stream/${encodeURIComponent(item.id)}`;
+  return resolveNasUrl(`/api/nas/stream/${encodeURIComponent(item.id)}`);
 }
 
 function resolveCastPosterUrl(coverUrl: string): string {
   if (coverUrl.startsWith('http://') || coverUrl.startsWith('https://')) {
     return coverUrl;
   }
-  return `${window.location.origin}${coverUrl.startsWith('/') ? '' : '/'}${coverUrl}`;
+  if (coverUrl.startsWith('/api/') || coverUrl.startsWith('/uploads/')) {
+    return resolveNasUrl(coverUrl);
+  }
+  return `${getEffectiveNasOrigin()}${coverUrl.startsWith('/') ? '' : '/'}${coverUrl}`;
 }
 
 export async function requestChromecastSession(

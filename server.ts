@@ -2569,6 +2569,26 @@ function extractGeminiError(err: unknown): { status: number; message: string } {
 const app = express();
 app.disable('x-powered-by');
 app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  res.setHeader('Access-Control-Allow-Origin', origin || '*');
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-File-Name, X-Upload-Type, Range'
+  );
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Content-Length, Content-Range, Content-Disposition'
+  );
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+app.use((req: Request, res: Response, next: NextFunction) => {
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
   if (!acceptEncoding.includes('gzip') || req.method === 'HEAD') {
     return next();

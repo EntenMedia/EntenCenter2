@@ -4,6 +4,10 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - 'src/**'
+      - 'index.html'
+      - 'package.json'
+      - 'vite.config.ts'
       - 'app/**'
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
@@ -87,6 +91,15 @@ jobs:
             -keypass "meinSicheresPasswort123" \
             -dname "CN=EntenCenter, O=EntenCenter, C=DE"
           echo "KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Web-UI für Heim-NAS-App bauen und in APK einbetten
+        run: |
+          npm ci
+          npm run build
+          rm -rf app/src/main/assets/www
+          mkdir -p app/src/main/assets/www
+          cp -r dist/* app/src/main/assets/www/
+          rm -rf app/src/main/assets/www/assets/aistudio
 
       - name: Release-APK bauen
         run: ./gradlew :app:assembleRelease --no-daemon

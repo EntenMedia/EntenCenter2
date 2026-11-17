@@ -11,8 +11,22 @@ import {
   KeyRound,
   Eye,
   EyeOff,
+  Server,
+  RefreshCw,
+  CheckCircle2,
+  WifiOff,
 } from 'lucide-react';
 import { MARCENTE_ASSETS } from '../data/coverAssets';
+import {
+  DEFAULT_LOCAL_NAS_URL,
+  getNasBaseUrl,
+  hasSavedNasBaseUrl,
+  isNativeAndroidShell,
+  LOCAL_NAS_PRESETS,
+  normalizeNasBaseUrl,
+  resolveNasUrl,
+  setNasBaseUrl,
+} from '../lib/nasClient';
 import {
   ALL_NAS_PROTOCOLS,
   AuthBootstrapResponse,
@@ -43,8 +57,18 @@ const INITIAL_NAS_FORM: NasRegistrationConnectionPayload = {
 };
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
+  const nativeShell = useMemo(() => isNativeAndroidShell(), []);
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [bootstrap, setBootstrap] = useState<AuthBootstrapResponse | null>(null);
+
+  const [useCustomHomeNas, setUseCustomHomeNas] = useState<boolean>(
+    () => nativeShell || hasSavedNasBaseUrl()
+  );
+  const [homeNasInput, setHomeNasInput] = useState<string>(() => {
+    const existing = getNasBaseUrl();
+    return existing || DEFAULT_LOCAL_NAS_URL;
+  });
+  const [nasStatus, setNasStatus] = useState<'idle' | 'checking' | 'online' | 'unreachable'>('idle');
 
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -56,23 +80,79 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchBootstrap = useCallback(async () => {
-    try {
-      const res = await fetch('/api/nas/auth/bootstrap');
-      if (!res.ok) return;
-      const data = (await res.json()) as AuthBootstrapResponse;
-      setBootstrap(data);
-      if (!data.hasUsers) {
-        setMode('register');
+  const fetchBootstrap = useCallback(
+    async (explicitBaseUrl?: string): Promise<boolean> => {
+      const targetBase =
+        explicitBaseUrl !== undefined
+          ? normalizeNasBaseUrl(explicitBaseUrl)
+          : useCustomHomeNas
+            ? normalizeNasBaseUrl(homeNasInput)
+            : '';
+
+      if (nativeShell && !targetBase) {
+        setNasStatus('idle');
+        setBootstrap(null);
+        return false;
       }
-    } catch {
-      setBootstrap(null);
-    }
-  }, []);
+
+      setNasStatus('checking');
+      try {
+        const endpoint = targetBase
+          ? `${targetBase}/api/nas/auth/bootstrap`
+          : resolveNasUrl('/api/nas/auth/bootstrap');
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+        const res = await fetch(endpoint, { signal: controller.signal });
+        window.clearTimeout(timeoutId);
+        if (!res.ok) {
+          setNasStatus('unreachable');
+          setBootstrap(null);
+          return false;
+        }
+        const data = (await res.json()) as AuthBootstrapResponse;
+        setBootstrap(data);
+        setNasStatus('online');
+        if (!data.hasUsers) {
+          setMode('register');
+        }
+        return true;
+      } catch {
+        setBootstrap(null);
+        setNasStatus('unreachable');
+        return false;
+      }
+    },
+    [homeNasInput, nativeShell, useCustomHomeNas]
+  );
 
   useEffect(() => {
-    void fetchBootstrap();
-  }, [fetchBootstrap]);
+    // Im nativen Tablet-APK oder bei bereits gespeichertem Heim-NAS still vorprüfen, ohne den Login zu blockieren
+    if (!nativeShell || hasSavedNasBaseUrl()) {
+      void fetchBootstrap();
+    }
+  }, [fetchBootstrap, nativeShell]);
+
+  const applyHomeNasTarget = useCallback((): string => {
+    if (!useCustomHomeNas && !nativeShell) {
+      setNasBaseUrl('');
+      return '';
+    }
+    const normalized = normalizeNasBaseUrl(homeNasInput) || DEFAULT_LOCAL_NAS_URL;
+    setHomeNasInput(normalized);
+    setNasBaseUrl(normalized);
+    return normalized;
+  }, [homeNasInput, nativeShell, useCustomHomeNas]);
+
+  const handleTestHomeNas = async () => {
+    setError(null);
+    const activeTarget = applyHomeNasTarget();
+    const ok = await fetchBootstrap(activeTarget);
+    if (!ok) {
+      setError(
+        `Lokales Heim-NAS unter "${activeTarget || window.location.origin}" aktuell nicht erreichbar. Prüfe IP-Adresse, Port (Standard :3000) und WLAN-Verbindung.`
+      );
+    }
+  };
 
   const isFirstUser = Boolean(
     bootstrap && (bootstrap.isFirstUserRegistration || !bootstrap.hasUsers)
@@ -131,10 +211,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     e.preventDefault();
     if (!username.trim() || !password) return;
 
+    const targetNas = applyHomeNasTarget();
     setError(null);
     setLoading(true);
     try {
-      const res = await fetch('/api/nas/login', {
+      const loginEndpoint = targetNas ? `${targetNas}/api/nas/login` : '/api/nas/login';
+      const res = await fetch(loginEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: username.trim(), password }),
@@ -144,9 +226,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         setError(data.error || 'Anmeldung am NAS fehlgeschlagen.');
         return;
       }
+      setNasStatus('online');
       onAuthenticated(data.token, data.user);
     } catch {
-      setError('Verbindung zum zentralen EntenCenter NAS nicht möglich.');
+      setNasStatus('unreachable');
+      setError(
+        `Verbindung zum lokalen Heim-NAS (${targetNas || window.location.origin}) fehlgeschlagen. Bitte prüfe NAS-Adresse, Port (:3000) und ob das Heim-NAS läuft.`
+      );
     } finally {
       setLoading(false);
     }
@@ -156,6 +242,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     e.preventDefault();
     setError(null);
 
+    const targetNas = applyHomeNasTarget();
     const trimmedHost = nasConn.host.trim();
     const trimmedNasUser = nasConn.username.trim();
     const hasNasSecret = Boolean(nasConn.secret && nasConn.secret.length > 0);
@@ -170,7 +257,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
     setLoading(true);
     try {
-      const res = await fetch('/api/nas/register', {
+      const registerEndpoint = targetNas ? `${targetNas}/api/nas/register` : '/api/nas/register';
+      const res = await fetch(registerEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -193,9 +281,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         setError(data.error || 'Profil konnte nicht angelegt werden.');
         return;
       }
+      setNasStatus('online');
       onAuthenticated(data.token, data.user);
     } catch {
-      setError('Verbindung zum zentralen EntenCenter NAS nicht möglich.');
+      setNasStatus('unreachable');
+      setError(
+        `Verbindung zum lokalen Heim-NAS (${targetNas || window.location.origin}) fehlgeschlagen. Bitte prüfe NAS-Adresse und Port (:3000).`
+      );
     } finally {
       setLoading(false);
     }
@@ -241,11 +333,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             </div>
 
             <h2 className="font-display text-xl font-semibold text-slate-100 leading-snug mb-3 text-balance">
-              Zentrales NAS-Mediacenter ohne lokale Datenspuren
+              Lokales Heim-NAS direkt in der App anmelden
             </h2>
             <p className="text-sm text-slate-400 leading-relaxed">
-              Alle Watch-States, Benutzerkonten, Altersfreigaben und Statistiken liegen zentral
-              und geschützt auf dem NAS-Vault.
+              Alle Watch-States, Benutzerkonten, Altersfreigaben und Statistiken liegen direkt und
+              geschützt auf deinem lokalen Heim-NAS — die Anmeldung erfolgt erst hier in der App.
             </p>
           </div>
 
@@ -261,7 +353,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             <div className="flex items-start gap-3">
               <ShieldCheck className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
               <div className="text-xs text-slate-300 leading-relaxed">
-                <span className="font-medium text-white">Altersfreigabe &amp; Ledger:</span>{' '}
+                <span className="font-medium text-white">Lokaler Tresor &amp; Ledger:</span>{' '}
                 Zentrale FSK-Steuerung &amp; Write-Ahead-Log auf{' '}
                 <code className="font-mono text-amber-300">/mnt/nas/.entencenter/</code>
               </div>
@@ -269,12 +361,137 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           </div>
         </div>
 
-        {/* Rechte Seite: Direkte Anmeldung / Registrierung ohne fremde Profile offenzulegen */}
+        {/* Rechte Seite: Lokales Heim-NAS + Direkte Anmeldung / Registrierung */}
         <div
           className={`${
             mode === 'register' ? 'lg:col-span-8' : 'lg:col-span-7'
-          } p-6 sm:p-8 lg:p-10 flex flex-col justify-center space-y-6`}
+          } p-6 sm:p-8 lg:p-10 flex flex-col justify-center space-y-5`}
         >
+          {/* Lokales Heim-NAS Zielauswahl (direkt in der App vor/bei der Anmeldung) */}
+          <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Server className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="text-xs font-semibold text-white">Lokales Heim-NAS</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {nasStatus === 'online' ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Heim-NAS erreichbar
+                  </span>
+                ) : nasStatus === 'checking' ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-amber-300">
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    Prüfe Verbindung…
+                  </span>
+                ) : nasStatus === 'unreachable' ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                    <WifiOff className="w-3 h-3 text-slate-500" />
+                    Anmeldung beim Einloggen
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-400">
+                    Verbindung beim Anmelden
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {!nativeShell && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseCustomHomeNas(true);
+                    setError(null);
+                  }}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                    useCustomHomeNas
+                      ? 'bg-amber-400/15 text-amber-300 border border-amber-400/50'
+                      : 'bg-[#121722] text-slate-400 border border-slate-800 hover:text-slate-200'
+                  }`}
+                >
+                  Lokales Heim-NAS (IP / Host)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseCustomHomeNas(false);
+                    setNasBaseUrl('');
+                    setError(null);
+                    void fetchBootstrap('');
+                  }}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors ${
+                    !useCustomHomeNas
+                      ? 'bg-amber-400/15 text-amber-300 border border-amber-400/50'
+                      : 'bg-[#121722] text-slate-400 border border-slate-800 hover:text-slate-200'
+                  }`}
+                >
+                  Dieser Server (Standard)
+                </button>
+              </div>
+            )}
+
+            {(useCustomHomeNas || nativeShell) ? (
+              <div className="space-y-2.5">
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1">
+                    <Globe className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="login-home-nas-url"
+                      type="text"
+                      value={homeNasInput}
+                      onChange={(e) => {
+                        setHomeNasInput(e.target.value);
+                        setNasStatus('idle');
+                      }}
+                      placeholder="http://192.168.178.10:3000"
+                      autoComplete="url"
+                      aria-label="Lokales Heim-NAS Server-Adresse"
+                      className="w-full pl-8 pr-3 py-2 bg-[#121722] border border-slate-800 rounded-lg text-xs sm:text-sm font-mono text-white placeholder-slate-600 focus:outline-none focus:border-amber-400 transition-colors"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleTestHomeNas()}
+                    disabled={nasStatus === 'checking'}
+                    className="px-3 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-amber-400 ${nasStatus === 'checking' ? 'animate-spin' : ''}`}
+                    />
+                    <span>Verbindung testen</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500 mr-1">Schnellwahl:</span>
+                  {LOCAL_NAS_PRESETS.map((preset) => (
+                    <button
+                      key={preset.url}
+                      type="button"
+                      onClick={() => {
+                        setHomeNasInput(preset.url);
+                        setNasStatus('idle');
+                        setError(null);
+                      }}
+                      title={preset.hint}
+                      className="px-2 py-0.5 rounded bg-[#121722] hover:bg-slate-800 border border-slate-800 text-[11px] font-mono text-slate-300 hover:text-amber-300 transition-colors"
+                    >
+                      {preset.url.replace(/^http:\/\//, '')}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <p className="text-[11px] text-slate-400">
+                Verbunden über aktuellen EntenCenter-Host ({window.location.origin}). Optional oben
+                auf eine andere Heim-NAS IP im WLAN umschalten.
+              </p>
+            )}
+          </div>
+
           <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0E14] border border-slate-800 w-fit">
             <button
               type="button"
@@ -319,7 +536,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
                 <h3 className="font-display text-xl font-semibold text-white">
-                  Am NAS anmelden
+                  Am Heim-NAS anmelden
                 </h3>
                 <p className="text-xs text-slate-400 mt-1">
                   Gib deinen Benutzernamen und dein Passwort ein. Fremde Profile bleiben verborgen.
@@ -335,7 +552,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                   <input
                     type="text"
                     required
-                    autoFocus
+                    autoFocus={!nativeShell}
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="Benutzernamen eingeben"
@@ -377,7 +594,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 disabled={loading}
                 className="w-full py-2.5 px-4 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-semibold text-sm rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
               >
-                <span>{loading ? 'Verbinde mit NAS...' : 'Mit NAS verbinden'}</span>
+                <span>{loading ? 'Verbinde mit Heim-NAS...' : 'Mit Heim-NAS verbinden'}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>
@@ -390,7 +607,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 <p className="text-xs text-slate-400 mt-1">
                   {isFirstUser || (bootstrap && !bootstrap.hasAdmin)
                     ? 'Dieses erste Konto wird automatisch als Administrator angelegt.'
-                    : 'Konto und optionale NAS-Anmeldedaten werden zentral und geschützt auf dem NAS gespeichert.'}
+                    : 'Konto und optionale NAS-Anmeldedaten werden zentral und geschützt auf dem Heim-NAS gespeichert.'}
                 </p>
               </div>
 
