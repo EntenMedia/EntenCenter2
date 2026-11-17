@@ -571,7 +571,14 @@ export interface NasStorageStats {
 
 export type SyncMode = 'manual' | 'every_start' | 'daily_first';
 
-export type NasProtocolId = 'smb' | 'nfs' | 'webdav' | 'sftp' | 'ftps' | 'api_token';
+export type NasProtocolId =
+  | 'smb'
+  | 'nfs'
+  | 'webdav'
+  | 'sftp'
+  | 'ftps'
+  | 'api_token'
+  | 'fritz_upnp';
 
 export interface NasProtocolOption {
   id: NasProtocolId;
@@ -631,6 +638,14 @@ export const NAS_PROTOCOL_CATALOG: NasProtocolOption[] = [
     defaultPath: '/api/v3',
     description: 'Direktanmeldung für Synology DSM, QNAP QTS, TrueNAS & Unraid',
   },
+  {
+    id: 'fritz_upnp',
+    label: 'FRITZ!Box UPnP / DLNA',
+    shortLabel: 'FRITZ!Box UPnP',
+    defaultPort: '49000',
+    defaultPath: '/MediaServer',
+    description: 'Heimnetz-NVS/Mediaserver ohne extra Anmeldung über FRITZ!Box UPnP/DLNA',
+  },
 ];
 
 export const ALL_NAS_PROTOCOLS: NasProtocolId[] = NAS_PROTOCOL_CATALOG.map((p) => p.id);
@@ -668,11 +683,71 @@ export interface NasRegistrationConnectionPayload {
   useTls?: boolean;
 }
 
+export interface FritzUpnpDiscoveredDevice {
+  id: string;
+  friendlyName: string;
+  host: string;
+  ip: string;
+  port: string;
+  locationUrl: string;
+  manufacturer: string;
+  modelName?: string;
+  udn?: string;
+  deviceType?: string;
+  source: 'ssdp' | 'http_upnp';
+  sameSubnet: boolean;
+  subnetCidr: string | null;
+  discoveredAt: string;
+}
+
+export interface FritzUpnpDiscoveryConfig {
+  enabled: boolean;
+  autoTokenlessLogin: boolean;
+  subnetMatchRequired: boolean;
+  subnetCidr: string;
+  probeHosts: string[];
+  probePort: string;
+  lastScanAt: string | null;
+  lastScanStatus: 'idle' | 'scanning' | 'found' | 'none_found' | 'error';
+  lastScanMessage: string | null;
+  discoveredDevices: FritzUpnpDiscoveredDevice[];
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface FritzUpnpProbeResult {
+  enabled: boolean;
+  autoTokenlessLogin: boolean;
+  subnetMatchRequired: boolean;
+  configuredSubnetCidr: string;
+  localSubnets: string[];
+  nasIps: string[];
+  clientIp: string;
+  clientInSameSubnet: boolean;
+  discoveredDevices: FritzUpnpDiscoveredDevice[];
+  sameSubnetDeviceFound: boolean;
+  tokenlessEligible: boolean;
+  checkedAt: string;
+  reason: string;
+}
+
 export interface AuthBootstrapResponse {
   hasUsers: boolean;
   hasAdmin: boolean;
   isFirstUserRegistration: boolean;
   allowedNasProtocols: NasProtocolId[];
+  fritzUpnpEnabled?: boolean;
+  fritzDiscovery?: {
+    enabled: boolean;
+    autoTokenlessLogin: boolean;
+    subnetMatchRequired: boolean;
+    probeHosts: string[];
+    probePort: string;
+    localSubnets: string[];
+    clientInSameSubnet: boolean;
+    discoveredDevices: FritzUpnpDiscoveredDevice[];
+    tokenlessEligible: boolean;
+  };
 }
 
 export type SmartHomeSource = 'google_home' | 'alexa' | 'home_assistant' | 'app';

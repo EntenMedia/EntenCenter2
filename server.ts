@@ -1,5 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -503,7 +505,14 @@ function hashPassword(password: string, salt?: string): { salt: string; hash: st
   return { salt: actualSalt, hash: derived };
 }
 
-type NasProtocolId = 'smb' | 'nfs' | 'webdav' | 'sftp' | 'ftps' | 'api_token';
+type NasProtocolId =
+  | 'smb'
+  | 'nfs'
+  | 'webdav'
+  | 'sftp'
+  | 'ftps'
+  | 'api_token'
+  | 'fritz_upnp';
 
 interface StoredNasConnection {
   protocol: NasProtocolId;
@@ -533,6 +542,7 @@ const ALL_NAS_PROTOCOLS: NasProtocolId[] = [
   'sftp',
   'ftps',
   'api_token',
+  'fritz_upnp',
 ];
 
 const VALID_NAS_PROTOCOLS = new Set<NasProtocolId>(ALL_NAS_PROTOCOLS);
@@ -1881,6 +1891,7 @@ function ensureNasSeedData(): void {
       lastScanTimestamp: null,
       knownCatalogIds: currentCatalog.map((item) => item.id),
       allowedNasProtocols: [...ALL_NAS_PROTOCOLS],
+      fritzUpnpMigrationApplied: true,
       userDataStorage: getDefaultUserDataStorageConfig(),
     });
   } else {
@@ -1895,10 +1906,24 @@ function ensureNasSeedData(): void {
     }
     if (!Array.isArray(existingSettings.allowedNasProtocols) || existingSettings.allowedNasProtocols.length === 0) {
       existingSettings.allowedNasProtocols = [...ALL_NAS_PROTOCOLS];
+      existingSettings.fritzUpnpMigrationApplied = true;
+      settingsChanged = true;
+    } else if (!existingSettings.fritzUpnpMigrationApplied) {
+      if (!existingSettings.allowedNasProtocols.includes('fritz_upnp')) {
+        existingSettings.allowedNasProtocols = [
+          ...existingSettings.allowedNasProtocols,
+          'fritz_upnp',
+        ];
+      }
+      existingSettings.fritzUpnpMigrationApplied = true;
       settingsChanged = true;
     }
     if (!existingSettings.userDataStorage) {
       existingSettings.userDataStorage = getDefaultUserDataStorageConfig();
+      settingsChanged = true;
+    }
+    if (!existingSettings.fritzDiscovery) {
+      existingSettings.fritzDiscovery = getDefaultFritzDiscoveryConfig();
       settingsChanged = true;
     }
     if (settingsChanged) {
@@ -2630,17 +2655,307 @@ app.use((req, res, next) => {
 });
 
 // NAS Auth: Public bootstrap status (never leaks user profiles or names)
-app.get('/api/nas/auth/bootstrap', (_req: Request, res: Response) => {
+app.get('/api/nas/auth/bootstrap', (req: Request, res: Response) => {
   const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
   const list = Object.values(users);
   const isFirstUserRegistration = list.length === 0;
+  const allowedNasProtocols = isFirstUserRegistration
+    ? [...ALL_NAS_PROTOCOLS]
+    : readAllowedNasProtocols();
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const discoveryConfig = normalizeFritzDiscoveryConfig(settings.fritzDiscovery);
+  const subnets = getNasNetworkSubnets();
+  const clientIp = extractNormalizedClientIp(req);
+  const clientInSameSubnet = isIpInNasSubnet(
+    clientIp,
+    subnets,
+    discoveryConfig.subnetCidr
+  );
+  const sameSubnetDeviceFound = discoveryConfig.discoveredDevices.some((d) => d.sameSubnet);
+  const tokenlessEligible =
+    discoveryConfig.enabled &&
+    allowedNasProtocols.includes('fritz_upnp') &&
+    (!discoveryConfig.subnetMatchRequired || (clientInSameSubnet && sameSubnetDeviceFound));
+
   res.json({
     hasUsers: !isFirstUserRegistration,
     hasAdmin: list.some((u) => u.role === 'admin'),
     isFirstUserRegistration,
-    allowedNasProtocols: isFirstUserRegistration
-      ? [...ALL_NAS_PROTOCOLS]
-      : readAllowedNasProtocols(),
+    allowedNasProtocols,
+    fritzUpnpEnabled: allowedNasProtocols.includes('fritz_upnp'),
+    fritzDiscovery: {
+      enabled: discoveryConfig.enabled,
+      autoTokenlessLogin: discoveryConfig.autoTokenlessLogin,
+      subnetMatchRequired: discoveryConfig.subnetMatchRequired,
+      probeHosts: discoveryConfig.probeHosts,
+      probePort: discoveryConfig.probePort,
+      localSubnets: subnets.map((s) => s.cidr),
+      clientInSameSubnet,
+      discoveredDevices: discoveryConfig.discoveredDevices,
+      tokenlessEligible,
+    },
+  });
+});
+
+// Pre-Login Netzwerk-Discovery: Sucht FRITZ!Box UPnP/DLNA-Geräte & prüft Subnetz-Übereinstimmung
+app.get('/api/nas/fritz-discovery/probe', async (req: Request, res: Response) => {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const discoveryConfig = normalizeFritzDiscoveryConfig(settings.fritzDiscovery);
+  if (!discoveryConfig.enabled) {
+    const subnets = getNasNetworkSubnets();
+    const clientIp = extractNormalizedClientIp(req);
+    res.json({
+      enabled: false,
+      autoTokenlessLogin: discoveryConfig.autoTokenlessLogin,
+      subnetMatchRequired: discoveryConfig.subnetMatchRequired,
+      configuredSubnetCidr: discoveryConfig.subnetCidr,
+      localSubnets: subnets.map((s) => s.cidr),
+      nasIps: subnets.map((s) => s.ip),
+      clientIp,
+      clientInSameSubnet: isIpInNasSubnet(clientIp, subnets, discoveryConfig.subnetCidr),
+      discoveredDevices: [],
+      sameSubnetDeviceFound: false,
+      tokenlessEligible: false,
+      checkedAt: new Date().toISOString(),
+      reason: 'Fritzbox UPnP/DLNA-Discovery ist in den Admin-Netzwerkeinstellungen deaktiviert.',
+    });
+    return;
+  }
+
+  const probe = await runFritzDiscoveryProbe(req, discoveryConfig, true);
+  res.json(probe);
+});
+
+// Tokenlose Anmeldung über Fritzbox UPnP/DLNA-Discovery im selben Subnetz
+app.post('/api/nas/auth/fritz-tokenless', async (req: Request, res: Response) => {
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const existingUsers = Object.values(users);
+  const isFirstUser = existingUsers.length === 0;
+  const allowedProtocols = isFirstUser ? ALL_NAS_PROTOCOLS : readAllowedNasProtocols();
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const discoveryConfig = normalizeFritzDiscoveryConfig(settings.fritzDiscovery);
+
+  if (!discoveryConfig.enabled) {
+    res.status(403).json({
+      error:
+        'Fritzbox UPnP/DLNA-Discovery ist in den Netzwerkeinstellungen (Adminbereich) deaktiviert.',
+    });
+    return;
+  }
+
+  if (!allowedProtocols.includes('fritz_upnp')) {
+    res.status(403).json({
+      error:
+        'FRITZ!Box UPnP / DLNA ist in den unterstützten NAS-Anmeldewegen deaktiviert.',
+    });
+    return;
+  }
+
+  const body = (req.body ?? {}) as {
+    host?: string;
+    port?: string;
+    shareOrPath?: string;
+    clientDiscoveredDevice?: {
+      host?: string;
+      ip?: string;
+      friendlyName?: string;
+    };
+  };
+
+  const probe = await runFritzDiscoveryProbe(req, discoveryConfig, true);
+
+  let clientConfirmedSameSubnet = false;
+  if (body.clientDiscoveredDevice) {
+    const rawCandidate =
+      (body.clientDiscoveredDevice.ip ?? body.clientDiscoveredDevice.host ?? '').trim();
+    if (rawCandidate) {
+      const subnets = getNasNetworkSubnets();
+      const resolvedIp = await resolveHostnameToIpv4(rawCandidate);
+      if (resolvedIp && isIpInNasSubnet(resolvedIp, subnets, discoveryConfig.subnetCidr)) {
+        clientConfirmedSameSubnet = true;
+      }
+    }
+  }
+
+  const sameSubnetOk =
+    !discoveryConfig.subnetMatchRequired ||
+    (probe.clientInSameSubnet && (probe.sameSubnetDeviceFound || clientConfirmedSameSubnet));
+
+  if (!sameSubnetOk) {
+    res.status(403).json({
+      error: probe.reason || 'Tokenlose Anmeldung nicht möglich: Kein FRITZ!Box-Gerät im selben Subnetz gefunden.',
+      probe,
+    });
+    return;
+  }
+
+  const matchedDevice = probe.discoveredDevices.find((d) => d.sameSubnet) ?? probe.discoveredDevices[0];
+  const host =
+    (body.host ?? '').trim() ||
+    matchedDevice?.ip ||
+    matchedDevice?.host ||
+    discoveryConfig.probeHosts[0] ||
+    'fritz.box';
+  const port =
+    (body.port ?? '').trim() ||
+    matchedDevice?.port ||
+    discoveryConfig.probePort ||
+    '49000';
+  const shareOrPath = (body.shareOrPath ?? '').trim() || '/MediaServer';
+
+  const upnpUsername = 'fritzbox_upnp';
+  const hasAnyAdmin = existingUsers.some((u) => u.role === 'admin');
+  let upnpUser = users[upnpUsername];
+
+  if (!upnpUser) {
+    const randomPass = crypto.randomBytes(24).toString('hex');
+    const { salt, hash } = hashPassword(randomPass);
+    upnpUser = {
+      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+      username: upnpUsername,
+      displayName: matchedDevice?.friendlyName || 'FRITZ!Box UPnP / DLNA',
+      role: !hasAnyAdmin ? 'admin' : 'family',
+      fskLimit: 18,
+      salt,
+      passwordHash: hash,
+      createdAt: new Date().toISOString(),
+      avatarColor: '#38BDF8',
+    };
+    users[upnpUsername] = upnpUser;
+    writeJsonAtomic('users.json', users);
+  } else if (!hasAnyAdmin) {
+    upnpUser.role = 'admin';
+    users[upnpUsername] = upnpUser;
+    writeJsonAtomic('users.json', users);
+  }
+
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const defaults = getDefaultNasConnection();
+  const nextRecord: StoredNasConnection = {
+    ...defaults,
+    protocol: 'fritz_upnp',
+    host,
+    port,
+    shareOrPath,
+    username: '',
+    encryptedSecret: null,
+    useTls: false,
+    updatedAt: new Date().toISOString(),
+  };
+  connStore.users[upnpUsername] = nextRecord;
+  writeJsonAtomic('nas_connections.json', connStore);
+
+  appendWal('FRITZ_UPNP_TOKENLESS_LOGIN', upnpUsername, {
+    host,
+    port,
+    deviceName: matchedDevice?.friendlyName ?? null,
+    clientIp: probe.clientIp,
+    localSubnets: probe.localSubnets,
+  });
+  syncCalendarAndAlerts(upnpUsername);
+
+  res.json({
+    token: signSessionToken(upnpUsername),
+    user: serializeUser(upnpUser),
+    nasConnection: toPublicNasConnection(nextRecord),
+    probe,
+  });
+});
+
+// NAS Auth: Direktzugriff auf NVS über FRITZ!Box UPnP / DLNA im Heimnetz (ohne extra Anmeldung)
+app.post('/api/nas/auth/fritz-upnp', (req: Request, res: Response) => {
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const existingUsers = Object.values(users);
+  const isFirstUser = existingUsers.length === 0;
+  const allowedProtocols = isFirstUser ? ALL_NAS_PROTOCOLS : readAllowedNasProtocols();
+
+  if (!allowedProtocols.includes('fritz_upnp')) {
+    res.status(403).json({
+      error:
+        'FRITZ!Box UPnP / DLNA ist in den Netzwerkeinstellungen (Adminbereich) aktuell deaktiviert.',
+    });
+    return;
+  }
+
+  const body = (req.body ?? {}) as {
+    host?: string;
+    port?: string;
+    shareOrPath?: string;
+  };
+  const host = (body.host ?? '').trim() || 'fritz.box';
+  const port = (body.port ?? '').trim() || '49000';
+  const shareOrPath = (body.shareOrPath ?? '').trim() || '/MediaServer';
+
+  const upnpUsername = 'fritzbox_upnp';
+  const hasAnyAdmin = existingUsers.some((u) => u.role === 'admin');
+  let upnpUser = users[upnpUsername];
+
+  if (!upnpUser) {
+    const randomPass = crypto.randomBytes(24).toString('hex');
+    const { salt, hash } = hashPassword(randomPass);
+    upnpUser = {
+      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+      username: upnpUsername,
+      displayName: 'FRITZ!Box UPnP / DLNA',
+      role: !hasAnyAdmin ? 'admin' : 'family',
+      fskLimit: 18,
+      salt,
+      passwordHash: hash,
+      createdAt: new Date().toISOString(),
+      avatarColor: '#38BDF8',
+    };
+    users[upnpUsername] = upnpUser;
+    writeJsonAtomic('users.json', users);
+    appendWal('FRITZ_UPNP_PROFILE_CREATED', upnpUsername, {
+      role: upnpUser.role,
+      host,
+      port,
+    });
+  } else if (!hasAnyAdmin) {
+    upnpUser.role = 'admin';
+    users[upnpUsername] = upnpUser;
+    writeJsonAtomic('users.json', users);
+  }
+
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const defaults = getDefaultNasConnection();
+  const nextRecord: StoredNasConnection = {
+    ...defaults,
+    protocol: 'fritz_upnp',
+    host,
+    port,
+    shareOrPath,
+    username: '',
+    encryptedSecret: null,
+    useTls: false,
+    updatedAt: new Date().toISOString(),
+  };
+  connStore.users[upnpUsername] = nextRecord;
+  writeJsonAtomic('nas_connections.json', connStore);
+
+  appendWal('FRITZ_UPNP_AUTO_LOGIN', upnpUsername, {
+    host,
+    port,
+    shareOrPath,
+    zeroExtraLogin: true,
+  });
+  syncCalendarAndAlerts(upnpUsername);
+
+  res.json({
+    token: signSessionToken(upnpUsername),
+    user: serializeUser(upnpUser),
+    nasConnection: toPublicNasConnection(nextRecord),
   });
 });
 
@@ -2762,10 +3077,12 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
     ? ALL_NAS_PROTOCOLS
     : readAllowedNasProtocols();
 
-  const rawNasHost = (nasConnection?.host ?? '').trim();
-  const rawNasUser = (nasConnection?.username ?? '').trim();
-  const rawNasSecret = typeof nasConnection?.secret === 'string' ? nasConnection.secret : '';
-  const hasAnyNasDetails = Boolean(rawNasHost || rawNasUser || rawNasSecret);
+  const isFritzUpnpSelected = nasConnection?.protocol === 'fritz_upnp';
+  const rawNasHost = (nasConnection?.host ?? '').trim() || (isFritzUpnpSelected ? 'fritz.box' : '');
+  const rawNasUser = isFritzUpnpSelected ? '' : (nasConnection?.username ?? '').trim();
+  const rawNasSecret =
+    !isFritzUpnpSelected && typeof nasConnection?.secret === 'string' ? nasConnection.secret : '';
+  const hasAnyNasDetails = Boolean(rawNasHost || rawNasUser || rawNasSecret || isFritzUpnpSelected);
 
   let nasRecordToSave: StoredNasConnection | null = null;
   if (hasAnyNasDetails) {
@@ -2790,8 +3107,10 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
     nasRecordToSave = {
       protocol: reqProto,
       host: rawNasHost,
-      port: (nasConnection?.port ?? '').trim(),
-      shareOrPath: (nasConnection?.shareOrPath ?? '').trim() || '/',
+      port: (nasConnection?.port ?? '').trim() || (isFritzUpnpSelected ? '49000' : ''),
+      shareOrPath:
+        (nasConnection?.shareOrPath ?? '').trim() ||
+        (isFritzUpnpSelected ? '/MediaServer' : '/'),
       username: rawNasUser,
       encryptedSecret: rawNasSecret.length > 0 ? encryptNasSecret(rawNasSecret) : null,
       domainOrWorkgroup:
@@ -2802,8 +3121,11 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
       sftpAuthMode: nasConnection?.sftpAuthMode ?? defaults.sftpAuthMode,
       ftpsTlsMode: nasConnection?.ftpsTlsMode ?? defaults.ftpsTlsMode,
       apiVendor: nasConnection?.apiVendor ?? defaults.apiVendor,
-      useTls:
-        typeof nasConnection?.useTls === 'boolean' ? nasConnection.useTls : defaults.useTls,
+      useTls: isFritzUpnpSelected
+        ? false
+        : typeof nasConnection?.useTls === 'boolean'
+          ? nasConnection.useTls
+          : defaults.useTls,
       updatedAt: new Date().toISOString(),
     };
   }
@@ -7000,14 +7322,535 @@ interface StoredAppUpdateConfig {
   skippedVersionOrSha?: string | null;
 }
 
+interface FritzUpnpDiscoveredDevice {
+  id: string;
+  friendlyName: string;
+  host: string;
+  ip: string;
+  port: string;
+  locationUrl: string;
+  manufacturer: string;
+  modelName?: string;
+  udn?: string;
+  deviceType?: string;
+  source: 'ssdp' | 'http_upnp';
+  sameSubnet: boolean;
+  subnetCidr: string | null;
+  discoveredAt: string;
+}
+
+interface StoredFritzDiscoveryConfig {
+  enabled: boolean;
+  autoTokenlessLogin: boolean;
+  subnetMatchRequired: boolean;
+  subnetCidr: string;
+  probeHosts: string[];
+  probePort: string;
+  lastScanAt: string | null;
+  lastScanStatus: 'idle' | 'scanning' | 'found' | 'none_found' | 'error';
+  lastScanMessage: string | null;
+  discoveredDevices: FritzUpnpDiscoveredDevice[];
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
 interface NasSyncSettings {
   syncMode: 'manual' | 'every_start' | 'daily_first';
   lastScanTimestamp: string | null;
   knownCatalogIds?: string[];
   allowedNasProtocols?: NasProtocolId[];
+  fritzUpnpMigrationApplied?: boolean;
+  fritzDiscovery?: StoredFritzDiscoveryConfig;
   userDataStorage?: StoredUserDataStorageConfig;
   assistantAvatarUrl?: string | null;
   appUpdate?: StoredAppUpdateConfig;
+}
+
+interface NasSubnetInfo {
+  interfaceName: string;
+  ip: string;
+  netmask: string;
+  cidr: string;
+  networkInt: number;
+  maskInt: number;
+}
+
+function getDefaultFritzDiscoveryConfig(): StoredFritzDiscoveryConfig {
+  return {
+    enabled: false,
+    autoTokenlessLogin: true,
+    subnetMatchRequired: true,
+    subnetCidr: '',
+    probeHosts: ['fritz.box', '192.168.178.1'],
+    probePort: '49000',
+    lastScanAt: null,
+    lastScanStatus: 'idle',
+    lastScanMessage: null,
+    discoveredDevices: [],
+    updatedAt: null,
+    updatedBy: null,
+  };
+}
+
+function normalizeFritzDiscoveryConfig(
+  raw?: Partial<StoredFritzDiscoveryConfig> | null
+): StoredFritzDiscoveryConfig {
+  const defaults = getDefaultFritzDiscoveryConfig();
+  const rawHosts = Array.isArray(raw?.probeHosts)
+    ? raw.probeHosts
+        .map((h) => (typeof h === 'string' ? h.trim() : ''))
+        .filter((h) => h.length > 0)
+    : defaults.probeHosts;
+  const probeHosts = rawHosts.length > 0 ? Array.from(new Set(rawHosts)) : defaults.probeHosts;
+  const rawPort = typeof raw?.probePort === 'string' ? raw.probePort.trim() : '';
+  const portNum = Number(rawPort);
+  const probePort =
+    rawPort && Number.isInteger(portNum) && portNum > 0 && portNum <= 65535
+      ? String(portNum)
+      : defaults.probePort;
+  const devices = Array.isArray(raw?.discoveredDevices)
+    ? raw.discoveredDevices.filter(
+        (d): d is FritzUpnpDiscoveredDevice =>
+          Boolean(d && typeof d.ip === 'string' && typeof d.friendlyName === 'string')
+      )
+    : [];
+  return {
+    enabled: Boolean(raw?.enabled),
+    autoTokenlessLogin:
+      typeof raw?.autoTokenlessLogin === 'boolean'
+        ? raw.autoTokenlessLogin
+        : defaults.autoTokenlessLogin,
+    subnetMatchRequired:
+      typeof raw?.subnetMatchRequired === 'boolean'
+        ? raw.subnetMatchRequired
+        : defaults.subnetMatchRequired,
+    subnetCidr: typeof raw?.subnetCidr === 'string' ? raw.subnetCidr.trim() : '',
+    probeHosts,
+    probePort,
+    lastScanAt: typeof raw?.lastScanAt === 'string' ? raw.lastScanAt : null,
+    lastScanStatus:
+      raw?.lastScanStatus === 'found' ||
+      raw?.lastScanStatus === 'none_found' ||
+      raw?.lastScanStatus === 'error' ||
+      raw?.lastScanStatus === 'scanning'
+        ? raw.lastScanStatus
+        : 'idle',
+    lastScanMessage: typeof raw?.lastScanMessage === 'string' ? raw.lastScanMessage : null,
+    discoveredDevices: devices,
+    updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
+    updatedBy: typeof raw?.updatedBy === 'string' ? raw.updatedBy : null,
+  };
+}
+
+function parseIpv4ToInt(ip: string): number | null {
+  const cleaned = ip.trim().replace(/^::ffff:/i, '');
+  const parts = cleaned.split('.');
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const num = Number(part);
+    if (num < 0 || num > 255) return null;
+    value = ((value << 8) | num) >>> 0;
+  }
+  return value >>> 0;
+}
+
+function intToIpv4(intVal: number): string {
+  return [
+    (intVal >>> 24) & 255,
+    (intVal >>> 16) & 255,
+    (intVal >>> 8) & 255,
+    intVal & 255,
+  ].join('.');
+}
+
+function netmaskToPrefixLength(maskInt: number): number {
+  let count = 0;
+  let m = maskInt >>> 0;
+  while ((m & 0x80000000) !== 0) {
+    count++;
+    m = (m << 1) >>> 0;
+  }
+  return count;
+}
+
+function parseCidr(cidr: string): { networkInt: number; maskInt: number; normalized: string } | null {
+  const trimmed = cidr.trim();
+  if (!trimmed) return null;
+  const [ipPart, prefixPart] = trimmed.split('/');
+  const ipInt = parseIpv4ToInt(ipPart ?? '');
+  if (ipInt === null) return null;
+  const prefix = prefixPart === undefined ? 24 : Number(prefixPart);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null;
+  const maskInt = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  const networkInt = (ipInt & maskInt) >>> 0;
+  return {
+    networkInt,
+    maskInt,
+    normalized: `${intToIpv4(networkInt)}/${prefix}`,
+  };
+}
+
+function getNasNetworkSubnets(): NasSubnetInfo[] {
+  const interfaces = os.networkInterfaces();
+  const result: NasSubnetInfo[] = [];
+  const seenCidrs = new Set<string>();
+  for (const [interfaceName, entries] of Object.entries(interfaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (entry.family !== 'IPv4' || entry.internal) continue;
+      const ipInt = parseIpv4ToInt(entry.address);
+      const maskInt = parseIpv4ToInt(entry.netmask);
+      if (ipInt === null || maskInt === null) continue;
+      const networkInt = (ipInt & maskInt) >>> 0;
+      const prefix = netmaskToPrefixLength(maskInt);
+      const cidr = `${intToIpv4(networkInt)}/${prefix}`;
+      if (!seenCidrs.has(`${interfaceName}:${cidr}`)) {
+        seenCidrs.add(`${interfaceName}:${cidr}`);
+        result.push({
+          interfaceName,
+          ip: entry.address,
+          netmask: entry.netmask,
+          cidr,
+          networkInt,
+          maskInt,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+function extractNormalizedClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  const rawForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  const firstForwarded =
+    typeof rawForwarded === 'string' ? rawForwarded.split(',')[0]?.trim() : '';
+  const candidate = firstForwarded || req.ip || req.socket.remoteAddress || '';
+  return candidate.trim().replace(/^::ffff:/i, '');
+}
+
+function matchSubnetCidrForIp(
+  targetIp: string,
+  subnets: NasSubnetInfo[],
+  configuredCidr?: string
+): string | null {
+  const normalized = targetIp.trim().replace(/^::ffff:/i, '');
+  if (normalized === '127.0.0.1' || normalized === '::1') {
+    return subnets[0]?.cidr ?? '127.0.0.1/32';
+  }
+  const ipInt = parseIpv4ToInt(normalized);
+  if (ipInt === null) return null;
+  if (configuredCidr) {
+    const parsedCidr = parseCidr(configuredCidr);
+    if (parsedCidr && ((ipInt & parsedCidr.maskInt) >>> 0) === parsedCidr.networkInt) {
+      return parsedCidr.normalized;
+    }
+  }
+  for (const sub of subnets) {
+    if (((ipInt & sub.maskInt) >>> 0) === sub.networkInt) {
+      return sub.cidr;
+    }
+  }
+  return null;
+}
+
+function isIpInNasSubnet(
+  targetIp: string,
+  subnets: NasSubnetInfo[],
+  configuredCidr?: string
+): boolean {
+  return matchSubnetCidrForIp(targetIp, subnets, configuredCidr) !== null;
+}
+
+async function resolveHostnameToIpv4(hostOrIp: string): Promise<string | null> {
+  const clean = hostOrIp.trim().replace(/^::ffff:/i, '');
+  if (!clean) return null;
+  if (parseIpv4ToInt(clean) !== null) return clean;
+  try {
+    const lookup = await dns.lookup(clean, { family: 4 });
+    return lookup.address || null;
+  } catch {
+    return null;
+  }
+}
+
+function extractXmlTag(xml: string, tagName: string): string {
+  const regex = new RegExp(`<${tagName}[^>]*>([^<]+)</${tagName}>`, 'i');
+  const match = regex.exec(xml);
+  return match?.[1]?.trim() ?? '';
+}
+
+function isLikelyFritzUpnpXml(xml: string, serverHeader = '', hostHint = ''): boolean {
+  const lower = `${xml} ${serverHeader} ${hostHint}`.toLowerCase();
+  return (
+    lower.includes('fritz') ||
+    lower.includes('avm') ||
+    (xml.includes('<device>') && xml.toLowerCase().includes('mediaserver'))
+  );
+}
+
+async function fetchFritzUpnpDescriptor(
+  locationUrl: string,
+  hostHint: string,
+  source: 'ssdp' | 'http_upnp',
+  subnets: NasSubnetInfo[],
+  configuredCidr: string,
+  serverHeader = ''
+): Promise<FritzUpnpDiscoveredDevice | null> {
+  try {
+    const res = await fetch(locationUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(950),
+    });
+    if (!res.ok) return null;
+    const xml = await res.text();
+    if (!isLikelyFritzUpnpXml(xml, serverHeader, hostHint)) return null;
+
+    const parsedUrl = new URL(locationUrl);
+    const hostname = parsedUrl.hostname || hostHint;
+    const port = parsedUrl.port || '49000';
+    const resolvedIp = (await resolveHostnameToIpv4(hostname)) ?? hostname;
+    const matchedCidr = matchSubnetCidrForIp(resolvedIp, subnets, configuredCidr);
+
+    const friendlyName =
+      extractXmlTag(xml, 'friendlyName') || `FRITZ!Box UPnP/DLNA (${hostname})`;
+    const manufacturer = extractXmlTag(xml, 'manufacturer') || 'AVM Berlin';
+    const modelName = extractXmlTag(xml, 'modelName') || undefined;
+    const udn = extractXmlTag(xml, 'UDN') || undefined;
+    const deviceType = extractXmlTag(xml, 'deviceType') || undefined;
+
+    return {
+      id: udn || `${resolvedIp}:${port}`,
+      friendlyName,
+      host: hostname,
+      ip: resolvedIp,
+      port,
+      locationUrl,
+      manufacturer,
+      modelName,
+      udn,
+      deviceType,
+      source,
+      sameSubnet: matchedCidr !== null,
+      subnetCidr: matchedCidr,
+      discoveredAt: new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function runSsdpFritzSearch(): Promise<Array<{ location: string; server: string }>> {
+  return new Promise((resolve) => {
+    const hits = new Map<string, { location: string; server: string }>();
+    let finished = false;
+    let socket: dgram.Socket | null = null;
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      try {
+        socket?.close();
+      } catch {
+        // Socket bereits geschlossen
+      }
+      resolve(Array.from(hits.values()));
+    };
+
+    try {
+      socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+      socket.on('error', () => finish());
+      socket.on('message', (msg) => {
+        const text = msg.toString('utf8');
+        const locationMatch = /^LOCATION:\s*(.+)$/im.exec(text);
+        const serverMatch = /^SERVER:\s*(.+)$/im.exec(text);
+        const stMatch = /^(?:ST|NT):\s*(.+)$/im.exec(text);
+        const location = locationMatch?.[1]?.trim() ?? '';
+        const server = serverMatch?.[1]?.trim() ?? '';
+        const st = stMatch?.[1]?.trim() ?? '';
+        const combined = `${text} ${location} ${server} ${st}`.toLowerCase();
+        if (
+          location &&
+          (combined.includes('fritz') ||
+            combined.includes('avm') ||
+            combined.includes('mediaserver') ||
+            location.includes(':49000'))
+        ) {
+          hits.set(location, { location, server });
+        }
+      });
+
+      socket.bind(0, () => {
+        if (!socket) return;
+        const targets = [
+          'urn:schemas-upnp-org:device:MediaServer:1',
+          'ssdp:all',
+        ];
+        for (const st of targets) {
+          const payload = Buffer.from(
+            [
+              'M-SEARCH * HTTP/1.1',
+              'HOST: 239.255.255.250:1900',
+              'MAN: "ssdp:discover"',
+              'MX: 1',
+              `ST: ${st}`,
+              '',
+              '',
+            ].join('\r\n')
+          );
+          try {
+            socket.send(payload, 0, payload.length, 1900, '239.255.255.250');
+          } catch {
+            // Multicast im Hostnetzwerk evtl. eingeschränkt
+          }
+        }
+      });
+
+      setTimeout(finish, 1100);
+    } catch {
+      finish();
+    }
+  });
+}
+
+async function discoverFritzDevicesOnNetwork(
+  config: StoredFritzDiscoveryConfig
+): Promise<{
+  devices: FritzUpnpDiscoveredDevice[];
+  subnets: NasSubnetInfo[];
+}> {
+  const subnets = getNasNetworkSubnets();
+  const gatewayCandidates = subnets
+    .map((sub) => {
+      const gatewayInt = (sub.networkInt + 1) >>> 0;
+      return intToIpv4(gatewayInt);
+    })
+    .filter((ip) => parseIpv4ToInt(ip) !== null);
+
+  const probeHosts = Array.from(
+    new Set([...config.probeHosts, ...gatewayCandidates])
+  ).filter((h) => h.trim().length > 0);
+  const probePort = config.probePort || '49000';
+  const xmlPaths = ['/MediaServerDevDesc.xml', '/igddesc.xml', '/tr64desc.xml'];
+
+  const [ssdpHits, httpCandidates] = await Promise.all([
+    runSsdpFritzSearch(),
+    Promise.all(
+      probeHosts.map(async (host) => {
+        for (const xmlPath of xmlPaths) {
+          const url = `http://${host}:${probePort}${xmlPath}`;
+          const device = await fetchFritzUpnpDescriptor(
+            url,
+            host,
+            'http_upnp',
+            subnets,
+            config.subnetCidr
+          );
+          if (device) return device;
+        }
+        return null;
+      })
+    ),
+  ]);
+
+  const ssdpDevices = await Promise.all(
+    ssdpHits.map((hit) =>
+      fetchFritzUpnpDescriptor(
+        hit.location,
+        '',
+        'ssdp',
+        subnets,
+        config.subnetCidr,
+        hit.server
+      )
+    )
+  );
+
+  const byId = new Map<string, FritzUpnpDiscoveredDevice>();
+  for (const dev of [...ssdpDevices, ...httpCandidates]) {
+    if (!dev) continue;
+    if (!byId.has(dev.id)) {
+      byId.set(dev.id, dev);
+    }
+  }
+
+  return {
+    devices: Array.from(byId.values()),
+    subnets,
+  };
+}
+
+async function runFritzDiscoveryProbe(
+  req: Request,
+  overrideConfig?: StoredFritzDiscoveryConfig,
+  persistScan = false,
+  actorUsername?: string
+) {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const config = overrideConfig ?? normalizeFritzDiscoveryConfig(settings.fritzDiscovery);
+  const { devices, subnets } = await discoverFritzDevicesOnNetwork(config);
+  const clientIp = extractNormalizedClientIp(req);
+  const clientInSameSubnet = isIpInNasSubnet(clientIp, subnets, config.subnetCidr);
+  const sameSubnetDeviceFound = devices.some((d) => d.sameSubnet);
+  const allowedNasProtocols = readAllowedNasProtocols();
+
+  const checkedAt = new Date().toISOString();
+  let reason = '';
+  if (!config.enabled) {
+    reason = 'Fritzbox UPnP/DLNA-Discovery ist deaktiviert.';
+  } else if (!allowedNasProtocols.includes('fritz_upnp')) {
+    reason = 'FRITZ!Box UPnP/DLNA ist in den NAS-Anmeldewegen deaktiviert.';
+  } else if (devices.length === 0) {
+    reason =
+      'Keine FRITZ!Box UPnP/DLNA-Geräte im lokalen Netzwerk geantwortet (Port 49000 / SSDP).';
+  } else if (config.subnetMatchRequired && !sameSubnetDeviceFound) {
+    reason =
+      'FRITZ!Box gefunden, aber kein Gerät liegt im selben Subnetz wie dieses NAS.';
+  } else if (config.subnetMatchRequired && !clientInSameSubnet) {
+    reason = `Client-IP (${clientIp || 'unbekannt'}) liegt nicht im selben Subnetz wie das NAS.`;
+  } else {
+    reason =
+      'FRITZ!Box UPnP/DLNA im selben Subnetz bestätigt · tokenlose Anmeldung bereit.';
+  }
+
+  const tokenlessEligible =
+    config.enabled &&
+    allowedNasProtocols.includes('fritz_upnp') &&
+    (!config.subnetMatchRequired || (clientInSameSubnet && sameSubnetDeviceFound));
+
+  if (persistScan) {
+    settings.fritzDiscovery = {
+      ...config,
+      lastScanAt: checkedAt,
+      lastScanStatus: devices.length > 0 ? 'found' : 'none_found',
+      lastScanMessage: reason,
+      discoveredDevices: devices,
+      updatedAt: actorUsername ? checkedAt : config.updatedAt,
+      updatedBy: actorUsername ?? config.updatedBy,
+    };
+    writeJsonAtomic('settings.json', settings);
+  }
+
+  return {
+    enabled: config.enabled,
+    autoTokenlessLogin: config.autoTokenlessLogin,
+    subnetMatchRequired: config.subnetMatchRequired,
+    configuredSubnetCidr: config.subnetCidr,
+    localSubnets: subnets.map((s) => s.cidr),
+    nasIps: subnets.map((s) => s.ip),
+    clientIp,
+    clientInSameSubnet,
+    discoveredDevices: devices,
+    sameSubnetDeviceFound,
+    tokenlessEligible,
+    checkedAt,
+    reason,
+  };
 }
 
 function resolveAssistantAvatar(settings?: Partial<NasSyncSettings>): {
@@ -7875,6 +8718,141 @@ app.put('/api/nas/admin/nas-auth-methods', requireNasAuth, (req: AuthedRequest, 
   });
 });
 
+// Admin Only: Fritzbox UPnP/DLNA-Discovery Einstellungen & Subnetz-Status
+app.get('/api/nas/admin/fritz-discovery', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const config = normalizeFritzDiscoveryConfig(settings.fritzDiscovery);
+  const subnets = getNasNetworkSubnets();
+  res.json({
+    config,
+    localSubnets: subnets.map((s) => s.cidr),
+    nasIps: subnets.map((s) => s.ip),
+  });
+});
+
+app.put('/api/nas/admin/fritz-discovery', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const body = (req.body ?? {}) as Partial<StoredFritzDiscoveryConfig> & {
+    runScanNow?: boolean;
+  };
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const existing = normalizeFritzDiscoveryConfig(settings.fritzDiscovery);
+
+  if (typeof body.subnetCidr === 'string' && body.subnetCidr.trim().length > 0) {
+    const parsed = parseCidr(body.subnetCidr);
+    if (!parsed) {
+      res.status(400).json({
+        error: 'Ungültiges Subnetz-Format. Bitte z. B. 192.168.178.0/24 eingeben oder leer lassen.',
+      });
+      return;
+    }
+  }
+
+  const nextConfig = normalizeFritzDiscoveryConfig({
+    ...existing,
+    enabled: typeof body.enabled === 'boolean' ? body.enabled : existing.enabled,
+    autoTokenlessLogin:
+      typeof body.autoTokenlessLogin === 'boolean'
+        ? body.autoTokenlessLogin
+        : existing.autoTokenlessLogin,
+    subnetMatchRequired:
+      typeof body.subnetMatchRequired === 'boolean'
+        ? body.subnetMatchRequired
+        : existing.subnetMatchRequired,
+    subnetCidr:
+      typeof body.subnetCidr === 'string' ? body.subnetCidr.trim() : existing.subnetCidr,
+    probeHosts: Array.isArray(body.probeHosts) ? body.probeHosts : existing.probeHosts,
+    probePort: typeof body.probePort === 'string' ? body.probePort : existing.probePort,
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.username,
+  });
+
+  settings.fritzDiscovery = nextConfig;
+  writeJsonAtomic('settings.json', settings);
+
+  appendWal('ADMIN_FRITZ_DISCOVERY_UPDATED', actor.username, {
+    enabled: nextConfig.enabled,
+    autoTokenlessLogin: nextConfig.autoTokenlessLogin,
+    subnetMatchRequired: nextConfig.subnetMatchRequired,
+    subnetCidr: nextConfig.subnetCidr,
+    probeHosts: nextConfig.probeHosts,
+    probePort: nextConfig.probePort,
+  });
+
+  let probe = null;
+  if (body.runScanNow && nextConfig.enabled) {
+    probe = await runFritzDiscoveryProbe(req, nextConfig, true, actor.username);
+  }
+
+  const latestSettings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const subnets = getNasNetworkSubnets();
+
+  res.json({
+    config: normalizeFritzDiscoveryConfig(latestSettings.fritzDiscovery),
+    localSubnets: subnets.map((s) => s.cidr),
+    nasIps: subnets.map((s) => s.ip),
+    probe,
+  });
+});
+
+app.post('/api/nas/admin/fritz-discovery/scan', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const existing = normalizeFritzDiscoveryConfig(settings.fritzDiscovery);
+  const body = (req.body ?? {}) as {
+    probeHosts?: string[];
+    probePort?: string;
+    subnetCidr?: string;
+    subnetMatchRequired?: boolean;
+  };
+
+  const scanConfig = normalizeFritzDiscoveryConfig({
+    ...existing,
+    enabled: true,
+    probeHosts: Array.isArray(body.probeHosts) ? body.probeHosts : existing.probeHosts,
+    probePort: typeof body.probePort === 'string' ? body.probePort : existing.probePort,
+    subnetCidr: typeof body.subnetCidr === 'string' ? body.subnetCidr.trim() : existing.subnetCidr,
+    subnetMatchRequired:
+      typeof body.subnetMatchRequired === 'boolean'
+        ? body.subnetMatchRequired
+        : existing.subnetMatchRequired,
+  });
+
+  const probe = await runFritzDiscoveryProbe(req, scanConfig, true, actor.username);
+  const latestSettings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+
+  appendWal('ADMIN_FRITZ_DISCOVERY_SCANNED', actor.username, {
+    foundCount: probe.discoveredDevices.length,
+    sameSubnetDeviceFound: probe.sameSubnetDeviceFound,
+    localSubnets: probe.localSubnets,
+  });
+
+  res.json({
+    config: normalizeFritzDiscoveryConfig(latestSettings.fritzDiscovery),
+    probe,
+  });
+});
+
 // Admin Only: Nutzerdatenspeicherung (NAS vs. automatisch verschlüsselte Cloud + Cloud-Anmeldung)
 app.get('/api/nas/admin/user-storage', requireNasAuth, (req: AuthedRequest, res: Response) => {
   if (!requireNasAdmin(req, res)) return;
@@ -8239,10 +9217,11 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
     return;
   }
 
-  const host = (body.host ?? '').trim();
-  const port = (body.port ?? '').trim();
-  const shareOrPath = (body.shareOrPath ?? '').trim();
-  const nasUser = (body.username ?? '').trim();
+  const isFritzUpnp = body.protocol === 'fritz_upnp';
+  const host = (body.host ?? '').trim() || (isFritzUpnp ? 'fritz.box' : '');
+  const port = (body.port ?? '').trim() || (isFritzUpnp ? '49000' : '');
+  const shareOrPath = (body.shareOrPath ?? '').trim() || (isFritzUpnp ? '/MediaServer' : '');
+  const nasUser = isFritzUpnp ? '' : (body.username ?? '').trim();
 
   if (!host) {
     res.status(400).json({ error: 'Bitte gib eine NAS-IP-Adresse, einen Hostnamen oder eine URL an.' });
@@ -8253,7 +9232,7 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
   const existing = store.users[username] ?? getDefaultNasConnection();
 
   let nextEncryptedSecret = existing.encryptedSecret ?? null;
-  if (body.clearSecret) {
+  if (isFritzUpnp || body.clearSecret) {
     nextEncryptedSecret = null;
   } else if (typeof body.secret === 'string' && body.secret.length > 0) {
     nextEncryptedSecret = encryptNasSecret(body.secret);
@@ -8272,7 +9251,11 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
     sftpAuthMode: body.sftpAuthMode ?? existing.sftpAuthMode ?? 'password',
     ftpsTlsMode: body.ftpsTlsMode ?? existing.ftpsTlsMode ?? 'explicit',
     apiVendor: body.apiVendor ?? existing.apiVendor ?? 'Synology DSM',
-    useTls: typeof body.useTls === 'boolean' ? body.useTls : (existing.useTls ?? true),
+    useTls: isFritzUpnp
+      ? false
+      : typeof body.useTls === 'boolean'
+        ? body.useTls
+        : (existing.useTls ?? true),
     updatedAt: new Date().toISOString(),
   };
 
@@ -8306,8 +9289,9 @@ app.post('/api/nas/connection/test', requireNasAuth, (req: AuthedRequest, res: R
   const saved = store.users[username];
 
   const protocol = body.protocol ?? saved?.protocol;
-  const host = (body.host ?? saved?.host ?? '').trim();
-  const port = (body.port ?? saved?.port ?? '').trim();
+  const isFritzUpnp = protocol === 'fritz_upnp';
+  const host = (body.host ?? saved?.host ?? '').trim() || (isFritzUpnp ? 'fritz.box' : '');
+  const port = (body.port ?? saved?.port ?? '').trim() || (isFritzUpnp ? '49000' : '');
   const nasUser = (body.username ?? saved?.username ?? '').trim();
   const hasSecret =
     (typeof body.secret === 'string' && body.secret.length > 0) ||
@@ -8332,8 +9316,10 @@ app.post('/api/nas/connection/test', requireNasAuth, (req: AuthedRequest, res: R
     return;
   }
 
-  const requiresCredentials =
-    !(protocol === 'nfs' && (body.nfsAuthMode ?? saved?.nfsAuthMode) === 'AUTH_SYS');
+  const requiresCredentials = !(
+    isFritzUpnp ||
+    (protocol === 'nfs' && (body.nfsAuthMode ?? saved?.nfsAuthMode) === 'AUTH_SYS')
+  );
 
   if (requiresCredentials && (!nasUser || !hasSecret)) {
     res.status(400).json({
@@ -8348,7 +9334,9 @@ app.post('/api/nas/connection/test', requireNasAuth, (req: AuthedRequest, res: R
   res.json({
     ok: true,
     latencyMs,
-    message: `Konfiguration (${protocol.toUpperCase()} → ${host}${port ? `:${port}` : ''}) vollständig und im NAS-Vault validiert.`,
+    message: isFritzUpnp
+      ? `FRITZ!Box UPnP/DLNA (${host}:${port || '49000'}) im Heimnetz ohne extra Anmeldung validiert.`
+      : `Konfiguration (${protocol.toUpperCase()} → ${host}${port ? `:${port}` : ''}) vollständig und im NAS-Vault validiert.`,
   });
 });
 

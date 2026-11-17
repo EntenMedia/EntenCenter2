@@ -29,6 +29,11 @@
       "auto": [],
       "manual": [],
       "muted": []
+    },
+    "fritzbox_upnp": {
+      "auto": [],
+      "manual": [],
+      "muted": []
     }
   }
 }

@@ -35,7 +35,8 @@
     "webdav",
     "sftp",
     "ftps",
-    "api_token"
+    "api_token",
+    "fritz_upnp"
   ],
   "userDataStorage": {
     "mode": "nas",
@@ -54,6 +55,24 @@
     "lastEncryptedSyncAt": null,
     "lastSyncStatus": "idle",
     "lastSyncError": null,
+    "updatedAt": null,
+    "updatedBy": null
+  },
+  "fritzUpnpMigrationApplied": true,
+  "fritzDiscovery": {
+    "enabled": false,
+    "autoTokenlessLogin": true,
+    "subnetMatchRequired": true,
+    "subnetCidr": "",
+    "probeHosts": [
+      "fritz.box",
+      "192.168.178.1"
+    ],
+    "probePort": "49000",
+    "lastScanAt": null,
+    "lastScanStatus": "idle",
+    "lastScanMessage": null,
+    "discoveredDevices": [],
     "updatedAt": null,
     "updatedBy": null
   }

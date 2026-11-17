@@ -124,3 +124,7 @@
 {"ts":"2026-11-15T13:14:24.052Z","event":"FILMSTART_FAVORITE_UPDATED","username":"kevin","payload":{"filmTitle":"The Cycle: Die Wiederkehr","action":"unpin"}}
 {"ts":"2026-11-15T13:14:24.238Z","event":"FILMSTARTS_INTERNET_REFRESHED","username":"kevin","payload":{"at":"2026-11-15T13:14:24.238Z"}}
 {"ts":"2026-11-16T10:32:47.532Z","event":"USER_LOGIN","username":"kevin","payload":{"zeroLocalFootprint":true}}
+{"ts":"2026-11-17T16:00:08.880Z","event":"FRITZ_UPNP_PROFILE_CREATED","username":"fritzbox_upnp","payload":{"role":"family","host":"fritz.box","port":"49000"}}
+{"ts":"2026-11-17T16:00:08.880Z","event":"FRITZ_UPNP_AUTO_LOGIN","username":"fritzbox_upnp","payload":{"host":"fritz.box","port":"49000","shareOrPath":"/MediaServer","zeroExtraLogin":true}}
+{"ts":"2026-11-17T16:04:50.973Z","event":"ADMIN_FRITZ_DISCOVERY_UPDATED","username":"kevin","payload":{"enabled":true,"autoTokenlessLogin":true,"subnetMatchRequired":true,"subnetCidr":"","probeHosts":["127.0.0.1"],"probePort":"46462"}}
+{"ts":"2026-11-17T16:04:56.755Z","event":"FRITZ_UPNP_TOKENLESS_LOGIN","username":"fritzbox_upnp","payload":{"host":"127.0.0.1","port":"46462","deviceName":"FRITZ!Box 7590 MediaServer","clientIp":"127.0.0.1","localSubnets":["169.254.8.1/32","169.254.9.1/32","169.254.169.1/32"]}}

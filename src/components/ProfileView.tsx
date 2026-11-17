@@ -46,6 +46,7 @@ import {
   Search,
   SkipBack,
   SkipForward,
+  Wifi,
 } from 'lucide-react';
 import {
   ALL_NAS_PROTOCOLS,
@@ -574,18 +575,32 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     if (!nextMeta) return;
     setNasConnError(null);
     setNasConnNotice(null);
-    setNasConn((prev) => ({
-      ...prev,
-      protocol: nextProtocol,
-      port:
-        !prev.port || (prevMeta && prev.port === prevMeta.defaultPort)
-          ? nextMeta.defaultPort
-          : prev.port,
-      shareOrPath:
-        !prev.shareOrPath || (prevMeta && prev.shareOrPath === prevMeta.defaultPath)
-          ? nextMeta.defaultPath
-          : prev.shareOrPath,
-    }));
+    setNasConn((prev) => {
+      const nextHost =
+        nextProtocol === 'fritz_upnp'
+          ? prev.host.trim() || 'fritz.box'
+          : prev.protocol === 'fritz_upnp' && prev.host.trim() === 'fritz.box'
+            ? ''
+            : prev.host;
+      return {
+        ...prev,
+        protocol: nextProtocol,
+        host: nextHost,
+        port:
+          nextProtocol === 'fritz_upnp' ||
+          !prev.port ||
+          (prevMeta && prev.port === prevMeta.defaultPort)
+            ? nextMeta.defaultPort
+            : prev.port,
+        shareOrPath:
+          nextProtocol === 'fritz_upnp' ||
+          !prev.shareOrPath ||
+          (prevMeta && prev.shareOrPath === prevMeta.defaultPath)
+            ? nextMeta.defaultPath
+            : prev.shareOrPath,
+        useTls: nextProtocol === 'fritz_upnp' ? false : prev.useTls,
+      };
+    });
   };
 
   const handleSaveNasConnection = async (
@@ -595,7 +610,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     e.preventDefault();
     setNasConnError(null);
     setNasConnNotice(null);
-    if (!nasConn.host.trim()) {
+    const isFritzUpnp = nasConn.protocol === 'fritz_upnp';
+    const effectiveHost = nasConn.host.trim() || (isFritzUpnp ? 'fritz.box' : '');
+    if (!effectiveHost) {
       setNasConnError('Bitte gib eine NAS-IP-Adresse, einen Hostnamen oder eine Server-URL ein.');
       return;
     }
@@ -610,19 +627,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         },
         body: JSON.stringify({
           protocol: nasConn.protocol,
-          host: nasConn.host.trim(),
-          port: nasConn.port.trim(),
-          shareOrPath: nasConn.shareOrPath.trim(),
-          username: nasConn.username.trim(),
-          secret: clearSecret ? undefined : nasConnSecret,
-          clearSecret,
+          host: effectiveHost,
+          port: nasConn.port.trim() || (isFritzUpnp ? '49000' : ''),
+          shareOrPath: nasConn.shareOrPath.trim() || (isFritzUpnp ? '/MediaServer' : '/'),
+          username: isFritzUpnp ? '' : nasConn.username.trim(),
+          secret: isFritzUpnp || clearSecret ? undefined : nasConnSecret,
+          clearSecret: isFritzUpnp ? true : clearSecret,
           domainOrWorkgroup: nasConn.domainOrWorkgroup,
           nfsVersion: nasConn.nfsVersion,
           nfsAuthMode: nasConn.nfsAuthMode,
           sftpAuthMode: nasConn.sftpAuthMode,
           ftpsTlsMode: nasConn.ftpsTlsMode,
           apiVendor: nasConn.apiVendor,
-          useTls: nasConn.useTls,
+          useTls: isFritzUpnp ? false : nasConn.useTls,
         }),
       });
       const data = (await res.json()) as {
@@ -664,10 +681,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         },
         body: JSON.stringify({
           protocol: nasConn.protocol,
-          host: nasConn.host.trim(),
-          port: nasConn.port.trim(),
-          username: nasConn.username.trim(),
-          secret: nasConnSecret,
+          host:
+            nasConn.host.trim() || (nasConn.protocol === 'fritz_upnp' ? 'fritz.box' : ''),
+          port: nasConn.port.trim() || (nasConn.protocol === 'fritz_upnp' ? '49000' : ''),
+          username: nasConn.protocol === 'fritz_upnp' ? '' : nasConn.username.trim(),
+          secret: nasConn.protocol === 'fritz_upnp' ? '' : nasConnSecret,
           nfsAuthMode: nasConn.nfsAuthMode,
         }),
       });
@@ -3911,11 +3929,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         value={nasConn.host}
                         onChange={(e) => setNasConn({ ...nasConn, host: e.target.value })}
                         placeholder={
-                          nasConn.protocol === 'webdav'
-                            ? 'https://nas.mein-netz.de'
-                            : nasConn.protocol === 'api_token'
-                              ? 'https://192.168.178.50'
-                              : '192.168.178.50 oder entencenter-nas.local'
+                          nasConn.protocol === 'fritz_upnp'
+                            ? 'fritz.box oder 192.168.178.1'
+                            : nasConn.protocol === 'webdav'
+                              ? 'https://nas.mein-netz.de'
+                              : nasConn.protocol === 'api_token'
+                                ? 'https://192.168.178.50'
+                                : '192.168.178.50 oder entencenter-nas.local'
                         }
                         className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
                       />
@@ -4129,88 +4149,123 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       </div>
                     )}
 
-                    {/* Benutzername */}
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="nas-conn-user"
-                        className="text-xs font-medium text-slate-300 flex items-center gap-1.5"
-                      >
-                        <User className="w-3.5 h-3.5 text-amber-400" />
-                        <span>
-                          {nasConn.protocol === 'api_token'
-                            ? 'NAS-Benutzer / Client-ID'
-                            : nasConn.protocol === 'nfs' && nasConn.nfsAuthMode === 'AUTH_SYS'
-                              ? 'Benutzer / UID:GID (optional bei AUTH_SYS)'
-                              : 'NAS-Benutzername'}
-                        </span>
-                      </label>
-                      <input
-                        id="nas-conn-user"
-                        type="text"
-                        value={nasConn.username}
-                        onChange={(e) => setNasConn({ ...nasConn, username: e.target.value })}
-                        placeholder={
-                          nasConn.protocol === 'nfs' && nasConn.nfsAuthMode === 'AUTH_SYS'
-                            ? '1000:1000'
-                            : 'z. B. entencenter_nas'
-                        }
-                        autoComplete="off"
-                        className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
-                      />
-                    </div>
-
-                    {/* Passwort / API-Token / SSH-Key */}
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="nas-conn-secret"
-                        className="text-xs font-medium text-slate-300 flex items-center justify-between gap-2"
-                      >
-                        <span className="flex items-center gap-1.5">
-                          <Lock className="w-3.5 h-3.5 text-amber-400" />
-                          <span>
-                            {nasConn.protocol === 'api_token'
-                              ? 'API-Token / App-Schlüssel'
-                              : nasConn.protocol === 'sftp' && nasConn.sftpAuthMode === 'ssh_key'
-                                ? 'SSH-Private-Key / Passphrase'
-                                : 'NAS-Passwort'}
-                          </span>
-                        </span>
-                        {nasConn.hasSecret && (
-                          <span className="text-[11px] text-emerald-400">
-                            Verschlüsselt gespeichert
-                          </span>
-                        )}
-                      </label>
-                      <div className="relative">
-                        <input
-                          id="nas-conn-secret"
-                          type={showNasConnSecret ? 'text' : 'password'}
-                          value={nasConnSecret}
-                          onChange={(e) => setNasConnSecret(e.target.value)}
-                          placeholder={
-                            nasConn.hasSecret
-                              ? '•••••••••••• (leer lassen, um bestehendes zu behalten)'
-                              : 'Zugangspasswort oder Token eingeben'
-                          }
-                          autoComplete="new-password"
-                          className="w-full px-3.5 py-2.5 pr-10 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowNasConnSecret((s) => !s)}
-                          aria-label={
-                            showNasConnSecret ? 'Passwort verbergen' : 'Passwort anzeigen'
-                          }
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                        >
-                          {showNasConnSecret ? (
-                            <EyeOff className="w-4 h-4" />
-                          ) : (
-                            <Eye className="w-4 h-4" />
-                          )}
-                        </button>
+                    {nasConn.protocol === 'fritz_upnp' ? (
+                      <div className="sm:col-span-2 rounded-xl bg-emerald-500/10 border border-emerald-500/35 p-4 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
+                            <span className="text-xs sm:text-sm font-semibold text-white">
+                              FRITZ!Box UPnP / DLNA · Ohne extra Anmeldung im Heimnetz
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {['fritz.box', '192.168.178.1'].map((presetHost) => (
+                              <button
+                                key={presetHost}
+                                type="button"
+                                onClick={() => setNasConn({ ...nasConn, host: presetHost })}
+                                className={`px-2.5 py-1 rounded-md text-[11px] font-mono border transition-colors ${
+                                  nasConn.host.trim() === presetHost
+                                    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/50'
+                                    : 'bg-[#121722] text-slate-400 border-slate-800 hover:text-slate-200'
+                                }`}
+                              >
+                                {presetHost}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <p className="text-xs text-slate-300 leading-relaxed">
+                          Für den FRITZ!Box UPnP/DLNA-Mediaserver sind im Heimnetz keine zusätzlichen
+                          Benutzerdaten oder Passwörter erforderlich.
+                        </p>
                       </div>
-                    </div>
+                    ) : (
+                      <>
+                        {/* Benutzername */}
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="nas-conn-user"
+                            className="text-xs font-medium text-slate-300 flex items-center gap-1.5"
+                          >
+                            <User className="w-3.5 h-3.5 text-amber-400" />
+                            <span>
+                              {nasConn.protocol === 'api_token'
+                                ? 'NAS-Benutzer / Client-ID'
+                                : nasConn.protocol === 'nfs' && nasConn.nfsAuthMode === 'AUTH_SYS'
+                                  ? 'Benutzer / UID:GID (optional bei AUTH_SYS)'
+                                  : 'NAS-Benutzername'}
+                            </span>
+                          </label>
+                          <input
+                            id="nas-conn-user"
+                            type="text"
+                            value={nasConn.username}
+                            onChange={(e) => setNasConn({ ...nasConn, username: e.target.value })}
+                            placeholder={
+                              nasConn.protocol === 'nfs' && nasConn.nfsAuthMode === 'AUTH_SYS'
+                                ? '1000:1000'
+                                : 'z. B. entencenter_nas'
+                            }
+                            autoComplete="off"
+                            className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                          />
+                        </div>
+
+                        {/* Passwort / API-Token / SSH-Key */}
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="nas-conn-secret"
+                            className="text-xs font-medium text-slate-300 flex items-center justify-between gap-2"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <Lock className="w-3.5 h-3.5 text-amber-400" />
+                              <span>
+                                {nasConn.protocol === 'api_token'
+                                  ? 'API-Token / App-Schlüssel'
+                                  : nasConn.protocol === 'sftp' && nasConn.sftpAuthMode === 'ssh_key'
+                                    ? 'SSH-Private-Key / Passphrase'
+                                    : 'NAS-Passwort'}
+                              </span>
+                            </span>
+                            {nasConn.hasSecret && (
+                              <span className="text-[11px] text-emerald-400">
+                                Verschlüsselt gespeichert
+                              </span>
+                            )}
+                          </label>
+                          <div className="relative">
+                            <input
+                              id="nas-conn-secret"
+                              type={showNasConnSecret ? 'text' : 'password'}
+                              value={nasConnSecret}
+                              onChange={(e) => setNasConnSecret(e.target.value)}
+                              placeholder={
+                                nasConn.hasSecret
+                                  ? '•••••••••••• (leer lassen, um bestehendes zu behalten)'
+                                  : 'Zugangspasswort oder Token eingeben'
+                              }
+                              autoComplete="new-password"
+                              className="w-full px-3.5 py-2.5 pr-10 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowNasConnSecret((s) => !s)}
+                              aria-label={
+                                showNasConnSecret ? 'Passwort verbergen' : 'Passwort anzeigen'
+                              }
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                            >
+                              {showNasConnSecret ? (
+                                <EyeOff className="w-4 h-4" />
+                              ) : (
+                                <Eye className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
                   </div>
 
                   {nasConnError && (

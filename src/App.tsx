@@ -1099,6 +1099,11 @@ export default function App() {
 
   const handleAuthenticated = (newToken: string, loggedInUser: NasUser) => {
     autoScannedSessionRef.current = false;
+    try {
+      window.sessionStorage.removeItem('entencenter_manual_logout');
+    } catch {
+      // Speicherfehler ignorieren
+    }
     persistStoredSession(newToken, loggedInUser);
     setToken(newToken);
     setUser(loggedInUser);
@@ -1109,6 +1114,11 @@ export default function App() {
 
   const handleManualLogout = () => {
     autoScannedSessionRef.current = false;
+    try {
+      window.sessionStorage.setItem('entencenter_manual_logout', '1');
+    } catch {
+      // Speicherfehler ignorieren
+    }
     clearStoredSession();
     setToken(null);
     setUser(null);

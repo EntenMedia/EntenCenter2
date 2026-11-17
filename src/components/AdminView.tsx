@@ -42,6 +42,7 @@ import {
   Send,
   Wrench,
   Megaphone,
+  Wifi,
 } from 'lucide-react';
 import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
 import {
@@ -74,6 +75,7 @@ import {
   subscribeGoogleAuth,
   uploadEncryptedCloudVaultFile,
 } from '../lib/googleDriveBackup';
+import { FritzDiscoverySettings } from './FritzDiscoverySettings';
 
 interface AdminProfileEntry {
   id: string;
@@ -1812,7 +1814,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
             { id: 'assistant', label: 'Enten-Assistent' },
             { id: 'content', label: `NAS-Inhalte & Datei-Upload (${adminCatalog.length})` },
             { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
-            { id: 'auth', label: 'NAS-Anmeldewege' },
+            { id: 'auth', label: 'Netzwerkeinstellungen & Anmeldewege' },
             { id: 'storage', label: 'Nutzerdaten & Cloud' },
           ] as Array<{ id: AdminSectionTab; label: string }>
         ).map((tab) => (
@@ -2735,7 +2737,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       </section>
       )}
 
-      {/* Unterstützte NAS-Anmeldewege für Benutzer & Registrierung */}
+      {/* Netzwerkeinstellungen & Unterstützte NAS-Anmeldewege für Anmeldung, Registrierung & Profil */}
       {showAuthSection && (
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
         <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
@@ -2745,12 +2747,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </span>
             <div className="min-w-0">
               <h3 className="font-display text-base font-semibold text-white">
-                Unterstützte NAS-Anmeldewege
+                Netzwerkeinstellungen &amp; NAS-Anmeldewege
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Lege fest, welche Anmeldeformen bei Benutzern (Profil → NAS-Einstellungen) und bei
-                neuen Registrierungen angezeigt werden. Nur beim allerersten Benutzer werden immer
-                alle Wege gezeigt.
+                Lege fest, welche Netzwerk- und Anmeldewege (inkl. FRITZ!Box UPnP/DLNA im Heimnetz)
+                bei Anmeldung, Registrierung und unter Profil → NAS-Einstellungen freigegeben sind.
               </p>
             </div>
           </div>
@@ -2763,49 +2764,109 @@ export const AdminView: React.FC<AdminViewProps> = ({
         <div className="p-6 space-y-4">
           {loadingAuthMethods ? (
             <div className="py-6 text-center text-xs text-slate-400">
-              Lade NAS-Anmeldewege...
+              Lade Netzwerkeinstellungen &amp; NAS-Anmeldewege...
             </div>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {NAS_PROTOCOL_CATALOG.map((proto) => {
-                const enabled = draftAllowedProtocols.includes(proto.id);
-                return (
-                  <button
-                    key={proto.id}
-                    type="button"
-                    disabled={savingAuthMethods}
-                    onClick={() => handleToggleAllowedProtocol(proto.id)}
-                    aria-pressed={enabled}
-                    className={`p-3.5 rounded-xl border text-left transition-colors flex flex-col justify-between gap-2 ${
-                      enabled
-                        ? 'bg-amber-400/10 border-amber-400/70 text-white'
-                        : 'bg-[#0B0E14] border-slate-800/80 text-slate-400 hover:border-slate-700'
+            <>
+              {/* Hervorgehobene Heimnetz-Option: FRITZ!Box UPnP / DLNA */}
+              <div
+                className={`p-4 rounded-xl border transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                  draftAllowedProtocols.includes('fritz_upnp')
+                    ? 'bg-emerald-500/10 border-emerald-500/40'
+                    : 'bg-[#0B0E14] border-slate-800/80'
+                }`}
+              >
+                <div className="flex items-start gap-3 min-w-0">
+                  <span
+                    className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 mt-0.5 ${
+                      draftAllowedProtocols.includes('fritz_upnp')
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : 'bg-[#121722] border-slate-800 text-slate-400'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="text-xs sm:text-sm font-semibold text-white truncate">
-                          {proto.label}
-                        </p>
-                        <p className="text-[11px] font-mono text-slate-400 tabular-nums mt-0.5">
-                          Standard-Port :{proto.defaultPort}
-                        </p>
-                      </div>
+                    <Wifi className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs sm:text-sm font-semibold text-white">
+                        FRITZ!Box UPnP / DLNA (Heimnetz-Direktzugriff)
+                      </p>
                       <span
-                        className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap shrink-0 ${
-                          enabled
-                            ? 'bg-amber-400 text-slate-950 border-amber-400'
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${
+                          draftAllowedProtocols.includes('fritz_upnp')
+                            ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40'
                             : 'bg-slate-900 text-slate-400 border-slate-700'
                         }`}
                       >
-                        {enabled ? 'Unterstützt' : 'Ausgeblendet'}
+                        {draftAllowedProtocols.includes('fritz_upnp')
+                          ? 'Ohne extra Anmeldung aktiv'
+                          : 'Deaktiviert'}
                       </span>
                     </div>
-                    <p className="text-[11px] text-slate-400 leading-snug">{proto.description}</p>
-                  </button>
-                );
-              })}
-            </div>
+                    <p className="text-[11px] text-slate-300 mt-1 leading-relaxed">
+                      Wenn sich eine FRITZ!Box im Heimnetz befindet (<code className="font-mono text-amber-300">fritz.box:49000</code>), können Geräte bei Anmeldung und Registrierung direkt ohne extra Benutzername/Passwort auf den NVS zugreifen.
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={savingAuthMethods}
+                  onClick={() => handleToggleAllowedProtocol('fritz_upnp')}
+                  aria-pressed={draftAllowedProtocols.includes('fritz_upnp')}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+                    draftAllowedProtocols.includes('fritz_upnp')
+                      ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 border-emerald-400'
+                      : 'bg-[#121722] hover:bg-slate-800 text-slate-200 border-slate-700'
+                  }`}
+                >
+                  {draftAllowedProtocols.includes('fritz_upnp')
+                    ? 'FRITZ!Box UPnP aktiviert'
+                    : 'FRITZ!Box UPnP aktivieren'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {NAS_PROTOCOL_CATALOG.map((proto) => {
+                  const enabled = draftAllowedProtocols.includes(proto.id);
+                  return (
+                    <button
+                      key={proto.id}
+                      type="button"
+                      disabled={savingAuthMethods}
+                      onClick={() => handleToggleAllowedProtocol(proto.id)}
+                      aria-pressed={enabled}
+                      className={`p-3.5 rounded-xl border text-left transition-colors flex flex-col justify-between gap-2 ${
+                        enabled
+                          ? 'bg-amber-400/10 border-amber-400/70 text-white'
+                          : 'bg-[#0B0E14] border-slate-800/80 text-slate-400 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-semibold text-white truncate">
+                            {proto.label}
+                          </p>
+                          <p className="text-[11px] font-mono text-slate-400 tabular-nums mt-0.5">
+                            Standard-Port :{proto.defaultPort}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap shrink-0 ${
+                            enabled
+                              ? 'bg-amber-400 text-slate-950 border-amber-400'
+                              : 'bg-slate-900 text-slate-400 border-slate-700'
+                          }`}
+                        >
+                          {enabled ? 'Unterstützt' : 'Ausgeblendet'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 leading-snug">{proto.description}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
           )}
 
           {authMethodsError && (
@@ -2861,6 +2922,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 <span>{savingAuthMethods ? 'Speichere...' : 'Anmeldewege speichern'}</span>
               </button>
             </div>
+          </div>
+
+          <div className="pt-2 border-t border-slate-800/80">
+            <FritzDiscoverySettings token={token} />
           </div>
         </div>
       </section>
