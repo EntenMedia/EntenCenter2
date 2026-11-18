@@ -127,9 +127,15 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_ONBOARDING_BUFFER = "onboarding_buffer_json"
         private const val KEY_SHARED_NAS_CERT_PEM = "shared_nas_cert_pem"
+        private const val KEY_ALLOW_LOCAL_SELF_SIGNED_TLS = "allow_local_self_signed_tls"
         private const val LOCAL_APP_HOST = "app.entencenter.local"
         private const val LOCAL_APP_ENTRY = "https://$LOCAL_APP_HOST/index.html"
         private const val DEFAULT_SERVER_URL = ""
+    }
+
+    private fun isAllowLocalSelfSignedTlsEnabled(): Boolean {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(KEY_ALLOW_LOCAL_SELF_SIGNED_TLS, true)
     }
 
     private inner class AndroidBridge {
@@ -285,6 +291,32 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getDisplayInsetsInfo(): String = buildDisplayInsetsJson()
+
+        @JavascriptInterface
+        fun getAllowLocalSelfSignedTls(): Boolean = isAllowLocalSelfSignedTlsEnabled()
+
+        @JavascriptInterface
+        fun setAllowLocalSelfSignedTls(enabled: Boolean): Boolean {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_ALLOW_LOCAL_SELF_SIGNED_TLS, enabled)
+                .apply()
+            return true
+        }
+
+        @JavascriptInterface
+        fun fritzBoxChallengeLogin(requestJson: String?): String {
+            return FritzBoxSessionHelper.authenticateAndReuseSid(
+                requestJson = requestJson ?: "{}",
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            )
+        }
+
+        @JavascriptInterface
+        fun scanFritzUpnp(): String {
+            return performQuickFritzTr064Probe().toString()
+        }
     }
 
     private fun parseUploadedNasCertificates(pem: String): List<X509Certificate> {
@@ -322,25 +354,31 @@ class MainActivity : AppCompatActivity() {
 
     private fun applySharedNasTrustIfHttps(conn: HttpURLConnection) {
         if (conn !is HttpsURLConnection) return
+        val targetHost = conn.url?.host ?: ""
+        val allowLocalSelfSigned =
+            isAllowLocalSelfSignedTlsEnabled() && FritzBoxSessionHelper.isLocalLanHost(targetHost)
         val pem = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getString(KEY_SHARED_NAS_CERT_PEM, "") ?: ""
         val uploadedCerts = parseUploadedNasCertificates(pem)
-        if (uploadedCerts.isEmpty()) return
+        if (uploadedCerts.isEmpty() && !allowLocalSelfSigned) return
 
         try {
             val defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
             defaultTmf.init(null as KeyStore?)
             val systemTm = defaultTmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
 
-            val customKs = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-                load(null, null)
-                uploadedCerts.forEachIndexed { idx, cert ->
-                    setCertificateEntry("nas_cert_$idx", cert)
+            var customTm: X509TrustManager? = null
+            if (uploadedCerts.isNotEmpty()) {
+                val customKs = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                    load(null, null)
+                    uploadedCerts.forEachIndexed { idx, cert ->
+                        setCertificateEntry("nas_cert_$idx", cert)
+                    }
                 }
+                val customTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                customTmf.init(customKs)
+                customTm = customTmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
             }
-            val customTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-            customTmf.init(customKs)
-            val customTm = customTmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
 
             val compositeTm = object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
@@ -353,15 +391,19 @@ class MainActivity : AppCompatActivity() {
                         systemTm?.checkServerTrusted(chain, authType)
                         return
                     } catch (_: Exception) {
-                        // System-CA nicht erfolgreich -> hochgeladenes NAS-Zertifikat prüfen
+                        // System-CA nicht erfolgreich -> hochgeladenes NAS-Zertifikat oder LAN-Ausnahme prüfen
                     }
-                    try {
-                        customTm?.checkServerTrusted(chain, authType)
+                    if (customTm != null) {
+                        try {
+                            customTm.checkServerTrusted(chain, authType)
+                            return
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (uploadedCerts.isNotEmpty() && isCertificateTrustedBySharedNasPem(chain[0], uploadedCerts)) {
                         return
-                    } catch (_: Exception) {
-                        // Exakte Übereinstimmung mit hochgeladenem Leaf-Zertifikat oder Signatur durch CA prüfen
                     }
-                    if (isCertificateTrustedBySharedNasPem(chain[0], uploadedCerts)) {
+                    if (allowLocalSelfSigned) {
                         return
                     }
                     throw CertificateException("Server-Zertifikat stimmt nicht mit dem NAS-Sicherheitszertifikat überein.")
@@ -382,9 +424,12 @@ class MainActivity : AppCompatActivity() {
             val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
             conn.hostnameVerifier = HostnameVerifier { hostname, session ->
                 if (defaultVerifier.verify(hostname, session)) return@HostnameVerifier true
+                if (isAllowLocalSelfSignedTlsEnabled() && FritzBoxSessionHelper.isLocalLanHost(hostname)) {
+                    return@HostnameVerifier true
+                }
                 try {
                     val peerCert = session.peerCertificates.firstOrNull() as? X509Certificate
-                    peerCert != null && isCertificateTrustedBySharedNasPem(peerCert, uploadedCerts)
+                    peerCert != null && uploadedCerts.isNotEmpty() && isCertificateTrustedBySharedNasPem(peerCert, uploadedCerts)
                 } catch (_: Exception) {
                     false
                 }
@@ -1797,7 +1842,71 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        @Suppress("DEPRECATION")
+        val gatewayInt = wifiManager?.dhcpInfo?.gateway ?: 0
+        val wifiGatewayIp = if (gatewayInt != 0) {
+            "${gatewayInt and 0xFF}.${(gatewayInt shr 8) and 0xFF}.${(gatewayInt shr 16) and 0xFF}.${(gatewayInt shr 24) and 0xFF}"
+        } else null
+
+        val fritzCandidates = linkedSetOf("fritz.box", "fritz.nas", "192.168.178.1", "192.168.179.1")
+        if (!wifiGatewayIp.isNullOrBlank()) {
+            fritzCandidates.add(wifiGatewayIp)
+        }
         val lanIfaces = getLocalLanIpv4Interfaces()
+        if (lanIfaces.isNotEmpty()) {
+            val (_, addrBytes) = lanIfaces.first()
+            val prefixGw = "${addrBytes[0].toInt() and 0xFF}.${addrBytes[1].toInt() and 0xFF}.${addrBytes[2].toInt() and 0xFF}.1"
+            fritzCandidates.add(prefixGw)
+        }
+
+        val fritzTasks = fritzCandidates.map { candidateHost ->
+            workerPool.submit {
+                val p49000 = isPortOpen(candidateHost, 49000, 260)
+                val p49443 = isPortOpen(candidateHost, 49443, 260)
+                if (!p49000 && !p49443) return@submit
+                val info = FritzBoxSessionHelper.probeTr064DeviceInfo(
+                    host = candidateHost,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+                val resolvedIp = try {
+                    InetAddress.getByName(candidateHost).hostAddress ?: candidateHost
+                } catch (_: Exception) {
+                    candidateHost
+                }
+                val friendlyName = info?.optString("friendlyName")?.ifBlank { null }
+                    ?: "FRITZ!Box UPnP/TR-064 ($resolvedIp)"
+                if (p49000) {
+                    addServiceToDevice(
+                        ip = resolvedIp,
+                        hostname = candidateHost,
+                        displayName = friendlyName,
+                        protocol = "fritz_upnp",
+                        serviceType = "tr064:http",
+                        port = 49000,
+                        label = "FRITZ!Box TR-064 / UPnP",
+                        method = "port_probe",
+                        scheme = "http",
+                        path = "/MediaServer"
+                    )
+                }
+                if (p49443) {
+                    addServiceToDevice(
+                        ip = resolvedIp,
+                        hostname = candidateHost,
+                        displayName = friendlyName,
+                        protocol = "fritz_upnp",
+                        serviceType = "tr064:https",
+                        port = 49443,
+                        label = "FRITZ!Box TR-064 (HTTPS)",
+                        method = "port_probe",
+                        scheme = "https",
+                        path = "/tr64desc.xml"
+                    )
+                }
+            }
+        }
+
         val subnetTasks = mutableListOf<java.util.concurrent.Future<*>>()
         if (lanIfaces.isNotEmpty()) {
             val (localIp, addrBytes) = lanIfaces.first()
@@ -1848,6 +1957,20 @@ class MainActivity : AppCompatActivity() {
                                 path = "/api/v3"
                             )
                         }
+                        if (isPortOpen(targetIp, 5001, 160)) {
+                            addServiceToDevice(
+                                ip = targetIp,
+                                hostname = targetIp,
+                                displayName = "Synology NAS ($targetIp)",
+                                protocol = "api_token",
+                                serviceType = "_https._tcp.",
+                                port = 5001,
+                                label = "Synology DSM (HTTPS)",
+                                method = "port_probe",
+                                scheme = "https",
+                                path = "/api/v3"
+                            )
+                        }
                         if (isPortOpen(targetIp, 5005, 160)) {
                             addServiceToDevice(
                                 ip = targetIp,
@@ -1862,10 +1985,53 @@ class MainActivity : AppCompatActivity() {
                                 path = "/Medien"
                             )
                         }
+                        if (isPortOpen(targetIp, 5006, 160)) {
+                            addServiceToDevice(
+                                ip = targetIp,
+                                hostname = targetIp,
+                                displayName = "WebDAV NAS ($targetIp)",
+                                protocol = "webdav",
+                                serviceType = "_webdavs._tcp.",
+                                port = 5006,
+                                label = "WebDAV (HTTPS)",
+                                method = "port_probe",
+                                scheme = "https",
+                                path = "/Medien"
+                            )
+                        }
+                        if (isPortOpen(targetIp, 49000, 170)) {
+                            addServiceToDevice(
+                                ip = targetIp,
+                                hostname = targetIp,
+                                displayName = "FRITZ!Box TR-064 ($targetIp)",
+                                protocol = "fritz_upnp",
+                                serviceType = "tr064:http",
+                                port = 49000,
+                                label = "FRITZ!Box TR-064 / UPnP",
+                                method = "port_probe",
+                                scheme = "http",
+                                path = "/MediaServer"
+                            )
+                        }
+                        if (isPortOpen(targetIp, 49443, 170)) {
+                            addServiceToDevice(
+                                ip = targetIp,
+                                hostname = targetIp,
+                                displayName = "FRITZ!Box TR-064 ($targetIp)",
+                                protocol = "fritz_upnp",
+                                serviceType = "tr064:https",
+                                port = 49443,
+                                label = "FRITZ!Box TR-064 (HTTPS)",
+                                method = "port_probe",
+                                scheme = "https",
+                                path = "/tr64desc.xml"
+                            )
+                        }
                     }
                 )
             }
         }
+        subnetTasks.addAll(fritzTasks)
 
         try {
             Thread.sleep(2100)
@@ -1910,6 +2076,53 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return result
+    }
+
+    @Suppress("DEPRECATION")
+    private fun performQuickFritzTr064Probe(): JSONArray {
+        val found = JSONArray()
+        val seen = HashSet<String>()
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val gatewayInt = wifiManager?.dhcpInfo?.gateway ?: 0
+        val wifiGatewayIp = if (gatewayInt != 0) {
+            "${gatewayInt and 0xFF}.${(gatewayInt shr 8) and 0xFF}.${(gatewayInt shr 16) and 0xFF}.${(gatewayInt shr 24) and 0xFF}"
+        } else null
+        val candidates = linkedSetOf("fritz.box", "fritz.nas", "192.168.178.1", "192.168.179.1")
+        if (!wifiGatewayIp.isNullOrBlank()) candidates.add(wifiGatewayIp)
+
+        for (host in candidates) {
+            val info = FritzBoxSessionHelper.probeTr064DeviceInfo(
+                host = host,
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            ) ?: continue
+            val resolvedIp = try {
+                InetAddress.getByName(host).hostAddress ?: host
+            } catch (_: Exception) {
+                host
+            }
+            val dedupeKey = info.optString("udn").ifBlank { "$resolvedIp:49000" }
+            if (seen.add(dedupeKey)) {
+                found.put(
+                    JSONObject()
+                        .put("id", dedupeKey)
+                        .put("friendlyName", info.optString("friendlyName"))
+                        .put("host", host)
+                        .put("ip", resolvedIp)
+                        .put("port", "49000")
+                        .put("locationUrl", info.optString("locationUrl"))
+                        .put("manufacturer", info.optString("manufacturer"))
+                        .put("modelName", info.optString("modelName"))
+                        .put("udn", info.optString("udn"))
+                        .put("deviceType", info.optString("deviceType"))
+                        .put("source", "http_upnp")
+                        .put("sameSubnet", true)
+                        .put("subnetCidr", JSONObject.NULL)
+                        .put("discoveredAt", isoNowUtc())
+                )
+            }
+        }
+        return found
     }
 
     private fun hasBundledWebAssets(): Boolean {
@@ -2021,6 +2234,16 @@ class MainActivity : AppCompatActivity() {
                         } catch (_: Exception) {
                             // Zertifikatsprüfung fehlgeschlagen -> sicherheitshalber abbrechen
                         }
+                    }
+
+                    val errorHost = try {
+                        error?.url?.let { URL(it).host } ?: ""
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    if (isAllowLocalSelfSignedTlsEnabled() && FritzBoxSessionHelper.isLocalLanHost(errorHost)) {
+                        handler?.proceed()
+                        return
                     }
                     handler?.cancel()
                 }

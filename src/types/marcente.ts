@@ -776,8 +776,75 @@ export interface AdminNetworkConfig {
   remoteAddress: string;
   remoteTransport: RemoteNasTransportType;
   autoFallbackToRemote: boolean;
+  allowLocalSelfSignedTls?: boolean;
   updatedAt: string | null;
   updatedBy: string | null;
+}
+
+export interface FritzSidSessionStatus {
+  connected: boolean;
+  host: string;
+  port: number;
+  useTls: boolean;
+  username: string;
+  hasSecret: boolean;
+  sidPreview: string | null;
+  challengeVersion: 'md5_v1' | 'pbkdf2_v2' | null;
+  rights: string[];
+  obtainedAt: string | null;
+  lastVerifiedAt: string | null;
+  blockTimeSec: number;
+  tr064Available: boolean;
+  friendlyName?: string | null;
+  modelName?: string | null;
+  allowLocalSelfSignedTls: boolean;
+  tlsBypassedForLocalSelfSigned?: boolean;
+  message: string;
+}
+
+export interface FritzNasBrowseItem {
+  name: string;
+  path: string;
+  type: 'directory' | 'file';
+  sizeBytes?: number;
+  mimeType?: string;
+  url?: string;
+  modifiedAt?: string;
+}
+
+export type NasProfileScope =
+  | 'lan'
+  | 'wan_dyndns'
+  | 'domain_https'
+  | 'vpn'
+  | 'reverse_proxy';
+
+export interface NasConnectionProfile {
+  id: string;
+  name: string;
+  scope: NasProfileScope;
+  protocol: NasProtocolId;
+  host: string;
+  port: string;
+  shareOrPath: string;
+  username: string;
+  hasSecret: boolean;
+  useTls: boolean;
+  allowSelfSignedLocalTls: boolean;
+  ddnsOrVpnHint?: string;
+  domainOrWorkgroup?: string;
+  nfsVersion?: 'NFSv4.1' | 'NFSv4' | 'NFSv3';
+  nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
+  sftpAuthMode?: 'password' | 'ssh_key';
+  ftpsTlsMode?: 'explicit' | 'implicit';
+  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
+  priority: number;
+  isActive: boolean;
+  lastTestedAt?: string | null;
+  lastTestOk?: boolean | null;
+  lastTestMessage?: string | null;
+  lastLatencyMs?: number | null;
+  updatedAt: string;
 }
 
 export interface AdminNetworkConfigResponse {
@@ -858,6 +925,7 @@ export interface AuthBootstrapResponse {
     remoteAddress: string;
     remoteTransport: RemoteNasTransportType;
     autoFallbackToRemote: boolean;
+    allowLocalSelfSignedTls?: boolean;
   };
   fritzDiscovery?: {
     enabled: boolean;

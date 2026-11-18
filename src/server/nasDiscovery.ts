@@ -3,6 +3,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import os from 'node:os';
 import type { Request } from 'express';
+import { requestWithLocalTlsPolicy } from './localTlsFetch.ts';
 import type {
   DiscoveredNasDevice,
   DiscoveredNasService,
@@ -436,8 +437,11 @@ function mapServiceTypeToProtocol(
   if (lower.includes('_https._tcp') || port === '5001' || port === '443') {
     return { protocol: 'api_token', label: 'NAS Web / API (HTTPS)', scheme: 'https', defaultPath: '/api/v3' };
   }
+  if (port === '49443') {
+    return { protocol: 'fritz_upnp', label: 'FRITZ!Box TR-064 (HTTPS)', scheme: 'https', defaultPath: '/tr64desc.xml' };
+  }
   if (port === '49000' || lower.includes('mediaserver') || lower.includes('fritz')) {
-    return { protocol: 'fritz_upnp', label: 'UPnP / DLNA MediaServer', scheme: 'http', defaultPath: '/MediaServer' };
+    return { protocol: 'fritz_upnp', label: 'UPnP / TR-064 MediaServer', scheme: 'http', defaultPath: '/MediaServer' };
   }
   if (port === '3000') {
     return { protocol: 'entencenter', label: 'EntenCenter / Web-Port', scheme: 'http', defaultPath: '/' };
@@ -468,7 +472,11 @@ function detectVendor(
   if (lower.includes('openmediavault') || lower.includes('omv')) {
     return 'OpenMediaVault';
   }
-  if (lower.includes('fritz') || lower.includes('avm') || services.some((s) => s.protocol === 'fritz_upnp' && s.port === '49000')) {
+  if (
+    lower.includes('fritz') ||
+    lower.includes('avm') ||
+    services.some((s) => s.protocol === 'fritz_upnp' && (s.port === '49000' || s.port === '49443'))
+  ) {
     return 'FRITZ!Box';
   }
   return 'Standard NAS';
@@ -790,6 +798,62 @@ function probeTcpPort(host: string, port: number, timeoutMs = 320): Promise<bool
   });
 }
 
+async function probeFritzTr064Descriptor(
+  hostOrIp: string,
+  preferTls = false,
+  timeoutMs = 700
+): Promise<{
+  ok: boolean;
+  port: string;
+  scheme: 'http' | 'https';
+  path: string;
+  friendlyName: string;
+  modelName: string;
+  manufacturer: string;
+} | null> {
+  const candidates: Array<{ port: string; scheme: 'http' | 'https'; path: string }> = preferTls
+    ? [
+        { port: '49443', scheme: 'https', path: '/tr64desc.xml' },
+        { port: '49000', scheme: 'http', path: '/tr64desc.xml' },
+        { port: '49000', scheme: 'http', path: '/MediaServerDevDesc.xml' },
+      ]
+    : [
+        { port: '49000', scheme: 'http', path: '/tr64desc.xml' },
+        { port: '49000', scheme: 'http', path: '/MediaServerDevDesc.xml' },
+        { port: '49443', scheme: 'https', path: '/tr64desc.xml' },
+      ];
+
+  for (const c of candidates) {
+    try {
+      const res = await requestWithLocalTlsPolicy(`${c.scheme}://${hostOrIp}:${c.port}${c.path}`, {
+        method: 'GET',
+        timeoutMs,
+        allowLocalSelfSignedTls: true,
+      });
+      if (!res.ok) continue;
+      const xml = res.body;
+      const lower = xml.toLowerCase();
+      if (lower.includes('fritz') || lower.includes('avm') || lower.includes('mediaserver') || lower.includes('tr-064')) {
+        const friendlyName = /<friendlyName[^>]*>([^<]+)<\/friendlyName>/i.exec(xml)?.[1]?.trim() || `FRITZ!Box (${hostOrIp})`;
+        const manufacturer = /<manufacturer[^>]*>([^<]+)<\/manufacturer>/i.exec(xml)?.[1]?.trim() || 'AVM Berlin';
+        const modelName = /<modelName[^>]*>([^<]+)<\/modelName>/i.exec(xml)?.[1]?.trim() || '';
+        return {
+          ok: true,
+          port: c.port,
+          scheme: c.scheme,
+          path: c.path,
+          friendlyName,
+          modelName,
+          manufacturer,
+        };
+      }
+    } catch {
+      // Nächsten TR-064 Endpunkt testen
+    }
+  }
+  return null;
+}
+
 async function probeEntenCenterBootstrap(baseUrl: string, timeoutMs = 480): Promise<boolean> {
   try {
     const res = await fetch(`${baseUrl}/api/nas/auth/bootstrap`, {
@@ -955,37 +1019,81 @@ export async function discoverLocalNasDevices(
     });
   }
 
-  // 3. Bekannte .local Hostnamen auflösen & NAS-Ports testen
-  for (const entry of resolvedLocalHosts) {
-    if (!entry) continue;
-    methodsUsed.add('port_probe');
-    const dev = ensureDevice(entry.ip, entry.hostname, cleanInstanceDisplayName(entry.hostname), 'mdns');
-    const [pEnten, pSmb, pWebdavTls] = await Promise.all([
-      probeTcpPort(entry.ip, serverPort, 300),
-      probeTcpPort(entry.ip, 445, 300),
-      probeTcpPort(entry.ip, 5006, 300),
-    ]);
-    if (pEnten && (await probeEntenCenterBootstrap(`http://${entry.ip}:${serverPort}`))) {
-      dev.isEntenCenterServer = true;
-      dev.baseUrl = `http://${entry.ip}:${serverPort}`;
-      addService(dev, {
-        protocol: 'entencenter',
-        serviceType: '_entencenter._tcp.local',
-        port: String(serverPort),
-        label: 'EntenCenter Server',
-        scheme: 'http',
-        path: '/',
-      });
-    }
-    if (pSmb) {
-      addService(dev, { protocol: 'smb', serviceType: '_smb._tcp.local', port: '445', label: 'SMB / CIFS', path: '/Medien' });
-    }
-    if (pWebdavTls) {
-      addService(dev, { protocol: 'webdav', serviceType: '_webdavs._tcp.local', port: '5006', label: 'WebDAV (HTTPS)', scheme: 'https', path: '/Medien' });
-    }
-  }
+  // 3. Bekannte .local / FRITZ!Box Hostnamen auflösen & NAS/TR-064-Ports testen
+  await Promise.all(
+    resolvedLocalHosts.map(async (entry) => {
+      if (!entry) return;
+      methodsUsed.add('port_probe');
+      const [pEnten, pSmb, pWebdavTls, pTr064Http, pTr064Https] = await Promise.all([
+        probeTcpPort(entry.ip, serverPort, 300),
+        probeTcpPort(entry.ip, 445, 300),
+        probeTcpPort(entry.ip, 5006, 300),
+        probeTcpPort(entry.ip, 49000, 320),
+        probeTcpPort(entry.ip, 49443, 320),
+      ]);
+      if (!pEnten && !pSmb && !pWebdavTls && !pTr064Http && !pTr064Https) {
+        return;
+      }
+      const dev = ensureDevice(entry.ip, entry.hostname, cleanInstanceDisplayName(entry.hostname), 'mdns');
+      if (pEnten && (await probeEntenCenterBootstrap(`http://${entry.ip}:${serverPort}`))) {
+        dev.isEntenCenterServer = true;
+        dev.baseUrl = `http://${entry.ip}:${serverPort}`;
+        addService(dev, {
+          protocol: 'entencenter',
+          serviceType: '_entencenter._tcp.local',
+          port: String(serverPort),
+          label: 'EntenCenter Server',
+          scheme: 'http',
+          path: '/',
+        });
+      }
+      if (pSmb) {
+        addService(dev, { protocol: 'smb', serviceType: '_smb._tcp.local', port: '445', label: 'SMB / CIFS', path: '/Medien' });
+      }
+      if (pWebdavTls) {
+        addService(dev, { protocol: 'webdav', serviceType: '_webdavs._tcp.local', port: '5006', label: 'WebDAV (HTTPS)', scheme: 'https', path: '/Medien' });
+      }
+      if (pTr064Http || pTr064Https) {
+        const trInfo = await probeFritzTr064Descriptor(entry.ip, !pTr064Http && pTr064Https);
+        if (trInfo) {
+          dev.name = trInfo.friendlyName;
+        }
+        if (pTr064Http) {
+          addService(dev, { protocol: 'fritz_upnp', serviceType: 'tr064:http', port: '49000', label: 'FRITZ!Box TR-064 / UPnP', scheme: 'http', path: '/MediaServer' });
+        }
+        if (pTr064Https) {
+          addService(dev, { protocol: 'fritz_upnp', serviceType: 'tr064:https', port: '49443', label: 'FRITZ!Box TR-064 (HTTPS)', scheme: 'https', path: '/tr64desc.xml' });
+        }
+      }
+    })
+  );
 
-  // 4. Privates /24 Subnetz nach offenen NAS/EntenCenter-Ports durchsuchen (falls LAN vorhanden)
+  // 3b. Standard-Gateways & FRITZ!Box Standard-IPs direkt auf TR-064 (49000 / 49443) prüfen
+  const standardGateways = new Set<string>(['192.168.178.1', '192.168.179.1', '192.168.1.1', '192.168.0.1']);
+  for (const sub of subnets.filter((s) => s.isPrivateLan)) {
+    standardGateways.add(intToIpv4((sub.networkInt + 1) >>> 0));
+  }
+  await Promise.all(
+    Array.from(standardGateways).map(async (gwIp) => {
+      const [open49000, open49443] = await Promise.all([
+        probeTcpPort(gwIp, 49000, 260),
+        probeTcpPort(gwIp, 49443, 260),
+      ]);
+      if (!open49000 && !open49443) return;
+      methodsUsed.add('port_probe');
+      const trInfo = await probeFritzTr064Descriptor(gwIp, !open49000 && open49443);
+      if (!trInfo) return;
+      const dev = ensureDevice(gwIp, gwIp === '192.168.178.1' ? 'fritz.box' : gwIp, trInfo.friendlyName, 'port_probe');
+      if (open49000) {
+        addService(dev, { protocol: 'fritz_upnp', serviceType: 'tr064:http', port: '49000', label: 'FRITZ!Box TR-064 / UPnP', scheme: 'http', path: '/MediaServer' });
+      }
+      if (open49443) {
+        addService(dev, { protocol: 'fritz_upnp', serviceType: 'tr064:https', port: '49443', label: 'FRITZ!Box TR-064 (HTTPS)', scheme: 'https', path: '/tr64desc.xml' });
+      }
+    })
+  );
+
+  // 4. Privates /24 Subnetz nach offenen NAS-, FRITZ!Box TR-064- und EntenCenter-Ports durchsuchen
   if (includeSubnetProbe) {
     const privateSubnets = subnets.filter((s) => s.isPrivateLan).slice(0, 2);
     if (privateSubnets.length > 0) {
@@ -998,7 +1106,7 @@ export async function discoverLocalNasDevices(
         }
       }
 
-      const probePorts = [serverPort, 445, 5001, 5006, 2049];
+      const probePorts = [serverPort, 445, 5000, 5001, 5005, 5006, 2049, 22, 21, 49000, 49443];
       const probeTasks = Array.from(candidateIps).map((ip) => async () => {
         const openResults = await Promise.all(
           probePorts.map(async (p) => ({ port: p, open: await probeTcpPort(ip, p, 240) }))
@@ -1024,12 +1132,33 @@ export async function discoverLocalNasDevices(
             }
           } else if (p === 445) {
             addService(dev, { protocol: 'smb', serviceType: '_smb._tcp.local', port: '445', label: 'SMB / CIFS', path: '/Medien' });
+          } else if (p === 5000) {
+            addService(dev, { protocol: 'api_token', serviceType: '_http._tcp.local', port: '5000', label: 'Synology DSM (HTTP)', scheme: 'http', path: '/api/v3' });
           } else if (p === 5001) {
             addService(dev, { protocol: 'api_token', serviceType: '_https._tcp.local', port: '5001', label: 'Synology DSM (HTTPS)', scheme: 'https', path: '/api/v3' });
+          } else if (p === 5005) {
+            addService(dev, { protocol: 'webdav', serviceType: '_webdav._tcp.local', port: '5005', label: 'WebDAV (HTTP)', scheme: 'http', path: '/Medien' });
           } else if (p === 5006) {
             addService(dev, { protocol: 'webdav', serviceType: '_webdavs._tcp.local', port: '5006', label: 'WebDAV (HTTPS)', scheme: 'https', path: '/Medien' });
           } else if (p === 2049) {
             addService(dev, { protocol: 'nfs', serviceType: '_nfs._tcp.local', port: '2049', label: 'NFS', path: '/volume1/video' });
+          } else if (p === 22) {
+            addService(dev, { protocol: 'sftp', serviceType: '_sftp-ssh._tcp.local', port: '22', label: 'SFTP / SSH', path: '/mnt/nas/medien' });
+          } else if (p === 21) {
+            addService(dev, { protocol: 'ftps', serviceType: '_ftp._tcp.local', port: '21', label: 'FTP / FTPS', path: '/' });
+          } else if (p === 49000 || p === 49443) {
+            const trInfo = await probeFritzTr064Descriptor(ip, p === 49443);
+            if (trInfo) {
+              dev.name = trInfo.friendlyName;
+              addService(dev, {
+                protocol: 'fritz_upnp',
+                serviceType: p === 49443 ? 'tr064:https' : 'tr064:http',
+                port: String(p),
+                label: p === 49443 ? 'FRITZ!Box TR-064 (HTTPS)' : 'FRITZ!Box TR-064 / UPnP',
+                scheme: p === 49443 ? 'https' : 'http',
+                path: trInfo.path,
+              });
+            }
           }
         }
       });

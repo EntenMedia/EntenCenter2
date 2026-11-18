@@ -1,0 +1,685 @@
+import crypto from 'node:crypto';
+import type { FritzNasBrowseItem, FritzSidSessionStatus } from '../types/marcente.ts';
+import { isLocalLanHostnameOrIp, requestWithLocalTlsPolicy } from './localTlsFetch.ts';
+
+export interface FritzBoxSessionOptions {
+  host: string;
+  port?: number;
+  useTls?: boolean;
+  username?: string;
+  password?: string;
+  allowLocalSelfSignedTls?: boolean;
+  customCaPem?: string | null;
+}
+
+export interface FritzLoginSidXmlInfo {
+  sid: string;
+  challenge: string;
+  blockTimeSec: number;
+  rights: string[];
+  users: string[];
+}
+
+export interface FritzCachedSessionEntry {
+  key: string;
+  host: string;
+  port: number;
+  useTls: boolean;
+  username: string;
+  sid: string;
+  challengeVersion: 'md5_v1' | 'pbkdf2_v2';
+  rights: string[];
+  obtainedAt: string;
+  lastVerifiedAt: string;
+  tlsBypassedForLocalSelfSigned: boolean;
+  friendlyName?: string | null;
+  modelName?: string | null;
+}
+
+export interface FritzAuthenticateResult {
+  ok: boolean;
+  reused: boolean;
+  sid: string;
+  sidPreview: string | null;
+  challenge: string;
+  challengeVersion: 'md5_v1' | 'pbkdf2_v2';
+  responseSignaturePreview: string;
+  blockTimeSec: number;
+  rights: string[];
+  tlsBypassedForLocalSelfSigned: boolean;
+  friendlyName?: string | null;
+  modelName?: string | null;
+  tr064Available: boolean;
+  error?: string;
+}
+
+const EMPTY_SID = '0000000000000000';
+const sidMemoryCache = new Map<string, FritzCachedSessionEntry>();
+
+function extractXmlTagText(xml: string, tag: string): string {
+  const m = new RegExp(`<${tag}[^>]*>([^<]*)</${tag}>`, 'i').exec(xml);
+  return m?.[1]?.trim() ?? '';
+}
+
+function extractXmlTagList(xml: string, tag: string): string[] {
+  const results: string[] = [];
+  const regex = new RegExp(`<${tag}[^>]*>([^<]+)</${tag}>`, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(xml)) !== null) {
+    const val = m[1]?.trim();
+    if (val) results.push(val);
+  }
+  return results;
+}
+
+export function normalizeFritzHostAndScheme(
+  rawHost: string,
+  rawPort?: number | string,
+  explicitUseTls?: boolean
+): {
+  host: string;
+  port: number;
+  useTls: boolean;
+  webBaseUrl: string;
+  tr064BaseUrl: string;
+} {
+  let hostInput = (rawHost ?? '').trim() || 'fritz.box';
+  let inferredTls = typeof explicitUseTls === 'boolean' ? explicitUseTls : false;
+  let parsedPort =
+    typeof rawPort === 'number'
+      ? rawPort
+      : typeof rawPort === 'string' && rawPort.trim()
+        ? Number(rawPort.trim())
+        : 0;
+
+  if (/^https?:\/\//i.test(hostInput)) {
+    try {
+      const u = new URL(hostInput);
+      inferredTls = u.protocol === 'https:';
+      hostInput = u.hostname;
+      if (!parsedPort && u.port) {
+        parsedPort = Number(u.port);
+      }
+    } catch {
+      hostInput = hostInput.replace(/^https?:\/\//i, '').split('/')[0] || 'fritz.box';
+    }
+  } else {
+    hostInput = hostInput.split('/')[0];
+    const colonIdx = hostInput.lastIndexOf(':');
+    if (colonIdx > 0 && !hostInput.includes(']')) {
+      const portCandidate = Number(hostInput.slice(colonIdx + 1));
+      if (Number.isInteger(portCandidate) && portCandidate > 0) {
+        if (!parsedPort) parsedPort = portCandidate;
+        hostInput = hostInput.slice(0, colonIdx);
+      }
+    }
+  }
+
+  const effectivePort =
+    Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+      ? parsedPort
+      : inferredTls
+        ? 443
+        : 80;
+  const webScheme = inferredTls ? 'https' : 'http';
+  const defaultWebPort = inferredTls ? 443 : 80;
+  const webPortSuffix = effectivePort === defaultWebPort || effectivePort === 49000 || effectivePort === 49443 ? '' : `:${effectivePort}`;
+
+  const tr064UseTls = inferredTls || effectivePort === 49443;
+  const tr064Port = tr064UseTls ? 49443 : 49000;
+
+  return {
+    host: hostInput,
+    port: effectivePort,
+    useTls: inferredTls,
+    webBaseUrl: `${webScheme}://${hostInput}${webPortSuffix}`,
+    tr064BaseUrl: `${tr064UseTls ? 'https' : 'http'}://${hostInput}:${tr064Port}`,
+  };
+}
+
+export function maskSidPreview(sid: string | null | undefined): string | null {
+  if (!sid || sid === EMPTY_SID || sid.length < 8) return null;
+  return `${sid.slice(0, 4)}••••${sid.slice(-4)}`;
+}
+
+/**
+ * Hilfsklasse für das offizielle AVM FRITZ!Box Challenge-Response-Verfahren (`login_sid.lua`):
+ * 1. Challenge abrufen bzw. vorhandene temporäre SID auf Gültigkeit prüfen & wiederverwenden
+ * 2. Password-Zeichen > 255 durch '.' ersetzen, UTF-16LE codieren und MD5-Hash bilden
+ * 3. `challenge-md5Hex` senden, Session-ID (SID) cachen und für TR-064 / FRITZ!NAS nutzen
+ */
+export class FritzBoxSessionClient {
+  public readonly host: string;
+  public readonly port: number;
+  public readonly useTls: boolean;
+  public readonly webBaseUrl: string;
+  public readonly tr064BaseUrl: string;
+  public readonly username: string;
+  public readonly password: string;
+  public readonly allowLocalSelfSignedTls: boolean;
+  public readonly customCaPem: string | null;
+
+  constructor(options: FritzBoxSessionOptions) {
+    const resolved = normalizeFritzHostAndScheme(options.host, options.port, options.useTls);
+    this.host = resolved.host;
+    this.port = resolved.port;
+    this.useTls = resolved.useTls;
+    this.webBaseUrl = resolved.webBaseUrl;
+    this.tr064BaseUrl = resolved.tr064BaseUrl;
+    this.username = (options.username ?? '').trim();
+    this.password = options.password ?? '';
+    this.allowLocalSelfSignedTls = options.allowLocalSelfSignedTls ?? true;
+    this.customCaPem = options.customCaPem ?? null;
+  }
+
+  private get cacheKey(): string {
+    return `${this.useTls ? 'https' : 'http'}://${this.host.toLowerCase()}:${this.port}|${this.username.toLowerCase()}`;
+  }
+
+  /**
+   * Berechnet die AVM FRITZ!Box Challenge-Response-Signatur.
+   * Standard v1: `<Challenge>-MD5(UTF-16LE(<Challenge>-<Password>))`
+   * Unterstützt zudem PBKDF2-v2-Challenges (`2$iter1$salt1$iter2$salt2`).
+   */
+  public static computeChallengeResponse(
+    challenge: string,
+    password: string
+  ): {
+    response: string;
+    version: 'md5_v1' | 'pbkdf2_v2';
+    hashHex: string;
+  } {
+    const cleanChallenge = (challenge ?? '').trim();
+
+    if (cleanChallenge.startsWith('2$')) {
+      const parts = cleanChallenge.split('$');
+      if (parts.length === 5) {
+        const iter1 = Math.max(1, Number.parseInt(parts[1], 10) || 1);
+        const salt1 = Buffer.from(parts[2], 'hex');
+        const iter2 = Math.max(1, Number.parseInt(parts[3], 10) || 1);
+        const salt2 = Buffer.from(parts[4], 'hex');
+        const hash1 = crypto.pbkdf2Sync(Buffer.from(password, 'utf8'), salt1, iter1, 32, 'sha256');
+        const hash2 = crypto.pbkdf2Sync(hash1, salt2, iter2, 32, 'sha256');
+        const hashHex = hash2.toString('hex');
+        return {
+          response: `${parts[4]}$${hashHex}`,
+          version: 'pbkdf2_v2',
+          hashHex,
+        };
+      }
+    }
+
+    // Offizielle AVM-Spezifikation: UTF-16 Codepoints > 255 durch '.' ersetzen, danach UTF-16LE -> MD5
+    let sanitizedPassword = '';
+    for (let i = 0; i < password.length; i += 1) {
+      const code = password.charCodeAt(i);
+      sanitizedPassword += code > 255 ? '.' : password[i];
+    }
+
+    const challengeInput = `${cleanChallenge}-${sanitizedPassword}`;
+    const utf16leBuf = Buffer.from(challengeInput, 'utf16le');
+    const md5Hex = crypto.createHash('md5').update(utf16leBuf).digest('hex');
+
+    return {
+      response: `${cleanChallenge}-${md5Hex}`,
+      version: 'md5_v1',
+      hashHex: md5Hex,
+    };
+  }
+
+  public static parseSessionInfoXml(xml: string): FritzLoginSidXmlInfo {
+    const sid = extractXmlTagText(xml, 'SID') || EMPTY_SID;
+    const challenge = extractXmlTagText(xml, 'Challenge');
+    const blockTimeSec = Math.max(0, Number.parseInt(extractXmlTagText(xml, 'BlockTime') || '0', 10) || 0);
+    const rights = extractXmlTagList(xml, 'Name');
+    const users = extractXmlTagList(xml, 'User');
+    return { sid, challenge, blockTimeSec, rights, users };
+  }
+
+  public static getCachedSession(
+    host: string,
+    port?: number | string,
+    useTls?: boolean,
+    username = ''
+  ): FritzCachedSessionEntry | null {
+    const resolved = normalizeFritzHostAndScheme(host, port, useTls);
+    const key = `${resolved.useTls ? 'https' : 'http'}://${resolved.host.toLowerCase()}:${resolved.port}|${username.trim().toLowerCase()}`;
+    return sidMemoryCache.get(key) ?? null;
+  }
+
+  private isLocalSelfSignedAllowedForTarget(): boolean {
+    return this.allowLocalSelfSignedTls && isLocalLanHostnameOrIp(this.host);
+  }
+
+  public async fetchChallenge(existingSid?: string): Promise<{
+    info: FritzLoginSidXmlInfo;
+    tlsBypassedForLocalSelfSigned: boolean;
+  }> {
+    const query = existingSid ? `?sid=${encodeURIComponent(existingSid)}` : '';
+    const res = await requestWithLocalTlsPolicy(`${this.webBaseUrl}/login_sid.lua${query}`, {
+      method: 'GET',
+      timeoutMs: 4000,
+      allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+      customCaPem: this.customCaPem,
+    });
+    if (!res.ok) {
+      throw new Error(`FRITZ!Box login_sid.lua lieferte HTTP ${res.status}.`);
+    }
+    return {
+      info: FritzBoxSessionClient.parseSessionInfoXml(res.body),
+      tlsBypassedForLocalSelfSigned: res.tlsBypassedForLocalSelfSigned,
+    };
+  }
+
+  public async fetchTr064DeviceInfo(): Promise<{
+    available: boolean;
+    friendlyName: string | null;
+    modelName: string | null;
+    tlsBypassedForLocalSelfSigned: boolean;
+  }> {
+    const targets = [
+      `${this.tr064BaseUrl}/tr64desc.xml`,
+      `http://${this.host}:49000/tr64desc.xml`,
+      `https://${this.host}:49443/tr64desc.xml`,
+      `http://${this.host}:49000/MediaServerDevDesc.xml`,
+    ];
+
+    for (const url of Array.from(new Set(targets))) {
+      try {
+        const res = await requestWithLocalTlsPolicy(url, {
+          method: 'GET',
+          timeoutMs: 2200,
+          allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+          customCaPem: this.customCaPem,
+        });
+        if (res.ok && (res.body.includes('<device') || res.body.toLowerCase().includes('fritz'))) {
+          return {
+            available: true,
+            friendlyName: extractXmlTagText(res.body, 'friendlyName') || null,
+            modelName: extractXmlTagText(res.body, 'modelName') || null,
+            tlsBypassedForLocalSelfSigned: res.tlsBypassedForLocalSelfSigned,
+          };
+        }
+      } catch {
+        // Nächsten TR-064/UPnP Endpunkt probieren
+      }
+    }
+
+    return {
+      available: false,
+      friendlyName: null,
+      modelName: null,
+      tlsBypassedForLocalSelfSigned: false,
+    };
+  }
+
+  public async getValidSession(forceRefresh = false): Promise<FritzAuthenticateResult> {
+    const cached = !forceRefresh ? sidMemoryCache.get(this.cacheKey) : undefined;
+    let tlsBypassed = cached?.tlsBypassedForLocalSelfSigned ?? false;
+
+    if (cached && cached.sid && cached.sid !== EMPTY_SID) {
+      try {
+        const check = await this.fetchChallenge(cached.sid);
+        tlsBypassed = tlsBypassed || check.tlsBypassedForLocalSelfSigned;
+        if (check.info.sid === cached.sid && check.info.sid !== EMPTY_SID) {
+          cached.lastVerifiedAt = new Date().toISOString();
+          cached.rights = check.info.rights.length > 0 ? check.info.rights : cached.rights;
+          cached.tlsBypassedForLocalSelfSigned = tlsBypassed;
+          sidMemoryCache.set(this.cacheKey, cached);
+          return {
+            ok: true,
+            reused: true,
+            sid: cached.sid,
+            sidPreview: maskSidPreview(cached.sid),
+            challenge: check.info.challenge,
+            challengeVersion: cached.challengeVersion,
+            responseSignaturePreview: '(aktive SID wiederverwendet)',
+            blockTimeSec: check.info.blockTimeSec,
+            rights: cached.rights,
+            tlsBypassedForLocalSelfSigned: tlsBypassed,
+            friendlyName: cached.friendlyName ?? null,
+            modelName: cached.modelName ?? null,
+            tr064Available: Boolean(cached.friendlyName),
+          };
+        }
+      } catch {
+        // Bestehende SID veraltet oder Box neu gestartet -> Challenge-Response durchführen
+      }
+    }
+
+    const tr064Promise = this.fetchTr064DeviceInfo();
+    const { info: challengeInfo, tlsBypassedForLocalSelfSigned: challengeTlsBypass } =
+      await this.fetchChallenge();
+    tlsBypassed = tlsBypassed || challengeTlsBypass;
+
+    if (challengeInfo.blockTimeSec > 0) {
+      const tr064 = await tr064Promise;
+      return {
+        ok: false,
+        reused: false,
+        sid: EMPTY_SID,
+        sidPreview: null,
+        challenge: challengeInfo.challenge,
+        challengeVersion: challengeInfo.challenge.startsWith('2$') ? 'pbkdf2_v2' : 'md5_v1',
+        responseSignaturePreview: '',
+        blockTimeSec: challengeInfo.blockTimeSec,
+        rights: [],
+        tlsBypassedForLocalSelfSigned: tlsBypassed || tr064.tlsBypassedForLocalSelfSigned,
+        friendlyName: tr064.friendlyName,
+        modelName: tr064.modelName,
+        tr064Available: tr064.available,
+        error: `FRITZ!Box Anmeldung vorübergehend gesperrt. Bitte ${challengeInfo.blockTimeSec} Sekunde(n) warten.`,
+      };
+    }
+
+    if (challengeInfo.sid && challengeInfo.sid !== EMPTY_SID && !this.password) {
+      const tr064 = await tr064Promise;
+      const nowIso = new Date().toISOString();
+      const entry: FritzCachedSessionEntry = {
+        key: this.cacheKey,
+        host: this.host,
+        port: this.port,
+        useTls: this.useTls,
+        username: this.username,
+        sid: challengeInfo.sid,
+        challengeVersion: 'md5_v1',
+        rights: challengeInfo.rights,
+        obtainedAt: nowIso,
+        lastVerifiedAt: nowIso,
+        tlsBypassedForLocalSelfSigned: tlsBypassed || tr064.tlsBypassedForLocalSelfSigned,
+        friendlyName: tr064.friendlyName,
+        modelName: tr064.modelName,
+      };
+      sidMemoryCache.set(this.cacheKey, entry);
+      return {
+        ok: true,
+        reused: false,
+        sid: challengeInfo.sid,
+        sidPreview: maskSidPreview(challengeInfo.sid),
+        challenge: challengeInfo.challenge,
+        challengeVersion: 'md5_v1',
+        responseSignaturePreview: '(Ohne Passwort-Schutz / Heimnetz)',
+        blockTimeSec: 0,
+        rights: challengeInfo.rights,
+        tlsBypassedForLocalSelfSigned: entry.tlsBypassedForLocalSelfSigned,
+        friendlyName: tr064.friendlyName,
+        modelName: tr064.modelName,
+        tr064Available: tr064.available,
+      };
+    }
+
+    if (!challengeInfo.challenge) {
+      throw new Error('FRITZ!Box lieferte keine gültige Login-Challenge zurück.');
+    }
+
+    const computed = FritzBoxSessionClient.computeChallengeResponse(
+      challengeInfo.challenge,
+      this.password
+    );
+    const effectiveUser = this.username || challengeInfo.users[0] || '';
+    const formParams = new URLSearchParams();
+    if (effectiveUser) {
+      formParams.set('username', effectiveUser);
+    }
+    formParams.set('response', computed.response);
+
+    const loginRes = await requestWithLocalTlsPolicy(`${this.webBaseUrl}/login_sid.lua`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: formParams.toString(),
+      timeoutMs: 5000,
+      allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+      customCaPem: this.customCaPem,
+    });
+
+    if (!loginRes.ok) {
+      throw new Error(`FRITZ!Box Challenge-Response POST fehlgeschlagen (HTTP ${loginRes.status}).`);
+    }
+
+    const authInfo = FritzBoxSessionClient.parseSessionInfoXml(loginRes.body);
+    const tr064 = await tr064Promise;
+    tlsBypassed = tlsBypassed || loginRes.tlsBypassedForLocalSelfSigned || tr064.tlsBypassedForLocalSelfSigned;
+
+    if (!authInfo.sid || authInfo.sid === EMPTY_SID) {
+      return {
+        ok: false,
+        reused: false,
+        sid: EMPTY_SID,
+        sidPreview: null,
+        challenge: challengeInfo.challenge,
+        challengeVersion: computed.version,
+        responseSignaturePreview: `${challengeInfo.challenge.slice(0, 6)}…-${computed.hashHex.slice(0, 8)}…`,
+        blockTimeSec: authInfo.blockTimeSec,
+        rights: [],
+        tlsBypassedForLocalSelfSigned: tlsBypassed,
+        friendlyName: tr064.friendlyName,
+        modelName: tr064.modelName,
+        tr064Available: tr064.available,
+        error:
+          authInfo.blockTimeSec > 0
+            ? `FRITZ!Box Zugangsdaten abgelehnt (Sperrzeit ${authInfo.blockTimeSec}s aktiv).`
+            : 'FRITZ!Box Zugangsdaten ungültig oder Benutzer besitzt keine FRITZ!NAS-Berechtigung.',
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const cachedEntry: FritzCachedSessionEntry = {
+      key: this.cacheKey,
+      host: this.host,
+      port: this.port,
+      useTls: this.useTls,
+      username: effectiveUser,
+      sid: authInfo.sid,
+      challengeVersion: computed.version,
+      rights: authInfo.rights,
+      obtainedAt: nowIso,
+      lastVerifiedAt: nowIso,
+      tlsBypassedForLocalSelfSigned: tlsBypassed,
+      friendlyName: tr064.friendlyName,
+      modelName: tr064.modelName,
+    };
+    sidMemoryCache.set(this.cacheKey, cachedEntry);
+
+    return {
+      ok: true,
+      reused: false,
+      sid: authInfo.sid,
+      sidPreview: maskSidPreview(authInfo.sid),
+      challenge: challengeInfo.challenge,
+      challengeVersion: computed.version,
+      responseSignaturePreview: `${challengeInfo.challenge.slice(0, 6)}…-${computed.hashHex.slice(0, 8)}…`,
+      blockTimeSec: authInfo.blockTimeSec,
+      rights: authInfo.rights,
+      tlsBypassedForLocalSelfSigned: tlsBypassed,
+      friendlyName: tr064.friendlyName,
+      modelName: tr064.modelName,
+      tr064Available: tr064.available,
+    };
+  }
+
+  public async browseFritzNasFiles(remotePath = '/'): Promise<{
+    ok: boolean;
+    sidPreview: string | null;
+    path: string;
+    items: FritzNasBrowseItem[];
+    source: 'fritz_nas_api' | 'tr064_storage' | 'none';
+    error?: string;
+  }> {
+    const auth = await this.getValidSession(false);
+    if (!auth.ok || !auth.sid || auth.sid === EMPTY_SID) {
+      return {
+        ok: false,
+        sidPreview: null,
+        path: remotePath,
+        items: [],
+        source: 'none',
+        error: auth.error || 'Keine gültige FRITZ!Box Session-ID (SID) erhalten.',
+      };
+    }
+
+    const cleanDir = remotePath.trim().startsWith('/') ? remotePath.trim() : `/${remotePath.trim()}`;
+    try {
+      const apiParams = new URLSearchParams({
+        sid: auth.sid,
+        c: 'files',
+        a: 'get',
+        dir: cleanDir,
+        start: '1',
+        count: '100',
+      });
+      const nasRes = await requestWithLocalTlsPolicy(
+        `${this.webBaseUrl}/nas/api/data.lua?${apiParams.toString()}`,
+        {
+          method: 'GET',
+          timeoutMs: 5000,
+          allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+          customCaPem: this.customCaPem,
+        }
+      );
+      if (nasRes.ok && nasRes.body.trim().startsWith('{')) {
+        type RawDir = { filename?: string; name?: string; path?: string; timestamp?: string };
+        type RawFile = {
+          filename?: string;
+          name?: string;
+          path?: string;
+          size?: number | string;
+          type?: string;
+          timestamp?: string;
+        };
+        const rawParsed = JSON.parse(nasRes.body) as {
+          directories?: RawDir[];
+          files?: RawFile[];
+          data?: { browse?: { directories?: RawDir[]; files?: RawFile[] } };
+        };
+        const directories =
+          rawParsed.directories ?? rawParsed.data?.browse?.directories ?? [];
+        const files = rawParsed.files ?? rawParsed.data?.browse?.files ?? [];
+        const items: FritzNasBrowseItem[] = [];
+        for (const d of directories) {
+          const name = (d.filename ?? d.name ?? '').trim();
+          if (!name || name === '.' || name === '..') continue;
+          const p = d.path || `${cleanDir.replace(/\/$/, '')}/${name}`;
+          items.push({
+            name,
+            path: p,
+            type: 'directory',
+            modifiedAt: d.timestamp,
+          });
+        }
+        for (const f of files) {
+          const name = (f.filename ?? f.name ?? '').trim();
+          if (!name) continue;
+          const p = f.path || `${cleanDir.replace(/\/$/, '')}/${name}`;
+          const sizeBytes = Number(f.size);
+          items.push({
+            name,
+            path: p,
+            type: 'file',
+            sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : undefined,
+            mimeType: f.type || undefined,
+            url: `${this.webBaseUrl}/nas/cgi-bin/luacgi_notimeout?sid=${encodeURIComponent(auth.sid)}&cmd=get_file&path=${encodeURIComponent(p)}`,
+            modifiedAt: f.timestamp,
+          });
+        }
+        return {
+          ok: true,
+          sidPreview: auth.sidPreview,
+          path: cleanDir,
+          items,
+          source: 'fritz_nas_api',
+        };
+      }
+    } catch {
+      // Fallback auf TR-064 Storage-Info versuchen
+    }
+
+    const tr064 = await this.fetchTr064DeviceInfo();
+    return {
+      ok: true,
+      sidPreview: auth.sidPreview,
+      path: cleanDir,
+      items: [],
+      source: tr064.available ? 'tr064_storage' : 'none',
+      error: tr064.available
+        ? undefined
+        : 'FRITZ!NAS Verzeichnis-API nicht aktiv (TR-064/SID bereit).',
+    };
+  }
+
+  public async logout(): Promise<boolean> {
+    const cached = sidMemoryCache.get(this.cacheKey);
+    const sid = cached?.sid;
+    sidMemoryCache.delete(this.cacheKey);
+    if (!sid || sid === EMPTY_SID) return true;
+
+    try {
+      const formParams = new URLSearchParams({
+        logout: '1',
+        sid,
+      });
+      await requestWithLocalTlsPolicy(`${this.webBaseUrl}/login_sid.lua`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formParams.toString(),
+        timeoutMs: 3000,
+        allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+        customCaPem: this.customCaPem,
+      });
+    } catch {
+      // Cache bereits lokal gelöscht
+    }
+    return true;
+  }
+
+  public async getStatusSnapshot(): Promise<FritzSidSessionStatus> {
+    const cached = sidMemoryCache.get(this.cacheKey);
+    const tr064 = await this.fetchTr064DeviceInfo();
+    if (!cached) {
+      return {
+        connected: false,
+        host: this.host,
+        port: this.port,
+        useTls: this.useTls,
+        username: this.username,
+        hasSecret: Boolean(this.password),
+        sidPreview: null,
+        challengeVersion: null,
+        rights: [],
+        obtainedAt: null,
+        lastVerifiedAt: null,
+        blockTimeSec: 0,
+        tr064Available: tr064.available,
+        friendlyName: tr064.friendlyName,
+        modelName: tr064.modelName,
+        allowLocalSelfSignedTls: this.allowLocalSelfSignedTls,
+        tlsBypassedForLocalSelfSigned: tr064.tlsBypassedForLocalSelfSigned,
+        message: tr064.available
+          ? `FRITZ!Box (${tr064.friendlyName || this.host}) per TR-064 erreichbar · noch keine aktive SID-Sitzung.`
+          : 'Noch keine aktive FRITZ!Box SID-Sitzung.',
+      };
+    }
+
+    return {
+      connected: true,
+      host: cached.host,
+      port: cached.port,
+      useTls: cached.useTls,
+      username: cached.username,
+      hasSecret: Boolean(this.password),
+      sidPreview: maskSidPreview(cached.sid),
+      challengeVersion: cached.challengeVersion,
+      rights: cached.rights,
+      obtainedAt: cached.obtainedAt,
+      lastVerifiedAt: cached.lastVerifiedAt,
+      blockTimeSec: 0,
+      tr064Available: tr064.available || Boolean(cached.friendlyName),
+      friendlyName: tr064.friendlyName ?? cached.friendlyName ?? null,
+      modelName: tr064.modelName ?? cached.modelName ?? null,
+      allowLocalSelfSignedTls: this.allowLocalSelfSignedTls,
+      tlsBypassedForLocalSelfSigned: cached.tlsBypassedForLocalSelfSigned,
+      message: `Aktive FRITZ!Box SID (${maskSidPreview(cached.sid)}) wird für TR-064 & FRITZ!NAS wiederverwendet.`,
+    };
+  }
+}

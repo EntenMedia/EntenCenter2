@@ -95,6 +95,9 @@ interface AndroidBridgeWindow extends Window {
     getDeepNetworkDiagnosticsResult?: () => string;
     setSharedNasCertificate?: (pem: string) => boolean;
     getSharedNasCertificate?: () => string;
+    getAllowLocalSelfSignedTls?: () => boolean;
+    setAllowLocalSelfSignedTls?: (enabled: boolean) => boolean;
+    fritzBoxChallengeLogin?: (requestJson: string) => string;
   };
 }
 
@@ -778,15 +781,32 @@ async function probeClientUpnpDescriptors(
   if (typeof window === 'undefined' || typeof fetch !== 'function') return [];
 
   const controllerTimeout = Math.max(500, Math.min(timeoutMs, 3500));
+  const native = isNativeAndroidShell();
+  const isHttpsPage = window.location.protocol === 'https:' && !native;
+
   const results = await Promise.all(
     hosts.map(async (host): Promise<FritzUpnpDiscoveredDevice | null> => {
-      for (const descriptorPath of FRITZBOX_UPNP_DESCRIPTOR_PATHS) {
-        const locationUrl = `http://${host}:${upnpPort}${descriptorPath}`;
+      const targetSpecs: Array<{ scheme: 'http' | 'https'; port: string; path: string }> = [
+        ...FRITZBOX_UPNP_DESCRIPTOR_PATHS.map((p) => ({
+          scheme: 'http' as const,
+          port: upnpPort,
+          path: p,
+        })),
+        { scheme: 'https' as const, port: '49443', path: '/tr64desc.xml' },
+      ];
+
+      for (const spec of targetSpecs) {
+        if (isHttpsPage && spec.scheme === 'http') continue;
+        const locationUrl = `${spec.scheme}://${host}:${spec.port}${spec.path}`;
         try {
-          const res = await fetch(locationUrl, {
-            method: 'GET',
-            signal: AbortSignal.timeout(controllerTimeout),
-          });
+          const res = await nasFetch(
+            locationUrl,
+            {
+              method: 'GET',
+              signal: AbortSignal.timeout(controllerTimeout),
+            },
+            controllerTimeout
+          );
           if (!res.ok) continue;
           const xml = await res.text();
           const device = parseFritzboxUpnpXmlDescriptor(
@@ -1635,6 +1655,27 @@ export function syncSharedNasCertificate(
     try {
       (window as AndroidBridgeWindow).EntenCenterAndroid?.setSharedNasCertificate?.(
         certificate?.pem ?? ''
+      );
+    } catch {
+      // Android-Bridge optional
+    }
+  }
+}
+
+export function syncLocalTlsPolicyWithAndroidBridge(allowLocalSelfSignedTls: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      'entencenter_allow_local_self_signed_tls',
+      allowLocalSelfSignedTls ? '1' : '0'
+    );
+  } catch {
+    // localStorage optional
+  }
+  if (isNativeAndroidShell()) {
+    try {
+      (window as AndroidBridgeWindow).EntenCenterAndroid?.setAllowLocalSelfSignedTls?.(
+        allowLocalSelfSignedTls
       );
     } catch {
       // Android-Bridge optional

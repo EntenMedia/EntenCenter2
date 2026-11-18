@@ -7,13 +7,21 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  FileText,
+  Folder,
   Globe,
   HardDrive,
+  KeyRound,
+  LogOut,
   Network,
+  Plus,
   Radar,
   RefreshCw,
+  Router,
   Save,
+  Server,
   Shield,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   Upload,
@@ -24,6 +32,11 @@ import {
   AdminNetworkConfigResponse,
   AdminNetworkConfigTestResult,
   DiscoveredNasDevice,
+  FritzNasBrowseItem,
+  FritzSidSessionStatus,
+  NasConnectionProfile,
+  NasProfileScope,
+  NasProtocolId,
   NasSecurityCertificateInfo,
   NetworkProfileMode,
   RemoteNasTransportType,
@@ -36,8 +49,20 @@ import {
   normalizeNasBaseUrl,
   resolveNasUrl,
   setNasBaseUrl,
+  syncLocalTlsPolicyWithAndroidBridge,
   syncSharedNasCertificate,
 } from '../lib/nasClient';
+import {
+  activateNasConnectionProfile,
+  browseFritzNas,
+  deleteNasConnectionProfile,
+  fetchFritzSessionStatus,
+  fetchNasConnectionProfiles,
+  loginFritzSession,
+  logoutFritzSession,
+  saveNasConnectionProfile,
+  testNasConnectionProfile,
+} from '../lib/fritzSessionHelper';
 
 interface AdminNetworkConfigSectionProps {
   token: string;
@@ -71,6 +96,57 @@ const REMOTE_TRANSPORT_OPTIONS: Array<{
   },
 ];
 
+const PROFILE_SCOPE_META: Record<
+  NasProfileScope,
+  { label: string; shortLabel: string; badgeClass: string; defaultHint: string }
+> = {
+  lan: {
+    label: 'Heimnetz (LAN / WLAN)',
+    shortLabel: 'Heimnetz LAN',
+    badgeClass: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300',
+    defaultHint: 'Direktes Subnetz (lokale selbstsignierte Zertifikate erlaubt)',
+  },
+  wan_dyndns: {
+    label: 'Extern via DynDNS / MyFRITZ!',
+    shortLabel: 'DynDNS / MyFRITZ',
+    badgeClass: 'bg-sky-500/15 border-sky-500/40 text-sky-300',
+    defaultHint: 'Öffentlicher DynDNS-Host mit Portweiterleitung',
+  },
+  domain_https: {
+    label: 'Externe Domain (HTTPS / TLS)',
+    shortLabel: 'Externe Domain',
+    badgeClass: 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300',
+    defaultHint: 'Eigene Domain mit gültigem TLS-Zertifikat',
+  },
+  vpn: {
+    label: 'VPN-Tunnel (WireGuard / Tailscale)',
+    shortLabel: 'VPN Tunnel',
+    badgeClass: 'bg-violet-500/15 border-violet-500/40 text-violet-300',
+    defaultHint: 'Verschlüsseltes Overlay-Netz / Heimnetz-VPN',
+  },
+  reverse_proxy: {
+    label: 'Reverse Proxy (NGINX / Caddy / DSM)',
+    shortLabel: 'Reverse Proxy',
+    badgeClass: 'bg-amber-500/15 border-amber-500/40 text-amber-300',
+    defaultHint: 'HTTPS-Gateway inkl. optionalem Unterpfad',
+  },
+};
+
+const PROFILE_PROTOCOL_OPTIONS: Array<{
+  id: NasProtocolId;
+  label: string;
+  defaultPort: string;
+  defaultTls: boolean;
+}> = [
+  { id: 'smb', label: 'SMB / CIFS (Windows / Samba)', defaultPort: '445', defaultTls: false },
+  { id: 'webdav', label: 'WebDAV / WebDAVS (HTTPS)', defaultPort: '5006', defaultTls: true },
+  { id: 'nfs', label: 'NFS (v3 / v4 / v4.1)', defaultPort: '2049', defaultTls: false },
+  { id: 'sftp', label: 'SFTP / SSH', defaultPort: '22', defaultTls: true },
+  { id: 'ftps', label: 'FTPS (Explicit / Implicit TLS)', defaultPort: '21', defaultTls: true },
+  { id: 'api_token', label: 'NAS REST-API / Token (DSM / QTS / TrueNAS)', defaultPort: '5001', defaultTls: true },
+  { id: 'fritz_upnp', label: 'FRITZ!Box UPnP / TR-064 / FRITZ!NAS', defaultPort: '49443', defaultTls: true },
+];
+
 export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps> = ({
   token,
   collapsed,
@@ -98,6 +174,7 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
   const [remoteTransportDraft, setRemoteTransportDraft] =
     useState<RemoteNasTransportType>('wan_dyndns');
   const [autoFallbackDraft, setAutoFallbackDraft] = useState(true);
+  const [allowLocalSelfSignedDraft, setAllowLocalSelfSignedDraft] = useState(true);
 
   const [detectedLanUrls, setDetectedLanUrls] = useState<string[]>([]);
   const [localSubnets, setLocalSubnets] = useState<string[]>([]);
@@ -119,10 +196,42 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
   const [certShowPaste, setCertShowPaste] = useState(false);
   const [certPemPasteDraft, setCertPemPasteDraft] = useState('');
 
+  // FRITZ!Box Challenge-Response Session-State
+  const [fritzHostDraft, setFritzHostDraft] = useState('fritz.box');
+  const [fritzPortDraft, setFritzPortDraft] = useState('443');
+  const [fritzUseTlsDraft, setFritzUseTlsDraft] = useState(true);
+  const [fritzUserDraft, setFritzUserDraft] = useState('');
+  const [fritzPasswordDraft, setFritzPasswordDraft] = useState('');
+  const [fritzBusy, setFritzBusy] = useState(false);
+  const [fritzStatus, setFritzStatus] = useState<FritzSidSessionStatus | null>(null);
+  const [fritzBrowsePath, setFritzBrowsePath] = useState('/');
+  const [fritzBrowseItems, setFritzBrowseItems] = useState<FritzNasBrowseItem[]>([]);
+  const [fritzBrowseSource, setFritzBrowseSource] = useState<string | null>(null);
+
+  // Modulare NAS-Verbindungsprofile (LAN & Externe NAS: DynDNS, Domain, VPN)
+  const [profiles, setProfiles] = useState<NasConnectionProfile[]>([]);
+  const [profilesBusyId, setProfilesBusyId] = useState<string | null>(null);
+  const [showNewProfileForm, setShowNewProfileForm] = useState(false);
+  const [newProfileName, setNewProfileName] = useState('');
+  const [newProfileScope, setNewProfileScope] = useState<NasProfileScope>('wan_dyndns');
+  const [newProfileProtocol, setNewProfileProtocol] = useState<NasProtocolId>('webdav');
+  const [newProfileHost, setNewProfileHost] = useState('');
+  const [newProfilePort, setNewProfilePort] = useState('5006');
+  const [newProfileShareOrPath, setNewProfileShareOrPath] = useState('/');
+  const [newProfileUsername, setNewProfileUsername] = useState('');
+  const [newProfileSecret, setNewProfileSecret] = useState('');
+  const [newProfileUseTls, setNewProfileUseTls] = useState(true);
+  const [newProfileAllowSelfSignedLocalTls, setNewProfileAllowSelfSignedLocalTls] = useState(true);
+  const [newProfileHint, setNewProfileHint] = useState('');
+  const [savingNewProfile, setSavingNewProfile] = useState(false);
+
   const applyResponseToState = useCallback((data: AdminNetworkConfigResponse) => {
     setSavedConfig(data.config);
     setSecurityCertificate(data.securityCertificate ?? null);
     syncSharedNasCertificate(data.securityCertificate ?? null);
+    const localTlsEnabled = data.config.allowLocalSelfSignedTls ?? true;
+    setAllowLocalSelfSignedDraft(localTlsEnabled);
+    syncLocalTlsPolicyWithAndroidBridge(localTlsEnabled);
     setActiveModeDraft(data.config.activeMode);
     setLanAddressDraft(data.config.lanAddress);
     setRemoteAddressDraft(data.config.remoteAddress);
@@ -132,6 +241,27 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
     setLocalSubnets(data.localSubnets ?? []);
     setClientIp(data.clientIp ?? '');
   }, []);
+
+  const loadFritzAndProfiles = useCallback(async () => {
+    try {
+      const [fritzData, profileData] = await Promise.all([
+        fetchFritzSessionStatus(token).catch(() => null),
+        fetchNasConnectionProfiles(token).catch(() => ({ profiles: [] as NasConnectionProfile[] })),
+      ]);
+      if (fritzData && typeof fritzData.host === 'string') {
+        setFritzStatus(fritzData);
+        if (fritzData.host) setFritzHostDraft(fritzData.host);
+        if (fritzData.port) setFritzPortDraft(String(fritzData.port));
+        setFritzUseTlsDraft(Boolean(fritzData.useTls));
+        if (fritzData.username) setFritzUserDraft(fritzData.username);
+      }
+      if (Array.isArray(profileData?.profiles)) {
+        setProfiles(profileData.profiles);
+      }
+    } catch {
+      // Optional enrichment
+    }
+  }, [token]);
 
   const loadNetworkConfig = useCallback(async () => {
     setLoading(true);
@@ -146,12 +276,13 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
         return;
       }
       applyResponseToState(data);
+      void loadFritzAndProfiles();
     } catch {
       setError('Verbindung zum NAS beim Laden der Netzwerk-Konfiguration fehlgeschlagen.');
     } finally {
       setLoading(false);
     }
-  }, [applyResponseToState, token]);
+  }, [applyResponseToState, loadFritzAndProfiles, token]);
 
   useEffect(() => {
     void loadNetworkConfig();
@@ -163,7 +294,8 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
         lanAddressDraft.trim() !== savedConfig.lanAddress ||
         remoteAddressDraft.trim() !== savedConfig.remoteAddress ||
         remoteTransportDraft !== savedConfig.remoteTransport ||
-        autoFallbackDraft !== savedConfig.autoFallbackToRemote)
+        autoFallbackDraft !== savedConfig.autoFallbackToRemote ||
+        allowLocalSelfSignedDraft !== (savedConfig.allowLocalSelfSignedTls ?? true))
   );
 
   const saveNetworkConfig = async (
@@ -187,6 +319,7 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
           remoteAddress: remoteAddressDraft.trim(),
           remoteTransport: remoteTransportDraft,
           autoFallbackToRemote: autoFallbackDraft,
+          allowLocalSelfSignedTls: allowLocalSelfSignedDraft,
         }),
       });
       const data = (await res.json()) as AdminNetworkConfigResponse & { error?: string };
@@ -420,6 +553,225 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
       setError('Verbindung zum NAS beim Entfernen des Sicherheitszertifikats fehlgeschlagen.');
     } finally {
       setCertDeleting(false);
+    }
+  };
+
+  const handleFritzStatusCheck = async () => {
+    setFritzBusy(true);
+    setError(null);
+    try {
+      const status = await fetchFritzSessionStatus(token, {
+        host: fritzHostDraft.trim(),
+        port: fritzPortDraft.trim(),
+        useTls: fritzUseTlsDraft,
+        username: fritzUserDraft.trim(),
+      });
+      setFritzStatus(status);
+      setNotice(status.message);
+    } catch {
+      setError('FRITZ!Box Statusprüfung fehlgeschlagen.');
+    } finally {
+      setFritzBusy(false);
+    }
+  };
+
+  const handleFritzChallengeLogin = async (forceRefresh = false) => {
+    setFritzBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await loginFritzSession(token, {
+        host: fritzHostDraft.trim() || 'fritz.box',
+        port: fritzPortDraft.trim() || undefined,
+        useTls: fritzUseTlsDraft,
+        username: fritzUserDraft.trim(),
+        password: fritzPasswordDraft,
+        allowLocalSelfSignedTls: allowLocalSelfSignedDraft,
+        forceRefresh,
+      });
+      setFritzStatus(res);
+      if (!res.ok) {
+        setError(res.error || res.message || 'FRITZ!Box Challenge-Response Login fehlgeschlagen.');
+      } else {
+        setNotice(
+          res.reused
+            ? `FRITZ!Box Session-ID wiederverwendet (${res.sidPreview}).`
+            : `FRITZ!Box Challenge-Response erfolgreich — neue SID aktiv (${res.sidPreview}).`
+        );
+      }
+    } catch {
+      setError('Verbindung zur FRITZ!Box beim Challenge-Response-Login fehlgeschlagen.');
+    } finally {
+      setFritzBusy(false);
+    }
+  };
+
+  const handleFritzBrowse = async (targetPath = '/') => {
+    setFritzBusy(true);
+    setError(null);
+    try {
+      const res = await browseFritzNas(token, {
+        host: fritzHostDraft.trim() || 'fritz.box',
+        port: fritzPortDraft.trim() || undefined,
+        useTls: fritzUseTlsDraft,
+        username: fritzUserDraft.trim(),
+        password: fritzPasswordDraft || undefined,
+        path: targetPath,
+        allowLocalSelfSignedTls: allowLocalSelfSignedDraft,
+      });
+      if (!res.ok) {
+        setError(res.error || 'FRITZ!NAS-Verzeichnis konnte nicht geladen werden.');
+        return;
+      }
+      setFritzBrowsePath(res.path);
+      setFritzBrowseItems(res.items ?? []);
+      setFritzBrowseSource(res.source);
+      setNotice(
+        `${res.items?.length ?? 0} Einträge aus FRITZ!NAS (${res.path}) geladen (SID ${res.sidPreview || 'aktiv'}).`
+      );
+    } catch {
+      setError('FRITZ!NAS-Zugriff fehlgeschlagen.');
+    } finally {
+      setFritzBusy(false);
+    }
+  };
+
+  const handleFritzLogout = async () => {
+    setFritzBusy(true);
+    setError(null);
+    try {
+      await logoutFritzSession(token, {
+        host: fritzHostDraft.trim() || 'fritz.box',
+        port: fritzPortDraft.trim() || undefined,
+        useTls: fritzUseTlsDraft,
+        username: fritzUserDraft.trim(),
+      });
+      setFritzBrowseItems([]);
+      setFritzBrowseSource(null);
+      const status = await fetchFritzSessionStatus(token, {
+        host: fritzHostDraft.trim(),
+        port: fritzPortDraft.trim(),
+        useTls: fritzUseTlsDraft,
+        username: fritzUserDraft.trim(),
+      });
+      setFritzStatus(status);
+      setNotice('FRITZ!Box Session-ID (SID) abgemeldet und verworfen.');
+    } catch {
+      setError('Abmelden der FRITZ!Box Session-ID fehlgeschlagen.');
+    } finally {
+      setFritzBusy(false);
+    }
+  };
+
+  const handleSelectProfileProtocol = (nextProto: NasProtocolId) => {
+    setNewProfileProtocol(nextProto);
+    const meta = PROFILE_PROTOCOL_OPTIONS.find((item) => item.id === nextProto);
+    if (meta) {
+      setNewProfilePort(meta.defaultPort);
+      setNewProfileUseTls(meta.defaultTls);
+    }
+  };
+
+  const handleSaveNewProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newProfileName.trim() || !newProfileHost.trim()) {
+      setError('Bitte Profilname und Host/Adresse für das NAS-Profil angeben.');
+      return;
+    }
+    setSavingNewProfile(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await saveNasConnectionProfile(token, {
+        name: newProfileName.trim(),
+        scope: newProfileScope,
+        protocol: newProfileProtocol,
+        host: newProfileHost.trim(),
+        port: newProfilePort.trim(),
+        shareOrPath: newProfileShareOrPath.trim() || '/',
+        username: newProfileUsername.trim(),
+        secret: newProfileSecret,
+        useTls: newProfileUseTls,
+        allowSelfSignedLocalTls:
+          newProfileScope === 'lan' ? newProfileAllowSelfSignedLocalTls : false,
+        ddnsOrVpnHint: newProfileHint.trim() || undefined,
+      });
+      if (!res.ok || !res.profiles) {
+        setError(res.error || 'NAS-Verbindungsprofil konnte nicht gespeichert werden.');
+        return;
+      }
+      setProfiles(res.profiles);
+      setShowNewProfileForm(false);
+      setNewProfileName('');
+      setNewProfileHost('');
+      setNewProfileUsername('');
+      setNewProfileSecret('');
+      setNewProfileHint('');
+      setNotice(`NAS-Verbindungsprofil "${res.profile?.name ?? ''}" gespeichert.`);
+    } catch {
+      setError('Verbindung zum NAS beim Speichern des Profils fehlgeschlagen.');
+    } finally {
+      setSavingNewProfile(false);
+    }
+  };
+
+  const handleTestProfile = async (profileId: string) => {
+    setProfilesBusyId(profileId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await testNasConnectionProfile(token, profileId);
+      if (res.profile) {
+        setProfiles((prev) =>
+          prev.map((item) => (item.id === profileId ? res.profile! : item))
+        );
+      }
+      if (!res.ok) {
+        setError(res.error || res.message || 'Profil-Erreichbarkeitstest fehlgeschlagen.');
+      } else {
+        setNotice(res.message || 'NAS-Profil erfolgreich erreicht.');
+      }
+    } catch {
+      setError('Profiltest konnte nicht ausgeführt werden.');
+    } finally {
+      setProfilesBusyId(null);
+    }
+  };
+
+  const handleActivateProfile = async (profileId: string) => {
+    setProfilesBusyId(profileId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await activateNasConnectionProfile(token, profileId);
+      if (!res.ok || !res.profiles) {
+        setError(res.error || 'Profil konnte nicht aktiviert werden.');
+        return;
+      }
+      setProfiles(res.profiles);
+      setNotice(`Aktives NAS-Profil gewechselt zu "${res.profile?.name ?? ''}".`);
+    } catch {
+      setError('Profilaktivierung fehlgeschlagen.');
+    } finally {
+      setProfilesBusyId(null);
+    }
+  };
+
+  const handleDeleteProfile = async (profileId: string) => {
+    setProfilesBusyId(profileId);
+    setError(null);
+    try {
+      const res = await deleteNasConnectionProfile(token, profileId);
+      if (!res.ok || !res.profiles) {
+        setError(res.error || 'Profil konnte nicht gelöscht werden.');
+        return;
+      }
+      setProfiles(res.profiles);
+      setNotice('NAS-Verbindungsprofil gelöscht.');
+    } catch {
+      setError('Löschen des Profils fehlgeschlagen.');
+    } finally {
+      setProfilesBusyId(null);
     }
   };
 
@@ -751,38 +1103,64 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
               </div>
             </div>
 
-            {/* Fallback- & Geräte-Statuszeile */}
-            <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <label className="flex items-start sm:items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoFallbackDraft}
-                  onChange={(e) => setAutoFallbackDraft(e.target.checked)}
-                  className="accent-amber-400 rounded mt-0.5 sm:mt-0"
-                />
-                <span>
-                  Automatischer Remote-Fallback, wenn die lokale LAN-Adresse unterwegs nicht
-                  erreichbar ist
-                </span>
-              </label>
+            {/* Fallback-, Lokale-Zertifikats- & Geräte-Statuszeile */}
+            <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <label className="flex items-start sm:items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoFallbackDraft}
+                    onChange={(e) => setAutoFallbackDraft(e.target.checked)}
+                    className="accent-amber-400 rounded mt-0.5 sm:mt-0"
+                  />
+                  <span>
+                    Automatischer Remote-Fallback, wenn die lokale LAN-Adresse unterwegs nicht
+                    erreichbar ist
+                  </span>
+                </label>
 
-              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                <HardDrive className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>
-                  Geräte-Ziel:{' '}
-                  <code className="font-mono text-slate-200">
-                    {deviceBaseUrl || getEffectiveNasOrigin()}
-                  </code>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                  <HardDrive className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>
+                    Geräte-Ziel:{' '}
+                    <code className="font-mono text-slate-200">
+                      {deviceBaseUrl || getEffectiveNasOrigin()}
+                    </code>
+                  </span>
+                  {deviceBaseUrl && (
+                    <button
+                      type="button"
+                      onClick={handleResetDeviceTarget}
+                      className="text-[11px] text-amber-300 hover:text-amber-200 underline"
+                    >
+                      Zurücksetzen
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="pt-2.5 border-t border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <label className="flex items-start sm:items-center gap-2.5 text-xs text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowLocalSelfSignedDraft}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAllowLocalSelfSignedDraft(next);
+                      syncLocalTlsPolicyWithAndroidBridge(next);
+                    }}
+                    className="accent-emerald-400 rounded mt-0.5 sm:mt-0"
+                  />
+                  <span>
+                    Interne/selbstsignierte Zertifikate im{' '}
+                    <strong className="text-emerald-300 font-semibold">lokalen Heimnetz-Modus</strong>{' '}
+                    (z. B. FRITZ!Box &amp; LAN-NAS) automatisch akzeptieren
+                  </span>
+                </label>
+                <span className="text-[10px] font-medium px-2 py-0.5 rounded border bg-slate-900 border-slate-700 text-slate-300 whitespace-nowrap inline-flex items-center gap-1 self-start sm:self-center">
+                  <ShieldAlert className="w-3 h-3 text-amber-400" />
+                  <span>WAN-Hosts bleiben streng geprüft</span>
                 </span>
-                {deviceBaseUrl && (
-                  <button
-                    type="button"
-                    onClick={handleResetDeviceTarget}
-                    className="text-[11px] text-amber-300 hover:text-amber-200 underline"
-                  >
-                    Zurücksetzen
-                  </button>
-                )}
               </div>
             </div>
 
@@ -963,6 +1341,480 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
                       PEM-Zertifikat speichern
                     </button>
                   </div>
+                </div>
+              )}
+            </div>
+
+            {/* FRITZ!Box Challenge-Response Login & SID-Session */}
+            <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span
+                    className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${
+                      fritzStatus?.connected
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : 'bg-[#121722] border-slate-800 text-amber-400'
+                    }`}
+                  >
+                    <Router className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h4 className="text-xs sm:text-sm font-semibold text-white">
+                      FRITZ!Box Challenge-Response &amp; SID-Session (TR-064 / FRITZ!NAS)
+                    </h4>
+                    <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                      Automatischer AVM Challenge-Response-Handshake (<code className="font-mono">login_sid.lua</code>{' '}
+                      UTF-16LE MD5), Wiederverwendung aktiver Session-IDs (SID) und direkter
+                      TR-064/FRITZ!NAS-Zugriff ohne Router-WebUI.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {fritzStatus?.tr064Available && (
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded border bg-sky-500/15 border-sky-500/40 text-sky-300 whitespace-nowrap">
+                      TR-064 aktiv
+                    </span>
+                  )}
+                  <span
+                    className={`text-[10px] font-semibold px-2.5 py-1 rounded-md border whitespace-nowrap ${
+                      fritzStatus?.connected
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {fritzStatus?.connected
+                      ? `SID aktiv (${fritzStatus.sidPreview || 'ok'})`
+                      : 'Keine aktive SID'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                <input
+                  type="text"
+                  value={fritzHostDraft}
+                  onChange={(e) => setFritzHostDraft(e.target.value)}
+                  placeholder="fritz.box oder 192.168.178.1"
+                  aria-label="FRITZ!Box Hostname oder IP"
+                  className="px-3 py-2 bg-[#121722] border border-slate-800 rounded-lg text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={fritzPortDraft}
+                    onChange={(e) => setFritzPortDraft(e.target.value)}
+                    placeholder="443"
+                    aria-label="FRITZ!Box Port"
+                    className="w-24 px-3 py-2 bg-[#121722] border border-slate-800 rounded-lg text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                  />
+                  <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={fritzUseTlsDraft}
+                      onChange={(e) => {
+                        const tls = e.target.checked;
+                        setFritzUseTlsDraft(tls);
+                        if (fritzPortDraft === '80' && tls) setFritzPortDraft('443');
+                        if (fritzPortDraft === '443' && !tls) setFritzPortDraft('80');
+                      }}
+                      className="accent-amber-400 rounded"
+                    />
+                    <span>HTTPS</span>
+                  </label>
+                </div>
+                <input
+                  type="text"
+                  value={fritzUserDraft}
+                  onChange={(e) => setFritzUserDraft(e.target.value)}
+                  placeholder="FRITZ!Box-Benutzer (optional)"
+                  aria-label="FRITZ!Box Benutzername"
+                  className="px-3 py-2 bg-[#121722] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+                <input
+                  type="password"
+                  value={fritzPasswordDraft}
+                  onChange={(e) => setFritzPasswordDraft(e.target.value)}
+                  placeholder={
+                    fritzStatus?.hasSecret
+                      ? 'Passwort gespeichert (zum Ändern neu eingeben)'
+                      : 'FRITZ!Box-Passwort'
+                  }
+                  aria-label="FRITZ!Box Passwort"
+                  className="px-3 py-2 bg-[#121722] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+              </div>
+
+              {fritzStatus && (
+                <div className="rounded-lg bg-[#121722] border border-slate-800/90 px-3 py-2 text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {fritzStatus.friendlyName ? (
+                      <strong className="text-white">{fritzStatus.friendlyName}</strong>
+                    ) : (
+                      'FRITZ!Box'
+                    )}
+                    {fritzStatus.modelName ? ` (${fritzStatus.modelName})` : ''} · {fritzStatus.message}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono text-slate-400">
+                    {fritzStatus.challengeVersion && (
+                      <span>Verfahren: {fritzStatus.challengeVersion}</span>
+                    )}
+                    {fritzStatus.tlsBypassedForLocalSelfSigned && (
+                      <span className="text-emerald-300">Lokales Selbstsigniert-TLS akzeptiert</span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={fritzBusy}
+                  onClick={() => void handleFritzStatusCheck()}
+                  className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-50 border border-slate-700 text-[11px] font-medium text-slate-200 inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <RefreshCw className={`w-3 h-3 ${fritzBusy ? 'animate-spin' : ''}`} />
+                  <span>Status &amp; TR-064 prüfen</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={fritzBusy}
+                  onClick={() => void handleFritzChallengeLogin(false)}
+                  className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <KeyRound className="w-3 h-3" />
+                  <span>Challenge-Response Login (SID)</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={fritzBusy}
+                  onClick={() => void handleFritzBrowse(fritzBrowsePath || '/')}
+                  className="px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 disabled:opacity-50 border border-sky-500/40 text-[11px] font-medium text-sky-200 inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <Folder className="w-3 h-3" />
+                  <span>FRITZ!NAS Medien lesen</span>
+                </button>
+                {fritzStatus?.connected && (
+                  <button
+                    type="button"
+                    disabled={fritzBusy}
+                    onClick={() => void handleFritzLogout()}
+                    className="px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 border border-rose-500/35 text-[11px] font-medium text-rose-300 inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <LogOut className="w-3 h-3" />
+                    <span>SID abmelden</span>
+                  </button>
+                )}
+              </div>
+
+              {fritzBrowseItems.length > 0 && (
+                <div className="rounded-lg bg-[#121722] border border-slate-800 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-mono text-slate-300">
+                      FRITZ!NAS Pfad: <strong className="text-white">{fritzBrowsePath}</strong>
+                      {fritzBrowseSource ? ` · Quelle: ${fritzBrowseSource}` : ''}
+                    </span>
+                    {fritzBrowsePath !== '/' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const parent =
+                            fritzBrowsePath.replace(/\/+$/, '').split('/').slice(0, -1).join('/') || '/';
+                          void handleFritzBrowse(parent);
+                        }}
+                        className="text-[11px] text-amber-300 hover:text-amber-200 underline"
+                      >
+                        .. Ebene hoch
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-1">
+                    {fritzBrowseItems.map((item) => (
+                      <button
+                        key={`${item.type}-${item.path}-${item.name}`}
+                        type="button"
+                        onClick={() => {
+                          if (item.type === 'directory') {
+                            void handleFritzBrowse(item.path);
+                          }
+                        }}
+                        className="px-2.5 py-2 rounded-lg bg-[#0B0E14] border border-slate-800/90 hover:border-slate-700 text-left flex items-center gap-2 text-[11px] transition-colors"
+                      >
+                        {item.type === 'directory' ? (
+                          <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        ) : (
+                          <FileText className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                        )}
+                        <span className="truncate text-slate-200 font-medium">{item.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Modulare NAS-Verbindungsprofile (Heimnetz & Externe NAS: DynDNS / Domain / VPN) */}
+            <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span className="w-9 h-9 rounded-lg border bg-[#121722] border-slate-800 text-sky-400 flex items-center justify-center shrink-0">
+                    <Server className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h4 className="text-xs sm:text-sm font-semibold text-white">
+                      Modulare NAS-Verbindungsprofile (Heimnetz &amp; Externe NAS)
+                    </h4>
+                    <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                      Verwalte beliebig viele Profile für lokales LAN/FRITZ!NAS sowie externe
+                      NAS-Systeme via DynDNS, HTTPS-Domain, VPN oder Reverse Proxy über alle
+                      gängigen Protokolle (SMB, WebDAV, NFS, SFTP, FTPS, REST-API, UPnP/TR-064).
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowNewProfileForm((prev) => !prev)}
+                  className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{showNewProfileForm ? 'Formular schließen' : 'Neues Profil hinzufügen'}</span>
+                </button>
+              </div>
+
+              {showNewProfileForm && (
+                <form
+                  onSubmit={(e) => void handleSaveNewProfile(e)}
+                  className="rounded-xl bg-[#121722] border border-slate-800 p-3.5 space-y-3"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={newProfileName}
+                      onChange={(e) => setNewProfileName(e.target.value)}
+                      placeholder="Profilname (z. B. Synology via DynDNS)"
+                      aria-label="Profilname"
+                      className="px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                    <select
+                      aria-label="Verbindungsbereich (Lokal oder Extern)"
+                      value={newProfileScope}
+                      onChange={(e) => setNewProfileScope(e.target.value as NasProfileScope)}
+                      className="px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-sky-400"
+                    >
+                      {(Object.keys(PROFILE_SCOPE_META) as NasProfileScope[]).map((scopeKey) => (
+                        <option key={scopeKey} value={scopeKey}>
+                          {PROFILE_SCOPE_META[scopeKey].label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label="Verbindungsprotokoll"
+                      value={newProfileProtocol}
+                      onChange={(e) => handleSelectProfileProtocol(e.target.value as NasProtocolId)}
+                      className="px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-sky-400"
+                    >
+                      {PROFILE_PROTOCOL_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={newProfileHost}
+                      onChange={(e) => setNewProfileHost(e.target.value)}
+                      placeholder="Host / IP / URL (z. B. nas.duckdns.org)"
+                      aria-label="NAS Host oder URL"
+                      className="sm:col-span-2 px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                    <input
+                      type="text"
+                      value={newProfilePort}
+                      onChange={(e) => setNewProfilePort(e.target.value)}
+                      placeholder="Port"
+                      aria-label="Port"
+                      className="px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                    <input
+                      type="text"
+                      value={newProfileShareOrPath}
+                      onChange={(e) => setNewProfileShareOrPath(e.target.value)}
+                      placeholder="Freigabe / Pfad (z. B. /Media)"
+                      aria-label="Freigabe oder Pfad"
+                      className="px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <input
+                      type="text"
+                      value={newProfileUsername}
+                      onChange={(e) => setNewProfileUsername(e.target.value)}
+                      placeholder="Benutzername (optional)"
+                      aria-label="Profil Benutzername"
+                      className="px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                    <input
+                      type="password"
+                      value={newProfileSecret}
+                      onChange={(e) => setNewProfileSecret(e.target.value)}
+                      placeholder="Passwort / API-Token (verschlüsselt)"
+                      aria-label="Profil Passwort oder Token"
+                      className="px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                    <input
+                      type="text"
+                      value={newProfileHint}
+                      onChange={(e) => setNewProfileHint(e.target.value)}
+                      placeholder="Notiz / DDNS- / VPN-Hinweis (optional)"
+                      aria-label="Profil Hinweis"
+                      className="px-3 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-300">
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={newProfileUseTls}
+                          onChange={(e) => setNewProfileUseTls(e.target.checked)}
+                          className="accent-sky-400 rounded"
+                        />
+                        <span>TLS / SSL verwenden</span>
+                      </label>
+                      {newProfileScope === 'lan' && (
+                        <label className="flex items-center gap-1.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={newProfileAllowSelfSignedLocalTls}
+                            onChange={(e) =>
+                              setNewProfileAllowSelfSignedLocalTls(e.target.checked)
+                            }
+                            className="accent-emerald-400 rounded"
+                          />
+                          <span>Lokales selbstsigniertes Zertifikat erlauben</span>
+                        </label>
+                      )}
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={savingNewProfile}
+                      className="px-3.5 py-1.5 rounded-lg bg-sky-400 hover:bg-sky-300 disabled:opacity-50 text-slate-950 text-xs font-semibold transition-colors"
+                    >
+                      {savingNewProfile ? 'Speichere...' : 'Profil im NAS-Tresor speichern'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {profiles.length === 0 ? (
+                <div className="rounded-lg bg-[#121722] border border-slate-800/80 px-3.5 py-3 text-[11px] text-slate-400">
+                  Noch keine modularen NAS-Profile geladen oder hinterlegt. Lege oben ein Profil
+                  für Heimnetz oder externen Zugriff (DynDNS, Domain, VPN) an.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {profiles.map((prof) => {
+                    const scopeMeta = PROFILE_SCOPE_META[prof.scope] ?? PROFILE_SCOPE_META.lan;
+                    const busy = profilesBusyId === prof.id;
+                    return (
+                      <div
+                        key={prof.id}
+                        className={`rounded-xl border p-3.5 space-y-2.5 ${
+                          prof.isActive
+                            ? 'bg-emerald-500/5 border-emerald-500/50'
+                            : 'bg-[#121722] border-slate-800/90'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-semibold text-white truncate">
+                                {prof.name}
+                              </span>
+                              {prof.isActive && (
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-400 text-slate-950">
+                                  Aktiv
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] font-mono text-slate-300 truncate mt-0.5">
+                              {prof.host}
+                              {prof.port ? `:${prof.port}` : ''}
+                              {prof.shareOrPath ? ` · ${prof.shareOrPath}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1 shrink-0">
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${scopeMeta.badgeClass}`}
+                            >
+                              {scopeMeta.shortLabel}
+                            </span>
+                            <span className="text-[10px] font-mono px-2 py-0.5 rounded border bg-[#0B0E14] border-slate-700 text-slate-300 uppercase">
+                              {prof.protocol}
+                            </span>
+                          </div>
+                        </div>
+
+                        {prof.lastTestMessage && (
+                          <p
+                            className={`text-[10px] leading-snug ${
+                              prof.lastTestOk === true
+                                ? 'text-emerald-300'
+                                : prof.lastTestOk === false
+                                  ? 'text-rose-300'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {prof.lastTestMessage}
+                            {typeof prof.lastLatencyMs === 'number'
+                              ? ` (${prof.lastLatencyMs} ms)`
+                              : ''}
+                          </p>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleTestProfile(prof.id)}
+                            className="px-2.5 py-1 rounded bg-[#0B0E14] hover:bg-slate-800 disabled:opacity-50 border border-slate-700 text-[11px] font-medium text-slate-200 inline-flex items-center gap-1 transition-colors"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} />
+                            <span>Testen</span>
+                          </button>
+                          {!prof.isActive && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleActivateProfile(prof.id)}
+                              className="px-2.5 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 border border-emerald-500/40 text-[11px] font-medium text-emerald-200 inline-flex items-center gap-1 transition-colors"
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              <span>Aktivieren</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleDeleteProfile(prof.id)}
+                            className="px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 border border-rose-500/35 text-[11px] font-medium text-rose-300 inline-flex items-center gap-1 ml-auto transition-colors"
+                            aria-label={`Profil ${prof.name} löschen`}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
