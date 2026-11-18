@@ -2704,7 +2704,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       ) : (
         /* Fokus-Ansicht einer einzelnen Kategorie: Links Icon-Buttons + Rechts komplettes Cover-Grid */
         <div className="flex flex-row gap-3 sm:gap-6 items-start">
-          <aside className="w-24 sm:w-32 shrink-0 bg-[#121722] border border-slate-800/80 rounded-xl p-2 space-y-2 sticky top-20">
+          <aside className="w-24 sm:w-32 shrink-0 bg-[#121722] border border-slate-800/80 rounded-xl p-2 space-y-2 sticky top-[calc(5.25rem+var(--app-top-clearance,0px))]">
             {categoryRows.map((row) => {
               const Icon = row.icon;
               const active = selectedCategory === row.key;

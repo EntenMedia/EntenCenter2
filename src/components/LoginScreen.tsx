@@ -1041,7 +1041,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   };
 
   return (
-    <div className="min-h-screen bg-[#0B0E14] text-slate-100 flex items-center justify-center p-4 sm:p-6">
+    <div className="min-h-screen bg-[#0B0E14] text-slate-100 flex items-center justify-center px-4 sm:px-6 pt-[max(1rem,calc(1rem+var(--app-top-clearance,0px)))] pb-[max(1rem,calc(1rem+var(--app-safe-bottom,0px)))]">
       <div
         className={`w-full ${
           mode === 'register' ? 'max-w-5xl' : 'max-w-4xl'

@@ -2,6 +2,7 @@ package de.entencenter.app
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.http.SslCertificate
 import android.net.http.SslError
@@ -24,6 +25,10 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONArray
 import org.json.JSONObject
@@ -77,6 +82,45 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var lastDeepDiagResultJson: String = "{\"running\":false,\"result\":null}"
     private val deepDiagExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var lastInsetTopDp: Float = 0f
+    @Volatile
+    private var lastInsetBottomDp: Float = 0f
+    @Volatile
+    private var lastInsetLeftDp: Float = 0f
+    @Volatile
+    private var lastInsetRightDp: Float = 0f
+    @Volatile
+    private var pageLoadedForInsets: Boolean = false
+
+    private fun isTabletDevice(): Boolean {
+        val cfg = resources.configuration
+        return cfg.smallestScreenWidthDp >= 600 ||
+            (cfg.screenLayout and Configuration.SCREENLAYOUT_SIZE_MASK) >= Configuration.SCREENLAYOUT_SIZE_LARGE
+    }
+
+    private fun buildDisplayInsetsJson(): String {
+        return JSONObject()
+            .put("isNativeApp", true)
+            .put("isTablet", isTabletDevice())
+            .put("isTouch", true)
+            .put("nativeContainerPadded", true)
+            .put("topInsetDp", lastInsetTopDp.toDouble())
+            .put("bottomInsetDp", lastInsetBottomDp.toDouble())
+            .put("leftInsetDp", lastInsetLeftDp.toDouble())
+            .put("rightInsetDp", lastInsetRightDp.toDouble())
+            .toString()
+    }
+
+    private fun dispatchDisplayInsetsToWebView() {
+        if (!pageLoadedForInsets || !::webView.isInitialized) return
+        val json = buildDisplayInsetsJson()
+        val js = "window.__entencenterNativeInsets = $json; window.dispatchEvent(new CustomEvent('entencenter-native-insets', { detail: $json }));"
+        webView.post {
+            webView.evaluateJavascript(js, null)
+        }
+    }
 
     companion object {
         private const val PREFS_NAME = "entencenter_prefs"
@@ -238,6 +282,9 @@ class MainActivity : AppCompatActivity() {
             return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getString(KEY_SHARED_NAS_CERT_PEM, "") ?: ""
         }
+
+        @JavascriptInterface
+        fun getDisplayInsetsInfo(): String = buildDisplayInsetsJson()
     }
 
     private fun parseUploadedNasCertificates(pem: String): List<X509Certificate> {
@@ -1873,9 +1920,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.parseColor("#0B0E14")
+        window.navigationBarColor = Color.parseColor("#0B0E14")
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
 
         val assetsHandler = WebViewAssetLoader.AssetsPathHandler(this)
         val assetLoader = WebViewAssetLoader.Builder()
@@ -1936,6 +1992,12 @@ class MainActivity : AppCompatActivity() {
                     request: WebResourceRequest?
                 ): Boolean = false
 
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    pageLoadedForInsets = true
+                    dispatchDisplayInsetsToWebView()
+                }
+
                 override fun onReceivedSslError(
                     view: WebView?,
                     handler: SslErrorHandler?,
@@ -1981,6 +2043,10 @@ class MainActivity : AppCompatActivity() {
                         )
                     )
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    WindowCompat.getInsetsController(window, window.decorView).apply {
+                        systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        hide(WindowInsetsCompat.Type.systemBars())
+                    }
                 }
 
                 override fun onHideCustomView() {
@@ -1991,6 +2057,43 @@ class MainActivity : AppCompatActivity() {
 
         rootContainer.addView(webView)
         setContentView(rootContainer)
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, windowInsets ->
+            val systemAndCutout = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                    or WindowInsetsCompat.Type.displayCutout()
+                    or WindowInsetsCompat.Type.captionBar()
+            )
+            val imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val statusBarVisible = windowInsets.isVisible(WindowInsetsCompat.Type.statusBars())
+            val minStatusPx = if (statusBarVisible) (24f * density).toInt() else 0
+
+            val topPx = maxOf(systemAndCutout.top, minStatusPx)
+            val bottomPx = maxOf(systemAndCutout.bottom, imeInsets.bottom)
+            val leftPx = systemAndCutout.left
+            val rightPx = systemAndCutout.right
+
+            lastInsetTopDp = Math.round((topPx / density) * 10f) / 10f
+            lastInsetBottomDp = Math.round((bottomPx / density) * 10f) / 10f
+            lastInsetLeftDp = Math.round((leftPx / density) * 10f) / 10f
+            lastInsetRightDp = Math.round((rightPx / density) * 10f) / 10f
+
+            val lp = webView.layoutParams as? FrameLayout.LayoutParams
+            if (lp != null && (
+                lp.topMargin != topPx ||
+                lp.bottomMargin != bottomPx ||
+                lp.leftMargin != leftPx ||
+                lp.rightMargin != rightPx
+            )) {
+                lp.setMargins(leftPx, topPx, rightPx, bottomPx)
+                webView.layoutParams = lp
+            }
+
+            dispatchDisplayInsetsToWebView()
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(rootContainer)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -2022,6 +2125,8 @@ class MainActivity : AppCompatActivity() {
         customViewCallback = null
         webView.visibility = View.VISIBLE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+        ViewCompat.requestApplyInsets(rootContainer)
     }
 
     override fun onPause() {

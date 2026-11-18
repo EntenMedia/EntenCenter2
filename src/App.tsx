@@ -96,6 +96,7 @@ import {
   resolveNasWsUrl,
   runDeepNetworkDiagnostics,
 } from './lib/nasClient';
+import { initDeviceDisplayListener } from './lib/deviceDisplay';
 import {
   clearLocalOnboardingBuffer,
   hydrateLocalOnboardingBufferFromIndexedDb,
@@ -467,6 +468,10 @@ export default function App() {
       root.style.removeProperty('--mc-custom-border');
     }
   }, [preferences.theme, preferences.customTheme]);
+
+  useEffect(() => {
+    return initDeviceDisplayListener();
+  }, []);
 
   useEffect(() => {
     if (section === 'admin' && user?.role !== 'admin') {
@@ -2215,11 +2220,17 @@ export default function App() {
   const meta = SECTION_META[section];
 
   return (
-    <div className={activePlayerItem ? 'min-h-screen bg-black text-slate-100' : 'min-h-screen bg-[#0B0E14] text-slate-100 flex'}>
+    <div
+      className={
+        activePlayerItem
+          ? 'min-h-screen bg-black text-slate-100'
+          : 'min-h-screen bg-[#0B0E14] text-slate-100 flex pl-[var(--app-safe-left,0px)] pr-[var(--app-safe-right,0px)] pb-[var(--app-safe-bottom,0px)]'
+      }
+    >
       <div className={activePlayerItem ? 'hidden' : 'contents'}>
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#0F141E] border-r border-slate-800/80">
-        <div className="h-16 px-5 flex items-center border-b border-slate-800/80">
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#0F141E] border-r border-slate-800/80 pb-[var(--app-safe-bottom,0px)]">
+        <div className="min-h-16 px-5 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2 flex items-center border-b border-slate-800/80">
           <button
             type="button"
             onClick={() => navigateToSection('library')}
@@ -2297,8 +2308,8 @@ export default function App() {
             className="fixed inset-0 bg-black/70"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative w-72 max-w-full bg-[#0F141E] border-r border-slate-800 flex flex-col z-10">
-            <div className="h-16 px-5 flex items-center justify-between border-b border-slate-800">
+          <aside className="relative w-72 max-w-full bg-[#0F141E] border-r border-slate-800 flex flex-col z-10 pb-[var(--app-safe-bottom,0px)]">
+            <div className="min-h-16 px-5 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2 flex items-center justify-between border-b border-slate-800">
               <button
                 type="button"
                 onClick={() => navigateToSection('library', true)}
@@ -2373,7 +2384,7 @@ export default function App() {
       {/* Hauptbereich */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
         {/* Top Bar (strikt 3 Zonen) */}
-        <header className="h-16 px-4 sm:px-8 border-b border-slate-800/80 bg-[#0B0E14]/95 backdrop-blur-sm sticky top-0 z-30 flex items-center justify-between gap-8">
+        <header className="min-h-16 px-4 sm:px-8 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2.5 border-b border-slate-800/80 bg-[#0B0E14]/95 backdrop-blur-sm sticky top-0 z-30 flex items-center justify-between gap-3 sm:gap-6">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -2457,7 +2468,7 @@ export default function App() {
 
                 {nasStatusMenuOpen && (
                   <div
-                    className={`absolute right-0 top-12 bg-[#121722] border border-slate-700/90 rounded-xl shadow-2xl p-3.5 space-y-2.5 z-50 max-h-[82vh] overflow-y-auto transition-all ${
+                    className={`absolute right-0 top-12 bg-[#121722] border border-slate-700/90 rounded-xl shadow-2xl p-3.5 space-y-2.5 z-50 max-h-[calc(100dvh-7.5rem-var(--app-top-clearance,0px))] overflow-y-auto transition-all ${
                       nasDeepDiagResult || nasDeepDiagLoading || nasDeepDiagError
                         ? 'w-[min(94vw,42rem)]'
                         : 'w-80'

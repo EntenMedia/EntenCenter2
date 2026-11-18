@@ -12,6 +12,12 @@
     --mc-sidebar: #0f141e;
     --mc-surface: #121722;
     --mc-surface-elevated: #161b26;
+    --app-safe-top: 0px;
+    --app-safe-bottom: 0px;
+    --app-safe-left: 0px;
+    --app-safe-right: 0px;
+    --app-header-offset: 0px;
+    --app-top-clearance: calc(var(--app-safe-top) + var(--app-header-offset));
   }
 
   html[data-theme='nordic-cyan'] {
