@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Network,
   Radar,
   RefreshCw,
@@ -16,6 +18,8 @@ import type {
 
 interface FritzDiscoverySettingsProps {
   token: string;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
 }
 
 const DEFAULT_CONFIG: FritzUpnpDiscoveryConfig = {
@@ -33,7 +37,20 @@ const DEFAULT_CONFIG: FritzUpnpDiscoveryConfig = {
   updatedBy: null,
 };
 
-export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({ token }) => {
+export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
+  token,
+  collapsed,
+  onToggleCollapse,
+}) => {
+  const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const isCollapsed = collapsed ?? internalCollapsed;
+  const handleToggleCollapse = () => {
+    if (onToggleCollapse) {
+      onToggleCollapse();
+    } else {
+      setInternalCollapsed((prev) => !prev);
+    }
+  };
   const [savedConfig, setSavedConfig] = useState<FritzUpnpDiscoveryConfig>(DEFAULT_CONFIG);
   const [draftConfig, setDraftConfig] = useState<FritzUpnpDiscoveryConfig>(DEFAULT_CONFIG);
   const [probeHostsInput, setProbeHostsInput] = useState('fritz.box, 192.168.178.1');
@@ -214,7 +231,12 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({ 
   return (
     <div className="rounded-xl bg-[#0B0E14] border border-slate-800/90 p-5 space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="flex items-start gap-3 min-w-0">
+        <button
+          type="button"
+          aria-expanded={!isCollapsed}
+          onClick={handleToggleCollapse}
+          className="flex items-start gap-3 min-w-0 flex-1 text-left"
+        >
           <span
             className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 mt-0.5 ${
               draftConfig.enabled
@@ -245,28 +267,39 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({ 
               liegt.
             </p>
           </div>
-        </div>
-
-        <button
-          type="button"
-          disabled={loading || saving}
-          onClick={() => {
-            const next = !draftConfig.enabled;
-            setDraftConfig((prev) => ({ ...prev, enabled: next }));
-            void handleSave(next);
-          }}
-          aria-pressed={draftConfig.enabled}
-          className={`px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
-            draftConfig.enabled
-              ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 border-emerald-400'
-              : 'bg-[#121722] hover:bg-slate-800 text-slate-200 border-slate-700'
-          }`}
-        >
-          {draftConfig.enabled ? 'Discovery deaktivieren' : 'Discovery aktivieren'}
         </button>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={loading || saving}
+            onClick={() => {
+              const next = !draftConfig.enabled;
+              setDraftConfig((prev) => ({ ...prev, enabled: next }));
+              void handleSave(next);
+            }}
+            aria-pressed={draftConfig.enabled}
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+              draftConfig.enabled
+                ? 'bg-emerald-400 hover:bg-emerald-300 text-slate-950 border-emerald-400'
+                : 'bg-[#121722] hover:bg-slate-800 text-slate-200 border-slate-700'
+            }`}
+          >
+            {draftConfig.enabled ? 'Discovery deaktivieren' : 'Discovery aktivieren'}
+          </button>
+          <button
+            type="button"
+            aria-expanded={!isCollapsed}
+            aria-label={isCollapsed ? 'Discovery-Einstellungen aufklappen' : 'Discovery-Einstellungen zuklappen'}
+            onClick={handleToggleCollapse}
+            className="p-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-300"
+          >
+            {isCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+        </div>
       </div>
 
-      {loading ? (
+      {!isCollapsed && (loading ? (
         <div className="py-4 text-xs text-slate-400">
           Lade Fritzbox UPnP/DLNA-Discovery Einstellungen...
         </div>
@@ -500,7 +533,7 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({ 
             </div>
           </div>
         </div>
-      )}
+      ))}
     </div>
   );
 };

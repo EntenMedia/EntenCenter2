@@ -43,6 +43,8 @@ import {
   Wrench,
   Megaphone,
   Wifi,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
 import {
@@ -76,6 +78,8 @@ import {
   uploadEncryptedCloudVaultFile,
 } from '../lib/googleDriveBackup';
 import { FritzDiscoverySettings } from './FritzDiscoverySettings';
+import { AdminNetworkConfigSection } from './AdminNetworkConfigSection';
+import { AdminNasPathSettings } from './AdminNasPathSettings';
 
 interface AdminProfileEntry {
   id: string;
@@ -96,14 +100,41 @@ const FSK_DESCRIPTIONS: Record<FskLevel, string> = {
   18: 'FSK 18 · Alle Inhalte unbeschränkt freigegeben',
 };
 
-type AdminSectionTab =
+export type AdminSectionTab =
   | 'all'
   | 'notifications'
   | 'assistant'
   | 'content'
   | 'profiles'
+  | 'network'
+  | 'paths'
   | 'auth'
   | 'storage';
+
+type CollapsibleAdminSectionKey =
+  | 'notifications'
+  | 'assistant'
+  | 'profiles'
+  | 'network'
+  | 'paths'
+  | 'auth'
+  | 'storage'
+  | 'contentUpload'
+  | 'contentManual'
+  | 'contentCatalog';
+
+const DEFAULT_COLLAPSED_SECTIONS: Record<CollapsibleAdminSectionKey, boolean> = {
+  notifications: false,
+  assistant: false,
+  profiles: false,
+  network: false,
+  paths: false,
+  auth: false,
+  storage: false,
+  contentUpload: false,
+  contentManual: false,
+  contentCatalog: false,
+};
 
 interface StagedUploadFile {
   localId: string;
@@ -230,6 +261,8 @@ interface AdminViewProps {
   onProfileUpdated: (newToken: string, updatedUser: NasUser) => void;
   onNasItemsAdded?: () => void;
   onPlayMediaId?: (mediaId: string) => void;
+  activeTab?: AdminSectionTab;
+  onActiveTabChange?: (nextTab: AdminSectionTab) => void;
 }
 
 export const AdminView: React.FC<AdminViewProps> = ({
@@ -241,8 +274,64 @@ export const AdminView: React.FC<AdminViewProps> = ({
   onProfileUpdated,
   onNasItemsAdded,
   onPlayMediaId,
+  activeTab: controlledActiveTab,
+  onActiveTabChange,
 }) => {
-  const [activeTab, setActiveTab] = useState<AdminSectionTab>('all');
+  const [internalActiveTab, setInternalActiveTab] = useState<AdminSectionTab>('all');
+  const activeTab = controlledActiveTab ?? internalActiveTab;
+  const [adminSubmenuBarOpen, setAdminSubmenuBarOpen] = useState(true);
+  const [collapsedSections, setCollapsedSections] = useState<
+    Record<CollapsibleAdminSectionKey, boolean>
+  >(DEFAULT_COLLAPSED_SECTIONS);
+
+  const toggleSectionCollapse = (key: CollapsibleAdminSectionKey) => {
+    setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const setAllSectionsCollapsed = (collapsed: boolean) => {
+    setCollapsedSections({
+      notifications: collapsed,
+      assistant: collapsed,
+      profiles: collapsed,
+      network: collapsed,
+      paths: collapsed,
+      auth: collapsed,
+      storage: collapsed,
+      contentUpload: collapsed,
+      contentManual: collapsed,
+      contentCatalog: collapsed,
+    });
+  };
+
+  const selectAdminTab = (nextTab: AdminSectionTab) => {
+    if (onActiveTabChange) {
+      onActiveTabChange(nextTab);
+    } else {
+      setInternalActiveTab(nextTab);
+    }
+    if (nextTab === 'notifications') {
+      setCollapsedSections((prev) => ({ ...prev, notifications: false }));
+    } else if (nextTab === 'assistant') {
+      setCollapsedSections((prev) => ({ ...prev, assistant: false }));
+    } else if (nextTab === 'profiles') {
+      setCollapsedSections((prev) => ({ ...prev, profiles: false }));
+    } else if (nextTab === 'network') {
+      setCollapsedSections((prev) => ({ ...prev, network: false }));
+    } else if (nextTab === 'paths') {
+      setCollapsedSections((prev) => ({ ...prev, paths: false }));
+    } else if (nextTab === 'auth') {
+      setCollapsedSections((prev) => ({ ...prev, auth: false }));
+    } else if (nextTab === 'storage') {
+      setCollapsedSections((prev) => ({ ...prev, storage: false }));
+    } else if (nextTab === 'content') {
+      setCollapsedSections((prev) => ({
+        ...prev,
+        contentUpload: false,
+        contentManual: false,
+        contentCatalog: false,
+      }));
+    }
+  };
 
   // Admin-Benachrichtigungen an alle Benutzer
   const [broadcastMessageType, setBroadcastMessageType] =
@@ -1753,6 +1842,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const showAssistantSection = activeTab === 'all' || activeTab === 'assistant';
   const showContentSection = activeTab === 'all' || activeTab === 'content';
   const showProfilesSection = activeTab === 'all' || activeTab === 'profiles';
+  const showNetworkSection = activeTab === 'all' || activeTab === 'network';
+  const showPathsSection = activeTab === 'all' || activeTab === 'paths';
   const showAuthSection = activeTab === 'all' || activeTab === 'auth';
   const showStorageSection = activeTab === 'all' || activeTab === 'storage';
 
@@ -1789,7 +1880,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => setActiveTab('content')}
+          onClick={() => selectAdminTab('content')}
           className="bg-[#121722] hover:bg-slate-800/40 border border-slate-800/80 hover:border-amber-400/50 rounded-2xl p-5 text-left transition-colors"
         >
           <p className="text-xs text-slate-400">NAS-Inhalte &amp; Uploads</p>
@@ -1802,41 +1893,91 @@ export const AdminView: React.FC<AdminViewProps> = ({
         </button>
       </section>
 
-      {/* Admin-Bereichsnavigation */}
-      <nav
-        aria-label="Admin-Bereiche"
-        className="flex flex-wrap items-center gap-2 p-1.5 rounded-xl bg-[#121722] border border-slate-800/80"
-      >
-        {(
-          [
-            { id: 'all', label: 'Alle Bereiche' },
-            { id: 'notifications', label: `Benachrichtigungen (${broadcastHistory.length})` },
-            { id: 'assistant', label: 'Enten-Assistent' },
-            { id: 'content', label: `NAS-Inhalte & Datei-Upload (${adminCatalog.length})` },
-            { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
-            { id: 'auth', label: 'Netzwerkeinstellungen & Anmeldewege' },
-            { id: 'storage', label: 'Nutzerdaten & Cloud' },
-          ] as Array<{ id: AdminSectionTab; label: string }>
-        ).map((tab) => (
+      {/* Admin-Untermenüs (auf- und zuklappbar + Alle auf-/zuklappen) */}
+      <div className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <div
+          className={`px-4 py-3 flex flex-wrap items-center justify-between gap-2 ${
+            adminSubmenuBarOpen ? 'border-b border-slate-800/80' : ''
+          }`}
+        >
           <button
-            key={tab.id}
             type="button"
-            onClick={() => setActiveTab(tab.id)}
-            className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              activeTab === tab.id
-                ? 'bg-amber-400 text-slate-950 font-semibold'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
-            }`}
+            aria-expanded={adminSubmenuBarOpen}
+            onClick={() => setAdminSubmenuBarOpen((open) => !open)}
+            className="flex items-center gap-2 text-xs font-semibold text-white hover:text-amber-300 transition-colors"
           >
-            {tab.label}
+            {adminSubmenuBarOpen ? (
+              <ChevronDown className="w-4 h-4 text-amber-400" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-amber-400" />
+            )}
+            <span>Admin-Untermenüs ({activeTab === 'all' ? 'Alle Bereiche' : activeTab})</span>
           </button>
-        ))}
-      </nav>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAllSectionsCollapsed(false)}
+              className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 hover:text-white transition-colors"
+            >
+              Alle aufklappen
+            </button>
+            <button
+              type="button"
+              onClick={() => setAllSectionsCollapsed(true)}
+              className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 hover:text-white transition-colors"
+            >
+              Alle zuklappen
+            </button>
+          </div>
+        </div>
+
+        {adminSubmenuBarOpen && (
+          <nav
+            aria-label="Admin-Bereiche"
+            className="flex flex-wrap items-center gap-2 p-2.5"
+          >
+            {(
+              [
+                { id: 'all', label: 'Alle Bereiche' },
+                { id: 'notifications', label: `Benachrichtigungen (${broadcastHistory.length})` },
+                { id: 'assistant', label: 'Enten-Assistent' },
+                { id: 'content', label: `NAS-Inhalte & Datei-Upload (${adminCatalog.length})` },
+                { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
+                { id: 'network', label: 'Netzwerk-Konfiguration' },
+                { id: 'paths', label: 'Pfad-Einstellungen' },
+                { id: 'auth', label: 'Anmeldewege & FRITZ!Box' },
+                { id: 'storage', label: 'Nutzerdaten & Cloud' },
+              ] as Array<{ id: AdminSectionTab; label: string }>
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => selectAdminTab(tab.id)}
+                className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  activeTab === tab.id
+                    ? 'bg-amber-400 text-slate-950 font-semibold'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </nav>
+        )}
+      </div>
 
       {/* Benachrichtigungen an alle Benutzer */}
       {showNotificationsSection && (
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+        <button
+          type="button"
+          aria-expanded={!collapsedSections.notifications}
+          onClick={() => toggleSectionCollapse('notifications')}
+          className={`w-full px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-left hover:bg-slate-800/30 transition-colors ${
+            !collapsedSections.notifications ? 'border-b border-slate-800/80' : ''
+          }`}
+        >
           <div className="flex items-center gap-3.5 min-w-0">
             <span className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
               <Bell className="w-5 h-5" />
@@ -1852,11 +1993,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </div>
           </div>
 
-          <span className="text-[11px] font-mono text-slate-300 bg-[#0B0E14] border border-slate-800 px-3 py-1 rounded-lg whitespace-nowrap tabular-nums">
-            Empfänger: {profiles.length} Benutzer
-          </span>
-        </div>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="text-[11px] font-mono text-slate-300 bg-[#0B0E14] border border-slate-800 px-3 py-1 rounded-lg whitespace-nowrap tabular-nums">
+              Empfänger: {profiles.length} Benutzer
+            </span>
+            <span className="p-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300">
+              {collapsedSections.notifications ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </span>
+          </div>
+        </button>
 
+        {!collapsedSections.notifications && (
         <div className="p-6 space-y-6">
           <form onSubmit={(e) => void handleSendAdminBroadcast(e)} className="space-y-4">
             {/* Auswahl des Nachrichtentyps */}
@@ -2139,13 +2290,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
             )}
           </div>
         </div>
+        )}
       </section>
       )}
 
       {/* Enten-Assistent: Avatar-Set & Standard-Avatar */}
       {showAssistantSection && (
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+        <button
+          type="button"
+          aria-expanded={!collapsedSections.assistant}
+          onClick={() => toggleSectionCollapse('assistant')}
+          className={`w-full px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-left hover:bg-slate-800/30 transition-colors ${
+            !collapsedSections.assistant ? 'border-b border-slate-800/80' : ''
+          }`}
+        >
           <div className="flex items-center gap-3.5 min-w-0">
             <span className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
               <Sparkles className="w-5 h-5" />
@@ -2161,17 +2320,27 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </div>
           </div>
 
-          <span
-            className={`text-[11px] font-semibold px-3 py-1 rounded-lg border whitespace-nowrap ${
-              assistantAvatarState.isCustom
-                ? 'bg-sky-500/15 border-sky-400/50 text-sky-200'
-                : 'bg-amber-400/15 border-amber-400/40 text-amber-300'
-            }`}
-          >
-            {assistantAvatarState.isCustom ? 'Benutzerdefinierter Avatar aktiv' : 'Standard-Avatar aktiv'}
-          </span>
-        </div>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span
+              className={`text-[11px] font-semibold px-3 py-1 rounded-lg border whitespace-nowrap ${
+                assistantAvatarState.isCustom
+                  ? 'bg-sky-500/15 border-sky-400/50 text-sky-200'
+                  : 'bg-amber-400/15 border-amber-400/40 text-amber-300'
+              }`}
+            >
+              {assistantAvatarState.isCustom ? 'Benutzerdefinierter Avatar aktiv' : 'Standard-Avatar aktiv'}
+            </span>
+            <span className="p-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300">
+              {collapsedSections.assistant ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </span>
+          </div>
+        </button>
 
+        {!collapsedSections.assistant && (
         <div className="p-6 space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-6 items-start">
             {/* Vorschau: Aktiver Avatar & Standard-Avatar */}
@@ -2349,14 +2518,24 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </div>
           </div>
         </div>
+        )}
       </section>
       )}
 
       {/* Profilverwaltung, Admin-Rechte & Altersfreigabe */}
       {showProfilesSection && (
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5 min-w-0">
+        <div
+          className={`px-6 py-5 flex flex-wrap items-center justify-between gap-4 ${
+            !collapsedSections.profiles ? 'border-b border-slate-800/80' : ''
+          }`}
+        >
+          <button
+            type="button"
+            aria-expanded={!collapsedSections.profiles}
+            onClick={() => toggleSectionCollapse('profiles')}
+            className="flex items-center gap-3.5 min-w-0 flex-1 text-left"
+          >
             <span className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
               <ShieldCheck className="w-5 h-5" />
             </span>
@@ -2369,7 +2548,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 Admin-Rechte.
               </p>
             </div>
-          </div>
+          </button>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -2384,6 +2563,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                setCollapsedSections((prev) => ({ ...prev, profiles: false }));
                 setShowCreateProfile((prev) => !prev);
                 setAdminError(null);
               }}
@@ -2396,8 +2576,26 @@ export const AdminView: React.FC<AdminViewProps> = ({
               )}
               <span>{showCreateProfile ? 'Formular schließen' : 'Neues Profil anlegen'}</span>
             </button>
+            <button
+              type="button"
+              aria-expanded={!collapsedSections.profiles}
+              aria-label={
+                collapsedSections.profiles ? 'Profilverwaltung aufklappen' : 'Profilverwaltung zuklappen'
+              }
+              onClick={() => toggleSectionCollapse('profiles')}
+              className="p-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-slate-300 transition-colors"
+            >
+              {collapsedSections.profiles ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
           </div>
         </div>
+
+        {!collapsedSections.profiles && (
+        <>
 
         <div className="p-6 space-y-4">
           {showCreateProfile && (
@@ -2734,13 +2932,40 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </div>
           )}
         </div>
+      </>
+      )}
       </section>
+      )}
+
+      {/* Dedizierte Netzwerk-Konfiguration: Wechsel & Speicherung zwischen Lokal (LAN) und Remote-NAS (WAN/VPN) */}
+      {showNetworkSection && (
+        <AdminNetworkConfigSection
+          token={token}
+          collapsed={collapsedSections.network}
+          onToggleCollapse={() => toggleSectionCollapse('network')}
+        />
+      )}
+
+      {/* NAS-Einstellungen: Pfad-Einstellungen (Speicherpfade & Zieldatei auf dem NAS) */}
+      {showPathsSection && (
+        <AdminNasPathSettings
+          token={token}
+          collapsed={collapsedSections.paths}
+          onToggleCollapse={() => toggleSectionCollapse('paths')}
+        />
       )}
 
       {/* Netzwerkeinstellungen & Unterstützte NAS-Anmeldewege für Anmeldung, Registrierung & Profil */}
       {showAuthSection && (
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+        <button
+          type="button"
+          aria-expanded={!collapsedSections.auth}
+          onClick={() => toggleSectionCollapse('auth')}
+          className={`w-full px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-left hover:bg-slate-800/30 transition-colors ${
+            !collapsedSections.auth ? 'border-b border-slate-800/80' : ''
+          }`}
+        >
           <div className="flex items-center gap-3.5 min-w-0">
             <span className="w-10 h-10 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
               <KeyRound className="w-5 h-5" />
@@ -2756,11 +2981,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </div>
           </div>
 
-          <span className="text-xs font-medium text-amber-300 bg-amber-400/10 border border-amber-400/35 px-3 py-1 rounded-lg whitespace-nowrap tabular-nums">
-            {draftAllowedProtocols.length} von {NAS_PROTOCOL_CATALOG.length} aktiv
-          </span>
-        </div>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="text-xs font-medium text-amber-300 bg-amber-400/10 border border-amber-400/35 px-3 py-1 rounded-lg whitespace-nowrap tabular-nums">
+              {draftAllowedProtocols.length} von {NAS_PROTOCOL_CATALOG.length} aktiv
+            </span>
+            <span className="p-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300">
+              {collapsedSections.auth ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </span>
+          </div>
+        </button>
 
+        {!collapsedSections.auth && (
         <div className="p-6 space-y-4">
           {loadingAuthMethods ? (
             <div className="py-6 text-center text-xs text-slate-400">
@@ -2928,13 +3163,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
             <FritzDiscoverySettings token={token} />
           </div>
         </div>
+        )}
       </section>
       )}
 
       {/* Nutzerdatenspeicherung: NAS vs. automatisch verschlüsselte Cloud + integrierte Cloud-Anmeldung */}
       {showStorageSection && (
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+        <button
+          type="button"
+          aria-expanded={!collapsedSections.storage}
+          onClick={() => toggleSectionCollapse('storage')}
+          className={`w-full px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-left hover:bg-slate-800/30 transition-colors ${
+            !collapsedSections.storage ? 'border-b border-slate-800/80' : ''
+          }`}
+        >
           <div className="flex items-center gap-3.5 min-w-0">
             <span className="w-10 h-10 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
               <Database className="w-5 h-5" />
@@ -2951,27 +3194,37 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </div>
           </div>
 
-          <span
-            className={`text-xs font-semibold px-3 py-1 rounded-lg border whitespace-nowrap flex items-center gap-1.5 ${
-              (userStorageConfig?.mode ?? storageModeDraft) === 'cloud'
-                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                : 'bg-amber-400/10 border-amber-400/35 text-amber-300'
-            }`}
-          >
-            {(userStorageConfig?.mode ?? storageModeDraft) === 'cloud' ? (
-              <>
-                <Lock className="w-3.5 h-3.5" />
-                <span>Cloud · Automatisch verschlüsselt</span>
-              </>
-            ) : (
-              <>
-                <HardDrive className="w-3.5 h-3.5" />
-                <span>NAS (Standard · Lokal)</span>
-              </>
-            )}
-          </span>
-        </div>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span
+              className={`text-xs font-semibold px-3 py-1 rounded-lg border whitespace-nowrap flex items-center gap-1.5 ${
+                (userStorageConfig?.mode ?? storageModeDraft) === 'cloud'
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-amber-400/10 border-amber-400/35 text-amber-300'
+              }`}
+            >
+              {(userStorageConfig?.mode ?? storageModeDraft) === 'cloud' ? (
+                <>
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Cloud · Automatisch verschlüsselt</span>
+                </>
+              ) : (
+                <>
+                  <HardDrive className="w-3.5 h-3.5" />
+                  <span>NAS (Standard · Lokal)</span>
+                </>
+              )}
+            </span>
+            <span className="p-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300">
+              {collapsedSections.storage ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </span>
+          </div>
+        </button>
 
+        {!collapsedSections.storage && (
         <div className="p-6 space-y-5">
           {loadingUserStorage && !userStorageConfig ? (
             <div className="py-6 text-center text-xs text-slate-400">
@@ -3435,6 +3688,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
             </>
           )}
         </div>
+        )}
       </section>
       )}
 
@@ -3443,7 +3697,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
       <div className="space-y-6">
         {/* 1. Drag-and-Drop Datei-Upload aufs NAS */}
         <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
-          <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
+          <button
+            type="button"
+            aria-expanded={!collapsedSections.contentUpload}
+            onClick={() => toggleSectionCollapse('contentUpload')}
+            className={`w-full px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-left hover:bg-slate-800/30 transition-colors ${
+              !collapsedSections.contentUpload ? 'border-b border-slate-800/80' : ''
+            }`}
+          >
             <div className="flex items-center gap-3.5 min-w-0">
               <span className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
                 <Upload className="w-5 h-5" />
@@ -3459,11 +3720,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
             </div>
 
-            <span className="text-[11px] font-mono text-slate-300 bg-[#0B0E14] border border-slate-800 px-3 py-1 rounded-lg whitespace-nowrap">
-              Max. 500 MB / Datei
-            </span>
-          </div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <span className="text-[11px] font-mono text-slate-300 bg-[#0B0E14] border border-slate-800 px-3 py-1 rounded-lg whitespace-nowrap">
+                Max. 500 MB / Datei
+              </span>
+              <span className="p-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300">
+                {collapsedSections.contentUpload ? (
+                  <ChevronRight className="w-4 h-4" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" />
+                )}
+              </span>
+            </div>
+          </button>
 
+          {!collapsedSections.contentUpload && (
           <div className="p-6 space-y-5">
             {/* Standard-Vorgaben für neue Uploads */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -3970,25 +4241,44 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
             )}
           </div>
+          )}
         </section>
 
         {/* 2. Manuelle Inhalte zum NAS-Katalog hinzufügen */}
         <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
-          <div className="px-6 py-5 border-b border-slate-800/80 flex items-center gap-3.5">
-            <span className="w-10 h-10 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
-              <HardDrive className="w-5 h-5" />
-            </span>
-            <div className="min-w-0">
-              <h3 className="font-display text-base font-semibold text-white">
-                Manuell neue Inhalte zum NAS-Katalog hinzufügen
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Registriere bereits auf dem NAS liegende Filme, Serien, Bilder, Musik oder Dokumente
-                — der Enten-Assistent benachrichtigt automatisch alle Benutzer nach Kategorien.
-              </p>
+          <button
+            type="button"
+            aria-expanded={!collapsedSections.contentManual}
+            onClick={() => toggleSectionCollapse('contentManual')}
+            className={`w-full px-6 py-5 flex items-center justify-between gap-4 text-left hover:bg-slate-800/30 transition-colors ${
+              !collapsedSections.contentManual ? 'border-b border-slate-800/80' : ''
+            }`}
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <span className="w-10 h-10 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                <HardDrive className="w-5 h-5" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-semibold text-white">
+                  Manuell neue Inhalte zum NAS-Katalog hinzufügen
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Registriere bereits auf dem NAS liegende Filme, Serien, Bilder, Musik oder Dokumente
+                  — der Enten-Assistent benachrichtigt automatisch alle Benutzer nach Kategorien.
+                </p>
+              </div>
             </div>
-          </div>
 
+            <span className="p-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300 shrink-0">
+              {collapsedSections.contentManual ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </span>
+          </button>
+
+          {!collapsedSections.contentManual && (
           <div className="p-6 space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="sm:col-span-2 lg:col-span-1">
@@ -4263,12 +4553,22 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
             )}
           </div>
+          )}
         </section>
 
         {/* 3. Vorhandener NAS-Medienbestand & hochgeladene Dateien verwalten */}
         <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
-          <div className="px-6 py-5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5 min-w-0">
+          <div
+            className={`px-6 py-5 flex flex-wrap items-center justify-between gap-4 ${
+              !collapsedSections.contentCatalog ? 'border-b border-slate-800/80' : ''
+            }`}
+          >
+            <button
+              type="button"
+              aria-expanded={!collapsedSections.contentCatalog}
+              onClick={() => toggleSectionCollapse('contentCatalog')}
+              className="flex items-center gap-3.5 min-w-0 flex-1 text-left"
+            >
               <span className="w-10 h-10 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
                 <Database className="w-5 h-5" />
               </span>
@@ -4281,19 +4581,39 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   entferne Einträge vom NAS.
                 </p>
               </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void loadAdminCatalog()}
-              disabled={loadingCatalog}
-              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
-              <span>Aktualisieren</span>
             </button>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void loadAdminCatalog()}
+                disabled={loadingCatalog}
+                className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
+                <span>Aktualisieren</span>
+              </button>
+              <button
+                type="button"
+                aria-expanded={!collapsedSections.contentCatalog}
+                aria-label={
+                  collapsedSections.contentCatalog
+                    ? 'NAS-Medienbestand aufklappen'
+                    : 'NAS-Medienbestand zuklappen'
+                }
+                onClick={() => toggleSectionCollapse('contentCatalog')}
+                className="p-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-slate-300 transition-colors"
+              >
+                {collapsedSections.contentCatalog ? (
+                  <ChevronRight className="w-4 h-4" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" />
+                )}
+              </button>
+            </div>
           </div>
 
+          {!collapsedSections.contentCatalog && (
           <div className="p-6 space-y-4">
             <div className="flex flex-col sm:flex-row gap-3">
               <div className="relative flex-1">
@@ -4680,6 +5000,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
               </div>
             )}
           </div>
+          )}
         </section>
       </div>
       )}

@@ -1,0 +1,492 @@
+import type {
+  LocalOnboardingBuffer,
+  NasRegistrationConnectionPayload,
+  NasUser,
+} from '../types/marcente';
+import {
+  buildNasProbeCandidates,
+  diagnoseNativeServerConnection,
+  isMixedContentBlocked,
+  isNativeAndroidShell,
+  normalizeNasBaseUrl,
+  resolveNasUrl,
+  setNasBaseUrl,
+} from './nasClient';
+
+const BUFFER_STORAGE_KEY = 'entencenter_onboarding_buffer_v1';
+const INDEXED_DB_NAME = 'entencenter_ondevice_db';
+const INDEXED_DB_STORE = 'buffers';
+const INDEXED_DB_KEY = 'onboarding_buffer';
+export const LOCAL_FALLBACK_TOKEN_PREFIX = 'local-fallback-';
+
+interface AndroidBufferBridgeWindow extends Window {
+  EntenCenterAndroid?: {
+    getLocalOnboardingBuffer?: () => string;
+    setLocalOnboardingBuffer?: (jsonPayload: string) => boolean;
+    clearLocalOnboardingBuffer?: () => boolean;
+  };
+}
+
+export function isLocalFallbackToken(token?: string | null): boolean {
+  return typeof token === 'string' && token.startsWith(LOCAL_FALLBACK_TOKEN_PREFIX);
+}
+
+function generateLocalId(prefix: string): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `${prefix}-${crypto.randomUUID()}`;
+    }
+  } catch {
+    // Fallback
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function openBufferIndexedDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || typeof window.indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(INDEXED_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(INDEXED_DB_STORE)) {
+          db.createObjectStore(INDEXED_DB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function writeBufferToIndexedDb(jsonPayload: string): Promise<void> {
+  const db = await openBufferIndexedDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(INDEXED_DB_STORE, 'readwrite');
+      tx.objectStore(INDEXED_DB_STORE).put(jsonPayload, INDEXED_DB_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+async function readBufferFromIndexedDb(): Promise<string | null> {
+  const db = await openBufferIndexedDb();
+  if (!db) return null;
+  return new Promise<string | null>((resolve) => {
+    try {
+      const tx = db.transaction(INDEXED_DB_STORE, 'readonly');
+      const req = tx.objectStore(INDEXED_DB_STORE).get(INDEXED_DB_KEY);
+      req.onsuccess = () => {
+        const val = typeof req.result === 'string' ? req.result : null;
+        db.close();
+        resolve(val);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+async function clearBufferFromIndexedDb(): Promise<void> {
+  const db = await openBufferIndexedDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(INDEXED_DB_STORE, 'readwrite');
+      tx.objectStore(INDEXED_DB_STORE).delete(INDEXED_DB_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+function parseBufferJson(raw: string | null | undefined): LocalOnboardingBuffer | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<LocalOnboardingBuffer>;
+    if (
+      parsed &&
+      parsed.version === 1 &&
+      typeof parsed.localToken === 'string' &&
+      parsed.localToken.startsWith(LOCAL_FALLBACK_TOKEN_PREFIX) &&
+      parsed.user &&
+      typeof parsed.user.username === 'string' &&
+      typeof parsed.user.password === 'string'
+    ) {
+      return parsed as LocalOnboardingBuffer;
+    }
+  } catch {
+    // Ungültiger Puffer
+  }
+  return null;
+}
+
+export function readLocalOnboardingBuffer(): LocalOnboardingBuffer | null {
+  if (typeof window === 'undefined') return null;
+
+  if (isNativeAndroidShell()) {
+    try {
+      const nativeRaw = (
+        window as AndroidBufferBridgeWindow
+      ).EntenCenterAndroid?.getLocalOnboardingBuffer?.();
+      const parsedNative = parseBufferJson(nativeRaw);
+      if (parsedNative) return parsedNative;
+    } catch {
+      // Fallback zu localStorage
+    }
+  }
+
+  try {
+    const stored = window.localStorage.getItem(BUFFER_STORAGE_KEY);
+    return parseBufferJson(stored);
+  } catch {
+    return null;
+  }
+}
+
+export async function hydrateLocalOnboardingBufferFromIndexedDb(): Promise<LocalOnboardingBuffer | null> {
+  const syncExisting = readLocalOnboardingBuffer();
+  if (syncExisting) return syncExisting;
+  const idbRaw = await readBufferFromIndexedDb();
+  const parsed = parseBufferJson(idbRaw);
+  if (parsed) {
+    writeLocalOnboardingBuffer(parsed);
+  }
+  return parsed;
+}
+
+export function writeLocalOnboardingBuffer(buffer: LocalOnboardingBuffer): void {
+  if (typeof window === 'undefined') return;
+  const serialized = JSON.stringify({
+    ...buffer,
+    updatedAt: new Date().toISOString(),
+  });
+
+  if (isNativeAndroidShell()) {
+    try {
+      (window as AndroidBufferBridgeWindow).EntenCenterAndroid?.setLocalOnboardingBuffer?.(
+        serialized
+      );
+    } catch {
+      // Optional
+    }
+  }
+
+  try {
+    window.localStorage.setItem(BUFFER_STORAGE_KEY, serialized);
+  } catch {
+    // Speicherfehler ignorieren
+  }
+
+  void writeBufferToIndexedDb(serialized);
+}
+
+export async function clearLocalOnboardingBuffer(): Promise<void> {
+  if (typeof window === 'undefined') return;
+
+  if (isNativeAndroidShell()) {
+    try {
+      (window as AndroidBufferBridgeWindow).EntenCenterAndroid?.clearLocalOnboardingBuffer?.();
+    } catch {
+      // Optional
+    }
+  }
+
+  try {
+    window.localStorage.removeItem(BUFFER_STORAGE_KEY);
+  } catch {
+    // Ignorieren
+  }
+
+  await clearBufferFromIndexedDb();
+}
+
+export function createLocalOnboardingBuffer(params: {
+  username: string;
+  displayName?: string;
+  password: string;
+  serverUrl?: string;
+  connectionScope?: 'lan' | 'internet';
+  nasConnection?: NasRegistrationConnectionPayload | null;
+  autoBackgroundCheck?: boolean;
+}): LocalOnboardingBuffer {
+  const cleanUsername = params.username.trim().toLowerCase();
+  const cleanDisplayName = params.displayName?.trim() || params.username.trim();
+  const now = new Date().toISOString();
+  const buffer: LocalOnboardingBuffer = {
+    version: 1,
+    mode: params.serverUrl?.trim() ? 'pending_nas_sync' : 'local_fallback',
+    localToken: generateLocalId(LOCAL_FALLBACK_TOKEN_PREFIX.replace(/-$/, '')),
+    user: {
+      id: generateLocalId('local-user'),
+      username: cleanUsername,
+      displayName: cleanDisplayName,
+      password: params.password,
+      role: 'admin',
+      fskLimit: 18,
+      avatarColor: '#F59E0B',
+      createdAt: now,
+    },
+    serverUrl: params.serverUrl?.trim() ? normalizeNasBaseUrl(params.serverUrl) : '',
+    connectionScope: params.connectionScope ?? 'lan',
+    nasConnection: params.nasConnection ?? null,
+    autoBackgroundCheck: params.autoBackgroundCheck ?? true,
+    lastTestError: null,
+    lastTestedAt: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  writeLocalOnboardingBuffer(buffer);
+  return buffer;
+}
+
+export function toNasUserFromBuffer(buffer: LocalOnboardingBuffer): NasUser {
+  return {
+    id: buffer.user.id,
+    username: buffer.user.username,
+    displayName: buffer.user.displayName,
+    role: buffer.user.role,
+    fskLimit: buffer.user.fskLimit,
+    createdAt: buffer.user.createdAt,
+    avatarColor: buffer.user.avatarColor,
+    avatarUrl: null,
+  };
+}
+
+export interface NasBufferTransferResult {
+  ok: boolean;
+  token?: string;
+  user?: NasUser;
+  resolvedServerUrl?: string;
+  purgedLocalBuffer?: boolean;
+  mixedContentUrl?: string | null;
+  error?: string;
+}
+
+async function probeBootstrapTarget(baseUrl: string): Promise<boolean> {
+  const endpoint = baseUrl
+    ? `${baseUrl}/api/nas/auth/bootstrap`
+    : resolveNasUrl('/api/nas/auth/bootstrap');
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 5500);
+  try {
+    const res = await fetch(endpoint, { signal: controller.signal });
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => null)) as { hasUsers?: unknown } | null;
+    return typeof data?.hasUsers === 'boolean';
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
+export async function testAndTransferLocalBufferToNas(options: {
+  buffer: LocalOnboardingBuffer;
+  overrideServerUrl?: string;
+  overrideNasConnection?: NasRegistrationConnectionPayload | null;
+}): Promise<NasBufferTransferResult> {
+  const native = isNativeAndroidShell();
+  const rawServerInput =
+    options.overrideServerUrl !== undefined
+      ? options.overrideServerUrl.trim()
+      : options.buffer.serverUrl.trim();
+
+  if (native && !rawServerInput) {
+    return {
+      ok: false,
+      error:
+        'Noch keine NAS-Server-Adresse hinterlegt. Suche per mDNS im Heimnetz oder gib eine LAN- bzw. Internet-Adresse ein.',
+    };
+  }
+
+  const rawCandidates = rawServerInput ? buildNasProbeCandidates(rawServerInput) : [''];
+  const usableCandidates = rawCandidates.filter((c) => !(native && !c));
+  const mixedBlocked = rawCandidates.find((c) => isMixedContentBlocked(c)) ?? null;
+
+  if (usableCandidates.length === 0) {
+    return {
+      ok: false,
+      mixedContentUrl: mixedBlocked,
+      error: mixedBlocked
+        ? `Dein Browser blockiert direkte http://-Verbindungen (${mixedBlocked}) von einer HTTPS-Seite aus. Öffne die Adresse direkt im neuen Tab oder nutze die Android-APK.`
+        : 'Keine gültige NAS-Adresse zum Testen gefunden.',
+    };
+  }
+
+  const probeOutcomes = await Promise.all(
+    usableCandidates.map(async (candidate) => ({
+      candidate,
+      reachable: await probeBootstrapTarget(candidate),
+    }))
+  );
+  const reachableTarget = probeOutcomes.find((o) => o.reachable)?.candidate;
+
+  if (reachableTarget === undefined) {
+    let diagDetail = '';
+    if (native && usableCandidates[0]) {
+      const diag = diagnoseNativeServerConnection(usableCandidates[0]);
+      if (diag?.detail) diagDetail = ` (${diag.detail})`;
+    }
+    const targetLabel = usableCandidates[0] || window.location.origin;
+    const errMsg = `NAS-Server unter "${targetLabel}" noch nicht erreichbar${diagDetail}. Die lokalen Daten bleiben sicher im On-Device-Puffer gespeichert.`;
+    writeLocalOnboardingBuffer({
+      ...options.buffer,
+      serverUrl: rawServerInput ? normalizeNasBaseUrl(rawServerInput) || rawServerInput : '',
+      nasConnection:
+        options.overrideNasConnection !== undefined
+          ? options.overrideNasConnection
+          : options.buffer.nasConnection,
+      lastTestError: errMsg,
+      lastTestedAt: new Date().toISOString(),
+    });
+    return {
+      ok: false,
+      mixedContentUrl: mixedBlocked,
+      error: errMsg,
+    };
+  }
+
+  const effectiveNasConn =
+    options.overrideNasConnection !== undefined
+      ? options.overrideNasConnection
+      : options.buffer.nasConnection;
+  const hasNasConnHost = Boolean(effectiveNasConn?.host?.trim());
+  const cleanedNasConn =
+    hasNasConnHost && effectiveNasConn
+      ? {
+          ...effectiveNasConn,
+          host: effectiveNasConn.host.trim(),
+          port:
+            effectiveNasConn.port.trim() ||
+            (effectiveNasConn.protocol === 'fritz_upnp' ? '49000' : ''),
+          shareOrPath:
+            effectiveNasConn.shareOrPath.trim() ||
+            (effectiveNasConn.protocol === 'fritz_upnp' ? '/MediaServer' : '/'),
+          username:
+            effectiveNasConn.protocol === 'fritz_upnp'
+              ? ''
+              : effectiveNasConn.username.trim(),
+          secret:
+            effectiveNasConn.protocol === 'fritz_upnp' ? '' : effectiveNasConn.secret ?? '',
+        }
+      : undefined;
+
+  const registerUrl = reachableTarget
+    ? `${reachableTarget}/api/nas/register`
+    : '/api/nas/register';
+  const loginUrl = reachableTarget ? `${reachableTarget}/api/nas/login` : '/api/nas/login';
+
+  try {
+    let authRes = await fetch(registerUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: options.buffer.user.username,
+        password: options.buffer.user.password,
+        displayName: options.buffer.user.displayName,
+        nasConnection: cleanedNasConn,
+      }),
+    });
+
+    if (authRes.status === 409) {
+      authRes = await fetch(loginUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: options.buffer.user.username,
+          password: options.buffer.user.password,
+        }),
+      });
+    }
+
+    const authData = (await authRes.json().catch(() => ({}))) as {
+      error?: string;
+      token?: string;
+      user?: NasUser;
+    };
+
+    if (!authRes.ok || !authData.token || !authData.user) {
+      const errMsg =
+        authData.error ||
+        `Übertragung an ${reachableTarget || window.location.origin} fehlgeschlagen (HTTP ${authRes.status}).`;
+      writeLocalOnboardingBuffer({
+        ...options.buffer,
+        serverUrl: reachableTarget,
+        nasConnection: cleanedNasConn ?? options.buffer.nasConnection,
+        lastTestError: errMsg,
+        lastTestedAt: new Date().toISOString(),
+      });
+      return { ok: false, error: errMsg };
+    }
+
+    // Falls Anmeldung über bestehendes Konto lief und NAS-Verbindungsdaten gepuffert waren: nachspeichern
+    if (cleanedNasConn && authData.token) {
+      const connUrl = reachableTarget
+        ? `${reachableTarget}/api/nas/connection`
+        : '/api/nas/connection';
+      await fetch(connUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authData.token}`,
+        },
+        body: JSON.stringify(cleanedNasConn),
+      }).catch(() => undefined);
+    }
+
+    if (reachableTarget) {
+      setNasBaseUrl(reachableTarget);
+    }
+
+    // Nach erfolgreichem Übertrag auf das NAS lokalen Initial-Puffer automatisch löschen
+    await clearLocalOnboardingBuffer();
+
+    return {
+      ok: true,
+      token: authData.token,
+      user: authData.user,
+      resolvedServerUrl: reachableTarget,
+      purgedLocalBuffer: true,
+    };
+  } catch {
+    const errMsg =
+      'Netzwerkfehler bei der Übertragung der lokalen Daten auf das NAS. Der lokale Puffer bleibt erhalten.';
+    writeLocalOnboardingBuffer({
+      ...options.buffer,
+      lastTestError: errMsg,
+      lastTestedAt: new Date().toISOString(),
+    });
+    return { ok: false, error: errMsg };
+  }
+}

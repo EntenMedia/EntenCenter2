@@ -20,8 +20,19 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  HardDriveDownload,
+  RotateCcw,
 } from 'lucide-react';
 import { MARCENTE_ASSETS } from '../data/coverAssets';
+import {
+  clearLocalOnboardingBuffer,
+  createLocalOnboardingBuffer,
+  hydrateLocalOnboardingBufferFromIndexedDb,
+  readLocalOnboardingBuffer,
+  testAndTransferLocalBufferToNas,
+  toNasUserFromBuffer,
+  writeLocalOnboardingBuffer,
+} from '../lib/localBufferStore';
 import {
   buildNasProbeCandidates,
   diagnoseNativeServerConnection,
@@ -45,6 +56,7 @@ import {
   DiscoveredNasDevice,
   DiscoveredNasService,
   FritzUpnpProbeResult,
+  LocalOnboardingBuffer,
   NAS_PROTOCOL_CATALOG,
   NasProtocolId,
   NasRegistrationConnectionPayload,
@@ -115,6 +127,41 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Setup-Assistent (Wizard) & lokaler On-Device-Puffer
+  const [localBuffer, setLocalBuffer] = useState<LocalOnboardingBuffer | null>(() =>
+    readLocalOnboardingBuffer()
+  );
+  const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(() =>
+    readLocalOnboardingBuffer() ? 2 : 1
+  );
+  const [wizardSyncing, setWizardSyncing] = useState(false);
+  const [wizardStatusMsg, setWizardStatusMsg] = useState<string | null>(null);
+  const [wizardAutoCheck, setWizardAutoCheck] = useState<boolean>(
+    () => readLocalOnboardingBuffer()?.autoBackgroundCheck ?? true
+  );
+
+  useEffect(() => {
+    if (localBuffer) return;
+    let active = true;
+    void hydrateLocalOnboardingBufferFromIndexedDb().then((recovered) => {
+      if (!active || !recovered) return;
+      setLocalBuffer(recovered);
+      setWizardAutoCheck(recovered.autoBackgroundCheck);
+      if (recovered.serverUrl) {
+        setUseCustomHomeNas(true);
+        setHomeNasInput(recovered.serverUrl);
+        setConnectionScope(recovered.connectionScope);
+      }
+      if (recovered.nasConnection) {
+        setNasConn(recovered.nasConnection);
+        setShowOptionalNasSetup(true);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [localBuffer]);
 
   const runTokenlessFritzLogin = useCallback(
     async (
@@ -705,74 +752,208 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     }
   };
 
-  const handleRegister = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-
+  const buildCleanedNasConnPayload = useCallback((): NasRegistrationConnectionPayload | null => {
     const isFritzUpnp = nasConn.protocol === 'fritz_upnp';
-    const trimmedHost = nasConn.host.trim() || (showOptionalNasSetup && isFritzUpnp ? 'fritz.box' : '');
+    const trimmedHost =
+      nasConn.host.trim() || (showOptionalNasSetup && isFritzUpnp ? 'fritz.box' : '');
     const trimmedNasUser = isFritzUpnp ? '' : nasConn.username.trim();
     const hasNasSecret = !isFritzUpnp && Boolean(nasConn.secret && nasConn.secret.length > 0);
     const hasAnyNasDetails =
       showOptionalNasSetup && Boolean(trimmedHost || trimmedNasUser || hasNasSecret);
+    if (!hasAnyNasDetails || !trimmedHost) {
+      return null;
+    }
+    return {
+      ...nasConn,
+      host: trimmedHost,
+      port: nasConn.port.trim() || (isFritzUpnp ? '49000' : ''),
+      shareOrPath: nasConn.shareOrPath.trim() || (isFritzUpnp ? '/MediaServer' : '/'),
+      username: trimmedNasUser,
+      secret: isFritzUpnp ? '' : nasConn.secret,
+    };
+  }, [nasConn, showOptionalNasSetup]);
 
-    if (hasAnyNasDetails && !trimmedHost) {
+  const handleWizardStep1Submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setWizardStatusMsg(null);
+    const cleanUser = username.trim();
+    if (!cleanUser) {
+      setError('Bitte gib einen Benutzernamen ein.');
+      return;
+    }
+    if (password.length < 4) {
+      setError('Das Passwort muss mindestens 4 Zeichen lang sein.');
+      return;
+    }
+    const created = createLocalOnboardingBuffer({
+      username: cleanUser,
+      displayName: displayName.trim() || cleanUser,
+      password,
+      serverUrl: useCustomHomeNas ? homeNasInput.trim() : '',
+      connectionScope,
+      nasConnection: buildCleanedNasConnPayload(),
+      autoBackgroundCheck: wizardAutoCheck,
+    });
+    setLocalBuffer(created);
+    setWizardStep(2);
+  };
+
+  const persistWizardStep2ToBuffer = useCallback(
+    (overrideMode?: LocalOnboardingBuffer['mode']): LocalOnboardingBuffer | null => {
+      const base = localBuffer;
+      if (!base) return null;
+      const effectiveServerUrl = useCustomHomeNas
+        ? normalizeNasBaseUrl(homeNasInput) || homeNasInput.trim()
+        : '';
+      const cleanedConn = buildCleanedNasConnPayload();
+      const updated: LocalOnboardingBuffer = {
+        ...base,
+        mode: overrideMode ?? (effectiveServerUrl || cleanedConn ? 'pending_nas_sync' : 'local_fallback'),
+        serverUrl: effectiveServerUrl,
+        connectionScope,
+        nasConnection: cleanedConn,
+        autoBackgroundCheck: wizardAutoCheck,
+        updatedAt: new Date().toISOString(),
+      };
+      writeLocalOnboardingBuffer(updated);
+      setLocalBuffer(updated);
+      return updated;
+    },
+    [buildCleanedNasConnPayload, connectionScope, homeNasInput, localBuffer, useCustomHomeNas, wizardAutoCheck]
+  );
+
+  const handleWizardStep2Next = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setWizardStatusMsg(null);
+    const isFritzUpnp = nasConn.protocol === 'fritz_upnp';
+    const trimmedHost = nasConn.host.trim();
+    const trimmedNasUser = isFritzUpnp ? '' : nasConn.username.trim();
+    const hasNasSecret = !isFritzUpnp && Boolean(nasConn.secret && nasConn.secret.length > 0);
+    if (showOptionalNasSetup && (trimmedNasUser || hasNasSecret) && !trimmedHost) {
       setError(
-        'Bitte gib für die optionalen NAS-Zugangsdaten noch einen NAS-Hostnamen oder eine IP-Adresse ein — oder klappe den optionalen NAS-Bereich einfach zu.'
+        'Bitte gib für die eingetragenen NAS-Zugangsdaten noch Hostname/IP an — oder klappe die NAS-Freigabe aus.'
       );
       return;
     }
-
-    setLoading(true);
-    let targetNas = '';
-    try {
-      const resolved = await resolveSubmissionTarget();
-      if (resolved === null || (nativeShell && !resolved)) {
-        setNasStatus(homeNasInput.trim() ? 'unreachable' : 'idle');
-        setError(formatUnreachableError(homeNasInput.trim()));
-        return;
-      }
-      targetNas = resolved;
-      const registerEndpoint = targetNas ? `${targetNas}/api/nas/register` : '/api/nas/register';
-      const res = await fetch(registerEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: username.trim(),
-          password,
-          displayName: displayName.trim() || username.trim(),
-          nasConnection: hasAnyNasDetails
-            ? {
-                ...nasConn,
-                host: trimmedHost,
-                port: nasConn.port.trim() || (isFritzUpnp ? '49000' : ''),
-                shareOrPath: nasConn.shareOrPath.trim() || (isFritzUpnp ? '/MediaServer' : '/'),
-                username: trimmedNasUser,
-                secret: isFritzUpnp ? '' : nasConn.secret,
-              }
-            : undefined,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Profil konnte nicht angelegt werden.');
-        return;
-      }
-      setNasStatus('online');
-      onAuthenticated(data.token, data.user);
-    } catch {
-      setNasStatus('unreachable');
-      setError(formatUnreachableError(targetNas));
-    } finally {
-      setLoading(false);
-    }
+    persistWizardStep2ToBuffer('pending_nas_sync');
+    setWizardStep(3);
   };
+
+  const handleWizardEnterFallbackMode = (targetBuffer?: LocalOnboardingBuffer | null) => {
+    setError(null);
+    const updated =
+      targetBuffer ??
+      persistWizardStep2ToBuffer('local_fallback') ??
+      localBuffer;
+    if (!updated) return;
+    const fallbackBuf: LocalOnboardingBuffer = {
+      ...updated,
+      mode: 'local_fallback',
+      autoBackgroundCheck: wizardAutoCheck,
+      updatedAt: new Date().toISOString(),
+    };
+    writeLocalOnboardingBuffer(fallbackBuf);
+    setLocalBuffer(fallbackBuf);
+    onAuthenticated(fallbackBuf.localToken, toNasUserFromBuffer(fallbackBuf));
+  };
+
+  const handleWizardResetBuffer = async () => {
+    await clearLocalOnboardingBuffer();
+    setLocalBuffer(null);
+    setWizardStep(1);
+    setWizardStatusMsg(null);
+    setError(null);
+  };
+
+  const handleWizardTestAndTransfer = useCallback(
+    async (silent = false) => {
+      const current = localBuffer ?? readLocalOnboardingBuffer();
+      if (!current) return;
+      if (!silent) {
+        setError(null);
+        setWizardStatusMsg('Prüfe NAS-Erreichbarkeit und übertrage gepufferte Daten…');
+      }
+      setWizardSyncing(true);
+      try {
+        const result = await testAndTransferLocalBufferToNas({
+          buffer: current,
+          overrideServerUrl: useCustomHomeNas ? homeNasInput.trim() : current.serverUrl,
+          overrideNasConnection: buildCleanedNasConnPayload() ?? current.nasConnection,
+        });
+        if (result.ok && result.token && result.user) {
+          setNasStatus('online');
+          setLocalBuffer(null);
+          setWizardStatusMsg(
+            'NAS erfolgreich verbunden! Daten übertragen & lokaler Puffer automatisch gelöscht.'
+          );
+          onAuthenticated(result.token, result.user);
+          return;
+        }
+        if (result.mixedContentUrl) {
+          setMixedContentDirectUrl(result.mixedContentUrl);
+        }
+        const refreshed = readLocalOnboardingBuffer();
+        if (refreshed) {
+          setLocalBuffer(refreshed);
+        }
+        if (!silent) {
+          setNasStatus('unreachable');
+          setWizardStatusMsg(null);
+          setError(
+            result.error ||
+              'NAS derzeit noch nicht erreichbar. Du kannst jederzeit im lokalen Fallback-Modus starten.'
+          );
+        }
+      } finally {
+        setWizardSyncing(false);
+      }
+    },
+    [buildCleanedNasConnPayload, homeNasInput, localBuffer, onAuthenticated, useCustomHomeNas]
+  );
+
+  // Automatisierter Background-Check auf Schritt 3 des Setup-Assistenten
+  useEffect(() => {
+    if (mode !== 'register' || wizardStep !== 3 || !wizardAutoCheck || !localBuffer) {
+      return;
+    }
+    const targetUrl = (useCustomHomeNas ? homeNasInput.trim() : localBuffer.serverUrl).trim();
+    if (nativeShell && !targetUrl) {
+      return;
+    }
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden' && !wizardSyncing) {
+        void handleWizardTestAndTransfer(true);
+      }
+    }, 8000);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [
+    handleWizardTestAndTransfer,
+    homeNasInput,
+    localBuffer,
+    mode,
+    nativeShell,
+    useCustomHomeNas,
+    wizardAutoCheck,
+    wizardStep,
+    wizardSyncing,
+  ]);
 
   const switchMode = (nextMode: 'login' | 'register') => {
     setMode(nextMode);
     setError(null);
-    if (nextMode === 'register' && !bootstrap) {
-      void fetchBootstrap();
+    setWizardStatusMsg(null);
+    if (nextMode === 'register') {
+      const existingBuf = localBuffer ?? readLocalOnboardingBuffer();
+      if (existingBuf && wizardStep === 1) {
+        setWizardStep(2);
+      }
+      if (!bootstrap && !(nativeShell && !homeNasInput.trim())) {
+        void fetchBootstrap();
+      }
     }
   };
 
@@ -1070,6 +1251,44 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                   </button>
                 </div>
 
+                {(bootstrap?.networkConfig?.lanAddress || bootstrap?.networkConfig?.remoteAddress) && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <span className="text-[10px] text-slate-500">Admin-Profile:</span>
+                    {bootstrap.networkConfig.lanAddress && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = bootstrap.networkConfig!.lanAddress;
+                          setUseCustomHomeNas(true);
+                          setConnectionScope('lan');
+                          setHomeNasInput(target);
+                          setError(null);
+                          void fetchBootstrap(target);
+                        }}
+                        className="px-2 py-0.5 rounded bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[10px] font-mono text-emerald-300 transition-colors"
+                      >
+                        Lokal (LAN): {bootstrap.networkConfig.lanAddress}
+                      </button>
+                    )}
+                    {bootstrap.networkConfig.remoteAddress && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = bootstrap.networkConfig!.remoteAddress;
+                          setUseCustomHomeNas(true);
+                          setConnectionScope('internet');
+                          setHomeNasInput(target);
+                          setError(null);
+                          void fetchBootstrap(target);
+                        }}
+                        className="px-2 py-0.5 rounded bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[10px] font-mono text-sky-300 transition-colors"
+                      >
+                        Remote (WAN/VPN): {bootstrap.networkConfig.remoteAddress}
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <p className="text-[11px] text-slate-400">
                   {connectionScope === 'internet' ? (
                     <>
@@ -1138,9 +1357,62 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               }`}
             >
               <UserPlus className="w-3.5 h-3.5" />
-              <span>Neues Profil anlegen</span>
+              <span>Neues Profil · Setup-Assistent</span>
             </button>
           </div>
+
+          {/* Onboarding Fallback & Puffer-Status wenn NAS noch offline ist oder Puffer vorliegt */}
+          {localBuffer && mode === 'login' && (
+            <div className="p-3.5 rounded-xl bg-amber-400/10 border border-amber-400/40 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="space-y-0.5 min-w-0">
+                <p className="font-semibold text-amber-300 flex items-center gap-1.5">
+                  <HardDriveDownload className="w-3.5 h-3.5 shrink-0" />
+                  <span>Lokaler On-Device-Puffer für @{localBuffer.user.username} aktiv</span>
+                </p>
+                <p className="text-[11px] text-amber-100/80">
+                  Noch nicht aufs NAS übertragen. Assistent fortsetzen oder lokal starten.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('register');
+                    setWizardStep(localBuffer.serverUrl ? 3 : 2);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-amber-400/50 text-[11px] font-medium text-amber-200 hover:bg-slate-900"
+                >
+                  Setup fortsetzen
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleWizardEnterFallbackMode(localBuffer)}
+                  className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold"
+                >
+                  Im Fallback-Modus starten
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!localBuffer && mode === 'login' && (nasStatus === 'unreachable' || (nativeShell && !homeNasInput.trim())) && (
+            <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-700/80 text-xs text-slate-300 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Kein NAS sofort erreichbar? Starte die Ersteinrichtung lokal im On-Device-Speicher ohne feste IP/Port-Vorgabe.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('register');
+                  setWizardStep(1);
+                  setError(null);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/45 text-amber-300 text-[11px] font-semibold whitespace-nowrap"
+              >
+                Setup-Assistent (Lokal) öffnen
+              </button>
+            </div>
+          )}
 
           {bootstrap && !bootstrap.hasAdmin && (
             <div
@@ -1364,102 +1636,259 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               )}
             </form>
           ) : (
-            <form onSubmit={handleRegister} className="space-y-5">
-              <div>
-                <h3 className="font-display text-xl font-semibold text-white">
-                  Neues NAS-Profil anlegen
-                </h3>
-                <p className="text-xs text-slate-400 mt-1">
-                  {isFirstUser || (bootstrap && !bootstrap.hasAdmin)
-                    ? 'Dieses erste Konto wird automatisch als Administrator angelegt.'
-                    : 'Konto und optionale NAS-Anmeldedaten werden zentral und geschützt auf dem Heim-NAS gespeichert.'}
-                </p>
-              </div>
-
-              {/* Teil 1: EntenCenter-Profil */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                    Benutzername
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      required
-                      autoFocus
-                      value={username}
-                      onChange={(e) => setUsername(e.target.value)}
-                      placeholder="z. B. wohnzimmer"
-                      autoComplete="username"
-                      className="w-full pl-9 pr-3 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
-                    />
+            <div className="space-y-5">
+              {/* Setup-Assistent Schrittanzeige */}
+              <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display text-lg sm:text-xl font-semibold text-white">
+                      Setup-Assistent · Lokales Onboarding
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Erst lokal auf dem Gerät puffern, danach NAS verbinden, testen und automatisch übertragen.
+                    </p>
                   </div>
+                  {localBuffer && (
+                    <button
+                      type="button"
+                      onClick={() => void handleWizardResetBuffer()}
+                      className="px-2.5 py-1 rounded-md bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 flex items-center gap-1"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Puffer zurücksetzen</span>
+                    </button>
+                  )}
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                    Anzeigename (optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="z. B. Wohnzimmer TV"
-                    className="w-full px-3.5 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                    Passwort (mind. 4 Zeichen)
-                  </label>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="password"
-                      required
-                      minLength={4}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Passwort festlegen"
-                      autoComplete="new-password"
-                      className="w-full pl-9 pr-3 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
-                    />
-                  </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { step: 1 as const, label: '1. Lokales Konto' },
+                    { step: 2 as const, label: '2. NAS-Daten' },
+                    { step: 3 as const, label: '3. Test & Übertrag' },
+                  ].map((item) => {
+                    const active = wizardStep === item.step;
+                    const done =
+                      (item.step === 1 && localBuffer !== null && wizardStep > 1) ||
+                      (item.step === 2 && wizardStep > 2);
+                    const disabled = item.step > 1 && !localBuffer;
+                    return (
+                      <button
+                        key={item.step}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => {
+                          if (!disabled) {
+                            setError(null);
+                            setWizardStep(item.step);
+                          }
+                        }}
+                        className={`px-2.5 py-2 rounded-lg border text-[11px] font-medium text-left transition-colors disabled:opacity-45 ${
+                          active
+                            ? 'bg-amber-400/15 border-amber-400/70 text-amber-200'
+                            : done
+                              ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                              : 'bg-[#121722] border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {done ? `✓ ${item.label}` : item.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
-              {/* Teil 2: Optionale NAS-Freigabe (eingeklappt bei Erstanmeldung, keine Vorgaben nötig) */}
-              <div className="rounded-xl bg-[#0B0E14]/80 border border-slate-800 p-4 space-y-4">
-                <button
-                  type="button"
-                  onClick={() => setShowOptionalNasSetup((open) => !open)}
-                  aria-expanded={showOptionalNasSetup}
-                  className="w-full flex flex-wrap items-center justify-between gap-2 text-left"
-                >
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <KeyRound className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    <div className="min-w-0">
-                      <h4 className="text-xs sm:text-sm font-semibold text-white">
-                        Optional: NAS-Freigabe direkt mit einrichten
-                      </h4>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        Für die Erstanmeldung nicht erforderlich — IP, Port und Protokoll können jederzeit später im Profil ergänzt werden.
-                      </p>
+              {wizardStep === 1 && (
+                <form onSubmit={handleWizardStep1Submit} className="space-y-4">
+                  <div className="rounded-xl bg-[#0B0E14]/80 border border-slate-800 p-4 space-y-3">
+                    <div className="flex items-start gap-2.5">
+                      <HardDriveDownload className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="text-xs text-slate-300 space-y-1">
+                        <p className="font-semibold text-white">
+                          Schritt 1: Registrierung im lokalen On-Device-Puffer (Offline-fähig)
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Benutzerdaten und lokaler Token werden zunächst sicher auf deinem Gerät (
+                          {nativeShell ? 'Android SharedPreferences + WebView-Speicher' : 'LocalStorage + IndexedDB'}
+                          ) abgelegt — ganz ohne sofortige NAS-Verbindung.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 pt-1">
+                      <div>
+                        <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                          Benutzername
+                        </label>
+                        <div className="relative">
+                          <User className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            required
+                            autoFocus={!nativeShell}
+                            value={username}
+                            onChange={(e) => setUsername(e.target.value)}
+                            placeholder="z. B. wohnzimmer"
+                            autoComplete="username"
+                            className="w-full pl-9 pr-3 py-2.5 bg-[#121722] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                          Anzeigename (optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={displayName}
+                          onChange={(e) => setDisplayName(e.target.value)}
+                          placeholder="z. B. Wohnzimmer TV"
+                          className="w-full px-3.5 py-2.5 bg-[#121722] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                          Passwort (mind. 4 Zeichen)
+                        </label>
+                        <div className="relative">
+                          <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="password"
+                            required
+                            minLength={4}
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="Passwort festlegen"
+                            autoComplete="new-password"
+                            className="w-full pl-9 pr-3 py-2.5 bg-[#121722] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                          />
+                        </div>
+                      </div>
                     </div>
                   </div>
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded bg-slate-800/90 text-slate-200 border border-slate-700/80 whitespace-nowrap">
-                    <span>{showOptionalNasSetup ? 'Ausblenden' : 'Optional konfigurieren'}</span>
-                    {showOptionalNasSetup ? (
-                      <ChevronUp className="w-3.5 h-3.5" />
-                    ) : (
-                      <ChevronDown className="w-3.5 h-3.5" />
-                    )}
-                  </span>
-                </button>
 
-                {showOptionalNasSetup && (
+                  {error && (
+                    <div
+                      role="alert"
+                      className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200"
+                    >
+                      {error}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    className="w-full py-2.5 px-4 bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-sm rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                  >
+                    <span>Lokal registrieren &amp; weiter zu Schritt 2</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </form>
+              )}
+
+              {wizardStep === 2 && (
+                <form onSubmit={handleWizardStep2Next} className="space-y-4">
+                  <div className="rounded-xl bg-[#0B0E14]/80 border border-slate-800 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs sm:text-sm font-semibold text-white">
+                          Schritt 2: NAS-Server-Adresse &amp; Freigabedaten (optional)
+                        </h4>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Dein Konto <code className="font-mono text-amber-300">@{localBuffer?.user.username || username}</code> ist lokal gepuffert. Gib jetzt oder später deine NAS-Verbindung an.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void runNetworkNasScan()}
+                        disabled={networkScanning}
+                        className="px-2.5 py-1.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-[11px] font-medium text-emerald-300 flex items-center gap-1.5"
+                      >
+                        <Radar className={`w-3.5 h-3.5 ${networkScanning ? 'animate-spin' : ''}`} />
+                        <span>{networkScanning ? 'Suche…' : 'NAS im Netz suchen'}</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-[11px] font-medium text-slate-300 block mb-1">
+                          EntenCenter NAS-Server-URL (LAN oder Internet)
+                        </label>
+                        <input
+                          type="text"
+                          value={useCustomHomeNas ? homeNasInput : ''}
+                          onChange={(e) => {
+                            setUseCustomHomeNas(true);
+                            setHomeNasInput(e.target.value);
+                            setError(null);
+                          }}
+                          placeholder="z. B. http://192.168.178.50:3000 oder https://mein-nas.myfritz.net"
+                          className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-medium text-slate-300 block mb-1">
+                          Verbindungsbereich
+                        </label>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setConnectionScope('lan')}
+                            className={`flex-1 py-2 px-2.5 rounded-lg border text-xs font-medium ${
+                              connectionScope === 'lan'
+                                ? 'bg-amber-400/15 border-amber-400/60 text-amber-200'
+                                : 'bg-[#121722] border-slate-800 text-slate-400'
+                            }`}
+                          >
+                            Lokal (LAN / WLAN)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConnectionScope('internet')}
+                            className={`flex-1 py-2 px-2.5 rounded-lg border text-xs font-medium ${
+                              connectionScope === 'internet'
+                                ? 'bg-amber-400/15 border-amber-400/60 text-amber-200'
+                                : 'bg-[#121722] border-slate-800 text-slate-400'
+                            }`}
+                          >
+                            Internet / VPN
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Teil 2: Optionale NAS-Freigabe (IP, Pfad, Protokoll, Credentials) */}
+                  <div className="rounded-xl bg-[#0B0E14]/80 border border-slate-800 p-4 space-y-4">
+                    <button
+                      type="button"
+                      onClick={() => setShowOptionalNasSetup((open) => !open)}
+                      aria-expanded={showOptionalNasSetup}
+                      className="w-full flex flex-wrap items-center justify-between gap-2 text-left"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <KeyRound className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <div className="min-w-0">
+                          <h4 className="text-xs sm:text-sm font-semibold text-white">
+                            Optional: NAS-Speicherpfad &amp; Protokoll-Zugangsdaten (SMB/NFS/WebDAV/FRITZ!Box)
+                          </h4>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            Werden lokal mitgepuffert und nach erfolgreichem Verbindungstest auf dem NAS hinterlegt.
+                          </p>
+                        </div>
+                      </div>
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded bg-slate-800/90 text-slate-200 border border-slate-700/80 whitespace-nowrap">
+                        <span>{showOptionalNasSetup ? 'Ausblenden' : 'Protokoll & Pfad angeben'}</span>
+                        {showOptionalNasSetup ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </span>
+                    </button>
+
+                    {showOptionalNasSetup && (
                   <>
                     <div className="pt-2 border-t border-slate-800/80 space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1898,15 +2327,145 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 </div>
               )}
 
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full py-2.5 px-4 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-semibold text-sm rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
-              >
-                <span>{loading ? 'Speichere auf NAS...' : 'Profil anlegen & anmelden'}</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setWizardStep(1);
+                  }}
+                  className="px-4 py-2.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200"
+                >
+                  Zurück
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleWizardEnterFallbackMode()}
+                  className="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-amber-300"
+                >
+                  Ohne NAS im Fallback-Modus starten
+                </button>
+                <button
+                  type="submit"
+                  className="flex-1 py-2.5 px-4 bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-sm rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                >
+                  <span>Lokal puffern &amp; zum Verbindungstest</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
             </form>
+              )}
+
+              {wizardStep === 3 && localBuffer && (
+                <div className="space-y-4">
+                  <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-xs sm:text-sm font-semibold text-white">
+                        Schritt 3: Verbindungstest nachschieben &amp; aufs NAS übertragen
+                      </h4>
+                      <span className="px-2 py-0.5 rounded bg-amber-400/15 border border-amber-400/40 text-[10px] font-semibold text-amber-300">
+                        On-Device-Puffer aktiv
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <div className="p-2.5 rounded-lg bg-[#121722] border border-slate-800 space-y-0.5">
+                        <span className="text-[10px] text-slate-400">Lokales Profil</span>
+                        <p className="font-mono text-white">
+                          @{localBuffer.user.username} ({localBuffer.user.displayName})
+                        </p>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-[#121722] border border-slate-800 space-y-0.5">
+                        <span className="text-[10px] text-slate-400">Ziel-Server</span>
+                        <p className="font-mono text-amber-300 truncate">
+                          {(useCustomHomeNas ? homeNasInput.trim() : localBuffer.serverUrl) ||
+                            (nativeShell ? 'Noch nicht angegeben' : window.location.origin)}
+                        </p>
+                      </div>
+                    </div>
+
+                    {localBuffer.nasConnection?.host && (
+                      <div className="p-2.5 rounded-lg bg-[#121722] border border-slate-800 text-[11px] text-slate-300 font-mono">
+                        NAS-Freigabe: {localBuffer.nasConnection.protocol.toUpperCase()} ·{' '}
+                        {localBuffer.nasConnection.host}
+                        {localBuffer.nasConnection.port ? `:${localBuffer.nasConnection.port}` : ''}{' '}
+                        {localBuffer.nasConnection.shareOrPath}
+                      </div>
+                    )}
+
+                    <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={wizardAutoCheck}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setWizardAutoCheck(next);
+                          if (localBuffer) {
+                            const updated = { ...localBuffer, autoBackgroundCheck: next };
+                            writeLocalOnboardingBuffer(updated);
+                            setLocalBuffer(updated);
+                          }
+                        }}
+                        className="accent-amber-400 rounded"
+                      />
+                      <span>
+                        Automatischer Background-Check (prüft alle 8 Sek. und löscht den lokalen Puffer nach erfolgreichem Übertrag automatisch)
+                      </span>
+                    </label>
+                  </div>
+
+                  {wizardStatusMsg && (
+                    <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/35 text-xs text-emerald-200 flex items-center gap-2">
+                      <RefreshCw className={`w-3.5 h-3.5 ${wizardSyncing ? 'animate-spin' : ''}`} />
+                      <span>{wizardStatusMsg}</span>
+                    </div>
+                  )}
+
+                  {error && (
+                    <div
+                      role="alert"
+                      className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200"
+                    >
+                      {error}
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setError(null);
+                        setWizardStep(2);
+                      }}
+                      className="px-4 py-2.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200"
+                    >
+                      Adresse anpassen
+                    </button>
+                    <button
+                      type="button"
+                      disabled={wizardSyncing}
+                      onClick={() => void handleWizardTestAndTransfer(false)}
+                      className="flex-1 py-2.5 px-4 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-semibold text-sm rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${wizardSyncing ? 'animate-spin' : ''}`} />
+                      <span>
+                        {wizardSyncing
+                          ? 'Teste & übertrage auf NAS…'
+                          : 'Verbindung testen & aufs NAS übertragen'}
+                      </span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleWizardEnterFallbackMode(localBuffer)}
+                    className="w-full py-2.5 px-4 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-amber-300 transition-colors"
+                  >
+                    App jetzt im lokalen Fallback-Modus starten (Background-Sync bleibt aktiv)
+                  </button>
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>

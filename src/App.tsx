@@ -34,6 +34,14 @@ import {
   ChevronRight,
   Info,
   Tv,
+  Layers,
+  Sparkles,
+  HardDrive,
+  Users,
+  Network,
+  FolderOpen,
+  KeyRound,
+  Database,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -68,14 +76,27 @@ import {
 import { LoginScreen } from './components/LoginScreen';
 import { MediaLibraryView } from './components/MediaLibraryView';
 import type { ManualSeriesInput } from './components/SeriesCalendarView';
+import type { AdminSectionTab } from './components/AdminView';
 import { LiveClockBadge } from './components/LiveClockBadge';
 import {
   getEffectiveNasOrigin,
+  isNativeAndroidShell,
+  normalizeNasBaseUrl,
   resolveNasUrl,
   resolveNasWsUrl,
 } from './lib/nasClient';
+import {
+  clearLocalOnboardingBuffer,
+  hydrateLocalOnboardingBufferFromIndexedDb,
+  isLocalFallbackToken,
+  readLocalOnboardingBuffer,
+  testAndTransferLocalBufferToNas,
+  toNasUserFromBuffer,
+  writeLocalOnboardingBuffer,
+} from './lib/localBufferStore';
 import type {
   EncryptedCloudVaultEnvelope,
+  LocalOnboardingBuffer,
   UserDataStorageConfig,
 } from './types/marcente';
 
@@ -304,13 +325,62 @@ function clearStoredSession(): void {
 }
 
 export default function App() {
-  // Dauerhafte Anmeldung: Sitzung bleibt erhalten, bis man sich manuell abmeldet
-  const [initialSession] = useState<StoredSession | null>(() => readStoredSession());
+  // Dauerhafte Anmeldung: Sitzung oder lokaler Fallback-On-Device-Puffer bleibt erhalten
+  const [initialSession] = useState<StoredSession | null>(() => {
+    const stored = readStoredSession();
+    if (stored) return stored;
+    const localBuf = readLocalOnboardingBuffer();
+    if (localBuf) {
+      return { token: localBuf.localToken, user: toNasUserFromBuffer(localBuf) };
+    }
+    return null;
+  });
   const [token, setToken] = useState<string | null>(initialSession?.token ?? null);
   const [user, setUser] = useState<NasUser | null>(initialSession?.user ?? null);
 
+  const isFallbackMode = isLocalFallbackToken(token);
+  const [fallbackBuffer, setFallbackBuffer] = useState<LocalOnboardingBuffer | null>(() =>
+    readLocalOnboardingBuffer()
+  );
+  const [fallbackServerInput, setFallbackServerInput] = useState<string>(
+    () => readLocalOnboardingBuffer()?.serverUrl ?? ''
+  );
+  const [fallbackAutoCheck, setFallbackAutoCheck] = useState<boolean>(
+    () => readLocalOnboardingBuffer()?.autoBackgroundCheck ?? true
+  );
+  const [fallbackSyncBusy, setFallbackSyncBusy] = useState(false);
+  const [fallbackSyncError, setFallbackSyncError] = useState<string | null>(null);
+  const [fallbackSyncNotice, setFallbackSyncNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (token) return;
+    let manualLogout = false;
+    try {
+      manualLogout = window.sessionStorage.getItem('entencenter_manual_logout') === '1';
+    } catch {
+      manualLogout = false;
+    }
+    if (manualLogout) return;
+    let active = true;
+    void hydrateLocalOnboardingBufferFromIndexedDb().then((recovered) => {
+      if (!active || !recovered) return;
+      const fallbackUser = toNasUserFromBuffer(recovered);
+      setFallbackBuffer(recovered);
+      setFallbackServerInput(recovered.serverUrl);
+      setFallbackAutoCheck(recovered.autoBackgroundCheck);
+      persistStoredSession(recovered.localToken, fallbackUser);
+      setToken(recovered.localToken);
+      setUser(fallbackUser);
+    });
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
   const [section, setSection] = useState<SectionId>('library');
+  const [adminActiveTab, setAdminActiveTab] = useState<AdminSectionTab>('all');
   const [calendarMenuOpen, setCalendarMenuOpen] = useState(false);
+  const [adminMenuOpen, setAdminMenuOpen] = useState(false);
   const [aboutMenuOpen, setAboutMenuOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -318,6 +388,9 @@ export default function App() {
   useEffect(() => {
     if (section === 'calendar' || section === 'filmstarts') {
       setCalendarMenuOpen(true);
+    }
+    if (section === 'admin') {
+      setAdminMenuOpen(true);
     }
     if (section === 'about-update') {
       setAboutMenuOpen(true);
@@ -478,6 +551,10 @@ export default function App() {
 
   const loadAllNasData = useCallback(
     async (activeToken: string) => {
+      if (isLocalFallbackToken(activeToken)) {
+        setLoadingData(false);
+        return;
+      }
       setLoadingData(true);
       void loadFilmStarts(activeToken);
       const headers = { Authorization: `Bearer ${activeToken}` };
@@ -787,7 +864,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!token) {
+    if (!token || isLocalFallbackToken(token)) {
       wsRef.current?.close();
       wsRef.current = null;
       setNasConnStatus('offline');
@@ -1062,7 +1139,7 @@ export default function App() {
   }, [smartHomeState, libraryItems]);
 
   const handleManualStatusCheck = async () => {
-    if (!token) return;
+    if (!token || isLocalFallbackToken(token)) return;
     const activeSocket = wsRef.current;
     if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
       activeSocket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
@@ -1072,7 +1149,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!token) return;
+    if (!token || isLocalFallbackToken(token)) return;
     let cancelled = false;
     fetch('/api/nas/session', {
       headers: { Authorization: `Bearer ${token}` },
@@ -1097,12 +1174,84 @@ export default function App() {
     };
   }, [token]);
 
+  const handleSyncFallbackBufferToNas = useCallback(
+    async (silent = false) => {
+      const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+      if (!current || fallbackSyncBusy) return;
+      if (!silent) {
+        setFallbackSyncError(null);
+      }
+      setFallbackSyncBusy(true);
+      try {
+        const res = await testAndTransferLocalBufferToNas({
+          buffer: current,
+          overrideServerUrl: fallbackServerInput.trim() || current.serverUrl,
+        });
+        if (res.ok && res.token && res.user) {
+          persistStoredSession(res.token, res.user);
+          setToken(res.token);
+          setUser(res.user);
+          setFallbackBuffer(null);
+          setFallbackSyncError(null);
+          setFallbackSyncNotice(
+            'NAS-Verbindung erfolgreich! Lokale Daten wurden übertragen und der Initial-Puffer automatisch gelöscht.'
+          );
+          return;
+        }
+        const refreshed = readLocalOnboardingBuffer();
+        if (refreshed) {
+          setFallbackBuffer(refreshed);
+        }
+        if (!silent) {
+          setFallbackSyncError(res.error || 'NAS-Server noch nicht erreichbar.');
+        }
+      } finally {
+        setFallbackSyncBusy(false);
+      }
+    },
+    [fallbackBuffer, fallbackServerInput, fallbackSyncBusy]
+  );
+
+  // Automatisierter Background-Check im lokalen Fallback-Modus
+  useEffect(() => {
+    if (!isFallbackMode || !fallbackAutoCheck || !fallbackBuffer) return;
+    const effectiveTarget = (fallbackServerInput.trim() || fallbackBuffer.serverUrl).trim();
+    if (isNativeAndroidShell() && !effectiveTarget) {
+      return;
+    }
+    const timerId = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden' && !fallbackSyncBusy) {
+        void handleSyncFallbackBufferToNas(true);
+      }
+    }, 10000);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [
+    fallbackAutoCheck,
+    fallbackBuffer,
+    fallbackServerInput,
+    fallbackSyncBusy,
+    handleSyncFallbackBufferToNas,
+    isFallbackMode,
+  ]);
+
   const handleAuthenticated = (newToken: string, loggedInUser: NasUser) => {
     autoScannedSessionRef.current = false;
     try {
       window.sessionStorage.removeItem('entencenter_manual_logout');
     } catch {
       // Speicherfehler ignorieren
+    }
+    if (isLocalFallbackToken(newToken)) {
+      const currentBuf = readLocalOnboardingBuffer();
+      setFallbackBuffer(currentBuf);
+      setFallbackServerInput(currentBuf?.serverUrl ?? '');
+      setFallbackAutoCheck(currentBuf?.autoBackgroundCheck ?? true);
+      setFallbackSyncError(null);
+    } else {
+      setFallbackBuffer(null);
+      setFallbackSyncError(null);
     }
     persistStoredSession(newToken, loggedInUser);
     setToken(newToken);
@@ -1738,10 +1887,11 @@ export default function App() {
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
+    adminTab?: AdminSectionTab;
   };
 
   type NavGroupItem = {
-    id: 'calendar-group' | 'about-group';
+    id: 'calendar-group' | 'admin-group' | 'about-group';
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     children: NavLeafItem[];
@@ -1770,7 +1920,64 @@ export default function App() {
     { id: 'vision', label: 'Bild-Scanner', icon: ScanSearch },
     { id: 'profile', label: 'Profil', icon: UserCog },
     ...(user.role === 'admin'
-      ? [{ id: 'admin' as const, label: 'Admin', icon: ShieldCheck }]
+      ? [
+          {
+            id: 'admin-group' as const,
+            label: 'Admin',
+            icon: ShieldCheck,
+            children: [
+              { id: 'admin' as const, adminTab: 'all' as const, label: 'Alle Bereiche', icon: Layers },
+              {
+                id: 'admin' as const,
+                adminTab: 'notifications' as const,
+                label: 'Benachrichtigungen',
+                icon: Bell,
+              },
+              {
+                id: 'admin' as const,
+                adminTab: 'assistant' as const,
+                label: 'Enten-Assistent',
+                icon: Sparkles,
+              },
+              {
+                id: 'admin' as const,
+                adminTab: 'content' as const,
+                label: 'NAS-Inhalte & Upload',
+                icon: HardDrive,
+              },
+              {
+                id: 'admin' as const,
+                adminTab: 'profiles' as const,
+                label: 'Profile & FSK',
+                icon: Users,
+              },
+              {
+                id: 'admin' as const,
+                adminTab: 'network' as const,
+                label: 'Netzwerk-Konfig',
+                icon: Network,
+              },
+              {
+                id: 'admin' as const,
+                adminTab: 'paths' as const,
+                label: 'Pfad-Einstellungen',
+                icon: FolderOpen,
+              },
+              {
+                id: 'admin' as const,
+                adminTab: 'auth' as const,
+                label: 'Anmeldewege',
+                icon: KeyRound,
+              },
+              {
+                id: 'admin' as const,
+                adminTab: 'storage' as const,
+                label: 'Nutzerdaten & Cloud',
+                icon: Database,
+              },
+            ],
+          },
+        ]
       : []),
     {
       id: 'about-group',
@@ -1785,10 +1992,17 @@ export default function App() {
       const Icon = item.icon;
       if ('children' in item) {
         const hasActiveChild = item.children.some((child) => child.id === section);
-        const isOpen = item.id === 'about-group' ? aboutMenuOpen : calendarMenuOpen;
+        const isOpen =
+          item.id === 'about-group'
+            ? aboutMenuOpen
+            : item.id === 'admin-group'
+              ? adminMenuOpen
+              : calendarMenuOpen;
         const toggleOpen = () => {
           if (item.id === 'about-group') {
             setAboutMenuOpen((prev) => !prev);
+          } else if (item.id === 'admin-group') {
+            setAdminMenuOpen((prev) => !prev);
           } else {
             setCalendarMenuOpen((prev) => !prev);
           }
@@ -1822,12 +2036,19 @@ export default function App() {
               <div className="pl-3 ml-3.5 border-l border-slate-800/90 space-y-1">
                 {item.children.map((child) => {
                   const ChildIcon = child.icon;
-                  const childActive = section === child.id;
+                  const childActive =
+                    section === child.id &&
+                    (child.adminTab === undefined || adminActiveTab === child.adminTab);
                   return (
                     <button
-                      key={child.id}
+                      key={`${child.id}-${child.adminTab ?? child.label}`}
                       type="button"
-                      onClick={() => navigateToSection(child.id, isMobile)}
+                      onClick={() => {
+                        if (child.adminTab !== undefined) {
+                          setAdminActiveTab(child.adminTab);
+                        }
+                        navigateToSection(child.id, isMobile);
+                      }}
                       className={`w-full px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-colors whitespace-nowrap ${
                         childActive
                           ? 'bg-amber-400 text-slate-950 font-semibold'
@@ -2380,7 +2601,121 @@ export default function App() {
         )}
 
         {/* Aktiver Inhaltsbereich */}
-        <main className="flex-1 px-4 sm:px-8 py-8 max-w-7xl w-full mx-auto">
+        <main className="flex-1 px-4 sm:px-8 py-8 max-w-7xl w-full mx-auto space-y-6">
+          {fallbackSyncNotice && (
+            <div
+              role="status"
+              className="rounded-xl bg-emerald-500/10 border border-emerald-500/40 px-4 py-3 text-xs text-emerald-200 flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{fallbackSyncNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFallbackSyncNotice(null)}
+                className="text-emerald-300 hover:text-white text-[11px] font-medium shrink-0"
+              >
+                Schließen
+              </button>
+            </div>
+          )}
+
+          {isFallbackMode && (
+            <section
+              aria-label="Lokaler Fallback-Modus und nachträglicher NAS-Verbindungstest"
+              className="rounded-2xl bg-[#121722] border border-amber-400/45 p-4 sm:p-5 space-y-3"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+                    <h2 className="font-display text-sm sm:text-base font-semibold text-white">
+                      Lokaler Fallback-Modus aktiv (On-Device-Puffer)
+                    </h2>
+                  </div>
+                  <p className="text-xs text-slate-300">
+                    Du arbeitest im lokalen Eingabemodus ohne aktive NAS-Verbindung. Teste hier
+                    deine NAS-Adresse — sobald das NAS erreichbar ist, werden dein Konto und deine
+                    gepufferten Daten übertragen und der lokale Puffer automatisch gelöscht.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void clearLocalOnboardingBuffer().then(() => {
+                      setFallbackBuffer(null);
+                      handleManualLogout();
+                    });
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 shrink-0"
+                >
+                  Puffer verwerfen &amp; zurück
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="text"
+                  value={fallbackServerInput}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setFallbackServerInput(nextVal);
+                    setFallbackSyncError(null);
+                    if (fallbackBuffer) {
+                      const updated = {
+                        ...fallbackBuffer,
+                        serverUrl: nextVal.trim() ? normalizeNasBaseUrl(nextVal) || nextVal.trim() : '',
+                      };
+                      writeLocalOnboardingBuffer(updated);
+                      setFallbackBuffer(updated);
+                    }
+                  }}
+                  placeholder="NAS-Adresse eingeben (z. B. http://192.168.178.50:3000 oder https://mein-nas.myfritz.net)"
+                  aria-label="NAS-Server-Adresse für Verbindungstest"
+                  className="flex-1 px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs sm:text-sm font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-amber-400"
+                />
+                <button
+                  type="button"
+                  disabled={fallbackSyncBusy}
+                  onClick={() => void handleSyncFallbackBufferToNas(false)}
+                  className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${fallbackSyncBusy ? 'animate-spin' : ''}`} />
+                  <span>
+                    {fallbackSyncBusy
+                      ? 'Teste & übertrage…'
+                      : 'Verbindung testen & aufs NAS übertragen'}
+                  </span>
+                </button>
+              </div>
+
+              <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer w-fit">
+                <input
+                  type="checkbox"
+                  checked={fallbackAutoCheck}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setFallbackAutoCheck(next);
+                    if (fallbackBuffer) {
+                      const updated = { ...fallbackBuffer, autoBackgroundCheck: next };
+                      writeLocalOnboardingBuffer(updated);
+                      setFallbackBuffer(updated);
+                    }
+                  }}
+                  className="accent-amber-400 rounded"
+                />
+                <span>Automatischer Background-Check alle 10 Sek. aktiv</span>
+              </label>
+
+              {fallbackSyncError && (
+                <p className="text-xs text-rose-200 bg-rose-950/50 border border-rose-800/70 rounded-lg px-3 py-2">
+                  {fallbackSyncError}
+                </p>
+              )}
+            </section>
+          )}
+
           {section === 'library' && (
             <MediaLibraryView
               items={libraryItems}
@@ -2538,6 +2873,8 @@ export default function App() {
                 user={user}
                 token={token}
                 assistantAvatarUrl={assistantAvatarUrl}
+                activeTab={adminActiveTab}
+                onActiveTabChange={setAdminActiveTab}
                 onAssistantAvatarUpdated={(nextAvatarUrl) => {
                   setAssistantAvatarUrl(nextAvatarUrl);
                 }}

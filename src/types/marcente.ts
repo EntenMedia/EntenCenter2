@@ -731,12 +731,96 @@ export interface FritzUpnpProbeResult {
   reason: string;
 }
 
+export type NetworkProfileMode = 'lan' | 'remote';
+
+export type RemoteNasTransportType = 'wan_dyndns' | 'vpn' | 'reverse_proxy';
+
+export interface AdminNetworkConfig {
+  activeMode: NetworkProfileMode;
+  lanAddress: string;
+  remoteAddress: string;
+  remoteTransport: RemoteNasTransportType;
+  autoFallbackToRemote: boolean;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface AdminNetworkConfigResponse {
+  config: AdminNetworkConfig;
+  detectedLanUrls: string[];
+  localSubnets: string[];
+  clientIp: string;
+}
+
+export interface AdminNetworkConfigTestResult {
+  ok: boolean;
+  mode: NetworkProfileMode;
+  targetUrl: string;
+  resolvedIp?: string;
+  scope?: 'lan' | 'remote';
+  latencyMs?: number;
+  httpStatus?: number;
+  bootstrapOk?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface AdminNasPathSettings {
+  vaultBasePath: string;
+  vaultFileName: string;
+  uploadsSubdir: string;
+  hostStorageOverrideDir: string;
+  mediaFolders: Record<MediaKind, string>;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface AdminNasPathSettingsResponse {
+  settings: AdminNasPathSettings;
+  effectiveServerDataDir: string;
+  effectiveUploadsDir: string;
+  resolvedVaultFilePath: string;
+  writable: boolean;
+}
+
+export interface LocalOnboardingBuffer {
+  version: 1;
+  mode: 'local_fallback' | 'pending_nas_sync';
+  localToken: string;
+  user: {
+    id: string;
+    username: string;
+    displayName: string;
+    password: string;
+    role: 'admin';
+    fskLimit: FskLevel;
+    avatarColor: string;
+    createdAt: string;
+  };
+  serverUrl: string;
+  connectionScope: 'lan' | 'internet';
+  nasConnection: NasRegistrationConnectionPayload | null;
+  autoBackgroundCheck: boolean;
+  lastTestError?: string | null;
+  lastTestedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AuthBootstrapResponse {
   hasUsers: boolean;
   hasAdmin: boolean;
   isFirstUserRegistration: boolean;
   allowedNasProtocols: NasProtocolId[];
   fritzUpnpEnabled?: boolean;
+  networkConfig?: {
+    activeMode: NetworkProfileMode;
+    activeAddress: string;
+    lanAddress: string;
+    remoteAddress: string;
+    remoteTransport: RemoteNasTransportType;
+    autoFallbackToRemote: boolean;
+  };
   fritzDiscovery?: {
     enabled: boolean;
     autoTokenlessLogin: boolean;

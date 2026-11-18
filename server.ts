@@ -1879,6 +1879,8 @@ function ensureNasSeedData(): void {
         allowedNasProtocols: [...ALL_NAS_PROTOCOLS],
         fritzUpnpMigrationApplied: true,
         userDataStorage: getDefaultUserDataStorageConfig(),
+        networkConfig: getDefaultAdminNetworkConfig(),
+        nasPathSettings: getDefaultNasPathSettings(),
       },
       { allowEmptyOverwrite: true, skipBackup: true }
     );
@@ -1919,6 +1921,14 @@ function ensureNasSeedData(): void {
       }
       if (!existingSettings.fritzDiscovery) {
         existingSettings.fritzDiscovery = getDefaultFritzDiscoveryConfig();
+        settingsChanged = true;
+      }
+      if (!existingSettings.networkConfig) {
+        existingSettings.networkConfig = getDefaultAdminNetworkConfig();
+        settingsChanged = true;
+      }
+      if (!existingSettings.nasPathSettings) {
+        existingSettings.nasPathSettings = getDefaultNasPathSettings();
         settingsChanged = true;
       }
       if (settingsChanged) {
@@ -2058,9 +2068,18 @@ function resolveSafeUploadPath(storedFileName?: string | null): string | null {
   if (!storedFileName) return null;
   const cleanName = path.basename(storedFileName);
   if (!cleanName || cleanName === '.' || cleanName === '..') return null;
-  const fullPath = path.resolve(NAS_UPLOADS_DIR, cleanName);
-  if (!fullPath.startsWith(NAS_UPLOADS_DIR + path.sep)) return null;
-  return fullPath;
+
+  const uploadsDir = resolveEffectiveUploadsDir();
+  const customCandidate = path.resolve(uploadsDir, cleanName);
+  if (customCandidate.startsWith(uploadsDir + path.sep) && fs.existsSync(customCandidate)) {
+    return customCandidate;
+  }
+
+  const defaultCandidate = path.resolve(NAS_UPLOADS_DIR, cleanName);
+  if (defaultCandidate.startsWith(NAS_UPLOADS_DIR + path.sep)) {
+    return defaultCandidate;
+  }
+  return null;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -2674,6 +2693,11 @@ app.get('/api/nas/auth/bootstrap', (req: Request, res: Response) => {
     lastScanTimestamp: null,
   });
   const discoveryConfig = normalizeFritzDiscoveryConfig(settings.fritzDiscovery);
+  const adminNetworkConfig = normalizeAdminNetworkConfig(settings.networkConfig);
+  const activeAddress =
+    adminNetworkConfig.activeMode === 'remote'
+      ? adminNetworkConfig.remoteAddress || adminNetworkConfig.lanAddress
+      : adminNetworkConfig.lanAddress || adminNetworkConfig.remoteAddress;
   const subnets = getNasNetworkSubnets();
   const clientIp = extractNormalizedClientIp(req);
   const clientInSameSubnet = isIpInNasSubnet(
@@ -2693,6 +2717,14 @@ app.get('/api/nas/auth/bootstrap', (req: Request, res: Response) => {
     isFirstUserRegistration,
     allowedNasProtocols,
     fritzUpnpEnabled: allowedNasProtocols.includes('fritz_upnp'),
+    networkConfig: {
+      activeMode: adminNetworkConfig.activeMode,
+      activeAddress,
+      lanAddress: adminNetworkConfig.lanAddress,
+      remoteAddress: adminNetworkConfig.remoteAddress,
+      remoteTransport: adminNetworkConfig.remoteTransport,
+      autoFallbackToRemote: adminNetworkConfig.autoFallbackToRemote,
+    },
     fritzDiscovery: {
       enabled: discoveryConfig.enabled,
       autoTokenlessLogin: discoveryConfig.autoTokenlessLogin,
@@ -4210,21 +4242,16 @@ app.post(['/api/nas/upload', '/api/nas/library/upload'], requireNasAuth, (req: A
   const rawEpisodes = Number(decodeHeaderParam(req.headers['x-nas-episodes']));
   const deferNotify = decodeHeaderParam(req.headers['x-nas-defer-notify']) === '1';
 
-  const folderByKind: Record<MediaKind, string> = {
-    movie: '/mnt/nas/Filme',
-    series: '/mnt/nas/Serien',
-    image: '/mnt/nas/Bilder',
-    music: '/mnt/nas/Musik',
-    video: '/mnt/nas/Videos',
-    other: '/mnt/nas/Dokumente',
-  };
+  const pathSettings = readCurrentNasPathSettings();
+  const folderByKind: Record<MediaKind, string> = pathSettings.mediaFolders;
   const customFolder = decodeHeaderParam(req.headers['x-nas-folder']).trim().replace(/\/+$/, '');
   const targetFolder = customFolder || folderByKind[kind];
 
-  fs.mkdirSync(NAS_UPLOADS_DIR, { recursive: true });
+  const effectiveUploadsDir = resolveEffectiveUploadsDir(pathSettings);
+  fs.mkdirSync(effectiveUploadsDir, { recursive: true });
   const uniquePrefix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const storedFileName = `${uniquePrefix}-${safeOriginalName}`;
-  const targetDiskPath = path.join(NAS_UPLOADS_DIR, storedFileName);
+  const targetDiskPath = path.join(effectiveUploadsDir, storedFileName);
 
   let receivedBytes = 0;
   let aborted = false;
@@ -4399,9 +4426,10 @@ app.post('/api/nas/library/items/:id/cover', requireNasAuth, (req: AuthedRequest
     return;
   }
 
-  fs.mkdirSync(NAS_UPLOADS_DIR, { recursive: true });
+  const effectiveUploadsDir = resolveEffectiveUploadsDir();
+  fs.mkdirSync(effectiveUploadsDir, { recursive: true });
   const storedCoverName = `cover-${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${safeName}`;
-  const targetCoverPath = path.join(NAS_UPLOADS_DIR, storedCoverName);
+  const targetCoverPath = path.join(effectiveUploadsDir, storedCoverName);
 
   const chunks: Buffer[] = [];
   let totalBytes = 0;
@@ -7383,6 +7411,29 @@ interface StoredFritzDiscoveryConfig {
   updatedBy: string | null;
 }
 
+type NetworkProfileMode = 'lan' | 'remote';
+type RemoteNasTransportType = 'wan_dyndns' | 'vpn' | 'reverse_proxy';
+
+interface StoredAdminNetworkConfig {
+  activeMode: NetworkProfileMode;
+  lanAddress: string;
+  remoteAddress: string;
+  remoteTransport: RemoteNasTransportType;
+  autoFallbackToRemote: boolean;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+interface StoredNasPathSettings {
+  vaultBasePath: string;
+  vaultFileName: string;
+  uploadsSubdir: string;
+  hostStorageOverrideDir: string;
+  mediaFolders: Record<MediaKind, string>;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
 interface NasSyncSettings {
   syncMode: 'manual' | 'every_start' | 'daily_first';
   lastScanTimestamp: string | null;
@@ -7393,6 +7444,249 @@ interface NasSyncSettings {
   userDataStorage?: StoredUserDataStorageConfig;
   assistantAvatarUrl?: string | null;
   appUpdate?: StoredAppUpdateConfig;
+  networkConfig?: StoredAdminNetworkConfig;
+  nasPathSettings?: StoredNasPathSettings;
+}
+
+function getDefaultNasPathSettings(): StoredNasPathSettings {
+  return {
+    vaultBasePath: '/mnt/nas/.entencenter',
+    vaultFileName: 'entencenter-vault.json',
+    uploadsSubdir: 'uploads',
+    hostStorageOverrideDir: '',
+    mediaFolders: {
+      movie: '/mnt/nas/Filme',
+      series: '/mnt/nas/Serien',
+      image: '/mnt/nas/Bilder',
+      music: '/mnt/nas/Musik',
+      video: '/mnt/nas/Videos',
+      other: '/mnt/nas/Dokumente',
+    },
+    updatedAt: null,
+    updatedBy: null,
+  };
+}
+
+function sanitizeNasPathSegment(raw: string | undefined, fallback: string): string {
+  const clean = (raw ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return clean || fallback;
+}
+
+function sanitizeSafeSubdir(raw: string | undefined, fallback = 'uploads'): string {
+  const clean = (raw ?? '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .join('/');
+  return clean || fallback;
+}
+
+function sanitizeVaultFileName(raw: string | undefined, fallback = 'entencenter-vault.json'): string {
+  const base = path.basename((raw ?? '').trim()).replace(/[^\w.\-]/g, '_');
+  if (!base || base === '.' || base === '..') return fallback;
+  return base.endsWith('.json') ? base : `${base}.json`;
+}
+
+function normalizeNasPathSettings(
+  raw?: Partial<StoredNasPathSettings> | null
+): StoredNasPathSettings {
+  const defaults = getDefaultNasPathSettings();
+  const rawOverride = (raw?.hostStorageOverrideDir ?? '').trim();
+  return {
+    vaultBasePath: sanitizeNasPathSegment(raw?.vaultBasePath, defaults.vaultBasePath),
+    vaultFileName: sanitizeVaultFileName(raw?.vaultFileName, defaults.vaultFileName),
+    uploadsSubdir: sanitizeSafeSubdir(raw?.uploadsSubdir, defaults.uploadsSubdir),
+    hostStorageOverrideDir: rawOverride ? path.resolve(rawOverride) : '',
+    mediaFolders: {
+      movie: sanitizeNasPathSegment(raw?.mediaFolders?.movie, defaults.mediaFolders.movie),
+      series: sanitizeNasPathSegment(raw?.mediaFolders?.series, defaults.mediaFolders.series),
+      image: sanitizeNasPathSegment(raw?.mediaFolders?.image, defaults.mediaFolders.image),
+      music: sanitizeNasPathSegment(raw?.mediaFolders?.music, defaults.mediaFolders.music),
+      video: sanitizeNasPathSegment(raw?.mediaFolders?.video, defaults.mediaFolders.video),
+      other: sanitizeNasPathSegment(raw?.mediaFolders?.other, defaults.mediaFolders.other),
+    },
+    updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
+    updatedBy: typeof raw?.updatedBy === 'string' ? raw.updatedBy : null,
+  };
+}
+
+function readCurrentNasPathSettings(): StoredNasPathSettings {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  return normalizeNasPathSettings(settings.nasPathSettings);
+}
+
+function resolveEffectiveDataDir(pathSettings?: StoredNasPathSettings): string {
+  const cfg = pathSettings ?? readCurrentNasPathSettings();
+  if (cfg.hostStorageOverrideDir) {
+    try {
+      if (fs.existsSync(cfg.hostStorageOverrideDir)) {
+        return cfg.hostStorageOverrideDir;
+      }
+    } catch {
+      // Rückfall auf Standard-NAS-Verzeichnis
+    }
+  }
+  return NAS_DATA_DIR;
+}
+
+function resolveEffectiveUploadsDir(pathSettings?: StoredNasPathSettings): string {
+  const cfg = pathSettings ?? readCurrentNasPathSettings();
+  const baseDir = resolveEffectiveDataDir(cfg);
+  const resolved = path.resolve(baseDir, cfg.uploadsSubdir || 'uploads');
+  if (resolved.startsWith(baseDir + path.sep) || resolved === baseDir) {
+    return resolved;
+  }
+  return NAS_UPLOADS_DIR;
+}
+
+function syncVaultManifestSnapshot(pathSettings: StoredNasPathSettings): string {
+  const targetDir = resolveEffectiveDataDir(pathSettings);
+  fs.mkdirSync(targetDir, { recursive: true });
+  const targetFile = path.join(targetDir, pathSettings.vaultFileName);
+  const envelope = buildEncryptedUserDataVault(false);
+  const tmpFile = path.join(targetDir, `.tmp-${pathSettings.vaultFileName}-${Date.now()}`);
+  const payload = JSON.stringify(
+    {
+      vaultBasePath: pathSettings.vaultBasePath,
+      vaultFileName: pathSettings.vaultFileName,
+      uploadsDir: resolveEffectiveUploadsDir(pathSettings),
+      mediaFolders: pathSettings.mediaFolders,
+      syncedAt: new Date().toISOString(),
+      vaultSummary: envelope.summary,
+      vaultSha256: envelope.payloadSha256,
+    },
+    null,
+    2
+  );
+  fs.writeFileSync(tmpFile, payload, 'utf8');
+  fs.renameSync(tmpFile, targetFile);
+  return targetFile;
+}
+
+function getDefaultAdminNetworkConfig(): StoredAdminNetworkConfig {
+  return {
+    activeMode: 'lan',
+    lanAddress: '',
+    remoteAddress: '',
+    remoteTransport: 'wan_dyndns',
+    autoFallbackToRemote: true,
+    updatedAt: null,
+    updatedBy: null,
+  };
+}
+
+function normalizeAdminNetworkAddress(
+  rawInput: string,
+  mode: NetworkProfileMode,
+  remoteTransport: RemoteNasTransportType = 'wan_dyndns'
+): { normalized: string; error?: string } {
+  const cleaned = rawInput.trim().replace(/\s*:\s*/g, ':').replace(/\/+$/, '');
+  if (!cleaned) {
+    return { normalized: '' };
+  }
+  if (/^https?:\/\/ais-(dev|pre)-[a-z0-9-]+\.[^/]+\.run\.app\b/i.test(cleaned)) {
+    return {
+      normalized: '',
+      error: 'Temporäre Cloud-Vorschau-URLs (*.run.app) sind keine gültigen NAS-Adressen.',
+    };
+  }
+
+  let withScheme = cleaned;
+  if (!/^https?:\/\//i.test(cleaned)) {
+    const hostPortPart = cleaned.split('/')[0];
+    const portMatch = /:(\d{1,5})$/.exec(hostPortPart);
+    const explicitPort = portMatch?.[1];
+    const isExplicitHttpsPort =
+      explicitPort === '443' ||
+      explicitPort === '8443' ||
+      explicitPort === '5001' ||
+      explicitPort === '5006';
+    const isIpOrLan =
+      /^\d{1,3}(\.\d{1,3}){3}/.test(hostPortPart) ||
+      /\.(local|box|fritz\.nas|lan|home)$/i.test(hostPortPart.split(':')[0]);
+
+    if (isExplicitHttpsPort) {
+      withScheme = `https://${cleaned}`;
+    } else if (mode === 'lan') {
+      withScheme = `http://${cleaned}`;
+    } else if (remoteTransport === 'vpn' && isIpOrLan) {
+      withScheme = `http://${cleaned}`;
+    } else if (explicitPort === '3000' || explicitPort === '80') {
+      withScheme = isIpOrLan ? `http://${cleaned}` : `https://${cleaned}`;
+    } else {
+      withScheme = `https://${cleaned}`;
+    }
+  }
+
+  try {
+    const parsed = new URL(withScheme);
+    if (!parsed.hostname || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      return { normalized: '', error: `Ungültige URL "${rawInput}".` };
+    }
+    const cleanPath = parsed.pathname
+      .replace(/\/+(api\/.*|login|register|index\.html)?$/i, '')
+      .replace(/\/+$/, '');
+    return { normalized: `${parsed.origin}${cleanPath}` };
+  } catch {
+    return { normalized: '', error: `Ungültiges Adressformat "${rawInput}".` };
+  }
+}
+
+function normalizeAdminNetworkConfig(
+  raw?: Partial<StoredAdminNetworkConfig> | null
+): StoredAdminNetworkConfig {
+  const defaults = getDefaultAdminNetworkConfig();
+  const remoteTransport: RemoteNasTransportType =
+    raw?.remoteTransport === 'vpn' || raw?.remoteTransport === 'reverse_proxy'
+      ? raw.remoteTransport
+      : 'wan_dyndns';
+  const activeMode: NetworkProfileMode = raw?.activeMode === 'remote' ? 'remote' : 'lan';
+  const lanNormalized =
+    typeof raw?.lanAddress === 'string'
+      ? normalizeAdminNetworkAddress(raw.lanAddress, 'lan').normalized
+      : '';
+  const remoteNormalized =
+    typeof raw?.remoteAddress === 'string'
+      ? normalizeAdminNetworkAddress(raw.remoteAddress, 'remote', remoteTransport).normalized
+      : '';
+  return {
+    activeMode,
+    lanAddress: lanNormalized,
+    remoteAddress: remoteNormalized,
+    remoteTransport,
+    autoFallbackToRemote:
+      typeof raw?.autoFallbackToRemote === 'boolean'
+        ? raw.autoFallbackToRemote
+        : defaults.autoFallbackToRemote,
+    updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
+    updatedBy: typeof raw?.updatedBy === 'string' ? raw.updatedBy : null,
+  };
+}
+
+function getDetectedLanServerUrls(): string[] {
+  const urls = new Set<string>();
+  const ifaces = os.networkInterfaces();
+  for (const entries of Object.values(ifaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (entry.family !== 'IPv4' || entry.internal) continue;
+      const ip = entry.address;
+      const parts = ip.split('.').map(Number);
+      const isRfc1918 =
+        parts[0] === 10 ||
+        (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+        (parts[0] === 192 && parts[1] === 168);
+      if (isRfc1918) {
+        urls.add(`http://${ip}:${PORT}`);
+      }
+    }
+  }
+  return Array.from(urls);
 }
 
 interface NasSubnetInfo {
@@ -8251,9 +8545,10 @@ function buildNasStatusPayload() {
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
   const smartHome = readSmartHomeStore();
   const assistantAvatar = resolveAssistantAvatar(settings);
+  const pathSettings = normalizeNasPathSettings(settings.nasPathSettings);
   return {
     status: fs.existsSync(NAS_DATA_DIR) ? ('online' as const) : ('degraded' as const),
-    mountPath: '/mnt/nas/.entencenter',
+    mountPath: pathSettings.vaultBasePath,
     catalogCount: catalog.length,
     syncMode: settings.syncMode,
     lastScanTimestamp: settings.lastScanTimestamp,
@@ -8507,6 +8802,8 @@ function buildNasStorageStats() {
     usedBytes = 0;
   }
 
+  const pathSettings = readCurrentNasPathSettings();
+  const effectiveUploadsDir = resolveEffectiveUploadsDir(pathSettings);
   let vaultBytes = 0;
   try {
     for (const entry of fs.readdirSync(NAS_DATA_DIR)) {
@@ -8521,17 +8818,20 @@ function buildNasStorageStats() {
         // Flüchtige Datei überspringen
       }
     }
-    if (fs.existsSync(NAS_UPLOADS_DIR)) {
-      for (const entry of fs.readdirSync(NAS_UPLOADS_DIR)) {
-        if (entry.startsWith('.tmp-')) continue;
-        try {
-          const full = path.join(NAS_UPLOADS_DIR, entry);
-          const st = fs.statSync(full);
-          if (st.isFile()) {
-            vaultBytes += st.size;
+    const uploadDirs = Array.from(new Set([NAS_UPLOADS_DIR, effectiveUploadsDir]));
+    for (const dirPath of uploadDirs) {
+      if (fs.existsSync(dirPath)) {
+        for (const entry of fs.readdirSync(dirPath)) {
+          if (entry.startsWith('.tmp-')) continue;
+          try {
+            const full = path.join(dirPath, entry);
+            const st = fs.statSync(full);
+            if (st.isFile()) {
+              vaultBytes += st.size;
+            }
+          } catch {
+            // Flüchtige Datei überspringen
           }
-        } catch {
-          // Flüchtige Datei überspringen
         }
       }
     }
@@ -8567,7 +8867,7 @@ function buildNasStorageStats() {
   const freePercent = totalBytes > 0 ? Number((100 - usedPercent).toFixed(1)) : 0;
 
   return {
-    mountPath: '/mnt/nas/.entencenter',
+    mountPath: pathSettings.vaultBasePath,
     totalBytes,
     usedBytes,
     freeBytes,
@@ -8889,6 +9189,411 @@ app.post('/api/nas/admin/fritz-discovery/scan', requireNasAuth, async (req: Auth
   res.json({
     config: normalizeFritzDiscoveryConfig(latestSettings.fritzDiscovery),
     probe,
+  });
+});
+
+// Admin Only: Dedizierte Netzwerk-Konfiguration (Lokal LAN vs. Remote-NAS WAN/VPN)
+app.get('/api/nas/admin/network-config', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const config = normalizeAdminNetworkConfig(settings.networkConfig);
+  const subnets = getNasNetworkSubnets();
+  res.json({
+    config,
+    detectedLanUrls: getDetectedLanServerUrls(),
+    localSubnets: subnets.map((s) => s.cidr),
+    clientIp: extractNormalizedClientIp(req),
+  });
+});
+
+app.put('/api/nas/admin/network-config', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const body = (req.body ?? {}) as {
+    activeMode?: NetworkProfileMode;
+    lanAddress?: string;
+    remoteAddress?: string;
+    remoteTransport?: RemoteNasTransportType;
+    autoFallbackToRemote?: boolean;
+  };
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const existing = normalizeAdminNetworkConfig(settings.networkConfig);
+
+  const nextRemoteTransport: RemoteNasTransportType =
+    body.remoteTransport === 'wan_dyndns' ||
+    body.remoteTransport === 'vpn' ||
+    body.remoteTransport === 'reverse_proxy'
+      ? body.remoteTransport
+      : existing.remoteTransport;
+
+  const lanResult =
+    typeof body.lanAddress === 'string'
+      ? normalizeAdminNetworkAddress(body.lanAddress, 'lan')
+      : { normalized: existing.lanAddress };
+  if (lanResult.error) {
+    res.status(400).json({ error: `Lokale LAN-Adresse ungültig: ${lanResult.error}` });
+    return;
+  }
+
+  const remoteResult =
+    typeof body.remoteAddress === 'string'
+      ? normalizeAdminNetworkAddress(body.remoteAddress, 'remote', nextRemoteTransport)
+      : { normalized: existing.remoteAddress };
+  if (remoteResult.error) {
+    res.status(400).json({ error: `Remote-NAS-Adresse ungültig: ${remoteResult.error}` });
+    return;
+  }
+
+  const nextActiveMode: NetworkProfileMode =
+    body.activeMode === 'remote' || body.activeMode === 'lan'
+      ? body.activeMode
+      : existing.activeMode;
+
+  if (nextActiveMode === 'remote' && !remoteResult.normalized) {
+    res.status(400).json({
+      error: 'Bitte hinterlege eine gültige Remote-NAS-Adresse (WAN/VPN), bevor du auf das Remote-Profil wechselst.',
+    });
+    return;
+  }
+  if (nextActiveMode === 'lan' && existing.activeMode === 'remote' && !lanResult.normalized) {
+    res.status(400).json({
+      error: 'Bitte hinterlege eine lokale LAN-Adresse (z. B. http://192.168.x.x:3000), um in den LAN-Modus zu wechseln.',
+    });
+    return;
+  }
+
+  const nextConfig: StoredAdminNetworkConfig = {
+    activeMode: nextActiveMode,
+    lanAddress: lanResult.normalized,
+    remoteAddress: remoteResult.normalized,
+    remoteTransport: nextRemoteTransport,
+    autoFallbackToRemote:
+      typeof body.autoFallbackToRemote === 'boolean'
+        ? body.autoFallbackToRemote
+        : existing.autoFallbackToRemote,
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.username,
+  };
+
+  settings.networkConfig = nextConfig;
+  writeJsonAtomic('settings.json', settings);
+  appendWal('ADMIN_NETWORK_CONFIG_UPDATED', actor.username, {
+    activeMode: nextConfig.activeMode,
+    hasLanAddress: Boolean(nextConfig.lanAddress),
+    hasRemoteAddress: Boolean(nextConfig.remoteAddress),
+    remoteTransport: nextConfig.remoteTransport,
+    autoFallbackToRemote: nextConfig.autoFallbackToRemote,
+  });
+
+  const subnets = getNasNetworkSubnets();
+  res.json({
+    config: nextConfig,
+    detectedLanUrls: getDetectedLanServerUrls(),
+    localSubnets: subnets.map((s) => s.cidr),
+    clientIp: extractNormalizedClientIp(req),
+  });
+});
+
+app.post('/api/nas/admin/network-config/test', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const startedAt = Date.now();
+  const body = (req.body ?? {}) as {
+    mode?: NetworkProfileMode;
+    address?: string;
+    remoteTransport?: RemoteNasTransportType;
+  };
+
+  const mode: NetworkProfileMode = body.mode === 'remote' ? 'remote' : 'lan';
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const saved = normalizeAdminNetworkConfig(settings.networkConfig);
+  const remoteTransport =
+    body.remoteTransport === 'vpn' || body.remoteTransport === 'reverse_proxy'
+      ? body.remoteTransport
+      : saved.remoteTransport;
+
+  const rawAddress =
+    typeof body.address === 'string' && body.address.trim()
+      ? body.address.trim()
+      : mode === 'remote'
+        ? saved.remoteAddress
+        : saved.lanAddress;
+
+  if (!rawAddress) {
+    res.status(400).json({
+      ok: false,
+      mode,
+      targetUrl: '',
+      error:
+        mode === 'remote'
+          ? 'Keine Remote-NAS-Adresse (WAN/VPN) angegeben.'
+          : 'Keine lokale LAN-NAS-Adresse angegeben.',
+    });
+    return;
+  }
+
+  const normalized = normalizeAdminNetworkAddress(rawAddress, mode, remoteTransport);
+  if (normalized.error || !normalized.normalized) {
+    res.status(400).json({
+      ok: false,
+      mode,
+      targetUrl: rawAddress,
+      error: normalized.error || 'Ungültige Server-Adresse.',
+    });
+    return;
+  }
+
+  const targetUrl = normalized.normalized;
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    res.status(400).json({
+      ok: false,
+      mode,
+      targetUrl,
+      error: `Ungültige Ziel-URL "${targetUrl}".`,
+    });
+    return;
+  }
+
+  const hostname = parsed.hostname;
+  const numericPort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+
+  let resolvedIp = hostname;
+  if (net.isIP(hostname) === 0) {
+    try {
+      const lookup4 = await dns.lookup(hostname, { family: 4 }).catch(() => null);
+      if (lookup4?.address) {
+        resolvedIp = lookup4.address;
+      } else {
+        const lookupAny = await dns.lookup(hostname);
+        resolvedIp = lookupAny.address;
+      }
+    } catch {
+      res.status(502).json({
+        ok: false,
+        mode,
+        targetUrl,
+        error: `DNS-Auflösung für "${hostname}" fehlgeschlagen. Prüfe Hostname, mDNS (.local) oder DynDNS/MyFRITZ.`,
+      });
+      return;
+    }
+  }
+
+  const isLan = isLocalOrLanAddress(hostname, resolvedIp);
+  const scope: 'lan' | 'remote' = isLan ? 'lan' : 'remote';
+
+  const tcp = await probeTcpConnection(resolvedIp, numericPort, 4000);
+  if (!tcp.ok) {
+    const hint =
+      mode === 'remote'
+        ? `Prüfe Router-Portweiterleitung (Port ${numericPort}), DynDNS/VPN-Tunnel (WireGuard/Tailscale) oder Firewall.`
+        : `Prüfe lokale WLAN/LAN-Verbindung, Port ${numericPort} und Server-Firewall.`;
+    res.status(502).json({
+      ok: false,
+      mode,
+      targetUrl,
+      resolvedIp,
+      scope,
+      latencyMs: tcp.latencyMs,
+      error: `Endpunkt ${targetUrl} (${resolvedIp}:${numericPort}) ist nicht erreichbar (${tcp.errorMessage || tcp.errorCode || 'Fehler'}). ${hint}`,
+    });
+    return;
+  }
+
+  const bootstrapUrl = `${targetUrl}/api/nas/auth/bootstrap`;
+  try {
+    const httpRes = await fetch(bootstrapUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(4500),
+      redirect: 'manual',
+    });
+    let bootstrapOk = false;
+    if (httpRes.ok) {
+      const payload = (await httpRes.json().catch(() => null)) as {
+        hasUsers?: unknown;
+        allowedNasProtocols?: unknown;
+      } | null;
+      bootstrapOk = Boolean(
+        payload && typeof payload.hasUsers === 'boolean' && Array.isArray(payload.allowedNasProtocols)
+      );
+    }
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    if (!bootstrapOk) {
+      res.status(502).json({
+        ok: false,
+        mode,
+        targetUrl,
+        resolvedIp,
+        scope,
+        latencyMs,
+        httpStatus: httpRes.status,
+        bootstrapOk: false,
+        error: `TCP-Port ${numericPort} antwortet (HTTP ${httpRes.status}), aber unter ${bootstrapUrl} läuft kein direkter EntenCenter-NAS-Endpunkt.`,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      mode,
+      targetUrl,
+      resolvedIp,
+      scope,
+      latencyMs,
+      httpStatus: httpRes.status,
+      bootstrapOk: true,
+      message: `${mode === 'remote' ? 'Remote-NAS (WAN/VPN)' : 'Lokales LAN-NAS'} unter ${targetUrl} (${resolvedIp}) erfolgreich verifiziert (${latencyMs} ms).`,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    const causeCode = (err as { cause?: { code?: string } })?.cause?.code ?? '';
+    const latencyMs = Math.max(1, Date.now() - startedAt);
+    if (
+      causeCode.includes('CERT') ||
+      causeCode.includes('SSL') ||
+      msg.toLowerCase().includes('certificate') ||
+      msg.toLowerCase().includes('self-signed')
+    ) {
+      res.json({
+        ok: true,
+        mode,
+        targetUrl,
+        resolvedIp,
+        scope,
+        latencyMs,
+        bootstrapOk: false,
+        message: `TCP-Port ${numericPort} unter ${targetUrl} (${resolvedIp}) erreichbar (selbstsigniertes TLS-Zertifikat erkannt).`,
+      });
+      return;
+    }
+    res.status(502).json({
+      ok: false,
+      mode,
+      targetUrl,
+      resolvedIp,
+      scope,
+      latencyMs,
+      error: `HTTP-Anfrage an ${bootstrapUrl} fehlgeschlagen (${msg || 'Verbindungsfehler'}).`,
+    });
+  }
+});
+
+// Admin Only: Pfad-Einstellungen (Speicherpfade und Zieldatei auf dem NAS konfigurieren)
+app.get('/api/nas/admin/path-settings', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const pathSettings = readCurrentNasPathSettings();
+  const effectiveServerDataDir = resolveEffectiveDataDir(pathSettings);
+  const effectiveUploadsDir = resolveEffectiveUploadsDir(pathSettings);
+  const resolvedVaultFilePath = path.join(effectiveServerDataDir, pathSettings.vaultFileName);
+  let writable = true;
+  try {
+    fs.accessSync(effectiveServerDataDir, fs.constants.W_OK);
+  } catch {
+    writable = false;
+  }
+  res.json({
+    settings: pathSettings,
+    effectiveServerDataDir,
+    effectiveUploadsDir,
+    resolvedVaultFilePath,
+    writable,
+  });
+});
+
+app.put('/api/nas/admin/path-settings', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const body = (req.body ?? {}) as Partial<StoredNasPathSettings>;
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const existing = normalizeNasPathSettings(settings.nasPathSettings);
+
+  const nextSettings = normalizeNasPathSettings({
+    ...existing,
+    vaultBasePath:
+      typeof body.vaultBasePath === 'string' ? body.vaultBasePath : existing.vaultBasePath,
+    vaultFileName:
+      typeof body.vaultFileName === 'string' ? body.vaultFileName : existing.vaultFileName,
+    uploadsSubdir:
+      typeof body.uploadsSubdir === 'string' ? body.uploadsSubdir : existing.uploadsSubdir,
+    hostStorageOverrideDir:
+      typeof body.hostStorageOverrideDir === 'string'
+        ? body.hostStorageOverrideDir
+        : existing.hostStorageOverrideDir,
+    mediaFolders: {
+      movie: body.mediaFolders?.movie ?? existing.mediaFolders.movie,
+      series: body.mediaFolders?.series ?? existing.mediaFolders.series,
+      image: body.mediaFolders?.image ?? existing.mediaFolders.image,
+      music: body.mediaFolders?.music ?? existing.mediaFolders.music,
+      video: body.mediaFolders?.video ?? existing.mediaFolders.video,
+      other: body.mediaFolders?.other ?? existing.mediaFolders.other,
+    },
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.username,
+  });
+
+  if (nextSettings.hostStorageOverrideDir) {
+    try {
+      fs.mkdirSync(nextSettings.hostStorageOverrideDir, { recursive: true });
+      fs.accessSync(nextSettings.hostStorageOverrideDir, fs.constants.W_OK);
+    } catch (err) {
+      res.status(400).json({
+        error: `Zielpfad "${nextSettings.hostStorageOverrideDir}" konnte nicht erstellt oder beschrieben werden (${
+          err instanceof Error ? err.message : 'Zugriffsfehler'
+        }).`,
+      });
+      return;
+    }
+  }
+
+  let resolvedVaultFilePath = path.join(
+    resolveEffectiveDataDir(nextSettings),
+    nextSettings.vaultFileName
+  );
+  try {
+    const effectiveUploadsDir = resolveEffectiveUploadsDir(nextSettings);
+    fs.mkdirSync(effectiveUploadsDir, { recursive: true });
+    resolvedVaultFilePath = syncVaultManifestSnapshot(nextSettings);
+  } catch (err) {
+    res.status(400).json({
+      error: `Pfad oder Datei konnte auf dem NAS nicht angelegt werden (${
+        err instanceof Error ? err.message : 'Schreibfehler'
+      }).`,
+    });
+    return;
+  }
+
+  settings.nasPathSettings = nextSettings;
+  writeJsonAtomic('settings.json', settings);
+  appendWal('ADMIN_NAS_PATH_SETTINGS_UPDATED', actor.username, {
+    vaultBasePath: nextSettings.vaultBasePath,
+    vaultFileName: nextSettings.vaultFileName,
+    uploadsSubdir: nextSettings.uploadsSubdir,
+    hasHostOverride: Boolean(nextSettings.hostStorageOverrideDir),
+  });
+  broadcastNasStatus('nas:paths_updated');
+
+  res.json({
+    settings: nextSettings,
+    effectiveServerDataDir: resolveEffectiveDataDir(nextSettings),
+    effectiveUploadsDir: resolveEffectiveUploadsDir(nextSettings),
+    resolvedVaultFilePath,
+    writable: true,
   });
 });
 

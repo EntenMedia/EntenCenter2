@@ -56,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "entencenter_prefs"
         private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_ONBOARDING_BUFFER = "onboarding_buffer_json"
         private const val LOCAL_APP_HOST = "app.entencenter.local"
         private const val LOCAL_APP_ENTRY = "https://$LOCAL_APP_HOST/index.html"
         private const val DEFAULT_SERVER_URL = ""
@@ -85,6 +86,33 @@ class MainActivity : AppCompatActivity() {
                 .apply {
                     if (clean.isEmpty()) remove(KEY_SERVER_URL) else putString(KEY_SERVER_URL, clean)
                 }
+                .apply()
+            return true
+        }
+
+        @JavascriptInterface
+        fun getLocalOnboardingBuffer(): String {
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(KEY_ONBOARDING_BUFFER, "") ?: ""
+        }
+
+        @JavascriptInterface
+        fun setLocalOnboardingBuffer(jsonPayload: String?): Boolean {
+            val clean = jsonPayload?.trim() ?: ""
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .apply {
+                    if (clean.isEmpty()) remove(KEY_ONBOARDING_BUFFER) else putString(KEY_ONBOARDING_BUFFER, clean)
+                }
+                .apply()
+            return true
+        }
+
+        @JavascriptInterface
+        fun clearLocalOnboardingBuffer(): Boolean {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .remove(KEY_ONBOARDING_BUFFER)
                 .apply()
             return true
         }
