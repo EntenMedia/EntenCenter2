@@ -15,7 +15,7 @@ android {
         ?: "1.0.0"
 
     defaultConfig {
-        applicationId = "de.entencenter.app"
+        applicationId = "de.entencenter.nas"
         minSdk = 24
         targetSdk = 35
         versionCode = ciVersionCode
@@ -62,6 +62,8 @@ android {
                 storePassword = keystorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
         if (resolvedDebugKeystore != null && resolvedDebugKeystore.exists()) {
@@ -73,6 +75,8 @@ android {
                 storePassword = System.getenv("DEBUG_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
                 keyAlias = System.getenv("DEBUG_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "androiddebugkey"
                 keyPassword = System.getenv("DEBUG_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
     }

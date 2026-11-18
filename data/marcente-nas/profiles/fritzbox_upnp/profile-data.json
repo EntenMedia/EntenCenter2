@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "username": "fritzbox_upnp",
+  "profile": {
+    "id": "usr-98b48138",
+    "username": "fritzbox_upnp",
+    "displayName": "FRITZ!Box UPnP / DLNA",
+    "role": "family",
+    "fskLimit": 18,
+    "avatarColor": "#38BDF8",
+    "hasAvatar": false,
+    "hasNasWriteAccess": true,
+    "createdAt": "2026-11-18T12:10:54.660Z"
+  },
+  "preferences": {
+    "theme": "cinema-amber",
+    "customTheme": {
+      "activeFor": "none",
+      "design1": {
+        "background": "#0B0E14",
+        "sidebar": "#0F141E",
+        "surface": "#121722",
+        "accent": "#FBBF24",
+        "text": "#F1F5F9",
+        "border": "#1E293B"
+      },
+      "design2": {
+        "background": "#1E2229",
+        "sidebar": "#3A404C",
+        "surface": "#4A5260",
+        "accent": "#CBD5E1",
+        "text": "#F8FAFC",
+        "border": "#94A3B8"
+      }
+    },
+    "homeSectionOrder": [
+      "ask_duck",
+      "recommendations",
+      "duck_radar",
+      "movie",
+      "series",
+      "continue",
+      "recent",
+      "watchlist",
+      "recently_added",
+      "image",
+      "music",
+      "video",
+      "other"
+    ],
+    "hiddenHomeSections": [],
+    "showHomeCategoryTabs": false,
+    "showHomeFilterSearch": false,
+    "audioPlayerMode": "internal",
+    "duckAssistantEnabled": true,
+    "playerControlsTimeoutSec": 3,
+    "playerSeekBackwardSec": 30,
+    "playerSeekForwardSec": 30,
+    "calendarNotificationMode": "favorites_all",
+    "filmNotificationMode": "favorites"
+  },
+  "watchlistIds": [],
+  "favorites": {
+    "auto": [],
+    "manual": [],
+    "muted": []
+  },
+  "collections": [],
+  "watchHistory": [],
+  "nasConnection": {
+    "protocol": "fritz_upnp",
+    "host": "fritz.box",
+    "port": "49000",
+    "shareOrPath": "/FRITZ.NAS",
+    "username": "",
+    "hasSecret": false,
+    "accessMode": "read_write",
+    "writePermissions": true,
+    "domainOrWorkgroup": "WORKGROUP",
+    "nfsVersion": "NFSv4.1",
+    "nfsAuthMode": "AUTH_SYS",
+    "sftpAuthMode": "password",
+    "ftpsTlsMode": "explicit",
+    "apiVendor": "Synology DSM",
+    "useTls": false,
+    "updatedAt": "2026-11-18T12:10:54.661Z"
+  },
+  "syncedAt": "2026-11-18T12:10:54.735Z"
+}

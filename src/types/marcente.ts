@@ -12,6 +12,7 @@ export interface NasUser {
   displayName: string;
   role: 'admin' | 'family';
   fskLimit: FskLevel;
+  hasNasWriteAccess?: boolean;
   createdAt: string;
   avatarColor: string;
   avatarUrl?: string | null;
@@ -657,6 +658,8 @@ export interface NasConnectionConfig {
   shareOrPath: string;
   username: string;
   hasSecret: boolean;
+  accessMode?: 'read_write' | 'read_only';
+  writePermissions?: boolean;
   domainOrWorkgroup?: string;
   nfsVersion?: 'NFSv4.1' | 'NFSv4' | 'NFSv3';
   nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
@@ -667,6 +670,18 @@ export interface NasConnectionConfig {
   updatedAt: string | null;
 }
 
+export interface ProfileFolderInfo {
+  username: string;
+  nasMountPath: string;
+  diskPath: string;
+  subfolders: string[];
+  exists: boolean;
+  writable: boolean;
+  createdNow: boolean;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
 export interface NasRegistrationConnectionPayload {
   protocol: NasProtocolId;
   host: string;
@@ -674,6 +689,8 @@ export interface NasRegistrationConnectionPayload {
   shareOrPath: string;
   username: string;
   secret?: string;
+  accessMode?: 'read_write' | 'read_only';
+  writePermissions?: boolean;
   domainOrWorkgroup?: string;
   nfsVersion?: 'NFSv4.1' | 'NFSv4' | 'NFSv3';
   nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';

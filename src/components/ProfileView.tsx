@@ -48,6 +48,8 @@ import {
   SkipForward,
   Wifi,
   Radar,
+  FolderOpen,
+  Upload,
 } from 'lucide-react';
 import {
   ALL_NAS_PROTOCOLS,
@@ -68,6 +70,7 @@ import {
   NasProtocolId,
   NasStorageStats,
   NasUser,
+  ProfileFolderInfo,
   SmartHomeRemoteState,
   SyncMode,
   ThemePresetId,
@@ -462,6 +465,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [nasDiscoveryScanning, setNasDiscoveryScanning] = useState(false);
   const [nasDiscoveryDevices, setNasDiscoveryDevices] = useState<DiscoveredNasDevice[]>([]);
   const [nasDiscoverySummary, setNasDiscoverySummary] = useState<string | null>(null);
+  const [profileFolder, setProfileFolder] = useState<ProfileFolderInfo | null>(null);
+  const [profileFolderLoading, setProfileFolderLoading] = useState(false);
+  const [profileFolderError, setProfileFolderError] = useState<string | null>(null);
+  const [profileFolderNotice, setProfileFolderNotice] = useState<string | null>(null);
+  const nasQuickUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const [nasQuickUploadBusy, setNasQuickUploadBusy] = useState(false);
+  const [nasQuickUploadError, setNasQuickUploadError] = useState<string | null>(null);
+  const [nasQuickUploadNotice, setNasQuickUploadNotice] = useState<string | null>(null);
 
   const [duckAssistantMenuOpen, setDuckAssistantMenuOpen] = useState(true);
   const [openCustomPicker, setOpenCustomPicker] = useState<{
@@ -568,9 +579,94 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   }, [token]);
 
+  const loadProfileFolder = useCallback(async () => {
+    if (!token) return;
+    setProfileFolderLoading(true);
+    setProfileFolderError(null);
+    try {
+      const res = await fetch('/api/nas/profile-folder', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as { folder?: ProfileFolderInfo; error?: string };
+      if (!res.ok || !data.folder) {
+        setProfileFolderError(data.error || 'Profilordner auf dem NAS konnte nicht geladen werden.');
+        return;
+      }
+      setProfileFolder(data.folder);
+    } catch {
+      setProfileFolderError('NAS-Profilordner konnte nicht abgefragt werden.');
+    } finally {
+      setProfileFolderLoading(false);
+    }
+  }, [token]);
+
+  const handleEnsureProfileFolder = async () => {
+    if (!token) return;
+    setProfileFolderLoading(true);
+    setProfileFolderError(null);
+    setProfileFolderNotice(null);
+    try {
+      const res = await fetch('/api/nas/profile-folder/ensure', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as { folder?: ProfileFolderInfo; error?: string };
+      if (!res.ok || !data.folder) {
+        setProfileFolderError(data.error || 'Profilordner konnte nicht erstellt werden.');
+        return;
+      }
+      setProfileFolder(data.folder);
+      setProfileFolderNotice(
+        data.folder.createdNow
+          ? `Profilordner „${data.folder.nasMountPath}“ wurde neu auf dem NAS angelegt.`
+          : `Profilordner „${data.folder.nasMountPath}“ geprüft und Profildaten synchronisiert.`
+      );
+    } catch {
+      setProfileFolderError('Profilordner auf dem NAS konnte nicht synchronisiert werden.');
+    } finally {
+      setProfileFolderLoading(false);
+    }
+  };
+
+  const handleQuickNasFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !token) return;
+    setNasQuickUploadBusy(true);
+    setNasQuickUploadError(null);
+    setNasQuickUploadNotice(null);
+    try {
+      const res = await fetch('/api/nas/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': file.type || 'application/octet-stream',
+          'X-Nas-Filename': encodeURIComponent(file.name),
+          'X-Nas-Mime': encodeURIComponent(file.type || 'application/octet-stream'),
+          'X-Nas-Title': encodeURIComponent(file.name.replace(/\.[^.]+$/, '')),
+        },
+        body: file,
+      });
+      const data = (await res.json()) as { item?: { title?: string; nasPath?: string }; error?: string };
+      if (!res.ok || !data.item) {
+        setNasQuickUploadError(data.error || 'Datei konnte nicht auf das NAS geschrieben werden.');
+        return;
+      }
+      setNasQuickUploadNotice(
+        `„${data.item.title || file.name}“ erfolgreich auf das NAS geschrieben (${data.item.nasPath || '/uploads'}).`
+      );
+      onRefreshStorage();
+    } catch {
+      setNasQuickUploadError('Verbindung zum NAS beim Schreibvorgang fehlgeschlagen.');
+    } finally {
+      setNasQuickUploadBusy(false);
+    }
+  };
+
   useEffect(() => {
     void loadNasConnection();
-  }, [loadNasConnection]);
+    void loadProfileFolder();
+  }, [loadNasConnection, loadProfileFolder]);
 
   const visibleNasProtocolOptions = NAS_PROTOCOL_OPTIONS.filter((p) =>
     allowedNasProtocols.includes(p.id)
@@ -1632,6 +1728,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   ·
                 </span>
                 <span>{user.role === 'admin' ? 'Administrator' : 'Familien-Konto'}</span>
+                {(user.role === 'admin' || user.hasNasWriteAccess) && (
+                  <>
+                    <span className="mx-1.5 text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-emerald-300 font-medium">NAS-Schreibrechte aktiv</span>
+                  </>
+                )}
                 <span className="mx-1.5 text-slate-600" aria-hidden="true">
                   ·
                 </span>
@@ -4322,7 +4426,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         </div>
                         <p className="text-xs text-slate-300 leading-relaxed">
                           Für den FRITZ!Box UPnP/DLNA-Mediaserver sind im Heimnetz keine zusätzlichen
-                          Benutzerdaten oder Passwörter erforderlich.
+                          Benutzerdaten oder Passwörter erforderlich. Lese- &amp; Schreibrechte auf dem
+                          NAS sowie dein automatischer Profilordner sind direkt aktiv.
                         </p>
                       </div>
                     ) : (
@@ -4514,7 +4619,120 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </button>
 
                 {nasSubOpen.security && (
-                  <div className="px-4 pb-5 pt-4 border-t border-slate-800/80 space-y-3 text-xs text-slate-300 leading-relaxed">
+                  <div className="px-4 pb-5 pt-4 border-t border-slate-800/80 space-y-4 text-xs text-slate-300 leading-relaxed">
+                    {/* Automatischer NAS-Profilordner & Schreibrechte */}
+                    <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <FolderOpen className="w-4 h-4 text-amber-400 shrink-0" />
+                          <span className="text-xs sm:text-sm font-semibold text-white">
+                            Automatischer NAS-Profilordner &amp; Schreibrechte
+                          </span>
+                        </div>
+                        <span
+                          className={`text-[10px] font-semibold px-2 py-0.5 rounded border whitespace-nowrap ${
+                            profileFolder?.writable || user.hasNasWriteAccess || user.role === 'admin'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                              : 'bg-slate-900 text-slate-400 border-slate-700'
+                          }`}
+                        >
+                          {user.hasNasWriteAccess || user.role === 'admin'
+                            ? 'Schreibrechte aktiv (Lesen & Schreiben)'
+                            : 'Standard-Zugriff (Lesen)'}
+                        </span>
+                      </div>
+
+                      {profileFolder ? (
+                        <div className="space-y-1.5 text-[11px] text-slate-300">
+                          <p>
+                            <span className="text-slate-400">NAS-Pfad: </span>
+                            <span className="font-mono text-white">{profileFolder.nasMountPath}</span>
+                          </p>
+                          <p className="break-all">
+                            <span className="text-slate-400">Speicherziel: </span>
+                            <span className="font-mono text-slate-200">{profileFolder.diskPath}</span>
+                          </p>
+                          <p>
+                            <span className="text-slate-400">Unterordner: </span>
+                            <span className="font-mono text-slate-200">
+                              {profileFolder.subfolders.join(', ')} (inkl. profile.json &amp; profile-data.json)
+                            </span>
+                          </p>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-slate-400">
+                          {profileFolderLoading
+                            ? 'Lade NAS-Profilordner...'
+                            : 'Der persönliche NAS-Profilordner wird beim Anmelden automatisch angelegt.'}
+                        </p>
+                      )}
+
+                      {profileFolderError && (
+                        <div className="p-2.5 rounded-lg bg-rose-950/60 border border-rose-800/80 text-[11px] text-rose-200 flex items-center gap-2">
+                          <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                          <span>{profileFolderError}</span>
+                        </div>
+                      )}
+                      {profileFolderNotice && (
+                        <div className="p-2.5 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-[11px] text-emerald-200 flex items-center gap-2">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span>{profileFolderNotice}</span>
+                        </div>
+                      )}
+                      {nasQuickUploadError && (
+                        <div className="p-2.5 rounded-lg bg-rose-950/60 border border-rose-800/80 text-[11px] text-rose-200 flex items-center gap-2">
+                          <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                          <span>{nasQuickUploadError}</span>
+                        </div>
+                      )}
+                      {nasQuickUploadNotice && (
+                        <div className="p-2.5 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-[11px] text-emerald-200 flex items-center gap-2">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <span>{nasQuickUploadNotice}</span>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleEnsureProfileFolder()}
+                          disabled={profileFolderLoading}
+                          className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 text-amber-400 ${
+                              profileFolderLoading ? 'animate-spin' : ''
+                            }`}
+                          />
+                          <span>Profilordner prüfen &amp; synchronisieren</span>
+                        </button>
+
+                        {(user.hasNasWriteAccess || user.role === 'admin') && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => nasQuickUploadInputRef.current?.click()}
+                              disabled={nasQuickUploadBusy}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            >
+                              <Upload className="w-3.5 h-3.5 text-emerald-300" />
+                              <span>
+                                {nasQuickUploadBusy
+                                  ? 'Schreibe aufs NAS...'
+                                  : 'Datei direkt aufs NAS schreiben'}
+                              </span>
+                            </button>
+                            <input
+                              ref={nasQuickUploadInputRef}
+                              type="file"
+                              onChange={handleQuickNasFileUpload}
+                              className="hidden"
+                            />
+                          </>
+                        )}
+                      </div>
+                    </div>
+
                     <div className="flex items-start gap-3">
                       <HardDrive className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
                       <p>

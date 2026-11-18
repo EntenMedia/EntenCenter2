@@ -1,0 +1,38 @@
+{
+  "users": {
+    "kevin": {
+      "protocol": "smb",
+      "host": "192.168.178.50",
+      "port": "445",
+      "shareOrPath": "/Medien",
+      "username": "",
+      "encryptedSecret": null,
+      "domainOrWorkgroup": "WORKGROUP",
+      "nfsVersion": "NFSv4.1",
+      "nfsAuthMode": "AUTH_SYS",
+      "sftpAuthMode": "password",
+      "ftpsTlsMode": "explicit",
+      "apiVendor": "Synology DSM",
+      "useTls": true,
+      "updatedAt": "2026-11-14T08:13:59.137Z"
+    },
+    "test_fritz_user_1795003854440": {
+      "protocol": "fritz_upnp",
+      "host": "fritz.box",
+      "port": "49000",
+      "shareOrPath": "/FRITZ.NAS",
+      "username": "",
+      "encryptedSecret": null,
+      "accessMode": "read_write",
+      "writePermissions": true,
+      "domainOrWorkgroup": "WORKGROUP",
+      "nfsVersion": "NFSv4.1",
+      "nfsAuthMode": "AUTH_SYS",
+      "sftpAuthMode": "password",
+      "ftpsTlsMode": "explicit",
+      "apiVendor": "Synology DSM",
+      "useTls": false,
+      "updatedAt": "2026-11-18T12:10:54.541Z"
+    }
+  }
+}

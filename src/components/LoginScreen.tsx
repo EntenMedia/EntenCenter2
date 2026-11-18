@@ -2337,8 +2337,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       </div>
                       <p className="text-[11px] text-slate-300 leading-relaxed">
                         Im Heimnetz einer FRITZ!Box werden für den UPnP/DLNA-Mediaserver keine extra
-                        NAS-Anmeldedaten benötigt. Du kannst das Profil oben speichern oder direkt
-                        auf den NVS zugreifen:
+                        NAS-Anmeldedaten benötigt. Der Zugriff erfolgt inkl.{' '}
+                        <span className="font-semibold text-emerald-300">
+                          NAS-Schreibrechten &amp; automatischem Profilordner
+                        </span>
+                        :
                       </p>
                       <button
                         type="button"

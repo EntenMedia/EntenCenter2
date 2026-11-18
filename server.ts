@@ -23,6 +23,7 @@ import type {
   NetworkDiagnosticFinding,
   NetworkHopEntry,
   NetworkPortProbeEntry,
+  ProfileFolderInfo,
 } from './src/types/marcente.ts';
 
 const execFileAsync = promisify(execFile);
@@ -65,6 +66,7 @@ function serializeUser(u: StoredUser) {
     displayName: u.displayName,
     role: u.role,
     fskLimit: normalizeFskLimit(u.fskLimit, 18),
+    hasNasWriteAccess: hasNasWriteAccess(u.username),
     createdAt: u.createdAt,
     avatarColor: u.avatarColor,
     avatarUrl: u.avatarUrl ?? null,
@@ -533,6 +535,8 @@ interface StoredNasConnection {
   shareOrPath: string;
   username: string;
   encryptedSecret?: string | null;
+  accessMode?: 'read_write' | 'read_only';
+  writePermissions?: boolean;
   domainOrWorkgroup?: string;
   nfsVersion?: 'NFSv4.1' | 'NFSv4' | 'NFSv3';
   nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
@@ -637,6 +641,8 @@ function getDefaultNasConnection(): StoredNasConnection {
     shareOrPath: '/Medien',
     username: '',
     encryptedSecret: null,
+    accessMode: 'read_write',
+    writePermissions: true,
     domainOrWorkgroup: 'WORKGROUP',
     nfsVersion: 'NFSv4.1',
     nfsAuthMode: 'AUTH_SYS',
@@ -649,6 +655,18 @@ function getDefaultNasConnection(): StoredNasConnection {
 }
 
 function toPublicNasConnection(record: StoredNasConnection) {
+  const isFritzUpnp = record.protocol === 'fritz_upnp';
+  const writePermissions = isFritzUpnp
+    ? true
+    : typeof record.writePermissions === 'boolean'
+      ? record.writePermissions
+      : record.accessMode !== 'read_only';
+  const accessMode: 'read_write' | 'read_only' = isFritzUpnp
+    ? 'read_write'
+    : record.accessMode === 'read_only' && !writePermissions
+      ? 'read_only'
+      : 'read_write';
+
   return {
     protocol: record.protocol,
     host: record.host,
@@ -656,6 +674,8 @@ function toPublicNasConnection(record: StoredNasConnection) {
     shareOrPath: record.shareOrPath,
     username: record.username,
     hasSecret: Boolean(record.encryptedSecret),
+    accessMode,
+    writePermissions,
     domainOrWorkgroup: record.domainOrWorkgroup ?? 'WORKGROUP',
     nfsVersion: record.nfsVersion ?? 'NFSv4.1',
     nfsAuthMode: record.nfsAuthMode ?? 'AUTH_SYS',
@@ -2006,6 +2026,23 @@ function getUserFskLimit(username: string): FskLevel {
   return normalizeFskLimit(users[username]?.fskLimit, 18);
 }
 
+function hasNasWriteAccess(username: string): boolean {
+  const cleanUser = username.trim().toLowerCase();
+  if (!cleanUser) return false;
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const user = users[cleanUser];
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (cleanUser === 'fritzbox_upnp') return true;
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const conn = connStore.users[cleanUser];
+  if (!conn) return false;
+  if (conn.protocol === 'fritz_upnp' && conn.accessMode !== 'read_only' && conn.writePermissions !== false) {
+    return true;
+  }
+  return false;
+}
+
 function requireNasAdmin(req: AuthedRequest, res: Response): StoredUser | null {
   const username = req.nasUsername;
   if (!username) {
@@ -2021,6 +2058,233 @@ function requireNasAdmin(req: AuthedRequest, res: Response): StoredUser | null {
     return null;
   }
   return user;
+}
+
+function requireNasWriteAccess(req: AuthedRequest, res: Response): StoredUser | null {
+  const username = req.nasUsername;
+  if (!username) {
+    res.status(401).json({ error: 'Nicht angemeldet.' });
+    return null;
+  }
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const user = users[username];
+  if (!user) {
+    res.status(401).json({ error: 'Benutzerkonto auf dem NAS nicht mehr vorhanden.' });
+    return null;
+  }
+  if (!hasNasWriteAccess(user.username)) {
+    res.status(403).json({
+      error:
+        'Keine NAS-Schreibrechte: Für Medien-Uploads oder NAS-Schreibvorgänge sind Admin-Rechte oder eine aktive FRITZ!Box UPnP/DLNA-Sitzung erforderlich.',
+    });
+    return null;
+  }
+  return user;
+}
+
+function sanitizeProfileFolderSegment(rawUsername: string): string {
+  return path
+    .basename((rawUsername ?? '').trim().toLowerCase())
+    .replace(/[^a-z0-9_-]/g, '');
+}
+
+function resolveProfileFolderPaths(
+  rawUsername: string,
+  pathSettings?: StoredNasPathSettings
+): {
+  cleanUsername: string;
+  profilesRootDir: string;
+  diskPath: string;
+  nasMountPath: string;
+} | null {
+  const cleanUsername = sanitizeProfileFolderSegment(rawUsername);
+  if (!cleanUsername) return null;
+  const cfg = pathSettings ?? readCurrentNasPathSettings();
+  const baseDir = resolveEffectiveDataDir(cfg);
+  const profilesRootDir = path.resolve(baseDir, 'profiles');
+  const diskPath = path.resolve(profilesRootDir, cleanUsername);
+  if (!diskPath.startsWith(profilesRootDir + path.sep)) {
+    return null;
+  }
+  const cleanVaultBase = cfg.vaultBasePath.replace(/\/+$/, '') || '/mnt/nas/.entencenter';
+  const nasMountPath = `${cleanVaultBase}/profiles/${cleanUsername}`;
+  return { cleanUsername, profilesRootDir, diskPath, nasMountPath };
+}
+
+function writeJsonFileAtomicDirect(filePath: string, payload: unknown): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpFile = path.join(dir, `.tmp-${path.basename(filePath)}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`);
+  fs.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmpFile, filePath);
+}
+
+function ensureUserProfileFolder(
+  rawUsername: string,
+  userRecord?: StoredUser | null,
+  options: { pathSettings?: StoredNasPathSettings; includeDataSync?: boolean } = {}
+): ProfileFolderInfo | null {
+  const resolved = resolveProfileFolderPaths(rawUsername, options.pathSettings);
+  if (!resolved) return null;
+  const { cleanUsername, diskPath, nasMountPath } = resolved;
+  const subfolders = ['media', 'backups'];
+  const profileJsonPath = path.join(diskPath, 'profile.json');
+  const profileDataJsonPath = path.join(diskPath, 'profile-data.json');
+  const existedBefore = fs.existsSync(profileJsonPath);
+
+  fs.mkdirSync(diskPath, { recursive: true });
+  for (const sub of subfolders) {
+    fs.mkdirSync(path.join(diskPath, sub), { recursive: true });
+  }
+
+  let writable = true;
+  try {
+    fs.accessSync(diskPath, fs.constants.W_OK);
+  } catch {
+    writable = false;
+  }
+
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const user = userRecord ?? users[cleanUsername] ?? null;
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const nasConn = connStore.users[cleanUsername] ?? null;
+
+  let existingMeta: { folderCreatedAt?: string } = {};
+  if (existedBefore) {
+    try {
+      existingMeta = JSON.parse(fs.readFileSync(profileJsonPath, 'utf8')) as {
+        folderCreatedAt?: string;
+      };
+    } catch {
+      existingMeta = {};
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const folderCreatedAt = existingMeta.folderCreatedAt || user?.createdAt || nowIso;
+  const publicNasConn = nasConn ? toPublicNasConnection(nasConn) : null;
+  const writePermitted = hasNasWriteAccess(cleanUsername);
+
+  writeJsonFileAtomicDirect(profileJsonPath, {
+    username: cleanUsername,
+    id: user?.id ?? null,
+    displayName: user?.displayName ?? cleanUsername,
+    role: user?.role ?? 'family',
+    fskLimit: normalizeFskLimit(user?.fskLimit, 18),
+    hasNasWriteAccess: writePermitted,
+    nasMountPath,
+    subfolders,
+    nasProtocol: publicNasConn?.protocol ?? null,
+    nasAccessMode: publicNasConn?.accessMode ?? (writePermitted ? 'read_write' : 'read_only'),
+    nasWritePermissions: publicNasConn?.writePermissions ?? writePermitted,
+    folderCreatedAt,
+    updatedAt: nowIso,
+  });
+
+  if (options.includeDataSync !== false) {
+    const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+    const watchlistStore = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+    const favStore = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+    const collectionsStore = readJsonFile<CollectionsStore>('collections.json', { users: {} });
+    const historyStore = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', {
+      watches: [],
+    });
+
+    writeJsonFileAtomicDirect(profileDataJsonPath, {
+      version: 1,
+      username: cleanUsername,
+      profile: user
+        ? {
+            id: user.id,
+            username: user.username,
+            displayName: user.displayName,
+            role: user.role,
+            fskLimit: normalizeFskLimit(user.fskLimit, 18),
+            avatarColor: user.avatarColor,
+            hasAvatar: Boolean(user.avatarUrl),
+            hasNasWriteAccess: writePermitted,
+            createdAt: user.createdAt,
+          }
+        : null,
+      preferences: sanitizePreferences(prefsStore.users[cleanUsername]),
+      watchlistIds: watchlistStore.users[cleanUsername] ?? [],
+      favorites: favStore.users[cleanUsername] ?? { auto: [], manual: [], muted: [] },
+      collections: collectionsStore.users[cleanUsername] ?? [],
+      watchHistory: historyStore.watches.filter((w) => w.username === cleanUsername),
+      nasConnection: publicNasConn,
+      syncedAt: nowIso,
+    });
+  }
+
+  if (!existedBefore) {
+    try {
+      appendWal('NAS_PROFILE_FOLDER_CREATED', cleanUsername, {
+        diskPath,
+        nasMountPath,
+        subfolders,
+        writable,
+      });
+    } catch {
+      // WAL-Fehler ignorieren
+    }
+  }
+
+  return {
+    username: cleanUsername,
+    nasMountPath,
+    diskPath,
+    subfolders,
+    exists: fs.existsSync(diskPath),
+    writable,
+    createdNow: !existedBefore,
+    createdAt: folderCreatedAt,
+    updatedAt: nowIso,
+  };
+}
+
+function syncUserProfileDataSnapshot(rawUsername: string): void {
+  try {
+    ensureUserProfileFolder(rawUsername, undefined, { includeDataSync: true });
+  } catch {
+    // Synchronisationsfehler sollen aktive API-Antwort nicht blockieren
+  }
+}
+
+function renameUserProfileFolder(
+  oldUsername: string,
+  newUsername: string,
+  updatedUser?: StoredUser | null
+): ProfileFolderInfo | null {
+  const oldResolved = resolveProfileFolderPaths(oldUsername);
+  const newResolved = resolveProfileFolderPaths(newUsername);
+  if (oldResolved && newResolved && oldResolved.diskPath !== newResolved.diskPath) {
+    try {
+      if (fs.existsSync(oldResolved.diskPath) && !fs.existsSync(newResolved.diskPath)) {
+        fs.mkdirSync(newResolved.profilesRootDir, { recursive: true });
+        try {
+          fs.renameSync(oldResolved.diskPath, newResolved.diskPath);
+        } catch {
+          fs.cpSync(oldResolved.diskPath, newResolved.diskPath, { recursive: true });
+          fs.rmSync(oldResolved.diskPath, { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // Bei Umbenennungsfehler neuen Ordner regulär erstellen
+    }
+  }
+  return ensureUserProfileFolder(newUsername, updatedUser);
+}
+
+function deleteUserProfileFolder(rawUsername: string): void {
+  const resolved = resolveProfileFolderPaths(rawUsername);
+  if (!resolved) return;
+  try {
+    if (fs.existsSync(resolved.diskPath)) {
+      fs.rmSync(resolved.diskPath, { recursive: true, force: true });
+    }
+  } catch {
+    // Löschfehler ignorieren
+  }
 }
 
 // --- Core Calendar + Auto-Favorite + Notification Sync Engine (matches Python EntenCenterCalendarManager) ---
@@ -2922,11 +3186,15 @@ app.post('/api/nas/auth/fritz-tokenless', async (req: Request, res: Response) =>
     shareOrPath,
     username: '',
     encryptedSecret: null,
+    accessMode: 'read_write',
+    writePermissions: true,
     useTls: false,
     updatedAt: new Date().toISOString(),
   };
   connStore.users[upnpUsername] = nextRecord;
   writeJsonAtomic('nas_connections.json', connStore);
+
+  const profileFolder = ensureUserProfileFolder(upnpUsername, upnpUser);
 
   appendWal('FRITZ_UPNP_TOKENLESS_LOGIN', upnpUsername, {
     host,
@@ -2934,6 +3202,8 @@ app.post('/api/nas/auth/fritz-tokenless', async (req: Request, res: Response) =>
     deviceName: matchedDevice?.friendlyName ?? null,
     clientIp: probe.clientIp,
     localSubnets: probe.localSubnets,
+    writePermissions: true,
+    profileFolder: profileFolder?.nasMountPath ?? null,
   });
   syncCalendarAndAlerts(upnpUsername);
 
@@ -2941,6 +3211,7 @@ app.post('/api/nas/auth/fritz-tokenless', async (req: Request, res: Response) =>
     token: signSessionToken(upnpUsername),
     user: serializeUser(upnpUser),
     nasConnection: toPublicNasConnection(nextRecord),
+    profileFolder,
     probe,
   });
 });
@@ -3010,17 +3281,23 @@ app.post('/api/nas/auth/fritz-upnp', (req: Request, res: Response) => {
     shareOrPath,
     username: '',
     encryptedSecret: null,
+    accessMode: 'read_write',
+    writePermissions: true,
     useTls: false,
     updatedAt: new Date().toISOString(),
   };
   connStore.users[upnpUsername] = nextRecord;
   writeJsonAtomic('nas_connections.json', connStore);
 
+  const profileFolder = ensureUserProfileFolder(upnpUsername, upnpUser);
+
   appendWal('FRITZ_UPNP_AUTO_LOGIN', upnpUsername, {
     host,
     port,
     shareOrPath,
     zeroExtraLogin: true,
+    writePermissions: true,
+    profileFolder: profileFolder?.nasMountPath ?? null,
   });
   syncCalendarAndAlerts(upnpUsername);
 
@@ -3028,6 +3305,7 @@ app.post('/api/nas/auth/fritz-upnp', (req: Request, res: Response) => {
     token: signSessionToken(upnpUsername),
     user: serializeUser(upnpUser),
     nasConnection: toPublicNasConnection(nextRecord),
+    profileFolder,
   });
 });
 
@@ -3053,8 +3331,10 @@ app.get('/api/nas/session', requireNasAuth, (req: AuthedRequest, res: Response) 
     res.status(401).json({ error: 'Benutzerkonto auf dem NAS nicht mehr vorhanden.' });
     return;
   }
+  const profileFolder = ensureUserProfileFolder(username, user);
   res.json({
     user: serializeUser(user),
+    profileFolder,
   });
 });
 
@@ -3090,12 +3370,17 @@ app.post('/api/nas/login', (req: Request, res: Response) => {
     appendWal('FIRST_LOGIN_ADMIN_ASSIGNED', cleanUser, {});
   }
 
-  appendWal('USER_LOGIN', cleanUser, { zeroLocalFootprint: true });
+  const profileFolder = ensureUserProfileFolder(cleanUser, user);
+  appendWal('USER_LOGIN', cleanUser, {
+    zeroLocalFootprint: true,
+    profileFolder: profileFolder?.nasMountPath ?? null,
+  });
   syncCalendarAndAlerts(cleanUser);
 
   res.json({
     token: signSessionToken(cleanUser),
     user: serializeUser(user),
+    profileFolder,
   });
 });
 
@@ -3185,6 +3470,8 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
         (isFritzUpnpSelected ? '/MediaServer' : '/'),
       username: rawNasUser,
       encryptedSecret: rawNasSecret.length > 0 ? encryptNasSecret(rawNasSecret) : null,
+      accessMode: 'read_write',
+      writePermissions: true,
       domainOrWorkgroup:
         (nasConnection?.domainOrWorkgroup ?? defaults.domainOrWorkgroup ?? 'WORKGROUP').trim() ||
         'WORKGROUP',
@@ -3230,13 +3517,17 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
       protocol: nasRecordToSave.protocol,
       host: nasRecordToSave.host,
       hasSecret: Boolean(nasRecordToSave.encryptedSecret),
+      writePermissions: nasRecordToSave.writePermissions ?? true,
     });
   }
+
+  const profileFolder = ensureUserProfileFolder(cleanUser, newUser);
 
   res.status(201).json({
     token: signSessionToken(cleanUser),
     user: serializeUser(newUser),
     nasConnectionSaved: Boolean(nasRecordToSave),
+    profileFolder,
   });
 });
 
@@ -3292,15 +3583,18 @@ app.post('/api/nas/admin/profiles', requireNasAuth, (req: AuthedRequest, res: Re
 
   users[cleanUser] = created;
   writeJsonAtomic('users.json', users);
+  const profileFolder = ensureUserProfileFolder(cleanUser, created);
   appendWal('ADMIN_PROFILE_CREATED', actor.username, {
     targetUsername: cleanUser,
     role: assignedRole,
     fskLimit: assignedFsk,
+    profileFolder: profileFolder?.nasMountPath ?? null,
   });
 
   res.status(201).json({
     profile: serializeUser(created),
     profiles: Object.values(users).map(serializeUser),
+    profileFolder,
   });
 });
 
@@ -3431,6 +3725,7 @@ app.delete(
 
     delete users[targetUsername];
     writeJsonAtomic('users.json', users, { allowShrink: true });
+    deleteUserProfileFolder(targetUsername);
     appendWal('ADMIN_PROFILE_DELETED', actor.username, { targetUsername });
 
     res.json({
@@ -3613,6 +3908,7 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
   }
 
   writeJsonAtomic('users.json', users, { allowShrink: true });
+  const profileFolder = renameUserProfileFolder(currentUsername, finalUsername, updatedUser);
   appendWal('USER_PROFILE_UPDATED', finalUsername, {
     previousUsername: currentUsername,
     usernameChanged: finalUsername !== currentUsername,
@@ -3623,6 +3919,7 @@ app.put('/api/nas/profile', requireNasAuth, (req: AuthedRequest, res: Response) 
   res.json({
     token: signSessionToken(finalUsername),
     user: serializeUser(updatedUser),
+    profileFolder,
   });
 });
 
@@ -3662,11 +3959,33 @@ app.put('/api/nas/profile/avatar', requireNasAuth, (req: AuthedRequest, res: Res
   };
   users[username] = updatedUser;
   writeJsonAtomic('users.json', users);
+  syncUserProfileDataSnapshot(username);
   appendWal('USER_AVATAR_UPDATED', username, { hasAvatar: Boolean(normalizedAvatar) });
 
   res.json({
     user: serializeUser(updatedUser),
   });
+});
+
+// NAS Profile Folder: Inspect or ensure the automatic per-user profile folder on the NAS
+app.get('/api/nas/profile-folder', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const folder = ensureUserProfileFolder(username);
+  if (!folder) {
+    res.status(400).json({ error: 'Profilordner auf dem NAS konnte nicht aufgelöst werden.' });
+    return;
+  }
+  res.json({ folder });
+});
+
+app.post('/api/nas/profile-folder/ensure', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const folder = ensureUserProfileFolder(username);
+  if (!folder) {
+    res.status(400).json({ error: 'Profilordner konnte auf dem NAS nicht angelegt werden.' });
+    return;
+  }
+  res.json({ folder });
 });
 
 // User Preferences: Design-Theme & Startbildschirm-Reihenfolge
@@ -3726,6 +4045,7 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
   });
   store.users[username] = merged;
   writeJsonAtomic('preferences.json', store);
+  syncUserProfileDataSnapshot(username);
   appendWal('USER_PREFERENCES_UPDATED', username, {
     theme: merged.theme,
     homeSectionOrder: merged.homeSectionOrder,
@@ -4018,9 +4338,9 @@ app.get('/api/nas/library', requireNasAuth, (req: AuthedRequest, res: Response) 
   res.json({ items });
 });
 
-// Admin: Get full NAS catalog (including FSK 18 items and upload metadata)
+// Admin / NAS Write-Access: Get full NAS catalog (including FSK 18 items and upload metadata)
 app.get('/api/nas/admin/library', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasAdmin(req, res);
+  const adminUser = requireNasWriteAccess(req, res);
   if (!adminUser) return;
 
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
@@ -4062,9 +4382,9 @@ app.get('/api/nas/admin/library', requireNasAuth, (req: AuthedRequest, res: Resp
   res.json({ items });
 });
 
-// Admin: Add new NAS media items (metadata / manual NAS paths) and notify all users
+// Admin / NAS Write-Access: Add new NAS media items (metadata / manual NAS paths) and notify all users
 app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasAdmin(req, res);
+  const adminUser = requireNasWriteAccess(req, res);
   if (!adminUser) return;
 
   const body = (req.body ?? {}) as {
@@ -4216,9 +4536,9 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
   });
 });
 
-// Admin: Stream-upload a real file directly onto the NAS (/api/nas/upload & /api/nas/library/upload)
+// Admin / NAS Write-Access: Stream-upload a real file directly onto the NAS (/api/nas/upload & /api/nas/library/upload)
 app.post(['/api/nas/upload', '/api/nas/library/upload'], requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasAdmin(req, res);
+  const adminUser = requireNasWriteAccess(req, res);
   if (!adminUser) return;
 
   const rawFileName =
@@ -4413,9 +4733,9 @@ app.post(['/api/nas/upload', '/api/nas/library/upload'], requireNasAuth, (req: A
   req.pipe(writeStream);
 });
 
-// Admin: Upload custom cover image for an existing NAS catalog item
+// Admin / NAS Write-Access: Upload custom cover image for an existing NAS catalog item
 app.post('/api/nas/library/items/:id/cover', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasAdmin(req, res);
+  const adminUser = requireNasWriteAccess(req, res);
   if (!adminUser) return;
 
   const targetId = req.params.id;
@@ -4494,9 +4814,9 @@ app.post('/api/nas/library/items/:id/cover', requireNasAuth, (req: AuthedRequest
   });
 });
 
-// Admin: Send one grouped notification for a batch of newly uploaded items
+// Admin / NAS Write-Access: Send one grouped notification for a batch of newly uploaded items
 app.post('/api/nas/library/notify-batch', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasAdmin(req, res);
+  const adminUser = requireNasWriteAccess(req, res);
   if (!adminUser) return;
 
   const { itemIds } = (req.body ?? {}) as { itemIds?: string[] };
@@ -4522,9 +4842,9 @@ app.post('/api/nas/library/notify-batch', requireNasAuth, (req: AuthedRequest, r
   });
 });
 
-// Admin: Update an existing NAS catalog entry
+// Admin / NAS Write-Access: Update an existing NAS catalog entry
 app.put('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasAdmin(req, res);
+  const adminUser = requireNasWriteAccess(req, res);
   if (!adminUser) return;
 
   const targetId = req.params.id;
@@ -4587,9 +4907,9 @@ app.put('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, res: 
   res.json({ item: buildLibraryClientPayload(catalog[idx]) });
 });
 
-// Admin: Delete a NAS catalog entry (and its uploaded file if unreferenced)
+// Admin / NAS Write-Access: Delete a NAS catalog entry (and its uploaded file if unreferenced)
 app.delete('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasAdmin(req, res);
+  const adminUser = requireNasWriteAccess(req, res);
   if (!adminUser) return;
 
   const targetId = req.params.id;
@@ -4785,6 +5105,7 @@ app.post('/api/nas/watchlist', requireNasAuth, (req: AuthedRequest, res: Respons
 
   watchlist.users[username] = Array.from(currentList);
   writeJsonAtomic('watchlist.json', watchlist);
+  syncUserProfileDataSnapshot(username);
   if (inWatchlist) {
     recordUserAction(username, {
       type: 'watchlist_add',
@@ -4837,6 +5158,7 @@ app.post('/api/nas/watchlist/batch', requireNasAuth, (req: AuthedRequest, res: R
 
   watchlist.users[username] = Array.from(currentList);
   writeJsonAtomic('watchlist.json', watchlist);
+  syncUserProfileDataSnapshot(username);
   appendWal('WATCHLIST_BATCH_ADDED', username, { addedCount, totalRequested: mediaIds.length });
 
   res.json({
@@ -4932,6 +5254,7 @@ app.post('/api/nas/collections', requireNasAuth, (req: AuthedRequest, res: Respo
 
   store.users[username] = [newCollection, ...userCollections].slice(0, 50);
   writeJsonAtomic('collections.json', store);
+  syncUserProfileDataSnapshot(username);
   recordUserAction(username, {
     type: 'collection_save',
     title: newCollection.title,
@@ -4962,6 +5285,7 @@ app.delete('/api/nas/collections/:id', requireNasAuth, (req: AuthedRequest, res:
   }
   store.users[username] = next;
   writeJsonAtomic('collections.json', store, { allowEmptyOverwrite: true, allowShrink: true });
+  syncUserProfileDataSnapshot(username);
   appendWal('DUCK_COLLECTION_DELETED', username, { id: collectionId });
   res.json({
     collections: filterCollectionsForUser(username, next),
@@ -5051,6 +5375,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   }
 
   writeJsonAtomic('history.json', history);
+  syncUserProfileDataSnapshot(username);
   recordUserAction(username, {
     type: 'progress',
     mediaId: media.id,
@@ -5209,6 +5534,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
   }
 
   writeJsonAtomic('history.json', history);
+  syncUserProfileDataSnapshot(username);
   if (watched) {
     recordUserAction(username, {
       type: 'mark_watched',
@@ -5261,6 +5587,7 @@ app.post('/api/nas/calendar/favorite', requireNasAuth, (req: AuthedRequest, res:
   }
 
   writeJsonAtomic('favorites.json', favs);
+  syncUserProfileDataSnapshot(username);
   appendWal('FAVORITE_RULE_UPDATED', username, { seriesTitle, action });
 
   const result = syncCalendarAndAlerts(username);
@@ -6797,6 +7124,7 @@ app.post('/api/nas/filmstarts/favorite', requireNasAuth, (req: AuthedRequest, re
   }
 
   writeJsonAtomic('favorites.json', favs);
+  syncUserProfileDataSnapshot(username);
   appendWal('FILMSTART_FAVORITE_UPDATED', username, { filmTitle: cleanTitle, action });
 
   const result = syncFilmStartAlerts(username);
@@ -11132,6 +11460,8 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
     shareOrPath: shareOrPath || '/',
     username: nasUser,
     encryptedSecret: nextEncryptedSecret,
+    accessMode: 'read_write',
+    writePermissions: true,
     domainOrWorkgroup: (body.domainOrWorkgroup ?? 'WORKGROUP').trim() || 'WORKGROUP',
     nfsVersion: body.nfsVersion ?? existing.nfsVersion ?? 'NFSv4.1',
     nfsAuthMode: body.nfsAuthMode ?? existing.nfsAuthMode ?? 'AUTH_SYS',
@@ -11144,10 +11474,12 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
 
   store.users[username] = nextRecord;
   writeJsonAtomic('nas_connections.json', store);
+  syncUserProfileDataSnapshot(username);
   appendWal('NAS_CONNECTION_UPDATED', username, {
     protocol: nextRecord.protocol,
     host: nextRecord.host,
     hasSecret: Boolean(nextRecord.encryptedSecret),
+    writePermissions: nextRecord.writePermissions,
   });
 
   res.json({
@@ -11304,14 +11636,21 @@ app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, 
     }
   }
 
+  const profileFolder = ensureUserProfileFolder(username);
+  const nasWritable = Boolean(profileFolder?.writable);
   const totalLatencyMs = Math.max(1, Date.now() - startedAt);
   res.json({
     ok: true,
     latencyMs: totalLatencyMs,
     scope: isLan ? 'lan' : 'internet',
     resolvedIp,
+    writable: nasWritable,
+    writePermissions: isFritzUpnp ? true : hasNasWriteAccess(username),
+    profileFolder,
     message: isFritzUpnp
-      ? `FRITZ!Box UPnP/DLNA (${hostname}:${numericPort}) über ${scopeLabel} erreichbar${httpNote}.`
+      ? `FRITZ!Box UPnP/DLNA (${hostname}:${numericPort}) über ${scopeLabel} erreichbar${httpNote} · Lese- & Schreibrechte auf dem NAS aktiv${
+          profileFolder?.nasMountPath ? ` (${profileFolder.nasMountPath})` : ''
+        }.`
       : `${protocol.toUpperCase()} unter ${hostname}:${numericPort} (${resolvedIp}) über ${scopeLabel} erreichbar & Zugangsdaten im NAS-Vault validiert${httpNote}.`,
   });
 });

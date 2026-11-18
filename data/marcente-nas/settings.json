@@ -1,10 +1,9 @@
 {
   "syncMode": "manual",
-  "lastScanTimestamp": "2026-11-15T08:44:09.353Z",
+  "lastScanTimestamp": "2026-11-18T12:10:54.686Z",
   "knownCatalogIds": [
-    "nas-added-1794732249354-2-testalbum-synth",
-    "nas-added-1794732249354-1-testserie-fjord",
-    "nas-added-1794732249353-0-testfilm-polar",
+    "nas-added-1795003854673-0-test-fritz-write-item",
+    "nas-added-1795003854604-0-test-reg-fritz-write",
     "nas-dark-01",
     "nas-nordic-02",
     "nas-krypto-05",
@@ -73,6 +72,31 @@
     "lastScanStatus": "idle",
     "lastScanMessage": null,
     "discoveredDevices": [],
+    "updatedAt": null,
+    "updatedBy": null
+  },
+  "networkConfig": {
+    "activeMode": "lan",
+    "lanAddress": "",
+    "remoteAddress": "",
+    "remoteTransport": "wan_dyndns",
+    "autoFallbackToRemote": true,
+    "updatedAt": null,
+    "updatedBy": null
+  },
+  "nasPathSettings": {
+    "vaultBasePath": "/mnt/nas/.entencenter",
+    "vaultFileName": "entencenter-vault.json",
+    "uploadsSubdir": "uploads",
+    "hostStorageOverrideDir": "",
+    "mediaFolders": {
+      "movie": "/mnt/nas/Filme",
+      "series": "/mnt/nas/Serien",
+      "image": "/mnt/nas/Bilder",
+      "music": "/mnt/nas/Musik",
+      "video": "/mnt/nas/Videos",
+      "other": "/mnt/nas/Dokumente"
+    },
     "updatedAt": null,
     "updatedBy": null
   }

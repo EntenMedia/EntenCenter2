@@ -100,6 +100,9 @@ jobs:
             KEYSTORE_PASSWORD="${SECRET_KEYSTORE_PASSWORD:-meinSicheresPasswort123}"
             KEY_ALIAS="${SECRET_KEY_ALIAS:-my-app-alias}"
             KEY_PASSWORD="${SECRET_KEY_PASSWORD:-meinSicheresPasswort123}"
+            if keytool -list -storetype PKCS12 -keystore "$KEYSTORE_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+              echo "KEYSTORE_TYPE=PKCS12" >> "$GITHUB_ENV"
+            fi
           else
             KEYSTORE_PATH="${GITHUB_WORKSPACE}/app/keystore/entencenter-release.p12"
             if [ ! -f "$KEYSTORE_PATH" ]; then
@@ -142,9 +145,12 @@ jobs:
           mkdir -p app/src/main/assets/www
           cp -r dist/. app/src/main/assets/www/
           rm -rf app/src/main/assets/www/assets/aistudio
+          test -f app/src/main/assets/www/index.html
 
       - name: Release-APK bauen
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: |
+          rm -rf app/build/outputs/apk/release
+          ./gradlew :app:assembleRelease --no-daemon
 
       - name: APK-Signatur sicherstellen und verifizieren
         run: |

@@ -76,6 +76,7 @@ jobs:
           mkdir -p app/src/main/assets/www
           cp -r dist/. app/src/main/assets/www/
           rm -rf app/src/main/assets/www/assets/aistudio
+          test -f app/src/main/assets/www/index.html
 
       - name: Persistente Debug-Signatur und Version konfigurieren
         run: |
@@ -90,7 +91,9 @@ jobs:
           echo "ANDROID_VERSION_NAME=1.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: |
+          rm -rf app/build/outputs/apk/debug
+          ./gradlew :app:assembleDebug --no-daemon
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

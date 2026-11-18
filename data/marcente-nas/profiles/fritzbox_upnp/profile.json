@@ -1,0 +1,18 @@
+{
+  "username": "fritzbox_upnp",
+  "id": "usr-98b48138",
+  "displayName": "FRITZ!Box UPnP / DLNA",
+  "role": "family",
+  "fskLimit": 18,
+  "hasNasWriteAccess": true,
+  "nasMountPath": "/mnt/nas/.entencenter/profiles/fritzbox_upnp",
+  "subfolders": [
+    "media",
+    "backups"
+  ],
+  "nasProtocol": "fritz_upnp",
+  "nasAccessMode": "read_write",
+  "nasWritePermissions": true,
+  "folderCreatedAt": "2026-11-18T12:10:21.590Z",
+  "updatedAt": "2026-11-18T12:10:54.735Z"
+}

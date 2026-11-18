@@ -1,0 +1,36 @@
+{
+  "kevin": {
+    "id": "usr-kevin",
+    "username": "kevin",
+    "displayName": "Kevin (Admin)",
+    "role": "admin",
+    "salt": "77a9abde5a5de7c4bd59d6665586d36e",
+    "passwordHash": "d44403746d63f25f203014691ce6f6d67100df57f5211062c43e6180b54baa30",
+    "createdAt": "2026-10-01T18:00:00Z",
+    "avatarColor": "#EAB308",
+    "avatarUrl": null,
+    "fskLimit": 18
+  },
+  "elena": {
+    "id": "usr-elena",
+    "username": "elena",
+    "displayName": "Elena (Wohnzimmer TV)",
+    "role": "family",
+    "salt": "a73decc3ae1096089e59fbc4ed47f9b8",
+    "passwordHash": "3f60a66d10adf88fc464737621a9b64efb9587cceae5c5c07f5a1fc8579f32d9",
+    "createdAt": "2026-10-04T12:30:00Z",
+    "avatarColor": "#38BDF8",
+    "fskLimit": 18
+  },
+  "test_fritz_user_1795003854440": {
+    "id": "usr-3193db03",
+    "username": "test_fritz_user_1795003854440",
+    "displayName": "Test Fritz User",
+    "role": "family",
+    "fskLimit": 18,
+    "salt": "4021758f4168bfcfbc90933308485447",
+    "passwordHash": "b0e24b152f3ba45ce7bf0752edf6efa2ad05dc6f35f1fe595c959238562c2961",
+    "createdAt": "2026-11-18T12:10:54.584Z",
+    "avatarColor": "#38BDF8"
+  }
+}
