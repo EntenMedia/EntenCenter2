@@ -7,32 +7,72 @@ android {
     namespace = "de.entencenter.app"
     compileSdk = 35
 
+    val ciVersionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull()
+        ?: System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.let { 100 + it }
+        ?: 100
+    val ciVersionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("GITHUB_RUN_NUMBER")?.takeIf { it.isNotBlank() }?.let { "1.0.$it" }
+        ?: "1.0.0"
+
     defaultConfig {
         applicationId = "de.entencenter.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = ciVersionCode
+        versionName = ciVersionName
     }
 
-    val keystorePath = System.getenv("KEYSTORE_PATH")
-    val keystorePassword = System.getenv("KEYSTORE_PASSWORD")
-    val releaseKeyAlias = System.getenv("KEY_ALIAS")
-    val releaseKeyPassword = System.getenv("KEY_PASSWORD")
+    val envKeystorePath = System.getenv("KEYSTORE_PATH")?.takeIf { it.isNotBlank() && file(it).exists() }
+    val bundledReleaseKeystore = file("keystore/entencenter-release.p12")
+    val resolvedReleaseKeystore = when {
+        envKeystorePath != null -> file(envKeystorePath)
+        bundledReleaseKeystore.exists() -> bundledReleaseKeystore
+        else -> null
+    }
+    val keystorePassword = System.getenv("KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: if (envKeystorePath == null && bundledReleaseKeystore.exists()) "meinSicheresPasswort123" else null
+    val releaseKeyAlias = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() }
+        ?: if (envKeystorePath == null && bundledReleaseKeystore.exists()) "my-app-alias" else null
+    val releaseKeyPassword = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: if (envKeystorePath == null && bundledReleaseKeystore.exists()) "meinSicheresPasswort123" else null
+    val releaseKeystoreType = System.getenv("KEYSTORE_TYPE")?.takeIf { it.isNotBlank() }
+        ?: if (resolvedReleaseKeystore?.extension?.lowercase() in listOf("p12", "pfx")) "PKCS12" else null
     val hasReleaseSigning =
-        !keystorePath.isNullOrBlank() &&
-            file(keystorePath).exists() &&
+        resolvedReleaseKeystore != null &&
+            resolvedReleaseKeystore.exists() &&
             !keystorePassword.isNullOrBlank() &&
             !releaseKeyAlias.isNullOrBlank() &&
             !releaseKeyPassword.isNullOrBlank()
 
+    val envDebugKeystorePath = System.getenv("DEBUG_KEYSTORE_PATH")?.takeIf { it.isNotBlank() && file(it).exists() }
+    val bundledDebugKeystore = file("keystore/entencenter-debug.p12")
+    val resolvedDebugKeystore = when {
+        envDebugKeystorePath != null -> file(envDebugKeystorePath)
+        bundledDebugKeystore.exists() -> bundledDebugKeystore
+        else -> null
+    }
+
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(keystorePath!!)
+                storeFile = resolvedReleaseKeystore
+                if (!releaseKeystoreType.isNullOrBlank()) {
+                    storeType = releaseKeystoreType
+                }
                 storePassword = keystorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
+            }
+        }
+        if (resolvedDebugKeystore != null && resolvedDebugKeystore.exists()) {
+            getByName("debug") {
+                storeFile = resolvedDebugKeystore
+                if (resolvedDebugKeystore.extension.lowercase() in listOf("p12", "pfx")) {
+                    storeType = "PKCS12"
+                }
+                storePassword = System.getenv("DEBUG_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
+                keyAlias = System.getenv("DEBUG_KEY_ALIAS")?.takeIf { it.isNotBlank() } ?: "androiddebugkey"
+                keyPassword = System.getenv("DEBUG_KEY_PASSWORD")?.takeIf { it.isNotBlank() } ?: "android"
             }
         }
     }
@@ -50,7 +90,10 @@ android {
             )
         }
         debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

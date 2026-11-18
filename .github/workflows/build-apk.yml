@@ -77,6 +77,18 @@ jobs:
           cp -r dist/. app/src/main/assets/www/
           rm -rf app/src/main/assets/www/assets/aistudio
 
+      - name: Persistente Debug-Signatur und Version konfigurieren
+        run: |
+          DEBUG_KS="${GITHUB_WORKSPACE}/app/keystore/entencenter-debug.p12"
+          if [ -f "$DEBUG_KS" ]; then
+            keytool -list -keystore "$DEBUG_KS" -storepass "android" -alias "androiddebugkey" >/dev/null
+            echo "DEBUG_KEYSTORE_PATH=$DEBUG_KS" >> "$GITHUB_ENV"
+          fi
+          VERSION_CODE=$(( ( $(date +%s) - 1700000000 ) / 60 ))
+          if [ "$VERSION_CODE" -lt 100 ]; then VERSION_CODE=100; fi
+          echo "ANDROID_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_NAME=1.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon
 
