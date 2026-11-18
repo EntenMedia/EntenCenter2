@@ -186,6 +186,75 @@ object FritzBoxSessionHelper {
         return null
     }
 
+    fun probeLoginSid(
+        host: String,
+        allowLocalSelfSignedTls: Boolean = true,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): JSONObject? {
+        val cleanHost = host.trim()
+            .removePrefix("http://")
+            .removePrefix("https://")
+            .substringBefore("/")
+            .substringBefore(":")
+            .ifBlank { return null }
+
+        fun tryScheme(scheme: String): Triple<Boolean, String?, String?> {
+            return try {
+                val (status, body) = httpRequest(
+                    urlStr = "$scheme://$cleanHost/login_sid.lua",
+                    method = "GET",
+                    allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                    configureTrust = configureTrust,
+                    timeoutMs = 1350
+                )
+                if (status !in 200..299) {
+                    Triple(false, "HTTP $status", null)
+                } else if (!body.contains("<SessionInfo", true) && !body.contains("<Challenge>", true)) {
+                    Triple(false, "Kein SessionInfo-XML", null)
+                } else {
+                    Triple(true, null, body)
+                }
+            } catch (e: Exception) {
+                Triple(false, e.message ?: e.javaClass.simpleName, null)
+            }
+        }
+
+        val (httpOk, _, httpXml) = tryScheme("http")
+        val (httpsOk, httpsErr, httpsXml) = tryScheme("https")
+        val tr064Info = probeTr064DeviceInfo(cleanHost, allowLocalSelfSignedTls, configureTrust)
+
+        val bestXml = httpXml ?: httpsXml
+        val detected = bestXml != null || tr064Info != null
+        if (!detected) return null
+
+        val sid = if (bestXml != null) extractXmlTag(bestXml, "SID").ifBlank { EMPTY_SID } else EMPTY_SID
+        val challenge = if (bestXml != null) extractXmlTag(bestXml, "Challenge") else ""
+        val blockTime = if (bestXml != null) extractXmlTag(bestXml, "BlockTime").toIntOrNull() ?: 0 else 0
+        val challengeVersion = when {
+            challenge.startsWith("2$") -> "pbkdf2_v2"
+            challenge.isNotBlank() -> "md5_v1"
+            else -> null
+        }
+
+        val requiresAuth = if (bestXml != null) (sid == EMPTY_SID || sid.isBlank()) else true
+        val friendlyName = tr064Info?.optString("friendlyName")?.ifBlank { null }
+            ?: "FRITZ!Box / FRITZ!NAS ($cleanHost)"
+
+        return JSONObject()
+            .put("detected", true)
+            .put("host", cleanHost)
+            .put("friendlyName", friendlyName)
+            .put("modelName", tr064Info?.optString("modelName") ?: JSONObject.NULL)
+            .put("tr064Available", tr064Info != null)
+            .put("httpAvailable", httpOk)
+            .put("httpsAvailable", httpsOk)
+            .put("httpsError", if (httpsOk) JSONObject.NULL else (httpsErr ?: "HTTPS nicht erreichbar"))
+            .put("loginSidUrl", if (httpOk) "http://$cleanHost/login_sid.lua" else if (httpsOk) "https://$cleanHost/login_sid.lua" else JSONObject.NULL)
+            .put("requiresAuth", requiresAuth)
+            .put("challengeVersion", challengeVersion ?: JSONObject.NULL)
+            .put("blockTimeSec", blockTime)
+    }
+
     fun authenticateAndReuseSid(
         requestJson: String,
         allowLocalSelfSignedTls: Boolean,
@@ -194,24 +263,87 @@ object FritzBoxSessionHelper {
         return try {
             val req = JSONObject(requestJson)
             val rawHost = req.optString("host", "fritz.box").trim().ifBlank { "fritz.box" }
-            val useTls = req.optBoolean("useTls", false)
-            val port = req.optInt("port", if (useTls) 443 else 80).let {
-                if (it in 1..65535) it else if (useTls) 443 else 80
+            val requestedTls = req.optBoolean("useTls", false)
+            val requestedPort = req.optInt("port", if (requestedTls) 443 else 80).let {
+                if (it in 1..65535) it else if (requestedTls) 443 else 80
             }
             val username = req.optString("username", "").trim()
             val password = req.optString("password", "")
             val forceRefresh = req.optBoolean("forceRefresh", false)
 
-            val scheme = if (useTls) "https" else "http"
-            val hostClean = rawHost.removePrefix("http://").removePrefix("https://").substringBefore("/")
-            val portSuffix = if ((useTls && port == 443) || (!useTls && port == 80)) "" else ":$port"
-            val baseUrl = "$scheme://$hostClean$portSuffix"
-            val cacheKey = "$baseUrl|${username.lowercase()}"
+            val hostClean = rawHost
+                .removePrefix("http://")
+                .removePrefix("https://")
+                .substringBefore("/")
+                .substringBefore(":")
+                .ifBlank { "fritz.box" }
+
+            var activeUseTls = requestedTls
+            var activePort = requestedPort
+            var activeScheme = if (activeUseTls) "https" else "http"
+            var portSuffix = if ((activeUseTls && activePort == 443) || (!activeUseTls && activePort == 80)) "" else ":$activePort"
+            var baseUrl = "$activeScheme://$hostClean$portSuffix"
+            var httpsFallbackToHttp = false
+            var httpsFallbackError: String? = null
 
             val tr064Info = probeTr064DeviceInfo(hostClean, allowLocalSelfSignedTls, configureTrust)
 
+            fun fetchChallengeWithLanFallback(): Pair<Int, String> {
+                try {
+                    val primary = httpRequest(
+                        urlStr = "$baseUrl/login_sid.lua",
+                        method = "GET",
+                        allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                        configureTrust = configureTrust
+                    )
+                    if (primary.first in 200..299 &&
+                        (primary.second.contains("<SessionInfo", true) || primary.second.contains("<SID>", true))
+                    ) {
+                        return primary
+                    }
+                    if (activeUseTls && isLocalLanHost(hostClean)) {
+                        val fallback = httpRequest(
+                            urlStr = "http://$hostClean/login_sid.lua",
+                            method = "GET",
+                            allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                            configureTrust = configureTrust
+                        )
+                        if (fallback.first in 200..299) {
+                            httpsFallbackToHttp = true
+                            httpsFallbackError = "HTTPS lieferte HTTP ${primary.first}"
+                            activeUseTls = false
+                            activePort = 80
+                            activeScheme = "http"
+                            portSuffix = ""
+                            baseUrl = "http://$hostClean"
+                            return fallback
+                        }
+                    }
+                    return primary
+                } catch (e: Exception) {
+                    if (activeUseTls && isLocalLanHost(hostClean)) {
+                        val fallback = httpRequest(
+                            urlStr = "http://$hostClean/login_sid.lua",
+                            method = "GET",
+                            allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                            configureTrust = configureTrust
+                        )
+                        httpsFallbackToHttp = true
+                        httpsFallbackError = e.message ?: "HTTPS/Zertifikatsfehler"
+                        activeUseTls = false
+                        activePort = 80
+                        activeScheme = "http"
+                        portSuffix = ""
+                        baseUrl = "http://$hostClean"
+                        return fallback
+                    }
+                    throw e
+                }
+            }
+
             if (!forceRefresh) {
-                val cachedSid = sidCache[cacheKey]
+                val cacheKeyInitial = "$baseUrl|${username.lowercase()}"
+                val cachedSid = sidCache[cacheKeyInitial] ?: sidCache["http://$hostClean|${username.lowercase()}"]
                 if (!cachedSid.isNullOrBlank() && cachedSid != EMPTY_SID) {
                     try {
                         val (checkStatus, checkXml) = httpRequest(
@@ -226,6 +358,9 @@ object FritzBoxSessionHelper {
                                 .put("reused", true)
                                 .put("sid", cachedSid)
                                 .put("sidPreview", maskSid(cachedSid))
+                                .put("effectiveScheme", activeScheme)
+                                .put("effectivePort", activePort)
+                                .put("httpsFallbackToHttp", false)
                                 .put("tr064Available", tr064Info != null)
                                 .put("friendlyName", tr064Info?.optString("friendlyName") ?: JSONObject.NULL)
                                 .put("modelName", tr064Info?.optString("modelName") ?: JSONObject.NULL)
@@ -237,26 +372,63 @@ object FritzBoxSessionHelper {
                 }
             }
 
-            val (initStatus, initXml) = httpRequest(
-                urlStr = "$baseUrl/login_sid.lua",
-                method = "GET",
-                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
-                configureTrust = configureTrust
-            )
+            val (initStatus, initXml) = fetchChallengeWithLanFallback()
+            val effectiveCacheKey = "$baseUrl|${username.lowercase()}"
             if (initStatus !in 200..299) {
                 return JSONObject()
                     .put("ok", false)
+                    .put("httpsFallbackToHttp", httpsFallbackToHttp)
+                    .put("httpsError", httpsFallbackError ?: JSONObject.NULL)
                     .put("error", "FRITZ!Box login_sid.lua lieferte HTTP $initStatus.")
                     .toString()
             }
 
+            val initialSid = extractXmlTag(initXml, "SID").ifBlank { EMPTY_SID }
             val challenge = extractXmlTag(initXml, "Challenge")
             val blockTime = extractXmlTag(initXml, "BlockTime").toIntOrNull() ?: 0
             if (blockTime > 0) {
                 return JSONObject()
                     .put("ok", false)
                     .put("blockTimeSec", blockTime)
+                    .put("httpsFallbackToHttp", httpsFallbackToHttp)
+                    .put("httpsError", httpsFallbackError ?: JSONObject.NULL)
                     .put("error", "FRITZ!Box Login gesperrt ($blockTime Sekunden warten).")
+                    .toString()
+            }
+
+            if (initialSid != EMPTY_SID && password.isEmpty()) {
+                sidCache[effectiveCacheKey] = initialSid
+                return JSONObject()
+                    .put("ok", true)
+                    .put("reused", false)
+                    .put("sid", initialSid)
+                    .put("sidPreview", maskSid(initialSid) ?: JSONObject.NULL)
+                    .put("challenge", challenge)
+                    .put("rights", JSONArray())
+                    .put("effectiveScheme", activeScheme)
+                    .put("effectivePort", activePort)
+                    .put("httpsFallbackToHttp", httpsFallbackToHttp)
+                    .put("httpsError", httpsFallbackError ?: JSONObject.NULL)
+                    .put("tr064Available", tr064Info != null)
+                    .put("friendlyName", tr064Info?.optString("friendlyName") ?: JSONObject.NULL)
+                    .put("modelName", tr064Info?.optString("modelName") ?: JSONObject.NULL)
+                    .put("error", JSONObject.NULL)
+                    .toString()
+            }
+
+            if (password.isEmpty()) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("requiresAuth", true)
+                    .put("sid", EMPTY_SID)
+                    .put("challenge", challenge)
+                    .put("effectiveScheme", activeScheme)
+                    .put("effectivePort", activePort)
+                    .put("httpsFallbackToHttp", httpsFallbackToHttp)
+                    .put("httpsError", httpsFallbackError ?: JSONObject.NULL)
+                    .put("tr064Available", tr064Info != null)
+                    .put("friendlyName", tr064Info?.optString("friendlyName") ?: JSONObject.NULL)
+                    .put("error", "FRITZ!Box ($hostClean) erfordert vor dem NAS-Zugriff ein Kennwort (oder Benutzername + Kennwort).")
                     .toString()
             }
 
@@ -277,7 +449,7 @@ object FritzBoxSessionHelper {
             val sid = extractXmlTag(postXml, "SID").ifBlank { EMPTY_SID }
             val ok = postStatus in 200..299 && sid != EMPTY_SID
             if (ok) {
-                sidCache[cacheKey] = sid
+                sidCache[effectiveCacheKey] = sid
             }
 
             JSONObject()
@@ -287,10 +459,18 @@ object FritzBoxSessionHelper {
                 .put("sidPreview", maskSid(sid) ?: JSONObject.NULL)
                 .put("challenge", challenge)
                 .put("rights", JSONArray())
+                .put("effectiveScheme", activeScheme)
+                .put("effectivePort", activePort)
+                .put("httpsFallbackToHttp", httpsFallbackToHttp)
+                .put("httpsError", httpsFallbackError ?: JSONObject.NULL)
                 .put("tr064Available", tr064Info != null)
                 .put("friendlyName", tr064Info?.optString("friendlyName") ?: JSONObject.NULL)
                 .put("modelName", tr064Info?.optString("modelName") ?: JSONObject.NULL)
-                .put("error", if (ok) JSONObject.NULL else "FRITZ!Box Authentifizierung fehlgeschlagen.")
+                .put(
+                    "error",
+                    if (ok) JSONObject.NULL
+                    else "FRITZ!Box Zugangsdaten ungültig oder Benutzer besitzt keine FRITZ!NAS-Berechtigung."
+                )
                 .toString()
         } catch (e: Exception) {
             JSONObject()

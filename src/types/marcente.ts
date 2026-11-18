@@ -715,6 +715,11 @@ export interface FritzUpnpDiscoveredDevice {
   sameSubnet: boolean;
   subnetCidr: string | null;
   discoveredAt: string;
+  requiresAuth?: boolean;
+  loginSidUrl?: string;
+  httpAvailable?: boolean;
+  httpsAvailable?: boolean;
+  httpsError?: string | null;
 }
 
 export interface FritzUpnpDiscoveryConfig {
@@ -1239,6 +1244,17 @@ export interface DeepNetworkDiagnosticsResult {
   };
   portMatrix: NetworkPortProbeEntry[];
   http400Analysis: Http400DiagnosticDetail | null;
+  fritzBoxInfo?: {
+    detected: boolean;
+    friendlyName: string;
+    tr064Available: boolean;
+    loginSidAvailable: boolean;
+    requiresAuth: boolean;
+    httpAvailable: boolean;
+    httpsAvailable: boolean;
+    httpsError: string | null;
+    loginSidUrl: string | null;
+  } | null;
   findings: NetworkDiagnosticFinding[];
   executedOn: 'server' | 'android_native' | 'browser_fallback';
   measuredAt: string;

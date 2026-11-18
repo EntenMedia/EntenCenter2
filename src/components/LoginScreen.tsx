@@ -39,6 +39,7 @@ import {
   discoverFritzboxNas,
   discoverLocalNasDevices,
   FritzboxNasDiscoveryResult,
+  fritzBoxChallengeLoginNative,
   getAndroidDefaultServerUrl,
   getNasBaseUrl,
   hasSavedNasBaseUrl,
@@ -117,6 +118,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [showNasSecret, setShowNasSecret] = useState(false);
 
   const [fritzUpnpHost, setFritzUpnpHost] = useState('fritz.box');
+  const [fritzUsername, setFritzUsername] = useState('');
+  const [fritzPassword, setFritzPassword] = useState('');
+  const [showFritzPassword, setShowFritzPassword] = useState(false);
+  const [fritzUseTls, setFritzUseTls] = useState(false);
+  const [fritzChallengeTestMsg, setFritzChallengeTestMsg] = useState<string | null>(null);
   const [fritzLoading, setFritzLoading] = useState(false);
   const [discoveryProbe, setDiscoveryProbe] = useState<FritzUpnpProbeResult | null>(null);
   const [discoveryResult, setDiscoveryResult] = useState<FritzboxNasDiscoveryResult | null>(null);
@@ -611,12 +617,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       host: chosenHost,
       port: chosenPort,
       shareOrPath: chosenPath,
-      useTls:
-        nextProtocol === 'fritz_upnp'
-          ? false
-          : fallbackService?.scheme
-            ? fallbackService.scheme === 'https'
-            : prev.useTls,
+      useTls: fallbackService?.scheme ? fallbackService.scheme === 'https' : prev.useTls,
       apiVendor: mapVendorToApiVendor(device.vendor),
     }));
   };
@@ -695,6 +696,71 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     });
   };
 
+  const handleTestFritzChallengeLogin = async (customHost?: string) => {
+    setError(null);
+    setFritzChallengeTestMsg(null);
+    const effectiveHost = (customHost ?? fritzUpnpHost).trim() || 'fritz.box';
+    setFritzLoading(true);
+    try {
+      const nativeRes = await fritzBoxChallengeLoginNative({
+        host: effectiveHost,
+        port: fritzUseTls ? 443 : 80,
+        useTls: fritzUseTls,
+        username: fritzUsername.trim(),
+        password: fritzPassword,
+        allowLocalSelfSignedTls: true,
+        forceRefresh: true,
+      });
+      if (nativeRes) {
+        if (nativeRes.ok) {
+          setFritzChallengeTestMsg(
+            `FRITZ!Box Login erfolgreich (SID ${nativeRes.sidPreview || 'aktiv'} · ${
+              nativeRes.httpsFallbackToHttp
+                ? 'HTTPS fehlgeschlagen -> automatischer LAN-HTTP-Fallback (:80)'
+                : `${(nativeRes.effectiveScheme || 'http').toUpperCase()}:${nativeRes.effectivePort || 80}`
+            }).`
+          );
+        } else {
+          setError(
+            nativeRes.error ||
+              'FRITZ!Box Anmeldung fehlgeschlagen. Bitte FRITZ!Box-Benutzername und Kennwort eingeben.'
+          );
+        }
+        return;
+      }
+
+      const targetNas = applyHomeNasTarget();
+      if (!targetNas && nativeShell) {
+        setError(formatUnreachableError(''));
+        return;
+      }
+      const endpoint = targetNas ? `${targetNas}/api/nas/auth/fritz-upnp` : '/api/nas/auth/fritz-upnp';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          host: effectiveHost,
+          port: fritzUseTls ? '443' : '49000',
+          shareOrPath: '/MediaServer',
+          username: fritzUsername.trim(),
+          password: fritzPassword,
+          useTls: fritzUseTls,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'FRITZ!Box Challenge-Response Test fehlgeschlagen.');
+        return;
+      }
+      setNasStatus('online');
+      onAuthenticated(data.token, data.user);
+    } catch {
+      setError('FRITZ!Box Challenge-Response Test konnte nicht durchgeführt werden.');
+    } finally {
+      setFritzLoading(false);
+    }
+  };
+
   const handleFritzUpnpAccess = async (customHost?: string) => {
     const targetNas = applyHomeNasTarget();
     if (nativeShell && !targetNas) {
@@ -702,6 +768,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       return;
     }
     setError(null);
+    setFritzChallengeTestMsg(null);
     setFritzLoading(true);
     try {
       const endpoint = targetNas ? `${targetNas}/api/nas/auth/fritz-upnp` : '/api/nas/auth/fritz-upnp';
@@ -711,8 +778,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           host: effectiveHost,
-          port: '49000',
+          port: fritzUseTls ? '443' : '49000',
           shareOrPath: '/MediaServer',
+          username: fritzUsername.trim(),
+          password: fritzPassword,
+          useTls: fritzUseTls,
         }),
       });
       const data = await res.json();
@@ -794,8 +864,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     const isFritzUpnp = nasConn.protocol === 'fritz_upnp';
     const trimmedHost =
       nasConn.host.trim() || (showOptionalNasSetup && isFritzUpnp ? 'fritz.box' : '');
-    const trimmedNasUser = isFritzUpnp ? '' : nasConn.username.trim();
-    const hasNasSecret = !isFritzUpnp && Boolean(nasConn.secret && nasConn.secret.length > 0);
+    const trimmedNasUser = nasConn.username.trim();
+    const hasNasSecret = Boolean(nasConn.secret && nasConn.secret.length > 0);
     const hasAnyNasDetails =
       showOptionalNasSetup && Boolean(trimmedHost || trimmedNasUser || hasNasSecret);
     if (!hasAnyNasDetails || !trimmedHost) {
@@ -807,7 +877,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       port: nasConn.port.trim() || (isFritzUpnp ? '49000' : ''),
       shareOrPath: nasConn.shareOrPath.trim() || (isFritzUpnp ? '/MediaServer' : '/'),
       username: trimmedNasUser,
-      secret: isFritzUpnp ? '' : nasConn.secret,
+      secret: nasConn.secret ?? '',
     };
   }, [nasConn, showOptionalNasSetup]);
 
@@ -865,10 +935,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     e.preventDefault();
     setError(null);
     setWizardStatusMsg(null);
-    const isFritzUpnp = nasConn.protocol === 'fritz_upnp';
     const trimmedHost = nasConn.host.trim();
-    const trimmedNasUser = isFritzUpnp ? '' : nasConn.username.trim();
-    const hasNasSecret = !isFritzUpnp && Boolean(nasConn.secret && nasConn.secret.length > 0);
+    const trimmedNasUser = nasConn.username.trim();
+    const hasNasSecret = Boolean(nasConn.secret && nasConn.secret.length > 0);
     if (showOptionalNasSetup && (trimmedNasUser || hasNasSecret) && !trimmedHost) {
       setError(
         'Bitte gib für die eingetragenen NAS-Zugangsdaten noch Hostname/IP an — oder klappe die NAS-Freigabe aus.'
@@ -1606,17 +1675,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       <div className="flex items-center gap-2">
                         <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
                         <span className="text-xs sm:text-sm font-semibold text-white">
-                          FRITZ!Box UPnP / DLNA
+                          FRITZ!Box / FRITZ!NAS (UPnP / Challenge-Response)
                         </span>
                       </div>
                       <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 whitespace-nowrap">
-                        Ohne extra Anmeldung
+                        HTTP :80 + LAN-TLS Fallback
                       </span>
                     </div>
 
                     <p className="text-[11px] text-slate-400 leading-relaxed">
-                      Du hast eine FRITZ!Box im Heimnetz? Greife direkt über UPnP/DLNA auf den NVS
-                      zu — ohne extra Benutzername oder Passwort.
+                      Falls deine FRITZ!Box / FRITZ!NAS beim Zugriff nach Zugangsdaten fragt oder HTTPS
+                      einen Zertifikats-/Protokollfehler meldet, gib hier deine FRITZ!Box-Daten ein —
+                      EntenCenter weicht im Heimnetz automatisch auf lokales HTTP (Port 80) aus.
                     </p>
 
                     {bootstrap?.fritzDiscovery?.enabled && (
@@ -1629,7 +1699,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                               }`}
                             />
                             <span className="text-[11px] font-semibold text-slate-200">
-                              Fritzbox UPnP/DLNA-Discovery
+                              Fritzbox UPnP/DLNA- &amp; NAS-Discovery
                             </span>
                           </div>
                           <button
@@ -1662,10 +1732,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                                   <button
                                     key={dev.id}
                                     type="button"
-                                    onClick={() => setFritzUpnpHost(dev.ip)}
+                                    onClick={() => {
+                                      setFritzUpnpHost(dev.ip);
+                                      if (dev.httpsError || dev.port === '80') setFritzUseTls(false);
+                                    }}
                                     className="px-2 py-0.5 rounded bg-[#0B0E14] border border-emerald-500/40 text-[10px] font-mono text-emerald-200"
                                   >
                                     {dev.friendlyName} ({dev.ip})
+                                    {dev.requiresAuth ? ' · Login nötig' : ''}
                                   </button>
                                 ))}
                               </div>
@@ -1680,7 +1754,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                     )}
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {['fritz.box', '192.168.178.1'].map((presetHost) => (
+                      {['fritz.box', 'fritz.nas', '192.168.178.1'].map((presetHost) => (
                         <button
                           key={presetHost}
                           type="button"
@@ -1698,14 +1772,73 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                         type="text"
                         value={fritzUpnpHost}
                         onChange={(e) => setFritzUpnpHost(e.target.value)}
-                        placeholder="fritz.box"
+                        placeholder="z. B. 192.168.178.69 oder fritz.box"
                         aria-label="FRITZ!Box Hostname oder IP"
-                        className="flex-1 min-w-[130px] px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-emerald-400"
+                        className="flex-1 min-w-[140px] px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] font-mono text-white placeholder:text-slate-600 focus:outline-none focus:border-emerald-400"
                       />
                     </div>
 
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={fritzUsername}
+                        onChange={(e) => setFritzUsername(e.target.value)}
+                        placeholder="FRITZ!Box Benutzer (optional)"
+                        aria-label="FRITZ!Box Benutzername"
+                        className="px-2.5 py-1.5 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                      />
+                      <div className="relative flex items-center">
+                        <input
+                          type={showFritzPassword ? 'text' : 'password'}
+                          value={fritzPassword}
+                          onChange={(e) => setFritzPassword(e.target.value)}
+                          placeholder="FRITZ!Box-Kennwort (für FRITZ!NAS)"
+                          aria-label="FRITZ!Box-Kennwort"
+                          className="w-full px-2.5 py-1.5 pr-8 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowFritzPassword((v) => !v)}
+                          aria-label="FRITZ!Box-Kennwort anzeigen"
+                          className="absolute right-2 text-slate-400 hover:text-slate-200"
+                        >
+                          {showFritzPassword ? (
+                            <EyeOff className="w-3.5 h-3.5" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={fritzUseTls}
+                          onChange={(e) => setFritzUseTls(e.target.checked)}
+                          className="accent-emerald-400 rounded"
+                        />
+                        <span>HTTPS bevorzugen (mit autom. HTTP :80 LAN-Fallback)</span>
+                      </label>
+                      <button
+                        type="button"
+                        disabled={loading || fritzLoading}
+                        onClick={() => void handleTestFritzChallengeLogin()}
+                        className="text-sky-300 hover:text-sky-200 font-medium underline underline-offset-2"
+                      >
+                        FRITZ!Box-Login testen
+                      </button>
+                    </div>
+
+                    {fritzChallengeTestMsg && (
+                      <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/40 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                        {fritzChallengeTestMsg}
+                      </div>
+                    )}
+
                     <div className="flex flex-col sm:flex-row gap-2">
-                      {bootstrap?.fritzDiscovery?.enabled && (
+                      {bootstrap?.fritzDiscovery?.enabled && !fritzPassword && (
                         <button
                           type="button"
                           disabled={loading || fritzLoading}
@@ -1733,7 +1866,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                         <span>
                           {fritzLoading
                             ? 'Verbinde via FRITZ!Box...'
-                            : 'Ohne extra Anmeldung zugreifen'}
+                            : fritzPassword
+                              ? 'Mit FRITZ!Box-Zugangsdaten anmelden'
+                              : 'Mit FRITZ!Box verbinden'}
                         </span>
                       </button>
                     </div>
@@ -2310,16 +2445,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                   )}
 
                   {nasConn.protocol === 'fritz_upnp' ? (
-                    <div className="sm:col-span-2 rounded-lg bg-emerald-500/10 border border-emerald-500/35 p-3.5 space-y-2.5">
+                    <div className="sm:col-span-2 rounded-lg bg-emerald-500/10 border border-emerald-500/35 p-3.5 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
                           <span className="text-xs font-semibold text-white">
-                            FRITZ!Box UPnP / DLNA · Keine extra Anmeldung nötig
+                            FRITZ!Box / FRITZ!NAS (UPnP / Challenge-Response)
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5">
-                          {['fritz.box', '192.168.178.1'].map((presetHost) => (
+                          {['fritz.box', 'fritz.nas', '192.168.178.1'].map((presetHost) => (
                             <button
                               key={presetHost}
                               type="button"
@@ -2336,26 +2471,96 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                         </div>
                       </div>
                       <p className="text-[11px] text-slate-300 leading-relaxed">
-                        Im Heimnetz einer FRITZ!Box werden für den UPnP/DLNA-Mediaserver keine extra
-                        NAS-Anmeldedaten benötigt. Der Zugriff erfolgt inkl.{' '}
+                        Wenn deine FRITZ!Box einen Login vor dem FRITZ!NAS-Zugriff verlangt, trage hier
+                        optional deinen FRITZ!Box-Benutzer und dein Kennwort ein (bei HTTPS-Fehlern im LAN
+                        weicht EntenCenter automatisch auf HTTP Port 80 aus). Inklusive{' '}
                         <span className="font-semibold text-emerald-300">
                           NAS-Schreibrechten &amp; automatischem Profilordner
                         </span>
                         :
                       </p>
-                      <button
-                        type="button"
-                        disabled={loading || fritzLoading}
-                        onClick={() => void handleFritzUpnpAccess(nasConn.host || 'fritz.box')}
-                        className="px-3.5 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/45 text-xs font-semibold text-emerald-200 flex items-center gap-2 transition-colors whitespace-nowrap"
-                      >
-                        <Wifi className="w-3.5 h-3.5 text-emerald-300" />
-                        <span>
-                          {fritzLoading
-                            ? 'Verbinde via FRITZ!Box UPnP/DLNA...'
-                            : 'Direkt ohne extra Anmeldung auf NVS zugreifen'}
-                        </span>
-                      </button>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label
+                            htmlFor="reg-fritz-user"
+                            className="text-[11px] font-medium text-slate-300 block mb-1"
+                          >
+                            FRITZ!Box-Benutzer (optional)
+                          </label>
+                          <input
+                            id="reg-fritz-user"
+                            type="text"
+                            value={nasConn.username}
+                            onChange={(e) => setNasConn({ ...nasConn, username: e.target.value })}
+                            placeholder="z. B. fritz1234 oder leer"
+                            className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-emerald-400"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="reg-fritz-secret"
+                            className="text-[11px] font-medium text-slate-300 block mb-1"
+                          >
+                            FRITZ!Box-Kennwort (falls erforderlich)
+                          </label>
+                          <div className="relative flex items-center">
+                            <input
+                              id="reg-fritz-secret"
+                              type={showNasSecret ? 'text' : 'password'}
+                              value={nasConn.secret}
+                              onChange={(e) => setNasConn({ ...nasConn, secret: e.target.value })}
+                              placeholder="FRITZ!NAS Kennwort"
+                              className="w-full px-3 py-2 pr-9 rounded-lg bg-[#121722] border border-slate-800 text-xs sm:text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-emerald-400"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowNasSecret((v) => !v)}
+                              aria-label="FRITZ!Box Kennwort anzeigen"
+                              className="absolute right-2.5 text-slate-400 hover:text-slate-200"
+                            >
+                              {showNasSecret ? (
+                                <EyeOff className="w-4 h-4" />
+                              ) : (
+                                <Eye className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={nasConn.useTls}
+                            onChange={(e) => setNasConn({ ...nasConn, useTls: e.target.checked })}
+                            className="accent-emerald-400 rounded"
+                          />
+                          <span>HTTPS nutzen (automatischer HTTP-Fallback im LAN aktiv)</span>
+                        </label>
+                        <button
+                          type="button"
+                          disabled={loading || fritzLoading}
+                          onClick={() => {
+                            setFritzUpnpHost(nasConn.host || 'fritz.box');
+                            setFritzUsername(nasConn.username);
+                            setFritzPassword(nasConn.secret ?? '');
+                            setFritzUseTls(Boolean(nasConn.useTls));
+                            void handleFritzUpnpAccess(nasConn.host || 'fritz.box');
+                          }}
+                          className="px-3.5 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/45 text-xs font-semibold text-emerald-200 flex items-center gap-2 transition-colors whitespace-nowrap"
+                        >
+                          <Wifi className="w-3.5 h-3.5 text-emerald-300" />
+                          <span>
+                            {fritzLoading
+                              ? 'Verbinde via FRITZ!Box...'
+                              : nasConn.secret
+                                ? 'Direkt mit FRITZ!Box-Daten verbinden'
+                                : 'Direkt via FRITZ!Box verbinden'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <>

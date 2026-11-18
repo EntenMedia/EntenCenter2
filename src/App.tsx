@@ -86,6 +86,7 @@ import type { AdminSectionTab } from './components/AdminView';
 import { LiveClockBadge } from './components/LiveClockBadge';
 import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTable';
 import {
+  fritzBoxChallengeLoginNative,
   getEffectiveNasOrigin,
   getStoredSharedNasCertificate,
   isNativeAndroidShell,
@@ -365,6 +366,10 @@ export default function App() {
   const [fallbackSyncError, setFallbackSyncError] = useState<string | null>(null);
   const [fallbackSyncNotice, setFallbackSyncNotice] = useState<string | null>(null);
   const [fallbackDiagnosis, setFallbackDiagnosis] = useState<NativeServerDiagnosis | null>(null);
+  const [fallbackFritzUser, setFallbackFritzUser] = useState('');
+  const [fallbackFritzPass, setFallbackFritzPass] = useState('');
+  const [fallbackFritzBusy, setFallbackFritzBusy] = useState(false);
+  const [fallbackFritzResult, setFallbackFritzResult] = useState<string | null>(null);
 
   useEffect(() => {
     if (token) return;
@@ -2665,40 +2670,97 @@ export default function App() {
                             </span>
                           </div>
 
-                          {/* Hervorgehobene HTTP-400-Fehler-Analyse (Firewall / Port-Konflikt / Proxy) */}
-                          {nasDeepDiagResult.http400Analysis?.detected && (
-                            <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/50 space-y-1.5">
-                              <div className="flex items-start gap-2">
-                                <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                                <div className="min-w-0 flex-1 space-y-1">
-                                  <div className="flex flex-wrap items-center justify-between gap-1">
-                                    <span className="font-semibold text-rose-200">
-                                      HTTP {nasDeepDiagResult.http400Analysis.statusCode} auf Port{' '}
-                                      {nasDeepDiagResult.http400Analysis.port}
-                                    </span>
-                                    {nasDeepDiagResult.http400Analysis.serverHeader && (
-                                      <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-500/30 font-mono text-[10px] text-rose-200">
-                                        Server: {nasDeepDiagResult.http400Analysis.serverHeader}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-[11px] text-rose-100/90 leading-relaxed">
-                                    {nasDeepDiagResult.http400Analysis.summary}
-                                  </p>
-                                  <ul className="space-y-1 pt-0.5 text-[11px] text-slate-200">
-                                    {nasDeepDiagResult.http400Analysis.hints.map((hint, idx) => (
-                                      <li key={idx} className="flex items-start gap-1.5">
-                                        <span className="text-amber-300 font-mono shrink-0">
-                                          {idx + 1}.
-                                        </span>
-                                        <span className="leading-relaxed">{hint}</span>
-                                      </li>
-                                    ))}
-                                  </ul>
+                          {nasDeepDiagResult.fritzBoxInfo?.detected && (
+                            <div className="p-2.5 rounded-lg bg-sky-500/10 border border-sky-500/45 space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex items-center gap-1.5 font-semibold text-sky-200">
+                                  <Wifi className="w-4 h-4 text-sky-400 shrink-0" />
+                                  <span>{nasDeepDiagResult.fritzBoxInfo.friendlyName}</span>
                                 </div>
+                                <span className="px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-500/35 font-mono text-[10px] text-sky-200">
+                                  /login_sid.lua aktiv
+                                  {nasDeepDiagResult.fritzBoxInfo.requiresAuth ? ' · Login nötig' : ''}
+                                </span>
                               </div>
+                              <p className="text-[11px] text-slate-200 leading-relaxed">
+                                {nasDeepDiagResult.fritzBoxInfo.httpAvailable
+                                  ? 'HTTP (Port 80) erreichbar'
+                                  : 'HTTP (Port 80) nicht aktiv'}
+                                {' · '}
+                                {nasDeepDiagResult.fritzBoxInfo.httpsAvailable
+                                  ? 'HTTPS (Port 443) erreichbar'
+                                  : nasDeepDiagResult.fritzBoxInfo.httpsError
+                                    ? `HTTPS-Hinweis: ${nasDeepDiagResult.fritzBoxInfo.httpsError} (automatischer HTTP-Fallback im LAN aktiv)`
+                                    : 'HTTPS nicht aktiv (HTTP :80 wird automatisch genutzt)'}
+                              </p>
+                              {nasDeepDiagResult.fritzBoxInfo.requiresAuth && (
+                                <p className="text-[11px] text-amber-200">
+                                  Vor dem Zugriff auf FRITZ!NAS werden die FRITZ!Box-Zugangsdaten
+                                  (Benutzername optional + Kennwort) benötigt.
+                                </p>
+                              )}
                             </div>
                           )}
+
+                          {/* Hervorgehobene HTTP-400-Fehler-Analyse (Firewall / Port-Konflikt / Proxy) */}
+                          {nasDeepDiagResult.http400Analysis?.detected && (() => {
+                            const isFritzHttp400 =
+                              Boolean(nasDeepDiagResult.fritzBoxInfo?.detected) &&
+                              (nasDeepDiagResult.http400Analysis.port === 80 ||
+                                nasDeepDiagResult.http400Analysis.port === 443);
+                            return (
+                              <div
+                                className={`p-2.5 rounded-lg border space-y-1.5 ${
+                                  isFritzHttp400
+                                    ? 'bg-amber-500/10 border-amber-500/45'
+                                    : 'bg-rose-500/10 border-rose-500/50'
+                                }`}
+                              >
+                                <div className="flex items-start gap-2">
+                                  <ShieldAlert
+                                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                      isFritzHttp400 ? 'text-amber-400' : 'text-rose-400'
+                                    }`}
+                                  />
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex flex-wrap items-center justify-between gap-1">
+                                      <span
+                                        className={`font-semibold ${
+                                          isFritzHttp400 ? 'text-amber-200' : 'text-rose-200'
+                                        }`}
+                                      >
+                                        {isFritzHttp400
+                                          ? `FRITZ!Box Web/NAS auf Port ${nasDeepDiagResult.http400Analysis.port} (HTTP ${nasDeepDiagResult.http400Analysis.statusCode})`
+                                          : `HTTP ${nasDeepDiagResult.http400Analysis.statusCode} auf Port ${nasDeepDiagResult.http400Analysis.port}`}
+                                      </span>
+                                      {nasDeepDiagResult.http400Analysis.serverHeader && (
+                                        <span className="px-1.5 py-0.5 rounded bg-[#0B0E14] border border-slate-700 font-mono text-[10px] text-slate-200">
+                                          Server: {nasDeepDiagResult.http400Analysis.serverHeader}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p
+                                      className={`text-[11px] leading-relaxed ${
+                                        isFritzHttp400 ? 'text-amber-100/90' : 'text-rose-100/90'
+                                      }`}
+                                    >
+                                      {nasDeepDiagResult.http400Analysis.summary}
+                                    </p>
+                                    <ul className="space-y-1 pt-0.5 text-[11px] text-slate-200">
+                                      {nasDeepDiagResult.http400Analysis.hints.map((hint, idx) => (
+                                        <li key={idx} className="flex items-start gap-1.5">
+                                          <span className="text-amber-300 font-mono shrink-0">
+                                            {idx + 1}.
+                                          </span>
+                                          <span className="leading-relaxed">{hint}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })()}
 
                           {/* Findings / Erkannte Ursachen */}
                           {nasDeepDiagResult.findings.length > 0 && (
@@ -3135,6 +3197,104 @@ export default function App() {
               {fallbackSyncError && (
                 <div className="text-xs text-rose-200 bg-rose-950/50 border border-rose-800/70 rounded-lg px-3 py-2 space-y-2">
                   <p>{fallbackSyncError}</p>
+                  {(fallbackDiagnosis?.detectedFritzBox || fallbackDiagnosis?.fritzBoxInfo?.detected) && (
+                    <div className="rounded-lg bg-[#0B0E14]/90 border border-sky-500/40 p-2.5 space-y-2 text-slate-200">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="text-[11px] font-semibold text-sky-200 flex items-center gap-1.5">
+                          <Wifi className="w-3.5 h-3.5 text-sky-400" />
+                          {fallbackDiagnosis.fritzBoxInfo?.friendlyName ||
+                            `FRITZ!Box / FRITZ!NAS (${fallbackDiagnosis.resolvedIp || fallbackDiagnosis.host})`}
+                        </span>
+                        <span className="text-[10px] font-mono text-sky-300">
+                          {fallbackDiagnosis.fritzBoxInfo?.requiresAuth
+                            ? 'Zugangsdaten erforderlich'
+                            : 'Challenge-Response bereit'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={fallbackFritzUser}
+                          onChange={(e) => setFallbackFritzUser(e.target.value)}
+                          placeholder="FRITZ!Box-Benutzer (optional)"
+                          className="px-2.5 py-1.5 rounded bg-[#121722] border border-slate-700 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                        />
+                        <input
+                          type="password"
+                          value={fallbackFritzPass}
+                          onChange={(e) => setFallbackFritzPass(e.target.value)}
+                          placeholder="FRITZ!Box-Kennwort"
+                          className="px-2.5 py-1.5 rounded bg-[#121722] border border-slate-700 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={fallbackFritzBusy}
+                          onClick={async () => {
+                            const hostTarget =
+                              fallbackDiagnosis.resolvedIp ||
+                              fallbackDiagnosis.host ||
+                              fallbackServerInput.trim();
+                            if (!hostTarget) return;
+                            setFallbackFritzBusy(true);
+                            setFallbackFritzResult(null);
+                            try {
+                              const nativeRes = await fritzBoxChallengeLoginNative({
+                                host: hostTarget,
+                                port: fallbackDiagnosis.fritzBoxInfo?.httpAvailable ? 80 : 443,
+                                useTls: !fallbackDiagnosis.fritzBoxInfo?.httpAvailable,
+                                username: fallbackFritzUser.trim(),
+                                password: fallbackFritzPass,
+                                allowLocalSelfSignedTls: true,
+                                forceRefresh: true,
+                              });
+                              if (nativeRes?.ok) {
+                                const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+                                if (current) {
+                                  const updated: LocalOnboardingBuffer = {
+                                    ...current,
+                                    nasConnection: {
+                                      protocol: 'fritz_upnp',
+                                      host: hostTarget,
+                                      port: String(nativeRes.effectivePort || 80),
+                                      shareOrPath: '/MediaServer',
+                                      username: fallbackFritzUser.trim(),
+                                      secret: fallbackFritzPass,
+                                      useTls: nativeRes.effectiveScheme === 'https',
+                                    },
+                                    updatedAt: new Date().toISOString(),
+                                  };
+                                  writeLocalOnboardingBuffer(updated);
+                                  setFallbackBuffer(updated);
+                                }
+                                setFallbackFritzResult(
+                                  `FRITZ!Box Challenge-Response Login OK (SID ${nativeRes.sidPreview || 'aktiv'}${
+                                    nativeRes.httpsFallbackToHttp ? ' · HTTP-Fallback :80' : ''
+                                  }) & Zugangsdaten im Puffer gespeichert.`
+                                );
+                              } else {
+                                setFallbackFritzResult(
+                                  nativeRes?.error ||
+                                    'Challenge-Response Test fehlgeschlagen (HTTP / Kennwort prüfen).'
+                                );
+                              }
+                            } finally {
+                              setFallbackFritzBusy(false);
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 text-[11px] font-semibold transition-colors"
+                        >
+                          {fallbackFritzBusy
+                            ? 'Prüfe FRITZ!Box-Login…'
+                            : 'FRITZ!Box-Zugangsdaten testen & puffern'}
+                        </button>
+                        {fallbackFritzResult && (
+                          <span className="text-[11px] text-sky-200">{fallbackFritzResult}</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   {fallbackDiagnosis?.detectedPureNas &&
                     fallbackDiagnosis.openNasServices &&
                     fallbackDiagnosis.openNasServices.length > 0 && (

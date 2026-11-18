@@ -3221,8 +3221,8 @@ app.post('/api/nas/auth/fritz-tokenless', async (req: Request, res: Response) =>
   });
 });
 
-// NAS Auth: Direktzugriff auf NVS über FRITZ!Box UPnP / DLNA im Heimnetz (ohne extra Anmeldung)
-app.post('/api/nas/auth/fritz-upnp', (req: Request, res: Response) => {
+// NAS Auth: Direktzugriff auf NVS über FRITZ!Box UPnP / DLNA / FRITZ!NAS im Heimnetz (optional mit FRITZ!Box Challenge-Response)
+app.post('/api/nas/auth/fritz-upnp', async (req: Request, res: Response) => {
   const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
   const existingUsers = Object.values(users);
   const isFirstUser = existingUsers.length === 0;
@@ -3240,10 +3240,106 @@ app.post('/api/nas/auth/fritz-upnp', (req: Request, res: Response) => {
     host?: string;
     port?: string;
     shareOrPath?: string;
+    username?: string;
+    password?: string;
+    secret?: string;
+    useTls?: boolean;
+    skipVerify?: boolean;
   };
-  const host = (body.host ?? '').trim() || 'fritz.box';
-  const port = (body.port ?? '').trim() || '49000';
-  const shareOrPath = (body.shareOrPath ?? '').trim() || '/MediaServer';
+  const parsed = parseNasHostInput(
+    (body.host ?? '').trim() || 'fritz.box',
+    body.port ?? '',
+    body.shareOrPath ?? ''
+  );
+  const host = parsed.hostname || 'fritz.box';
+  const rawPort = parsed.port || '49000';
+  const shareOrPath = parsed.path || '/MediaServer';
+  const fritzUsername = (body.username ?? '').trim();
+  const fritzPassword = (body.password ?? body.secret ?? '').trim();
+  const requestedUseTls =
+    typeof body.useTls === 'boolean'
+      ? body.useTls
+      : parsed.explicitScheme === 'https' || rawPort === '443' || rawPort === '49443';
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const networkCfg = normalizeAdminNetworkConfig(settings.networkConfig);
+  const activeCert = readCurrentSecurityCertificate(settings);
+  const allowLocalSelfSignedTls = networkCfg.allowLocalSelfSignedTls;
+
+  let fritzProbe: Awaited<ReturnType<typeof FritzBoxSessionClient.probeLoginSid>> | null = null;
+  let effectivePort = rawPort;
+  let effectiveUseTls = requestedUseTls;
+  let fritzAuthenticated = false;
+  let httpsFallbackToHttp = false;
+  let httpsError: string | null = null;
+
+  if (!body.skipVerify) {
+    fritzProbe = await FritzBoxSessionClient.probeLoginSid(
+      host,
+      allowLocalSelfSignedTls,
+      activeCert?.pem ?? null,
+      850
+    ).catch(() => null);
+
+    if (fritzPassword.length > 0) {
+      const sessionClient = new FritzBoxSessionClient({
+        host,
+        port: rawPort === '49000' || rawPort === '49443' ? (requestedUseTls ? 443 : 80) : Number(rawPort),
+        useTls: requestedUseTls,
+        username: fritzUsername,
+        password: fritzPassword,
+        allowLocalSelfSignedTls,
+        customCaPem: activeCert?.pem ?? null,
+      });
+      const authRes = await sessionClient.getValidSession(true).catch(() => null);
+      if (authRes?.ok) {
+        fritzAuthenticated = true;
+        httpsFallbackToHttp = Boolean(authRes.httpsFallbackToHttp);
+        httpsError = authRes.httpsError ?? null;
+        if (authRes.effectiveScheme) {
+          effectiveUseTls = authRes.effectiveScheme === 'https';
+        }
+        if (authRes.effectivePort && (rawPort === '80' || rawPort === '443')) {
+          effectivePort = String(authRes.effectivePort);
+        }
+        const nextStoredFritz: StoredFritzSessionConfig = {
+          host: sessionClient.host,
+          port: authRes.effectivePort ?? sessionClient.port,
+          useTls: authRes.effectiveScheme ? authRes.effectiveScheme === 'https' : sessionClient.useTls,
+          username: fritzUsername,
+          encryptedPassword: encryptNasSecret(fritzPassword),
+          allowLocalSelfSignedTls,
+          updatedAt: new Date().toISOString(),
+          updatedBy: 'fritzbox_upnp',
+        };
+        writeJsonAtomic('fritz_session.json', nextStoredFritz);
+      } else if (fritzProbe?.detected) {
+        res.status(401).json({
+          error:
+            authRes?.error ||
+            'FRITZ!Box-Anmeldung fehlgeschlagen. Bitte FRITZ!Box-Benutzername und Kennwort prüfen.',
+          requiresFritzCredentials: true,
+          httpsFallbackToHttp: Boolean(authRes?.httpsFallbackToHttp),
+          httpsError: authRes?.httpsError ?? fritzProbe.httpsError,
+          probe: fritzProbe,
+        });
+        return;
+      }
+    } else if (fritzProbe?.detected && fritzProbe.requiresAuth) {
+      res.status(401).json({
+        error:
+          'Diese FRITZ!Box / FRITZ!NAS verlangt vor dem Zugriff eine Anmeldung (FRITZ!Box-Kennwort bzw. Benutzer + Kennwort).',
+        requiresFritzCredentials: true,
+        httpsFallbackToHttp: !fritzProbe.httpsAvailable && fritzProbe.httpAvailable,
+        httpsError: fritzProbe.httpsError,
+        probe: fritzProbe,
+      });
+      return;
+    }
+  }
 
   const upnpUsername = 'fritzbox_upnp';
   const hasAnyAdmin = existingUsers.some((u) => u.role === 'admin');
@@ -3268,7 +3364,7 @@ app.post('/api/nas/auth/fritz-upnp', (req: Request, res: Response) => {
     appendWal('FRITZ_UPNP_PROFILE_CREATED', upnpUsername, {
       role: upnpUser.role,
       host,
-      port,
+      port: effectivePort,
     });
   } else if (!hasAnyAdmin) {
     upnpUser.role = 'admin';
@@ -3278,17 +3374,21 @@ app.post('/api/nas/auth/fritz-upnp', (req: Request, res: Response) => {
 
   const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
   const defaults = getDefaultNasConnection();
+  const existingConn = connStore.users[upnpUsername];
   const nextRecord: StoredNasConnection = {
     ...defaults,
     protocol: 'fritz_upnp',
     host,
-    port,
+    port: effectivePort,
     shareOrPath,
-    username: '',
-    encryptedSecret: null,
+    username: fritzUsername || (fritzPassword ? '' : (existingConn?.username ?? '')),
+    encryptedSecret:
+      fritzPassword.length > 0
+        ? encryptNasSecret(fritzPassword)
+        : (existingConn?.encryptedSecret ?? null),
     accessMode: 'read_write',
     writePermissions: true,
-    useTls: false,
+    useTls: effectiveUseTls,
     updatedAt: new Date().toISOString(),
   };
   connStore.users[upnpUsername] = nextRecord;
@@ -3298,9 +3398,11 @@ app.post('/api/nas/auth/fritz-upnp', (req: Request, res: Response) => {
 
   appendWal('FRITZ_UPNP_AUTO_LOGIN', upnpUsername, {
     host,
-    port,
+    port: effectivePort,
     shareOrPath,
-    zeroExtraLogin: true,
+    zeroExtraLogin: fritzPassword.length === 0,
+    fritzAuthenticated,
+    httpsFallbackToHttp,
     writePermissions: true,
     profileFolder: profileFolder?.nasMountPath ?? null,
   });
@@ -3311,6 +3413,12 @@ app.post('/api/nas/auth/fritz-upnp', (req: Request, res: Response) => {
     user: serializeUser(upnpUser),
     nasConnection: toPublicNasConnection(nextRecord),
     profileFolder,
+    fritzAuth: {
+      authenticated: fritzAuthenticated,
+      requiresCredentials: Boolean(fritzProbe?.requiresAuth),
+      httpsFallbackToHttp,
+      httpsError,
+    },
   });
 });
 
@@ -8669,6 +8777,7 @@ async function discoverFritzDevicesOnNetwork(
     lastScanTimestamp: null,
   });
   const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+  const activeCert = readCurrentSecurityCertificate(settings);
   const subnets = getNasNetworkSubnets();
   const gatewayCandidates = subnets
     .map((sub) => {
@@ -8695,26 +8804,75 @@ async function discoverFritzDevicesOnNetwork(
     { scheme: 'http', port: probePort, path: '/igddesc.xml' },
   ];
 
+  const probeHostCandidate = async (host: string): Promise<FritzUpnpDiscoveredDevice | null> => {
+    const loginProbePromise = FritzBoxSessionClient.probeLoginSid(
+      host,
+      allowLocalSelfSignedTls,
+      activeCert?.pem ?? null,
+      650
+    ).catch(() => null);
+
+    let trDevice: FritzUpnpDiscoveredDevice | null = null;
+    for (const spec of endpointSpecs) {
+      const url = `${spec.scheme}://${host}:${spec.port}${spec.path}`;
+      const device = await fetchFritzUpnpDescriptor(
+        url,
+        host,
+        'http_upnp',
+        subnets,
+        config.subnetCidr,
+        '',
+        allowLocalSelfSignedTls
+      );
+      if (device) {
+        trDevice = device;
+        break;
+      }
+    }
+
+    const loginProbe = await loginProbePromise;
+    if (trDevice) {
+      if (loginProbe?.detected) {
+        trDevice.requiresAuth = loginProbe.requiresAuth;
+        trDevice.loginSidUrl = loginProbe.loginSidUrl ?? undefined;
+        trDevice.httpAvailable = loginProbe.httpAvailable;
+        trDevice.httpsAvailable = loginProbe.httpsAvailable;
+        trDevice.httpsError = loginProbe.httpsError;
+      }
+      return trDevice;
+    }
+
+    if (loginProbe?.detected) {
+      const resolvedIp = (await resolveHostnameToIpv4(host)) ?? host;
+      const matchedCidr = matchSubnetCidrForIp(resolvedIp, subnets, config.subnetCidr);
+      return {
+        id: `${resolvedIp}:${loginProbe.preferredPort}`,
+        friendlyName: loginProbe.friendlyName || `FRITZ!Box / FRITZ!NAS (${host})`,
+        host,
+        ip: resolvedIp,
+        port: String(loginProbe.preferredPort || 80),
+        locationUrl:
+          loginProbe.loginSidUrl ||
+          `${loginProbe.preferredScheme || 'http'}://${host}:${loginProbe.preferredPort || 80}/login_sid.lua`,
+        manufacturer: 'AVM Berlin',
+        source: 'http_upnp',
+        sameSubnet: matchedCidr !== null,
+        subnetCidr: matchedCidr,
+        discoveredAt: new Date().toISOString(),
+        requiresAuth: loginProbe.requiresAuth,
+        loginSidUrl: loginProbe.loginSidUrl ?? undefined,
+        httpAvailable: loginProbe.httpAvailable,
+        httpsAvailable: loginProbe.httpsAvailable,
+        httpsError: loginProbe.httpsError,
+      };
+    }
+
+    return null;
+  };
+
   const [ssdpHits, httpCandidates] = await Promise.all([
     runSsdpFritzSearch(),
-    Promise.all(
-      probeHosts.map(async (host) => {
-        for (const spec of endpointSpecs) {
-          const url = `${spec.scheme}://${host}:${spec.port}${spec.path}`;
-          const device = await fetchFritzUpnpDescriptor(
-            url,
-            host,
-            'http_upnp',
-            subnets,
-            config.subnetCidr,
-            '',
-            allowLocalSelfSignedTls
-          );
-          if (device) return device;
-        }
-        return null;
-      })
-    ),
+    Promise.all(probeHosts.map((host) => probeHostCandidate(host))),
   ]);
 
   const ssdpDevices = await Promise.all(
@@ -8731,10 +8889,65 @@ async function discoverFritzDevicesOnNetwork(
     )
   );
 
+  // Zusätzlicher schneller /24-Subnetz-Sweep auf Port 80 & 49000, damit auch eine FRITZ!Box / IP-Client wie .69 gefunden wird
+  const knownIps = new Set(
+    [...ssdpDevices, ...httpCandidates]
+      .filter((d): d is FritzUpnpDiscoveredDevice => Boolean(d))
+      .map((d) => d.ip)
+  );
+
+  const extraSubnetDevices: FritzUpnpDiscoveredDevice[] = [];
+  const privateSubnets = subnets.filter((sub) => {
+    const firstOctet = (sub.networkInt >>> 24) & 255;
+    const secondOctet = (sub.networkInt >>> 16) & 255;
+    return (
+      firstOctet === 10 ||
+      (firstOctet === 192 && secondOctet === 168) ||
+      (firstOctet === 172 && secondOctet >= 16 && secondOctet <= 31)
+    );
+  });
+
+  if (privateSubnets.length > 0) {
+    const candidateIps: string[] = [];
+    for (const sub of privateSubnets.slice(0, 1)) {
+      const base = sub.networkInt & 0xffffff00;
+      for (let hostOctet = 1; hostOctet <= 254; hostOctet += 1) {
+        const ip = intToIpv4((base | hostOctet) >>> 0);
+        if (!knownIps.has(ip)) candidateIps.push(ip);
+      }
+    }
+
+    const responsiveIps: string[] = [];
+    const batchSize = 64;
+    for (let i = 0; i < candidateIps.length; i += batchSize) {
+      const slice = candidateIps.slice(i, i + batchSize);
+      const batchRes = await Promise.all(
+        slice.map(async (ip) => {
+          const [p80, p49000] = await Promise.all([
+            probeTcpConnection(ip, 80, 180),
+            probeTcpConnection(ip, 49000, 180),
+          ]);
+          return p80.ok || p49000.ok ? ip : null;
+        })
+      );
+      for (const hitIp of batchRes) {
+        if (hitIp) responsiveIps.push(hitIp);
+      }
+    }
+
+    if (responsiveIps.length > 0) {
+      const scanned = await Promise.all(responsiveIps.slice(0, 16).map((ip) => probeHostCandidate(ip)));
+      for (const dev of scanned) {
+        if (dev) extraSubnetDevices.push(dev);
+      }
+    }
+  }
+
   const byId = new Map<string, FritzUpnpDiscoveredDevice>();
-  for (const dev of [...ssdpDevices, ...httpCandidates]) {
+  for (const dev of [...ssdpDevices, ...httpCandidates, ...extraSubnetDevices]) {
     if (!dev) continue;
-    if (!byId.has(dev.id)) {
+    const key = `${dev.ip}:${dev.port}`;
+    if (!byId.has(dev.id) && !byId.has(key)) {
       byId.set(dev.id, dev);
     }
   }
@@ -10011,41 +10224,93 @@ app.post('/api/nas/network/deep-diagnostics', requireNasAuth, async (req: Authed
   const targetEntry = portMatrix.find((p) => p.port === targetPort);
   const entenCenterPort = portMatrix.find((p) => p.isEntenCenter);
   const port3000Entry = portMatrix.find((p) => p.port === 3000);
+  const port80Or443Open = portMatrix.some((p) => p.tcpOpen && (p.port === 80 || p.port === 443));
+  const looksLikeFritzHost =
+    hostname.toLowerCase().includes('fritz') ||
+    port80Or443Open ||
+    targetPort === 49000 ||
+    targetPort === 49443;
+
+  let fritzBoxInfo: DeepNetworkDiagnosticsResult['fritzBoxInfo'] = null;
+  if (!entenCenterPort && looksLikeFritzHost) {
+    const activeCert = readCurrentSecurityCertificate(settings);
+    const fritzProbe = await FritzBoxSessionClient.probeLoginSid(
+      resolvedIp,
+      networkConfig.allowLocalSelfSignedTls,
+      activeCert?.pem ?? null,
+      1100
+    ).catch(() => null);
+    if (fritzProbe?.detected) {
+      fritzBoxInfo = {
+        detected: true,
+        friendlyName: fritzProbe.friendlyName,
+        tr064Available: fritzProbe.tr064Available,
+        loginSidAvailable: true,
+        requiresAuth: fritzProbe.requiresAuth,
+        httpAvailable: fritzProbe.httpAvailable,
+        httpsAvailable: fritzProbe.httpsAvailable,
+        httpsError: fritzProbe.httpsError,
+        loginSidUrl: fritzProbe.loginSidUrl,
+      };
+      for (const entry of portMatrix) {
+        if ((entry.port === 80 || entry.port === 443) && entry.tcpOpen && !entry.serverHeader) {
+          entry.serverHeader = 'FRITZ!Box / AVM WebUI';
+        }
+      }
+    }
+  }
 
   let http400Analysis: Http400DiagnosticDetail | null = null;
   if (http400Entry && http400Entry.httpStatus) {
     const causes: Http400DiagnosticDetail['probableCauses'] = [];
     const hints: string[] = [];
 
-    if (http400Entry.port === 80 || http400Entry.port === 443 || http400Entry.port === 8080) {
-      causes.push('port_conflict');
-      hints.push(
-        `Port-Konflikt wahrscheinlich: Auf Port ${http400Entry.port} antwortet bereits ein anderer Dienst${
-          http400Entry.serverHeader ? ` (${http400Entry.serverHeader})` : ''
-        } mit HTTP ${http400Entry.httpStatus} — dort läuft kein direktes EntenCenter-Backend.`
-      );
-    }
-    if (http400Entry.port === 443 || http400Entry.port === 8443 || http400Entry.port === 5001 || http400Entry.port === 80) {
+    if (fritzBoxInfo?.detected && (http400Entry.port === 80 || http400Entry.port === 443)) {
       causes.push('tls_on_http_port');
       hints.push(
-        'Protokoll-Mismatch (HTTP vs. HTTPS): Prüfe, ob der Port HTTPS/TLS erwartet oder ein HTTP-Redirect auf HTTPS fehlt.'
+        `Auf Port ${http400Entry.port} läuft das FRITZ!Box / FRITZ!NAS Web-Interface (/login_sid.lua erkannt), kein EntenCenter-Server.`
       );
-    }
-    causes.push('proxy_header_filter');
-    hints.push(
-      'Reverse-Proxy / Header-Filter: Nginx, Apache, Synology Reverse Proxy oder Traefik weisen Anfragen ohne passenden Host-Header, CORS-/Private-Network-Header oder WebSocket-Upgrade oft mit HTTP 400 ab.'
-    );
-    if (port3000Entry && !port3000Entry.tcpOpen) {
-      causes.push('firewall_or_wrong_service');
       hints.push(
-        port3000Entry.errorCode === 'ETIMEDOUT'
-          ? 'Firewall-Blockade auf Port 3000: Pakete verwerfen (ETIMEDOUT). Gib Port 3000/TCP in NAS-Firewall und Router frei.'
-          : 'Port 3000 lehnt Verbindungen ab (ECONNREFUSED): EntenCenter-Server ist nicht gestartet oder lauscht nur auf 127.0.0.1 statt 0.0.0.0.'
+        fritzBoxInfo.httpsError
+          ? `HTTPS/TLS-Hinweis: ${fritzBoxInfo.httpsError} — EntenCenter nutzt im LAN automatisch HTTP (Port 80).`
+          : 'Verbinde dich im Login-Bereich oder NAS-Speicher-Wizard mit FRITZ!Box-Protokoll oder SMB (Port 445).'
       );
-    } else if (entenCenterPort && entenCenterPort.port !== http400Entry.port) {
+      if (fritzBoxInfo.requiresAuth) {
+        hints.push(
+          'FRITZ!NAS verlangt vor dem Zugriff eine Anmeldung (FRITZ!Box-Benutzername optional + Kennwort).'
+        );
+      }
+    } else {
+      if (http400Entry.port === 80 || http400Entry.port === 443 || http400Entry.port === 8080) {
+        causes.push('port_conflict');
+        hints.push(
+          `Port-Konflikt wahrscheinlich: Auf Port ${http400Entry.port} antwortet bereits ein anderer Dienst${
+            http400Entry.serverHeader ? ` (${http400Entry.serverHeader})` : ''
+          } mit HTTP ${http400Entry.httpStatus} — dort läuft kein direktes EntenCenter-Backend.`
+        );
+      }
+      if (http400Entry.port === 443 || http400Entry.port === 8443 || http400Entry.port === 5001 || http400Entry.port === 80) {
+        causes.push('tls_on_http_port');
+        hints.push(
+          'Protokoll-Mismatch (HTTP vs. HTTPS): Prüfe, ob der Port HTTPS/TLS erwartet oder ein HTTP-Redirect auf HTTPS fehlt.'
+        );
+      }
+      causes.push('proxy_header_filter');
       hints.push(
-        `EntenCenter-Backend läuft stattdessen auf Port ${entenCenterPort.port}! Ändere die Ziel-URL auf Port :${entenCenterPort.port}.`
+        'Reverse-Proxy / Header-Filter: Nginx, Apache, Synology Reverse Proxy oder Traefik weisen Anfragen ohne passenden Host-Header, CORS-/Private-Network-Header oder WebSocket-Upgrade oft mit HTTP 400 ab.'
       );
+      if (port3000Entry && !port3000Entry.tcpOpen) {
+        causes.push('firewall_or_wrong_service');
+        hints.push(
+          port3000Entry.errorCode === 'ETIMEDOUT'
+            ? 'Firewall-Blockade auf Port 3000: Pakete verwerfen (ETIMEDOUT). Gib Port 3000/TCP in NAS-Firewall und Router frei.'
+            : 'Port 3000 lehnt Verbindungen ab (ECONNREFUSED): EntenCenter-Server ist nicht gestartet oder lauscht nur auf 127.0.0.1 statt 0.0.0.0.'
+        );
+      } else if (entenCenterPort && entenCenterPort.port !== http400Entry.port) {
+        hints.push(
+          `EntenCenter-Backend läuft stattdessen auf Port ${entenCenterPort.port}! Ändere die Ziel-URL auf Port :${entenCenterPort.port}.`
+        );
+      }
     }
 
     http400Analysis = {
@@ -10054,7 +10319,10 @@ app.post('/api/nas/network/deep-diagnostics', requireNasAuth, async (req: Authed
       statusCode: http400Entry.httpStatus,
       serverHeader: http400Entry.serverHeader ?? null,
       probableCauses: causes,
-      summary: `HTTP ${http400Entry.httpStatus} auf Port ${http400Entry.port} deutet auf einen Port-Konflikt, fehlende HTTPS/Proxy-Header oder einen fremden NAS-/Webdienst hin.`,
+      summary:
+        fritzBoxInfo?.detected && (http400Entry.port === 80 || http400Entry.port === 443)
+          ? `Port ${http400Entry.port} liefert erwartungsgemäß HTTP ${http400Entry.httpStatus} auf /api/nas/auth/bootstrap, da dort deine FRITZ!Box / FRITZ!NAS antwortet.`
+          : `HTTP ${http400Entry.httpStatus} auf Port ${http400Entry.port} deutet auf einen Port-Konflikt, fehlende HTTPS/Proxy-Header oder einen fremden NAS-/Webdienst hin.`,
       hints,
     };
   }
@@ -10073,11 +10341,29 @@ app.post('/api/nas/network/deep-diagnostics', requireNasAuth, async (req: Authed
     });
   }
 
-  if (http400Analysis) {
+  if (fritzBoxInfo?.detected) {
     findings.push({
-      severity: 'error',
+      severity: 'info',
+      code: 'FRITZBOX_DETECTED',
+      title: `FRITZ!Box / FRITZ!NAS erkannt (${resolvedIp})`,
+      detail: `${fritzBoxInfo.friendlyName} · /login_sid.lua erreichbar (${
+        fritzBoxInfo.httpAvailable ? 'HTTP:80 aktiv' : 'HTTP:80 aus'
+      }${fritzBoxInfo.httpsAvailable ? ', HTTPS:443 aktiv' : fritzBoxInfo.httpsError ? `, HTTPS-Hinweis: ${fritzBoxInfo.httpsError}` : ''}).`,
+      recommendation: fritzBoxInfo.requiresAuth
+        ? 'FRITZ!NAS erfordert vor dem Zugriff die Eingabe der FRITZ!Box-Zugangsdaten (Benutzername optional + Kennwort). EntenCenter nutzt im LAN bei HTTPS-Fehlern automatisch HTTP (Port 80).'
+        : 'Du kannst diese FRITZ!Box direkt im Anmeldebildschirm oder als FRITZ!NAS/SMB-Speicher einrichten.',
+    });
+  }
+
+  if (http400Analysis) {
+    const isExpectedFritzPort =
+      Boolean(fritzBoxInfo?.detected) && (http400Analysis.port === 80 || http400Analysis.port === 443);
+    findings.push({
+      severity: isExpectedFritzPort ? 'info' : 'error',
       code: `HTTP_${http400Analysis.statusCode}_CONFLICT`,
-      title: `HTTP ${http400Analysis.statusCode} auf Port ${http400Analysis.port} (Port-Konflikt / Proxy)`,
+      title: isExpectedFritzPort
+        ? `FRITZ!Box Web/NAS auf Port ${http400Analysis.port} (HTTP ${http400Analysis.statusCode} auf Bootstrap-Pfad)`
+        : `HTTP ${http400Analysis.statusCode} auf Port ${http400Analysis.port} (Port-Konflikt / Proxy)`,
       detail: http400Analysis.summary,
       recommendation: http400Analysis.hints[0] || 'Prüfe Port-Belegung und Reverse-Proxy-Regeln.',
     });
@@ -10124,12 +10410,15 @@ app.post('/api/nas/network/deep-diagnostics', requireNasAuth, async (req: Authed
   );
   if (!entenCenterPort && pureNasPorts.length > 0) {
     findings.push({
-      severity: 'warn',
+      severity: fritzBoxInfo?.detected ? 'info' : 'warn',
       code: 'PURE_NAS_STORAGE_ONLY',
-      title: 'NAS-Speicherdienste erkannt, aber kein EntenCenter-Backend',
+      title: fritzBoxInfo?.detected
+        ? 'FRITZ!NAS-Speicherfreigabe (SMB) erkannt'
+        : 'NAS-Speicherdienste erkannt, aber kein EntenCenter-Backend',
       detail: `Offene NAS-Ports: ${pureNasPorts.map((p) => `${p.label} (${p.port})`).join(', ')}.`,
-      recommendation:
-        'Trage diese IP als NAS-Speicherfreigabe (SMB/WebDAV/DSM) ein oder starte dort den EntenCenter-Server auf Port 3000.',
+      recommendation: fritzBoxInfo?.detected
+        ? 'Nutze diese IP mit FRITZ!Box Challenge-Response (/login_sid.lua) oder SMB (Port 445) als FRITZ!NAS-Speicherfreigabe.'
+        : 'Trage diese IP als NAS-Speicherfreigabe (SMB/WebDAV/DSM) ein oder starte dort den EntenCenter-Server auf Port 3000.',
     });
   }
 
@@ -10149,6 +10438,7 @@ app.post('/api/nas/network/deep-diagnostics', requireNasAuth, async (req: Authed
     traceroute,
     portMatrix,
     http400Analysis,
+    fritzBoxInfo,
     findings,
     executedOn: 'server',
     measuredAt: new Date().toISOString(),
@@ -11497,7 +11787,7 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
   const host = parsedEndpoint.hostname;
   const port = parsedEndpoint.port || (isFritzUpnp ? '49000' : '');
   const shareOrPath = parsedEndpoint.path || (isFritzUpnp ? '/MediaServer' : '');
-  const nasUser = isFritzUpnp ? '' : (body.username ?? '').trim();
+  const nasUser = (body.username ?? '').trim();
 
   if (!host) {
     res.status(400).json({ error: 'Bitte gib eine NAS-IP-Adresse, einen Hostnamen oder eine URL an.' });
@@ -11508,19 +11798,20 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
   const existing = store.users[username] ?? getDefaultNasConnection();
 
   let nextEncryptedSecret = existing.encryptedSecret ?? null;
-  if (isFritzUpnp || body.clearSecret) {
+  if (body.clearSecret) {
     nextEncryptedSecret = null;
   } else if (typeof body.secret === 'string' && body.secret.length > 0) {
     nextEncryptedSecret = encryptNasSecret(body.secret);
   }
 
-  const resolvedUseTls = isFritzUpnp
-    ? false
-    : typeof body.useTls === 'boolean'
+  const resolvedUseTls =
+    typeof body.useTls === 'boolean'
       ? body.useTls
       : parsedEndpoint.explicitScheme
         ? parsedEndpoint.explicitScheme === 'https'
-        : (existing.useTls ?? true);
+        : isFritzUpnp
+          ? port === '443' || port === '49443'
+          : (existing.useTls ?? true);
 
   const nextRecord: StoredNasConnection = {
     protocol: body.protocol,
@@ -11618,13 +11909,19 @@ app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, 
     return;
   }
 
-  const effectiveUseTls = isFritzUpnp
-    ? false
-    : typeof body.useTls === 'boolean'
+  const plainPassword =
+    typeof body.secret === 'string' && body.secret.length > 0
+      ? body.secret
+      : decryptNasSecret(saved?.encryptedSecret ?? null) || '';
+
+  const effectiveUseTls =
+    typeof body.useTls === 'boolean'
       ? body.useTls
       : parsedEndpoint.explicitScheme
         ? parsedEndpoint.explicitScheme === 'https'
-        : (saved?.useTls ?? true);
+        : isFritzUpnp
+          ? rawPort === '443' || rawPort === '49443'
+          : (saved?.useTls ?? true);
   const effectiveFtpsMode = body.ftpsTlsMode ?? saved?.ftpsTlsMode ?? 'explicit';
   const defaultPort = getDefaultPortForNasProtocol(protocol, effectiveUseTls, effectiveFtpsMode);
   const numericPort = parsedEndpoint.port ? Number(parsedEndpoint.port) : defaultPort;
@@ -11657,7 +11954,12 @@ app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, 
   const scopeLabel = isLan ? 'Lokales Netzwerk (LAN)' : 'Internet-Fernzugriff (Extern)';
 
   const tcp = await probeTcpConnection(resolvedIp, numericPort, 4000);
-  if (!tcp.ok) {
+  const fritzHttpFallbackTcp =
+    !tcp.ok && isFritzUpnp && isLan && (numericPort === 443 || numericPort === 49443)
+      ? await probeTcpConnection(resolvedIp, numericPort === 443 ? 80 : 49000, 2500)
+      : null;
+
+  if (!tcp.ok && !fritzHttpFallbackTcp?.ok) {
     const hint = isLan
       ? `Prüfe Firewall und ob der ${protocol.toUpperCase()}-Dienst auf Port ${numericPort} läuft.`
       : `Prüfe Router-Portweiterleitung (Port ${numericPort}), DynDNS/IPv4-Freigabe oder Firewall des externen NAS.`;
@@ -11684,13 +11986,15 @@ app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, 
   if (protocol === 'webdav' || protocol === 'api_token' || protocol === 'fritz_upnp') {
     const scheme =
       protocol === 'fritz_upnp'
-        ? parsedEndpoint.explicitScheme ?? (numericPort === 49443 || effectiveUseTls ? 'https' : 'http')
+        ? parsedEndpoint.explicitScheme ?? (numericPort === 49443 || numericPort === 443 || effectiveUseTls ? 'https' : 'http')
         : parsedEndpoint.explicitScheme ?? (effectiveUseTls ? 'https' : 'http');
     const probePath =
       protocol === 'fritz_upnp'
         ? numericPort === 49443
           ? '/tr64desc.xml'
-          : '/MediaServerDevDesc.xml'
+          : numericPort === 80 || numericPort === 443
+            ? '/login_sid.lua'
+            : '/MediaServerDevDesc.xml'
         : parsedEndpoint.path || '/';
     const probeUrl = `${scheme}://${hostname}:${numericPort}${probePath.startsWith('/') ? probePath : `/${probePath}`}`;
     try {
@@ -11725,17 +12029,73 @@ app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, 
   }
 
   let fritzDeviceLabel = '';
+  let fritzAuthNote = '';
+  let fritzRequiresCredentials = false;
+  let fritzHttpsFallbackToHttp = false;
   if (isFritzUpnp) {
-    const fritzClient = new FritzBoxSessionClient({
-      host: hostname,
-      port: numericPort,
-      useTls: parsedEndpoint.explicitScheme === 'https' || numericPort === 49443,
+    const fritzProbe = await FritzBoxSessionClient.probeLoginSid(
+      hostname,
       allowLocalSelfSignedTls,
-      customCaPem: activeCert?.pem ?? null,
-    });
-    const tr064 = await fritzClient.fetchTr064DeviceInfo().catch(() => null);
-    if (tr064?.friendlyName) {
-      fritzDeviceLabel = ` · ${tr064.friendlyName}`;
+      activeCert?.pem ?? null,
+      1200
+    ).catch(() => null);
+    if (fritzProbe?.detected) {
+      fritzRequiresCredentials = fritzProbe.requiresAuth;
+      if (!fritzProbe.httpsAvailable && fritzProbe.httpAvailable && (effectiveUseTls || numericPort === 443)) {
+        fritzHttpsFallbackToHttp = true;
+      }
+      if (plainPassword.length > 0) {
+        const fritzClient = new FritzBoxSessionClient({
+          host: hostname,
+          port: numericPort === 49000 || numericPort === 49443 ? (effectiveUseTls ? 443 : 80) : numericPort,
+          useTls: parsedEndpoint.explicitScheme === 'https' || effectiveUseTls || numericPort === 443 || numericPort === 49443,
+          username: nasUser,
+          password: plainPassword,
+          allowLocalSelfSignedTls,
+          customCaPem: activeCert?.pem ?? null,
+        });
+        const authRes = await fritzClient.getValidSession(true).catch(() => null);
+        if (!authRes?.ok) {
+          res.status(401).json({
+            ok: false,
+            requiresFritzCredentials: true,
+            httpsFallbackToHttp: Boolean(authRes?.httpsFallbackToHttp),
+            error:
+              authRes?.error ||
+              'FRITZ!Box Challenge-Response Anmeldung fehlgeschlagen. Bitte FRITZ!Box-Benutzername und Kennwort prüfen.',
+          });
+          return;
+        }
+        fritzHttpsFallbackToHttp = Boolean(authRes.httpsFallbackToHttp);
+        fritzAuthNote = fritzHttpsFallbackToHttp
+          ? ' · FRITZ!Box Login OK (automatischer HTTP-Fallback im LAN)'
+          : ' · FRITZ!Box Challenge-Response Session OK';
+        const tr064 = await fritzClient.fetchTr064DeviceInfo().catch(() => null);
+        if (tr064?.friendlyName) {
+          fritzDeviceLabel = ` · ${tr064.friendlyName}`;
+        }
+      } else if (fritzProbe.requiresAuth) {
+        res.status(401).json({
+          ok: false,
+          requiresFritzCredentials: true,
+          httpsFallbackToHttp: fritzHttpsFallbackToHttp,
+          error:
+            'Diese FRITZ!Box / FRITZ!NAS verlangt vor dem Zugriff eine Anmeldung. Bitte gib dein FRITZ!Box-Kennwort (und ggf. Benutzernamen) ein.',
+        });
+        return;
+      }
+    } else {
+      const fritzClient = new FritzBoxSessionClient({
+        host: hostname,
+        port: numericPort,
+        useTls: parsedEndpoint.explicitScheme === 'https' || numericPort === 49443,
+        allowLocalSelfSignedTls,
+        customCaPem: activeCert?.pem ?? null,
+      });
+      const tr064 = await fritzClient.fetchTr064DeviceInfo().catch(() => null);
+      if (tr064?.friendlyName) {
+        fritzDeviceLabel = ` · ${tr064.friendlyName}`;
+      }
     }
   }
 
@@ -11750,9 +12110,11 @@ app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, 
     writable: nasWritable,
     writePermissions: isFritzUpnp ? true : hasNasWriteAccess(username),
     tlsBypassedForLocalSelfSigned,
+    httpsFallbackToHttp: fritzHttpsFallbackToHttp,
+    requiresFritzCredentials: fritzRequiresCredentials,
     profileFolder,
     message: isFritzUpnp
-      ? `FRITZ!Box UPnP/TR-064 (${hostname}:${numericPort}${fritzDeviceLabel}) über ${scopeLabel} erreichbar${httpNote} · Lese- & Schreibrechte auf dem NAS aktiv${
+      ? `FRITZ!Box / FRITZ!NAS (${hostname}:${numericPort}${fritzDeviceLabel}) über ${scopeLabel} erreichbar${httpNote}${fritzAuthNote} · Lese- & Schreibrechte auf dem NAS aktiv${
           profileFolder?.nasMountPath ? ` (${profileFolder.nasMountPath})` : ''
         }.`
       : `${protocol.toUpperCase()} unter ${hostname}:${numericPort} (${resolvedIp}) über ${scopeLabel} erreichbar & Zugangsdaten im NAS-Vault validiert${httpNote}.`,

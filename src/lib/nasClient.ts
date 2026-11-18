@@ -67,6 +67,8 @@ export interface NativeServerDiagnosis {
   matchedBaseUrl?: string | null;
   port3000Reachable?: boolean;
   detectedPureNas?: boolean;
+  detectedFritzBox?: boolean;
+  fritzBoxInfo?: DeepNetworkDiagnosticsResult['fritzBoxInfo'];
   openNasServices?: Array<{
     protocol: NasProtocolId;
     port: string;
@@ -820,6 +822,60 @@ async function probeClientUpnpDescriptors(
           // Host im aktuellen Browser/WebView-Kontext nicht erreichbar oder CORS-geschützt
         }
       }
+
+      // Zusätzlich direkt FRITZ!OS /login_sid.lua auf :80 (HTTP) und :443 (HTTPS) prüfen
+      const loginSidSpecs: Array<{ scheme: 'http' | 'https'; port: string }> = isHttpsPage
+        ? [{ scheme: 'https', port: '443' }]
+        : [
+            { scheme: 'http', port: '80' },
+            { scheme: 'https', port: '443' },
+          ];
+      for (const spec of loginSidSpecs) {
+        const sidUrl = `${spec.scheme}://${host}:${spec.port}/login_sid.lua`;
+        try {
+          const res = await nasFetch(
+            sidUrl,
+            {
+              method: 'GET',
+              signal: AbortSignal.timeout(controllerTimeout),
+            },
+            controllerTimeout
+          );
+          if (!res.ok) continue;
+          const xml = await res.text();
+          if (xml.includes('<SessionInfo>') && xml.includes('<Challenge>')) {
+            const sidVal = extractXmlValue(xml, 'SID');
+            const sameSlash24 =
+              Boolean(nasHostIp && isSameSlash24Subnet(host, nasHostIp)) ||
+              localSubnets.some((cidr) => isSameSlash24Subnet(host, cidr.split('/')[0] ?? ''));
+            return {
+              id: `fritz-loginsid-${host}`,
+              friendlyName: `FRITZ!Box / FRITZ!NAS (${host})`,
+              host,
+              ip: host,
+              port: spec.port,
+              locationUrl: sidUrl,
+              manufacturer: 'AVM Berlin',
+              modelName: 'FRITZ!OS WebUI / NAS',
+              source: 'http_upnp',
+              sameSubnet: sameSlash24,
+              subnetCidr:
+                sameSlash24 && isIpv4Address(host)
+                  ? `${host.split('.').slice(0, 3).join('.')}.0/24`
+                  : null,
+              discoveredAt: new Date().toISOString(),
+              requiresAuth: !sidVal || sidVal === '0000000000000000',
+              loginSidUrl: sidUrl,
+              httpAvailable: spec.scheme === 'http',
+              httpsAvailable: spec.scheme === 'https',
+              httpsError: null,
+            };
+          }
+        } catch {
+          // /login_sid.lua in diesem Kontext nicht erreichbar
+        }
+      }
+
       return null;
     })
   );
@@ -1496,6 +1552,58 @@ export async function runDeepNetworkDiagnostics(options?: {
   const latencies = reachablePorts.map((p) => p.latencyMs as number);
   const entenCenterEntry = portMatrix.find((p) => p.isEntenCenter) ?? null;
   const port3000Entry = portMatrix.find((p) => p.port === 3000) ?? null;
+
+  // FRITZ!Box /login_sid.lua Erkennung im Browser-Fallback
+  let fritzBoxInfo: DeepNetworkDiagnosticsResult['fritzBoxInfo'] = null;
+  const isHttpsContext = typeof window !== 'undefined' && window.location.protocol === 'https:' && !isNativeAndroidShell();
+  const fritzSchemes: Array<{ scheme: 'http' | 'https'; port: number }> = isHttpsContext
+    ? [{ scheme: 'https', port: 443 }]
+    : [
+        { scheme: 'http', port: 80 },
+        { scheme: 'https', port: 443 },
+      ];
+  let httpAvailable = false;
+  let httpsAvailable = false;
+  let httpsError: string | null = null;
+  let requiresAuth = false;
+  let loginSidUrl: string | null = null;
+  for (const spec of fritzSchemes) {
+    try {
+      const sidUrl = `${spec.scheme}://${hostname}:${spec.port}/login_sid.lua`;
+      const sidRes = await fetch(sidUrl, {
+        method: 'GET',
+        signal: AbortSignal.timeout(1800),
+      });
+      const bodyText = await sidRes.text().catch(() => '');
+      if (sidRes.ok && bodyText.includes('<SessionInfo>') && bodyText.includes('<Challenge>')) {
+        const sidVal = extractXmlValue(bodyText, 'SID');
+        if (spec.scheme === 'http') httpAvailable = true;
+        if (spec.scheme === 'https') httpsAvailable = true;
+        if (!loginSidUrl) loginSidUrl = sidUrl;
+        if (!sidVal || sidVal === '0000000000000000') requiresAuth = true;
+      } else if (spec.scheme === 'https' && !sidRes.ok) {
+        httpsError = `HTTPS HTTP ${sidRes.status}`;
+      }
+    } catch (err) {
+      if (spec.scheme === 'https') {
+        httpsError = err instanceof Error ? err.message : 'HTTPS-Fehler';
+      }
+    }
+  }
+  if (httpAvailable || httpsAvailable) {
+    fritzBoxInfo = {
+      detected: true,
+      friendlyName: `FRITZ!Box (${hostname})`,
+      tr064Available: false,
+      loginSidAvailable: true,
+      requiresAuth,
+      httpAvailable,
+      httpsAvailable,
+      httpsError,
+      loginSidUrl,
+    };
+  }
+
   const http400Entry =
     portMatrix.find((p) => p.port === targetPort && p.httpStatus && p.httpStatus >= 400 && p.httpStatus < 500) ??
     portMatrix.find((p) => p.httpStatus === 400) ??
@@ -1513,6 +1621,21 @@ export async function runDeepNetworkDiagnostics(options?: {
       : null;
 
   const findings: NetworkDiagnosticFinding[] = [];
+  if (fritzBoxInfo?.detected) {
+    findings.push({
+      severity: 'info',
+      code: 'FRITZBOX_DETECTED',
+      title: `${fritzBoxInfo.friendlyName} erkannt${
+        fritzBoxInfo.requiresAuth ? ' · FRITZ!Box-Login erforderlich' : ''
+      }`,
+      detail: fritzBoxInfo.httpsAvailable
+        ? 'FRITZ!OS WebUI / FRITZ!NAS antwortet per HTTPS & HTTP (/login_sid.lua).'
+        : 'HTTPS liefert auf diesem Gerät einen Fehler/Zertifikatsfehler — im lokalen WLAN weicht EntenCenter automatisch auf HTTP (:80) aus.',
+      recommendation: fritzBoxInfo.requiresAuth
+        ? 'Gib deine FRITZ!Box/FRITZ!NAS Zugangsdaten (Benutzername optional + Kennwort) ein.'
+        : 'Im Menü „FRITZ!Box / UPnP“ oder im Wizard direkt verbinden.',
+    });
+  }
   if (entenCenterEntry) {
     findings.push({
       severity: 'ok',
@@ -1526,12 +1649,25 @@ export async function runDeepNetworkDiagnostics(options?: {
     });
   }
   if (http400Analysis) {
+    const isFritzWebConflict = Boolean(
+      fritzBoxInfo?.detected && (http400Analysis.port === 80 || http400Analysis.port === 443)
+    );
     findings.push({
-      severity: 'error',
+      severity: isFritzWebConflict ? 'info' : 'error',
       code: `HTTP_${http400Analysis.statusCode}_CONFLICT`,
-      title: `HTTP ${http400Analysis.statusCode} auf Port ${http400Analysis.port} (Port-Konflikt / Proxy)`,
-      detail: http400Analysis.summary,
-      recommendation: http400Analysis.hints[0] || 'Prüfe Port-Belegung und Reverse-Proxy-Regeln.',
+      title: isFritzWebConflict
+        ? `FRITZ!NAS WebUI auf Port ${http400Analysis.port} (erwartet /login_sid.lua statt EntenCenter-API)`
+        : `HTTP ${http400Analysis.statusCode} auf Port ${http400Analysis.port} (Port-Konflikt / Proxy)`,
+      detail: isFritzWebConflict
+        ? `Auf Port ${http400Analysis.port} läuft das AVM FRITZ!OS Webinterface (keine direkte EntenCenter-API).${
+            !fritzBoxInfo?.httpsAvailable && fritzBoxInfo?.httpAvailable
+              ? ' Bei HTTPS-Fehlern greift automatisch der LAN-HTTP-Fallback auf Port 80.'
+              : ''
+          }`
+        : http400Analysis.summary,
+      recommendation: isFritzWebConflict
+        ? 'Nutze als Anmeldeweg „FRITZ!Box UPnP / NAS“ mit deinen FRITZ!Box-Zugangsdaten oder trage unten SMB / FRITZ!Box ein.'
+        : http400Analysis.hints[0] || 'Prüfe Port-Belegung und Reverse-Proxy-Regeln.',
     });
   }
   const targetEntry = portMatrix.find((p) => p.port === targetPort);
@@ -1603,6 +1739,7 @@ export async function runDeepNetworkDiagnostics(options?: {
     },
     portMatrix,
     http400Analysis,
+    fritzBoxInfo,
     findings,
     executedOn: 'browser_fallback',
     measuredAt: new Date().toISOString(),
@@ -1697,6 +1834,46 @@ export async function refreshSharedNasCertificateFromNas(
     const cert = data?.certificate ?? null;
     syncSharedNasCertificate(cert, cleanOrigin || getEffectiveNasOrigin());
     return cert;
+  } catch {
+    return null;
+  }
+}
+
+export interface NativeFritzChallengeLoginResult {
+  ok: boolean;
+  reused?: boolean;
+  sid?: string;
+  sidPreview?: string | null;
+  challenge?: string;
+  requiresAuth?: boolean;
+  blockTimeSec?: number;
+  tr064Available?: boolean;
+  friendlyName?: string | null;
+  modelName?: string | null;
+  httpsFallbackToHttp?: boolean;
+  httpsError?: string | null;
+  effectiveScheme?: 'http' | 'https';
+  effectivePort?: number;
+  error?: string | null;
+}
+
+export async function fritzBoxChallengeLoginNative(request: {
+  host: string;
+  port?: number;
+  useTls?: boolean;
+  username?: string;
+  password?: string;
+  allowLocalSelfSignedTls?: boolean;
+  forceRefresh?: boolean;
+}): Promise<NativeFritzChallengeLoginResult | null> {
+  if (typeof window === 'undefined' || !isNativeAndroidShell()) return null;
+  const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+  if (!bridge?.fritzBoxChallengeLogin) return null;
+
+  try {
+    const raw = bridge.fritzBoxChallengeLogin(JSON.stringify(request));
+    if (!raw) return null;
+    return JSON.parse(raw) as NativeFritzChallengeLoginResult;
   } catch {
     return null;
   }

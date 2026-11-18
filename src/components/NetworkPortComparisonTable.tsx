@@ -88,7 +88,8 @@ function evaluatePortRow(
   roleTitle: string,
   roleDescription: string,
   isTargetPort: boolean,
-  probe: NetworkPortProbeEntry | undefined
+  probe: NetworkPortProbeEntry | undefined,
+  fritzBoxInfo?: DeepNetworkDiagnosticsResult['fritzBoxInfo']
 ): StandardPortComparisonRow {
   if (!probe) {
     return {
@@ -133,6 +134,37 @@ function evaluatePortRow(
       blockadeState: 'ready',
       statusLabel: 'EntenCenter aktiv',
       diagnosis: 'Keine Blockade — EntenCenter-Backend antwortet gültig.',
+    };
+  }
+
+  if (fritzBoxInfo?.detected && (port === 80 || port === 443) && (probe.tcpOpen || httpStatus !== null)) {
+    const authText = fritzBoxInfo.requiresAuth
+      ? 'FRITZ!NAS verlangt Login (Zugangsdaten eingeben).'
+      : 'FRITZ!Box /login_sid.lua erreichbar.';
+    const httpsNote =
+      port === 443 && !fritzBoxInfo.httpsAvailable && fritzBoxInfo.httpAvailable
+        ? ' HTTPS liefert Zertifikats-/Protokollfehler — App weicht im LAN automatisch auf HTTP (:80) aus.'
+        : '';
+    return {
+      port,
+      protocol,
+      roleTitle,
+      roleDescription,
+      isTargetPort,
+      isPrimaryEntenCenterPort: false,
+      tested: true,
+      tcpOpen: true,
+      latencyMs: probe.latencyMs,
+      httpStatus,
+      serverHeader: serverHeader || 'FRITZ!Box / AVM WebUI',
+      isEntenCenter: false,
+      errorCode,
+      blockadeState: 'other_service',
+      statusLabel:
+        port === 443 && !fritzBoxInfo.httpsAvailable
+          ? 'FRITZ!NAS (HTTPS -> HTTP:80)'
+          : `FRITZ!NAS Web (${port})`,
+      diagnosis: `${authText}${httpsNote}`.trim(),
     };
   }
 
@@ -307,7 +339,8 @@ export function buildStandardPortComparisonRows(
         'Konfigurierter Zielport',
         'Aktuell gewählter Ziel-Endpunkt',
         true,
-        customProbe
+        customProbe,
+        result.fritzBoxInfo
       )
     );
   }
@@ -320,7 +353,8 @@ export function buildStandardPortComparisonRows(
         bp.roleTitle,
         bp.roleDescription,
         bp.port === result.targetPort,
-        byPort.get(bp.port)
+        byPort.get(bp.port),
+        result.fritzBoxInfo
       )
     );
   }

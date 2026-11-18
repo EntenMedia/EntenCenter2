@@ -756,8 +756,42 @@ class MainActivity : AppCompatActivity() {
                 pool.shutdownNow()
             }
 
+            var fritzProbeInfo: JSONObject? = null
+            val portOpenMapForFritz = (nasSpecs.any { it.port == 445 } && openNasServices.length() > 0)
+            if (matchedBaseUrl == null && (port3000Reachable || openNasServices.length() > 0 || host.contains("fritz", true) || portOpenMapForFritz || port == 80 || port == 443 || isPortOpen(resolvedIp, 80, 350) || isPortOpen(resolvedIp, 443, 350))) {
+                fritzProbeInfo = FritzBoxSessionHelper.probeLoginSid(
+                    host = resolvedIp,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+                if (fritzProbeInfo != null && fritzProbeInfo.optBoolean("detected", false)) {
+                    var hasFritzSvc = false
+                    for (i in 0 until openNasServices.length()) {
+                        if (openNasServices.optJSONObject(i)?.optString("protocol") == "fritz_upnp") {
+                            hasFritzSvc = true
+                            break
+                        }
+                    }
+                    if (!hasFritzSvc) {
+                        val httpOk = fritzProbeInfo.optBoolean("httpAvailable", false)
+                        openNasServices.put(
+                            JSONObject()
+                                .put("protocol", "fritz_upnp")
+                                .put("port", if (httpOk) "80" else "49000")
+                                .put("label", if (httpOk) "FRITZ!Box / FRITZ!NAS (Login)" else "FRITZ!Box TR-064 / NAS")
+                                .put("scheme", if (httpOk) "http" else "https")
+                                .put("path", if (httpOk) "/login_sid.lua" else "/MediaServer")
+                        )
+                    }
+                }
+            }
+
             result.put("port3000Reachable", port3000Reachable)
             result.put("openNasServices", openNasServices)
+            result.put("detectedFritzBox", fritzProbeInfo != null && fritzProbeInfo.optBoolean("detected", false))
+            if (fritzProbeInfo != null) {
+                result.put("fritzBoxInfo", fritzProbeInfo)
+            }
 
             if (matchedBaseUrl != null) {
                 return result
@@ -770,7 +804,7 @@ class MainActivity : AppCompatActivity() {
                     .toString()
             }
 
-            val detectedPureNas = openNasServices.length() > 0
+            val detectedPureNas = openNasServices.length() > 0 || (fritzProbeInfo?.optBoolean("detected", false) == true)
             result.put("detectedPureNas", detectedPureNas)
 
             val inspectPort = if (!hasExplicitPort && port3000Reachable) 3000 else port
@@ -783,7 +817,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 result.put("tcpOk", true)
             } catch (e: Exception) {
-                val nasHint = if (detectedPureNas) {
+                val fritzDetected = fritzProbeInfo?.optBoolean("detected", false) == true
+                val nasHint = if (fritzDetected) {
+                    val httpsErr = fritzProbeInfo?.optString("httpsError", "")?.takeIf { it.isNotBlank() && it != "null" }
+                    val httpsNote = if (httpsErr != null) " (HTTPS liefert „$httpsErr“ — lokaler HTTP-Fallback auf :80 aktiv)" else ""
+                    "FRITZ!Box / FRITZ!NAS unter $host ($resolvedIp) erkannt$httpsNote. Gib deine FRITZ!Box-Zugangsdaten (Benutzername/Kennwort) ein, um per Challenge-Response oder SMB (:445) zuzugreifen."
+                } else if (detectedPureNas) {
                     val labels = (0 until openNasServices.length()).mapNotNull { idx ->
                         val o = openNasServices.optJSONObject(idx) ?: return@mapNotNull null
                         "${o.optString("label")} :${o.optString("port")}"
@@ -795,12 +834,13 @@ class MainActivity : AppCompatActivity() {
                 return result
                     .put("ok", false)
                     .put("tcpOk", false)
-                    .put("errorKind", if (detectedPureNas) "pure_nas_no_backend" else "tcp_unreachable")
+                    .put("errorKind", if (fritzDetected) "fritzbox_nas_detected" else if (detectedPureNas) "pure_nas_no_backend" else "tcp_unreachable")
                     .put("detail", nasHint)
                     .toString()
             }
 
             val conn = (URL("$inspectBase/api/nas/auth/bootstrap").openConnection() as HttpURLConnection).apply {
+                applySharedNasTrustIfHttps(this)
                 requestMethod = "GET"
                 connectTimeout = 3500
                 readTimeout = 3500
@@ -823,7 +863,9 @@ class MainActivity : AppCompatActivity() {
                 result.put("bootstrapOk", isBootstrap)
                 result.put("ok", isBootstrap)
                 if (!isBootstrap) {
+                    val fritzDetected = fritzProbeInfo?.optBoolean("detected", false) == true
                     val kind = when {
+                        fritzDetected -> "fritzbox_nas_detected"
                         detectedPureNas -> "pure_nas_no_backend"
                         code in 300..399 || code == 401 || code == 403 -> "auth_redirect"
                         else -> "not_entencenter"
@@ -834,9 +876,14 @@ class MainActivity : AppCompatActivity() {
                         "${o.optString("label")} :${o.optString("port")}"
                     }.take(3).joinToString(", ")
 
+                    val httpsErr = fritzProbeInfo?.optString("httpsError", "")?.takeIf { it.isNotBlank() && it != "null" }
+                    val httpsNote = if (httpsErr != null) " HTTPS-Fehler („$httpsErr“) wird im LAN automatisch über HTTP (:80) umgangen." else ""
+
                     result.put(
                         "detail",
                         when (kind) {
+                            "fritzbox_nas_detected" ->
+                                "FRITZ!Box / FRITZ!NAS unter $host ($resolvedIp) erkannt (Port $inspectPort liefert HTTP $code auf /api/nas/auth/bootstrap, da hier AVM FRITZ!OS statt des EntenCenter-Backends läuft).$httpsNote Bitte FRITZ!Box-Zugangsdaten eingeben oder SMB (:445) / FRITZ!NAS übernehmen."
                             "pure_nas_no_backend" ->
                                 "Auf $host ($resolvedIp) läuft ein NAS-Speichergerät ($nasLabels), aber kein EntenCenter-Backend (Port $inspectPort liefert HTTP $code${if (!hasExplicitPort && !port3000Reachable) ", Port 3000 nicht aktiv" else ""}). Übernimm $host unten als NAS-Speicherfreigabe oder installiere/starte den EntenCenter-Server."
                             "auth_redirect" ->
@@ -862,7 +909,7 @@ class MainActivity : AppCompatActivity() {
                 .put("errorKind", "tls_error")
                 .put(
                     "detail",
-                    "HTTPS-Zertifikat nicht vertrauenswürdig oder TLS-Fehler (${ssl.message ?: "SSL"}). Nutze ein gültiges Zertifikat, installiere das NAS-Zertifikat auf dem Tablet oder verbinde per http:// (z. B. Port 3000)."
+                    "HTTPS-Zertifikat nicht vertrauenswürdig oder TLS-Fehler (${ssl.message ?: "SSL"}). Nutze ein gültiges Zertifikat, aktiviere „Selbstsignierte LAN-Zertifikate akzeptieren“ oder verbinde im LAN per http://."
                 )
                 .toString()
         } catch (e: Exception) {
@@ -1330,10 +1377,23 @@ class MainActivity : AppCompatActivity() {
         val avgLatencyOrNull = if (pingObj.isNull("avgMs")) null else pingObj.optDouble("avgMs")
         val tracerouteObj = runAndroidTracerouteEquivalent(resolvedAddr, resolvedIp, targetPort, avgLatencyOrNull)
 
+        // FRITZ!Box / FRITZ!NAS Erkennung über /login_sid.lua (:80/:443) & TR-064
+        val shouldCheckFritz = entenCenterEntry == null && (
+            orderedEntries.any { it.optBoolean("tcpOpen", false) && it.optInt("port") in listOf(80, 443, 445) } ||
+                hostname.contains("fritz", ignoreCase = true)
+            )
+        val fritzBoxInfo: JSONObject? = if (shouldCheckFritz) {
+            FritzBoxSessionHelper.probeLoginSid(
+                host = resolvedIp,
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            )
+        } else null
+        val isFritzDetected = fritzBoxInfo?.optBoolean("detected", false) == true
+
         // 400er-, Firewall- & Port-Konflikt-Analyse
         val targetEntry = orderedEntries.firstOrNull { it.optInt("port") == targetPort }
         val port3000Entry = orderedEntries.firstOrNull { it.optInt("port") == 3000 }
-        val entenCenterEntry = orderedEntries.firstOrNull { it.optBoolean("isEntenCenter", false) }
         val http400Entry =
             orderedEntries.firstOrNull {
                 it.optInt("port") == targetPort &&
@@ -1352,23 +1412,41 @@ class MainActivity : AppCompatActivity() {
             val causes = JSONArray()
             val hints = JSONArray()
 
-            if (ePort == 80 || ePort == 443 || ePort == 8080) {
+            if (isFritzDetected && (ePort == 80 || ePort == 443)) {
                 causes.put("port_conflict")
-                val srvNote = if (srvHdr.isNotBlank()) " ($srvHdr)" else ""
                 hints.put(
-                    "Port-Konflikt wahrscheinlich: Auf Port $ePort antwortet bereits ein anderer Dienst$srvNote mit HTTP $eStatus — dort läuft kein direktes EntenCenter-Backend."
+                    "AVM FRITZ!OS erkannt: Das FRITZ!Box/FRITZ!NAS-Webinterface auf Port $ePort weist /api/nas/auth/bootstrap normal mit HTTP $eStatus ab — dort läuft die FRITZ!Box selbst und kein EntenCenter-Server."
+                )
+                if (fritzBoxInfo?.optBoolean("httpsAvailable", false) == false) {
+                    val httpsErr = fritzBoxInfo.optString("httpsError", "")
+                    hints.put(
+                        "FRITZ!Box HTTPS-Hinweis${if (httpsErr.isNotBlank() && httpsErr != "null") " ($httpsErr)" else ""}: Lokales HTTP (:80 /login_sid.lua) und Challenge-Response funktionieren automatisch als Fallback."
+                    )
+                }
+                if (fritzBoxInfo?.optBoolean("requiresAuth", true) == true) {
+                    hints.put(
+                        "Anmeldepflicht vor FRITZ!NAS-Zugriff: Bitte FRITZ!Box-Benutzername (optional) und Kennwort eingeben."
+                    )
+                }
+            } else {
+                if (ePort == 80 || ePort == 443 || ePort == 8080) {
+                    causes.put("port_conflict")
+                    val srvNote = if (srvHdr.isNotBlank()) " ($srvHdr)" else ""
+                    hints.put(
+                        "Port-Konflikt wahrscheinlich: Auf Port $ePort antwortet bereits ein anderer Dienst$srvNote mit HTTP $eStatus — dort läuft kein direktes EntenCenter-Backend."
+                    )
+                }
+                if (ePort == 443 || ePort == 8443 || ePort == 5001 || ePort == 80) {
+                    causes.put("tls_on_http_port")
+                    hints.put(
+                        "Protokoll-Mismatch (HTTP vs. HTTPS): Prüfe, ob der Port HTTPS/TLS erwartet oder ein HTTP-Redirect auf HTTPS fehlt."
+                    )
+                }
+                causes.put("proxy_header_filter")
+                hints.put(
+                    "Reverse-Proxy / Header-Filter: Nginx, Apache, Synology Reverse Proxy oder Traefik weisen Anfragen ohne passenden Host-Header, CORS-/Private-Network-Header oder WebSocket-Upgrade oft mit HTTP 400 ab."
                 )
             }
-            if (ePort == 443 || ePort == 8443 || ePort == 5001 || ePort == 80) {
-                causes.put("tls_on_http_port")
-                hints.put(
-                    "Protokoll-Mismatch (HTTP vs. HTTPS): Prüfe, ob der Port HTTPS/TLS erwartet oder ein HTTP-Redirect auf HTTPS fehlt."
-                )
-            }
-            causes.put("proxy_header_filter")
-            hints.put(
-                "Reverse-Proxy / Header-Filter: Nginx, Apache, Synology Reverse Proxy oder Traefik weisen Anfragen ohne passenden Host-Header, CORS-/Private-Network-Header oder WebSocket-Upgrade oft mit HTTP 400 ab."
-            )
 
             if (port3000Entry != null && !port3000Entry.optBoolean("tcpOpen", false)) {
                 causes.put("firewall_or_wrong_service")
@@ -1394,12 +1472,50 @@ class MainActivity : AppCompatActivity() {
                 .put("probableCauses", causes)
                 .put(
                     "summary",
-                    "HTTP $eStatus auf Port $ePort deutet auf einen Port-Konflikt, fehlende HTTPS/Proxy-Header oder einen fremden NAS-/Webdienst hin."
+                    if (isFritzDetected && (ePort == 80 || ePort == 443)) {
+                        "AVM FRITZ!OS auf $resolvedIp belegt Port $ePort (FRITZ!Box/FRITZ!NAS liefert HTTP $eStatus auf /api/nas/auth/bootstrap). Die Verbindung zur FRITZ!Box läuft per Challenge-Response über /login_sid.lua oder SMB (:445)."
+                    } else {
+                        "HTTP $eStatus auf Port $ePort deutet auf einen Port-Konflikt, fehlende HTTPS/Proxy-Header oder einen fremden NAS-/Webdienst hin."
+                    }
                 )
                 .put("hints", hints)
         }
 
         val findings = JSONArray()
+        if (isFritzDetected && fritzBoxInfo != null) {
+            val friendly = fritzBoxInfo.optString("friendlyName", "FRITZ!Box / FRITZ!NAS ($resolvedIp)")
+            val httpOk = fritzBoxInfo.optBoolean("httpAvailable", false)
+            val httpsOk = fritzBoxInfo.optBoolean("httpsAvailable", false)
+            val reqAuth = fritzBoxInfo.optBoolean("requiresAuth", true)
+            val httpsErr = fritzBoxInfo.optString("httpsError", "").takeIf { it.isNotBlank() && it != "null" }
+            findings.put(
+                JSONObject()
+                    .put("severity", if (httpOk) "ok" else "info")
+                    .put("code", "FRITZBOX_DETECTED")
+                    .put("title", "$friendly erkannt (${if (reqAuth) "Anmeldung mit Zugangsdaten erforderlich" else "Bereit"})")
+                    .put(
+                        "detail",
+                        buildString {
+                            append("FRITZ!Box Login-Schnittstelle unter $resolvedIp antwortet: ")
+                            append(if (httpOk) "HTTP (:80 /login_sid.lua) OK" else "HTTP (:80) nicht aktiv")
+                            append(" · ")
+                            append(
+                                if (httpsOk) "HTTPS (:443) OK"
+                                else "HTTPS (:443) Fehler (${httpsErr ?: "nicht vertrauenswürdig/aus"}) -> automatischer HTTP-Fallback"
+                            )
+                            append(".")
+                        }
+                    )
+                    .put(
+                        "recommendation",
+                        if (reqAuth)
+                            "FRITZ!Box-Benutzername (optional) und Kennwort vor dem NAS-Zugriff eingeben (Challenge-Response-Login wird unterstützt)."
+                        else
+                            "FRITZ!Box als FRITZ!NAS-Quelle (http://$resolvedIp) mit SMB/Challenge-Response übernehmen."
+                    )
+            )
+        }
+
         if (entenCenterEntry != null) {
             val ecPort = entenCenterEntry.optInt("port")
             val ecLat = entenCenterEntry.optDouble("latencyMs", 1.0)
@@ -1419,13 +1535,17 @@ class MainActivity : AppCompatActivity() {
 
         if (http400Obj != null) {
             val firstHint = http400Obj.optJSONArray("hints")?.optString(0) ?: "Prüfe Port-Belegung und Reverse-Proxy-Regeln."
+            val conflictPort = http400Obj.optInt("port")
             findings.put(
                 JSONObject()
-                    .put("severity", "error")
+                    .put("severity", if (isFritzDetected && (conflictPort == 80 || conflictPort == 443)) "info" else "error")
                     .put("code", "HTTP_${http400Obj.optInt("statusCode")}_CONFLICT")
                     .put(
                         "title",
-                        "HTTP ${http400Obj.optInt("statusCode")} auf Port ${http400Obj.optInt("port")} (Port-Konflikt / Proxy)"
+                        if (isFritzDetected && (conflictPort == 80 || conflictPort == 443))
+                            "FRITZ!Box Web/NAS belegt Port $conflictPort (HTTP ${http400Obj.optInt("statusCode")})"
+                        else
+                            "HTTP ${http400Obj.optInt("statusCode")} auf Port $conflictPort (Port-Konflikt / Proxy)"
                     )
                     .put("detail", http400Obj.optString("summary"))
                     .put("recommendation", firstHint)
@@ -1489,11 +1609,21 @@ class MainActivity : AppCompatActivity() {
             val desc = pureNasList.joinToString(", ") { "${it.optString("label")} (${it.optInt("port")})" }
             findings.put(
                 JSONObject()
-                    .put("severity", "warn")
+                    .put("severity", if (isFritzDetected) "info" else "warn")
                     .put("code", "PURE_NAS_STORAGE_ONLY")
-                    .put("title", "NAS-Speicherdienste erkannt, aber kein EntenCenter-Backend")
+                    .put(
+                        "title",
+                        if (isFritzDetected) "FRITZ!NAS SMB-Freigabe & Login erkannt (kein EntenCenter-Backend auf :3000)"
+                        else "NAS-Speicherdienste erkannt, aber kein EntenCenter-Backend"
+                    )
                     .put("detail", "Offene NAS-Ports: $desc.")
-                    .put("recommendation", "Trage diese IP als NAS-Speicherfreigabe (SMB/WebDAV/DSM) ein oder starte dort den EntenCenter-Server auf Port 3000.")
+                    .put(
+                        "recommendation",
+                        if (isFritzDetected)
+                            "FRITZ!Box-Zugangsdaten eingeben und als FRITZ!NAS / SMB (:445) einbinden."
+                        else
+                            "Trage diese IP als NAS-Speicherfreigabe (SMB/WebDAV/DSM) ein oder starte dort den EntenCenter-Server auf Port 3000."
+                    )
             )
         }
 
@@ -1515,6 +1645,7 @@ class MainActivity : AppCompatActivity() {
             .put("traceroute", tracerouteObj)
             .put("portMatrix", portMatrix)
             .put("http400Analysis", http400Obj ?: JSONObject.NULL)
+            .put("fritzBoxInfo", fritzBoxInfo ?: JSONObject.NULL)
             .put("findings", findings)
             .put("executedOn", "android_native")
             .put("measuredAt", isoNowUtc())
@@ -1789,7 +1920,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         // 2. Parallel SSDP UPnP/DLNA + lokaler Subnetz-Port-Probe
-        val workerPool = Executors.newFixedThreadPool(24)
+        val workerPool = Executors.newFixedThreadPool(64)
         val ssdpFuture = workerPool.submit {
             var socket: DatagramSocket? = null
             try {
@@ -1861,21 +1992,56 @@ class MainActivity : AppCompatActivity() {
 
         val fritzTasks = fritzCandidates.map { candidateHost ->
             workerPool.submit {
-                val p49000 = isPortOpen(candidateHost, 49000, 260)
-                val p49443 = isPortOpen(candidateHost, 49443, 260)
-                if (!p49000 && !p49443) return@submit
-                val info = FritzBoxSessionHelper.probeTr064DeviceInfo(
-                    host = candidateHost,
-                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
-                    configureTrust = { applySharedNasTrustIfHttps(it) }
-                )
                 val resolvedIp = try {
                     InetAddress.getByName(candidateHost).hostAddress ?: candidateHost
                 } catch (_: Exception) {
                     candidateHost
                 }
-                val friendlyName = info?.optString("friendlyName")?.ifBlank { null }
-                    ?: "FRITZ!Box UPnP/TR-064 ($resolvedIp)"
+                val p49000 = isPortOpen(resolvedIp, 49000, 220)
+                val p49443 = isPortOpen(resolvedIp, 49443, 220)
+                val p80 = isPortOpen(resolvedIp, 80, 220)
+                val p443 = isPortOpen(resolvedIp, 443, 220)
+                val p445 = isPortOpen(resolvedIp, 445, 220)
+                if (!p49000 && !p49443 && !p80 && !p443) return@submit
+
+                val loginProbe = FritzBoxSessionHelper.probeLoginSid(
+                    host = resolvedIp,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+                if (loginProbe == null || !loginProbe.optBoolean("detected", false)) {
+                    return@submit
+                }
+                val friendlyName = loginProbe.optString("friendlyName").ifBlank { null }
+                    ?: "FRITZ!Box / FRITZ!NAS ($resolvedIp)"
+                if (p80 && loginProbe.optBoolean("httpAvailable", false)) {
+                    addServiceToDevice(
+                        ip = resolvedIp,
+                        hostname = candidateHost,
+                        displayName = friendlyName,
+                        protocol = "fritz_upnp",
+                        serviceType = "fritz:login_sid:http",
+                        port = 80,
+                        label = "FRITZ!Box / FRITZ!NAS (HTTP Login)",
+                        method = "port_probe",
+                        scheme = "http",
+                        path = "/login_sid.lua"
+                    )
+                }
+                if (p443 && loginProbe.optBoolean("httpsAvailable", false)) {
+                    addServiceToDevice(
+                        ip = resolvedIp,
+                        hostname = candidateHost,
+                        displayName = friendlyName,
+                        protocol = "fritz_upnp",
+                        serviceType = "fritz:login_sid:https",
+                        port = 443,
+                        label = "FRITZ!Box / FRITZ!NAS (HTTPS)",
+                        method = "port_probe",
+                        scheme = "https",
+                        path = "/login_sid.lua"
+                    )
+                }
                 if (p49000) {
                     addServiceToDevice(
                         ip = resolvedIp,
@@ -1904,6 +2070,19 @@ class MainActivity : AppCompatActivity() {
                         path = "/tr64desc.xml"
                     )
                 }
+                if (p445) {
+                    addServiceToDevice(
+                        ip = resolvedIp,
+                        hostname = candidateHost,
+                        displayName = friendlyName,
+                        protocol = "smb",
+                        serviceType = "_smb._tcp.",
+                        port = 445,
+                        label = "FRITZ!NAS SMB / CIFS",
+                        method = "port_probe",
+                        path = "/FRITZ.NAS"
+                    )
+                }
             }
         }
 
@@ -1916,7 +2095,13 @@ class MainActivity : AppCompatActivity() {
                 if (targetIp == localIp) continue
                 subnetTasks.add(
                     workerPool.submit {
-                        if (isPortOpen(targetIp, 3000, 210) && checkEntenCenterBootstrap("http://$targetIp:3000")) {
+                        val p3000 = isPortOpen(targetIp, 3000, 120)
+                        val p445 = isPortOpen(targetIp, 445, 110)
+                        val p80 = isPortOpen(targetIp, 80, 110)
+                        val p443 = isPortOpen(targetIp, 443, 110)
+                        val p49000 = isPortOpen(targetIp, 49000, 110)
+
+                        if (p3000 && checkEntenCenterBootstrap("http://$targetIp:3000")) {
                             addServiceToDevice(
                                 ip = targetIp,
                                 hostname = targetIp,
@@ -1930,7 +2115,7 @@ class MainActivity : AppCompatActivity() {
                                 path = "/"
                             )
                         }
-                        if (isPortOpen(targetIp, 445, 180)) {
+                        if (p445) {
                             addServiceToDevice(
                                 ip = targetIp,
                                 hostname = targetIp,
@@ -1943,7 +2128,62 @@ class MainActivity : AppCompatActivity() {
                                 path = "/Medien"
                             )
                         }
-                        if (isPortOpen(targetIp, 5000, 160)) {
+
+                        if (p80 || p443 || p49000) {
+                            val fritzLogin = FritzBoxSessionHelper.probeLoginSid(
+                                host = targetIp,
+                                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                                configureTrust = { applySharedNasTrustIfHttps(it) }
+                            )
+                            if (fritzLogin != null && fritzLogin.optBoolean("detected", false)) {
+                                val fName = fritzLogin.optString("friendlyName").ifBlank { null }
+                                    ?: "FRITZ!Box / FRITZ!NAS ($targetIp)"
+                                if (p80 && fritzLogin.optBoolean("httpAvailable", false)) {
+                                    addServiceToDevice(
+                                        ip = targetIp,
+                                        hostname = targetIp,
+                                        displayName = fName,
+                                        protocol = "fritz_upnp",
+                                        serviceType = "fritz:login_sid:http",
+                                        port = 80,
+                                        label = "FRITZ!Box / FRITZ!NAS (HTTP Login)",
+                                        method = "port_probe",
+                                        scheme = "http",
+                                        path = "/login_sid.lua"
+                                    )
+                                }
+                                if (p443 && fritzLogin.optBoolean("httpsAvailable", false)) {
+                                    addServiceToDevice(
+                                        ip = targetIp,
+                                        hostname = targetIp,
+                                        displayName = fName,
+                                        protocol = "fritz_upnp",
+                                        serviceType = "fritz:login_sid:https",
+                                        port = 443,
+                                        label = "FRITZ!Box / FRITZ!NAS (HTTPS)",
+                                        method = "port_probe",
+                                        scheme = "https",
+                                        path = "/login_sid.lua"
+                                    )
+                                }
+                                if (p49000) {
+                                    addServiceToDevice(
+                                        ip = targetIp,
+                                        hostname = targetIp,
+                                        displayName = fName,
+                                        protocol = "fritz_upnp",
+                                        serviceType = "tr064:http",
+                                        port = 49000,
+                                        label = "FRITZ!Box TR-064 / UPnP",
+                                        method = "port_probe",
+                                        scheme = "http",
+                                        path = "/MediaServer"
+                                    )
+                                }
+                            }
+                        }
+
+                        if (isPortOpen(targetIp, 5000, 100)) {
                             addServiceToDevice(
                                 ip = targetIp,
                                 hostname = targetIp,
@@ -1957,7 +2197,7 @@ class MainActivity : AppCompatActivity() {
                                 path = "/api/v3"
                             )
                         }
-                        if (isPortOpen(targetIp, 5001, 160)) {
+                        if (isPortOpen(targetIp, 5001, 100)) {
                             addServiceToDevice(
                                 ip = targetIp,
                                 hostname = targetIp,
@@ -1971,7 +2211,7 @@ class MainActivity : AppCompatActivity() {
                                 path = "/api/v3"
                             )
                         }
-                        if (isPortOpen(targetIp, 5005, 160)) {
+                        if (isPortOpen(targetIp, 5005, 100)) {
                             addServiceToDevice(
                                 ip = targetIp,
                                 hostname = targetIp,
@@ -1985,7 +2225,7 @@ class MainActivity : AppCompatActivity() {
                                 path = "/Medien"
                             )
                         }
-                        if (isPortOpen(targetIp, 5006, 160)) {
+                        if (isPortOpen(targetIp, 5006, 100)) {
                             addServiceToDevice(
                                 ip = targetIp,
                                 hostname = targetIp,
@@ -1999,47 +2239,21 @@ class MainActivity : AppCompatActivity() {
                                 path = "/Medien"
                             )
                         }
-                        if (isPortOpen(targetIp, 49000, 170)) {
-                            addServiceToDevice(
-                                ip = targetIp,
-                                hostname = targetIp,
-                                displayName = "FRITZ!Box TR-064 ($targetIp)",
-                                protocol = "fritz_upnp",
-                                serviceType = "tr064:http",
-                                port = 49000,
-                                label = "FRITZ!Box TR-064 / UPnP",
-                                method = "port_probe",
-                                scheme = "http",
-                                path = "/MediaServer"
-                            )
-                        }
-                        if (isPortOpen(targetIp, 49443, 170)) {
-                            addServiceToDevice(
-                                ip = targetIp,
-                                hostname = targetIp,
-                                displayName = "FRITZ!Box TR-064 ($targetIp)",
-                                protocol = "fritz_upnp",
-                                serviceType = "tr064:https",
-                                port = 49443,
-                                label = "FRITZ!Box TR-064 (HTTPS)",
-                                method = "port_probe",
-                                scheme = "https",
-                                path = "/tr64desc.xml"
-                            )
-                        }
                     }
                 )
             }
         }
         subnetTasks.addAll(fritzTasks)
 
-        try {
-            Thread.sleep(2100)
-        } catch (_: InterruptedException) {
-            // Ignorieren
-        }
-
+        val scanDeadline = System.currentTimeMillis() + 3400
         resolveWorkerStop.set(true)
+        for (task in subnetTasks) {
+            val remaining = (scanDeadline - System.currentTimeMillis()).coerceAtLeast(15L)
+            try {
+                task.get(remaining, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+            }
+        }
         for (listener in activeListeners) {
             try {
                 nsdManager?.stopServiceDiscovery(listener)
@@ -2047,14 +2261,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         try {
-            ssdpFuture.get(400, TimeUnit.MILLISECONDS)
+            ssdpFuture.get(300, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
-        }
-        for (task in subnetTasks) {
-            try {
-                task.get(200, TimeUnit.MILLISECONDS)
-            } catch (_: Exception) {
-            }
         }
         workerPool.shutdownNow()
         try {
@@ -2087,39 +2295,104 @@ class MainActivity : AppCompatActivity() {
         val wifiGatewayIp = if (gatewayInt != 0) {
             "${gatewayInt and 0xFF}.${(gatewayInt shr 8) and 0xFF}.${(gatewayInt shr 16) and 0xFF}.${(gatewayInt shr 24) and 0xFF}"
         } else null
-        val candidates = linkedSetOf("fritz.box", "fritz.nas", "192.168.178.1", "192.168.179.1")
-        if (!wifiGatewayIp.isNullOrBlank()) candidates.add(wifiGatewayIp)
 
-        for (host in candidates) {
-            val info = FritzBoxSessionHelper.probeTr064DeviceInfo(
-                host = host,
-                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
-                configureTrust = { applySharedNasTrustIfHttps(it) }
-            ) ?: continue
-            val resolvedIp = try {
-                InetAddress.getByName(host).hostAddress ?: host
-            } catch (_: Exception) {
-                host
+        val probeIps = linkedSetOf("fritz.box", "fritz.nas", "192.168.178.1", "192.168.179.1")
+        if (!wifiGatewayIp.isNullOrBlank()) probeIps.add(wifiGatewayIp)
+
+        // Auch aktives WLAN-/24-Subnetz schnell nach :80 / :49000 / :445 Hosts prüfen (z. B. 192.168.178.69)
+        val lanIfaces = getLocalLanIpv4Interfaces()
+        if (lanIfaces.isNotEmpty()) {
+            val (localIp, addrBytes) = lanIfaces.first()
+            val prefix = "${addrBytes[0].toInt() and 0xFF}.${addrBytes[1].toInt() and 0xFF}.${addrBytes[2].toInt() and 0xFF}"
+            val quickPool = Executors.newFixedThreadPool(48)
+            val discoveredHosts = ConcurrentLinkedQueue<String>()
+            val subnetFutures = (1..254).map { octet ->
+                val ip = "$prefix.$octet"
+                quickPool.submit {
+                    if (ip == localIp) return@submit
+                    if (isPortOpen(ip, 49000, 110) || isPortOpen(ip, 80, 110)) {
+                        discoveredHosts.offer(ip)
+                    }
+                }
             }
-            val dedupeKey = info.optString("udn").ifBlank { "$resolvedIp:49000" }
-            if (seen.add(dedupeKey)) {
-                found.put(
+            val qDeadline = System.currentTimeMillis() + 1800
+            for (f in subnetFutures) {
+                val rem = (qDeadline - System.currentTimeMillis()).coerceAtLeast(10L)
+                try {
+                    f.get(rem, TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {
+                }
+            }
+            quickPool.shutdownNow()
+            probeIps.addAll(discoveredHosts)
+        }
+
+        val checkPool = Executors.newFixedThreadPool(12)
+        val hitQueue = ConcurrentLinkedQueue<JSONObject>()
+        val checkFutures = probeIps.map { host ->
+            checkPool.submit {
+                val resolvedIp = try {
+                    InetAddress.getByName(host).hostAddress ?: host
+                } catch (_: Exception) {
+                    host
+                }
+                val sidInfo = FritzBoxSessionHelper.probeLoginSid(
+                    host = resolvedIp,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                ) ?: return@submit
+                if (!sidInfo.optBoolean("detected", false)) return@submit
+                val httpOk = sidInfo.optBoolean("httpAvailable", false)
+                val httpsOk = sidInfo.optBoolean("httpsAvailable", false)
+                val trOk = sidInfo.optBoolean("tr064Available", false)
+                val port = when {
+                    httpOk -> "80"
+                    trOk -> "49000"
+                    httpsOk -> "443"
+                    else -> "49000"
+                }
+                val locationUrl = when {
+                    httpOk -> "http://$resolvedIp/login_sid.lua"
+                    httpsOk -> "https://$resolvedIp/login_sid.lua"
+                    else -> "http://$resolvedIp:49000/tr64desc.xml"
+                }
+                hitQueue.offer(
                     JSONObject()
-                        .put("id", dedupeKey)
-                        .put("friendlyName", info.optString("friendlyName"))
+                        .put("id", "$resolvedIp:$port")
+                        .put("friendlyName", sidInfo.optString("friendlyName").ifBlank { "FRITZ!Box / FRITZ!NAS ($resolvedIp)" })
                         .put("host", host)
                         .put("ip", resolvedIp)
-                        .put("port", "49000")
-                        .put("locationUrl", info.optString("locationUrl"))
-                        .put("manufacturer", info.optString("manufacturer"))
-                        .put("modelName", info.optString("modelName"))
-                        .put("udn", info.optString("udn"))
-                        .put("deviceType", info.optString("deviceType"))
+                        .put("port", port)
+                        .put("locationUrl", locationUrl)
+                        .put("manufacturer", "AVM Berlin")
+                        .put("modelName", sidInfo.optString("modelName", ""))
+                        .put("deviceType", "urn:schemas-upnp-org:device:MediaServer:1")
                         .put("source", "http_upnp")
                         .put("sameSubnet", true)
                         .put("subnetCidr", JSONObject.NULL)
+                        .put("requiresAuth", sidInfo.optBoolean("requiresAuth", true))
+                        .put("loginSidUrl", sidInfo.opt("loginSidUrl") ?: JSONObject.NULL)
+                        .put("httpAvailable", httpOk)
+                        .put("httpsAvailable", httpsOk)
+                        .put("httpsError", sidInfo.opt("httpsError") ?: JSONObject.NULL)
                         .put("discoveredAt", isoNowUtc())
                 )
+            }
+        }
+        val cDeadline = System.currentTimeMillis() + 2400
+        for (f in checkFutures) {
+            val rem = (cDeadline - System.currentTimeMillis()).coerceAtLeast(10L)
+            try {
+                f.get(rem, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+            }
+        }
+        checkPool.shutdownNow()
+
+        for (item in hitQueue) {
+            val dedupeKey = item.optString("ip").ifBlank { item.optString("id") }
+            if (seen.add(dedupeKey)) {
+                found.put(item)
             }
         }
         return found

@@ -424,12 +424,8 @@ export async function testAndTransferLocalBufferToNas(options: {
           shareOrPath:
             effectiveNasConn.shareOrPath.trim() ||
             (effectiveNasConn.protocol === 'fritz_upnp' ? '/MediaServer' : '/'),
-          username:
-            effectiveNasConn.protocol === 'fritz_upnp'
-              ? ''
-              : effectiveNasConn.username.trim(),
-          secret:
-            effectiveNasConn.protocol === 'fritz_upnp' ? '' : effectiveNasConn.secret ?? '',
+          username: effectiveNasConn.username.trim(),
+          secret: effectiveNasConn.secret ?? '',
         }
       : undefined;
 

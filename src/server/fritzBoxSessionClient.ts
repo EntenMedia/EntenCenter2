@@ -36,6 +36,21 @@ export interface FritzCachedSessionEntry {
   modelName?: string | null;
 }
 
+export interface FritzLoginSidProbeResult {
+  detected: boolean;
+  friendlyName: string;
+  modelName: string | null;
+  tr064Available: boolean;
+  loginSidAvailable: boolean;
+  requiresAuth: boolean;
+  httpAvailable: boolean;
+  httpsAvailable: boolean;
+  httpsError: string | null;
+  loginSidUrl: string | null;
+  users: string[];
+  tlsBypassedForLocalSelfSigned: boolean;
+}
+
 export interface FritzAuthenticateResult {
   ok: boolean;
   reused: boolean;
@@ -50,6 +65,11 @@ export interface FritzAuthenticateResult {
   friendlyName?: string | null;
   modelName?: string | null;
   tr064Available: boolean;
+  requiresAuth?: boolean;
+  httpsFallbackToHttp?: boolean;
+  httpsError?: string | null;
+  effectiveScheme?: 'http' | 'https';
+  effectivePort?: number;
   error?: string;
 }
 
@@ -159,6 +179,12 @@ export class FritzBoxSessionClient {
   public readonly allowLocalSelfSignedTls: boolean;
   public readonly customCaPem: string | null;
 
+  public effectiveUseTls: boolean;
+  public effectivePort: number;
+  public effectiveWebBaseUrl: string;
+  public httpsFallbackToHttp = false;
+  public lastHttpsError: string | null = null;
+
   constructor(options: FritzBoxSessionOptions) {
     const resolved = normalizeFritzHostAndScheme(options.host, options.port, options.useTls);
     this.host = resolved.host;
@@ -166,6 +192,9 @@ export class FritzBoxSessionClient {
     this.useTls = resolved.useTls;
     this.webBaseUrl = resolved.webBaseUrl;
     this.tr064BaseUrl = resolved.tr064BaseUrl;
+    this.effectiveUseTls = resolved.useTls;
+    this.effectivePort = resolved.port === 49000 || resolved.port === 49443 ? (resolved.useTls ? 443 : 80) : resolved.port;
+    this.effectiveWebBaseUrl = resolved.webBaseUrl;
     this.username = (options.username ?? '').trim();
     this.password = options.password ?? '';
     this.allowLocalSelfSignedTls = options.allowLocalSelfSignedTls ?? true;
@@ -173,7 +202,7 @@ export class FritzBoxSessionClient {
   }
 
   private get cacheKey(): string {
-    return `${this.useTls ? 'https' : 'http'}://${this.host.toLowerCase()}:${this.port}|${this.username.toLowerCase()}`;
+    return `${this.effectiveUseTls ? 'https' : 'http'}://${this.host.toLowerCase()}:${this.effectivePort}|${this.username.toLowerCase()}`;
   }
 
   /**
@@ -251,24 +280,165 @@ export class FritzBoxSessionClient {
     return this.allowLocalSelfSignedTls && isLocalLanHostnameOrIp(this.host);
   }
 
+  private tryActivateLanHttpFallback(reason: string): boolean {
+    if (!this.effectiveUseTls || !isLocalLanHostnameOrIp(this.host)) {
+      return false;
+    }
+    this.lastHttpsError = reason;
+    this.httpsFallbackToHttp = true;
+    this.effectiveUseTls = false;
+    this.effectivePort = 80;
+    this.effectiveWebBaseUrl = `http://${this.host}`;
+    return true;
+  }
+
+  public static async probeLoginSid(
+    rawHost: string,
+    allowLocalSelfSignedTls = true,
+    customCaPem: string | null = null,
+    timeoutMs = 1800
+  ): Promise<FritzLoginSidProbeResult> {
+    const normalized = normalizeFritzHostAndScheme(rawHost);
+    const cleanHost = normalized.host;
+    const isLan = isLocalLanHostnameOrIp(cleanHost);
+    const allowSelfSigned = allowLocalSelfSignedTls && isLan;
+
+    const clientForTr064 = new FritzBoxSessionClient({
+      host: cleanHost,
+      allowLocalSelfSignedTls,
+      customCaPem,
+    });
+
+    const probeOne = async (
+      scheme: 'http' | 'https',
+      port: number
+    ): Promise<{
+      ok: boolean;
+      info: FritzLoginSidXmlInfo | null;
+      tlsBypassed: boolean;
+      error: string | null;
+      url: string;
+    }> => {
+      const portSuffix = (scheme === 'http' && port === 80) || (scheme === 'https' && port === 443) ? '' : `:${port}`;
+      const url = `${scheme}://${cleanHost}${portSuffix}/login_sid.lua`;
+      try {
+        const res = await requestWithLocalTlsPolicy(url, {
+          method: 'GET',
+          timeoutMs,
+          allowLocalSelfSignedTls: allowSelfSigned,
+          customCaPem,
+        });
+        if (!res.ok) {
+          return {
+            ok: false,
+            info: null,
+            tlsBypassed: res.tlsBypassedForLocalSelfSigned,
+            error: `HTTP ${res.status}`,
+            url,
+          };
+        }
+        if (!res.body.includes('<SessionInfo>') && !res.body.includes('<Challenge>')) {
+          return {
+            ok: false,
+            info: null,
+            tlsBypassed: res.tlsBypassedForLocalSelfSigned,
+            error: 'Kein FRITZ!Box SessionInfo-XML',
+            url,
+          };
+        }
+        return {
+          ok: true,
+          info: FritzBoxSessionClient.parseSessionInfoXml(res.body),
+          tlsBypassed: res.tlsBypassedForLocalSelfSigned,
+          error: null,
+          url,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          info: null,
+          tlsBypassed: false,
+          error: err instanceof Error ? err.message : 'Verbindungsfehler',
+          url,
+        };
+      }
+    };
+
+    const [httpProbe, httpsProbe, tr064] = await Promise.all([
+      probeOne('http', 80),
+      probeOne('https', 443),
+      clientForTr064.fetchTr064DeviceInfo().catch(() => ({
+        available: false,
+        friendlyName: null,
+        modelName: null,
+        tlsBypassedForLocalSelfSigned: false,
+      })),
+    ]);
+
+    const loginSidAvailable = httpProbe.ok || httpsProbe.ok;
+    const detected = loginSidAvailable || tr064.available;
+    const activeInfo = httpProbe.info ?? httpsProbe.info;
+    const requiresAuth = activeInfo ? !activeInfo.sid || activeInfo.sid === EMPTY_SID : false;
+
+    return {
+      detected,
+      friendlyName: tr064.friendlyName || `FRITZ!Box (${cleanHost})`,
+      modelName: tr064.modelName,
+      tr064Available: tr064.available,
+      loginSidAvailable,
+      requiresAuth,
+      httpAvailable: httpProbe.ok,
+      httpsAvailable: httpsProbe.ok,
+      httpsError: httpsProbe.ok ? null : httpsProbe.error,
+      loginSidUrl: httpProbe.ok ? httpProbe.url : httpsProbe.ok ? httpsProbe.url : null,
+      users: activeInfo?.users ?? [],
+      tlsBypassedForLocalSelfSigned:
+        httpProbe.tlsBypassed || httpsProbe.tlsBypassed || tr064.tlsBypassedForLocalSelfSigned,
+    };
+  }
+
   public async fetchChallenge(existingSid?: string): Promise<{
     info: FritzLoginSidXmlInfo;
     tlsBypassedForLocalSelfSigned: boolean;
   }> {
     const query = existingSid ? `?sid=${encodeURIComponent(existingSid)}` : '';
-    const res = await requestWithLocalTlsPolicy(`${this.webBaseUrl}/login_sid.lua${query}`, {
-      method: 'GET',
-      timeoutMs: 4000,
-      allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
-      customCaPem: this.customCaPem,
-    });
-    if (!res.ok) {
-      throw new Error(`FRITZ!Box login_sid.lua lieferte HTTP ${res.status}.`);
+    const primaryUrl = `${this.effectiveWebBaseUrl}/login_sid.lua${query}`;
+    try {
+      const res = await requestWithLocalTlsPolicy(primaryUrl, {
+        method: 'GET',
+        timeoutMs: 4000,
+        allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+        customCaPem: this.customCaPem,
+      });
+      if (!res.ok) {
+        throw new Error(`FRITZ!Box login_sid.lua lieferte HTTP ${res.status}.`);
+      }
+      return {
+        info: FritzBoxSessionClient.parseSessionInfoXml(res.body),
+        tlsBypassedForLocalSelfSigned: res.tlsBypassedForLocalSelfSigned,
+      };
+    } catch (primaryErr) {
+      const errMsg = primaryErr instanceof Error ? primaryErr.message : 'HTTPS-Verbindungsfehler';
+      if (this.tryActivateLanHttpFallback(errMsg)) {
+        const fallbackRes = await requestWithLocalTlsPolicy(
+          `${this.effectiveWebBaseUrl}/login_sid.lua${query}`,
+          {
+            method: 'GET',
+            timeoutMs: 4000,
+            allowLocalSelfSignedTls: false,
+            customCaPem: null,
+          }
+        );
+        if (!fallbackRes.ok) {
+          throw new Error(`FRITZ!Box login_sid.lua (HTTP-Fallback :80) lieferte HTTP ${fallbackRes.status}.`);
+        }
+        return {
+          info: FritzBoxSessionClient.parseSessionInfoXml(fallbackRes.body),
+          tlsBypassedForLocalSelfSigned: false,
+        };
+      }
+      throw primaryErr;
     }
-    return {
-      info: FritzBoxSessionClient.parseSessionInfoXml(res.body),
-      tlsBypassedForLocalSelfSigned: res.tlsBypassedForLocalSelfSigned,
-    };
   }
 
   public async fetchTr064DeviceInfo(): Promise<{
@@ -340,6 +510,11 @@ export class FritzBoxSessionClient {
             friendlyName: cached.friendlyName ?? null,
             modelName: cached.modelName ?? null,
             tr064Available: Boolean(cached.friendlyName),
+            requiresAuth: false,
+            httpsFallbackToHttp: this.httpsFallbackToHttp,
+            httpsError: this.lastHttpsError,
+            effectiveScheme: this.effectiveUseTls ? 'https' : 'http',
+            effectivePort: this.effectivePort,
           };
         }
       } catch {
@@ -368,6 +543,11 @@ export class FritzBoxSessionClient {
         friendlyName: tr064.friendlyName,
         modelName: tr064.modelName,
         tr064Available: tr064.available,
+        requiresAuth: true,
+        httpsFallbackToHttp: this.httpsFallbackToHttp,
+        httpsError: this.lastHttpsError,
+        effectiveScheme: this.effectiveUseTls ? 'https' : 'http',
+        effectivePort: this.effectivePort,
         error: `FRITZ!Box Anmeldung vorübergehend gesperrt. Bitte ${challengeInfo.blockTimeSec} Sekunde(n) warten.`,
       };
     }
@@ -378,8 +558,8 @@ export class FritzBoxSessionClient {
       const entry: FritzCachedSessionEntry = {
         key: this.cacheKey,
         host: this.host,
-        port: this.port,
-        useTls: this.useTls,
+        port: this.effectivePort,
+        useTls: this.effectiveUseTls,
         username: this.username,
         sid: challengeInfo.sid,
         challengeVersion: 'md5_v1',
@@ -405,6 +585,36 @@ export class FritzBoxSessionClient {
         friendlyName: tr064.friendlyName,
         modelName: tr064.modelName,
         tr064Available: tr064.available,
+        requiresAuth: false,
+        httpsFallbackToHttp: this.httpsFallbackToHttp,
+        httpsError: this.lastHttpsError,
+        effectiveScheme: this.effectiveUseTls ? 'https' : 'http',
+        effectivePort: this.effectivePort,
+      };
+    }
+
+    if (!this.password) {
+      const tr064 = await tr064Promise;
+      return {
+        ok: false,
+        reused: false,
+        sid: EMPTY_SID,
+        sidPreview: null,
+        challenge: challengeInfo.challenge,
+        challengeVersion: challengeInfo.challenge.startsWith('2$') ? 'pbkdf2_v2' : 'md5_v1',
+        responseSignaturePreview: '',
+        blockTimeSec: 0,
+        rights: [],
+        tlsBypassedForLocalSelfSigned: tlsBypassed || tr064.tlsBypassedForLocalSelfSigned,
+        friendlyName: tr064.friendlyName,
+        modelName: tr064.modelName,
+        tr064Available: tr064.available,
+        requiresAuth: true,
+        httpsFallbackToHttp: this.httpsFallbackToHttp,
+        httpsError: this.lastHttpsError,
+        effectiveScheme: this.effectiveUseTls ? 'https' : 'http',
+        effectivePort: this.effectivePort,
+        error: 'FRITZ!Box / FRITZ!NAS verlangt vor dem Zugriff die Eingabe der FRITZ!Box-Zugangsdaten.',
       };
     }
 
@@ -423,7 +633,7 @@ export class FritzBoxSessionClient {
     }
     formParams.set('response', computed.response);
 
-    const loginRes = await requestWithLocalTlsPolicy(`${this.webBaseUrl}/login_sid.lua`, {
+    const loginRes = await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/login_sid.lua`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -457,6 +667,11 @@ export class FritzBoxSessionClient {
         friendlyName: tr064.friendlyName,
         modelName: tr064.modelName,
         tr064Available: tr064.available,
+        requiresAuth: true,
+        httpsFallbackToHttp: this.httpsFallbackToHttp,
+        httpsError: this.lastHttpsError,
+        effectiveScheme: this.effectiveUseTls ? 'https' : 'http',
+        effectivePort: this.effectivePort,
         error:
           authInfo.blockTimeSec > 0
             ? `FRITZ!Box Zugangsdaten abgelehnt (Sperrzeit ${authInfo.blockTimeSec}s aktiv).`
@@ -468,8 +683,8 @@ export class FritzBoxSessionClient {
     const cachedEntry: FritzCachedSessionEntry = {
       key: this.cacheKey,
       host: this.host,
-      port: this.port,
-      useTls: this.useTls,
+      port: this.effectivePort,
+      useTls: this.effectiveUseTls,
       username: effectiveUser,
       sid: authInfo.sid,
       challengeVersion: computed.version,
@@ -496,6 +711,11 @@ export class FritzBoxSessionClient {
       friendlyName: tr064.friendlyName,
       modelName: tr064.modelName,
       tr064Available: tr064.available,
+      requiresAuth: false,
+      httpsFallbackToHttp: this.httpsFallbackToHttp,
+      httpsError: this.lastHttpsError,
+      effectiveScheme: this.effectiveUseTls ? 'https' : 'http',
+      effectivePort: this.effectivePort,
     };
   }
 
@@ -530,7 +750,7 @@ export class FritzBoxSessionClient {
         count: '100',
       });
       const nasRes = await requestWithLocalTlsPolicy(
-        `${this.webBaseUrl}/nas/api/data.lua?${apiParams.toString()}`,
+        `${this.effectiveWebBaseUrl}/nas/api/data.lua?${apiParams.toString()}`,
         {
           method: 'GET',
           timeoutMs: 5000,
@@ -579,7 +799,7 @@ export class FritzBoxSessionClient {
             type: 'file',
             sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : undefined,
             mimeType: f.type || undefined,
-            url: `${this.webBaseUrl}/nas/cgi-bin/luacgi_notimeout?sid=${encodeURIComponent(auth.sid)}&cmd=get_file&path=${encodeURIComponent(p)}`,
+            url: `${this.effectiveWebBaseUrl}/nas/cgi-bin/luacgi_notimeout?sid=${encodeURIComponent(auth.sid)}&cmd=get_file&path=${encodeURIComponent(p)}`,
             modifiedAt: f.timestamp,
           });
         }
@@ -619,7 +839,7 @@ export class FritzBoxSessionClient {
         logout: '1',
         sid,
       });
-      await requestWithLocalTlsPolicy(`${this.webBaseUrl}/login_sid.lua`, {
+      await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/login_sid.lua`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: formParams.toString(),

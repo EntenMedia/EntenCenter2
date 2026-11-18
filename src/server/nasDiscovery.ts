@@ -475,7 +475,7 @@ function detectVendor(
   if (
     lower.includes('fritz') ||
     lower.includes('avm') ||
-    services.some((s) => s.protocol === 'fritz_upnp' && (s.port === '49000' || s.port === '49443'))
+    services.some((s) => s.protocol === 'fritz_upnp')
   ) {
     return 'FRITZ!Box';
   }
@@ -854,6 +854,49 @@ async function probeFritzTr064Descriptor(
   return null;
 }
 
+async function probeFritzLoginSidHost(
+  hostOrIp: string,
+  preferHttps = false,
+  timeoutMs = 550
+): Promise<{
+  ok: boolean;
+  port: string;
+  scheme: 'http' | 'https';
+  friendlyName: string;
+} | null> {
+  const candidates: Array<{ port: string; scheme: 'http' | 'https' }> = preferHttps
+    ? [
+        { port: '443', scheme: 'https' },
+        { port: '80', scheme: 'http' },
+      ]
+    : [
+        { port: '80', scheme: 'http' },
+        { port: '443', scheme: 'https' },
+      ];
+
+  for (const c of candidates) {
+    try {
+      const res = await requestWithLocalTlsPolicy(`${c.scheme}://${hostOrIp}:${c.port}/login_sid.lua`, {
+        method: 'GET',
+        timeoutMs,
+        allowLocalSelfSignedTls: true,
+      });
+      if (!res.ok) continue;
+      if (res.body.includes('<SessionInfo>') && res.body.includes('<Challenge>')) {
+        return {
+          ok: true,
+          port: c.port,
+          scheme: c.scheme,
+          friendlyName: `FRITZ!Box / FRITZ!NAS (${hostOrIp})`,
+        };
+      }
+    } catch {
+      // Nächstes Protokoll probieren
+    }
+  }
+  return null;
+}
+
 async function probeEntenCenterBootstrap(baseUrl: string, timeoutMs = 480): Promise<boolean> {
   try {
     const res = await fetch(`${baseUrl}/api/nas/auth/bootstrap`, {
@@ -1019,19 +1062,21 @@ export async function discoverLocalNasDevices(
     });
   }
 
-  // 3. Bekannte .local / FRITZ!Box Hostnamen auflösen & NAS/TR-064-Ports testen
+  // 3. Bekannte .local / FRITZ!Box Hostnamen auflösen & NAS/TR-064/HTTP-Ports testen
   await Promise.all(
     resolvedLocalHosts.map(async (entry) => {
       if (!entry) return;
       methodsUsed.add('port_probe');
-      const [pEnten, pSmb, pWebdavTls, pTr064Http, pTr064Https] = await Promise.all([
+      const [pEnten, pSmb, pWebdavTls, pTr064Http, pTr064Https, pHttp, pHttps] = await Promise.all([
         probeTcpPort(entry.ip, serverPort, 300),
         probeTcpPort(entry.ip, 445, 300),
         probeTcpPort(entry.ip, 5006, 300),
         probeTcpPort(entry.ip, 49000, 320),
         probeTcpPort(entry.ip, 49443, 320),
+        probeTcpPort(entry.ip, 80, 300),
+        probeTcpPort(entry.ip, 443, 300),
       ]);
-      if (!pEnten && !pSmb && !pWebdavTls && !pTr064Http && !pTr064Https) {
+      if (!pEnten && !pSmb && !pWebdavTls && !pTr064Http && !pTr064Https && !pHttp && !pHttps) {
         return;
       }
       const dev = ensureDevice(entry.ip, entry.hostname, cleanInstanceDisplayName(entry.hostname), 'mdns');
@@ -1065,35 +1110,73 @@ export async function discoverLocalNasDevices(
           addService(dev, { protocol: 'fritz_upnp', serviceType: 'tr064:https', port: '49443', label: 'FRITZ!Box TR-064 (HTTPS)', scheme: 'https', path: '/tr64desc.xml' });
         }
       }
+      if (pHttp || pHttps) {
+        const sidInfo = await probeFritzLoginSidHost(entry.ip, !pHttp && pHttps, 550);
+        if (sidInfo) {
+          if (dev.name.startsWith('Heim-NAS (') || dev.name.startsWith('NAS (') || dev.name === entry.hostname) {
+            dev.name = sidInfo.friendlyName;
+          }
+          addService(dev, {
+            protocol: 'fritz_upnp',
+            serviceType: 'fritz:loginsid',
+            port: sidInfo.port,
+            label: `FRITZ!NAS (${sidInfo.scheme.toUpperCase()})`,
+            scheme: sidInfo.scheme,
+            path: '/MediaServer',
+          });
+        }
+      }
     })
   );
 
-  // 3b. Standard-Gateways & FRITZ!Box Standard-IPs direkt auf TR-064 (49000 / 49443) prüfen
+  // 3b. Standard-Gateways & FRITZ!Box Standard-IPs direkt auf TR-064 & /login_sid.lua prüfen
   const standardGateways = new Set<string>(['192.168.178.1', '192.168.179.1', '192.168.1.1', '192.168.0.1']);
   for (const sub of subnets.filter((s) => s.isPrivateLan)) {
     standardGateways.add(intToIpv4((sub.networkInt + 1) >>> 0));
   }
   await Promise.all(
     Array.from(standardGateways).map(async (gwIp) => {
-      const [open49000, open49443] = await Promise.all([
+      const [open49000, open49443, open80, open443] = await Promise.all([
         probeTcpPort(gwIp, 49000, 260),
         probeTcpPort(gwIp, 49443, 260),
+        probeTcpPort(gwIp, 80, 260),
+        probeTcpPort(gwIp, 443, 260),
       ]);
-      if (!open49000 && !open49443) return;
+      if (!open49000 && !open49443 && !open80 && !open443) return;
       methodsUsed.add('port_probe');
-      const trInfo = await probeFritzTr064Descriptor(gwIp, !open49000 && open49443);
-      if (!trInfo) return;
-      const dev = ensureDevice(gwIp, gwIp === '192.168.178.1' ? 'fritz.box' : gwIp, trInfo.friendlyName, 'port_probe');
+      const trInfo = (open49000 || open49443)
+        ? await probeFritzTr064Descriptor(gwIp, !open49000 && open49443)
+        : null;
+      const sidInfo = (open80 || open443)
+        ? await probeFritzLoginSidHost(gwIp, !open80 && open443, 550)
+        : null;
+      if (!trInfo && !sidInfo) return;
+      const dev = ensureDevice(
+        gwIp,
+        gwIp === '192.168.178.1' ? 'fritz.box' : gwIp,
+        trInfo?.friendlyName || sidInfo?.friendlyName || `FRITZ!Box (${gwIp})`,
+        'port_probe'
+      );
       if (open49000) {
         addService(dev, { protocol: 'fritz_upnp', serviceType: 'tr064:http', port: '49000', label: 'FRITZ!Box TR-064 / UPnP', scheme: 'http', path: '/MediaServer' });
       }
       if (open49443) {
         addService(dev, { protocol: 'fritz_upnp', serviceType: 'tr064:https', port: '49443', label: 'FRITZ!Box TR-064 (HTTPS)', scheme: 'https', path: '/tr64desc.xml' });
       }
+      if (sidInfo) {
+        addService(dev, {
+          protocol: 'fritz_upnp',
+          serviceType: 'fritz:loginsid',
+          port: sidInfo.port,
+          label: `FRITZ!NAS (${sidInfo.scheme.toUpperCase()})`,
+          scheme: sidInfo.scheme,
+          path: '/MediaServer',
+        });
+      }
     })
   );
 
-  // 4. Privates /24 Subnetz nach offenen NAS-, FRITZ!Box TR-064- und EntenCenter-Ports durchsuchen
+  // 4. Privates /24 Subnetz nach offenen NAS-, FRITZ!Box TR-064-, /login_sid.lua- und EntenCenter-Ports durchsuchen
   if (includeSubnetProbe) {
     const privateSubnets = subnets.filter((s) => s.isPrivateLan).slice(0, 2);
     if (privateSubnets.length > 0) {
@@ -1106,7 +1189,7 @@ export async function discoverLocalNasDevices(
         }
       }
 
-      const probePorts = [serverPort, 445, 5000, 5001, 5005, 5006, 2049, 22, 21, 49000, 49443];
+      const probePorts = [serverPort, 445, 5000, 5001, 5005, 5006, 2049, 22, 21, 80, 443, 49000, 49443];
       const probeTasks = Array.from(candidateIps).map((ip) => async () => {
         const openResults = await Promise.all(
           probePorts.map(async (p) => ({ port: p, open: await probeTcpPort(ip, p, 240) }))
@@ -1114,8 +1197,30 @@ export async function discoverLocalNasDevices(
         const openPorts = openResults.filter((r) => r.open).map((r) => r.port);
         if (openPorts.length === 0) return;
 
-        const dev = ensureDevice(ip, ip, `Heim-NAS (${ip})`, 'port_probe');
+        // Zuerst schnell prüfen, ob auf diesem Host relevante NAS-/FRITZ!Box-Dienste laufen
+        let fritzSidMatch: Awaited<ReturnType<typeof probeFritzLoginSidHost>> = null;
+        if (openPorts.includes(80) || openPorts.includes(443)) {
+          fritzSidMatch = await probeFritzLoginSidHost(ip, !openPorts.includes(80) && openPorts.includes(443), 500);
+        }
+
+        const hasNonWebNasPort = openPorts.some((p) => p !== 80 && p !== 443);
+        if (!hasNonWebNasPort && !fritzSidMatch) return;
+
+        const dev = ensureDevice(ip, ip, fritzSidMatch?.friendlyName || `Heim-NAS (${ip})`, 'port_probe');
+        if (fritzSidMatch) {
+          dev.name = fritzSidMatch.friendlyName;
+          addService(dev, {
+            protocol: 'fritz_upnp',
+            serviceType: 'fritz:loginsid',
+            port: fritzSidMatch.port,
+            label: `FRITZ!NAS (${fritzSidMatch.scheme.toUpperCase()})`,
+            scheme: fritzSidMatch.scheme,
+            path: '/MediaServer',
+          });
+        }
+
         for (const p of openPorts) {
+          if (p === 80 || p === 443) continue;
           if (p === serverPort) {
             const isEnten = await probeEntenCenterBootstrap(`http://${ip}:${serverPort}`, 380);
             if (isEnten) {
