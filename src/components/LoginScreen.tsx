@@ -46,9 +46,12 @@ import {
   isLocalOrLanHost,
   isMixedContentBlocked,
   isNativeAndroidShell,
+  nativeAndroidFetch,
+  type NativeServerDiagnosis,
   normalizeNasBaseUrl,
   resolveNasUrl,
   setNasBaseUrl,
+  syncSharedNasCertificate,
 } from '../lib/nasClient';
 import {
   ALL_NAS_PROTOCOLS,
@@ -103,6 +106,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [nasStatus, setNasStatus] = useState<'idle' | 'checking' | 'online' | 'unreachable'>('idle');
   const [mixedContentDirectUrl, setMixedContentDirectUrl] = useState<string | null>(null);
   const [nativeDiagnosisText, setNativeDiagnosisText] = useState<string | null>(null);
+  const [nativeDiagnosis, setNativeDiagnosis] = useState<NativeServerDiagnosis | null>(null);
 
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -294,28 +298,47 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         ? `${baseTarget}/api/nas/auth/bootstrap`
         : resolveNasUrl('/api/nas/auth/bootstrap');
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 6500);
+      const timeoutId = window.setTimeout(() => controller.abort(), 5500);
       try {
-        const res = await fetch(endpoint, { signal: controller.signal });
-        if (!res.ok) return { ok: false };
-        const data = (await res.json()) as AuthBootstrapResponse;
-        if (typeof data?.hasUsers !== 'boolean') {
-          return { ok: false };
+        const res = await fetch(endpoint, {
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          const data = (await res.json()) as AuthBootstrapResponse;
+          if (typeof data?.hasUsers === 'boolean') {
+            return { ok: true, data };
+          }
         }
-        return { ok: true, data };
       } catch {
-        return { ok: false };
+        // Native Fallback unten prüfen
       } finally {
         window.clearTimeout(timeoutId);
       }
+
+      if (nativeShell && /^https?:\/\//i.test(endpoint)) {
+        const nativeRes = await nativeAndroidFetch(
+          endpoint,
+          { method: 'GET', headers: { Accept: 'application/json' } },
+          3500
+        );
+        if (nativeRes && nativeRes.ok) {
+          const data = (await nativeRes.json().catch(() => null)) as AuthBootstrapResponse | null;
+          if (data && typeof data.hasUsers === 'boolean') {
+            return { ok: true, data };
+          }
+        }
+      }
+      return { ok: false };
     },
-    []
+    [nativeShell]
   );
 
   const fetchBootstrap = useCallback(
     async (explicitBaseUrl?: string): Promise<string | null> => {
       setMixedContentDirectUrl(null);
       setNativeDiagnosisText(null);
+      setNativeDiagnosis(null);
       const useExplicit = explicitBaseUrl !== undefined;
       const rawTarget = useExplicit
         ? explicitBaseUrl.trim()
@@ -350,7 +373,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           ...(await probeSingleBootstrap(candidate)),
         }))
       );
-      const winner = results.find((r) => r.ok && r.data);
+      let winner = results.find((r) => r.ok && r.data);
+
+      let diag: NativeServerDiagnosis | null = null;
+      if (!winner && nativeShell && (rawTarget || candidates[0])) {
+        diag = diagnoseNativeServerConnection(rawTarget || candidates[0]);
+        if (diag?.ok && diag.matchedBaseUrl) {
+          const matchedProbe = await probeSingleBootstrap(diag.matchedBaseUrl);
+          if (matchedProbe.ok && matchedProbe.data) {
+            winner = { candidate: diag.matchedBaseUrl, ...matchedProbe };
+          }
+        }
+      }
 
       if (winner && winner.data) {
         if (rawTarget && winner.candidate) {
@@ -360,6 +394,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         }
         setBootstrap(winner.data);
         setNasStatus('online');
+        syncSharedNasCertificate(winner.data.securityCertificate ?? null, winner.candidate);
         if (!winner.data.hasUsers) {
           setMode('register');
         }
@@ -373,9 +408,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
       const mixedCandidate = candidates.find((c) => isMixedContentBlocked(c)) ?? null;
       setMixedContentDirectUrl(mixedCandidate);
-      if (nativeShell && candidates[0]) {
-        const diag = diagnoseNativeServerConnection(candidates[0]);
-        if (diag?.detail) {
+      if (diag) {
+        setNativeDiagnosis(diag);
+        if (diag.detail) {
           setNativeDiagnosisText(diag.detail);
         }
       }
@@ -449,7 +484,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       }
       const shownTarget = target || (typeof window !== 'undefined' ? window.location.origin : '');
       if (nativeShell) {
-        const diag = shownTarget ? diagnoseNativeServerConnection(shownTarget) : null;
+        const diag = shownTarget ? diagnoseNativeServerConnection(homeNasInput.trim() || shownTarget) : null;
+        if (diag) {
+          setNativeDiagnosis(diag);
+        }
         if (diag?.detail) {
           return `${diag.detail} (Geprüft: ${shownTarget})`;
         }
@@ -867,12 +905,50 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     setError(null);
   };
 
+  const handleAdoptDetectedPureNas = useCallback(
+    (
+      diag: NativeServerDiagnosis,
+      chosenService?: NonNullable<NativeServerDiagnosis['openNasServices']>[number]
+    ) => {
+      const service = chosenService ?? diag.openNasServices?.[0];
+      if (!service) return;
+      const host = diag.resolvedIp || diag.host || homeNasInput.trim();
+      const nextConn: NasRegistrationConnectionPayload = {
+        ...nasConn,
+        protocol: service.protocol,
+        host,
+        port: service.port || nasConn.port,
+        shareOrPath: service.path || nasConn.shareOrPath || '/Medien',
+        useTls: service.scheme ? service.scheme === 'https' : nasConn.useTls,
+      };
+      setNasConn(nextConn);
+      setShowOptionalNasSetup(true);
+      setMode('register');
+      if (localBuffer) {
+        const updated: LocalOnboardingBuffer = {
+          ...localBuffer,
+          nasConnection: nextConn,
+          updatedAt: new Date().toISOString(),
+        };
+        writeLocalOnboardingBuffer(updated);
+        setLocalBuffer(updated);
+        setWizardStep(2);
+      }
+      setError(null);
+      setWizardStatusMsg(
+        `NAS-Freigabe (${service.label} auf ${host}:${service.port}) übernommen. Prüfe ggf. Zugangsdaten oder suche nach einem EntenCenter-Backend (:3000).`
+      );
+    },
+    [homeNasInput, localBuffer, nasConn]
+  );
+
   const handleWizardTestAndTransfer = useCallback(
     async (silent = false) => {
       const current = localBuffer ?? readLocalOnboardingBuffer();
       if (!current) return;
       if (!silent) {
         setError(null);
+        setNativeDiagnosis(null);
         setWizardStatusMsg('Prüfe NAS-Erreichbarkeit und übertrage gepufferte Daten…');
       }
       setWizardSyncing(true);
@@ -885,6 +961,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         if (result.ok && result.token && result.user) {
           setNasStatus('online');
           setLocalBuffer(null);
+          setNativeDiagnosis(null);
           setWizardStatusMsg(
             'NAS erfolgreich verbunden! Daten übertragen & lokaler Puffer automatisch gelöscht.'
           );
@@ -893,6 +970,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         }
         if (result.mixedContentUrl) {
           setMixedContentDirectUrl(result.mixedContentUrl);
+        }
+        if (result.diagnosis) {
+          setNativeDiagnosis(result.diagnosis);
+          if (result.diagnosis.detail) {
+            setNativeDiagnosisText(result.diagnosis.detail);
+          }
         }
         const refreshed = readLocalOnboardingBuffer();
         if (refreshed) {
@@ -1302,9 +1385,32 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 </p>
 
                 {nativeDiagnosisText && (
-                  <p className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/35 rounded-lg p-2.5">
-                    {nativeDiagnosisText}
-                  </p>
+                  <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/35 rounded-lg p-2.5 space-y-2">
+                    <p>{nativeDiagnosisText}</p>
+                    {nativeDiagnosis?.detectedPureNas &&
+                      nativeDiagnosis.openNasServices &&
+                      nativeDiagnosis.openNasServices.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {nativeDiagnosis.openNasServices.map((svc) => (
+                            <button
+                              key={`adopt-top-${svc.protocol}-${svc.port}`}
+                              type="button"
+                              onClick={() => handleAdoptDetectedPureNas(nativeDiagnosis, svc)}
+                              className="px-2 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[10px] font-semibold transition-colors"
+                            >
+                              Als {svc.label} (:{svc.port}) übernehmen
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => void runNetworkNasScan()}
+                            className="px-2 py-1 rounded bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/45 text-emerald-300 text-[10px] font-medium transition-colors"
+                          >
+                            Heimnetz nach :3000 scannen
+                          </button>
+                        </div>
+                      )}
+                  </div>
                 )}
 
                 {mixedContentDirectUrl && (
@@ -2424,9 +2530,37 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                   {error && (
                     <div
                       role="alert"
-                      className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200"
+                      className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 space-y-2"
                     >
-                      {error}
+                      <p>{error}</p>
+                      {nativeDiagnosis?.detectedPureNas &&
+                        nativeDiagnosis.openNasServices &&
+                        nativeDiagnosis.openNasServices.length > 0 && (
+                          <div className="pt-2 border-t border-red-800/50 space-y-2">
+                            <p className="text-[11px] text-amber-200">
+                              Erkanntes NAS-Gerät ({nativeDiagnosis.resolvedIp || nativeDiagnosis.host}): Übernimm es als NAS-Speicherfreigabe oder suche im Heimnetz nach deinem EntenCenter-Backend (:3000):
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {nativeDiagnosis.openNasServices.map((svc) => (
+                                <button
+                                  key={`adopt-wiz-${svc.protocol}-${svc.port}`}
+                                  type="button"
+                                  onClick={() => handleAdoptDetectedPureNas(nativeDiagnosis, svc)}
+                                  className="px-2.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold transition-colors"
+                                >
+                                  Als {svc.label} (:{svc.port}) übernehmen
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() => void runNetworkNasScan()}
+                                className="px-2.5 py-1 rounded bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/45 text-emerald-300 text-[11px] font-medium transition-colors"
+                              >
+                                Heimnetz nach :3000 scannen
+                              </button>
+                            </div>
+                          </div>
+                        )}
                     </div>
                   )}
 

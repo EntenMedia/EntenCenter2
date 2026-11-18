@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
   ExternalLink,
   Globe,
   HardDrive,
@@ -13,6 +14,9 @@ import {
   RefreshCw,
   Save,
   Shield,
+  ShieldCheck,
+  Trash2,
+  Upload,
   Wifi,
 } from 'lucide-react';
 import {
@@ -20,6 +24,7 @@ import {
   AdminNetworkConfigResponse,
   AdminNetworkConfigTestResult,
   DiscoveredNasDevice,
+  NasSecurityCertificateInfo,
   NetworkProfileMode,
   RemoteNasTransportType,
 } from '../types/marcente';
@@ -29,7 +34,9 @@ import {
   getNasBaseUrl,
   isMixedContentBlocked,
   normalizeNasBaseUrl,
+  resolveNasUrl,
   setNasBaseUrl,
+  syncSharedNasCertificate,
 } from '../lib/nasClient';
 
 interface AdminNetworkConfigSectionProps {
@@ -103,8 +110,19 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
   const [testResult, setTestResult] = useState<AdminNetworkConfigTestResult | null>(null);
   const [mixedContentDirectUrl, setMixedContentDirectUrl] = useState<string | null>(null);
 
+  // Gemeinsames NAS-Sicherheitszertifikat (gilt für alle Nutzer dieses NAS)
+  const [securityCertificate, setSecurityCertificate] =
+    useState<NasSecurityCertificateInfo | null>(null);
+  const [certUploading, setCertUploading] = useState(false);
+  const [certDeleting, setCertDeleting] = useState(false);
+  const [certLabelDraft, setCertLabelDraft] = useState('');
+  const [certShowPaste, setCertShowPaste] = useState(false);
+  const [certPemPasteDraft, setCertPemPasteDraft] = useState('');
+
   const applyResponseToState = useCallback((data: AdminNetworkConfigResponse) => {
     setSavedConfig(data.config);
+    setSecurityCertificate(data.securityCertificate ?? null);
+    syncSharedNasCertificate(data.securityCertificate ?? null);
     setActiveModeDraft(data.config.activeMode);
     setLanAddressDraft(data.config.lanAddress);
     setRemoteAddressDraft(data.config.remoteAddress);
@@ -311,6 +329,97 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
       setError('mDNS-/Heimnetz-Suche konnte nicht ausgeführt werden.');
     } finally {
       setScanningLan(false);
+    }
+  };
+
+  const uploadCertificatePayload = async (fileName: string, content: string) => {
+    setCertUploading(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/nas/admin/network-config/certificate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fileName,
+          content,
+          label: certLabelDraft.trim() || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        certificate?: NasSecurityCertificateInfo;
+        error?: string;
+      };
+      if (!res.ok || !data.certificate) {
+        setError(data.error || 'Sicherheitszertifikat konnte nicht hochgeladen werden.');
+        return;
+      }
+      setSecurityCertificate(data.certificate);
+      syncSharedNasCertificate(data.certificate);
+      setCertLabelDraft('');
+      setCertPemPasteDraft('');
+      setCertShowPaste(false);
+      setNotice(
+        `Sicherheitszertifikat "${data.certificate.label}" gespeichert. Es gilt ab sofort für alle Nutzer, die auf dieses NAS zugreifen.`
+      );
+    } catch {
+      setError('Verbindung zum NAS beim Hochladen des Sicherheitszertifikats fehlgeschlagen.');
+    } finally {
+      setCertUploading(false);
+    }
+  };
+
+  const handleCertificateFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 512 * 1024) {
+      setError('Die Zertifikatsdatei darf maximal 512 KB groß sein.');
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      const textCandidate = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+      const isPemText = textCandidate.includes('-----BEGIN CERTIFICATE-----');
+      let contentToSend = textCandidate;
+      if (!isPemText) {
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 1) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        contentToSend = window.btoa(binary);
+      }
+      await uploadCertificatePayload(file.name, contentToSend);
+    } catch {
+      setError('Zertifikatsdatei konnte im Browser nicht gelesen werden.');
+    }
+  };
+
+  const handleDeleteCertificate = async () => {
+    setCertDeleting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/nas/admin/network-config/certificate', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        setError(errData.error || 'Sicherheitszertifikat konnte nicht entfernt werden.');
+        return;
+      }
+      setSecurityCertificate(null);
+      syncSharedNasCertificate(null);
+      setNotice('Gemeinsames NAS-Sicherheitszertifikat entfernt.');
+    } catch {
+      setError('Verbindung zum NAS beim Entfernen des Sicherheitszertifikats fehlgeschlagen.');
+    } finally {
+      setCertDeleting(false);
     }
   };
 
@@ -675,6 +784,187 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
                   </button>
                 )}
               </div>
+            </div>
+
+            {/* Sicherheitszertifikat hochladen (gilt für alle Nutzer dieses NAS) */}
+            <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span
+                    className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${
+                      securityCertificate
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : 'bg-[#121722] border-slate-800 text-amber-400'
+                    }`}
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h4 className="text-xs sm:text-sm font-semibold text-white">
+                      Sicherheitszertifikat hochladen
+                    </h4>
+                    <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                      Dieses Sicherheitszertifikat wird zentral auf dem NAS gespeichert und gilt
+                      automatisch für alle Nutzer, die auf das gleiche NAS zugreifen.
+                    </p>
+                  </div>
+                </div>
+
+                <span
+                  className={`text-[10px] font-semibold px-2.5 py-1 rounded-md border whitespace-nowrap ${
+                    securityCertificate
+                      ? securityCertificate.isExpired
+                        ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                        : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-900 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  {securityCertificate
+                    ? securityCertificate.isExpired
+                      ? 'Zertifikat abgelaufen'
+                      : 'Aktiv für alle NAS-Nutzer'
+                    : 'Kein Zertifikat hinterlegt'}
+                </span>
+              </div>
+
+              {securityCertificate && (
+                <div className="rounded-lg bg-[#121722] border border-slate-800/90 p-3 space-y-2 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-white">
+                      {securityCertificate.label}{' '}
+                      <span className="font-mono text-[10px] font-normal text-slate-400">
+                        ({securityCertificate.fileName})
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <a
+                        href={resolveNasUrl('/api/nas/network/certificate/download')}
+                        download={securityCertificate.fileName}
+                        className="px-2.5 py-1 rounded bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-amber-300 inline-flex items-center gap-1 transition-colors"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>.pem laden</span>
+                      </a>
+                      <button
+                        type="button"
+                        disabled={certDeleting || certUploading}
+                        onClick={() => void handleDeleteCertificate()}
+                        className="px-2.5 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 disabled:opacity-50 border border-rose-500/35 text-[11px] font-medium text-rose-300 inline-flex items-center gap-1 transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>{certDeleting ? 'Entferne...' : 'Entfernen'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-[11px]">
+                    <div className="text-slate-400 truncate" title={securityCertificate.subject}>
+                      Subject:{' '}
+                      <span className="font-mono text-slate-200">{securityCertificate.subject}</span>
+                    </div>
+                    <div className="text-slate-400 truncate" title={securityCertificate.issuer}>
+                      Aussteller:{' '}
+                      <span className="font-mono text-slate-200">{securityCertificate.issuer}</span>
+                    </div>
+                    <div className="text-slate-400">
+                      Gültig:{' '}
+                      <span className="font-mono text-slate-200 tabular-nums">
+                        {new Date(securityCertificate.validFrom).toLocaleDateString('de-DE')} –{' '}
+                        {new Date(securityCertificate.validTo).toLocaleDateString('de-DE')}
+                      </span>
+                    </div>
+                    <div className="text-slate-400">
+                      Hochgeladen:{' '}
+                      <span className="text-slate-200">
+                        {securityCertificate.uploadedBy} (
+                        {new Date(securityCertificate.uploadedAt).toLocaleString('de-DE')})
+                      </span>
+                    </div>
+                    {securityCertificate.subjectAltName && (
+                      <div
+                        className="sm:col-span-2 text-slate-400 truncate"
+                        title={securityCertificate.subjectAltName}
+                      >
+                        SAN:{' '}
+                        <span className="font-mono text-slate-300">
+                          {securityCertificate.subjectAltName}
+                        </span>
+                      </div>
+                    )}
+                    <div
+                      className="sm:col-span-2 text-slate-400 truncate"
+                      title={securityCertificate.fingerprint256}
+                    >
+                      SHA-256:{' '}
+                      <span className="font-mono text-[10px] text-emerald-300">
+                        {securityCertificate.fingerprint256}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                <input
+                  type="text"
+                  value={certLabelDraft}
+                  onChange={(e) => setCertLabelDraft(e.target.value)}
+                  placeholder="Optional: Bezeichnung (z. B. Heim-NAS TLS-Zertifikat)"
+                  aria-label="Optionale Bezeichnung für das Sicherheitszertifikat"
+                  className="flex-1 px-3 py-1.5 bg-[#121722] border border-slate-800 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+
+                <label className="px-3.5 py-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-xs font-semibold text-amber-200 inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap">
+                  <Upload className="w-3.5 h-3.5 text-amber-300" />
+                  <span>
+                    {certUploading
+                      ? 'Lade hoch...'
+                      : securityCertificate
+                        ? 'Zertifikat ersetzen (.crt / .pem / .cer)'
+                        : 'Sicherheitszertifikat hochladen (.crt / .pem / .cer)'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".pem,.crt,.cer,.der,application/x-x509-ca-cert,application/pkix-cert"
+                    disabled={certUploading || certDeleting}
+                    onChange={(e) => void handleCertificateFileSelect(e)}
+                    className="sr-only"
+                  />
+                </label>
+
+                <button
+                  type="button"
+                  onClick={() => setCertShowPaste((prev) => !prev)}
+                  className="px-3 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 whitespace-nowrap transition-colors"
+                >
+                  {certShowPaste ? 'PEM-Feld schließen' : 'PEM einfügen'}
+                </button>
+              </div>
+
+              {certShowPaste && (
+                <div className="space-y-2 pt-1">
+                  <textarea
+                    rows={4}
+                    value={certPemPasteDraft}
+                    onChange={(e) => setCertPemPasteDraft(e.target.value)}
+                    placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+                    aria-label="PEM-Zertifikatstext einfügen"
+                    className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-[11px] font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={certUploading || !certPemPasteDraft.trim()}
+                      onClick={() =>
+                        void uploadCertificatePayload('pasted-nas-cert.pem', certPemPasteDraft)
+                      }
+                      className="px-3.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold transition-colors"
+                    >
+                      PEM-Zertifikat speichern
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Live-Testergebnis */}

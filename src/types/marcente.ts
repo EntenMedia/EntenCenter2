@@ -735,6 +735,24 @@ export type NetworkProfileMode = 'lan' | 'remote';
 
 export type RemoteNasTransportType = 'wan_dyndns' | 'vpn' | 'reverse_proxy';
 
+export interface NasSecurityCertificateInfo {
+  id: string;
+  label: string;
+  fileName: string;
+  subject: string;
+  issuer: string;
+  subjectAltName: string | null;
+  fingerprint256: string;
+  serialNumber: string;
+  validFrom: string;
+  validTo: string;
+  isExpired: boolean;
+  isCa: boolean;
+  pem: string;
+  uploadedAt: string;
+  uploadedBy: string;
+}
+
 export interface AdminNetworkConfig {
   activeMode: NetworkProfileMode;
   lanAddress: string;
@@ -747,6 +765,7 @@ export interface AdminNetworkConfig {
 
 export interface AdminNetworkConfigResponse {
   config: AdminNetworkConfig;
+  securityCertificate: NasSecurityCertificateInfo | null;
   detectedLanUrls: string[];
   localSubnets: string[];
   clientIp: string;
@@ -761,6 +780,7 @@ export interface AdminNetworkConfigTestResult {
   latencyMs?: number;
   httpStatus?: number;
   bootstrapOk?: boolean;
+  trustedByNasCertificate?: boolean;
   message?: string;
   error?: string;
 }
@@ -813,6 +833,7 @@ export interface AuthBootstrapResponse {
   isFirstUserRegistration: boolean;
   allowedNasProtocols: NasProtocolId[];
   fritzUpnpEnabled?: boolean;
+  securityCertificate?: NasSecurityCertificateInfo | null;
   networkConfig?: {
     activeMode: NetworkProfileMode;
     activeAddress: string;
@@ -1059,3 +1080,83 @@ export interface AndroidApkArtifactsResponse {
   latest: AndroidApkArtifactCandidate | null;
   recentArtifacts: AndroidApkArtifactCandidate[];
 }
+
+export interface NetworkHopEntry {
+  hop: number;
+  host: string;
+  ip: string | null;
+  rttMs: number | null;
+  status: 'reached' | 'timeout' | 'gateway' | 'local';
+  note?: string;
+}
+
+export interface NetworkPortProbeEntry {
+  port: number;
+  label: string;
+  protocolHint: string;
+  tcpOpen: boolean;
+  latencyMs: number | null;
+  httpStatus?: number | null;
+  serverHeader?: string | null;
+  isEntenCenter?: boolean;
+  errorCode?: string | null;
+}
+
+export interface NetworkDiagnosticFinding {
+  severity: 'ok' | 'info' | 'warn' | 'error';
+  code: string;
+  title: string;
+  detail: string;
+  recommendation: string;
+}
+
+export interface Http400DiagnosticDetail {
+  detected: boolean;
+  port: number;
+  statusCode: number;
+  serverHeader?: string | null;
+  probableCauses: Array<
+    'port_conflict' | 'tls_on_http_port' | 'proxy_header_filter' | 'firewall_or_wrong_service'
+  >;
+  summary: string;
+  hints: string[];
+}
+
+export interface DeepNetworkDiagnosticsResult {
+  targetInput: string;
+  hostname: string;
+  resolvedIp: string | null;
+  targetPort: number;
+  scheme: 'http' | 'https';
+  scope: 'lan' | 'remote';
+  dns: {
+    ok: boolean;
+    latencyMs: number | null;
+    resolvedIp: string | null;
+    error?: string;
+  };
+  ping: {
+    method: 'icmp' | 'tcp_syn_fallback';
+    reachable: boolean;
+    sent: number;
+    received: number;
+    packetLossPercent: number;
+    minMs: number | null;
+    avgMs: number | null;
+    maxMs: number | null;
+    error?: string;
+  };
+  traceroute: {
+    method: 'traceroute' | 'tracepath' | 'ttl_ping_probe' | 'route_equivalent';
+    gatewayIp: string | null;
+    hops: NetworkHopEntry[];
+    summary: string;
+  };
+  portMatrix: NetworkPortProbeEntry[];
+  http400Analysis: Http400DiagnosticDetail | null;
+  findings: NetworkDiagnosticFinding[];
+  executedOn: 'server' | 'android_native' | 'browser_fallback';
+  measuredAt: string;
+  durationMs: number;
+}
+

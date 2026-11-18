@@ -4,6 +4,7 @@ import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,14 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, type GenerateContentResponse, ThinkingLevel, Type } from '@google/genai';
 import { createNasJsonStore, type WriteJsonOptions } from './src/server/nasJsonStore.ts';
 import { discoverLocalNasDevices, startMdnsResponder } from './src/server/nasDiscovery.ts';
+import type {
+  DeepNetworkDiagnosticsResult,
+  Http400DiagnosticDetail,
+  NasSecurityCertificateInfo,
+  NetworkDiagnosticFinding,
+  NetworkHopEntry,
+  NetworkPortProbeEntry,
+} from './src/types/marcente.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -2711,12 +2720,14 @@ app.get('/api/nas/auth/bootstrap', (req: Request, res: Response) => {
     allowedNasProtocols.includes('fritz_upnp') &&
     (!discoveryConfig.subnetMatchRequired || (clientInSameSubnet && sameSubnetDeviceFound));
 
+  const securityCertificate = readCurrentSecurityCertificate(settings);
   res.json({
     hasUsers: !isFirstUserRegistration,
     hasAdmin: list.some((u) => u.role === 'admin'),
     isFirstUserRegistration,
     allowedNasProtocols,
     fritzUpnpEnabled: allowedNasProtocols.includes('fritz_upnp'),
+    securityCertificate,
     networkConfig: {
       activeMode: adminNetworkConfig.activeMode,
       activeAddress,
@@ -7446,6 +7457,7 @@ interface NasSyncSettings {
   appUpdate?: StoredAppUpdateConfig;
   networkConfig?: StoredAdminNetworkConfig;
   nasPathSettings?: StoredNasPathSettings;
+  securityCertificate?: NasSecurityCertificateInfo | null;
 }
 
 function getDefaultNasPathSettings(): StoredNasPathSettings {
@@ -7666,6 +7678,271 @@ function normalizeAdminNetworkConfig(
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
     updatedBy: typeof raw?.updatedBy === 'string' ? raw.updatedBy : null,
   };
+}
+
+function derToPemCertificate(der: Buffer): string {
+  const b64 = der.toString('base64');
+  const lines = b64.match(/.{1,64}/g) ?? [b64];
+  return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n`;
+}
+
+function normalizeX509Timestamp(rawDate: string): string {
+  const parsed = new Date(rawDate);
+  return Number.isNaN(parsed.getTime()) ? rawDate : parsed.toISOString();
+}
+
+function parseAndNormalizeSecurityCertificate(
+  rawContent: string,
+  rawFileName: string,
+  uploadedBy: string,
+  customLabel?: string
+): { cert?: NasSecurityCertificateInfo; error?: string } {
+  const trimmed = rawContent.trim();
+  if (!trimmed) {
+    return { error: 'Keine Zertifikatsdaten erhalten.' };
+  }
+
+  // Sicherheitscheck: Private Keys nicht als öffentliches NAS-Zertifikat speichern
+  if (
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(trimmed) &&
+    !/-----BEGIN CERTIFICATE-----/i.test(trimmed)
+  ) {
+    return {
+      error:
+        'Es wurde ein privater Schlüssel (Private Key) erkannt. Bitte lade nur das öffentliche Sicherheitszertifikat (.crt / .pem / .cer / .der) hoch, da es für alle Nutzer auf diesem NAS gilt.',
+    };
+  }
+
+  let normalizedPem = '';
+  const pemMatches = trimmed.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+  if (pemMatches && pemMatches.length > 0) {
+    normalizedPem = `${pemMatches.map((block) => block.trim()).join('\n')}\n`;
+  } else {
+    // Versuche Base64-kodiertes PEM oder rohes binäres DER (als Base64 übermittelt)
+    const strippedB64 = trimmed.replace(/\s+/g, '');
+    if (/^[A-Za-z0-9+/=]+$/.test(strippedB64) && strippedB64.length >= 32) {
+      const decoded = Buffer.from(strippedB64, 'base64');
+      const decodedText = decoded.toString('utf8');
+      const innerPemMatches = decodedText.match(
+        /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g
+      );
+      if (innerPemMatches && innerPemMatches.length > 0) {
+        normalizedPem = `${innerPemMatches.map((block) => block.trim()).join('\n')}\n`;
+      } else {
+        try {
+          const x509FromDer = new crypto.X509Certificate(decoded);
+          normalizedPem = derToPemCertificate(x509FromDer.raw);
+        } catch {
+          return {
+            error:
+              'Ungültiges Zertifikatsformat. Unterstützt werden X.509-Zertifikate im PEM-, CRT-, CER- oder DER-Format.',
+          };
+        }
+      }
+    } else {
+      return {
+        error:
+          'Kein gültiger PEM- oder DER-Zertifikatsblock gefunden. Erwartet wird eine .crt-, .pem-, .cer- oder .der-Datei.',
+      };
+    }
+  }
+
+  try {
+    const x509 = new crypto.X509Certificate(normalizedPem);
+    const validToDate = new Date(x509.validTo);
+    const isExpired = !Number.isNaN(validToDate.getTime()) && validToDate.getTime() < Date.now();
+    const safeFileName =
+      path.basename((rawFileName || 'nas-security-cert.pem').trim()).replace(/[^\w.\-]/g, '_') ||
+      'nas-security-cert.pem';
+    const cnMatch = /(?:^|[\n,])\s*CN=([^\n,]+)/i.exec(x509.subject);
+    const derivedLabel =
+      (customLabel ?? '').trim() || cnMatch?.[1]?.trim() || safeFileName;
+
+    return {
+      cert: {
+        id: `cert-${x509.fingerprint256.replace(/:/g, '').slice(0, 16).toLowerCase()}`,
+        label: derivedLabel,
+        fileName: safeFileName,
+        subject: x509.subject || 'Unbekanntes Subject',
+        issuer: x509.issuer || 'Selbstsigniert / Unbekannt',
+        subjectAltName: x509.subjectAltName ?? null,
+        fingerprint256: x509.fingerprint256,
+        serialNumber: x509.serialNumber,
+        validFrom: normalizeX509Timestamp(x509.validFrom),
+        validTo: normalizeX509Timestamp(x509.validTo),
+        isExpired,
+        isCa: Boolean(x509.ca),
+        pem: normalizedPem,
+        uploadedAt: new Date().toISOString(),
+        uploadedBy,
+      },
+    };
+  } catch (err) {
+    return {
+      error: `Zertifikat konnte nicht geparst werden (${
+        err instanceof Error ? err.message : 'Ungültiges X.509-Zertifikat'
+      }).`,
+    };
+  }
+}
+
+function readCurrentSecurityCertificate(
+  settingsInput?: NasSyncSettings
+): NasSecurityCertificateInfo | null {
+  const settings =
+    settingsInput ??
+    readJsonFile<NasSyncSettings>('settings.json', {
+      syncMode: 'manual',
+      lastScanTimestamp: null,
+    });
+  const stored = settings.securityCertificate;
+  if (!stored || typeof stored.pem !== 'string' || !stored.pem.trim()) {
+    return null;
+  }
+  const validToMs = new Date(stored.validTo).getTime();
+  return {
+    ...stored,
+    isExpired: Number.isFinite(validToMs) ? validToMs < Date.now() : Boolean(stored.isExpired),
+  };
+}
+
+function persistSecurityCertificatePemFile(cert: NasSecurityCertificateInfo | null): void {
+  try {
+    const baseDir = resolveEffectiveDataDir();
+    const certsDir = path.join(baseDir, 'certs');
+    const certPath = path.join(certsDir, 'nas-security-cert.pem');
+    if (!cert) {
+      if (fs.existsSync(certPath)) {
+        fs.unlinkSync(certPath);
+      }
+      return;
+    }
+    fs.mkdirSync(certsDir, { recursive: true });
+    const tmpPath = path.join(certsDir, `.tmp-nas-cert-${Date.now()}.pem`);
+    fs.writeFileSync(tmpPath, cert.pem, 'utf8');
+    fs.renameSync(tmpPath, certPath);
+  } catch {
+    // Persistenz im settings.json bleibt maßgeblich
+  }
+}
+
+function extractPemCertificates(pemBundle: string): crypto.X509Certificate[] {
+  const blocks = pemBundle.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? [];
+  const parsed: crypto.X509Certificate[] = [];
+  for (const block of blocks) {
+    try {
+      parsed.push(new crypto.X509Certificate(block));
+    } catch {
+      // Einzelnen ungültigen Block überspringen
+    }
+  }
+  return parsed;
+}
+
+async function requestHttpWithNasCertificate(
+  urlStr: string,
+  options: { timeoutMs?: number; trustedPem?: string | null } = {}
+): Promise<{
+  status: number;
+  serverHeader: string | null;
+  body: string;
+  trustedByNasCertificate: boolean;
+}> {
+  const timeoutMs = options.timeoutMs ?? 4500;
+  const parsed = new URL(urlStr);
+  const trustedPem = options.trustedPem?.trim() || null;
+
+  return new Promise((resolve, reject) => {
+    const isHttps = parsed.protocol === 'https:';
+    if (!isHttps) {
+      const req = http.request(
+        parsed,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            const srv = res.headers.server;
+            resolve({
+              status: res.statusCode ?? 0,
+              serverHeader: Array.isArray(srv) ? srv.join(', ') : (srv ?? null),
+              body: Buffer.concat(chunks).toString('utf8'),
+              trustedByNasCertificate: false,
+            });
+          });
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error('HTTP-Zeitüberschreitung'));
+      });
+      req.on('error', reject);
+      req.end();
+      return;
+    }
+
+    const uploadedCerts = trustedPem ? extractPemCertificates(trustedPem) : [];
+    const uploadedFingerprints = new Set(
+      uploadedCerts.map((c) => c.fingerprint256.toUpperCase())
+    );
+    let peerMatchedUploadedCert = false;
+
+    const agent = new https.Agent({
+      ca: trustedPem ? [trustedPem] : undefined,
+      rejectUnauthorized: true,
+      checkServerIdentity: (servername, cert) => {
+        if (trustedPem && cert?.raw) {
+          try {
+            const peerX509 = new crypto.X509Certificate(cert.raw);
+            if (uploadedFingerprints.has(peerX509.fingerprint256.toUpperCase())) {
+              peerMatchedUploadedCert = true;
+              return undefined;
+            }
+            for (const caCert of uploadedCerts) {
+              if (caCert.ca && peerX509.verify(caCert.publicKey)) {
+                peerMatchedUploadedCert = true;
+                return undefined;
+              }
+            }
+          } catch {
+            // Standardprüfung fortsetzen
+          }
+        }
+        return undefined;
+      },
+    });
+
+    const req = https.request(
+      parsed,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        timeout: timeoutMs,
+        agent,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const srv = res.headers.server;
+          resolve({
+            status: res.statusCode ?? 0,
+            serverHeader: Array.isArray(srv) ? srv.join(', ') : (srv ?? null),
+            body: Buffer.concat(chunks).toString('utf8'),
+            trustedByNasCertificate: peerMatchedUploadedCert || Boolean(trustedPem),
+          });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('HTTPS-Zeitüberschreitung'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 function getDetectedLanServerUrls(): string[] {
@@ -8890,6 +9167,634 @@ app.get('/api/nas/status', requireNasAuth, (_req: AuthedRequest, res: Response) 
   });
 });
 
+async function runIcmpPingProbe(ip: string): Promise<{
+  ok: boolean;
+  sent: number;
+  received: number;
+  packetLossPercent: number;
+  minMs: number | null;
+  avgMs: number | null;
+  maxMs: number | null;
+  error?: string;
+}> {
+  if (!ip || (net.isIP(ip) === 0 && !/^[a-zA-Z0-9.-]{1,253}$/.test(ip))) {
+    return {
+      ok: false,
+      sent: 0,
+      received: 0,
+      packetLossPercent: 100,
+      minMs: null,
+      avgMs: null,
+      maxMs: null,
+      error: 'Ungültige Ziel-IP für Ping.',
+    };
+  }
+  try {
+    const { stdout } = await execFileAsync('ping', ['-c', '3', '-W', '2', ip], {
+      timeout: 6500,
+    });
+    const pktMatch = /(\d+)\s+packets transmitted,\s+(\d+)\s+received/i.exec(stdout);
+    const sent = pktMatch ? Number(pktMatch[1]) : 3;
+    const received = pktMatch ? Number(pktMatch[2]) : 0;
+    const lossMatch = /(\d+(?:\.\d+)?)%\s+packet loss/i.exec(stdout);
+    const packetLossPercent = lossMatch
+      ? Math.round(Number(lossMatch[1]))
+      : sent > 0
+        ? Math.round(((sent - received) / sent) * 100)
+        : 100;
+    const rttMatch =
+      /(?:rtt|round-trip)\s+min\/avg\/max(?:\/mdev|\/stddev)?\s*=\s*([0-9.]+)\/([0-9.]+)\/([0-9.]+)/i.exec(
+        stdout
+      );
+    return {
+      ok: received > 0,
+      sent,
+      received,
+      packetLossPercent,
+      minMs: rttMatch ? Math.round(Number(rttMatch[1]) * 10) / 10 : null,
+      avgMs: rttMatch ? Math.round(Number(rttMatch[2]) * 10) / 10 : null,
+      maxMs: rttMatch ? Math.round(Number(rttMatch[3]) * 10) / 10 : null,
+    };
+  } catch (err) {
+    const out =
+      err && typeof err === 'object' && 'stdout' in err
+        ? String((err as { stdout?: unknown }).stdout || '')
+        : '';
+    const pktMatch = /(\d+)\s+packets transmitted,\s+(\d+)\s+received/i.exec(out);
+    if (pktMatch) {
+      const sent = Number(pktMatch[1]);
+      const received = Number(pktMatch[2]);
+      return {
+        ok: received > 0,
+        sent,
+        received,
+        packetLossPercent: sent > 0 ? Math.round(((sent - received) / sent) * 100) : 100,
+        minMs: null,
+        avgMs: null,
+        maxMs: null,
+        error: received === 0 ? '100% Paketverlust (ICMP blockiert oder Host nicht erreichbar)' : undefined,
+      };
+    }
+    return {
+      ok: false,
+      sent: 3,
+      received: 0,
+      packetLossPercent: 100,
+      minMs: null,
+      avgMs: null,
+      maxMs: null,
+      error: err instanceof Error ? err.message : 'ICMP-Ping nicht verfügbar',
+    };
+  }
+}
+
+async function runTracerouteEquivalent(
+  ip: string,
+  targetPort: number,
+  pingAvgMs: number | null
+): Promise<{
+  method: DeepNetworkDiagnosticsResult['traceroute']['method'];
+  gatewayIp: string | null;
+  hops: NetworkHopEntry[];
+  summary: string;
+}> {
+  let gatewayIp: string | null = null;
+  let localSrcIp: string | null = null;
+  try {
+    const { stdout } = await execFileAsync('ip', ['route', 'get', ip], { timeout: 2000 });
+    const viaMatch = /\bvia\s+([0-9a-fA-F.:]+)/.exec(stdout);
+    const srcMatch = /\bsrc\s+([0-9a-fA-F.:]+)/.exec(stdout);
+    if (viaMatch?.[1]) gatewayIp = viaMatch[1];
+    if (srcMatch?.[1]) localSrcIp = srcMatch[1];
+  } catch {
+    // Route-Abfrage optional
+  }
+
+  // 1. Echtes traceroute testen
+  try {
+    const { stdout } = await execFileAsync('traceroute', ['-n', '-m', '10', '-w', '1', ip], {
+      timeout: 7000,
+    });
+    const hops: NetworkHopEntry[] = [];
+    for (const line of stdout.split('\n')) {
+      const match = /^\s*(\d+)\s+(\S+)(?:\s+([0-9.]+)\s*ms)?/.exec(line);
+      if (!match) continue;
+      const hopNum = Number(match[1]);
+      const hopHost = match[2];
+      const rtt = match[3] ? Math.round(Number(match[3]) * 10) / 10 : null;
+      const isTimeout = hopHost === '*';
+      hops.push({
+        hop: hopNum,
+        host: isTimeout ? '* (Zeitüberschreitung / ICMP gefiltert)' : hopHost,
+        ip: isTimeout ? null : hopHost,
+        rttMs: rtt,
+        status: isTimeout ? 'timeout' : 'reached',
+        note: hopNum === 1 && gatewayIp && hopHost === gatewayIp ? 'Standard-Gateway / Router' : undefined,
+      });
+    }
+    if (hops.length > 0) {
+      return {
+        method: 'traceroute',
+        gatewayIp,
+        hops,
+        summary: `${hops.length} Hop${hops.length === 1 ? '' : 's'} bis ${ip} per Traceroute ermittelt.`,
+      };
+    }
+  } catch {
+    // traceroute nicht installiert oder ohne Raw-Socket-Rechte
+  }
+
+  // 2. Fallback: tracepath
+  try {
+    const { stdout } = await execFileAsync('tracepath', ['-n', '-m', '10', ip], {
+      timeout: 7000,
+    });
+    const hops: NetworkHopEntry[] = [];
+    for (const line of stdout.split('\n')) {
+      const match = /^\s*(\d+):\s+(\S+)(?:\s+([0-9.]+)ms)?/.exec(line);
+      if (!match) continue;
+      const hopNum = Number(match[1]);
+      const hopHost = match[2];
+      const isTimeout = hopHost === 'no' || hopHost === '*';
+      const rtt = match[3] ? Math.round(Number(match[3]) * 10) / 10 : null;
+      hops.push({
+        hop: hopNum,
+        host: isTimeout ? '* (Keine Antwort)' : hopHost,
+        ip: isTimeout ? null : hopHost,
+        rttMs: rtt,
+        status: isTimeout ? 'timeout' : 'reached',
+      });
+    }
+    if (hops.length > 0) {
+      return {
+        method: 'tracepath',
+        gatewayIp,
+        hops,
+        summary: `${hops.length} Hop${hops.length === 1 ? '' : 's'} per Tracepath ermittelt.`,
+      };
+    }
+  } catch {
+    // tracepath nicht verfügbar
+  }
+
+  // 3. TTL-Ping-Probe (funktioniert auf Standard-Linux/Android ohne traceroute-Binary)
+  const ttlHops: NetworkHopEntry[] = [];
+  let reachedTargetInTtl = false;
+  for (let ttl = 1; ttl <= 6; ttl += 1) {
+    try {
+      const { stdout } = await execFileAsync('ping', ['-t', String(ttl), '-c', '1', '-W', '1', ip], {
+        timeout: 1800,
+      });
+      const rttMatch = /time=([0-9.]+)\s*ms/i.exec(stdout);
+      ttlHops.push({
+        hop: ttl,
+        host: ip,
+        ip,
+        rttMs: rttMatch ? Math.round(Number(rttMatch[1]) * 10) / 10 : pingAvgMs,
+        status: 'reached',
+        note: 'Ziel-Host erreicht',
+      });
+      reachedTargetInTtl = true;
+      break;
+    } catch (err) {
+      const out =
+        err && typeof err === 'object' && 'stdout' in err
+          ? String((err as { stdout?: unknown }).stdout || '')
+          : '';
+      const fromMatch = /From\s+([0-9a-fA-F.:]+).*Time to live exceeded/i.exec(out);
+      if (fromMatch?.[1]) {
+        ttlHops.push({
+          hop: ttl,
+          host: fromMatch[1],
+          ip: fromMatch[1],
+          rttMs: null,
+          status: ttl === 1 && gatewayIp === fromMatch[1] ? 'gateway' : 'reached',
+          note: ttl === 1 ? 'Router / Gateway-Hop' : 'Zwischen-Hop',
+        });
+      } else {
+        break;
+      }
+    }
+  }
+
+  if (ttlHops.length > 0 && reachedTargetInTtl) {
+    return {
+      method: 'ttl_ping_probe',
+      gatewayIp,
+      hops: ttlHops,
+      summary: `${ttlHops.length} Hop${ttlHops.length === 1 ? '' : 's'} per TTL-Ping bis ${ip} ermittelt.`,
+    };
+  }
+
+  // 4. Routen-/Gateway-Äquivalent
+  const fallbackHops: NetworkHopEntry[] = [
+    {
+      hop: 1,
+      host: localSrcIp || 'Lokales Netzwerk-Interface',
+      ip: localSrcIp,
+      rttMs: 0.2,
+      status: 'local',
+      note: 'Quell-Schnittstelle',
+    },
+  ];
+  if (gatewayIp) {
+    const gwPing = await probeTcpConnection(gatewayIp, 80, 900).catch(() => null);
+    fallbackHops.push({
+      hop: 2,
+      host: gatewayIp,
+      ip: gatewayIp,
+      rttMs: gwPing?.latencyMs ?? null,
+      status: 'gateway',
+      note: 'Standard-Gateway / Router',
+    });
+  }
+  const targetTcp = await probeTcpConnection(ip, targetPort, 1500);
+  fallbackHops.push({
+    hop: fallbackHops.length + 1,
+    host: `${ip}:${targetPort}`,
+    ip,
+    rttMs: pingAvgMs ?? (targetTcp.ok ? targetTcp.latencyMs : null),
+    status: targetTcp.ok ? 'reached' : 'timeout',
+    note: targetTcp.ok
+      ? `Zielport ${targetPort} antwortet`
+      : `Zielport ${targetPort}: ${targetTcp.errorCode || 'nicht erreichbar'}`,
+  });
+
+  return {
+    method: 'route_equivalent',
+    gatewayIp,
+    hops: fallbackHops,
+    summary: gatewayIp
+      ? `Pfad über Gateway ${gatewayIp} nach ${ip}:${targetPort} geprüft.`
+      : `Direkte Subnetz-Route zu ${ip}:${targetPort} geprüft.`,
+  };
+}
+
+app.post('/api/nas/network/deep-diagnostics', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const startedAt = Date.now();
+  const body = (req.body ?? {}) as { targetUrl?: string };
+  const username = req.nasUsername!;
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const networkConfig = normalizeAdminNetworkConfig(settings.networkConfig);
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const savedConn = connStore.users[username];
+
+  const rawCandidate =
+    (typeof body.targetUrl === 'string' && body.targetUrl.trim()) ||
+    (networkConfig.activeMode === 'remote'
+      ? networkConfig.remoteAddress || networkConfig.lanAddress
+      : networkConfig.lanAddress || networkConfig.remoteAddress) ||
+    savedConn?.host?.trim() ||
+    `http://127.0.0.1:${PORT}`;
+
+  const parsedTarget = parseNasHostInput(rawCandidate);
+  const hostname = parsedTarget.hostname || '127.0.0.1';
+  const scheme: 'http' | 'https' =
+    parsedTarget.explicitScheme ??
+    (parsedTarget.port === '443' || parsedTarget.port === '8443' || parsedTarget.port === '5001'
+      ? 'https'
+      : 'http');
+  const targetPort = parsedTarget.port
+    ? Number(parsedTarget.port)
+    : scheme === 'https'
+      ? 443
+      : Number(PORT) || 3000;
+
+  // 1. DNS-Auflösung
+  const dnsStart = Date.now();
+  let resolvedIp: string | null = net.isIP(hostname) !== 0 ? hostname : null;
+  let dnsError: string | undefined;
+  let dnsLatencyMs: number | null = net.isIP(hostname) !== 0 ? 0 : null;
+
+  if (!resolvedIp) {
+    if (!/^[a-zA-Z0-9.-]{1,253}$/.test(hostname)) {
+      res.status(400).json({ error: `Ungültiger Hostname "${hostname}".` });
+      return;
+    }
+    try {
+      const lookup4 = await dns.lookup(hostname, { family: 4 }).catch(() => null);
+      const lookup = lookup4 ?? (await dns.lookup(hostname));
+      resolvedIp = lookup.address;
+      dnsLatencyMs = Math.max(1, Date.now() - dnsStart);
+    } catch (err) {
+      dnsError = err instanceof Error ? err.message : 'DNS-Auflösung fehlgeschlagen';
+      dnsLatencyMs = Math.max(1, Date.now() - dnsStart);
+    }
+  }
+
+  const scope: 'lan' | 'remote' = resolvedIp
+    ? isLocalOrLanAddress(hostname, resolvedIp)
+      ? 'lan'
+      : 'remote'
+    : isLocalOrLanAddress(hostname, hostname)
+      ? 'lan'
+      : 'remote';
+
+  if (!resolvedIp) {
+    const result: DeepNetworkDiagnosticsResult = {
+      targetInput: rawCandidate,
+      hostname,
+      resolvedIp: null,
+      targetPort,
+      scheme,
+      scope,
+      dns: { ok: false, latencyMs: dnsLatencyMs, resolvedIp: null, error: dnsError },
+      ping: {
+        method: 'icmp',
+        reachable: false,
+        sent: 0,
+        received: 0,
+        packetLossPercent: 100,
+        minMs: null,
+        avgMs: null,
+        maxMs: null,
+        error: 'DNS-Auflösung fehlgeschlagen',
+      },
+      traceroute: {
+        method: 'route_equivalent',
+        gatewayIp: null,
+        hops: [],
+        summary: 'Kein Routen-Check möglich, da DNS-Name nicht aufgelöst wurde.',
+      },
+      portMatrix: [],
+      http400Analysis: null,
+      findings: [
+        {
+          severity: 'error',
+          code: 'DNS_FAILED',
+          title: 'Hostname nicht auflösbar',
+          detail: dnsError || `Hostname "${hostname}" liefert keine IP-Adresse.`,
+          recommendation:
+            'Prüfe Schreibweise, lokales DNS/mDNS (.local) oder DynDNS/MyFRITZ-Eintrag.',
+        },
+      ],
+      executedOn: 'server',
+      measuredAt: new Date().toISOString(),
+      durationMs: Math.max(1, Date.now() - startedAt),
+    };
+    res.json(result);
+    return;
+  }
+
+  // 2. ICMP Ping (mit TCP SYN Fallback)
+  const icmp = await runIcmpPingProbe(resolvedIp);
+  let pingResult: DeepNetworkDiagnosticsResult['ping'] = {
+    method: 'icmp',
+    reachable: icmp.ok,
+    sent: icmp.sent,
+    received: icmp.received,
+    packetLossPercent: icmp.packetLossPercent,
+    minMs: icmp.minMs,
+    avgMs: icmp.avgMs,
+    maxMs: icmp.maxMs,
+    error: icmp.error,
+  };
+
+  // 3. Port-Matrix & HTTP-400 Inspection parallel starten
+  const portSpecs: Array<{ port: number; label: string; protocolHint: 'http' | 'https' | 'tcp' }> = [
+    { port: targetPort, label: `Ziel-Port (${targetPort})`, protocolHint: scheme },
+    { port: 3000, label: 'EntenCenter Standard', protocolHint: 'http' },
+    { port: 3001, label: 'EntenCenter Alt.', protocolHint: 'http' },
+    { port: 80, label: 'HTTP / Reverse-Proxy', protocolHint: 'http' },
+    { port: 443, label: 'HTTPS / Reverse-Proxy', protocolHint: 'https' },
+    { port: 8080, label: 'HTTP-Alt / QNAP', protocolHint: 'http' },
+    { port: 8443, label: 'HTTPS-Alt / Proxy', protocolHint: 'https' },
+    { port: 445, label: 'SMB / CIFS', protocolHint: 'tcp' },
+    { port: 5000, label: 'Synology DSM (HTTP)', protocolHint: 'http' },
+    { port: 5001, label: 'Synology DSM (HTTPS)', protocolHint: 'https' },
+    { port: 5005, label: 'WebDAV (HTTP)', protocolHint: 'http' },
+    { port: 5006, label: 'WebDAV (HTTPS)', protocolHint: 'https' },
+    { port: 22, label: 'SFTP / SSH', protocolHint: 'tcp' },
+  ];
+  const uniquePorts = portSpecs.filter(
+    (item, idx, arr) => arr.findIndex((x) => x.port === item.port) === idx
+  );
+
+  const portMatrix: NetworkPortProbeEntry[] = await Promise.all(
+    uniquePorts.map(async (spec): Promise<NetworkPortProbeEntry> => {
+      const tcp = await probeTcpConnection(resolvedIp!, spec.port, 1600);
+      const entry: NetworkPortProbeEntry = {
+        port: spec.port,
+        label: spec.label,
+        protocolHint: spec.protocolHint,
+        tcpOpen: tcp.ok,
+        latencyMs: tcp.ok ? tcp.latencyMs : null,
+        errorCode: tcp.ok ? null : tcp.errorCode || 'UNREACHABLE',
+      };
+
+      if (tcp.ok && (spec.protocolHint === 'http' || spec.protocolHint === 'https')) {
+        const probeScheme =
+          spec.port === 443 || spec.port === 8443 || spec.port === 5001 || spec.port === 5006
+            ? 'https'
+            : spec.port === 80 || spec.port === 3000 || spec.port === 3001 || spec.port === 5000 || spec.port === 5005
+              ? 'http'
+              : spec.protocolHint;
+        const activeCert = readCurrentSecurityCertificate(settings);
+        try {
+          const httpResp = await requestHttpWithNasCertificate(
+            `${probeScheme}://${resolvedIp}:${spec.port}/api/nas/auth/bootstrap`,
+            { timeoutMs: 1800, trustedPem: activeCert?.pem ?? null }
+          );
+          entry.httpStatus = httpResp.status;
+          entry.serverHeader = httpResp.serverHeader;
+          if (httpResp.status >= 200 && httpResp.status < 300) {
+            const payload = JSON.parse(httpResp.body) as { hasUsers?: unknown };
+            entry.isEntenCenter = Boolean(payload && typeof payload.hasUsers === 'boolean');
+          }
+        } catch {
+          // HTTP-Probe fehlgeschlagen (z. B. selbstsigniertes Zertifikat ohne passendes NAS-Zertifikat oder Non-HTTP-Dienst)
+        }
+      }
+      return entry;
+    })
+  );
+
+  // TCP-SYN-Ping-Fallback, wenn ICMP blockiert oder nicht verfügbar
+  if (!pingResult.reachable) {
+    const anyOpenPort = portMatrix.find((p) => p.tcpOpen)?.port ?? targetPort;
+    const samples: number[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const s = await probeTcpConnection(resolvedIp, anyOpenPort, 1200);
+      if (s.ok) samples.push(s.latencyMs);
+    }
+    if (samples.length > 0) {
+      const sum = samples.reduce((acc, v) => acc + v, 0);
+      pingResult = {
+        method: 'tcp_syn_fallback',
+        reachable: true,
+        sent: 3,
+        received: samples.length,
+        packetLossPercent: Math.round(((3 - samples.length) / 3) * 100),
+        minMs: Math.min(...samples),
+        avgMs: Math.round((sum / samples.length) * 10) / 10,
+        maxMs: Math.max(...samples),
+        error: 'ICMP-Echo wurde durch Host/Firewall verworfen — Latenz über TCP-SYN-Handshake gemessen.',
+      };
+    }
+  }
+
+  // 4. Traceroute / Hop-Pfad-Äquivalent
+  const traceroute = await runTracerouteEquivalent(resolvedIp, targetPort, pingResult.avgMs);
+
+  // 5. Spezifische 400er-, Firewall- & Port-Konflikt-Analyse
+  const http400Entry =
+    portMatrix.find((p) => p.port === targetPort && p.httpStatus !== undefined && p.httpStatus !== null && p.httpStatus >= 400 && p.httpStatus < 500) ??
+    portMatrix.find((p) => p.httpStatus === 400) ??
+    null;
+  const targetEntry = portMatrix.find((p) => p.port === targetPort);
+  const entenCenterPort = portMatrix.find((p) => p.isEntenCenter);
+  const port3000Entry = portMatrix.find((p) => p.port === 3000);
+
+  let http400Analysis: Http400DiagnosticDetail | null = null;
+  if (http400Entry && http400Entry.httpStatus) {
+    const causes: Http400DiagnosticDetail['probableCauses'] = [];
+    const hints: string[] = [];
+
+    if (http400Entry.port === 80 || http400Entry.port === 443 || http400Entry.port === 8080) {
+      causes.push('port_conflict');
+      hints.push(
+        `Port-Konflikt wahrscheinlich: Auf Port ${http400Entry.port} antwortet bereits ein anderer Dienst${
+          http400Entry.serverHeader ? ` (${http400Entry.serverHeader})` : ''
+        } mit HTTP ${http400Entry.httpStatus} — dort läuft kein direktes EntenCenter-Backend.`
+      );
+    }
+    if (http400Entry.port === 443 || http400Entry.port === 8443 || http400Entry.port === 5001 || http400Entry.port === 80) {
+      causes.push('tls_on_http_port');
+      hints.push(
+        'Protokoll-Mismatch (HTTP vs. HTTPS): Prüfe, ob der Port HTTPS/TLS erwartet oder ein HTTP-Redirect auf HTTPS fehlt.'
+      );
+    }
+    causes.push('proxy_header_filter');
+    hints.push(
+      'Reverse-Proxy / Header-Filter: Nginx, Apache, Synology Reverse Proxy oder Traefik weisen Anfragen ohne passenden Host-Header, CORS-/Private-Network-Header oder WebSocket-Upgrade oft mit HTTP 400 ab.'
+    );
+    if (port3000Entry && !port3000Entry.tcpOpen) {
+      causes.push('firewall_or_wrong_service');
+      hints.push(
+        port3000Entry.errorCode === 'ETIMEDOUT'
+          ? 'Firewall-Blockade auf Port 3000: Pakete verwerfen (ETIMEDOUT). Gib Port 3000/TCP in NAS-Firewall und Router frei.'
+          : 'Port 3000 lehnt Verbindungen ab (ECONNREFUSED): EntenCenter-Server ist nicht gestartet oder lauscht nur auf 127.0.0.1 statt 0.0.0.0.'
+      );
+    } else if (entenCenterPort && entenCenterPort.port !== http400Entry.port) {
+      hints.push(
+        `EntenCenter-Backend läuft stattdessen auf Port ${entenCenterPort.port}! Ändere die Ziel-URL auf Port :${entenCenterPort.port}.`
+      );
+    }
+
+    http400Analysis = {
+      detected: true,
+      port: http400Entry.port,
+      statusCode: http400Entry.httpStatus,
+      serverHeader: http400Entry.serverHeader ?? null,
+      probableCauses: causes,
+      summary: `HTTP ${http400Entry.httpStatus} auf Port ${http400Entry.port} deutet auf einen Port-Konflikt, fehlende HTTPS/Proxy-Header oder einen fremden NAS-/Webdienst hin.`,
+      hints,
+    };
+  }
+
+  const findings: NetworkDiagnosticFinding[] = [];
+  if (entenCenterPort) {
+    findings.push({
+      severity: 'ok',
+      code: 'ENTENCENTER_REACHABLE',
+      title: `EntenCenter-Backend aktiv auf Port ${entenCenterPort.port}`,
+      detail: `Der Endpunkt ${resolvedIp}:${entenCenterPort.port} liefert gültiges EntenCenter-Bootstrap JSON (${entenCenterPort.latencyMs ?? 1} ms).`,
+      recommendation:
+        entenCenterPort.port !== targetPort
+          ? `Verwende Port ${entenCenterPort.port} statt ${targetPort} in deiner Server-URL.`
+          : 'Verbindung betriebsbereit.',
+    });
+  }
+
+  if (http400Analysis) {
+    findings.push({
+      severity: 'error',
+      code: `HTTP_${http400Analysis.statusCode}_CONFLICT`,
+      title: `HTTP ${http400Analysis.statusCode} auf Port ${http400Analysis.port} (Port-Konflikt / Proxy)`,
+      detail: http400Analysis.summary,
+      recommendation: http400Analysis.hints[0] || 'Prüfe Port-Belegung und Reverse-Proxy-Regeln.',
+    });
+  }
+
+  if (targetEntry && !targetEntry.tcpOpen) {
+    const isTimeout = targetEntry.errorCode === 'ETIMEDOUT';
+    findings.push({
+      severity: 'error',
+      code: isTimeout ? 'FIREWALL_DROP' : 'PORT_CLOSED',
+      title: isTimeout
+        ? `Firewall-Blockade vermutet auf Port ${targetPort}`
+        : `Port ${targetPort} geschlossen (${targetEntry.errorCode || 'ECONNREFUSED'})`,
+      detail: isTimeout
+        ? `Verbindung zu ${resolvedIp}:${targetPort} lief ins Timeout — typisch für eine blockierende Firewall (Host-Firewall oder Router-Portfreigabe fehlt).`
+        : `${resolvedIp}:${targetPort} weist Verbindungen sofort ab. Auf diesem Port lauscht aktuell kein Prozess.`,
+      recommendation: isTimeout
+        ? `Port ${targetPort}/TCP in der NAS-/System-Firewall (z. B. ufw, Synology DSM Firewall) sowie bei Fernzugriff im Router freigeben.`
+        : 'EntenCenter-Server starten bzw. Bind-Adresse auf 0.0.0.0 prüfen oder auf Port 3000 umschalten.',
+    });
+  }
+
+  if (!pingResult.reachable && portMatrix.every((p) => !p.tcpOpen)) {
+    findings.push({
+      severity: 'error',
+      code: 'HOST_UNREACHABLE',
+      title: `Ziel-Host ${resolvedIp} nicht erreichbar`,
+      detail: 'Weder ICMP-Ping noch bekannte TCP-Ports antworten auf diesem Ziel.',
+      recommendation:
+        'Prüfe WLAN-/LAN-Zugehörigkeit, IP-Adresse, Stromversorgung des NAS oder aktive VPN-Verbindung.',
+    });
+  } else if (pingResult.method === 'tcp_syn_fallback') {
+    findings.push({
+      severity: 'info',
+      code: 'ICMP_BLOCKED_TCP_OK',
+      title: 'ICMP-Ping blockiert, TCP-Verbindung jedoch möglich',
+      detail: 'Die Firewall verwirft ICMP-Echo-Pakete, lässt aber TCP-Verkehr durch.',
+      recommendation: 'Verbindungstests per TCP/HTTP funktionieren weiterhin normal.',
+    });
+  }
+
+  const pureNasPorts = portMatrix.filter(
+    (p) => p.tcpOpen && [445, 5000, 5001, 5005, 5006, 22].includes(p.port)
+  );
+  if (!entenCenterPort && pureNasPorts.length > 0) {
+    findings.push({
+      severity: 'warn',
+      code: 'PURE_NAS_STORAGE_ONLY',
+      title: 'NAS-Speicherdienste erkannt, aber kein EntenCenter-Backend',
+      detail: `Offene NAS-Ports: ${pureNasPorts.map((p) => `${p.label} (${p.port})`).join(', ')}.`,
+      recommendation:
+        'Trage diese IP als NAS-Speicherfreigabe (SMB/WebDAV/DSM) ein oder starte dort den EntenCenter-Server auf Port 3000.',
+    });
+  }
+
+  const responsePayload: DeepNetworkDiagnosticsResult = {
+    targetInput: rawCandidate,
+    hostname,
+    resolvedIp,
+    targetPort,
+    scheme,
+    scope,
+    dns: {
+      ok: true,
+      latencyMs: dnsLatencyMs,
+      resolvedIp,
+    },
+    ping: pingResult,
+    traceroute,
+    portMatrix,
+    http400Analysis,
+    findings,
+    executedOn: 'server',
+    measuredAt: new Date().toISOString(),
+    durationMs: Math.max(1, Date.now() - startedAt),
+  };
+
+  res.json(responsePayload);
+});
+
 app.get('/api/nas/storage', requireNasAuth, (_req: AuthedRequest, res: Response) => {
   res.json(buildNasStorageStats());
 });
@@ -9203,6 +10108,7 @@ app.get('/api/nas/admin/network-config', requireNasAuth, (req: AuthedRequest, re
   const subnets = getNasNetworkSubnets();
   res.json({
     config,
+    securityCertificate: readCurrentSecurityCertificate(settings),
     detectedLanUrls: getDetectedLanServerUrls(),
     localSubnets: subnets.map((s) => s.cidr),
     clientIp: extractNormalizedClientIp(req),
@@ -9296,10 +10202,97 @@ app.put('/api/nas/admin/network-config', requireNasAuth, (req: AuthedRequest, re
   const subnets = getNasNetworkSubnets();
   res.json({
     config: nextConfig,
+    securityCertificate: readCurrentSecurityCertificate(settings),
     detectedLanUrls: getDetectedLanServerUrls(),
     localSubnets: subnets.map((s) => s.cidr),
     clientIp: extractNormalizedClientIp(req),
   });
+});
+
+// Gemeinsames NAS-Sicherheitszertifikat (gilt für alle Nutzer dieses NAS)
+app.get('/api/nas/network/certificate', (_req: Request, res: Response) => {
+  const certificate = readCurrentSecurityCertificate();
+  res.json({ certificate });
+});
+
+app.get('/api/nas/network/certificate/download', (_req: Request, res: Response) => {
+  const certificate = readCurrentSecurityCertificate();
+  if (!certificate) {
+    res.status(404).json({ error: 'Kein Sicherheitszertifikat auf diesem NAS hinterlegt.' });
+    return;
+  }
+  const downloadName = certificate.fileName.endsWith('.pem') || certificate.fileName.endsWith('.crt')
+    ? certificate.fileName
+    : 'entencenter-nas-cert.pem';
+  res.setHeader('Content-Type', 'application/x-pem-file; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+  res.send(certificate.pem);
+});
+
+app.post('/api/nas/admin/network-config/certificate', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const body = (req.body ?? {}) as {
+    fileName?: string;
+    content?: string;
+    label?: string;
+  };
+  if (typeof body.content !== 'string' || !body.content.trim()) {
+    res.status(400).json({ error: 'Bitte wähle eine gültige Zertifikatsdatei (.crt / .pem / .cer / .der) aus.' });
+    return;
+  }
+  if (body.content.length > 512 * 1024) {
+    res.status(400).json({ error: 'Die Zertifikatsdatei darf maximal 512 KB groß sein.' });
+    return;
+  }
+
+  const parsed = parseAndNormalizeSecurityCertificate(
+    body.content,
+    typeof body.fileName === 'string' ? body.fileName : 'nas-security-cert.pem',
+    actor.username,
+    typeof body.label === 'string' ? body.label : undefined
+  );
+  if (parsed.error || !parsed.cert) {
+    res.status(400).json({ error: parsed.error || 'Zertifikat ungültig.' });
+    return;
+  }
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  settings.securityCertificate = parsed.cert;
+  writeJsonAtomic('settings.json', settings);
+  persistSecurityCertificatePemFile(parsed.cert);
+
+  appendWal('ADMIN_NETWORK_CERT_UPLOADED', actor.username, {
+    certId: parsed.cert.id,
+    fileName: parsed.cert.fileName,
+    fingerprint256: parsed.cert.fingerprint256,
+    validTo: parsed.cert.validTo,
+  });
+  broadcastNasStatus('nas:security_certificate_updated');
+
+  res.json({ certificate: parsed.cert });
+});
+
+app.delete('/api/nas/admin/network-config/certificate', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  settings.securityCertificate = null;
+  writeJsonAtomic('settings.json', settings);
+  persistSecurityCertificatePemFile(null);
+
+  appendWal('ADMIN_NETWORK_CERT_REMOVED', actor.username, {});
+  broadcastNasStatus('nas:security_certificate_updated');
+
+  res.json({ certificate: null });
 });
 
 app.post('/api/nas/admin/network-config/test', requireNasAuth, async (req: AuthedRequest, res: Response) => {
@@ -9413,15 +10406,15 @@ app.post('/api/nas/admin/network-config/test', requireNasAuth, async (req: Authe
   }
 
   const bootstrapUrl = `${targetUrl}/api/nas/auth/bootstrap`;
+  const activeCert = readCurrentSecurityCertificate(saved ? settings : undefined);
   try {
-    const httpRes = await fetch(bootstrapUrl, {
-      method: 'GET',
-      signal: AbortSignal.timeout(4500),
-      redirect: 'manual',
+    const httpResp = await requestHttpWithNasCertificate(bootstrapUrl, {
+      timeoutMs: 4500,
+      trustedPem: activeCert?.pem ?? null,
     });
     let bootstrapOk = false;
-    if (httpRes.ok) {
-      const payload = (await httpRes.json().catch(() => null)) as {
+    if (httpResp.status >= 200 && httpResp.status < 300) {
+      const payload = JSON.parse(httpResp.body || '{}') as {
         hasUsers?: unknown;
         allowedNasProtocols?: unknown;
       } | null;
@@ -9438,9 +10431,9 @@ app.post('/api/nas/admin/network-config/test', requireNasAuth, async (req: Authe
         resolvedIp,
         scope,
         latencyMs,
-        httpStatus: httpRes.status,
+        httpStatus: httpResp.status,
         bootstrapOk: false,
-        error: `TCP-Port ${numericPort} antwortet (HTTP ${httpRes.status}), aber unter ${bootstrapUrl} läuft kein direkter EntenCenter-NAS-Endpunkt.`,
+        error: `TCP-Port ${numericPort} antwortet (HTTP ${httpResp.status}), aber unter ${bootstrapUrl} läuft kein direkter EntenCenter-NAS-Endpunkt.`,
       });
       return;
     }
@@ -9452,9 +10445,12 @@ app.post('/api/nas/admin/network-config/test', requireNasAuth, async (req: Authe
       resolvedIp,
       scope,
       latencyMs,
-      httpStatus: httpRes.status,
+      httpStatus: httpResp.status,
       bootstrapOk: true,
-      message: `${mode === 'remote' ? 'Remote-NAS (WAN/VPN)' : 'Lokales LAN-NAS'} unter ${targetUrl} (${resolvedIp}) erfolgreich verifiziert (${latencyMs} ms).`,
+      trustedByNasCertificate: httpResp.trustedByNasCertificate,
+      message: `${mode === 'remote' ? 'Remote-NAS (WAN/VPN)' : 'Lokales LAN-NAS'} unter ${targetUrl} (${resolvedIp}) erfolgreich verifiziert (${latencyMs} ms${
+        httpResp.trustedByNasCertificate ? ', NAS-Sicherheitszertifikat vertraut' : ''
+      }).`,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';

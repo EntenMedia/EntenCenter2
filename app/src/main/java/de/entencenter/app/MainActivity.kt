@@ -3,6 +3,8 @@ package de.entencenter.app
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
+import android.net.http.SslCertificate
+import android.net.http.SslError
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -12,6 +14,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -24,6 +27,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -32,14 +37,29 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 
 class MainActivity : AppCompatActivity() {
 
@@ -53,10 +73,16 @@ class MainActivity : AppCompatActivity() {
     private var lastScanResultJson: String = "{\"scanning\":false,\"devices\":[]}"
     private val scanExecutor = Executors.newSingleThreadExecutor()
 
+    private val deepDiagInProgress = AtomicBoolean(false)
+    @Volatile
+    private var lastDeepDiagResultJson: String = "{\"running\":false,\"result\":null}"
+    private val deepDiagExecutor = Executors.newSingleThreadExecutor()
+
     companion object {
         private const val PREFS_NAME = "entencenter_prefs"
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_ONBOARDING_BUFFER = "onboarding_buffer_json"
+        private const val KEY_SHARED_NAS_CERT_PEM = "shared_nas_cert_pem"
         private const val LOCAL_APP_HOST = "app.entencenter.local"
         private const val LOCAL_APP_ENTRY = "https://$LOCAL_APP_HOST/index.html"
         private const val DEFAULT_SERVER_URL = ""
@@ -123,6 +149,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun nativeHttpRequest(requestJson: String?): String {
+            return executeNativeHttpRequest(requestJson ?: "{}")
+        }
+
+        @JavascriptInterface
         fun startLocalNetworkScan(): Boolean {
             if (scanInProgress.compareAndSet(false, true)) {
                 lastScanResultJson = JSONObject()
@@ -151,6 +182,318 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getLocalNetworkScanResult(): String = lastScanResultJson
+
+        @JavascriptInterface
+        fun runDeepNetworkDiagnostics(rawTarget: String?): String {
+            return performDeepNetworkDiagnostics(rawTarget ?: "")
+        }
+
+        @JavascriptInterface
+        fun startDeepNetworkDiagnostics(rawTarget: String?): Boolean {
+            if (deepDiagInProgress.compareAndSet(false, true)) {
+                lastDeepDiagResultJson = JSONObject()
+                    .put("running", true)
+                    .put("result", JSONObject.NULL)
+                    .toString()
+                val targetCopy = rawTarget ?: ""
+                deepDiagExecutor.execute {
+                    try {
+                        val diagJsonStr = performDeepNetworkDiagnostics(targetCopy)
+                        lastDeepDiagResultJson = JSONObject()
+                            .put("running", false)
+                            .put("result", JSONObject(diagJsonStr))
+                            .toString()
+                    } catch (e: Exception) {
+                        lastDeepDiagResultJson = JSONObject()
+                            .put("running", false)
+                            .put("error", e.message ?: "Netzwerkanalyse fehlgeschlagen")
+                            .put("result", JSONObject.NULL)
+                            .toString()
+                    } finally {
+                        deepDiagInProgress.set(false)
+                    }
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun getDeepNetworkDiagnosticsResult(): String = lastDeepDiagResultJson
+
+        @JavascriptInterface
+        fun setSharedNasCertificate(pem: String?): Boolean {
+            val clean = pem?.trim() ?: ""
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .apply {
+                    if (clean.isEmpty()) remove(KEY_SHARED_NAS_CERT_PEM)
+                    else putString(KEY_SHARED_NAS_CERT_PEM, clean)
+                }
+                .apply()
+            return true
+        }
+
+        @JavascriptInterface
+        fun getSharedNasCertificate(): String {
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(KEY_SHARED_NAS_CERT_PEM, "") ?: ""
+        }
+    }
+
+    private fun parseUploadedNasCertificates(pem: String): List<X509Certificate> {
+        if (pem.isBlank()) return emptyList()
+        return try {
+            val cf = CertificateFactory.getInstance("X.509")
+            cf.generateCertificates(ByteArrayInputStream(pem.toByteArray(Charsets.UTF_8)))
+                .filterIsInstance<X509Certificate>()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun sha256HexOfCert(cert: X509Certificate): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+        return digest.joinToString(":") { "%02X".format(it) }
+    }
+
+    private fun isCertificateTrustedBySharedNasPem(peerCert: X509Certificate, uploadedCerts: List<X509Certificate>): Boolean {
+        if (uploadedCerts.isEmpty()) return false
+        val peerFp = sha256HexOfCert(peerCert)
+        for (uploaded in uploadedCerts) {
+            if (sha256HexOfCert(uploaded) == peerFp) {
+                return true
+            }
+            try {
+                peerCert.verify(uploaded.publicKey)
+                return true
+            } catch (_: Exception) {
+                // Kein CA-Match, nächstes Zertifikat prüfen
+            }
+        }
+        return false
+    }
+
+    private fun applySharedNasTrustIfHttps(conn: HttpURLConnection) {
+        if (conn !is HttpsURLConnection) return
+        val pem = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(KEY_SHARED_NAS_CERT_PEM, "") ?: ""
+        val uploadedCerts = parseUploadedNasCertificates(pem)
+        if (uploadedCerts.isEmpty()) return
+
+        try {
+            val defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            defaultTmf.init(null as KeyStore?)
+            val systemTm = defaultTmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+
+            val customKs = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+                uploadedCerts.forEachIndexed { idx, cert ->
+                    setCertificateEntry("nas_cert_$idx", cert)
+                }
+            }
+            val customTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            customTmf.init(customKs)
+            val customTm = customTmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+
+            val compositeTm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    systemTm?.checkClientTrusted(chain, authType)
+                }
+
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    if (chain.isNullOrEmpty()) throw CertificateException("Leere Zertifikatskette")
+                    try {
+                        systemTm?.checkServerTrusted(chain, authType)
+                        return
+                    } catch (_: Exception) {
+                        // System-CA nicht erfolgreich -> hochgeladenes NAS-Zertifikat prüfen
+                    }
+                    try {
+                        customTm?.checkServerTrusted(chain, authType)
+                        return
+                    } catch (_: Exception) {
+                        // Exakte Übereinstimmung mit hochgeladenem Leaf-Zertifikat oder Signatur durch CA prüfen
+                    }
+                    if (isCertificateTrustedBySharedNasPem(chain[0], uploadedCerts)) {
+                        return
+                    }
+                    throw CertificateException("Server-Zertifikat stimmt nicht mit dem NAS-Sicherheitszertifikat überein.")
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> {
+                    val combined = mutableListOf<X509Certificate>()
+                    systemTm?.acceptedIssuers?.let { combined.addAll(it) }
+                    combined.addAll(uploadedCerts)
+                    return combined.toTypedArray()
+                }
+            }
+
+            val sslCtx = SSLContext.getInstance("TLS")
+            sslCtx.init(null, arrayOf(compositeTm), null)
+            conn.sslSocketFactory = sslCtx.socketFactory
+
+            val defaultVerifier = HttpsURLConnection.getDefaultHostnameVerifier()
+            conn.hostnameVerifier = HostnameVerifier { hostname, session ->
+                if (defaultVerifier.verify(hostname, session)) return@HostnameVerifier true
+                try {
+                    val peerCert = session.peerCertificates.firstOrNull() as? X509Certificate
+                    peerCert != null && isCertificateTrustedBySharedNasPem(peerCert, uploadedCerts)
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            // Standard-TLS-Verhalten beibehalten
+        }
+    }
+
+    private fun executeNativeHttpRequest(requestJson: String): String {
+        val result = JSONObject()
+        return try {
+            val req = JSONObject(requestJson)
+            val method = req.optString("method", "GET").trim().uppercase().ifBlank { "GET" }
+            val urlStr = req.optString("url", "").trim()
+            if (!urlStr.startsWith("http://", ignoreCase = true) &&
+                !urlStr.startsWith("https://", ignoreCase = true)
+            ) {
+                return result
+                    .put("ok", false)
+                    .put("status", 0)
+                    .put("errorKind", "invalid_url")
+                    .put("error", "Ungültige HTTP/HTTPS-URL.")
+                    .toString()
+            }
+
+            val timeoutMs = req.optInt("timeoutMs", 8000).coerceIn(1000, 20000)
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                applySharedNasTrustIfHttps(this)
+                requestMethod = method
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
+                setRequestProperty("Accept", "application/json, text/plain, */*")
+                setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
+                setRequestProperty("Connection", "close")
+            }
+
+            val headersObj = req.optJSONObject("headers")
+            if (headersObj != null) {
+                val keys = headersObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val value = headersObj.optString(key, "")
+                    if (key.isNotBlank() && value.isNotBlank()) {
+                        conn.setRequestProperty(key, value)
+                    }
+                }
+            }
+
+            val bodyStr = if (req.has("body") && !req.isNull("body")) req.optString("body", "") else ""
+            if (bodyStr.isNotEmpty() && (method == "POST" || method == "PUT" || method == "PATCH")) {
+                conn.doOutput = true
+                if (headersObj?.has("Content-Type") != true && headersObj?.has("content-type") != true) {
+                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                conn.outputStream.use { out ->
+                    out.write(bodyStr.toByteArray(Charsets.UTF_8))
+                }
+            }
+
+            try {
+                val code = conn.responseCode
+                val statusText = conn.responseMessage ?: ""
+                val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+                val respBody = stream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                    val sb = StringBuilder()
+                    val buf = CharArray(8192)
+                    var total = 0
+                    while (total < 4 * 1024 * 1024) {
+                        val read = reader.read(buf)
+                        if (read <= 0) break
+                        sb.append(buf, 0, read)
+                        total += read
+                    }
+                    sb.toString()
+                } ?: ""
+
+                val respHeaders = JSONObject()
+                conn.contentType?.let { respHeaders.put("content-type", it) }
+
+                result
+                    .put("ok", code in 200..299)
+                    .put("status", code)
+                    .put("statusText", statusText)
+                    .put("headers", respHeaders)
+                    .put("body", respBody)
+                    .toString()
+            } finally {
+                conn.disconnect()
+            }
+        } catch (ssl: SSLException) {
+            result
+                .put("ok", false)
+                .put("status", 0)
+                .put("errorKind", "tls_error")
+                .put("error", ssl.message ?: "TLS/SSL-Fehler")
+                .toString()
+        } catch (e: Exception) {
+            result
+                .put("ok", false)
+                .put("status", 0)
+                .put("errorKind", "network_error")
+                .put("error", e.message ?: "Netzwerkfehler")
+                .toString()
+        }
+    }
+
+    private fun isValidEntenCenterBootstrapJson(body: String): Boolean {
+        val trimmed = body.trim()
+        if (!trimmed.startsWith("{")) return false
+        return try {
+            val json = JSONObject(trimmed)
+            json.has("hasUsers") && json.opt("hasUsers") is Boolean
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun probeBootstrapAtBase(baseUrl: String, timeoutMs: Int = 1200): Pair<Boolean, Int> {
+        return try {
+            val cleanBase = baseUrl.trimEnd('/')
+            val conn = (URL("$cleanBase/api/nas/auth/bootstrap").openConnection() as HttpURLConnection).apply {
+                applySharedNasTrustIfHttps(this)
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
+                setRequestProperty("Connection", "close")
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    return false to code
+                }
+                val body = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                isValidEntenCenterBootstrapJson(body) to code
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Exception) {
+            false to 0
+        }
+    }
+
+    private fun isPortOpenOnAddr(addr: InetAddress, port: Int, timeoutMs: Int = 350): Boolean {
+        return try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(addr, port), timeoutMs)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun performServerDiagnosis(rawUrl: String): String {
@@ -164,8 +507,15 @@ class MainActivity : AppCompatActivity() {
                 .toString()
         }
 
+        val withScheme =
+            if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+                trimmed
+            } else {
+                "http://$trimmed"
+            }
+
         return try {
-            val parsed = URL(trimmed)
+            val parsed = URL(withScheme)
             val host = parsed.host?.trim() ?: ""
             if (host.isBlank()) {
                 return result
@@ -175,6 +525,7 @@ class MainActivity : AppCompatActivity() {
                     .put("detail", "Ungültige Server-Adresse: Hostname fehlt.")
                     .toString()
             }
+            val hasExplicitPort = parsed.port > 0
             val port = when {
                 parsed.port > 0 -> parsed.port
                 parsed.protocol.equals("https", ignoreCase = true) -> 443
@@ -193,56 +544,217 @@ class MainActivity : AppCompatActivity() {
                     .toString()
             }
 
-            result.put("dnsOk", true).put("resolvedIp", resolvedAddr.hostAddress ?: host)
+            val resolvedIp = resolvedAddr.hostAddress ?: host
+            result.put("dnsOk", true).put("resolvedIp", resolvedIp)
+
+            // Multi-Port-Kandidaten & NAS-Speicherports parallel prüfen
+            val basePath = parsed.path?.trimEnd('/') ?: ""
+            val candidateBases = LinkedHashSet<String>()
+            if (hasExplicitPort) {
+                candidateBases.add("${parsed.protocol}://$host:$port$basePath".trimEnd('/'))
+                candidateBases.add("${parsed.protocol}://$host:$port")
+                val altProto = if (parsed.protocol.equals("https", ignoreCase = true)) "http" else "https"
+                candidateBases.add("$altProto://$host:$port")
+                if (basePath.isEmpty()) {
+                    candidateBases.add("${parsed.protocol}://$host:$port/entencenter")
+                }
+            } else {
+                candidateBases.add("http://$host:3000")
+                candidateBases.add("http://$host:3001")
+                candidateBases.add("http://$host:8080")
+                candidateBases.add("http://$host:8000")
+                candidateBases.add("https://$host:3000")
+                candidateBases.add("https://$host:8443")
+                if (basePath.isNotEmpty()) {
+                    candidateBases.add("${parsed.protocol}://$host$basePath")
+                }
+                candidateBases.add("http://$host")
+                candidateBases.add("https://$host")
+                candidateBases.add("http://$host/entencenter")
+                candidateBases.add("https://$host/entencenter")
+            }
+
+            val pool = Executors.newFixedThreadPool(8)
+            var matchedBaseUrl: String? = null
+            var port3000Reachable = false
+            val openNasServices = JSONArray()
 
             try {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(resolvedAddr, port), 3500)
+                data class NasPortSpec(
+                    val port: Int,
+                    val protocol: String,
+                    val label: String,
+                    val scheme: String?,
+                    val path: String
+                )
+
+                val nasSpecs = listOf(
+                    NasPortSpec(445, "smb", "SMB / CIFS", null, "/Medien"),
+                    NasPortSpec(5000, "api_token", "Synology DSM (HTTP)", "http", "/api/v3"),
+                    NasPortSpec(5001, "api_token", "Synology DSM (HTTPS)", "https", "/api/v3"),
+                    NasPortSpec(5005, "webdav", "WebDAV (HTTP)", "http", "/Medien"),
+                    NasPortSpec(5006, "webdav", "WebDAV (HTTPS)", "https", "/Medien"),
+                    NasPortSpec(8080, "api_token", "NAS Web / QNAP (HTTP)", "http", "/"),
+                    NasPortSpec(2049, "nfs", "NFS", null, "/volume1/video"),
+                    NasPortSpec(22, "sftp", "SFTP / SSH", null, "/mnt/nas/medien"),
+                    NasPortSpec(21, "ftps", "FTP / FTPS", null, "/"),
+                    NasPortSpec(49000, "fritz_upnp", "FRITZ!Box UPnP/DLNA", "http", "/MediaServer")
+                )
+
+                val tcpCheckPorts = (nasSpecs.map { it.port } + listOf(3000, 3001, 8000, 8443, 80, 443, port)).distinct()
+                val portOpenMap = ConcurrentHashMap<Int, Boolean>()
+                val portFutures = tcpCheckPorts.map { p ->
+                    pool.submit {
+                        portOpenMap[p] = isPortOpenOnAddr(resolvedAddr, p, 450)
+                    }
                 }
-                result.put("tcpOk", true)
-            } catch (e: Exception) {
+                for (f in portFutures) {
+                    try {
+                        f.get(900, TimeUnit.MILLISECONDS)
+                    } catch (_: Exception) {
+                    }
+                }
+
+                port3000Reachable = portOpenMap[3000] == true
+
+                for (spec in nasSpecs) {
+                    if (portOpenMap[spec.port] == true) {
+                        val obj = JSONObject()
+                            .put("protocol", spec.protocol)
+                            .put("port", spec.port.toString())
+                            .put("label", spec.label)
+                            .put("path", spec.path)
+                        if (spec.scheme != null) {
+                            obj.put("scheme", spec.scheme)
+                        }
+                        openNasServices.put(obj)
+                    }
+                }
+
+                // Nur Kandidaten mit offenem TCP-Port per HTTP /api/nas/auth/bootstrap testen
+                val openCandidates = candidateBases.filter { cand ->
+                    try {
+                        val u = URL(cand)
+                        val cp = when {
+                            u.port > 0 -> u.port
+                            u.protocol.equals("https", ignoreCase = true) -> 443
+                            else -> 80
+                        }
+                        portOpenMap[cp] == true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+
+                if (openCandidates.isNotEmpty()) {
+                    val probeFutures = openCandidates.map { cand ->
+                        cand to pool.submit<Pair<Boolean, Int>> { probeBootstrapAtBase(cand, 1500) }
+                    }
+                    for ((cand, fut) in probeFutures) {
+                        try {
+                            val (ok, _) = fut.get(1900, TimeUnit.MILLISECONDS)
+                            if (ok && matchedBaseUrl == null) {
+                                matchedBaseUrl = cand
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+
+            result.put("port3000Reachable", port3000Reachable)
+            result.put("openNasServices", openNasServices)
+
+            if (matchedBaseUrl != null) {
                 return result
-                    .put("ok", false)
-                    .put("tcpOk", false)
-                    .put("errorKind", "tcp_unreachable")
-                    .put(
-                        "detail",
-                        "Port $port auf $host (${resolvedAddr.hostAddress}) ist nicht erreichbar (${e.message ?: "Timeout/Verbindung abgelehnt"})."
-                    )
+                    .put("ok", true)
+                    .put("tcpOk", true)
+                    .put("bootstrapOk", true)
+                    .put("detectedPureNas", false)
+                    .put("matchedBaseUrl", matchedBaseUrl)
+                    .put("detail", "EntenCenter-NAS-Backend unter $matchedBaseUrl ($resolvedIp) gefunden.")
                     .toString()
             }
 
-            val base = trimmed.trimEnd('/')
-            val conn = (URL("$base/api/nas/auth/bootstrap").openConnection() as HttpURLConnection).apply {
+            val detectedPureNas = openNasServices.length() > 0
+            result.put("detectedPureNas", detectedPureNas)
+
+            val inspectPort = if (!hasExplicitPort && port3000Reachable) 3000 else port
+            val inspectBase =
+                if (!hasExplicitPort && port3000Reachable) "http://$host:3000" else withScheme.trimEnd('/')
+
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(resolvedAddr, inspectPort), 2500)
+                }
+                result.put("tcpOk", true)
+            } catch (e: Exception) {
+                val nasHint = if (detectedPureNas) {
+                    val labels = (0 until openNasServices.length()).mapNotNull { idx ->
+                        val o = openNasServices.optJSONObject(idx) ?: return@mapNotNull null
+                        "${o.optString("label")} :${o.optString("port")}"
+                    }.take(3).joinToString(", ")
+                    "Auf $host ($resolvedIp) wurde ein NAS-Speichergerät erkannt ($labels), aber kein EntenCenter-Backend auf Port $inspectPort. Du kannst $host als NAS-Speicherfreigabe übernehmen oder den EntenCenter-Server starten."
+                } else {
+                    "Port $inspectPort auf $host ($resolvedIp) ist nicht erreichbar (${e.message ?: "Timeout/Verbindung abgelehnt"})."
+                }
+                return result
+                    .put("ok", false)
+                    .put("tcpOk", false)
+                    .put("errorKind", if (detectedPureNas) "pure_nas_no_backend" else "tcp_unreachable")
+                    .put("detail", nasHint)
+                    .toString()
+            }
+
+            val conn = (URL("$inspectBase/api/nas/auth/bootstrap").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 4000
-                readTimeout = 4000
+                connectTimeout = 3500
+                readTimeout = 3500
                 instanceFollowRedirects = false
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
             }
             try {
                 val code = conn.responseCode
                 result.put("httpStatus", code)
                 val body = try {
                     (if (code in 200..399) conn.inputStream else conn.errorStream)
-                        ?.bufferedReader()
+                        ?.bufferedReader(Charsets.UTF_8)
                         ?.use { it.readText() }
                         ?: ""
                 } catch (_: Exception) {
                     ""
                 }
-                val isBootstrap = code in 200..299 &&
-                    body.contains("\"hasUsers\"") &&
-                    body.contains("\"allowedNasProtocols\"")
+                val isBootstrap = code in 200..299 && isValidEntenCenterBootstrapJson(body)
                 result.put("bootstrapOk", isBootstrap)
                 result.put("ok", isBootstrap)
                 if (!isBootstrap) {
-                    val kind = if (code in 300..399 || code == 401 || code == 403) "auth_redirect" else "not_entencenter"
+                    val kind = when {
+                        detectedPureNas -> "pure_nas_no_backend"
+                        code in 300..399 || code == 401 || code == 403 -> "auth_redirect"
+                        else -> "not_entencenter"
+                    }
                     result.put("errorKind", kind)
+                    val nasLabels = (0 until openNasServices.length()).mapNotNull { idx ->
+                        val o = openNasServices.optJSONObject(idx) ?: return@mapNotNull null
+                        "${o.optString("label")} :${o.optString("port")}"
+                    }.take(3).joinToString(", ")
+
                     result.put(
                         "detail",
                         when (kind) {
-                            "auth_redirect" -> "Der Server unter $base verlangt eine vorgeschaltete Proxy-Anmeldung (HTTP $code) und ist kein direkter EntenCenter-Endpunkt."
-                            else -> "Port $port antwortet (HTTP $code), aber dort läuft kein EntenCenter-NAS-Backend."
+                            "pure_nas_no_backend" ->
+                                "Auf $host ($resolvedIp) läuft ein NAS-Speichergerät ($nasLabels), aber kein EntenCenter-Backend (Port $inspectPort liefert HTTP $code${if (!hasExplicitPort && !port3000Reachable) ", Port 3000 nicht aktiv" else ""}). Übernimm $host unten als NAS-Speicherfreigabe oder installiere/starte den EntenCenter-Server."
+                            "auth_redirect" ->
+                                "Der Server unter $inspectBase verlangt eine vorgeschaltete Proxy-Anmeldung (HTTP $code) und ist kein direkter EntenCenter-Endpunkt."
+                            else ->
+                                if (!hasExplicitPort && !port3000Reachable) {
+                                    "Standard-Port 3000 auf $host ist nicht erreichbar und Port $inspectPort antwortet mit HTTP $code (kein EntenCenter-NAS-Backend)."
+                                } else {
+                                    "Port $inspectPort antwortet (HTTP $code), aber dort läuft kein EntenCenter-NAS-Backend."
+                                }
                         }
                     )
                 }
@@ -258,7 +770,7 @@ class MainActivity : AppCompatActivity() {
                 .put("errorKind", "tls_error")
                 .put(
                     "detail",
-                    "HTTPS-Zertifikat nicht vertrauenswürdig oder TLS-Fehler (${ssl.message ?: "SSL"}). Nutze ein gültiges Zertifikat, installiere das NAS-Zertifikat auf dem Tablet oder verbinde per http://."
+                    "HTTPS-Zertifikat nicht vertrauenswürdig oder TLS-Fehler (${ssl.message ?: "SSL"}). Nutze ein gültiges Zertifikat, installiere das NAS-Zertifikat auf dem Tablet oder verbinde per http:// (z. B. Port 3000)."
                 )
                 .toString()
         } catch (e: Exception) {
@@ -268,6 +780,654 @@ class MainActivity : AppCompatActivity() {
                 .put("detail", e.message ?: "Verbindung fehlgeschlagen.")
                 .toString()
         }
+    }
+
+    private fun isoNowUtc(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date())
+    }
+
+    private fun intToIpv4String(ipInt: Int): String? {
+        if (ipInt == 0) return null
+        val b0 = ipInt and 0xFF
+        val b1 = (ipInt ushr 8) and 0xFF
+        val b2 = (ipInt ushr 16) and 0xFF
+        val b3 = (ipInt ushr 24) and 0xFF
+        val candidate = "$b0.$b1.$b2.$b3"
+        return if (candidate == "0.0.0.0") null else candidate
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getWifiGatewayIpv4(): String? {
+        return try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+            intToIpv4String(wm.dhcpInfo?.gateway ?: 0)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun runAndroidIcmpPing(ip: String): JSONObject {
+        val out = JSONObject()
+            .put("method", "icmp")
+            .put("reachable", false)
+            .put("sent", 3)
+            .put("received", 0)
+            .put("packetLossPercent", 100)
+            .put("minMs", JSONObject.NULL)
+            .put("avgMs", JSONObject.NULL)
+            .put("maxMs", JSONObject.NULL)
+
+        if (!Regex("^[a-zA-Z0-9.:-]{1,253}$").matches(ip)) {
+            return out.put("sent", 0).put("error", "Ungültige Ziel-IP für ICMP-Ping.")
+        }
+
+        return try {
+            val proc = ProcessBuilder("/system/bin/ping", "-c", "3", "-W", "2", ip)
+                .redirectErrorStream(true)
+                .start()
+            val finished = proc.waitFor(6500, TimeUnit.MILLISECONDS)
+            val stdout = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (!finished) {
+                proc.destroyForcibly()
+            }
+            val pktMatch = Regex("(\\d+)\\s+packets transmitted,\\s+(\\d+)\\s+received", RegexOption.IGNORE_CASE).find(stdout)
+            val sent = pktMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 3
+            val received = pktMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            val lossMatch = Regex("(\\d+(?:\\.\\d+)?)%\\s+packet loss", RegexOption.IGNORE_CASE).find(stdout)
+            val lossPct = lossMatch?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { Math.round(it).toInt() }
+                ?: if (sent > 0) Math.round(((sent - received).toDouble() / sent.toDouble()) * 100.0).toInt() else 100
+
+            val rttMatch = Regex("(?:rtt|round-trip)\\s+min/avg/max(?:/mdev|/stddev)?\\s*=\\s*([0-9.]+)/([0-9.]+)/([0-9.]+)", RegexOption.IGNORE_CASE)
+                .find(stdout)
+            out.put("reachable", received > 0)
+            out.put("sent", sent)
+            out.put("received", received)
+            out.put("packetLossPercent", lossPct)
+            if (rttMatch != null) {
+                val minV = Math.round((rttMatch.groupValues[1].toDoubleOrNull() ?: 0.0) * 10.0) / 10.0
+                val avgV = Math.round((rttMatch.groupValues[2].toDoubleOrNull() ?: 0.0) * 10.0) / 10.0
+                val maxV = Math.round((rttMatch.groupValues[3].toDoubleOrNull() ?: 0.0) * 10.0) / 10.0
+                out.put("minMs", minV).put("avgMs", avgV).put("maxMs", maxV)
+            }
+            if (received == 0) {
+                out.put("error", "100% Paketverlust (ICMP blockiert oder Host nicht erreichbar)")
+            }
+            out
+        } catch (e: Exception) {
+            out.put("error", e.message ?: "ICMP-Ping nicht verfügbar")
+        }
+    }
+
+    private fun probeTcpWithLatency(addr: InetAddress, port: Int, timeoutMs: Int = 1400): Triple<Boolean, Double?, String?> {
+        val startedNs = System.nanoTime()
+        return try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(addr, port), timeoutMs)
+            }
+            val elapsedMs = Math.round(((System.nanoTime() - startedNs) / 1_000_000.0) * 10.0) / 10.0
+            Triple(true, elapsedMs.coerceAtLeast(0.1), null)
+        } catch (_: SocketTimeoutException) {
+            Triple(false, null, "ETIMEDOUT")
+        } catch (ce: ConnectException) {
+            val msg = (ce.message ?: "").lowercase()
+            val code = if (msg.contains("refused")) "ECONNREFUSED" else "ECONNFAILED"
+            Triple(false, null, code)
+        } catch (e: Exception) {
+            Triple(false, null, e.javaClass.simpleName.uppercase())
+        }
+    }
+
+    private fun runAndroidTracerouteEquivalent(
+        resolvedAddr: InetAddress,
+        resolvedIp: String,
+        targetPort: Int,
+        pingAvgMs: Double?
+    ): JSONObject {
+        val gatewayIp = getWifiGatewayIpv4()
+        val localIp = getLocalLanIpv4Interfaces().firstOrNull()?.first
+        val ttlHops = JSONArray()
+        var reachedTargetInTtl = false
+
+        if (Regex("^[a-zA-Z0-9.:-]{1,253}$").matches(resolvedIp)) {
+            for (ttl in 1..6) {
+                try {
+                    val proc = ProcessBuilder("/system/bin/ping", "-t", ttl.toString(), "-c", "1", "-W", "1", resolvedIp)
+                        .redirectErrorStream(true)
+                        .start()
+                    val finished = proc.waitFor(1700, TimeUnit.MILLISECONDS)
+                    val stdout = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    if (!finished) proc.destroyForcibly()
+
+                    val rttMatch = Regex("time=([0-9.]+)\\s*ms", RegexOption.IGNORE_CASE).find(stdout)
+                    val ttlExceededMatch = Regex("From\\s+([0-9a-fA-F.:]+).*Time to live exceeded", RegexOption.IGNORE_CASE).find(stdout)
+
+                    if (ttlExceededMatch != null) {
+                        val hopIp = ttlExceededMatch.groupValues[1]
+                        ttlHops.put(
+                            JSONObject()
+                                .put("hop", ttl)
+                                .put("host", hopIp)
+                                .put("ip", hopIp)
+                                .put("rttMs", JSONObject.NULL)
+                                .put("status", if (ttl == 1 && hopIp == gatewayIp) "gateway" else "reached")
+                                .put("note", if (ttl == 1) "Router / Gateway-Hop" else "Zwischen-Hop")
+                        )
+                    } else if (rttMatch != null) {
+                        val rttVal = Math.round((rttMatch.groupValues[1].toDoubleOrNull() ?: 0.0) * 10.0) / 10.0
+                        ttlHops.put(
+                            JSONObject()
+                                .put("hop", ttl)
+                                .put("host", resolvedIp)
+                                .put("ip", resolvedIp)
+                                .put("rttMs", rttVal)
+                                .put("status", "reached")
+                                .put("note", "Ziel-Host erreicht")
+                        )
+                        reachedTargetInTtl = true
+                        break
+                    } else {
+                        break
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+
+        if (reachedTargetInTtl && ttlHops.length() > 0) {
+            val count = ttlHops.length()
+            return JSONObject()
+                .put("method", "ttl_ping_probe")
+                .put("gatewayIp", gatewayIp ?: JSONObject.NULL)
+                .put("hops", ttlHops)
+                .put("summary", "$count Hop${if (count == 1) "" else "s"} per TTL-Ping bis $resolvedIp ermittelt.")
+        }
+
+        val fallbackHops = JSONArray()
+        fallbackHops.put(
+            JSONObject()
+                .put("hop", 1)
+                .put("host", localIp ?: "Android WLAN-Interface")
+                .put("ip", localIp ?: JSONObject.NULL)
+                .put("rttMs", 0.2)
+                .put("status", "local")
+                .put("note", "Tablet / Quell-Schnittstelle")
+        )
+        if (!gatewayIp.isNullOrBlank()) {
+            val gwProbe = try {
+                probeTcpWithLatency(InetAddress.getByName(gatewayIp), 80, 750)
+            } catch (_: Exception) {
+                Triple(false, null, null)
+            }
+            fallbackHops.put(
+                JSONObject()
+                    .put("hop", 2)
+                    .put("host", gatewayIp)
+                    .put("ip", gatewayIp)
+                    .put("rttMs", gwProbe.second ?: JSONObject.NULL)
+                    .put("status", "gateway")
+                    .put("note", "Standard-Gateway / Router")
+            )
+        }
+        val targetTcp = probeTcpWithLatency(resolvedAddr, targetPort, 1300)
+        fallbackHops.put(
+            JSONObject()
+                .put("hop", fallbackHops.length() + 1)
+                .put("host", "$resolvedIp:$targetPort")
+                .put("ip", resolvedIp)
+                .put("rttMs", pingAvgMs ?: targetTcp.second ?: JSONObject.NULL)
+                .put("status", if (targetTcp.first) "reached" else "timeout")
+                .put(
+                    "note",
+                    if (targetTcp.first) "Zielport $targetPort antwortet"
+                    else "Zielport $targetPort: ${targetTcp.third ?: "nicht erreichbar"}"
+                )
+        )
+
+        return JSONObject()
+            .put("method", "route_equivalent")
+            .put("gatewayIp", gatewayIp ?: JSONObject.NULL)
+            .put("hops", fallbackHops)
+            .put(
+                "summary",
+                if (!gatewayIp.isNullOrBlank()) "Pfad über Gateway $gatewayIp nach $resolvedIp:$targetPort geprüft."
+                else "Direkte Netzwerk-Route nach $resolvedIp:$targetPort geprüft."
+            )
+    }
+
+    private fun performDeepNetworkDiagnostics(rawTarget: String): String {
+        val startedMs = System.currentTimeMillis()
+        val savedFallback = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_SERVER_URL, "") ?: ""
+        val candidateInput = rawTarget.trim().ifBlank { savedFallback }.ifBlank { "127.0.0.1:3000" }
+        val withScheme =
+            if (candidateInput.startsWith("http://", ignoreCase = true) ||
+                candidateInput.startsWith("https://", ignoreCase = true)
+            ) {
+                candidateInput
+            } else if (candidateInput.contains(":443") || candidateInput.contains(":8443")) {
+                "https://$candidateInput"
+            } else {
+                "http://$candidateInput"
+            }
+
+        val parsed = try {
+            URL(withScheme)
+        } catch (_: Exception) {
+            null
+        }
+        val hostname = parsed?.host?.trim()?.ifBlank { "127.0.0.1" } ?: "127.0.0.1"
+        val scheme = if (parsed?.protocol.equals("https", ignoreCase = true)) "https" else "http"
+        val targetPort = when {
+            (parsed?.port ?: -1) > 0 -> parsed!!.port
+            scheme == "https" -> 443
+            else -> 80
+        }
+
+        val dnsStart = System.currentTimeMillis()
+        var resolvedAddr: InetAddress? = null
+        var dnsError: String? = null
+        try {
+            resolvedAddr = InetAddress.getByName(hostname)
+        } catch (e: Exception) {
+            dnsError = e.message ?: "DNS-Auflösung fehlgeschlagen"
+        }
+        val dnsLatencyMs = (System.currentTimeMillis() - dnsStart).coerceAtLeast(0L)
+        val resolvedIp = resolvedAddr?.hostAddress
+
+        val isLan = if (resolvedAddr != null) {
+            resolvedAddr.isSiteLocalAddress ||
+                resolvedAddr.isLoopbackAddress ||
+                resolvedAddr.isLinkLocalAddress ||
+                hostname.endsWith(".local", ignoreCase = true) ||
+                hostname.endsWith(".box", ignoreCase = true)
+        } else {
+            hostname == "localhost" ||
+                hostname.endsWith(".local", ignoreCase = true) ||
+                hostname.endsWith(".box", ignoreCase = true) ||
+                hostname.startsWith("192.168.") ||
+                hostname.startsWith("10.")
+        }
+        val scope = if (isLan) "lan" else "remote"
+
+        if (resolvedAddr == null || resolvedIp == null) {
+            val findings = JSONArray().put(
+                JSONObject()
+                    .put("severity", "error")
+                    .put("code", "DNS_FAILED")
+                    .put("title", "Hostname nicht auflösbar")
+                    .put("detail", dnsError ?: "Hostname \"$hostname\" liefert keine IP-Adresse.")
+                    .put("recommendation", "Prüfe Schreibweise, WLAN-Verbindung, lokales mDNS (.local) oder DynDNS-Eintrag.")
+            )
+            return JSONObject()
+                .put("targetInput", candidateInput)
+                .put("hostname", hostname)
+                .put("resolvedIp", JSONObject.NULL)
+                .put("targetPort", targetPort)
+                .put("scheme", scheme)
+                .put("scope", scope)
+                .put(
+                    "dns",
+                    JSONObject()
+                        .put("ok", false)
+                        .put("latencyMs", dnsLatencyMs)
+                        .put("resolvedIp", JSONObject.NULL)
+                        .put("error", dnsError ?: "DNS-Fehler")
+                )
+                .put(
+                    "ping",
+                    JSONObject()
+                        .put("method", "icmp")
+                        .put("reachable", false)
+                        .put("sent", 0)
+                        .put("received", 0)
+                        .put("packetLossPercent", 100)
+                        .put("minMs", JSONObject.NULL)
+                        .put("avgMs", JSONObject.NULL)
+                        .put("maxMs", JSONObject.NULL)
+                        .put("error", "DNS-Auflösung fehlgeschlagen")
+                )
+                .put(
+                    "traceroute",
+                    JSONObject()
+                        .put("method", "route_equivalent")
+                        .put("gatewayIp", JSONObject.NULL)
+                        .put("hops", JSONArray())
+                        .put("summary", "Kein Routen-Check möglich, da DNS-Name nicht aufgelöst wurde.")
+                )
+                .put("portMatrix", JSONArray())
+                .put("http400Analysis", JSONObject.NULL)
+                .put("findings", findings)
+                .put("executedOn", "android_native")
+                .put("measuredAt", isoNowUtc())
+                .put("durationMs", (System.currentTimeMillis() - startedMs).coerceAtLeast(1L))
+                .toString()
+        }
+
+        // 1. ICMP Ping
+        val pingObj = runAndroidIcmpPing(resolvedIp)
+
+        // 2. Port Matrix & HTTP 400 Inspection
+        data class PortSpec(val port: Int, val label: String, val protocolHint: String)
+        val rawSpecs = listOf(
+            PortSpec(targetPort, "Ziel-Port ($targetPort)", scheme),
+            PortSpec(3000, "EntenCenter Standard", "http"),
+            PortSpec(3001, "EntenCenter Alt.", "http"),
+            PortSpec(80, "HTTP / Reverse-Proxy", "http"),
+            PortSpec(443, "HTTPS / Reverse-Proxy", "https"),
+            PortSpec(8080, "HTTP-Alt / QNAP", "http"),
+            PortSpec(8443, "HTTPS-Alt / Proxy", "https"),
+            PortSpec(445, "SMB / CIFS", "tcp"),
+            PortSpec(5000, "Synology DSM (HTTP)", "http"),
+            PortSpec(5001, "Synology DSM (HTTPS)", "https"),
+            PortSpec(5005, "WebDAV (HTTP)", "http"),
+            PortSpec(5006, "WebDAV (HTTPS)", "https"),
+            PortSpec(22, "SFTP / SSH", "tcp")
+        )
+        val seenPorts = HashSet<Int>()
+        val uniqueSpecs = rawSpecs.filter { seenPorts.add(it.port) }
+
+        val portResults = ConcurrentHashMap<Int, JSONObject>()
+        val matrixPool = Executors.newFixedThreadPool(8)
+        try {
+            val futures = uniqueSpecs.map { spec ->
+                matrixPool.submit {
+                    val (tcpOpen, tcpMs, errCode) = probeTcpWithLatency(resolvedAddr, spec.port, 1400)
+                    val entry = JSONObject()
+                        .put("port", spec.port)
+                        .put("label", spec.label)
+                        .put("protocolHint", spec.protocolHint)
+                        .put("tcpOpen", tcpOpen)
+                        .put("latencyMs", tcpMs ?: JSONObject.NULL)
+                        .put("errorCode", if (tcpOpen) JSONObject.NULL else (errCode ?: "UNREACHABLE"))
+
+                    if (tcpOpen && (spec.protocolHint == "http" || spec.protocolHint == "https")) {
+                        val probeScheme = when (spec.port) {
+                            443, 8443, 5001, 5006 -> "https"
+                            80, 3000, 3001, 5000, 5005 -> "http"
+                            else -> spec.protocolHint
+                        }
+                        try {
+                            val conn = (URL("$probeScheme://$resolvedIp:${spec.port}/api/nas/auth/bootstrap").openConnection() as HttpURLConnection).apply {
+                                applySharedNasTrustIfHttps(this)
+                                requestMethod = "GET"
+                                connectTimeout = 1600
+                                readTimeout = 1600
+                                instanceFollowRedirects = false
+                                setRequestProperty("Accept", "application/json")
+                                setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
+                                setRequestProperty("Connection", "close")
+                            }
+                            try {
+                                val code = conn.responseCode
+                                val serverHdr = conn.getHeaderField("Server")
+                                entry.put("httpStatus", code)
+                                if (!serverHdr.isNullOrBlank()) {
+                                    entry.put("serverHeader", serverHdr)
+                                } else {
+                                    entry.put("serverHeader", JSONObject.NULL)
+                                }
+                                if (code in 200..299) {
+                                    val body = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                                    entry.put("isEntenCenter", isValidEntenCenterBootstrapJson(body))
+                                } else {
+                                    entry.put("isEntenCenter", false)
+                                }
+                            } finally {
+                                conn.disconnect()
+                            }
+                        } catch (_: Exception) {
+                            // HTTP/TLS Probe fehlgeschlagen
+                        }
+                    }
+                    portResults[spec.port] = entry
+                }
+            }
+            for (f in futures) {
+                try {
+                    f.get(3500, TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {
+                }
+            }
+        } finally {
+            matrixPool.shutdownNow()
+        }
+
+        val portMatrix = JSONArray()
+        val orderedEntries = mutableListOf<JSONObject>()
+        for (spec in uniqueSpecs) {
+            val e = portResults[spec.port] ?: JSONObject()
+                .put("port", spec.port)
+                .put("label", spec.label)
+                .put("protocolHint", spec.protocolHint)
+                .put("tcpOpen", false)
+                .put("latencyMs", JSONObject.NULL)
+                .put("errorCode", "ETIMEDOUT")
+            portMatrix.put(e)
+            orderedEntries.add(e)
+        }
+
+        // TCP-SYN-Fallback, wenn ICMP blockiert ist
+        if (!pingObj.optBoolean("reachable", false)) {
+            val openFallbackPort = orderedEntries.firstOrNull { it.optBoolean("tcpOpen", false) }?.optInt("port", targetPort)
+                ?: targetPort
+            val samples = mutableListOf<Double>()
+            for (i in 0 until 3) {
+                val (ok, ms, _) = probeTcpWithLatency(resolvedAddr, openFallbackPort, 1100)
+                if (ok && ms != null) samples.add(ms)
+            }
+            if (samples.isNotEmpty()) {
+                val minMs = samples.minOrNull() ?: samples.first()
+                val maxMs = samples.maxOrNull() ?: samples.first()
+                val avgMs = Math.round((samples.sum() / samples.size.toDouble()) * 10.0) / 10.0
+                val lossPct = Math.round(((3 - samples.size).toDouble() / 3.0) * 100.0).toInt()
+                pingObj
+                    .put("method", "tcp_syn_fallback")
+                    .put("reachable", true)
+                    .put("sent", 3)
+                    .put("received", samples.size)
+                    .put("packetLossPercent", lossPct)
+                    .put("minMs", minMs)
+                    .put("avgMs", avgMs)
+                    .put("maxMs", maxMs)
+                    .put("error", "ICMP-Echo blockiert/verworfen — Latenz über TCP-SYN-Handshake (Port $openFallbackPort) gemessen.")
+            }
+        }
+
+        val avgLatencyOrNull = if (pingObj.isNull("avgMs")) null else pingObj.optDouble("avgMs")
+        val tracerouteObj = runAndroidTracerouteEquivalent(resolvedAddr, resolvedIp, targetPort, avgLatencyOrNull)
+
+        // 400er-, Firewall- & Port-Konflikt-Analyse
+        val targetEntry = orderedEntries.firstOrNull { it.optInt("port") == targetPort }
+        val port3000Entry = orderedEntries.firstOrNull { it.optInt("port") == 3000 }
+        val entenCenterEntry = orderedEntries.firstOrNull { it.optBoolean("isEntenCenter", false) }
+        val http400Entry =
+            orderedEntries.firstOrNull {
+                it.optInt("port") == targetPort &&
+                    it.has("httpStatus") &&
+                    !it.isNull("httpStatus") &&
+                    it.optInt("httpStatus") in 400..499
+            } ?: orderedEntries.firstOrNull {
+                it.has("httpStatus") && !it.isNull("httpStatus") && it.optInt("httpStatus") == 400
+            }
+
+        var http400Obj: JSONObject? = null
+        if (http400Entry != null) {
+            val ePort = http400Entry.optInt("port")
+            val eStatus = http400Entry.optInt("httpStatus")
+            val srvHdr = if (http400Entry.isNull("serverHeader")) "" else http400Entry.optString("serverHeader", "")
+            val causes = JSONArray()
+            val hints = JSONArray()
+
+            if (ePort == 80 || ePort == 443 || ePort == 8080) {
+                causes.put("port_conflict")
+                val srvNote = if (srvHdr.isNotBlank()) " ($srvHdr)" else ""
+                hints.put(
+                    "Port-Konflikt wahrscheinlich: Auf Port $ePort antwortet bereits ein anderer Dienst$srvNote mit HTTP $eStatus — dort läuft kein direktes EntenCenter-Backend."
+                )
+            }
+            if (ePort == 443 || ePort == 8443 || ePort == 5001 || ePort == 80) {
+                causes.put("tls_on_http_port")
+                hints.put(
+                    "Protokoll-Mismatch (HTTP vs. HTTPS): Prüfe, ob der Port HTTPS/TLS erwartet oder ein HTTP-Redirect auf HTTPS fehlt."
+                )
+            }
+            causes.put("proxy_header_filter")
+            hints.put(
+                "Reverse-Proxy / Header-Filter: Nginx, Apache, Synology Reverse Proxy oder Traefik weisen Anfragen ohne passenden Host-Header, CORS-/Private-Network-Header oder WebSocket-Upgrade oft mit HTTP 400 ab."
+            )
+
+            if (port3000Entry != null && !port3000Entry.optBoolean("tcpOpen", false)) {
+                causes.put("firewall_or_wrong_service")
+                val errCode3000 = port3000Entry.optString("errorCode", "")
+                hints.put(
+                    if (errCode3000 == "ETIMEDOUT") {
+                        "Firewall-Blockade auf Port 3000: Pakete werden verworfen (ETIMEDOUT). Gib Port 3000/TCP in NAS-Firewall und Router frei."
+                    } else {
+                        "Port 3000 lehnt Verbindungen ab (ECONNREFUSED): EntenCenter-Server ist nicht gestartet oder lauscht nur auf 127.0.0.1 statt 0.0.0.0."
+                    }
+                )
+            } else if (entenCenterEntry != null && entenCenterEntry.optInt("port") != ePort) {
+                hints.put(
+                    "EntenCenter-Backend läuft stattdessen auf Port ${entenCenterEntry.optInt("port")}! Ändere die Ziel-URL auf Port :${entenCenterEntry.optInt("port")}."
+                )
+            }
+
+            http400Obj = JSONObject()
+                .put("detected", true)
+                .put("port", ePort)
+                .put("statusCode", eStatus)
+                .put("serverHeader", if (srvHdr.isNotBlank()) srvHdr else JSONObject.NULL)
+                .put("probableCauses", causes)
+                .put(
+                    "summary",
+                    "HTTP $eStatus auf Port $ePort deutet auf einen Port-Konflikt, fehlende HTTPS/Proxy-Header oder einen fremden NAS-/Webdienst hin."
+                )
+                .put("hints", hints)
+        }
+
+        val findings = JSONArray()
+        if (entenCenterEntry != null) {
+            val ecPort = entenCenterEntry.optInt("port")
+            val ecLat = entenCenterEntry.optDouble("latencyMs", 1.0)
+            findings.put(
+                JSONObject()
+                    .put("severity", "ok")
+                    .put("code", "ENTENCENTER_REACHABLE")
+                    .put("title", "EntenCenter-Backend aktiv auf Port $ecPort")
+                    .put("detail", "Der Endpunkt $resolvedIp:$ecPort liefert gültiges EntenCenter-Bootstrap JSON ($ecLat ms).")
+                    .put(
+                        "recommendation",
+                        if (ecPort != targetPort) "Verwende Port $ecPort statt $targetPort in deiner Server-URL."
+                        else "Verbindung betriebsbereit."
+                    )
+            )
+        }
+
+        if (http400Obj != null) {
+            val firstHint = http400Obj.optJSONArray("hints")?.optString(0) ?: "Prüfe Port-Belegung und Reverse-Proxy-Regeln."
+            findings.put(
+                JSONObject()
+                    .put("severity", "error")
+                    .put("code", "HTTP_${http400Obj.optInt("statusCode")}_CONFLICT")
+                    .put(
+                        "title",
+                        "HTTP ${http400Obj.optInt("statusCode")} auf Port ${http400Obj.optInt("port")} (Port-Konflikt / Proxy)"
+                    )
+                    .put("detail", http400Obj.optString("summary"))
+                    .put("recommendation", firstHint)
+            )
+        }
+
+        if (targetEntry != null && !targetEntry.optBoolean("tcpOpen", false)) {
+            val errCode = targetEntry.optString("errorCode", "ECONNREFUSED")
+            val isTimeout = errCode == "ETIMEDOUT"
+            findings.put(
+                JSONObject()
+                    .put("severity", "error")
+                    .put("code", if (isTimeout) "FIREWALL_DROP" else "PORT_CLOSED")
+                    .put(
+                        "title",
+                        if (isTimeout) "Firewall-Blockade vermutet auf Port $targetPort"
+                        else "Port $targetPort geschlossen ($errCode)"
+                    )
+                    .put(
+                        "detail",
+                        if (isTimeout)
+                            "Verbindung zu $resolvedIp:$targetPort lief ins Timeout — typisch für eine blockierende Firewall (Host-Firewall oder fehlende Router-Portfreigabe)."
+                        else
+                            "$resolvedIp:$targetPort weist Verbindungen sofort ab. Auf diesem Port lauscht aktuell kein Prozess."
+                    )
+                    .put(
+                        "recommendation",
+                        if (isTimeout)
+                            "Port $targetPort/TCP in der NAS-/System-Firewall (z. B. ufw, Synology DSM Firewall) sowie bei Fernzugriff im Router freigeben."
+                        else
+                            "EntenCenter-Server starten bzw. Bind-Adresse auf 0.0.0.0 prüfen oder auf Port 3000 umschalten."
+                    )
+            )
+        }
+
+        val allClosed = orderedEntries.none { it.optBoolean("tcpOpen", false) }
+        if (!pingObj.optBoolean("reachable", false) && allClosed) {
+            findings.put(
+                JSONObject()
+                    .put("severity", "error")
+                    .put("code", "HOST_UNREACHABLE")
+                    .put("title", "Ziel-Host $resolvedIp nicht erreichbar")
+                    .put("detail", "Weder ICMP-Ping noch bekannte TCP-Ports antworten auf diesem Ziel.")
+                    .put("recommendation", "Prüfe WLAN-/LAN-Zugehörigkeit, IP-Adresse, Stromversorgung des NAS oder aktive VPN-Verbindung.")
+            )
+        } else if (pingObj.optString("method") == "tcp_syn_fallback") {
+            findings.put(
+                JSONObject()
+                    .put("severity", "info")
+                    .put("code", "ICMP_BLOCKED_TCP_OK")
+                    .put("title", "ICMP-Ping blockiert, TCP-Verbindung jedoch möglich")
+                    .put("detail", "Die Firewall verwirft ICMP-Echo-Pakete, lässt aber TCP-Verkehr durch.")
+                    .put("recommendation", "Verbindungstests per TCP/HTTP funktionieren weiterhin normal.")
+            )
+        }
+
+        val pureNasList = orderedEntries.filter {
+            it.optBoolean("tcpOpen", false) && it.optInt("port") in listOf(445, 5000, 5001, 5005, 5006, 22)
+        }
+        if (entenCenterEntry == null && pureNasList.isNotEmpty()) {
+            val desc = pureNasList.joinToString(", ") { "${it.optString("label")} (${it.optInt("port")})" }
+            findings.put(
+                JSONObject()
+                    .put("severity", "warn")
+                    .put("code", "PURE_NAS_STORAGE_ONLY")
+                    .put("title", "NAS-Speicherdienste erkannt, aber kein EntenCenter-Backend")
+                    .put("detail", "Offene NAS-Ports: $desc.")
+                    .put("recommendation", "Trage diese IP als NAS-Speicherfreigabe (SMB/WebDAV/DSM) ein oder starte dort den EntenCenter-Server auf Port 3000.")
+            )
+        }
+
+        return JSONObject()
+            .put("targetInput", candidateInput)
+            .put("hostname", hostname)
+            .put("resolvedIp", resolvedIp)
+            .put("targetPort", targetPort)
+            .put("scheme", scheme)
+            .put("scope", scope)
+            .put(
+                "dns",
+                JSONObject()
+                    .put("ok", true)
+                    .put("latencyMs", dnsLatencyMs)
+                    .put("resolvedIp", resolvedIp)
+            )
+            .put("ping", pingObj)
+            .put("traceroute", tracerouteObj)
+            .put("portMatrix", portMatrix)
+            .put("http400Analysis", http400Obj ?: JSONObject.NULL)
+            .put("findings", findings)
+            .put("executedOn", "android_native")
+            .put("measuredAt", isoNowUtc())
+            .put("durationMs", (System.currentTimeMillis() - startedMs).coerceAtLeast(1L))
+            .toString()
     }
 
     private fun mapServiceProtocol(serviceType: String, port: Int): Triple<String, String, String> {
@@ -291,17 +1451,28 @@ class MainActivity : AppCompatActivity() {
         val list = mutableListOf<Pair<String, ByteArray>>()
         try {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return list
+            val candidates = mutableListOf<Triple<Int, String, ByteArray>>()
             while (ifaces.hasMoreElements()) {
                 val nif = ifaces.nextElement()
                 if (!nif.isUp || nif.isLoopback) continue
+                val ifName = (nif.name ?: "").lowercase()
                 val addrs = nif.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
                         val ip = addr.hostAddress ?: continue
-                        list.add(ip to addr.address)
+                        val priority = when {
+                            ifName.startsWith("wlan") || ifName.startsWith("eth") -> 0
+                            ip.startsWith("192.168.") -> 1
+                            else -> 2
+                        }
+                        candidates.add(Triple(priority, ip, addr.address))
                     }
                 }
+            }
+            candidates.sortBy { it.first }
+            for (c in candidates) {
+                list.add(c.second to c.third)
             }
         } catch (_: Exception) {
             // Ignorieren
@@ -321,23 +1492,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkEntenCenterBootstrap(baseUrl: String): Boolean {
-        return try {
-            val conn = (URL("$baseUrl/api/nas/auth/bootstrap").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 450
-                readTimeout = 450
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                conn.disconnect()
-                return false
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
-            body.contains("\"hasUsers\"") && body.contains("\"allowedNasProtocols\"")
-        } catch (_: Exception) {
-            false
-        }
+        return probeBootstrapAtBase(baseUrl, 500).first
     }
 
     @Suppress("DEPRECATION")
@@ -632,6 +1787,34 @@ class MainActivity : AppCompatActivity() {
                                 path = "/Medien"
                             )
                         }
+                        if (isPortOpen(targetIp, 5000, 160)) {
+                            addServiceToDevice(
+                                ip = targetIp,
+                                hostname = targetIp,
+                                displayName = "Synology NAS ($targetIp)",
+                                protocol = "api_token",
+                                serviceType = "_http._tcp.",
+                                port = 5000,
+                                label = "Synology DSM (HTTP)",
+                                method = "port_probe",
+                                scheme = "http",
+                                path = "/api/v3"
+                            )
+                        }
+                        if (isPortOpen(targetIp, 5005, 160)) {
+                            addServiceToDevice(
+                                ip = targetIp,
+                                hostname = targetIp,
+                                displayName = "WebDAV NAS ($targetIp)",
+                                protocol = "webdav",
+                                serviceType = "_webdav._tcp.",
+                                port = 5005,
+                                label = "WebDAV (HTTP)",
+                                method = "port_probe",
+                                scheme = "http",
+                                path = "/Medien"
+                            )
+                        }
                     }
                 )
             }
@@ -752,6 +1935,33 @@ class MainActivity : AppCompatActivity() {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): Boolean = false
+
+                override fun onReceivedSslError(
+                    view: WebView?,
+                    handler: SslErrorHandler?,
+                    error: SslError?
+                ) {
+                    val pem = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                        .getString(KEY_SHARED_NAS_CERT_PEM, "") ?: ""
+                    val uploadedCerts = parseUploadedNasCertificates(pem)
+                    val sslCert = error?.certificate
+                    if (uploadedCerts.isNotEmpty() && sslCert != null) {
+                        try {
+                            val certBytes = SslCertificate.saveState(sslCert)?.getByteArray("x509-certificate")
+                            if (certBytes != null) {
+                                val cf = CertificateFactory.getInstance("X.509")
+                                val peerX509 = cf.generateCertificate(ByteArrayInputStream(certBytes)) as? X509Certificate
+                                if (peerX509 != null && isCertificateTrustedBySharedNasPem(peerX509, uploadedCerts)) {
+                                    handler?.proceed()
+                                    return
+                                }
+                            }
+                        } catch (_: Exception) {
+                            // Zertifikatsprüfung fehlgeschlagen -> sicherheitshalber abbrechen
+                        }
+                    }
+                    handler?.cancel()
+                }
             }
 
             webChromeClient = object : WebChromeClient() {
@@ -826,6 +2036,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         scanExecutor.shutdownNow()
+        deepDiagExecutor.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }

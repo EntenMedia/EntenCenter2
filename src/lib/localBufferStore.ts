@@ -8,6 +8,9 @@ import {
   diagnoseNativeServerConnection,
   isMixedContentBlocked,
   isNativeAndroidShell,
+  nasFetch,
+  nativeAndroidFetch,
+  type NativeServerDiagnosis,
   normalizeNasBaseUrl,
   resolveNasUrl,
   setNasBaseUrl,
@@ -290,7 +293,14 @@ export interface NasBufferTransferResult {
   resolvedServerUrl?: string;
   purgedLocalBuffer?: boolean;
   mixedContentUrl?: string | null;
+  diagnosis?: NativeServerDiagnosis | null;
   error?: string;
+}
+
+async function isBootstrapJsonResponse(res: Response | null): Promise<boolean> {
+  if (!res || !res.ok) return false;
+  const data = (await res.json().catch(() => null)) as { hasUsers?: unknown } | null;
+  return typeof data?.hasUsers === 'boolean';
 }
 
 async function probeBootstrapTarget(baseUrl: string): Promise<boolean> {
@@ -298,17 +308,32 @@ async function probeBootstrapTarget(baseUrl: string): Promise<boolean> {
     ? `${baseUrl}/api/nas/auth/bootstrap`
     : resolveNasUrl('/api/nas/auth/bootstrap');
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), 5500);
+  const timeoutId = window.setTimeout(() => controller.abort(), 5000);
   try {
-    const res = await fetch(endpoint, { signal: controller.signal });
-    if (!res.ok) return false;
-    const data = (await res.json().catch(() => null)) as { hasUsers?: unknown } | null;
-    return typeof data?.hasUsers === 'boolean';
+    const res = await fetch(endpoint, {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (await isBootstrapJsonResponse(res)) {
+      return true;
+    }
   } catch {
-    return false;
+    // Im nativen WebView ggf. durch CORS/PNA blockiert -> nativen Bridge-Fallback prüfen
   } finally {
     window.clearTimeout(timeoutId);
   }
+
+  if (isNativeAndroidShell() && /^https?:\/\//i.test(endpoint)) {
+    const nativeRes = await nativeAndroidFetch(
+      endpoint,
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      3500
+    );
+    if (await isBootstrapJsonResponse(nativeRes)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function testAndTransferLocalBufferToNas(options: {
@@ -350,16 +375,21 @@ export async function testAndTransferLocalBufferToNas(options: {
       reachable: await probeBootstrapTarget(candidate),
     }))
   );
-  const reachableTarget = probeOutcomes.find((o) => o.reachable)?.candidate;
+  let reachableTarget = probeOutcomes.find((o) => o.reachable)?.candidate;
+  let diag: NativeServerDiagnosis | null = null;
+
+  if (reachableTarget === undefined && native && rawServerInput) {
+    diag = diagnoseNativeServerConnection(rawServerInput);
+    if (diag?.ok && diag.matchedBaseUrl) {
+      reachableTarget = diag.matchedBaseUrl;
+    }
+  }
 
   if (reachableTarget === undefined) {
-    let diagDetail = '';
-    if (native && usableCandidates[0]) {
-      const diag = diagnoseNativeServerConnection(usableCandidates[0]);
-      if (diag?.detail) diagDetail = ` (${diag.detail})`;
-    }
-    const targetLabel = usableCandidates[0] || window.location.origin;
-    const errMsg = `NAS-Server unter "${targetLabel}" noch nicht erreichbar${diagDetail}. Die lokalen Daten bleiben sicher im On-Device-Puffer gespeichert.`;
+    const targetLabel = normalizeNasBaseUrl(rawServerInput) || usableCandidates[0] || window.location.origin;
+    const errMsg = diag?.detail
+      ? `${diag.detail} Die lokalen Daten bleiben sicher im On-Device-Puffer gespeichert.`
+      : `NAS-Server unter "${targetLabel}" noch nicht erreichbar. Die lokalen Daten bleiben sicher im On-Device-Puffer gespeichert.`;
     writeLocalOnboardingBuffer({
       ...options.buffer,
       serverUrl: rawServerInput ? normalizeNasBaseUrl(rawServerInput) || rawServerInput : '',
@@ -373,6 +403,7 @@ export async function testAndTransferLocalBufferToNas(options: {
     return {
       ok: false,
       mixedContentUrl: mixedBlocked,
+      diagnosis: diag,
       error: errMsg,
     };
   }
@@ -408,7 +439,7 @@ export async function testAndTransferLocalBufferToNas(options: {
   const loginUrl = reachableTarget ? `${reachableTarget}/api/nas/login` : '/api/nas/login';
 
   try {
-    let authRes = await fetch(registerUrl, {
+    let authRes = await nasFetch(registerUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -420,7 +451,7 @@ export async function testAndTransferLocalBufferToNas(options: {
     });
 
     if (authRes.status === 409) {
-      authRes = await fetch(loginUrl, {
+      authRes = await nasFetch(loginUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -455,7 +486,7 @@ export async function testAndTransferLocalBufferToNas(options: {
       const connUrl = reachableTarget
         ? `${reachableTarget}/api/nas/connection`
         : '/api/nas/connection';
-      await fetch(connUrl, {
+      await nasFetch(connUrl, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',

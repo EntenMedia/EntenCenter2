@@ -1,14 +1,20 @@
 import type {
+  DeepNetworkDiagnosticsResult,
   DiscoveredNasDevice,
   DiscoveredNasService,
   FritzUpnpDiscoveredDevice,
   FritzUpnpProbeResult,
+  Http400DiagnosticDetail,
   NasProtocolId,
+  NasSecurityCertificateInfo,
+  NetworkDiagnosticFinding,
   NetworkDiscoveryMethod,
   NetworkNasDiscoveryResponse,
+  NetworkPortProbeEntry,
 } from '../types/marcente';
 
 const NAS_BASE_URL_STORAGE_KEY = 'entencenter_nas_base_url';
+const NAS_SHARED_CERT_STORAGE_KEY = 'entencenter_nas_shared_cert';
 export const DEFAULT_LOCAL_NAS_URL = '';
 
 export const LOCAL_NAS_PRESETS: Array<{ label: string; url: string; hint: string }> = [];
@@ -50,12 +56,24 @@ export interface FritzboxNasDiscoveryResult {
 
 export interface NativeServerDiagnosis {
   ok: boolean;
+  host?: string;
+  port?: number;
   dnsOk?: boolean;
   resolvedIp?: string;
   tcpOk?: boolean;
   tlsError?: boolean;
   httpStatus?: number;
   bootstrapOk?: boolean;
+  matchedBaseUrl?: string | null;
+  port3000Reachable?: boolean;
+  detectedPureNas?: boolean;
+  openNasServices?: Array<{
+    protocol: NasProtocolId;
+    port: string;
+    label: string;
+    scheme?: 'http' | 'https';
+    path?: string;
+  }>;
   errorKind?: string;
   detail?: string;
 }
@@ -68,9 +86,15 @@ interface AndroidBridgeWindow extends Window {
     getSavedServerUrl?: () => string;
     setSavedServerUrl?: (url: string) => boolean;
     diagnoseServerConnection?: (url: string) => string;
+    nativeHttpRequest?: (requestJson: string) => string;
     scanFritzUpnp?: () => string;
     startLocalNetworkScan?: () => boolean;
     getLocalNetworkScanResult?: () => string;
+    runDeepNetworkDiagnostics?: (rawTarget: string) => string;
+    startDeepNetworkDiagnostics?: (rawTarget: string) => boolean;
+    getDeepNetworkDiagnosticsResult?: () => string;
+    setSharedNasCertificate?: (pem: string) => boolean;
+    getSharedNasCertificate?: () => string;
   };
 }
 
@@ -199,7 +223,7 @@ export function buildNasProbeCandidates(rawInput: string): string[] {
   const primary = normalizeNasBaseUrl(cleaned);
   if (!primary) return [];
 
-  const candidates = new Set<string>([primary]);
+  const candidates = new Set<string>();
   const hadExplicitScheme = /^https?:\/\//i.test(cleaned);
   const native = isNativeAndroidShell();
   const isHttpsPage =
@@ -213,24 +237,41 @@ export function buildNasProbeCandidates(rawInput: string): string[] {
     const isPort3000 = parsed.port === '3000';
     const isLan = isLocalOrLanHost(hostname);
 
+    const addWithScheme = (scheme: 'http:' | 'https:', port?: string, pathOverride?: string) => {
+      if (isHttpsPage && scheme === 'http:') return;
+      const portSuffix = port ? `:${port}` : '';
+      const suffixPath = pathOverride !== undefined ? pathOverride : basePath;
+      if (suffixPath && suffixPath !== '/') {
+        candidates.add(`${scheme}//${hostname}${portSuffix}${suffixPath}`);
+      }
+      if (pathOverride === undefined || pathOverride === '') {
+        candidates.add(`${scheme}//${hostname}${portSuffix}`);
+      }
+    };
+
+    if (!hasExplicitPort && isLan) {
+      // Im LAN ohne expliziten Port: EntenCenter-Standardport :3000 vor Port 80 priorisieren
+      addWithScheme('http:', '3000');
+      addWithScheme('http:', '3001');
+      addWithScheme('http:', '8080');
+      addWithScheme('http:', '8000');
+      addWithScheme('https:', '3000');
+      addWithScheme('https:', '8443');
+    }
+
+    if (!(isHttpsPage && parsed.protocol === 'http:')) {
+      candidates.add(primary);
+    }
+
     if (basePath && basePath !== '/') {
       candidates.add(parsed.origin);
     }
 
-    const addWithScheme = (scheme: 'http:' | 'https:', port?: string) => {
-      if (isHttpsPage && scheme === 'http:') return;
-      const portSuffix = port ? `:${port}` : '';
-      if (basePath && basePath !== '/') {
-        candidates.add(`${scheme}//${hostname}${portSuffix}${basePath}`);
-      }
-      candidates.add(`${scheme}//${hostname}${portSuffix}`);
-    };
-
-    // Ohne Port angegeben -> auch Standard-Serverport :3000 prüfen
     if (!hasExplicitPort) {
       addWithScheme(parsed.protocol as 'http:' | 'https:', '3000');
       if (!isLan) {
         addWithScheme('https:', '8443');
+        addWithScheme('http:', '8080');
       }
     }
 
@@ -250,8 +291,18 @@ export function buildNasProbeCandidates(rawInput: string): string[] {
         addWithScheme('https:', '3000');
       }
     }
+
+    if (!basePath || basePath === '/') {
+      if (!hasExplicitPort) {
+        addWithScheme('http:', '3000', '/entencenter');
+        addWithScheme(parsed.protocol as 'http:' | 'https:', undefined, '/entencenter');
+        addWithScheme('https:', undefined, '/entencenter');
+      } else {
+        addWithScheme(parsed.protocol as 'http:' | 'https:', parsed.port, '/entencenter');
+      }
+    }
   } catch {
-    // Primärkandidat beibehalten
+    candidates.add(primary);
   }
 
   return Array.from(candidates);
@@ -378,26 +429,132 @@ export function resolveNasWsUrl(wsPathAndQuery: string): string {
   return `ws://127.0.0.1:3000${cleanPath}`;
 }
 
+function headersInitToRecord(headersInit?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headersInit) return out;
+  if (typeof Headers !== 'undefined' && headersInit instanceof Headers) {
+    headersInit.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headersInit)) {
+    for (const [key, value] of headersInit) {
+      out[key] = value;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(headersInit)) {
+    if (typeof value === 'string') {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+export async function nativeAndroidFetch(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = 7500
+): Promise<Response | null> {
+  if (typeof window === 'undefined' || !isNativeAndroidShell()) return null;
+  if (!/^https?:\/\//i.test(url)) return null;
+  if (init?.signal?.aborted) return null;
+
+  const rawBody = init?.body;
+  if (rawBody !== undefined && rawBody !== null && typeof rawBody !== 'string') {
+    return null;
+  }
+
+  const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+  if (!bridge?.nativeHttpRequest) return null;
+
+  try {
+    const rawResp = bridge.nativeHttpRequest(
+      JSON.stringify({
+        method: init?.method || 'GET',
+        url,
+        headers: headersInitToRecord(init?.headers),
+        body: typeof rawBody === 'string' ? rawBody : null,
+        timeoutMs,
+      })
+    );
+    if (!rawResp) return null;
+    const parsed = JSON.parse(rawResp) as {
+      status?: number;
+      statusText?: string;
+      headers?: Record<string, string>;
+      body?: string;
+    };
+    if (!parsed || typeof parsed.status !== 'number' || parsed.status <= 0) {
+      return null;
+    }
+    const respHeaders = new Headers(parsed.headers ?? {});
+    const status = parsed.status;
+    // HTTP 204/304 erlauben im Response-Konstruktor keinen Body
+    const safeBody = status === 204 || status === 205 || status === 304 ? null : parsed.body ?? '';
+    return new Response(safeBody, {
+      status,
+      statusText: parsed.statusText || '',
+      headers: respHeaders,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function nasFetch(
+  input: string,
+  init?: RequestInit,
+  timeoutMs = 7500
+): Promise<Response> {
+  const resolved = resolveNasUrl(input);
+  try {
+    return await fetch(resolved, init);
+  } catch (err) {
+    if (isNativeAndroidShell() && /^https?:\/\//i.test(resolved)) {
+      const nativeRes = await nativeAndroidFetch(resolved, init, timeoutMs);
+      if (nativeRes) return nativeRes;
+    }
+    throw err;
+  }
+}
+
 export function installNasApiInterceptor(): void {
   if (typeof window === 'undefined' || interceptorInstalled) return;
   interceptorInstalled = true;
 
   try {
     const originalFetch = window.fetch.bind(window);
+    const runFetchWithNativeFallback = async (
+      target: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      try {
+        return await originalFetch(target, init);
+      } catch (err) {
+        if (isNativeAndroidShell() && typeof target === 'string' && /^https?:\/\//i.test(target)) {
+          const nativeRes = await nativeAndroidFetch(target, init);
+          if (nativeRes) return nativeRes;
+        }
+        throw err;
+      }
+    };
+
     const patchedFetch: typeof window.fetch = (
       input: RequestInfo | URL,
       init?: RequestInit
     ): Promise<Response> => {
       if (!getNasBaseUrl()) {
-        return originalFetch(input, init);
+        return runFetchWithNativeFallback(input, init);
       }
       if (typeof input === 'string') {
         const rewritten = resolveNasUrl(input);
-        return originalFetch(rewritten, init);
+        return runFetchWithNativeFallback(rewritten, init);
       }
       if (input instanceof URL) {
         const rewritten = resolveNasUrl(input.toString());
-        return originalFetch(rewritten, init);
+        return runFetchWithNativeFallback(rewritten, init);
       }
       if (input instanceof Request) {
         const rewritten = resolveNasUrl(input.url);
@@ -405,7 +562,7 @@ export function installNasApiInterceptor(): void {
           return originalFetch(new Request(rewritten, input), init);
         }
       }
-      return originalFetch(input, init);
+      return runFetchWithNativeFallback(input, init);
     };
 
     const ownDesc = Object.getOwnPropertyDescriptor(window, 'fetch');
@@ -1104,4 +1261,405 @@ export async function discoverLocalNasDevices(
     summary,
   };
 }
+
+function buildBrowserHttp400Detail(
+  port: number,
+  statusCode: number,
+  serverHeader: string | null,
+  port3000Open: boolean,
+  entenCenterPort: number | null
+): Http400DiagnosticDetail {
+  const probableCauses: Http400DiagnosticDetail['probableCauses'] = [];
+  const hints: string[] = [];
+
+  if (port === 80 || port === 443 || port === 8080) {
+    probableCauses.push('port_conflict');
+    hints.push(
+      `Port-Konflikt wahrscheinlich: Auf Port ${port} antwortet bereits ein anderer Dienst${
+        serverHeader ? ` (${serverHeader})` : ''
+      } mit HTTP ${statusCode} — dort läuft kein direktes EntenCenter-Backend.`
+    );
+  }
+  if (port === 443 || port === 8443 || port === 5001 || port === 80) {
+    probableCauses.push('tls_on_http_port');
+    hints.push(
+      'Protokoll-Mismatch (HTTP vs. HTTPS): Prüfe, ob der Port HTTPS/TLS erwartet oder ein HTTP-Redirect auf HTTPS fehlt.'
+    );
+  }
+  probableCauses.push('proxy_header_filter');
+  hints.push(
+    'Reverse-Proxy / Header-Filter: Nginx, Apache, Synology Reverse Proxy oder Traefik weisen Anfragen ohne passenden Host-Header oder CORS-/Private-Network-Header oft mit HTTP 400 ab.'
+  );
+  if (!port3000Open) {
+    probableCauses.push('firewall_or_wrong_service');
+    hints.push(
+      'Firewall / Port 3000 prüfen: Falls das EntenCenter-Backend auf Port 3000 läuft, muss Port 3000/TCP in NAS-Firewall und Router freigegeben werden.'
+    );
+  } else if (entenCenterPort && entenCenterPort !== port) {
+    hints.push(
+      `EntenCenter-Backend antwortet stattdessen auf Port ${entenCenterPort}! Ändere die Server-URL auf Port :${entenCenterPort}.`
+    );
+  }
+
+  return {
+    detected: true,
+    port,
+    statusCode,
+    serverHeader,
+    probableCauses,
+    summary: `HTTP ${statusCode} auf Port ${port} deutet auf einen Port-Konflikt, fehlende HTTPS/Proxy-Header oder einen fremden NAS-/Webdienst hin.`,
+    hints,
+  };
+}
+
+async function runAndroidBridgeDeepDiagnostics(
+  targetUrl: string
+): Promise<DeepNetworkDiagnosticsResult | null> {
+  if (typeof window === 'undefined' || !isNativeAndroidShell()) return null;
+  const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+  if (!bridge) return null;
+
+  if (bridge.startDeepNetworkDiagnostics && bridge.getDeepNetworkDiagnosticsResult) {
+    try {
+      bridge.startDeepNetworkDiagnostics(targetUrl);
+      const deadline = Date.now() + 14000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 220));
+        const raw = bridge.getDeepNetworkDiagnosticsResult();
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as {
+          running?: boolean;
+          result?: DeepNetworkDiagnosticsResult | null;
+        };
+        if (parsed && parsed.running === false && parsed.result) {
+          return parsed.result;
+        }
+        if (parsed && parsed.running === false && !parsed.result) {
+          break;
+        }
+      }
+    } catch {
+      // Fallback auf synchronen Aufruf oder Backend-API
+    }
+  }
+
+  if (bridge.runDeepNetworkDiagnostics) {
+    try {
+      const raw = bridge.runDeepNetworkDiagnostics(targetUrl);
+      if (raw) {
+        return JSON.parse(raw) as DeepNetworkDiagnosticsResult;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export async function runDeepNetworkDiagnostics(options?: {
+  targetUrl?: string;
+  authToken?: string | null;
+  preferNative?: boolean;
+}): Promise<DeepNetworkDiagnosticsResult> {
+  const startedAt = Date.now();
+  const targetInput = (options?.targetUrl?.trim() || getEffectiveNasOrigin() || 'http://127.0.0.1:3000').trim();
+  const isFallbackToken = Boolean(
+    options?.authToken && options.authToken.startsWith('local-fallback-')
+  );
+
+  // 1. Auf Android APK immer nativen ICMP-Ping / TTL-Traceroute / TCP-Matrix nutzen (wenn gewünscht)
+  if (isNativeAndroidShell() && options?.preferNative !== false) {
+    const nativeResult = await runAndroidBridgeDeepDiagnostics(targetInput);
+    if (nativeResult) {
+      return nativeResult;
+    }
+  }
+
+  // 2. Backend-API (/api/nas/network/deep-diagnostics) wenn authentifizierte Session aktiv ist
+  if (options?.authToken && !isFallbackToken) {
+    try {
+      const res = await nasFetch('/api/nas/network/deep-diagnostics', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${options.authToken}`,
+        },
+        body: JSON.stringify({ targetUrl: targetInput }),
+      });
+      if (res.ok) {
+        return (await res.json()) as DeepNetworkDiagnosticsResult;
+      }
+      if (res.status >= 400 && res.status < 500) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        if (res.status !== 401 && res.status !== 403 && res.status !== 404 && errBody.error) {
+          throw new Error(errBody.error);
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Ungültiger Hostname')) {
+        throw err;
+      }
+      // Auf Browser-Fallback ausweichen, wenn Backend nicht erreichbar ist
+    }
+  }
+
+  // 3. Browser-Fallback (HTTP-Probe-Matrix im lokalen/Fallback-Kontext, wenn kein Backend/Android-Bridge aktiv)
+  const normalized = normalizeNasBaseUrl(targetInput) || targetInput;
+  let hostname = '127.0.0.1';
+  let scheme: 'http' | 'https' = 'http';
+  let targetPort = 3000;
+  try {
+    const u = new URL(/^https?:\/\//i.test(normalized) ? normalized : `http://${normalized}`);
+    hostname = u.hostname || hostname;
+    scheme = u.protocol === 'https:' ? 'https' : 'http';
+    targetPort = u.port ? Number(u.port) : scheme === 'https' ? 443 : 80;
+  } catch {
+    // Standardwerte beibehalten
+  }
+
+  const probeCandidates: Array<{ port: number; label: string; proto: 'http' | 'https' }> = [
+    { port: targetPort, label: `Ziel-Port (${targetPort})`, proto: scheme },
+    { port: 3000, label: 'EntenCenter Standard', proto: 'http' },
+    { port: 3001, label: 'EntenCenter Alt.', proto: 'http' },
+    { port: 8080, label: 'HTTP-Alt / QNAP', proto: 'http' },
+    { port: 80, label: 'HTTP / Reverse-Proxy', proto: 'http' },
+    { port: 443, label: 'HTTPS / Reverse-Proxy', proto: 'https' },
+    { port: 8443, label: 'HTTPS-Alt / Proxy', proto: 'https' },
+  ];
+  const probeSpecs = probeCandidates.filter(
+    (item, idx, arr) => arr.findIndex((x) => x.port === item.port) === idx
+  );
+
+  const portMatrix: NetworkPortProbeEntry[] = await Promise.all(
+    probeSpecs.map(async (spec): Promise<NetworkPortProbeEntry> => {
+      const start = performance.now();
+      const probeUrl = `${spec.proto}://${hostname}:${spec.port}/api/nas/auth/bootstrap`;
+      try {
+        const res = await fetch(probeUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(2200),
+        });
+        const latencyMs = Math.max(1, Math.round((performance.now() - start) * 10) / 10);
+        let isEntenCenter = false;
+        if (res.ok) {
+          const body = (await res.json().catch(() => null)) as { hasUsers?: unknown } | null;
+          isEntenCenter = Boolean(body && typeof body.hasUsers === 'boolean');
+        }
+        return {
+          port: spec.port,
+          label: spec.label,
+          protocolHint: spec.proto,
+          tcpOpen: true,
+          latencyMs,
+          httpStatus: res.status,
+          serverHeader: res.headers.get('server'),
+          isEntenCenter,
+          errorCode: null,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        return {
+          port: spec.port,
+          label: spec.label,
+          protocolHint: spec.proto,
+          tcpOpen: false,
+          latencyMs: null,
+          errorCode: msg.includes('timeout') || msg.includes('abort') ? 'ETIMEDOUT' : 'UNREACHABLE',
+        };
+      }
+    })
+  );
+
+  const reachablePorts = portMatrix.filter((p) => p.tcpOpen && typeof p.latencyMs === 'number');
+  const latencies = reachablePorts.map((p) => p.latencyMs as number);
+  const entenCenterEntry = portMatrix.find((p) => p.isEntenCenter) ?? null;
+  const port3000Entry = portMatrix.find((p) => p.port === 3000) ?? null;
+  const http400Entry =
+    portMatrix.find((p) => p.port === targetPort && p.httpStatus && p.httpStatus >= 400 && p.httpStatus < 500) ??
+    portMatrix.find((p) => p.httpStatus === 400) ??
+    null;
+
+  const http400Analysis =
+    http400Entry && http400Entry.httpStatus
+      ? buildBrowserHttp400Detail(
+          http400Entry.port,
+          http400Entry.httpStatus,
+          http400Entry.serverHeader ?? null,
+          Boolean(port3000Entry?.tcpOpen),
+          entenCenterEntry?.port ?? null
+        )
+      : null;
+
+  const findings: NetworkDiagnosticFinding[] = [];
+  if (entenCenterEntry) {
+    findings.push({
+      severity: 'ok',
+      code: 'ENTENCENTER_REACHABLE',
+      title: `EntenCenter-Backend aktiv auf Port ${entenCenterEntry.port}`,
+      detail: `Der Endpunkt ${hostname}:${entenCenterEntry.port} liefert gültiges Bootstrap-JSON (${entenCenterEntry.latencyMs} ms).`,
+      recommendation:
+        entenCenterEntry.port !== targetPort
+          ? `Nutze Port ${entenCenterEntry.port} statt ${targetPort} in deiner Server-URL.`
+          : 'Verbindung betriebsbereit.',
+    });
+  }
+  if (http400Analysis) {
+    findings.push({
+      severity: 'error',
+      code: `HTTP_${http400Analysis.statusCode}_CONFLICT`,
+      title: `HTTP ${http400Analysis.statusCode} auf Port ${http400Analysis.port} (Port-Konflikt / Proxy)`,
+      detail: http400Analysis.summary,
+      recommendation: http400Analysis.hints[0] || 'Prüfe Port-Belegung und Reverse-Proxy-Regeln.',
+    });
+  }
+  const targetEntry = portMatrix.find((p) => p.port === targetPort);
+  if (targetEntry && !targetEntry.tcpOpen) {
+    findings.push({
+      severity: 'error',
+      code: targetEntry.errorCode === 'ETIMEDOUT' ? 'FIREWALL_DROP' : 'PORT_CLOSED',
+      title:
+        targetEntry.errorCode === 'ETIMEDOUT'
+          ? `Firewall-Blockade / Timeout auf Port ${targetPort}`
+          : `Port ${targetPort} nicht erreichbar`,
+      detail:
+        'Im Browser-Kontext (oder durch Firewall/Mixed-Content) konnte keine HTTP-Antwort empfangen werden.',
+      recommendation:
+        'Für vollständiges ICMP-Ping und Traceroute über WLAN/LAN verbinde das NAS-Backend oder nutze die Android-APK.',
+    });
+  }
+
+  return {
+    targetInput,
+    hostname,
+    resolvedIp: hostname,
+    targetPort,
+    scheme,
+    scope: isLocalOrLanHost(hostname) ? 'lan' : 'remote',
+    dns: { ok: true, latencyMs: null, resolvedIp: hostname },
+    ping: {
+      method: 'tcp_syn_fallback',
+      reachable: latencies.length > 0,
+      sent: portMatrix.length,
+      received: latencies.length,
+      packetLossPercent:
+        portMatrix.length > 0
+          ? Math.round(((portMatrix.length - latencies.length) / portMatrix.length) * 100)
+          : 100,
+      minMs: latencies.length > 0 ? Math.min(...latencies) : null,
+      avgMs:
+        latencies.length > 0
+          ? Math.round((latencies.reduce((a, b) => a + b, 0) / latencies.length) * 10) / 10
+          : null,
+      maxMs: latencies.length > 0 ? Math.max(...latencies) : null,
+      error:
+        'Browser-Fallback: Reines ICMP-Ping ist im Browser eingeschränkt — HTTP-Handshake-Latenz gemessen.',
+    },
+    traceroute: {
+      method: 'route_equivalent',
+      gatewayIp: null,
+      hops: [
+        {
+          hop: 1,
+          host: typeof window !== 'undefined' ? window.location.hostname : 'Browser-Client',
+          ip: null,
+          rttMs: 0.5,
+          status: 'local',
+          note: 'Client-Endpunkt',
+        },
+        {
+          hop: 2,
+          host: `${hostname}:${targetPort}`,
+          ip: null,
+          rttMs: targetEntry?.latencyMs ?? null,
+          status: targetEntry?.tcpOpen ? 'reached' : 'timeout',
+          note: targetEntry?.tcpOpen
+            ? `HTTP ${targetEntry.httpStatus ?? 'OK'}`
+            : targetEntry?.errorCode || 'Nicht erreichbar',
+        },
+      ],
+      summary: `Direkte HTTP-Pfad-Prüfung zu ${hostname}:${targetPort} (Browser-Modus).`,
+    },
+    portMatrix,
+    http400Analysis,
+    findings,
+    executedOn: 'browser_fallback',
+    measuredAt: new Date().toISOString(),
+    durationMs: Math.max(1, Date.now() - startedAt),
+  };
+}
+
+export interface StoredSharedNasCertificateEntry {
+  origin: string;
+  certificate: NasSecurityCertificateInfo | null;
+  syncedAt: string;
+}
+
+export function getStoredSharedNasCertificate(): StoredSharedNasCertificateEntry | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(NAS_SHARED_CERT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredSharedNasCertificateEntry;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function syncSharedNasCertificate(
+  certificate: NasSecurityCertificateInfo | null,
+  nasOrigin?: string
+): void {
+  if (typeof window === 'undefined') return;
+  const origin = (nasOrigin ? normalizeNasBaseUrl(nasOrigin) : '') || getEffectiveNasOrigin();
+
+  try {
+    if (!certificate) {
+      window.localStorage.removeItem(NAS_SHARED_CERT_STORAGE_KEY);
+    } else {
+      const entry: StoredSharedNasCertificateEntry = {
+        origin,
+        certificate,
+        syncedAt: new Date().toISOString(),
+      };
+      window.localStorage.setItem(NAS_SHARED_CERT_STORAGE_KEY, JSON.stringify(entry));
+    }
+  } catch {
+    // localStorage optional
+  }
+
+  if (isNativeAndroidShell()) {
+    try {
+      (window as AndroidBridgeWindow).EntenCenterAndroid?.setSharedNasCertificate?.(
+        certificate?.pem ?? ''
+      );
+    } catch {
+      // Android-Bridge optional
+    }
+  }
+}
+
+export async function refreshSharedNasCertificateFromNas(
+  nasOriginOverride?: string
+): Promise<NasSecurityCertificateInfo | null> {
+  const cleanOrigin = nasOriginOverride ? normalizeNasBaseUrl(nasOriginOverride) : '';
+  const endpoint = cleanOrigin
+    ? `${cleanOrigin}/api/nas/network/certificate`
+    : resolveNasUrl('/api/nas/network/certificate');
+  try {
+    const res = await nasFetch(endpoint, { method: 'GET' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { certificate?: NasSecurityCertificateInfo | null };
+    const cert = data?.certificate ?? null;
+    syncSharedNasCertificate(cert, cleanOrigin || getEffectiveNasOrigin());
+    return cert;
+  } catch {
+    return null;
+  }
+}
+
+
 

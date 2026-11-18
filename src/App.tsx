@@ -42,6 +42,10 @@ import {
   FolderOpen,
   KeyRound,
   Database,
+  Radar,
+  AlertTriangle,
+  ShieldAlert,
+  Terminal,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -53,6 +57,7 @@ import {
   AskDuckResponse,
   CalendarNotificationMode,
   CalendarRelease,
+  DeepNetworkDiagnosticsResult,
   DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_USER_PREFERENCES,
   DuckRecommendationData,
@@ -63,6 +68,7 @@ import {
   NasMediaItem,
   NasNotification,
   NasSavedCollection,
+  NasSecurityCertificateInfo,
   NasSeriesEpisode,
   NasStorageStats,
   NasUser,
@@ -78,12 +84,17 @@ import { MediaLibraryView } from './components/MediaLibraryView';
 import type { ManualSeriesInput } from './components/SeriesCalendarView';
 import type { AdminSectionTab } from './components/AdminView';
 import { LiveClockBadge } from './components/LiveClockBadge';
+import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTable';
 import {
   getEffectiveNasOrigin,
+  getStoredSharedNasCertificate,
   isNativeAndroidShell,
+  type NativeServerDiagnosis,
   normalizeNasBaseUrl,
+  refreshSharedNasCertificateFromNas,
   resolveNasUrl,
   resolveNasWsUrl,
+  runDeepNetworkDiagnostics,
 } from './lib/nasClient';
 import {
   clearLocalOnboardingBuffer,
@@ -97,6 +108,7 @@ import {
 import type {
   EncryptedCloudVaultEnvelope,
   LocalOnboardingBuffer,
+  NasRegistrationConnectionPayload,
   UserDataStorageConfig,
 } from './types/marcente';
 
@@ -351,6 +363,7 @@ export default function App() {
   const [fallbackSyncBusy, setFallbackSyncBusy] = useState(false);
   const [fallbackSyncError, setFallbackSyncError] = useState<string | null>(null);
   const [fallbackSyncNotice, setFallbackSyncNotice] = useState<string | null>(null);
+  const [fallbackDiagnosis, setFallbackDiagnosis] = useState<NativeServerDiagnosis | null>(null);
 
   useEffect(() => {
     if (token) return;
@@ -501,6 +514,15 @@ export default function App() {
   const [nasMountPath, setNasMountPath] = useState<string>('/mnt/nas/.entencenter');
   const [nasLastHeartbeat, setNasLastHeartbeat] = useState<string | null>(null);
   const [nasStatusMenuOpen, setNasStatusMenuOpen] = useState(false);
+  const [nasDeepDiagTarget, setNasDeepDiagTarget] = useState<string>('');
+  const [nasDeepDiagLoading, setNasDeepDiagLoading] = useState(false);
+  const [nasDeepDiagResult, setNasDeepDiagResult] = useState<DeepNetworkDiagnosticsResult | null>(
+    null
+  );
+  const [nasDeepDiagError, setNasDeepDiagError] = useState<string | null>(null);
+  const [sharedNasCert, setSharedNasCert] = useState<NasSecurityCertificateInfo | null>(
+    () => getStoredSharedNasCertificate()?.certificate ?? null
+  );
   const wsRef = useRef<WebSocket | null>(null);
   const [smartHomeState, setSmartHomeState] = useState<SmartHomeRemoteState | null>(null);
   const lastSmartHomeSeqRef = useRef<number | null>(null);
@@ -823,6 +845,11 @@ export default function App() {
   useEffect(() => {
     if (token) {
       loadAllNasData(token);
+      if (!isLocalFallbackToken(token)) {
+        void refreshSharedNasCertificateFromNas().then((cert) => {
+          setSharedNasCert(cert);
+        });
+      }
     }
   }, [token, loadAllNasData]);
 
@@ -999,6 +1026,12 @@ export default function App() {
               .catch(() => {});
           }
 
+          if (msg.type === 'nas:security_certificate_updated') {
+            void refreshSharedNasCertificateFromNas().then((cert) => {
+              setSharedNasCert(cert);
+            });
+          }
+
           if (msg.type === 'nas:cloud_vault_updated' && user?.role === 'admin') {
             void import('./lib/googleDriveBackup')
               .then(
@@ -1139,7 +1172,11 @@ export default function App() {
   }, [smartHomeState, libraryItems]);
 
   const handleManualStatusCheck = async () => {
-    if (!token || isLocalFallbackToken(token)) return;
+    if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      await handleSyncFallbackBufferToNas(false);
+      return;
+    }
     const activeSocket = wsRef.current;
     if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
       activeSocket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
@@ -1147,6 +1184,35 @@ export default function App() {
       await pollNasStatusOnce(token);
     }
   };
+
+  const handleRunDeepNetworkDiagnostics = useCallback(
+    async (overrideTarget?: string) => {
+      if (nasDeepDiagLoading) return;
+      const effectiveTarget = (
+        overrideTarget ??
+        (nasDeepDiagTarget.trim() || fallbackServerInput.trim() || getEffectiveNasOrigin())
+      ).trim();
+
+      setNasDeepDiagLoading(true);
+      setNasDeepDiagError(null);
+      try {
+        const res = await runDeepNetworkDiagnostics({
+          targetUrl: effectiveTarget,
+          authToken: token,
+        });
+        setNasDeepDiagResult(res);
+      } catch (err) {
+        setNasDeepDiagError(
+          err instanceof Error
+            ? err.message
+            : 'Tiefergehende Netzwerkanalyse konnte nicht durchgeführt werden.'
+        );
+      } finally {
+        setNasDeepDiagLoading(false);
+      }
+    },
+    [fallbackServerInput, nasDeepDiagLoading, nasDeepDiagTarget, token]
+  );
 
   useEffect(() => {
     if (!token || isLocalFallbackToken(token)) return;
@@ -1180,6 +1246,7 @@ export default function App() {
       if (!current || fallbackSyncBusy) return;
       if (!silent) {
         setFallbackSyncError(null);
+        setFallbackDiagnosis(null);
       }
       setFallbackSyncBusy(true);
       try {
@@ -1193,10 +1260,14 @@ export default function App() {
           setUser(res.user);
           setFallbackBuffer(null);
           setFallbackSyncError(null);
+          setFallbackDiagnosis(null);
           setFallbackSyncNotice(
             'NAS-Verbindung erfolgreich! Lokale Daten wurden übertragen und der Initial-Puffer automatisch gelöscht.'
           );
           return;
+        }
+        if (res.diagnosis) {
+          setFallbackDiagnosis(res.diagnosis);
         }
         const refreshed = readLocalOnboardingBuffer();
         if (refreshed) {
@@ -1210,6 +1281,46 @@ export default function App() {
       }
     },
     [fallbackBuffer, fallbackServerInput, fallbackSyncBusy]
+  );
+
+  const handleAdoptFallbackPureNas = useCallback(
+    (
+      diag: NativeServerDiagnosis,
+      svc: NonNullable<NativeServerDiagnosis['openNasServices']>[number]
+    ) => {
+      const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+      if (!current) return;
+      const host = diag.resolvedIp || diag.host || '';
+      if (!host) return;
+      const nextNasConn: NasRegistrationConnectionPayload = {
+        ...(current.nasConnection ?? {
+          protocol: svc.protocol,
+          host,
+          port: svc.port,
+          shareOrPath: svc.path || '/Medien',
+          username: '',
+          secret: '',
+          useTls: svc.scheme === 'https',
+        }),
+        protocol: svc.protocol,
+        host,
+        port: svc.port,
+        shareOrPath: svc.path || current.nasConnection?.shareOrPath || '/Medien',
+        useTls: svc.scheme ? svc.scheme === 'https' : current.nasConnection?.useTls ?? true,
+      };
+      const updated: LocalOnboardingBuffer = {
+        ...current,
+        nasConnection: nextNasConn,
+        updatedAt: new Date().toISOString(),
+      };
+      writeLocalOnboardingBuffer(updated);
+      setFallbackBuffer(updated);
+      setFallbackSyncError(null);
+      setFallbackSyncNotice(
+        `NAS-Freigabe (${svc.label} auf ${host}:${svc.port}) im Puffer gespeichert. Verbinde nun deinen EntenCenter-Server (:3000), um sie automatisch zu übertragen.`
+      );
+    },
+    [fallbackBuffer]
   );
 
   // Automatisierter Background-Check im lokalen Fallback-Modus
@@ -2345,7 +2456,13 @@ export default function App() {
                 </button>
 
                 {nasStatusMenuOpen && (
-                  <div className="absolute right-0 top-12 w-72 bg-[#121722] border border-slate-700/90 rounded-xl shadow-2xl p-3.5 space-y-2.5 z-50">
+                  <div
+                    className={`absolute right-0 top-12 bg-[#121722] border border-slate-700/90 rounded-xl shadow-2xl p-3.5 space-y-2.5 z-50 max-h-[82vh] overflow-y-auto transition-all ${
+                      nasDeepDiagResult || nasDeepDiagLoading || nasDeepDiagError
+                        ? 'w-[min(94vw,42rem)]'
+                        : 'w-80'
+                    }`}
+                  >
                     <div className="flex items-center justify-between pb-2 border-b border-slate-800">
                       <span className="text-xs font-semibold text-white">
                         NAS-Verbindung in Echtzeit
@@ -2359,11 +2476,13 @@ export default function App() {
                               : 'text-amber-300'
                         }`}
                       >
-                        {nasConnStatus === 'connected'
-                          ? 'Verbunden'
-                          : nasConnStatus === 'offline'
-                            ? 'Offline'
-                            : 'Wiederverbinden'}
+                        {isFallbackMode
+                          ? 'Lokaler Fallback-Modus'
+                          : nasConnStatus === 'connected'
+                            ? 'Verbunden'
+                            : nasConnStatus === 'offline'
+                              ? 'Offline'
+                              : 'Wiederverbinden'}
                       </span>
                     </div>
 
@@ -2371,9 +2490,11 @@ export default function App() {
                       <div className="flex items-center justify-between text-slate-400">
                         <span>Kanal</span>
                         <span className="text-slate-200 font-medium">
-                          {nasTransport === 'websocket'
-                            ? 'WebSocket (/ws/nas-status)'
-                            : 'HTTP-Polling (Fallback)'}
+                          {isFallbackMode
+                            ? 'On-Device-Puffer'
+                            : nasTransport === 'websocket'
+                              ? 'WebSocket (/ws/nas-status)'
+                              : 'HTTP-Polling (Fallback)'}
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-slate-400">
@@ -2386,14 +2507,17 @@ export default function App() {
                         <span>Heim-NAS</span>
                         <span
                           title={getEffectiveNasOrigin()}
-                          className="font-mono text-[11px] text-amber-300 truncate max-w-[155px]"
+                          className="font-mono text-[11px] text-amber-300 truncate max-w-[185px]"
                         >
-                          {getEffectiveNasOrigin().replace(/^https?:\/\//, '')}
+                          {(fallbackServerInput.trim() || getEffectiveNasOrigin()).replace(
+                            /^https?:\/\//,
+                            ''
+                          )}
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-slate-400">
                         <span>Mount-Pfad</span>
-                        <span className="font-mono text-[11px] text-slate-300 truncate max-w-[150px]">
+                        <span className="font-mono text-[11px] text-slate-300 truncate max-w-[175px]">
                           {nasMountPath}
                         </span>
                       </div>
@@ -2413,6 +2537,29 @@ export default function App() {
                           </span>
                         </div>
                       )}
+                      {sharedNasCert && (
+                        <div className="flex items-center justify-between gap-2 text-slate-400">
+                          <span className="flex items-center gap-1">
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Zertifikat</span>
+                          </span>
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              title={`${sharedNasCert.subject} (${sharedNasCert.fingerprint256})`}
+                              className="font-mono text-[11px] text-emerald-300 truncate max-w-[130px]"
+                            >
+                              {sharedNasCert.label || sharedNasCert.subject || 'NAS-Zertifikat'}
+                            </span>
+                            <a
+                              href={resolveNasUrl('/api/nas/network/certificate/download')}
+                              download={sharedNasCert.fileName || 'entencenter-nas-cert.pem'}
+                              className="text-[10px] text-amber-300 hover:text-amber-200 underline shrink-0"
+                            >
+                              .pem
+                            </a>
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     <button
@@ -2423,6 +2570,272 @@ export default function App() {
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>Verbindung jetzt prüfen</span>
                     </button>
+
+                    <div className="pt-2 border-t border-slate-800/90 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="nas-deep-diag-target"
+                          className="text-[11px] font-medium text-slate-400"
+                        >
+                          Ziel-Adresse für Analyse (optional)
+                        </label>
+                        {nasDeepDiagResult && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNasDeepDiagResult(null);
+                              setNasDeepDiagError(null);
+                            }}
+                            className="text-[11px] text-slate-400 hover:text-white flex items-center gap-1"
+                            title="Analyseergebnis ausblenden"
+                          >
+                            <X className="w-3 h-3" />
+                            <span>Ausblenden</span>
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        id="nas-deep-diag-target"
+                        type="text"
+                        value={nasDeepDiagTarget}
+                        onChange={(e) => setNasDeepDiagTarget(e.target.value)}
+                        placeholder={
+                          (fallbackServerInput.trim() || getEffectiveNasOrigin()).replace(
+                            /^https?:\/\//,
+                            ''
+                          ) || 'z. B. http://192.168.178.69'
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-700/90 focus:border-amber-400/70 focus:outline-none text-xs font-mono text-slate-200 placeholder:text-slate-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={nasDeepDiagLoading}
+                        onClick={() => void handleRunDeepNetworkDiagnostics()}
+                        className="w-full py-2 px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 border border-amber-400/45 text-xs font-semibold text-amber-200 flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        {nasDeepDiagLoading ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                        ) : (
+                          <Radar className="w-3.5 h-3.5 text-amber-300" />
+                        )}
+                        <span>
+                          {nasDeepDiagLoading
+                            ? 'Analysiere ICMP-Ping, Route & Ports...'
+                            : 'Tiefergehende Netzwerkanalyse'}
+                        </span>
+                      </button>
+
+                      {nasDeepDiagError && (
+                        <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/40 text-xs text-rose-200 flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                          <span>{nasDeepDiagError}</span>
+                        </div>
+                      )}
+
+                      {nasDeepDiagResult && (
+                        <div className="space-y-2.5 pt-1 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-[11px]">
+                            <span className="font-mono text-slate-200 truncate">
+                              {nasDeepDiagResult.hostname}
+                              {nasDeepDiagResult.resolvedIp &&
+                              nasDeepDiagResult.resolvedIp !== nasDeepDiagResult.hostname
+                                ? ` (${nasDeepDiagResult.resolvedIp})`
+                                : ''}
+                              :{nasDeepDiagResult.targetPort}
+                            </span>
+                            <span className="font-mono text-slate-400 tabular-nums">
+                              {nasDeepDiagResult.scope === 'lan' ? 'LAN' : 'Remote'} ·{' '}
+                              {nasDeepDiagResult.executedOn === 'android_native'
+                                ? 'Android-Nativ'
+                                : nasDeepDiagResult.executedOn === 'server'
+                                  ? 'Server'
+                                  : 'Browser'}{' '}
+                              · {nasDeepDiagResult.durationMs} ms
+                            </span>
+                          </div>
+
+                          {/* Hervorgehobene HTTP-400-Fehler-Analyse (Firewall / Port-Konflikt / Proxy) */}
+                          {nasDeepDiagResult.http400Analysis?.detected && (
+                            <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/50 space-y-1.5">
+                              <div className="flex items-start gap-2">
+                                <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center justify-between gap-1">
+                                    <span className="font-semibold text-rose-200">
+                                      HTTP {nasDeepDiagResult.http400Analysis.statusCode} auf Port{' '}
+                                      {nasDeepDiagResult.http400Analysis.port}
+                                    </span>
+                                    {nasDeepDiagResult.http400Analysis.serverHeader && (
+                                      <span className="px-1.5 py-0.5 rounded bg-rose-950/80 border border-rose-500/30 font-mono text-[10px] text-rose-200">
+                                        Server: {nasDeepDiagResult.http400Analysis.serverHeader}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-rose-100/90 leading-relaxed">
+                                    {nasDeepDiagResult.http400Analysis.summary}
+                                  </p>
+                                  <ul className="space-y-1 pt-0.5 text-[11px] text-slate-200">
+                                    {nasDeepDiagResult.http400Analysis.hints.map((hint, idx) => (
+                                      <li key={idx} className="flex items-start gap-1.5">
+                                        <span className="text-amber-300 font-mono shrink-0">
+                                          {idx + 1}.
+                                        </span>
+                                        <span className="leading-relaxed">{hint}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Findings / Erkannte Ursachen */}
+                          {nasDeepDiagResult.findings.length > 0 && (
+                            <div className="space-y-1.5">
+                              {nasDeepDiagResult.findings.map((finding, idx) => {
+                                const tone =
+                                  finding.severity === 'ok'
+                                    ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+                                    : finding.severity === 'error'
+                                      ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+                                      : finding.severity === 'warn'
+                                        ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                                        : 'bg-slate-800/70 border-slate-700 text-slate-200';
+                                return (
+                                  <div
+                                    key={`${finding.code}-${idx}`}
+                                    className={`p-2 rounded-lg border text-[11px] space-y-0.5 ${tone}`}
+                                  >
+                                    <div className="font-semibold flex items-center gap-1.5">
+                                      {finding.severity === 'ok' ? (
+                                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                      ) : finding.severity === 'info' ? (
+                                        <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                                      ) : (
+                                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                      )}
+                                      <span>{finding.title}</span>
+                                    </div>
+                                    <p className="text-slate-300 leading-snug">{finding.detail}</p>
+                                    <p className="text-amber-200/95 leading-snug">
+                                      Tipp: {finding.recommendation}
+                                    </p>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* ICMP-Ping & DNS Metriken */}
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1">
+                              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                                <span>
+                                  {nasDeepDiagResult.ping.method === 'icmp'
+                                    ? 'ICMP-Ping'
+                                    : 'TCP-SYN Ping'}
+                                </span>
+                                <span
+                                  className={
+                                    nasDeepDiagResult.ping.reachable
+                                      ? 'text-emerald-400 font-medium'
+                                      : 'text-rose-400 font-medium'
+                                  }
+                                >
+                                  {nasDeepDiagResult.ping.reachable ? 'Erreichbar' : 'Verlust'}
+                                </span>
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-200 tabular-nums">
+                                {nasDeepDiagResult.ping.received}/{nasDeepDiagResult.ping.sent} Pakete (
+                                {nasDeepDiagResult.ping.packetLossPercent}% Verlust)
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                {nasDeepDiagResult.ping.avgMs !== null
+                                  ? `${nasDeepDiagResult.ping.minMs ?? nasDeepDiagResult.ping.avgMs} / ${nasDeepDiagResult.ping.avgMs} / ${nasDeepDiagResult.ping.maxMs ?? nasDeepDiagResult.ping.avgMs} ms`
+                                  : 'Keine RTT-Werte'}
+                              </div>
+                            </div>
+
+                            <div className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1">
+                              <div className="flex items-center justify-between text-[11px] text-slate-400">
+                                <span>DNS & Gateway</span>
+                                <span
+                                  className={
+                                    nasDeepDiagResult.dns.ok
+                                      ? 'text-emerald-400 font-medium'
+                                      : 'text-rose-400 font-medium'
+                                  }
+                                >
+                                  {nasDeepDiagResult.dns.ok ? 'OK' : 'Fehler'}
+                                </span>
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-200 truncate">
+                                IP: {nasDeepDiagResult.dns.resolvedIp || '—'}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-400 truncate">
+                                GW: {nasDeepDiagResult.traceroute.gatewayIp || 'Direkt/Lokal'}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Traceroute / Hop-Pfad-Äquivalent */}
+                          <div className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="font-medium text-slate-300 flex items-center gap-1.5">
+                                <Terminal className="w-3.5 h-3.5 text-amber-400" />
+                                <span>
+                                  Routen-Analyse ({nasDeepDiagResult.traceroute.method})
+                                </span>
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400">
+                              {nasDeepDiagResult.traceroute.summary}
+                            </p>
+                            {nasDeepDiagResult.traceroute.hops.length > 0 && (
+                              <div className="space-y-1">
+                                {nasDeepDiagResult.traceroute.hops.map((hop) => (
+                                  <div
+                                    key={hop.hop}
+                                    className="flex items-center justify-between gap-2 text-[11px] font-mono bg-[#121722]/90 px-2 py-1 rounded border border-slate-800/80"
+                                  >
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="text-slate-500 w-5 shrink-0">
+                                        #{hop.hop}
+                                      </span>
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                          hop.status === 'timeout'
+                                            ? 'bg-rose-400'
+                                            : hop.status === 'gateway'
+                                              ? 'bg-amber-400'
+                                              : 'bg-emerald-400'
+                                        }`}
+                                      />
+                                      <span className="text-slate-200 truncate" title={hop.host}>
+                                        {hop.host}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-2 shrink-0 text-[10px]">
+                                      {hop.note && (
+                                        <span className="text-slate-400 hidden sm:inline">
+                                          {hop.note}
+                                        </span>
+                                      )}
+                                      <span className="text-amber-300 tabular-nums">
+                                        {hop.rttMs !== null ? `${hop.rttMs} ms` : '*'}
+                                      </span>
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Detaillierte Standardport-Vergleichstabelle (3000, 3001, 8080, 80, 443, 8443) + NAS-Speicherports */}
+                          <NetworkPortComparisonTable result={nasDeepDiagResult} />
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -2709,9 +3122,25 @@ export default function App() {
               </label>
 
               {fallbackSyncError && (
-                <p className="text-xs text-rose-200 bg-rose-950/50 border border-rose-800/70 rounded-lg px-3 py-2">
-                  {fallbackSyncError}
-                </p>
+                <div className="text-xs text-rose-200 bg-rose-950/50 border border-rose-800/70 rounded-lg px-3 py-2 space-y-2">
+                  <p>{fallbackSyncError}</p>
+                  {fallbackDiagnosis?.detectedPureNas &&
+                    fallbackDiagnosis.openNasServices &&
+                    fallbackDiagnosis.openNasServices.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {fallbackDiagnosis.openNasServices.map((svc) => (
+                          <button
+                            key={`adopt-fb-${svc.protocol}-${svc.port}`}
+                            type="button"
+                            onClick={() => handleAdoptFallbackPureNas(fallbackDiagnosis, svc)}
+                            className="px-2.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold transition-colors"
+                          >
+                            {svc.label} (:{svc.port}) im Puffer speichern
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                </div>
               )}
             </section>
           )}
