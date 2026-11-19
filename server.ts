@@ -18,6 +18,13 @@ import { createNasJsonStore, type WriteJsonOptions } from './src/server/nasJsonS
 import { discoverLocalNasDevices, startMdnsResponder } from './src/server/nasDiscovery.ts';
 import { FritzBoxSessionClient, normalizeFritzHostAndScheme } from './src/server/fritzBoxSessionClient.ts';
 import { isLocalLanHostnameOrIp, requestWithLocalTlsPolicy } from './src/server/localTlsFetch.ts';
+import {
+  cleanHostInput,
+  evaluateFritzSeparatedTracks,
+  isLocalLanTargetStrict,
+  runUniversalNasProbe,
+  testSingleUniversalProtocol,
+} from './src/server/nasProtocolProber.ts';
 import type {
   AlternativePortScanEntry,
   AlternativePortScanResult,
@@ -25,14 +32,17 @@ import type {
   Http400DiagnosticDetail,
   NasBrowseTreeResult,
   NasConnectionProfile,
+  NasConnectionScope,
   NasDirectoryTreeEntry,
   NasProfileScope,
+  NasProtocolVerificationResult,
   NasProvisionBackendResult,
   NasSecurityCertificateInfo,
   NetworkDiagnosticFinding,
   NetworkHopEntry,
   NetworkPortProbeEntry,
   ProfileFolderInfo,
+  UniversalNasProbeResponse,
 } from './src/types/marcente.ts';
 
 const execFileAsync = promisify(execFile);
@@ -648,7 +658,7 @@ interface StoredNasConnection {
   nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
   sftpAuthMode?: 'password' | 'ssh_key';
   ftpsTlsMode?: 'explicit' | 'implicit';
-  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
+  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault' | 'Western Digital';
   useTls?: boolean;
   backendPath?: string;
   backendProvisioned?: boolean;
@@ -3185,6 +3195,355 @@ app.get('/api/nas/discovery/scan', async (req: Request, res: Response) => {
       summary: 'Netzwerk-Scan fehlgeschlagen.',
     });
   }
+});
+
+// Universelle NAS-Protokollprüfung (SMB 2/3 -> WebDAV HTTPS -> SFTP -> FTPS -> Hersteller-API -> UPnP nur Medien)
+app.post('/api/nas/universal/probe', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    host?: string;
+    port?: string | number;
+    protocol?: NasProtocolId;
+    shareOrPath?: string;
+    username?: string;
+    password?: string;
+    secret?: string;
+    domainOrWorkgroup?: string;
+    useTls?: boolean;
+    ftpsTlsMode?: 'explicit' | 'implicit';
+    scope?: NasConnectionScope;
+    timeoutMs?: number;
+  };
+
+  const host = (body.host ?? '').trim();
+  if (!host) {
+    res.status(400).json({
+      error: 'Bitte gib zuerst eine NAS-IP oder einen Hostnamen (z. B. fritz.box oder 192.168.178.10) an.',
+    });
+    return;
+  }
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const networkCfg = normalizeAdminNetworkConfig(settings.networkConfig);
+  const activeCert = readCurrentSecurityCertificate(settings);
+  const password =
+    typeof body.secret === 'string'
+      ? body.secret
+      : typeof body.password === 'string'
+        ? body.password
+        : '';
+
+  try {
+    const probe = await runUniversalNasProbe({
+      host,
+      port: body.port,
+      protocol: body.protocol,
+      shareOrPath: body.shareOrPath,
+      username: (body.username ?? '').trim(),
+      password,
+      domainOrWorkgroup: body.domainOrWorkgroup,
+      useTls: body.useTls,
+      ftpsTlsMode: body.ftpsTlsMode,
+      scope: body.scope,
+      allowLocalSelfSignedTls: networkCfg.allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+      timeoutMs: body.timeoutMs,
+    });
+    res.json(probe);
+  } catch (err) {
+    res.status(500).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Universelle NAS-Protokollprüfung fehlgeschlagen.',
+    });
+  }
+});
+
+// Einzelnes NAS-Protokoll funktional testen (echter Handshake + Auth, kein reiner Port-Ping)
+app.post('/api/nas/universal/test', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    host?: string;
+    port?: string | number;
+    protocol?: NasProtocolId;
+    shareOrPath?: string;
+    username?: string;
+    password?: string;
+    secret?: string;
+    domainOrWorkgroup?: string;
+    useTls?: boolean;
+    ftpsTlsMode?: 'explicit' | 'implicit';
+    scope?: NasConnectionScope;
+    timeoutMs?: number;
+  };
+
+  const host = (body.host ?? '').trim();
+  const protocol: NasProtocolId =
+    body.protocol && VALID_NAS_PROTOCOLS.has(body.protocol) ? body.protocol : 'smb';
+  if (!host) {
+    res.status(400).json({
+      ok: false,
+      error: 'Bitte gib Hostname oder IP-Adresse des NAS an.',
+    });
+    return;
+  }
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const networkCfg = normalizeAdminNetworkConfig(settings.networkConfig);
+  const activeCert = readCurrentSecurityCertificate(settings);
+  const password =
+    typeof body.secret === 'string'
+      ? body.secret
+      : typeof body.password === 'string'
+        ? body.password
+        : '';
+
+  try {
+    const verification = await testSingleUniversalProtocol({
+      host,
+      port: body.port,
+      protocol,
+      shareOrPath: body.shareOrPath,
+      username: (body.username ?? '').trim(),
+      password,
+      domainOrWorkgroup: body.domainOrWorkgroup,
+      useTls: body.useTls,
+      ftpsTlsMode: body.ftpsTlsMode,
+      scope: body.scope,
+      allowLocalSelfSignedTls: networkCfg.allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+      timeoutMs: body.timeoutMs,
+    });
+
+    const hasCreds = Boolean((body.username ?? '').trim() || password.length > 0);
+    const ok =
+      !verification.blockedByVpnPolicy &&
+      !verification.smb1Rejected &&
+      verification.protocolVerified &&
+      (!hasCreds || verification.protocol === 'sftp' || verification.authVerified);
+
+    res.json({
+      ok,
+      verification,
+      fritzTracks: verification.fritzTracks ?? null,
+      error: ok ? null : verification.message,
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Verbindungstest fehlgeschlagen.',
+    });
+  }
+});
+
+// Universelle NAS-Anmeldung (ohne Port-3000-Voraussetzung, bindet Profil verschlüsselt ein)
+app.post('/api/nas/universal/login', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    host?: string;
+    port?: string | number;
+    protocol?: NasProtocolId | 'auto';
+    shareOrPath?: string;
+    username?: string;
+    password?: string;
+    secret?: string;
+    displayName?: string;
+    profileName?: string;
+    domainOrWorkgroup?: string;
+    useTls?: boolean;
+    ftpsTlsMode?: 'explicit' | 'implicit';
+    scope?: NasConnectionScope;
+  };
+
+  const hostInput = (body.host ?? '').trim();
+  if (!hostInput) {
+    res.status(400).json({ error: 'Bitte gib die Adresse deines NAS an.' });
+    return;
+  }
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const networkCfg = normalizeAdminNetworkConfig(settings.networkConfig);
+  const activeCert = readCurrentSecurityCertificate(settings);
+  const nasUsername = (body.username ?? '').trim();
+  const nasPassword =
+    typeof body.secret === 'string'
+      ? body.secret
+      : typeof body.password === 'string'
+        ? body.password
+        : '';
+
+  let chosenProtocol: NasProtocolId | null = null;
+  let chosenPort = body.port ? String(body.port).trim() : '';
+  let verification: NasProtocolVerificationResult | null = null;
+  let probeSummary: UniversalNasProbeResponse | null = null;
+
+  if (!body.protocol || body.protocol === 'auto') {
+    probeSummary = await runUniversalNasProbe({
+      host: hostInput,
+      port: body.port,
+      shareOrPath: body.shareOrPath,
+      username: nasUsername,
+      password: nasPassword,
+      domainOrWorkgroup: body.domainOrWorkgroup,
+      useTls: body.useTls,
+      ftpsTlsMode: body.ftpsTlsMode,
+      scope: body.scope,
+      allowLocalSelfSignedTls: networkCfg.allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    if (!probeSummary.recommendedProtocol) {
+      res.status(401).json({
+        error: probeSummary.errors[0] || probeSummary.userFriendlySummary,
+        probe: probeSummary,
+      });
+      return;
+    }
+    chosenProtocol = probeSummary.recommendedProtocol;
+    if (probeSummary.recommendedPort) {
+      chosenPort = String(probeSummary.recommendedPort);
+    }
+    verification =
+      probeSummary.resultsByPriority.find((r) => r.protocol === chosenProtocol) ?? null;
+  } else {
+    chosenProtocol = VALID_NAS_PROTOCOLS.has(body.protocol) ? body.protocol : 'smb';
+    const single = await testSingleUniversalProtocol({
+      host: hostInput,
+      port: body.port,
+      protocol: chosenProtocol,
+      shareOrPath: body.shareOrPath,
+      username: nasUsername,
+      password: nasPassword,
+      domainOrWorkgroup: body.domainOrWorkgroup,
+      useTls: body.useTls,
+      ftpsTlsMode: body.ftpsTlsMode,
+      scope: body.scope,
+      allowLocalSelfSignedTls: networkCfg.allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    verification = single;
+    if (!chosenPort) chosenPort = String(single.port);
+  }
+
+  if (verification?.blockedByVpnPolicy) {
+    res.status(403).json({
+      error: verification.message,
+      verification,
+      probe: probeSummary,
+    });
+    return;
+  }
+  if (verification?.smb1Rejected) {
+    res.status(403).json({
+      error: verification.message,
+      verification,
+      probe: probeSummary,
+    });
+    return;
+  }
+
+  const hasCreds = Boolean(nasUsername || nasPassword);
+  const passedAuth =
+    !hasCreds ||
+    chosenProtocol === 'sftp' ||
+    Boolean(verification?.authVerified);
+
+  if (!verification?.protocolVerified || !passedAuth) {
+    res.status(401).json({
+      error:
+        verification?.message ||
+        'NAS-Protokollprüfung oder Anmeldung fehlgeschlagen. Bitte Zugangsdaten, Port und VPN-Verbindung prüfen.',
+      verification,
+      probe: probeSummary,
+    });
+    return;
+  }
+
+  // Konto im EntenCenter-Tresor anlegen oder aktualisieren (niemals Klartextpasswort loggen)
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const existingUsers = Object.values(users);
+  const hasAnyAdmin = existingUsers.some((u) => u.role === 'admin');
+  const safeHostSlug = hostInput
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 18);
+  const accountKey = (nasUsername || `nas_${safeHostSlug || 'default'}`)
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '_');
+
+  let userRecord = users[accountKey];
+  if (!userRecord) {
+    const initialSecret = nasPassword || crypto.randomBytes(20).toString('hex');
+    const { salt, hash } = hashPassword(initialSecret);
+    userRecord = {
+      id: `usr-${crypto.randomUUID().slice(0, 8)}`,
+      username: accountKey,
+      displayName: body.displayName?.trim() || nasUsername || `NAS (${hostInput})`,
+      role: !hasAnyAdmin ? 'admin' : 'family',
+      fskLimit: 18,
+      salt,
+      passwordHash: hash,
+      createdAt: new Date().toISOString(),
+      avatarColor: '#F59E0B',
+    };
+    users[accountKey] = userRecord;
+    writeJsonAtomic('users.json', users);
+  } else if (!hasAnyAdmin) {
+    userRecord.role = 'admin';
+    users[accountKey] = userRecord;
+    writeJsonAtomic('users.json', users);
+  }
+
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const defaults = getDefaultNasConnection();
+  const nextConnRecord: StoredNasConnection = {
+    ...defaults,
+    protocol: chosenProtocol,
+    host: hostInput,
+    port: chosenPort || defaults.port,
+    shareOrPath:
+      (body.shareOrPath ?? '').trim() ||
+      (chosenProtocol === 'fritz_upnp' ? '/MediaServer' : '/'),
+    username: nasUsername,
+    encryptedSecret: nasPassword ? encryptNasSecret(nasPassword) : null,
+    domainOrWorkgroup: body.domainOrWorkgroup,
+    ftpsTlsMode: body.ftpsTlsMode,
+    accessMode: chosenProtocol === 'fritz_upnp' ? 'read_only' : 'read_write',
+    writePermissions: chosenProtocol !== 'fritz_upnp',
+    useTls: verification.useTls,
+    updatedAt: new Date().toISOString(),
+  };
+  connStore.users[accountKey] = nextConnRecord;
+  writeJsonAtomic('nas_connections.json', connStore);
+
+  ensureUserProfileFolder(accountKey, userRecord);
+  appendWal('UNIVERSAL_NAS_LOGIN', accountKey, {
+    protocol: chosenProtocol,
+    host: hostInput,
+    port: chosenPort,
+    role: verification.role,
+    vendor: probeSummary?.detectedVendor ?? 'standard_nas',
+  });
+
+  res.json({
+    ok: true,
+    token: signSessionToken(accountKey),
+    user: serializeUser(userRecord),
+    nasConnection: toPublicNasConnection(nextConnRecord),
+    verification,
+    probe: probeSummary,
+    warning:
+      chosenProtocol === 'fritz_upnp'
+        ? 'UPnP/DLNA dient ausschließlich der Medienwiedergabe — für direkten Dateizugriff SMB 2/3 oder WebDAV nutzen.'
+        : verification.warning ?? null,
+  });
 });
 
 // Tokenlose Anmeldung über Fritzbox UPnP/DLNA-Discovery im selben Subnetz
@@ -12312,31 +12671,17 @@ app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, 
     }
   }
 
-  const isLan = isLocalOrLanAddress(hostname, resolvedIp);
-  const scopeLabel = isLan ? 'Lokales Netzwerk (LAN)' : 'Internet-Fernzugriff (Extern)';
+  const isLan = isLocalLanTargetStrict(hostname, resolvedIp) || isLocalOrLanAddress(hostname, resolvedIp);
+  const scopeHint = (req.body as { scope?: string })?.scope;
+  const effectiveScope: 'lan' | 'vpn' | 'internet' =
+    scopeHint === 'vpn' ? 'vpn' : isLan ? 'lan' : 'internet';
+  const scopeLabel =
+    effectiveScope === 'vpn'
+      ? 'VPN-Tunnel (Extern)'
+      : isLan
+        ? 'Lokales Netzwerk (LAN)'
+        : 'Internet-Fernzugriff (Extern)';
 
-  const tcp = await probeTcpConnection(resolvedIp, numericPort, 4000);
-  const fritzHttpFallbackTcp =
-    !tcp.ok && isFritzUpnp && isLan && (numericPort === 443 || numericPort === 49443)
-      ? await probeTcpConnection(resolvedIp, numericPort === 443 ? 80 : 49000, 2500)
-      : null;
-
-  if (!tcp.ok && !fritzHttpFallbackTcp?.ok) {
-    const hint = isLan
-      ? `Prüfe Firewall und ob der ${protocol.toUpperCase()}-Dienst auf Port ${numericPort} läuft.`
-      : `Prüfe Router-Portweiterleitung (Port ${numericPort}), DynDNS/IPv4-Freigabe oder Firewall des externen NAS.`;
-    res.status(502).json({
-      ok: false,
-      latencyMs: tcp.latencyMs,
-      scope: isLan ? 'lan' : 'internet',
-      resolvedIp,
-      error: `NAS unter ${hostname}:${numericPort} (${resolvedIp}) nicht erreichbar (${tcp.errorMessage || tcp.errorCode || 'Fehler'}). ${hint}`,
-    });
-    return;
-  }
-
-  let httpNote = '';
-  let tlsBypassedForLocalSelfSigned = false;
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
     lastScanTimestamp: null,
@@ -12345,120 +12690,102 @@ app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, 
   const activeCert = readCurrentSecurityCertificate(settings);
   const allowLocalSelfSignedTls = isLan && adminNetworkConfig.allowLocalSelfSignedTls;
 
-  if (protocol === 'webdav' || protocol === 'api_token' || protocol === 'fritz_upnp') {
-    const scheme =
-      protocol === 'fritz_upnp'
-        ? parsedEndpoint.explicitScheme ?? (numericPort === 49443 || numericPort === 443 || effectiveUseTls ? 'https' : 'http')
-        : parsedEndpoint.explicitScheme ?? (effectiveUseTls ? 'https' : 'http');
-    const probePath =
-      protocol === 'fritz_upnp'
-        ? numericPort === 49443
-          ? '/tr64desc.xml'
-          : numericPort === 80 || numericPort === 443
-            ? '/login_sid.lua'
-            : '/MediaServerDevDesc.xml'
-        : parsedEndpoint.path || '/';
-    const probeUrl = `${scheme}://${hostname}:${numericPort}${probePath.startsWith('/') ? probePath : `/${probePath}`}`;
-    try {
-      const httpRes = await requestWithLocalTlsPolicy(probeUrl, {
-        method: protocol === 'fritz_upnp' ? 'GET' : 'HEAD',
-        timeoutMs: 4000,
-        allowLocalSelfSignedTls,
-        customCaPem: activeCert?.pem ?? null,
-      });
-      tlsBypassedForLocalSelfSigned = httpRes.tlsBypassedForLocalSelfSigned;
-      httpNote = ` · ${scheme.toUpperCase()} Status ${httpRes.status}${
-        httpRes.tlsBypassedForLocalSelfSigned
-          ? ' (lokales selbstsigniertes Zertifikat akzeptiert)'
-          : ''
-      }`;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      const causeCode = (err as { cause?: { code?: string } })?.cause?.code ?? '';
-      if (
-        causeCode.includes('CERT') ||
-        causeCode.includes('SSL') ||
-        msg.toLowerCase().includes('certificate') ||
-        msg.toLowerCase().includes('self-signed')
-      ) {
-        httpNote = isLan
-          ? ' · TLS-Zertifikatswarnung erkannt (aktiviere „Selbstsignierte LAN-Zertifikate akzeptieren“)'
-          : ' · TLS-Zertifikat auf externem Host nicht vertrauenswürdig';
-      } else {
-        httpNote = ` · TCP-Port ${numericPort} offen`;
-      }
-    }
+  // Sicherheitsrichtlinie: SMB niemals ungeschützt über öffentliches Internet ohne VPN!
+  if (protocol === 'smb' && !isLan && effectiveScope !== 'vpn') {
+    res.status(403).json({
+      ok: false,
+      blockedByVpnPolicy: true,
+      scope: 'internet',
+      resolvedIp,
+      error:
+        'SMB über das öffentliche Internet ist aus Sicherheitsgründen blockiert. Verbinde dich per VPN (WireGuard/IPsec) oder wechsle auf WebDAV (HTTPS) / SFTP.',
+    });
+    return;
   }
 
-  let fritzDeviceLabel = '';
-  let fritzAuthNote = '';
-  let fritzRequiresCredentials = false;
-  let fritzHttpsFallbackToHttp = false;
-  if (isFritzUpnp) {
-    const fritzProbe = await FritzBoxSessionClient.probeLoginSid(
+  // Echte Protokoll- und Authentifizierungs-Verifizierung (nicht nur TCP-Port-Check!)
+  const realVerification = await testSingleUniversalProtocol({
+    protocol,
+    host: hostname,
+    port: numericPort,
+    shareOrPath: parsedEndpoint.path || saved?.shareOrPath || '/',
+    username: nasUser,
+    password: plainPassword,
+    domainOrWorkgroup: saved?.domainOrWorkgroup,
+    useTls: effectiveUseTls,
+    ftpsTlsMode: effectiveFtpsMode,
+    scope: effectiveScope,
+    allowLocalSelfSignedTls,
+    customCaPem: activeCert?.pem ?? null,
+    timeoutMs: 4200,
+  });
+
+  if (realVerification.smb1Rejected) {
+    res.status(400).json({
+      ok: false,
+      smb1Rejected: true,
+      resolvedIp,
+      verification: realVerification,
+      error: realVerification.message,
+    });
+    return;
+  }
+
+  if (!realVerification.tcpOpen && !realVerification.protocolVerified) {
+    const hint = isLan
+      ? `Prüfe Firewall und ob der ${protocol.toUpperCase()}-Dienst auf Port ${numericPort} läuft.`
+      : `Prüfe Router-Portweiterleitung (Port ${numericPort}), VPN-Tunnel oder Firewall.`;
+    res.status(502).json({
+      ok: false,
+      latencyMs: realVerification.latencyMs,
+      scope: effectiveScope,
+      resolvedIp,
+      verification: realVerification,
+      error: `${realVerification.message} ${hint}`,
+    });
+    return;
+  }
+
+  if (!realVerification.protocolVerified) {
+    res.status(502).json({
+      ok: false,
+      latencyMs: realVerification.latencyMs,
+      scope: effectiveScope,
+      resolvedIp,
+      verification: realVerification,
+      error: realVerification.message,
+    });
+    return;
+  }
+
+  if (realVerification.authAttempted && !realVerification.authVerified) {
+    res.status(401).json({
+      ok: false,
+      latencyMs: realVerification.latencyMs,
+      scope: effectiveScope,
+      resolvedIp,
+      requiresFritzCredentials: isFritzUpnp,
+      fritzTracks: realVerification.fritzTracks ?? null,
+      verification: realVerification,
+      error: realVerification.message,
+    });
+    return;
+  }
+
+  let fritzTracks = realVerification.fritzTracks ?? null;
+  if (isFritzUpnp && !fritzTracks) {
+    fritzTracks = await evaluateFritzSeparatedTracks({
       hostname,
+      resolvedIp,
+      isLan,
+      scope: effectiveScope,
+      username: nasUser,
+      password: plainPassword,
+      shareOrPath: parsedEndpoint.path || saved?.shareOrPath,
+      useTls: effectiveUseTls,
       allowLocalSelfSignedTls,
-      activeCert?.pem ?? null,
-      1200
-    ).catch(() => null);
-    if (fritzProbe?.detected) {
-      fritzRequiresCredentials = fritzProbe.requiresAuth;
-      if (!fritzProbe.httpsAvailable && fritzProbe.httpAvailable && (effectiveUseTls || numericPort === 443)) {
-        fritzHttpsFallbackToHttp = true;
-      }
-      if (plainPassword.length > 0) {
-        const fritzClient = new FritzBoxSessionClient({
-          host: hostname,
-          port: numericPort === 49000 || numericPort === 49443 ? (effectiveUseTls ? 443 : 80) : numericPort,
-          useTls: parsedEndpoint.explicitScheme === 'https' || effectiveUseTls || numericPort === 443 || numericPort === 49443,
-          username: nasUser,
-          password: plainPassword,
-          allowLocalSelfSignedTls,
-          customCaPem: activeCert?.pem ?? null,
-        });
-        const authRes = await fritzClient.getValidSession(true).catch(() => null);
-        if (!authRes?.ok) {
-          res.status(401).json({
-            ok: false,
-            requiresFritzCredentials: true,
-            httpsFallbackToHttp: Boolean(authRes?.httpsFallbackToHttp),
-            error:
-              authRes?.error ||
-              'FRITZ!Box Challenge-Response Anmeldung fehlgeschlagen. Bitte FRITZ!Box-Benutzername und Kennwort prüfen.',
-          });
-          return;
-        }
-        fritzHttpsFallbackToHttp = Boolean(authRes.httpsFallbackToHttp);
-        fritzAuthNote = fritzHttpsFallbackToHttp
-          ? ' · FRITZ!Box Login OK (automatischer HTTP-Fallback im LAN)'
-          : ' · FRITZ!Box Challenge-Response Session OK';
-        const tr064 = await fritzClient.fetchTr064DeviceInfo().catch(() => null);
-        if (tr064?.friendlyName) {
-          fritzDeviceLabel = ` · ${tr064.friendlyName}`;
-        }
-      } else if (fritzProbe.requiresAuth) {
-        res.status(401).json({
-          ok: false,
-          requiresFritzCredentials: true,
-          httpsFallbackToHttp: fritzHttpsFallbackToHttp,
-          error:
-            'Diese FRITZ!Box / FRITZ!NAS verlangt vor dem Zugriff eine Anmeldung. Bitte gib dein FRITZ!Box-Kennwort (und ggf. Benutzernamen) ein.',
-        });
-        return;
-      }
-    } else {
-      const fritzClient = new FritzBoxSessionClient({
-        host: hostname,
-        port: numericPort,
-        useTls: parsedEndpoint.explicitScheme === 'https' || numericPort === 49443,
-        allowLocalSelfSignedTls,
-        customCaPem: activeCert?.pem ?? null,
-      });
-      const tr064 = await fritzClient.fetchTr064DeviceInfo().catch(() => null);
-      if (tr064?.friendlyName) {
-        fritzDeviceLabel = ` · ${tr064.friendlyName}`;
-      }
-    }
+      customCaPem: activeCert?.pem ?? null,
+    }).catch(() => null);
   }
 
   const profileFolder = ensureUserProfileFolder(username);
@@ -12466,20 +12793,19 @@ app.post('/api/nas/connection/test', requireNasAuth, async (req: AuthedRequest, 
   const totalLatencyMs = Math.max(1, Date.now() - startedAt);
   res.json({
     ok: true,
-    latencyMs: totalLatencyMs,
-    scope: isLan ? 'lan' : 'internet',
+    latencyMs: realVerification.latencyMs ?? totalLatencyMs,
+    scope: effectiveScope,
     resolvedIp,
     writable: nasWritable,
-    writePermissions: isFritzUpnp ? true : hasNasWriteAccess(username),
-    tlsBypassedForLocalSelfSigned,
-    httpsFallbackToHttp: fritzHttpsFallbackToHttp,
-    requiresFritzCredentials: fritzRequiresCredentials,
+    writePermissions: isFritzUpnp ? Boolean(fritzTracks?.smbAccess.authVerified) : hasNasWriteAccess(username),
+    smbDialect: realVerification.smbDialect ?? null,
+    shareVerified: realVerification.shareVerified ?? false,
+    fritzTracks,
+    verification: realVerification,
     profileFolder,
     message: isFritzUpnp
-      ? `FRITZ!Box / FRITZ!NAS (${hostname}:${numericPort}${fritzDeviceLabel}) über ${scopeLabel} erreichbar${httpNote}${fritzAuthNote} · Lese- & Schreibrechte auf dem NAS aktiv${
-          profileFolder?.nasMountPath ? ` (${profileFolder.nasMountPath})` : ''
-        }.`
-      : `${protocol.toUpperCase()} unter ${hostname}:${numericPort} (${resolvedIp}) über ${scopeLabel} erreichbar & Zugangsdaten im NAS-Vault validiert${httpNote}.`,
+      ? `${realVerification.message} (Hinweis: UPnP/DLNA nur für Medien · direkter Dateizugriff läuft getrennt über SMB 2/3 :445).`
+      : `${realVerification.message} (${scopeLabel})`,
   });
 });
 
@@ -13036,8 +13362,8 @@ app.post('/api/nas/storage/browse-tree', async (req: Request, res: Response) => 
       writable: true,
       warning:
         probe?.requiresAuth && password.length === 0
-          ? 'FRITZ!Box verlangt Zugangsdaten zum Live-Durchsuchen. Du kannst diese oben direkt eingeben oder schon einen Zielpfad aus der NAS-Struktur auswählen.'
-          : 'Live-Verzeichnisliste nicht aktiv — bearbeitbare FRITZ!NAS-Ordnerstruktur bereit (Verbindung bleibt aktiv).',
+          ? 'FRITZ!Box verlangt Zugangsdaten zum Live-Durchsuchen. Ohne gültige SID/SMB-Rechte werden nur bearbeitbare Standard-Pfad-Vorlagen angezeigt.'
+          : 'Live-Verzeichnisliste über FRITZ!NAS API nicht verfügbar — bearbeitbare Ordner-Vorlage wird angezeigt (kein aktiver SMB-Dateizugriff).',
     };
     res.json(resultPayload);
     return;
@@ -13081,10 +13407,10 @@ app.post('/api/nas/storage/browse-tree', async (req: Request, res: Response) => 
       recommendedBackendPath,
       source: 'nas_template',
       requiresAuth: Boolean(davRes.warning?.includes('Passwort')),
-      writable: true,
+      writable: false,
       warning:
         davRes.warning ||
-        'WebDAV-Ordnerstruktur wird angezeigt. Wähle oder erstelle deinen gewünschten Backend-Pfad (kein Verbindungsabbruch).',
+        'WebDAV-Verzeichnis konnte nicht live gelesen werden — Standard-Pfad-Vorlage wird als Zielauswahl angezeigt.',
     };
     res.json(resultPayload);
     return;
@@ -13099,9 +13425,9 @@ app.post('/api/nas/storage/browse-tree', async (req: Request, res: Response) => 
     entries: buildTemplateNasEntries(protocol, currentPath, host),
     recommendedBackendPath,
     source: 'nas_template',
-    writable: true,
+    writable: false,
     warning:
-      `Direkter ${protocol.toUpperCase()}-Dateibaum wird als editierbare NAS-Freigabestruktur bereitgestellt. Die Verbindung bleibt aktiv.`,
+      `Live-Dateibaum für ${protocol.toUpperCase()} benötigt eine aktive SMB/SFTP/WebDAV-Anmeldung. Angezeigt werden editierbare Standard-Freigabepfade.`,
   };
   res.json(resultPayload);
 });
@@ -13745,25 +14071,6 @@ app.post('/api/nas/connection/profiles/:id/test', requireNasAuth, async (req: Au
     }
   }
 
-  const tcp = await probeTcpConnection(resolvedIp, numericPort, 4000);
-  if (!tcp.ok) {
-    const msg = `Port ${numericPort} auf ${hostname} (${resolvedIp}) nicht erreichbar (${tcp.errorMessage || tcp.errorCode || 'Fehler'}).`;
-    profile.lastTestedAt = new Date().toISOString();
-    profile.lastTestOk = false;
-    profile.lastTestMessage = msg;
-    profile.lastLatencyMs = tcp.latencyMs;
-    writeJsonAtomic('nas_profiles.json', store);
-    res.status(502).json({
-      ok: false,
-      resolvedIp,
-      latencyMs: tcp.latencyMs,
-      scope: profile.scope,
-      error: msg,
-      profile: toPublicNasProfile(profile),
-    });
-    return;
-  }
-
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
     lastScanTimestamp: null,
@@ -13771,72 +14078,65 @@ app.post('/api/nas/connection/profiles/:id/test', requireNasAuth, async (req: Au
   const networkCfg = normalizeAdminNetworkConfig(settings.networkConfig);
   const activeCert = readCurrentSecurityCertificate(settings);
   const isLanTarget =
-    isLocalOrLanAddress(hostname, resolvedIp) || isLocalLanHostnameOrIp(hostname);
+    isLocalLanTargetStrict(hostname, resolvedIp) ||
+    isLocalOrLanAddress(hostname, resolvedIp) ||
+    isLocalLanHostnameOrIp(hostname);
   const allowLocalSelfSigned =
     isLanTarget && networkCfg.allowLocalSelfSignedTls && profile.allowSelfSignedLocalTls;
+  const effectiveScope: 'lan' | 'vpn' | 'internet' =
+    profile.scope === 'vpn' ? 'vpn' : isLanTarget ? 'lan' : 'internet';
+  const storedPassword = decryptNasSecret(profile.encryptedSecret ?? null) || '';
 
-  let tlsBypassed = false;
-  let httpInfo = '';
+  const realRes = await testSingleUniversalProtocol({
+    protocol: profile.protocol,
+    host: hostname,
+    port: numericPort,
+    shareOrPath: profile.shareOrPath,
+    username: profile.username,
+    password: storedPassword,
+    domainOrWorkgroup: profile.domainOrWorkgroup,
+    useTls: profile.useTls,
+    ftpsTlsMode: profile.ftpsTlsMode,
+    scope: effectiveScope,
+    allowLocalSelfSignedTls: allowLocalSelfSigned,
+    customCaPem: activeCert?.pem ?? null,
+    timeoutMs: 4200,
+  });
 
-  if (
-    profile.protocol === 'webdav' ||
-    profile.protocol === 'api_token' ||
-    profile.protocol === 'fritz_upnp'
-  ) {
-    const scheme = profile.useTls || numericPort === 49443 ? 'https' : 'http';
-    const checkPath =
-      profile.protocol === 'fritz_upnp'
-        ? numericPort === 49443
-          ? '/tr64desc.xml'
-          : '/MediaServerDevDesc.xml'
-        : profile.shareOrPath || '/';
-    const checkUrl = `${scheme}://${hostname}:${numericPort}${checkPath.startsWith('/') ? checkPath : `/${checkPath}`}`;
-    try {
-      const httpRes = await requestWithLocalTlsPolicy(checkUrl, {
-        method: profile.protocol === 'fritz_upnp' ? 'GET' : 'HEAD',
-        timeoutMs: 4000,
-        allowLocalSelfSignedTls: allowLocalSelfSigned,
-        customCaPem: activeCert?.pem ?? null,
-      });
-      tlsBypassed = httpRes.tlsBypassedForLocalSelfSigned;
-      httpInfo = ` · ${scheme.toUpperCase()} ${httpRes.status}${
-        tlsBypassed ? ' (lokales selbstsigniertes Zertifikat akzeptiert)' : ''
-      }`;
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : '';
-      if (
-        errMsg.toLowerCase().includes('certificate') ||
-        errMsg.toLowerCase().includes('self-signed')
-      ) {
-        const msg = isLanTarget
-          ? `TLS-Zertifikat auf ${hostname}:${numericPort} abgelehnt — aktiviere die lokale Zertifikatsausnahme.`
-          : `TLS-Zertifikatsprüfung für externen Endpunkt ${hostname}:${numericPort} fehlgeschlagen (${errMsg}).`;
-        profile.lastTestedAt = new Date().toISOString();
-        profile.lastTestOk = false;
-        profile.lastTestMessage = msg;
-        profile.lastLatencyMs = Math.max(1, Date.now() - startedAt);
-        writeJsonAtomic('nas_profiles.json', store);
-        res.status(502).json({ ok: false, error: msg, profile: toPublicNasProfile(profile) });
-        return;
-      }
-      httpInfo = ` · TCP-Port ${numericPort} offen`;
-    }
-  }
+  const testPassed = Boolean(
+    realRes.protocolVerified &&
+      !realRes.smb1Rejected &&
+      !realRes.blockedByVpnPolicy &&
+      (!realRes.authAttempted || realRes.authVerified)
+  );
+  const totalLatencyMs = realRes.latencyMs ?? Math.max(1, Date.now() - startedAt);
+  const message = `${profile.name}: ${realRes.message}`;
 
-  const totalLatencyMs = Math.max(1, Date.now() - startedAt);
-  const message = `${profile.name}: ${profile.protocol.toUpperCase()} unter ${hostname}:${numericPort} (${resolvedIp}) erreichbar (${totalLatencyMs} ms${httpInfo}).`;
   profile.lastTestedAt = new Date().toISOString();
-  profile.lastTestOk = true;
+  profile.lastTestOk = testPassed;
   profile.lastTestMessage = message;
-  profile.lastLatencyMs = totalLatencyMs;
+  profile.lastLatencyMs = testPassed ? totalLatencyMs : null;
   writeJsonAtomic('nas_profiles.json', store);
+
+  if (!testPassed) {
+    res.status(realRes.blockedByVpnPolicy ? 403 : realRes.authAttempted ? 401 : 502).json({
+      ok: false,
+      latencyMs: realRes.latencyMs,
+      resolvedIp,
+      scope: profile.scope,
+      verification: realRes,
+      error: message,
+      profile: toPublicNasProfile(profile),
+    });
+    return;
+  }
 
   res.json({
     ok: true,
     latencyMs: totalLatencyMs,
     resolvedIp,
     scope: profile.scope,
-    tlsBypassedForLocalSelfSigned: tlsBypassed,
+    verification: realRes,
     message,
     profile: toPublicNasProfile(profile),
   });

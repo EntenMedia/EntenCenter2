@@ -703,7 +703,7 @@ export interface NasConnectionConfig {
   nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
   sftpAuthMode?: 'password' | 'ssh_key';
   ftpsTlsMode?: 'explicit' | 'implicit';
-  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
+  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'Western Digital' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
   useTls?: boolean;
   backendPath?: string;
   backendProvisioned?: boolean;
@@ -739,7 +739,7 @@ export interface NasRegistrationConnectionPayload {
   nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
   sftpAuthMode?: 'password' | 'ssh_key';
   ftpsTlsMode?: 'explicit' | 'implicit';
-  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
+  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'Western Digital' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
   useTls?: boolean;
   backendPath?: string;
   backendProvisioned?: boolean;
@@ -891,7 +891,7 @@ export interface NasConnectionProfile {
   nfsAuthMode?: 'AUTH_SYS' | 'Kerberos (krb5p)';
   sftpAuthMode?: 'password' | 'ssh_key';
   ftpsTlsMode?: 'explicit' | 'implicit';
-  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
+  apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'Western Digital' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
   priority: number;
   isActive: boolean;
   lastTestedAt?: string | null;
@@ -1017,6 +1017,7 @@ export interface DiscoveredNasDevice {
     | 'EntenCenter'
     | 'Synology'
     | 'QNAP'
+    | 'Western Digital'
     | 'TrueNAS'
     | 'Unraid'
     | 'OpenMediaVault'
@@ -1384,3 +1385,132 @@ export interface AlternativePortScanResult {
   measuredAt: string;
   durationMs: number;
 }
+
+export type NasVendorId =
+  | 'avm_fritzbox'
+  | 'synology'
+  | 'qnap'
+  | 'western_digital'
+  | 'truenas'
+  | 'unraid'
+  | 'openmediavault'
+  | 'standard_nas'
+  | 'entencenter';
+
+export type NasTransportRole =
+  | 'file_access'
+  | 'vendor_api'
+  | 'media_only'
+  | 'router_control';
+
+export type NasConnectionScope = 'lan' | 'vpn' | 'internet';
+
+export interface NasProtocolVerificationResult {
+  protocol: NasProtocolId;
+  port: number;
+  priority: number;
+  label: string;
+  role: NasTransportRole;
+  useTls: boolean;
+  tcpOpen: boolean;
+  protocolVerified: boolean;
+  authVerified: boolean;
+  authAttempted: boolean;
+  shareVerified?: boolean;
+  smbDialect?: string | null;
+  smb1Rejected?: boolean;
+  blockedByVpnPolicy?: boolean;
+  endpointMismatch?: boolean;
+  httpStatus?: number | null;
+  serverBanner?: string | null;
+  latencyMs: number | null;
+  errorCode?: string | null;
+  message: string;
+  warning?: string | null;
+}
+
+export interface FritzTrackStatus {
+  detected: boolean;
+  friendlyName?: string | null;
+  modelName?: string | null;
+  webuiSid: {
+    reachable: boolean;
+    authenticated: boolean;
+    scheme: 'http' | 'https';
+    port: number;
+    challengeVersion?: 'md5_v1' | 'pbkdf2_v2' | null;
+    rights?: string[];
+    httpsError?: string | null;
+    error?: string | null;
+  };
+  smbAccess: {
+    reachable: boolean;
+    protocolVerified: boolean;
+    authVerified: boolean;
+    shareVerified: boolean;
+    dialect?: string | null;
+    smb1Rejected?: boolean;
+    shareName?: string | null;
+    error?: string | null;
+    permissionHint?: string | null;
+  };
+  tr064: {
+    reachable: boolean;
+    port: number;
+    useTls: boolean;
+    friendlyName?: string | null;
+    error?: string | null;
+  };
+  upnpMediaOnly: {
+    reachable: boolean;
+    port: number;
+    mediaOnlyNote: string;
+  };
+  mismatchWarning?: string | null;
+}
+
+export interface UniversalNasProbeResponse {
+  ok: boolean;
+  host: string;
+  resolvedIp: string | null;
+  isLan: boolean;
+  scope: NasConnectionScope;
+  vpnRequiredForSmb: boolean;
+  detectedVendor: NasVendorId;
+  vendorLabel: string;
+  entenCenterDetected: boolean;
+  recommendedProtocol: NasProtocolId | null;
+  recommendedPort: number | null;
+  resultsByPriority: NasProtocolVerificationResult[];
+  fritzTracks?: FritzTrackStatus | null;
+  availableShares?: string[];
+  userFriendlySummary: string;
+  errors: string[];
+  measuredAt: string;
+  durationMs: number;
+  executedOn: 'server' | 'android_native' | 'browser_fallback';
+}
+
+export interface UniversalNasCredentialEntry {
+  id: string;
+  name: string;
+  vendor: NasVendorId;
+  scope: NasConnectionScope;
+  protocol: NasProtocolId;
+  host: string;
+  port: string;
+  shareOrPath: string;
+  username: string;
+  useTls: boolean;
+  hasSecret: boolean;
+  isActive: boolean;
+  autoReconnect: boolean;
+  capabilityTags: NasTransportRole[];
+  lastVerifiedAt: string | null;
+  lastStatus: 'online' | 'auth_failed' | 'smb_blocked' | 'vpn_required' | 'offline' | 'unknown';
+  lastLatencyMs: number | null;
+  lastMessage?: string | null;
+  fritzTracks?: FritzTrackStatus | null;
+  updatedAt: string;
+}
+

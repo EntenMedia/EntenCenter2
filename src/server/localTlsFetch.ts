@@ -3,7 +3,7 @@ import https from 'node:https';
 import tls from 'node:tls';
 
 export interface LocalTlsRequestOptions {
-  method?: 'GET' | 'POST' | 'HEAD' | 'PUT' | 'PROPFIND' | 'MKCOL' | 'DELETE';
+  method?: 'GET' | 'POST' | 'HEAD' | 'OPTIONS' | 'PUT' | 'PROPFIND' | 'MKCOL' | 'DELETE';
   headers?: Record<string, string>;
   body?: string;
   timeoutMs?: number;

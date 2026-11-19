@@ -857,7 +857,7 @@ object FritzBoxSessionHelper {
                                 if (entries.length() > 0) source = "fritz_nas_api"
                             }
                         } catch (_: Exception) {
-                            warning = "FRITZ!NAS Live-Dateiliste nicht aktiv — Standard-Ordnerstruktur bereit (Verbindung bleibt aktiv)."
+                            warning = "FRITZ!NAS Live-Dateiliste nicht aktiv — Standard-Ordnervorlage wird angezeigt (kein aktiver SMB-Dateizugriff)."
                         }
                     }
                 } else {
@@ -882,7 +882,7 @@ object FritzBoxSessionHelper {
                             .put("name", name)
                             .put("path", p)
                             .put("type", "directory")
-                            .put("writable", true)
+                            .put("writable", source == "fritz_nas_api")
                             .put("recommended", name == "FRITZ" || name == "EntenCenter-Backend")
                     )
                 }
@@ -904,7 +904,7 @@ object FritzBoxSessionHelper {
                 .put("source", source)
                 .put("requiresAuth", requiresAuth)
                 .put("httpsFallbackToHttp", httpsFallbackToHttp)
-                .put("writable", true)
+                .put("writable", source == "fritz_nas_api")
                 .put("warning", warning ?: JSONObject.NULL)
                 .toString()
         } catch (e: Exception) {
@@ -914,7 +914,8 @@ object FritzBoxSessionHelper {
                 .put("entries", JSONArray())
                 .put("recommendedBackendPath", "/FRITZ/EntenCenter-Backend")
                 .put("source", "nas_template")
-                .put("warning", e.message ?: "Standard-NAS-Struktur aktiv (Verbindung bleibt erhalten)")
+                .put("writable", false)
+                .put("warning", e.message ?: "Standard-NAS-Vorlage aktiv (Live-Dateizugriff noch nicht bestätigt)")
                 .toString()
         }
     }

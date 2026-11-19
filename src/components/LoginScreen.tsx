@@ -29,6 +29,7 @@ import {
   NasBackendProvisionDialog,
   type NasBackendProvisionTarget,
 } from './NasBackendProvisionDialog';
+import { UniversalNasManagerPanel } from './UniversalNasManagerPanel';
 import {
   clearLocalOnboardingBuffer,
   createLocalOnboardingBuffer,
@@ -1248,14 +1249,36 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       }
       targetNas = resolved;
       const loginEndpoint = targetNas ? `${targetNas}/api/nas/login` : '/api/nas/login';
-      const res = await fetch(loginEndpoint, {
+      const res = await nasFetch(loginEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: username.trim(), password }),
       });
-      const data = await res.json();
+      const rawText = await res.text().catch(() => '');
+      let data: { error?: string; token?: string; user?: NasUser } | null = null;
+      try {
+        data = rawText ? (JSON.parse(rawText) as { error?: string; token?: string; user?: NasUser }) : null;
+      } catch {
+        data = null;
+      }
       if (!res.ok) {
-        setError(data.error || 'Anmeldung am NAS fehlgeschlagen.');
+        if (res.status === 400) {
+          setError(
+            data?.error ||
+              'HTTP 400: Der Endpunkt lehnt die Anfrage ab (kein kompatibles EntenCenter-Login-API). Nutze oben die universelle NAS-Anmeldung (SMB / WebDAV / SFTP / FRITZ!Box).'
+          );
+        } else if (res.status === 404) {
+          setError(
+            data?.error ||
+              'HTTP 404: EntenCenter-Backend-Endpunkt (/api/nas/login) auf diesem Ziel nicht vorhanden. Port 3000 ist keine Pflicht — nutze oben die universelle NAS-Anmeldung.'
+          );
+        } else {
+          setError(data?.error || `Anmeldung am NAS fehlgeschlagen (HTTP ${res.status}).`);
+        }
+        return;
+      }
+      if (!data?.token || !data?.user) {
+        setError('Unerwartete Server-Antwort beim Login. Bitte nutze die universelle NAS-Anmeldung.');
         return;
       }
       setNasStatus('online');
@@ -2089,6 +2112,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               </div>
             )}
           </div>
+
+          <UniversalNasManagerPanel
+            initialHost={homeNasInput}
+            onAuthenticated={onAuthenticated}
+            onAdoptConnectionToForm={(conn) => {
+              setHomeNasInput(conn.host);
+              setUseCustomHomeNas(true);
+              setConnectionScope(conn.scope === 'internet' ? 'internet' : 'lan');
+              setNasConn((prev) => ({
+                ...prev,
+                protocol: conn.protocol,
+                host: conn.host,
+                port: conn.port,
+                shareOrPath: conn.shareOrPath,
+                username: conn.username,
+                secret: conn.password,
+                useTls: conn.useTls,
+              }));
+              setShowOptionalNasSetup(true);
+              if (conn.fritzTracks || conn.host.toLowerCase().includes('fritz')) {
+                setFritzUpnpHost(conn.host);
+                if (conn.username) setFritzUsername(conn.username);
+                if (conn.password) setFritzPassword(conn.password);
+              }
+              setNasStatus('online');
+              setError(null);
+            }}
+          />
 
           <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0E14] border border-slate-800 w-fit">
             <button

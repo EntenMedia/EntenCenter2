@@ -1,0 +1,2405 @@
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import tls from 'node:tls';
+import { FritzBoxSessionClient } from './fritzBoxSessionClient.ts';
+import { requestWithLocalTlsPolicy } from './localTlsFetch.ts';
+import type {
+  FritzTrackStatus,
+  NasConnectionScope,
+  NasProtocolId,
+  NasProtocolVerificationResult,
+  NasVendorId,
+  UniversalNasProbeResponse,
+} from '../types/marcente.ts';
+
+export interface UniversalProbeOptions {
+  host: string;
+  port?: number | string;
+  protocol?: NasProtocolId;
+  shareOrPath?: string;
+  username?: string;
+  password?: string;
+  domainOrWorkgroup?: string;
+  useTls?: boolean;
+  ftpsTlsMode?: 'explicit' | 'implicit';
+  scope?: NasConnectionScope;
+  allowLocalSelfSignedTls?: boolean;
+  customCaPem?: string | null;
+  timeoutMs?: number;
+}
+
+const VENDOR_LABELS: Record<NasVendorId, string> = {
+  avm_fritzbox: 'AVM FRITZ!Box / FRITZ!NAS',
+  synology: 'Synology DSM',
+  qnap: 'QNAP QTS / QuTS hero',
+  western_digital: 'Western Digital My Cloud',
+  truenas: 'TrueNAS / FreeNAS',
+  unraid: 'Unraid',
+  openmediavault: 'OpenMediaVault',
+  standard_nas: 'Standard-NAS (SMB / WebDAV / SFTP)',
+  entencenter: 'EntenCenter NAS-Backend',
+};
+
+export function getVendorLabel(vendor: NasVendorId): string {
+  return VENDOR_LABELS[vendor] ?? VENDOR_LABELS.standard_nas;
+}
+
+export function cleanHostInput(rawHost: string): {
+  hostname: string;
+  port: number | null;
+  explicitScheme: 'http' | 'https' | null;
+  path: string;
+} {
+  const trimmed = rawHost.trim();
+  if (!trimmed) {
+    return { hostname: '', port: null, explicitScheme: null, path: '' };
+  }
+  let explicitScheme: 'http' | 'https' | null = null;
+  if (/^https:\/\//i.test(trimmed)) explicitScheme = 'https';
+  else if (/^http:\/\//i.test(trimmed)) explicitScheme = 'http';
+
+  const forUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  try {
+    const parsed = new URL(forUrl);
+    const p = parsed.port ? Number(parsed.port) : null;
+    return {
+      hostname: parsed.hostname.replace(/^\[|\]$/g, '').trim(),
+      port: p && Number.isInteger(p) && p > 0 && p <= 65535 ? p : null,
+      explicitScheme,
+      path: parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '',
+    };
+  } catch {
+    const noScheme = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split('/')[0];
+    const colonIdx = noScheme.lastIndexOf(':');
+    if (colonIdx > 0 && /^\d{1,5}$/.test(noScheme.slice(colonIdx + 1))) {
+      const p = Number(noScheme.slice(colonIdx + 1));
+      return {
+        hostname: noScheme.slice(0, colonIdx),
+        port: p > 0 && p <= 65535 ? p : null,
+        explicitScheme,
+        path: '',
+      };
+    }
+    return { hostname: noScheme, port: null, explicitScheme, path: '' };
+  }
+}
+
+export function isStrictPrivateOrLanIp(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!clean) return false;
+  if (clean === '127.0.0.1' || clean === '::1') return true;
+  if (/^127\./.test(clean)) return true;
+  if (clean.startsWith('10.') || clean.startsWith('192.168.') || clean.startsWith('169.254.')) {
+    return true;
+  }
+  if (clean.startsWith('172.')) {
+    const parts = clean.split('.');
+    const second = Number(parts[1]);
+    if (parts.length === 4 && Number.isInteger(second) && second >= 16 && second <= 31) {
+      return true;
+    }
+  }
+  // CGNAT 100.64.0.0/10 is commonly used by Tailscale/WireGuard VPNs, but not strictly LAN unless scope=vpn
+  return clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80:');
+}
+
+export function isLocalLanTargetStrict(hostname: string, resolvedIp: string | null): boolean {
+  const lower = hostname.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.box') ||
+    lower.endsWith('.fritz.nas') ||
+    lower.endsWith('.lan') ||
+    lower.endsWith('.home')
+  ) {
+    return true;
+  }
+  if (net.isIP(lower) !== 0) {
+    return isStrictPrivateOrLanIp(lower);
+  }
+  if (resolvedIp && net.isIP(resolvedIp) !== 0) {
+    return isStrictPrivateOrLanIp(resolvedIp);
+  }
+  return false;
+}
+
+export async function resolveHostIp(hostname: string): Promise<{
+  ok: boolean;
+  ip: string | null;
+  error?: string;
+}> {
+  const clean = hostname.trim().replace(/^\[|\]$/g, '');
+  if (!clean) return { ok: false, ip: null, error: 'Hostname fehlt.' };
+  if (net.isIP(clean) !== 0) {
+    return { ok: true, ip: clean };
+  }
+  try {
+    const v4 = await dns.lookup(clean, { family: 4 }).catch(() => null);
+    if (v4?.address) return { ok: true, ip: v4.address };
+    const anyAddr = await dns.lookup(clean);
+    return { ok: true, ip: anyAddr.address };
+  } catch (err) {
+    return {
+      ok: false,
+      ip: null,
+      error: err instanceof Error ? err.message : 'DNS-Auflösung fehlgeschlagen.',
+    };
+  }
+}
+
+export function extractShareName(shareOrPath?: string): string {
+  const cleaned = (shareOrPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+  if (!cleaned) return '';
+  const firstSegment = cleaned.split('/')[0]?.trim() || '';
+  return firstSegment;
+}
+
+// ---------------------------------------------------------------------------
+// Pure TypeScript MD4 + NTLMv2 helper (required for real SMB2 NTLMSSP auth)
+// ---------------------------------------------------------------------------
+function md4Bytes(input: Buffer): Buffer {
+  const origBitLen = BigInt(input.length) * 8n;
+  const padLen = (56 - ((input.length + 1) % 64) + 64) % 64;
+  const buf = Buffer.alloc(input.length + 1 + padLen + 8);
+  input.copy(buf, 0);
+  buf[input.length] = 0x80;
+  buf.writeUInt32LE(Number(origBitLen & 0xffffffffn), buf.length - 8);
+  buf.writeUInt32LE(Number((origBitLen >> 32n) & 0xffffffffn), buf.length - 4);
+
+  let a = 0x67452301;
+  let b = 0xefcdab89;
+  let c = 0x98badcfe;
+  let d = 0x10325476;
+
+  const rotl = (x: number, s: number) => ((x << s) | (x >>> (32 - s))) >>> 0;
+  const F = (x: number, y: number, z: number) => (x & y) | (~x & z);
+  const G = (x: number, y: number, z: number) => (x & y) | (x & z) | (y & z);
+  const H = (x: number, y: number, z: number) => x ^ y ^ z;
+
+  for (let i = 0; i < buf.length; i += 64) {
+    const X = new Uint32Array(16);
+    for (let j = 0; j < 16; j += 1) {
+      X[j] = buf.readUInt32LE(i + j * 4);
+    }
+    const aa = a;
+    const bb = b;
+    const cc = c;
+    const dd = d;
+
+    const r1 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const s1 = [3, 7, 11, 19];
+    for (let k = 0; k < 16; k += 1) {
+      const idx = r1[k];
+      const sh = s1[k % 4];
+      const mod = k % 4;
+      if (mod === 0) a = rotl((a + F(b, c, d) + X[idx]) >>> 0, sh);
+      else if (mod === 1) d = rotl((d + F(a, b, c) + X[idx]) >>> 0, sh);
+      else if (mod === 2) c = rotl((c + F(d, a, b) + X[idx]) >>> 0, sh);
+      else b = rotl((b + F(c, d, a) + X[idx]) >>> 0, sh);
+    }
+
+    const r2 = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+    const s2 = [3, 5, 9, 13];
+    for (let k = 0; k < 16; k += 1) {
+      const idx = r2[k];
+      const sh = s2[k % 4];
+      const mod = k % 4;
+      if (mod === 0) a = rotl((a + G(b, c, d) + X[idx] + 0x5a827999) >>> 0, sh);
+      else if (mod === 1) d = rotl((d + G(a, b, c) + X[idx] + 0x5a827999) >>> 0, sh);
+      else if (mod === 2) c = rotl((c + G(d, a, b) + X[idx] + 0x5a827999) >>> 0, sh);
+      else b = rotl((b + G(c, d, a) + X[idx] + 0x5a827999) >>> 0, sh);
+    }
+
+    const r3 = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+    const s3 = [3, 9, 11, 15];
+    for (let k = 0; k < 16; k += 1) {
+      const idx = r3[k];
+      const sh = s3[k % 4];
+      const mod = k % 4;
+      if (mod === 0) a = rotl((a + H(b, c, d) + X[idx] + 0x6ed9eba1) >>> 0, sh);
+      else if (mod === 1) d = rotl((d + H(a, b, c) + X[idx] + 0x6ed9eba1) >>> 0, sh);
+      else if (mod === 2) c = rotl((c + H(d, a, b) + X[idx] + 0x6ed9eba1) >>> 0, sh);
+      else b = rotl((b + H(c, d, a) + X[idx] + 0x6ed9eba1) >>> 0, sh);
+    }
+
+    a = (a + aa) >>> 0;
+    b = (b + bb) >>> 0;
+    c = (c + cc) >>> 0;
+    d = (d + dd) >>> 0;
+  }
+
+  const out = Buffer.alloc(16);
+  out.writeUInt32LE(a, 0);
+  out.writeUInt32LE(b, 4);
+  out.writeUInt32LE(c, 8);
+  out.writeUInt32LE(d, 12);
+  return out;
+}
+
+function hmacMd5(key: Buffer, data: Buffer): Buffer {
+  return crypto.createHmac('md5', key).update(data).digest();
+}
+
+function buildNtlmType1Message(domain = ''): Buffer {
+  const flags =
+    0x00000001 | // Negotiate Unicode
+    0x00000004 | // Request Target
+    0x00000200 | // Negotiate NTLM
+    0x00008000 | // Negotiate Always Sign
+    0x00080000 | // Negotiate Extended Session Security
+    0x02000000; // Negotiate Version
+
+  const domainBuf = Buffer.from(domain, 'ascii');
+  const buf = Buffer.alloc(40 + domainBuf.length);
+  buf.write('NTLMSSP\0', 0, 'ascii');
+  buf.writeUInt32LE(1, 8); // Type 1
+  buf.writeUInt32LE(flags >>> 0, 12);
+  // Domain security buffer
+  buf.writeUInt16LE(domainBuf.length, 16);
+  buf.writeUInt16LE(domainBuf.length, 18);
+  buf.writeUInt32LE(domainBuf.length > 0 ? 40 : 0, 20);
+  // Workstation empty
+  buf.writeUInt16LE(0, 24);
+  buf.writeUInt16LE(0, 26);
+  buf.writeUInt32LE(0, 28);
+  // Version 6.1 build 7601
+  buf.writeUInt8(6, 32);
+  buf.writeUInt8(1, 33);
+  buf.writeUInt16LE(7601, 34);
+  buf.writeUInt32LE(0x0f000000, 36);
+  if (domainBuf.length > 0) domainBuf.copy(buf, 40);
+  return buf;
+}
+
+function parseNtlmType2Challenge(secBuf: Buffer): {
+  serverChallenge: Buffer;
+  flags: number;
+  targetName: string;
+  targetInfo: Buffer;
+} | null {
+  const sigIdx = secBuf.indexOf(Buffer.from('NTLMSSP\0', 'ascii'));
+  if (sigIdx < 0) return null;
+  const msg = secBuf.subarray(sigIdx);
+  if (msg.length < 32) return null;
+  if (msg.readUInt32LE(8) !== 2) return null;
+
+  const targetLen = msg.readUInt16LE(12);
+  const targetOffset = msg.readUInt32LE(16);
+  const flags = msg.readUInt32LE(20);
+  const serverChallenge = Buffer.from(msg.subarray(24, 32));
+
+  let targetName = '';
+  if (targetLen > 0 && targetOffset + targetLen <= msg.length) {
+    targetName = msg
+      .subarray(targetOffset, targetOffset + targetLen)
+      .toString((flags & 1) !== 0 ? 'utf16le' : 'ascii');
+  }
+
+  let targetInfo: Buffer = Buffer.alloc(0);
+  if (msg.length >= 48) {
+    const infoLen = msg.readUInt16LE(40);
+    const infoOffset = msg.readUInt32LE(44);
+    if (infoLen > 0 && infoOffset + infoLen <= msg.length) {
+      targetInfo = Buffer.from(msg.subarray(infoOffset, infoOffset + infoLen));
+    }
+  }
+  return { serverChallenge, flags, targetName, targetInfo };
+}
+
+function buildNtlmType3Message(params: {
+  username: string;
+  password: string;
+  domain: string;
+  workstation: string;
+  type2: { serverChallenge: Buffer; flags: number; targetName: string; targetInfo: Buffer };
+}): Buffer {
+  const userBuf = Buffer.from(params.username, 'utf16le');
+  const domainStr = params.domain || params.type2.targetName || '';
+  const domainBuf = Buffer.from(domainStr, 'utf16le');
+  const wsBuf = Buffer.from(params.workstation || 'ENTENCENTER', 'utf16le');
+
+  const ntHash = md4Bytes(Buffer.from(params.password, 'utf16le'));
+  const userDomUpper = Buffer.from(
+    params.username.toUpperCase() + domainStr.toUpperCase(),
+    'utf16le'
+  );
+  const ntlmv2Key = hmacMd5(ntHash, userDomUpper);
+
+  // Windows FILETIME (100-ns intervals since 1601-01-01)
+  const fileTime = (BigInt(Date.now()) + 11644473600000n) * 10000n;
+  const clientChallenge = crypto.randomBytes(8);
+
+  const blobHeader = Buffer.alloc(28);
+  blobHeader.writeUInt32LE(0x00000101, 0); // RespType=1, HiRespType=1
+  blobHeader.writeUInt32LE(0, 4);
+  blobHeader.writeBigUInt64LE(fileTime, 8);
+  clientChallenge.copy(blobHeader, 16);
+  blobHeader.writeUInt32LE(0, 24);
+
+  const targetInfo =
+    params.type2.targetInfo.length > 0 ? params.type2.targetInfo : Buffer.from([0, 0, 0, 0]);
+  const blob = Buffer.concat([blobHeader, targetInfo, Buffer.alloc(4)]);
+
+  const ntProofStr = hmacMd5(ntlmv2Key, Buffer.concat([params.type2.serverChallenge, blob]));
+  const ntResponse = Buffer.concat([ntProofStr, blob]);
+  const lmResponse = Buffer.concat([
+    hmacMd5(ntlmv2Key, Buffer.concat([params.type2.serverChallenge, clientChallenge])),
+    clientChallenge,
+  ]);
+
+  const payloadParts = [domainBuf, userBuf, wsBuf, lmResponse, ntResponse];
+  const headerLen = 72;
+  const offsets: number[] = [];
+  let cursor = headerLen;
+  for (const part of payloadParts) {
+    offsets.push(cursor);
+    cursor += part.length;
+  }
+
+  const out = Buffer.alloc(cursor);
+  out.write('NTLMSSP\0', 0, 'ascii');
+  out.writeUInt32LE(3, 8); // Type 3
+
+  // LmChallengeResponse
+  out.writeUInt16LE(lmResponse.length, 12);
+  out.writeUInt16LE(lmResponse.length, 14);
+  out.writeUInt32LE(offsets[3], 16);
+
+  // NtChallengeResponse
+  out.writeUInt16LE(ntResponse.length, 20);
+  out.writeUInt16LE(ntResponse.length, 22);
+  out.writeUInt32LE(offsets[4], 24);
+
+  // DomainName
+  out.writeUInt16LE(domainBuf.length, 28);
+  out.writeUInt16LE(domainBuf.length, 30);
+  out.writeUInt32LE(offsets[0], 32);
+
+  // UserName
+  out.writeUInt16LE(userBuf.length, 36);
+  out.writeUInt16LE(userBuf.length, 38);
+  out.writeUInt32LE(offsets[1], 40);
+
+  // Workstation
+  out.writeUInt16LE(wsBuf.length, 44);
+  out.writeUInt16LE(wsBuf.length, 46);
+  out.writeUInt32LE(offsets[2], 48);
+
+  // EncryptedRandomSessionKey (empty)
+  out.writeUInt16LE(0, 52);
+  out.writeUInt16LE(0, 54);
+  out.writeUInt32LE(cursor, 56);
+
+  // NegotiateFlags (Unicode | NTLM | AlwaysSign | ExtendedSessionSecurity)
+  const type3Flags = 0x00000001 | 0x00000200 | 0x00008000 | 0x00080000;
+  out.writeUInt32LE(type3Flags >>> 0, 60);
+
+  // Version
+  out.writeUInt8(6, 64);
+  out.writeUInt8(1, 65);
+  out.writeUInt16LE(7601, 66);
+  out.writeUInt32LE(0x0f000000, 68);
+
+  domainBuf.copy(out, offsets[0]);
+  userBuf.copy(out, offsets[1]);
+  wsBuf.copy(out, offsets[2]);
+  lmResponse.copy(out, offsets[3]);
+  ntResponse.copy(out, offsets[4]);
+  return out;
+}
+
+// Wrap NTLMSSP raw token inside minimal SPNEGO GSS-API NegTokenInit/NegTokenResp
+function wrapSpnegoNegTokenInit(ntlmType1: Buffer): Buffer {
+  const derLen = (len: number): Buffer => {
+    if (len < 128) return Buffer.from([len]);
+    if (len < 256) return Buffer.from([0x81, len]);
+    return Buffer.from([0x82, (len >> 8) & 0xff, len & 0xff]);
+  };
+  const wrapTag = (tag: number, content: Buffer): Buffer =>
+    Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+
+  const spnegoOid = Buffer.from([0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02]);
+  const ntlmOid = Buffer.from([
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+  ]);
+  const mechTypes = wrapTag(0xa0, wrapTag(0x30, ntlmOid));
+  const mechToken = wrapTag(0xa2, wrapTag(0x04, ntlmType1));
+  const negTokenInit = wrapTag(0xa0, wrapTag(0x30, Buffer.concat([mechTypes, mechToken])));
+  return wrapTag(0x60, Buffer.concat([spnegoOid, negTokenInit]));
+}
+
+function wrapSpnegoNegTokenResp(ntlmType3: Buffer): Buffer {
+  const derLen = (len: number): Buffer => {
+    if (len < 128) return Buffer.from([len]);
+    if (len < 256) return Buffer.from([0x81, len]);
+    return Buffer.from([0x82, (len >> 8) & 0xff, len & 0xff]);
+  };
+  const wrapTag = (tag: number, content: Buffer): Buffer =>
+    Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+
+  const responseToken = wrapTag(0xa2, wrapTag(0x04, ntlmType3));
+  return wrapTag(0xa1, wrapTag(0x30, responseToken));
+}
+
+// ---------------------------------------------------------------------------
+// Real SMB 2/3 Socket Client (Negotiate + NTLMv2 Session Setup + Tree Connect)
+// NEVER uses SMB 1! Explicitly rejects SMB 1-only servers.
+// ---------------------------------------------------------------------------
+function wrapNetBiosFrame(smbPayload: Buffer): Buffer {
+  const header = Buffer.alloc(4);
+  header[0] = 0x00;
+  header[1] = (smbPayload.length >> 16) & 0xff;
+  header[2] = (smbPayload.length >> 8) & 0xff;
+  header[3] = smbPayload.length & 0xff;
+  return Buffer.concat([header, smbPayload]);
+}
+
+function buildSmb2Header(params: {
+  command: number;
+  messageId: bigint;
+  sessionId?: bigint;
+  treeId?: number;
+  creditsRequested?: number;
+}): Buffer {
+  const hdr = Buffer.alloc(64);
+  hdr.write('\xfeSMB', 0, 'latin1'); // SMB2 magic 0xFE 'S' 'M' 'B'
+  hdr.writeUInt16LE(64, 4); // StructureSize
+  hdr.writeUInt16LE(1, 6); // CreditCharge
+  hdr.writeUInt32LE(0, 8); // Status
+  hdr.writeUInt16LE(params.command, 12);
+  hdr.writeUInt16LE(params.creditsRequested ?? 1, 14); // CreditRequest
+  hdr.writeUInt32LE(0, 16); // Flags
+  hdr.writeUInt32LE(0, 20); // NextCommand
+  hdr.writeBigUInt64LE(params.messageId, 24);
+  hdr.writeUInt32LE(0, 32); // Reserved / ProcessId
+  hdr.writeUInt32LE(params.treeId ?? 0, 36);
+  hdr.writeBigUInt64LE(params.sessionId ?? 0n, 40);
+  // Signature (16 bytes zero)
+  return hdr;
+}
+
+function buildSmb2NegotiatePacket(messageId: bigint): Buffer {
+  const dialects = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311]; // ONLY SMB 2/3 dialects!
+  const body = Buffer.alloc(36 + dialects.length * 2);
+  body.writeUInt16LE(36, 0); // StructureSize
+  body.writeUInt16LE(dialects.length, 2);
+  body.writeUInt16LE(0x0001, 4); // SecurityMode: Signing enabled
+  body.writeUInt16LE(0, 6); // Reserved
+  body.writeUInt32LE(0x00000001, 8); // Capabilities (DFS)
+  crypto.randomBytes(16).copy(body, 12); // ClientGuid
+  body.writeUInt32LE(0, 28); // NegotiateContextOffset
+  body.writeUInt16LE(0, 32); // NegotiateContextCount
+  body.writeUInt16LE(0, 34); // Reserved2
+  dialects.forEach((d, idx) => body.writeUInt16LE(d, 36 + idx * 2));
+
+  return wrapNetBiosFrame(
+    Buffer.concat([
+      buildSmb2Header({ command: 0x0000, messageId, creditsRequested: 1 }),
+      body,
+    ])
+  );
+}
+
+function buildSmb2SessionSetupPacket(
+  messageId: bigint,
+  sessionId: bigint,
+  securityBuffer: Buffer
+): Buffer {
+  const bodyFixed = Buffer.alloc(24);
+  bodyFixed.writeUInt16LE(25, 0); // StructureSize
+  bodyFixed.writeUInt8(0, 2); // Flags
+  bodyFixed.writeUInt8(0x01, 3); // SecurityMode: Signing enabled
+  bodyFixed.writeUInt32LE(0, 4); // Capabilities
+  bodyFixed.writeUInt32LE(0, 8); // Channel
+  bodyFixed.writeUInt16LE(64 + 24, 12); // SecurityBufferOffset
+  bodyFixed.writeUInt16LE(securityBuffer.length, 14);
+  bodyFixed.writeBigUInt64LE(0n, 16); // PreviousSessionId
+
+  return wrapNetBiosFrame(
+    Buffer.concat([
+      buildSmb2Header({ command: 0x0001, messageId, sessionId, creditsRequested: 31 }),
+      bodyFixed,
+      securityBuffer,
+    ])
+  );
+}
+
+function buildSmb2TreeConnectPacket(
+  messageId: bigint,
+  sessionId: bigint,
+  uncPath: string
+): Buffer {
+  const pathBuf = Buffer.from(uncPath, 'utf16le');
+  const bodyFixed = Buffer.alloc(8);
+  bodyFixed.writeUInt16LE(9, 0); // StructureSize
+  bodyFixed.writeUInt16LE(0, 2); // Flags/Reserved
+  bodyFixed.writeUInt16LE(64 + 8, 4); // PathOffset
+  bodyFixed.writeUInt16LE(pathBuf.length, 6);
+
+  return wrapNetBiosFrame(
+    Buffer.concat([
+      buildSmb2Header({ command: 0x0003, messageId, sessionId, creditsRequested: 1 }),
+      bodyFixed,
+      pathBuf,
+    ])
+  );
+}
+
+function formatSmbDialectName(dialect: number): string {
+  switch (dialect) {
+    case 0x0202:
+      return 'SMB 2.0.2';
+    case 0x0210:
+      return 'SMB 2.1';
+    case 0x0300:
+      return 'SMB 3.0';
+    case 0x0302:
+      return 'SMB 3.0.2';
+    case 0x0311:
+      return 'SMB 3.1.1';
+    case 0x02ff:
+      return 'SMB 2.x (Multi-Protocol)';
+    default:
+      return `SMB 0x${dialect.toString(16)}`;
+  }
+}
+
+function explainNtStatusGerman(ntStatus: number, shareName: string): string {
+  const hex = `0x${(ntStatus >>> 0).toString(16).toUpperCase().padStart(8, '0')}`;
+  switch (ntStatus >>> 0) {
+    case 0xc000006d:
+    case 0xc000006a:
+      return `SMB-Anmeldung abgelehnt (${hex}): Benutzername oder Passwort falsch.`;
+    case 0xc0000022:
+      return `SMB-Zugriff verweigert (${hex}): Benutzer hat keine Leserechte / NAS-Berechtigung (z. B. fehlendes „Zugang zu NAS-Inhalten“).`;
+    case 0xc00000cc:
+      return `SMB-Freigabe „${shareName}“ nicht gefunden (${hex}): Freigabenamen prüfen (z. B. FRITZ.NAS, Medien, video).`;
+    case 0xc0000072:
+    case 0xc000006e:
+      return `SMB-Konto deaktiviert oder eingeschränkt (${hex}).`;
+    case 0xc0000234:
+      return `SMB-Konto wegen Fehlversuchen vorübergehend gesperrt (${hex}).`;
+    default:
+      return `SMB-Fehler ${hex} bei der Sitzungs- oder Freigabeprüfung.`;
+  }
+}
+
+async function readNextNetBiosFrame(
+  socket: net.Socket,
+  state: { buf: Buffer },
+  timeoutMs: number
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const extractFrame = (): Buffer | null => {
+      if (state.buf.length < 4) return null;
+      const frameLen =
+        ((state.buf[1] & 0xff) << 16) |
+        ((state.buf[2] & 0xff) << 8) |
+        (state.buf[3] & 0xff);
+      if (frameLen > 4 * 1024 * 1024) {
+        throw new Error('Ungültige SMB/NetBIOS-Paketgröße');
+      }
+      if (state.buf.length < 4 + frameLen) return null;
+      const payload = Buffer.from(state.buf.subarray(4, 4 + frameLen));
+      state.buf = Buffer.from(state.buf.subarray(4 + frameLen));
+      return payload;
+    };
+
+    try {
+      const immediate = extractFrame();
+      if (immediate) {
+        resolve(immediate);
+        return;
+      }
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`SMB-Zeitüberschreitung nach ${timeoutMs} ms`));
+    }, timeoutMs);
+
+    const onData = (chunk: Buffer) => {
+      state.buf = Buffer.concat([state.buf, chunk]);
+      try {
+        const frame = extractFrame();
+        if (frame) {
+          cleanup();
+          resolve(frame);
+        }
+      } catch (err) {
+        cleanup();
+        reject(err);
+      }
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error('SMB-Verbindung vom NAS vorzeitig getrennt'));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.off('data', onData);
+      socket.off('error', onError);
+      socket.off('close', onClose);
+    };
+
+    socket.on('data', onData);
+    socket.on('error', onError);
+    socket.on('close', onClose);
+  });
+}
+
+export async function probeSmb23Protocol(params: {
+  hostname: string;
+  resolvedIp: string;
+  port: number;
+  isLan: boolean;
+  scope: NasConnectionScope;
+  username?: string;
+  password?: string;
+  domainOrWorkgroup?: string;
+  shareOrPath?: string;
+  timeoutMs?: number;
+}): Promise<NasProtocolVerificationResult> {
+  const started = Date.now();
+  const timeoutMs = params.timeoutMs ?? 4000;
+
+  // Sicherheitsregel: SMB niemals ungeschützt über das öffentliche Internet erlauben
+  if (!params.isLan && params.scope !== 'vpn') {
+    return {
+      protocol: 'smb',
+      port: params.port,
+      priority: 1,
+      label: 'SMB 2/3',
+      role: 'file_access',
+      useTls: false,
+      tcpOpen: false,
+      protocolVerified: false,
+      authVerified: false,
+      authAttempted: false,
+      blockedByVpnPolicy: true,
+      latencyMs: null,
+      errorCode: 'SMB_INTERNET_BLOCKED',
+      message:
+        'SMB über das öffentliche Internet ist aus Sicherheitsgründen blockiert. Verbinde per VPN (WireGuard/IPsec) oder nutze WebDAV HTTPS / SFTP.',
+      warning: 'SMB darf extern ausschließlich über VPN genutzt werden.',
+    };
+  }
+
+  const socket = new net.Socket();
+  const frameState = { buf: Buffer.alloc(0) };
+
+  const connectResult = await new Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }>(
+    (resolve) => {
+      let settled = false;
+      const done = (r: { ok: boolean; errorCode?: string; errorMessage?: string }) => {
+        if (settled) return;
+        settled = true;
+        resolve(r);
+      };
+      socket.setTimeout(timeoutMs);
+      socket.once('connect', () => done({ ok: true }));
+      socket.once('timeout', () => done({ ok: false, errorCode: 'ETIMEDOUT', errorMessage: 'Timeout' }));
+      socket.once('error', (err: NodeJS.ErrnoException) =>
+        done({ ok: false, errorCode: err.code || 'ECONNFAILED', errorMessage: err.message })
+      );
+      try {
+        socket.connect(params.port, params.resolvedIp);
+      } catch (err) {
+        done({
+          ok: false,
+          errorCode: 'ECONNFAILED',
+          errorMessage: err instanceof Error ? err.message : 'Verbindung fehlgeschlagen',
+        });
+      }
+    }
+  );
+
+  if (!connectResult.ok) {
+    socket.destroy();
+    return {
+      protocol: 'smb',
+      port: params.port,
+      priority: 1,
+      label: 'SMB 2/3',
+      role: 'file_access',
+      useTls: false,
+      tcpOpen: false,
+      protocolVerified: false,
+      authVerified: false,
+      authAttempted: false,
+      latencyMs: null,
+      errorCode: connectResult.errorCode || 'ECONNREFUSED',
+      message: `SMB-Port ${params.port} auf ${params.hostname} (${params.resolvedIp}) nicht erreichbar (${connectResult.errorCode || 'Fehler'}).`,
+    };
+  }
+
+  try {
+    // 1. SMB2/3 NEGOTIATE senden
+    socket.write(buildSmb2NegotiatePacket(0n));
+    const negResp = await readNextNetBiosFrame(socket, frameState, timeoutMs);
+
+    // Explizite Erkennung und Ablehnung von SMB 1 (0xFF 'S' 'M' 'B')
+    if (
+      negResp.length >= 4 &&
+      negResp[0] === 0xff &&
+      negResp[1] === 0x53 &&
+      negResp[2] === 0x4d &&
+      negResp[3] === 0x42
+    ) {
+      socket.destroy();
+      return {
+        protocol: 'smb',
+        port: params.port,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: true,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: false,
+        smbDialect: 'SMB 1.0 (Abgelehnt)',
+        smb1Rejected: true,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: 'SMB1_REJECTED',
+        message:
+          'NAS antwortet ausschließlich mit veraltetem SMB 1 — aus Sicherheitsgründen blockiert. Bitte SMB 2/3 in den NAS-/FRITZ!Box-Einstellungen aktivieren.',
+      };
+    }
+
+    if (
+      negResp.length < 68 ||
+      negResp[0] !== 0xfe ||
+      negResp[1] !== 0x53 ||
+      negResp[2] !== 0x4d ||
+      negResp[3] !== 0x42
+    ) {
+      socket.destroy();
+      return {
+        protocol: 'smb',
+        port: params.port,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: true,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: false,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: 'NOT_SMB2_SERVER',
+        message: `Port ${params.port} ist zwar offen, antwortet jedoch nicht als gültiger SMB 2/3-Server.`,
+      };
+    }
+
+    const negStatus = negResp.readUInt32LE(8);
+    if (negStatus !== 0) {
+      socket.destroy();
+      return {
+        protocol: 'smb',
+        port: params.port,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: true,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: false,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: `SMB_NEG_STATUS_${negStatus.toString(16)}`,
+        message: `SMB 2/3 Aushandlung abgelehnt (${explainNtStatusGerman(negStatus, '')}).`,
+      };
+    }
+
+    const dialectRev = negResp.readUInt16LE(68);
+    const dialectLabel = formatSmbDialectName(dialectRev);
+    const shareName = extractShareName(params.shareOrPath);
+    const hasCreds = Boolean(params.username?.trim() && (params.password ?? '').length > 0);
+
+    // Ohne Zugangsdaten endet die Verifikation nach erfolgreichem SMB2/3 Negotiate
+    if (!hasCreds) {
+      socket.destroy();
+      return {
+        protocol: 'smb',
+        port: params.port,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: true,
+        protocolVerified: true,
+        authVerified: false,
+        authAttempted: false,
+        smbDialect: dialectLabel,
+        smb1Rejected: false,
+        latencyMs: Math.max(1, Date.now() - started),
+        message: `${dialectLabel} auf ${params.hostname}:${params.port} bestätigt (NTLMSSP-Anmeldung bereit).`,
+      };
+    }
+
+    // 2. SMB2 SESSION_SETUP Type 1 (SPNEGO wrapped NTLMSSP Negotiate)
+    const type1 = buildNtlmType1Message(params.domainOrWorkgroup || '');
+    const spnego1 = wrapSpnegoNegTokenInit(type1);
+    socket.write(buildSmb2SessionSetupPacket(1n, 0n, spnego1));
+    const setupResp1 = await readNextNetBiosFrame(socket, frameState, timeoutMs);
+
+    if (setupResp1.length < 72 || setupResp1.readUInt32LE(0) !== 0x424d53fe) {
+      socket.destroy();
+      return {
+        protocol: 'smb',
+        port: params.port,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: true,
+        protocolVerified: true,
+        authVerified: false,
+        authAttempted: true,
+        smbDialect: dialectLabel,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: 'SMB_AUTH_HANDSHAKE_INVALID',
+        message: `${dialectLabel} erkannt, aber SMB-Session-Handshake lieferte eine unerwartete Antwort.`,
+      };
+    }
+
+    const status1 = setupResp1.readUInt32LE(8) >>> 0;
+    const sessionId = setupResp1.readBigUInt64LE(40);
+    // Expected: 0xC0000016 (STATUS_MORE_PROCESSING_REQUIRED)
+    if (status1 !== 0xc0000016) {
+      socket.destroy();
+      return {
+        protocol: 'smb',
+        port: params.port,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: true,
+        protocolVerified: true,
+        authVerified: status1 === 0,
+        authAttempted: true,
+        smbDialect: dialectLabel,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: status1 === 0 ? null : `NTSTATUS_${status1.toString(16)}`,
+        message:
+          status1 === 0
+            ? `${dialectLabel} Anmeldung erfolgreich.`
+            : explainNtStatusGerman(status1, shareName),
+      };
+    }
+
+    const secBufOffset = setupResp1.readUInt16LE(68);
+    const secBufLen = setupResp1.readUInt16LE(70);
+    const serverSecBuf =
+      secBufOffset >= 64 && secBufOffset + secBufLen <= setupResp1.length
+        ? setupResp1.subarray(secBufOffset, secBufOffset + secBufLen)
+        : setupResp1.subarray(64);
+    const type2 = parseNtlmType2Challenge(serverSecBuf);
+    if (!type2) {
+      socket.destroy();
+      return {
+        protocol: 'smb',
+        port: params.port,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: true,
+        protocolVerified: true,
+        authVerified: false,
+        authAttempted: true,
+        smbDialect: dialectLabel,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: 'NTLM_CHALLENGE_MISSING',
+        message: `${dialectLabel} unterstützt kein erwartetes NTLMv2 Challenge-Response.`,
+      };
+    }
+
+    // 3. SMB2 SESSION_SETUP Type 3 (NTLMv2 Auth)
+    const type3 = buildNtlmType3Message({
+      username: params.username!.trim(),
+      password: params.password ?? '',
+      domain: params.domainOrWorkgroup?.trim() || '',
+      workstation: 'ENTENCENTER',
+      type2,
+    });
+    const spnego3 = wrapSpnegoNegTokenResp(type3);
+    socket.write(buildSmb2SessionSetupPacket(2n, sessionId, spnego3));
+    const setupResp2 = await readNextNetBiosFrame(socket, frameState, timeoutMs);
+
+    if (setupResp2.length < 64) {
+      socket.destroy();
+      return {
+        protocol: 'smb',
+        port: params.port,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: true,
+        protocolVerified: true,
+        authVerified: false,
+        authAttempted: true,
+        smbDialect: dialectLabel,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: 'SMB_SESSION_EMPTY',
+        message: 'Leere Antwort bei SMB-Benutzeranmeldung.',
+      };
+    }
+
+    const authStatus = setupResp2.readUInt32LE(8) >>> 0;
+    if (authStatus !== 0) {
+      socket.destroy();
+      return {
+        protocol: 'smb',
+        port: params.port,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: true,
+        protocolVerified: true,
+        authVerified: false,
+        authAttempted: true,
+        smbDialect: dialectLabel,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: `NTSTATUS_${authStatus.toString(16).toUpperCase()}`,
+        message: explainNtStatusGerman(authStatus, shareName),
+      };
+    }
+
+    // 4. Optional TREE_CONNECT gegen gewünschte NAS-Freigabe (falls angegeben & keine IPC$-Dummy)
+    let shareVerified = false;
+    let shareWarning: string | null = null;
+    if (shareName && shareName !== '/' && shareName !== 'EntenCenter-Backend') {
+      const unc = `\\\\${params.hostname}\\${shareName}`;
+      socket.write(buildSmb2TreeConnectPacket(3n, sessionId, unc));
+      const treeResp = await readNextNetBiosFrame(socket, frameState, timeoutMs).catch(() => null);
+      if (treeResp && treeResp.length >= 64) {
+        const treeStatus = treeResp.readUInt32LE(8) >>> 0;
+        if (treeStatus === 0) {
+          shareVerified = true;
+        } else {
+          shareWarning = explainNtStatusGerman(treeStatus, shareName);
+        }
+      }
+    } else {
+      // Fallback: IPC$ Baum testen um Session-Berechtigung zu bestätigen
+      const uncIpc = `\\\\${params.hostname}\\IPC$`;
+      socket.write(buildSmb2TreeConnectPacket(3n, sessionId, uncIpc));
+      const ipcResp = await readNextNetBiosFrame(socket, frameState, timeoutMs).catch(() => null);
+      if (ipcResp && ipcResp.length >= 64 && (ipcResp.readUInt32LE(8) >>> 0) === 0) {
+        shareVerified = true;
+      }
+    }
+
+    socket.destroy();
+    return {
+      protocol: 'smb',
+      port: params.port,
+      priority: 1,
+      label: 'SMB 2/3',
+      role: 'file_access',
+      useTls: false,
+      tcpOpen: true,
+      protocolVerified: true,
+      authVerified: true,
+      authAttempted: true,
+      shareVerified,
+      smbDialect: dialectLabel,
+      smb1Rejected: false,
+      latencyMs: Math.max(1, Date.now() - started),
+      warning: shareWarning,
+      message: shareWarning
+        ? `${dialectLabel}-Anmeldung OK, Hinweis zur Freigabe „${shareName}“: ${shareWarning}`
+        : `${dialectLabel} Anmeldung & ${shareName ? `Freigabe „${shareName}“` : 'Dateizugriff'} erfolgreich bestätigt.`,
+    };
+  } catch (err) {
+    socket.destroy();
+    return {
+      protocol: 'smb',
+      port: params.port,
+      priority: 1,
+      label: 'SMB 2/3',
+      role: 'file_access',
+      useTls: false,
+      tcpOpen: true,
+      protocolVerified: false,
+      authVerified: false,
+      authAttempted: Boolean(params.username?.trim()),
+      latencyMs: Math.max(1, Date.now() - started),
+      errorCode: 'SMB_PROBE_ERROR',
+      message: err instanceof Error ? err.message : 'SMB 2/3 Protokollprüfung fehlgeschlagen.',
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Real WebDAV HTTPS / HTTP Prober (OPTIONS + PROPFIND + Basic Auth check)
+// ---------------------------------------------------------------------------
+export async function probeWebDavProtocol(params: {
+  hostname: string;
+  port: number;
+  useTls: boolean;
+  shareOrPath?: string;
+  username?: string;
+  password?: string;
+  allowLocalSelfSignedTls: boolean;
+  customCaPem?: string | null;
+  timeoutMs?: number;
+}): Promise<NasProtocolVerificationResult> {
+  const started = Date.now();
+  const scheme = params.useTls ? 'https' : 'http';
+  const cleanPath = (params.shareOrPath || '/').trim();
+  const targetPath = cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`;
+  const url = `${scheme}://${params.hostname}:${params.port}${targetPath}`;
+  const hasCreds = Boolean(params.username?.trim() && (params.password ?? '').length > 0);
+  const authHeaders: Record<string, string> = {};
+  if (hasCreds) {
+    authHeaders.Authorization = `Basic ${Buffer.from(
+      `${params.username!.trim()}:${params.password ?? ''}`,
+      'utf8'
+    ).toString('base64')}`;
+  }
+
+  try {
+    const optRes = await requestWithLocalTlsPolicy(url, {
+      method: 'OPTIONS',
+      headers: {
+        ...authHeaders,
+        'User-Agent': 'EntenCenter-UniversalNAS/1.0',
+      },
+      timeoutMs: params.timeoutMs ?? 3800,
+      allowLocalSelfSignedTls: params.allowLocalSelfSignedTls,
+      customCaPem: params.customCaPem,
+    });
+
+    const davHeader = (optRes.headers['dav'] || '').toLowerCase();
+    const allowHeader = (optRes.headers['allow'] || '').toUpperCase();
+    const wwwAuth = (optRes.headers['www-authenticate'] || '').toLowerCase();
+    const looksLikeWebDav =
+      davHeader.length > 0 ||
+      allowHeader.includes('PROPFIND') ||
+      optRes.status === 207 ||
+      optRes.status === 401;
+
+    // Einige WebDAV-Server (Synology/Nextcloud/Apache mod_dav) geben DAV-Header erst bei PROPFIND zurück
+    let propStatus = optRes.status;
+    let propBody = '';
+    if (looksLikeWebDav || optRes.status === 405 || optRes.status === 200) {
+      const propRes = await requestWithLocalTlsPolicy(url, {
+        method: 'PROPFIND',
+        headers: {
+          ...authHeaders,
+          Depth: '0',
+          'Content-Type': 'application/xml; charset=utf-8',
+        },
+        body: '<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>',
+        timeoutMs: params.timeoutMs ?? 3800,
+        allowLocalSelfSignedTls: params.allowLocalSelfSignedTls,
+        customCaPem: params.customCaPem,
+      }).catch(() => null);
+      if (propRes) {
+        propStatus = propRes.status;
+        propBody = propRes.body || '';
+      }
+    }
+
+    const isMultiStatus = propStatus === 207 || propBody.toLowerCase().includes('<d:multistatus') || propBody.toLowerCase().includes('<multistatus');
+    const verifiedDav = isMultiStatus || davHeader.length > 0 || allowHeader.includes('PROPFIND');
+
+    if ((optRes.status === 400 || optRes.status === 404) && !verifiedDav) {
+      return {
+        protocol: 'webdav',
+        port: params.port,
+        priority: 2,
+        label: params.useTls ? 'WebDAV (HTTPS)' : 'WebDAV (HTTP)',
+        role: 'file_access',
+        useTls: params.useTls,
+        tcpOpen: true,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: hasCreds,
+        endpointMismatch: true,
+        httpStatus: propStatus,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: `HTTP_${propStatus}_NO_WEBDAV`,
+        message: `Port ${params.port} antwortet mit HTTP ${propStatus}, stellt auf „${targetPath}“ jedoch kein WebDAV (PROPFIND/DAV) bereit.`,
+      };
+    }
+
+    if (propStatus === 401 || optRes.status === 401) {
+      return {
+        protocol: 'webdav',
+        port: params.port,
+        priority: 2,
+        label: params.useTls ? 'WebDAV (HTTPS)' : 'WebDAV (HTTP)',
+        role: 'file_access',
+        useTls: params.useTls,
+        tcpOpen: true,
+        protocolVerified: true,
+        authVerified: false,
+        authAttempted: hasCreds,
+        httpStatus: 401,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: hasCreds ? 'WEBDAV_AUTH_FAILED' : 'WEBDAV_AUTH_REQUIRED',
+        message: hasCreds
+          ? `WebDAV-Anmeldung auf ${scheme.toUpperCase()}:${params.port} abgelehnt (HTTP 401${wwwAuth.includes('digest') ? ' Digest' : ''}). Zugangsdaten prüfen.`
+          : `WebDAV auf ${scheme.toUpperCase()}:${params.port} bestätigt — Anmeldung erforderlich (HTTP 401).`,
+      };
+    }
+
+    if (!verifiedDav) {
+      return {
+        protocol: 'webdav',
+        port: params.port,
+        priority: 2,
+        label: params.useTls ? 'WebDAV (HTTPS)' : 'WebDAV (HTTP)',
+        role: 'file_access',
+        useTls: params.useTls,
+        tcpOpen: true,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: hasCreds,
+        endpointMismatch: true,
+        httpStatus: propStatus,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: 'NOT_WEBDAV_ENDPOINT',
+        message: `HTTP ${propStatus} auf ${scheme}://${params.hostname}:${params.port}${targetPath} — kein gültiger WebDAV-Endpunkt.`,
+      };
+    }
+
+    return {
+      protocol: 'webdav',
+      port: params.port,
+      priority: 2,
+      label: params.useTls ? 'WebDAV (HTTPS)' : 'WebDAV (HTTP)',
+      role: 'file_access',
+      useTls: params.useTls,
+      tcpOpen: true,
+      protocolVerified: true,
+      authVerified: hasCreds ? isMultiStatus || (propStatus >= 200 && propStatus < 300) : false,
+      authAttempted: hasCreds,
+      shareVerified: isMultiStatus,
+      httpStatus: propStatus,
+      latencyMs: Math.max(1, Date.now() - started),
+      message: `${scheme.toUpperCase()} WebDAV auf Port ${params.port} verifiziert${
+        isMultiStatus ? ' (PROPFIND 207 Multi-Status OK)' : ` (HTTP ${propStatus})`
+      }.`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'WebDAV-Verbindung fehlgeschlagen';
+    const isTlsErr = /cert|ssl|tls|self[- ]signed|unable to verify/i.test(msg);
+    return {
+      protocol: 'webdav',
+      port: params.port,
+      priority: 2,
+      label: params.useTls ? 'WebDAV (HTTPS)' : 'WebDAV (HTTP)',
+      role: 'file_access',
+      useTls: params.useTls,
+      tcpOpen: isTlsErr,
+      protocolVerified: false,
+      authVerified: false,
+      authAttempted: hasCreds,
+      latencyMs: null,
+      errorCode: isTlsErr ? 'TLS_CERTIFICATE_ERROR' : 'WEBDAV_UNREACHABLE',
+      message: isTlsErr
+        ? `WebDAV HTTPS Zertifikatsfehler auf Port ${params.port}: ${msg}`
+        : `WebDAV unter ${scheme}://${params.hostname}:${params.port} nicht erreichbar (${msg}).`,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Real SFTP / SSH Prober (SSH-2.0 Banner Check)
+// ---------------------------------------------------------------------------
+export async function probeSftpProtocol(params: {
+  hostname: string;
+  resolvedIp: string;
+  port: number;
+  timeoutMs?: number;
+}): Promise<NasProtocolVerificationResult> {
+  const started = Date.now();
+  const timeoutMs = params.timeoutMs ?? 3000;
+
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    let tcpOpen = false;
+    let buffer = '';
+
+    const finish = (res: NasProtocolVerificationResult) => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(res);
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => {
+      tcpOpen = true;
+    });
+    socket.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      const lineBreak = buffer.indexOf('\n');
+      const firstLine = (lineBreak >= 0 ? buffer.slice(0, lineBreak) : buffer).trim();
+      if (firstLine.startsWith('SSH-2.0-')) {
+        socket.write('SSH-2.0-EntenCenter_1.0\r\n');
+        finish({
+          protocol: 'sftp',
+          port: params.port,
+          priority: 3,
+          label: 'SFTP / SSH',
+          role: 'file_access',
+          useTls: true,
+          tcpOpen: true,
+          protocolVerified: true,
+          authVerified: false,
+          authAttempted: false,
+          serverBanner: firstLine,
+          latencyMs: Math.max(1, Date.now() - started),
+          message: `SFTP/SSH-2.0 auf Port ${params.port} bestätigt (${firstLine}).`,
+        });
+      } else if (firstLine.startsWith('SSH-1.')) {
+        finish({
+          protocol: 'sftp',
+          port: params.port,
+          priority: 3,
+          label: 'SFTP / SSH',
+          role: 'file_access',
+          useTls: false,
+          tcpOpen: true,
+          protocolVerified: false,
+          authVerified: false,
+          authAttempted: false,
+          serverBanner: firstLine,
+          latencyMs: Math.max(1, Date.now() - started),
+          errorCode: 'SSH1_UNSUPPORTED',
+          message: `Veraltetes SSH-1 auf Port ${params.port} abgelehnt (${firstLine}).`,
+        });
+      } else if (lineBreak >= 0 || buffer.length > 256) {
+        finish({
+          protocol: 'sftp',
+          port: params.port,
+          priority: 3,
+          label: 'SFTP / SSH',
+          role: 'file_access',
+          useTls: false,
+          tcpOpen: true,
+          protocolVerified: false,
+          authVerified: false,
+          authAttempted: false,
+          latencyMs: Math.max(1, Date.now() - started),
+          errorCode: 'NOT_SSH_BANNER',
+          message: `Port ${params.port} liefert kein SSH-2.0/SFTP-Banner.`,
+        });
+      }
+    });
+    socket.once('timeout', () =>
+      finish({
+        protocol: 'sftp',
+        port: params.port,
+        priority: 3,
+        label: 'SFTP / SSH',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: false,
+        latencyMs: null,
+        errorCode: 'ETIMEDOUT',
+        message: tcpOpen
+          ? `Port ${params.port} offen, aber kein SSH-2.0/SFTP-Banner empfangen.`
+          : `SFTP-Port ${params.port} auf ${params.hostname} nicht erreichbar (Timeout).`,
+      })
+    );
+    socket.once('error', (err: NodeJS.ErrnoException) =>
+      finish({
+        protocol: 'sftp',
+        port: params.port,
+        priority: 3,
+        label: 'SFTP / SSH',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: false,
+        latencyMs: null,
+        errorCode: err.code || 'ECONNREFUSED',
+        message: `SFTP-Port ${params.port} nicht erreichbar (${err.code || err.message}).`,
+      })
+    );
+
+    try {
+      socket.connect(params.port, params.resolvedIp);
+    } catch {
+      finish({
+        protocol: 'sftp',
+        port: params.port,
+        priority: 3,
+        label: 'SFTP / SSH',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: false,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: false,
+        latencyMs: null,
+        errorCode: 'ECONNFAILED',
+        message: `SFTP-Port ${params.port} konnte nicht geöffnet werden.`,
+      });
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Real FTP / FTPS Prober (220 Greeting + Explicit AUTH TLS / Implicit 990 + Auth)
+// ---------------------------------------------------------------------------
+function readFtpResponse(
+  sock: net.Socket | tls.TLSSocket,
+  timeoutMs: number
+): Promise<{ code: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    let acc = '';
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('FTP-Zeitüberschreitung'));
+    }, timeoutMs);
+    const onData = (chunk: Buffer) => {
+      acc += chunk.toString('utf8');
+      const lines = acc.split(/\r?\n/).filter((l) => l.length > 0);
+      if (lines.length === 0) return;
+      const last = lines[lines.length - 1];
+      const match = /^(\d{3}) /.exec(last);
+      if (match) {
+        cleanup();
+        resolve({ code: Number(match[1]), text: acc.trim() });
+      }
+    };
+    const onErr = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      sock.off('data', onData);
+      sock.off('error', onErr);
+    };
+    sock.on('data', onData);
+    sock.on('error', onErr);
+  });
+}
+
+export async function probeFtpsProtocol(params: {
+  hostname: string;
+  resolvedIp: string;
+  port: number;
+  isLan: boolean;
+  scope: NasConnectionScope;
+  ftpsTlsMode?: 'explicit' | 'implicit';
+  username?: string;
+  password?: string;
+  allowLocalSelfSignedTls: boolean;
+  customCaPem?: string | null;
+  timeoutMs?: number;
+}): Promise<NasProtocolVerificationResult> {
+  const started = Date.now();
+  const timeoutMs = params.timeoutMs ?? 3800;
+  const implicit = params.ftpsTlsMode === 'implicit' || params.port === 990;
+  const hasCreds = Boolean(params.username?.trim() && (params.password ?? '').length > 0);
+
+  let activeSocket: net.Socket | tls.TLSSocket | null = null;
+  try {
+    if (implicit) {
+      activeSocket = await new Promise<tls.TLSSocket>((resolve, reject) => {
+        const s = tls.connect(
+          {
+            host: params.resolvedIp,
+            port: params.port,
+            servername: net.isIP(params.hostname) === 0 ? params.hostname : undefined,
+            rejectUnauthorized: !params.allowLocalSelfSignedTls && !params.isLan,
+            ca: params.customCaPem ? [params.customCaPem] : undefined,
+            timeout: timeoutMs,
+          },
+          () => resolve(s)
+        );
+        s.once('error', reject);
+        s.once('timeout', () => reject(new Error('FTPS-TLS-Timeout')));
+      });
+    } else {
+      activeSocket = await new Promise<net.Socket>((resolve, reject) => {
+        const s = new net.Socket();
+        s.setTimeout(timeoutMs);
+        s.once('connect', () => resolve(s));
+        s.once('error', reject);
+        s.once('timeout', () => reject(new Error('ETIMEDOUT')));
+        s.connect(params.port, params.resolvedIp);
+      });
+    }
+
+    const greet = await readFtpResponse(activeSocket, timeoutMs);
+    if (greet.code !== 220) {
+      activeSocket.destroy();
+      return {
+        protocol: 'ftps',
+        port: params.port,
+        priority: 4,
+        label: 'FTP / FTPS',
+        role: 'file_access',
+        useTls: implicit,
+        tcpOpen: true,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: false,
+        latencyMs: Math.max(1, Date.now() - started),
+        errorCode: `FTP_UNEXPECTED_${greet.code}`,
+        message: `Port ${params.port} lieferte unerwartete FTP-Antwort (${greet.code}).`,
+      };
+    }
+
+    let tlsActive = implicit;
+    if (!implicit) {
+      activeSocket.write('AUTH TLS\r\n');
+      const authTlsResp = await readFtpResponse(activeSocket, 2200).catch(() => null);
+      if (authTlsResp && authTlsResp.code === 234) {
+        const plainSock = activeSocket as net.Socket;
+        activeSocket = await new Promise<tls.TLSSocket>((resolve, reject) => {
+          const upgraded = tls.connect(
+            {
+              socket: plainSock,
+              servername: net.isIP(params.hostname) === 0 ? params.hostname : undefined,
+              rejectUnauthorized: !params.allowLocalSelfSignedTls && !params.isLan,
+              ca: params.customCaPem ? [params.customCaPem] : undefined,
+            },
+            () => resolve(upgraded)
+          );
+          upgraded.once('error', reject);
+        });
+        tlsActive = true;
+      } else if (!params.isLan && params.scope !== 'vpn' && hasCreds) {
+        activeSocket.destroy();
+        return {
+          protocol: 'ftps',
+          port: params.port,
+          priority: 4,
+          label: 'FTP / FTPS',
+          role: 'file_access',
+          useTls: false,
+          tcpOpen: true,
+          protocolVerified: true,
+          authVerified: false,
+          authAttempted: false,
+          blockedByVpnPolicy: true,
+          latencyMs: Math.max(1, Date.now() - started),
+          errorCode: 'FTP_PLAINTEXT_INTERNET_BLOCKED',
+          message:
+            'Unverschlüsseltes FTP über das öffentliche Internet blockiert (Server lehnte AUTH TLS ab). Nutze FTPS oder VPN.',
+        };
+      }
+    }
+
+    let authVerified = false;
+    let authError: string | null = null;
+    if (hasCreds) {
+      activeSocket.write(`USER ${params.username!.trim()}\r\n`);
+      const uResp = await readFtpResponse(activeSocket, timeoutMs);
+      if (uResp.code === 230) {
+        authVerified = true;
+      } else if (uResp.code === 331) {
+        activeSocket.write(`PASS ${params.password ?? ''}\r\n`);
+        const pResp = await readFtpResponse(activeSocket, timeoutMs);
+        if (pResp.code === 230) {
+          authVerified = true;
+        } else {
+          authError = `FTP/FTPS-Anmeldung abgelehnt (Code ${pResp.code}). Zugangsdaten prüfen.`;
+        }
+      } else {
+        authError = `FTP/FTPS-Benutzer abgelehnt (Code ${uResp.code}).`;
+      }
+    }
+
+    try {
+      activeSocket.write('QUIT\r\n');
+    } catch {
+      // ignore
+    }
+    activeSocket.destroy();
+
+    return {
+      protocol: 'ftps',
+      port: params.port,
+      priority: 4,
+      label: tlsActive ? 'FTPS (TLS)' : 'FTP',
+      role: 'file_access',
+      useTls: tlsActive,
+      tcpOpen: true,
+      protocolVerified: true,
+      authVerified,
+      authAttempted: hasCreds,
+      serverBanner: greet.text.slice(0, 120),
+      latencyMs: Math.max(1, Date.now() - started),
+      errorCode: authError ? 'FTPS_AUTH_FAILED' : null,
+      message: authError
+        ? authError
+        : `${tlsActive ? 'FTPS (TLS)' : 'FTP'} auf Port ${params.port} verifiziert${
+            authVerified ? ' & Anmeldung OK' : ''
+          }.`,
+    };
+  } catch (err) {
+    activeSocket?.destroy();
+    const msg = err instanceof Error ? err.message : 'FTP/FTPS nicht erreichbar';
+    return {
+      protocol: 'ftps',
+      port: params.port,
+      priority: 4,
+      label: 'FTP / FTPS',
+      role: 'file_access',
+      useTls: implicit,
+      tcpOpen: false,
+      protocolVerified: false,
+      authVerified: false,
+      authAttempted: hasCreds,
+      latencyMs: null,
+      errorCode: 'FTPS_UNREACHABLE',
+      message: `FTP/FTPS-Port ${params.port} auf ${params.hostname} nicht erreichbar (${msg}).`,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Vendor API Detection Registry (AVM, Synology, QNAP, WD, TrueNAS, OMV, Unraid)
+// ---------------------------------------------------------------------------
+export interface VendorDetectionResult {
+  vendor: NasVendorId;
+  vendorLabel: string;
+  apiResult: NasProtocolVerificationResult | null;
+  entenCenterDetected: boolean;
+  availableShares: string[];
+}
+
+export async function probeVendorApis(params: {
+  hostname: string;
+  resolvedIp: string;
+  customPort?: number | null;
+  username?: string;
+  password?: string;
+  useTls?: boolean;
+  allowLocalSelfSignedTls: boolean;
+  customCaPem?: string | null;
+}): Promise<VendorDetectionResult> {
+  const started = Date.now();
+  const availShares: string[] = [];
+
+  // 1. Optional EntenCenter Backend prüfen (NIE Pflicht!)
+  let entenCenterDetected = false;
+  const ecPorts = Array.from(
+    new Set([params.customPort || 0, 3000, 3001].filter((p) => p > 0))
+  );
+  await Promise.all(
+    ecPorts.map(async (p) => {
+      for (const sch of params.useTls === false ? ['http'] : ['http', 'https']) {
+        const res = await requestWithLocalTlsPolicy(
+          `${sch}://${params.hostname}:${p}/api/nas/auth/bootstrap`,
+          {
+            method: 'GET',
+            headers: { Accept: 'application/json' },
+            timeoutMs: 1300,
+            allowLocalSelfSignedTls: params.allowLocalSelfSignedTls,
+            customCaPem: params.customCaPem,
+          }
+        ).catch(() => null);
+        if (res && res.status >= 200 && res.status < 300) {
+          try {
+            const parsed = JSON.parse(res.body) as { hasUsers?: unknown };
+            if (typeof parsed.hasUsers === 'boolean') {
+              entenCenterDetected = true;
+            }
+          } catch {
+            // Nicht EntenCenter
+          }
+        }
+      }
+    })
+  );
+
+  // 2. Parallele Hersteller-Signaturen (Synology, QNAP, WD, TrueNAS, OMV, Unraid)
+  const checks = await Promise.all([
+    // Synology DSM (:5001 HTTPS / :5000 HTTP)
+    (async () => {
+      for (const [sch, p] of [
+        ['https', 5001],
+        ['http', 5000],
+      ] as const) {
+        const r = await requestWithLocalTlsPolicy(
+          `${sch}://${params.hostname}:${p}/webapi/query.cgi?api=SYNO.API.Info&version=1&method=query&query=SYNO.API.Auth`,
+          {
+            method: 'GET',
+            timeoutMs: 1600,
+            allowLocalSelfSignedTls: params.allowLocalSelfSignedTls,
+            customCaPem: params.customCaPem,
+          }
+        ).catch(() => null);
+        if (r && r.status === 200 && r.body.includes('SYNO.API.Auth')) {
+          return {
+            vendor: 'synology' as NasVendorId,
+            port: p,
+            useTls: sch === 'https',
+            label: `Synology DSM (${sch.toUpperCase()})`,
+            httpStatus: r.status,
+          };
+        }
+      }
+      return null;
+    })(),
+
+    // QNAP QTS / QuTS (:443 / :8080)
+    (async () => {
+      for (const [sch, p] of [
+        ['https', 443],
+        ['http', 8080],
+      ] as const) {
+        const r = await requestWithLocalTlsPolicy(
+          `${sch}://${params.hostname}:${p}/cgi-bin/authLogin.cgi`,
+          {
+            method: 'GET',
+            timeoutMs: 1600,
+            allowLocalSelfSignedTls: params.allowLocalSelfSignedTls,
+            customCaPem: params.customCaPem,
+          }
+        ).catch(() => null);
+        if (
+          r &&
+          r.status === 200 &&
+          (r.body.includes('<QDocRoot>') || r.body.toLowerCase().includes('qnap'))
+        ) {
+          return {
+            vendor: 'qnap' as NasVendorId,
+            port: p,
+            useTls: sch === 'https',
+            label: `QNAP QTS (${sch.toUpperCase()})`,
+            httpStatus: r.status,
+          };
+        }
+      }
+      return null;
+    })(),
+
+    // Western Digital My Cloud (/api/2.1/rest/device_info oder /nas/v1/locale)
+    (async () => {
+      for (const [sch, p] of [
+        ['https', 443],
+        ['http', 80],
+      ] as const) {
+        const r = await requestWithLocalTlsPolicy(
+          `${sch}://${params.hostname}:${p}/api/2.1/rest/device_info`,
+          {
+            method: 'GET',
+            timeoutMs: 1500,
+            allowLocalSelfSignedTls: params.allowLocalSelfSignedTls,
+            customCaPem: params.customCaPem,
+          }
+        ).catch(() => null);
+        if (
+          r &&
+          (r.status === 200 || r.status === 401) &&
+          (r.body.toLowerCase().includes('mycloud') ||
+            r.body.toLowerCase().includes('western digital') ||
+            r.body.toLowerCase().includes('wdc'))
+        ) {
+          return {
+            vendor: 'western_digital' as NasVendorId,
+            port: p,
+            useTls: sch === 'https',
+            label: `WD My Cloud (${sch.toUpperCase()})`,
+            httpStatus: r.status,
+          };
+        }
+      }
+      return null;
+    })(),
+
+    // TrueNAS API (/api/v2.0/system/info)
+    (async () => {
+      for (const [sch, p] of [
+        ['https', 443],
+        ['http', 80],
+      ] as const) {
+        const r = await requestWithLocalTlsPolicy(
+          `${sch}://${params.hostname}:${p}/api/v2.0/system/info`,
+          {
+            method: 'GET',
+            timeoutMs: 1500,
+            allowLocalSelfSignedTls: params.allowLocalSelfSignedTls,
+            customCaPem: params.customCaPem,
+          }
+        ).catch(() => null);
+        if (
+          r &&
+          (r.status === 200 || r.status === 401) &&
+          (r.body.toLowerCase().includes('truenas') ||
+            (r.headers['www-authenticate'] || '').toLowerCase().includes('truenas'))
+        ) {
+          return {
+            vendor: 'truenas' as NasVendorId,
+            port: p,
+            useTls: sch === 'https',
+            label: `TrueNAS API (${sch.toUpperCase()})`,
+            httpStatus: r.status,
+          };
+        }
+      }
+      return null;
+    })(),
+
+    // AVM FRITZ!Box (/login_sid.lua)
+    (async () => {
+      const probe = await FritzBoxSessionClient.probeLoginSid(
+        params.hostname,
+        params.allowLocalSelfSignedTls,
+        params.customCaPem,
+        1300
+      ).catch(() => null);
+      if (probe?.detected) {
+        return {
+          vendor: 'avm_fritzbox' as NasVendorId,
+          port: probe.httpsAvailable && params.useTls !== false ? 443 : 80,
+          useTls: Boolean(probe.httpsAvailable && params.useTls !== false),
+          label: probe.friendlyName || 'AVM FRITZ!Box Web/SID',
+          httpStatus: 200,
+        };
+      }
+      return null;
+    })(),
+  ]);
+
+  const hit = checks.find((c) => c !== null) ?? null;
+  if (hit && hit.vendor === 'avm_fritzbox') {
+    availShares.push('/FRITZ.NAS');
+  }
+
+  const vendor: NasVendorId = hit?.vendor ?? (entenCenterDetected ? 'entencenter' : 'standard_nas');
+  const apiResult: NasProtocolVerificationResult | null = hit
+    ? {
+        protocol: 'api_token',
+        port: hit.port,
+        priority: 5,
+        label: hit.label,
+        role: 'vendor_api',
+        useTls: hit.useTls,
+        tcpOpen: true,
+        protocolVerified: true,
+        authVerified: false,
+        authAttempted: false,
+        httpStatus: hit.httpStatus,
+        latencyMs: Math.max(1, Date.now() - started),
+        message: `${getVendorLabel(vendor)} über Herstellerschnittstelle (: ${hit.port}) erkannt.`,
+      }
+    : null;
+
+  return {
+    vendor,
+    vendorLabel: getVendorLabel(vendor),
+    apiResult,
+    entenCenterDetected,
+    availableShares: availShares,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Separated FRITZ!Box Track Evaluator (WebUI SID != SMB != TR-064 != UPnP)
+// ---------------------------------------------------------------------------
+export async function evaluateFritzSeparatedTracks(params: {
+  hostname: string;
+  resolvedIp: string;
+  isLan: boolean;
+  scope: NasConnectionScope;
+  username?: string;
+  password?: string;
+  shareOrPath?: string;
+  useTls?: boolean;
+  allowLocalSelfSignedTls: boolean;
+  customCaPem?: string | null;
+  smbResult?: NasProtocolVerificationResult;
+}): Promise<FritzTrackStatus | null> {
+  const probe = await FritzBoxSessionClient.probeLoginSid(
+    params.hostname,
+    params.allowLocalSelfSignedTls,
+    params.customCaPem,
+    1400
+  ).catch(() => null);
+
+  if (!probe?.detected && !params.hostname.toLowerCase().includes('fritz')) {
+    return null;
+  }
+
+  const hasPassword = (params.password ?? '').length > 0;
+  let webuiAuth = false;
+  let webuiScheme: 'http' | 'https' =
+    params.useTls && probe?.httpsAvailable ? 'https' : probe?.httpAvailable ? 'http' : 'https';
+  let webuiPort = webuiScheme === 'https' ? 443 : 80;
+  let challengeVersion: 'md5_v1' | 'pbkdf2_v2' | null = null;
+  let rights: string[] = [];
+  let webuiError: string | null = null;
+  let tr064Reachable = Boolean(probe?.tr064Available);
+  let tr064Name = probe?.friendlyName ?? null;
+
+  if (probe?.detected) {
+    if (hasPassword || !probe.requiresAuth) {
+      const client = new FritzBoxSessionClient({
+        host: params.hostname,
+        port: webuiPort,
+        useTls: webuiScheme === 'https',
+        username: params.username?.trim() || '',
+        password: params.password ?? '',
+        allowLocalSelfSignedTls: params.allowLocalSelfSignedTls,
+        customCaPem: params.customCaPem,
+      });
+      const sess = await client.getValidSession(true).catch(() => null);
+      if (sess?.ok) {
+        webuiAuth = true;
+        challengeVersion = sess.challengeVersion ?? null;
+        rights = sess.rights ?? [];
+        if (sess.effectiveScheme) webuiScheme = sess.effectiveScheme;
+        if (sess.effectivePort) webuiPort = sess.effectivePort;
+      } else {
+        webuiError = sess?.error || 'FRITZ!Box Web-Anmeldung (SID) fehlgeschlagen.';
+      }
+      if (!tr064Reachable) {
+        const tr = await client.fetchTr064DeviceInfo().catch(() => null);
+        if (tr?.friendlyName) {
+          tr064Reachable = true;
+          tr064Name = tr.friendlyName;
+        }
+      }
+    }
+  }
+
+  // UPnP/DLNA MediaServer prüfen (streng als media_only!)
+  const upnpCheck = await requestWithLocalTlsPolicy(
+    `http://${params.hostname}:49000/MediaServerDevDesc.xml`,
+    {
+      method: 'GET',
+      timeoutMs: 1200,
+      allowLocalSelfSignedTls: true,
+    }
+  ).catch(() => null);
+  const upnpReachable = Boolean(
+    upnpCheck && upnpCheck.status >= 200 && upnpCheck.status < 300 && upnpCheck.body.includes('MediaServer')
+  );
+
+  // SMB-Track prüfen (getrennt vom WebUI-SID!)
+  const smbRes =
+    params.smbResult ??
+    (await probeSmb23Protocol({
+      hostname: params.hostname,
+      resolvedIp: params.resolvedIp,
+      port: 445,
+      isLan: params.isLan,
+      scope: params.scope,
+      username: params.username,
+      password: params.password,
+      shareOrPath: params.shareOrPath || '/FRITZ.NAS',
+      timeoutMs: 3200,
+    }));
+
+  const smbPermissionHint =
+    !smbRes.authVerified && webuiAuth
+      ? 'FRITZ!Box-Benutzer benötigt in der FRITZ!Box unter System -> FRITZ!Box-Benutzer das Recht „Zugang zu NAS-Inhalten“ sowie aktiviertes SMBv2/SMBv3 (FRITZ!OS >= 7.20).'
+      : smbRes.smb1Rejected
+        ? 'FRITZ!OS nutzt veraltetes SMB 1. Bitte FRITZ!OS aktualisieren oder SMBv2/v3 aktivieren.'
+        : null;
+
+  const mismatchWarning =
+    webuiAuth && !smbRes.authVerified
+      ? 'WebUI Challenge-Response (SID) erfolgreich, aber direkter SMB-Dateizugriff (:445) fehlgeschlagen. WebUI-Login ersetzt keine SMB-Dateifreigabe.'
+      : null;
+
+  return {
+    detected: Boolean(probe?.detected || upnpReachable || smbRes.protocolVerified),
+    friendlyName: tr064Name || probe?.friendlyName || 'AVM FRITZ!Box',
+    modelName: probe?.modelName ?? null,
+    webuiSid: {
+      reachable: Boolean(probe?.detected),
+      authenticated: webuiAuth,
+      scheme: webuiScheme,
+      port: webuiPort,
+      challengeVersion,
+      rights,
+      httpsError: probe?.httpsError ?? null,
+      error: webuiError,
+    },
+    smbAccess: {
+      reachable: smbRes.tcpOpen,
+      protocolVerified: smbRes.protocolVerified,
+      authVerified: smbRes.authVerified,
+      shareVerified: Boolean(smbRes.shareVerified),
+      dialect: smbRes.smbDialect ?? null,
+      smb1Rejected: smbRes.smb1Rejected,
+      shareName: extractShareName(params.shareOrPath || '/FRITZ.NAS') || 'FRITZ.NAS',
+      error: smbRes.authVerified ? null : smbRes.message,
+      permissionHint: smbPermissionHint,
+    },
+    tr064: {
+      reachable: tr064Reachable,
+      port: 49000,
+      useTls: false,
+      friendlyName: tr064Name,
+    },
+    upnpMediaOnly: {
+      reachable: upnpReachable,
+      port: 49000,
+      mediaOnlyNote: 'UPnP/DLNA dient ausschließlich zur Medienwiedergabe, nicht für direkten SMB-Dateizugriff.',
+    },
+    mismatchWarning,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Priority Orchestrator: 1. SMB2/3 -> 2. WebDAV -> 3. SFTP -> 4. FTP/FTPS -> 5. Vendor API -> 6. UPnP (media_only)
+// ---------------------------------------------------------------------------
+export async function runUniversalNasProbe(
+  options: UniversalProbeOptions
+): Promise<UniversalNasProbeResponse> {
+  const started = Date.now();
+  const parsed = cleanHostInput(options.host);
+  const hostname = parsed.hostname || options.host.trim();
+  const explicitPort = options.port ? Number(options.port) : parsed.port;
+  const scope: NasConnectionScope =
+    options.scope ??
+    (isLocalLanTargetStrict(hostname, null) ? 'lan' : 'internet');
+  const allowLocalSelfSignedTls = options.allowLocalSelfSignedTls ?? true;
+
+  if (!hostname) {
+    return {
+      ok: false,
+      host: '',
+      resolvedIp: null,
+      isLan: false,
+      scope,
+      vpnRequiredForSmb: false,
+      detectedVendor: 'standard_nas',
+      vendorLabel: getVendorLabel('standard_nas'),
+      entenCenterDetected: false,
+      recommendedProtocol: null,
+      recommendedPort: null,
+      resultsByPriority: [],
+      userFriendlySummary: 'Bitte eine gültige NAS-Adresse (IP oder Hostname) eingeben.',
+      errors: ['Kein NAS-Hostname angegeben.'],
+      measuredAt: new Date().toISOString(),
+      durationMs: 1,
+      executedOn: 'server',
+    };
+  }
+
+  const dnsRes = await resolveHostIp(hostname);
+  if (!dnsRes.ok || !dnsRes.ip) {
+    return {
+      ok: false,
+      host: hostname,
+      resolvedIp: null,
+      isLan: isLocalLanTargetStrict(hostname, null),
+      scope,
+      vpnRequiredForSmb: false,
+      detectedVendor: 'standard_nas',
+      vendorLabel: getVendorLabel('standard_nas'),
+      entenCenterDetected: false,
+      recommendedProtocol: null,
+      recommendedPort: null,
+      resultsByPriority: [],
+      userFriendlySummary: `DNS-Auflösung für „${hostname}“ fehlgeschlagen (${dnsRes.error || 'unbekannt'}).`,
+      errors: [`DNS-Fehler für ${hostname}: ${dnsRes.error || 'Host nicht gefunden'}`],
+      measuredAt: new Date().toISOString(),
+      durationMs: Math.max(1, Date.now() - started),
+      executedOn: 'server',
+    };
+  }
+
+  const resolvedIp = dnsRes.ip;
+  const isLan = isLocalLanTargetStrict(hostname, resolvedIp);
+  const effectiveScope: NasConnectionScope =
+    options.scope ?? (isLan ? 'lan' : 'internet');
+
+  // Parallele Prüfung in strikter Priorität (ohne Port 3000 als Pflicht!)
+  const smbPort =
+    options.protocol === 'smb' && explicitPort ? explicitPort : 445;
+  const webdavPort =
+    options.protocol === 'webdav' && explicitPort
+      ? explicitPort
+      : options.useTls === false
+        ? 5005
+        : 5006;
+  const webdavTls =
+    options.protocol === 'webdav'
+      ? (options.useTls ?? (webdavPort !== 5005 && webdavPort !== 80))
+      : true;
+  const sftpPort =
+    options.protocol === 'sftp' && explicitPort ? explicitPort : 22;
+  const ftpsPort =
+    options.protocol === 'ftps' && explicitPort
+      ? explicitPort
+      : options.ftpsTlsMode === 'implicit'
+        ? 990
+        : 21;
+
+  const [smbRes, webdavHttpsRes, webdav443Res, sftpRes, ftpsRes, vendorRes, upnpMediaRes] =
+    await Promise.all([
+      probeSmb23Protocol({
+        hostname,
+        resolvedIp,
+        port: smbPort,
+        isLan,
+        scope: effectiveScope,
+        username: options.username,
+        password: options.password,
+        domainOrWorkgroup: options.domainOrWorkgroup,
+        shareOrPath: options.shareOrPath,
+      }),
+      probeWebDavProtocol({
+        hostname,
+        port: webdavPort,
+        useTls: webdavTls,
+        shareOrPath: options.shareOrPath || '/',
+        username: options.username,
+        password: options.password,
+        allowLocalSelfSignedTls,
+        customCaPem: options.customCaPem,
+      }),
+      webdavPort !== 443
+        ? probeWebDavProtocol({
+            hostname,
+            port: 443,
+            useTls: true,
+            shareOrPath: options.shareOrPath || '/remote.php/dav',
+            username: options.username,
+            password: options.password,
+            allowLocalSelfSignedTls,
+            customCaPem: options.customCaPem,
+          })
+        : Promise.resolve(null),
+      probeSftpProtocol({ hostname, resolvedIp, port: sftpPort }),
+      probeFtpsProtocol({
+        hostname,
+        resolvedIp,
+        port: ftpsPort,
+        isLan,
+        scope: effectiveScope,
+        ftpsTlsMode: options.ftpsTlsMode,
+        username: options.username,
+        password: options.password,
+        allowLocalSelfSignedTls,
+        customCaPem: options.customCaPem,
+      }),
+      probeVendorApis({
+        hostname,
+        resolvedIp,
+        customPort: explicitPort,
+        username: options.username,
+        password: options.password,
+        useTls: options.useTls,
+        allowLocalSelfSignedTls,
+        customCaPem: options.customCaPem,
+      }),
+      // UPnP/DLNA ausschließlich als Media-Server prüfen (Priorität 6, media_only!)
+      (async (): Promise<NasProtocolVerificationResult> => {
+        const t0 = Date.now();
+        const r = await requestWithLocalTlsPolicy(
+          `http://${hostname}:49000/MediaServerDevDesc.xml`,
+          { method: 'GET', timeoutMs: 1300, allowLocalSelfSignedTls: true }
+        ).catch(() => null);
+        const verified = Boolean(
+          r && r.status >= 200 && r.status < 300 && r.body.includes('MediaServer')
+        );
+        return {
+          protocol: 'fritz_upnp',
+          port: 49000,
+          priority: 6,
+          label: 'UPnP / DLNA (Nur Medien)',
+          role: 'media_only',
+          useTls: false,
+          tcpOpen: Boolean(r),
+          protocolVerified: verified,
+          authVerified: false,
+          authAttempted: false,
+          latencyMs: verified ? Math.max(1, Date.now() - t0) : null,
+          errorCode: verified ? null : 'UPNP_UNAVAILABLE',
+          message: verified
+            ? 'UPnP/DLNA MediaServer erkannt (ausschließlich für Medienwiedergabe, kein direkter SMB-Dateizugriff).'
+            : 'Kein UPnP/DLNA MediaServer auf Port 49000 aktiv.',
+        };
+      })(),
+    ]);
+
+  const effectiveWebDav = webdavHttpsRes.protocolVerified
+    ? webdavHttpsRes
+    : webdav443Res?.protocolVerified
+      ? webdav443Res
+      : webdavHttpsRes;
+
+  const fritzTracks =
+    vendorRes.vendor === 'avm_fritzbox' ||
+    hostname.toLowerCase().includes('fritz')
+      ? await evaluateFritzSeparatedTracks({
+          hostname,
+          resolvedIp,
+          isLan,
+          scope: effectiveScope,
+          username: options.username,
+          password: options.password,
+          shareOrPath: options.shareOrPath,
+          useTls: options.useTls,
+          allowLocalSelfSignedTls,
+          customCaPem: options.customCaPem,
+          smbResult: smbRes,
+        })
+      : null;
+
+  const resultsByPriority: NasProtocolVerificationResult[] = [
+    smbRes,
+    effectiveWebDav,
+    sftpRes,
+    ftpsRes,
+    ...(vendorRes.apiResult ? [vendorRes.apiResult] : []),
+    upnpMediaRes,
+  ].sort((a, b) => a.priority - b.priority);
+
+  // Bestes verifiziertes Datei-Protokoll gemäß Priorität wählen (UPnP niemals als Dateiersatz bevorzugen, außer nichts anderes geht)
+  const fileProtocols = resultsByPriority.filter(
+    (r) => r.role === 'file_access' && r.protocolVerified && !r.smb1Rejected && !r.blockedByVpnPolicy
+  );
+  const authedFile = fileProtocols.find((r) => r.authVerified);
+  const bestCandidate =
+    authedFile ??
+    fileProtocols[0] ??
+    resultsByPriority.find((r) => r.protocolVerified && !r.blockedByVpnPolicy) ??
+    null;
+
+  const errors: string[] = [];
+  if (smbRes.smb1Rejected) errors.push(smbRes.message);
+  if (smbRes.blockedByVpnPolicy) errors.push(smbRes.message);
+  if (fritzTracks?.mismatchWarning) errors.push(fritzTracks.mismatchWarning);
+  for (const r of resultsByPriority) {
+    if (r.authAttempted && !r.authVerified && r.protocolVerified && r.errorCode) {
+      errors.push(r.message);
+    }
+  }
+
+  const ok = Boolean(bestCandidate && (!options.username || bestCandidate.authVerified || bestCandidate.protocol === 'sftp'));
+  const summaryParts: string[] = [];
+  if (bestCandidate) {
+    summaryParts.push(
+      `${vendorRes.vendorLabel} unter ${hostname} (${resolvedIp}): Empfohlenes Protokoll ${bestCandidate.label} (Port ${bestCandidate.port})`
+    );
+  } else {
+    summaryParts.push(
+      `Kein verifiziertes NAS-Dateiprotokoll auf ${hostname} (${resolvedIp}) aktiv`
+    );
+  }
+  if (!isLan && effectiveScope !== 'vpn') {
+    summaryParts.push('Hinweis: Externes SMB ist ohne VPN gesperrt');
+  }
+  if (fritzTracks?.mismatchWarning) {
+    summaryParts.push('FRITZ!Box: WebUI-SID aktiv, aber SMB (:445) prüfen');
+  }
+
+  return {
+    ok: Boolean(bestCandidate),
+    host: hostname,
+    resolvedIp,
+    isLan,
+    scope: effectiveScope,
+    vpnRequiredForSmb: !isLan && effectiveScope !== 'vpn',
+    detectedVendor: vendorRes.vendor,
+    vendorLabel: vendorRes.vendorLabel,
+    entenCenterDetected: vendorRes.entenCenterDetected,
+    recommendedProtocol: bestCandidate?.protocol ?? null,
+    recommendedPort: bestCandidate?.port ?? null,
+    resultsByPriority,
+    fritzTracks,
+    availableShares: vendorRes.availableShares,
+    userFriendlySummary: summaryParts.join(' · '),
+    errors: errors.length > 0 ? errors : ok ? [] : ['Kein unterstütztes NAS-Protokoll antwortet funktionsfähig.'],
+    measuredAt: new Date().toISOString(),
+    durationMs: Math.max(1, Date.now() - started),
+    executedOn: 'server',
+  };
+}
+
+export async function testSingleUniversalProtocol(
+  options: UniversalProbeOptions & { protocol: NasProtocolId }
+): Promise<NasProtocolVerificationResult & { resolvedIp: string | null; isLan: boolean; fritzTracks?: FritzTrackStatus | null }> {
+  const parsed = cleanHostInput(options.host);
+  const hostname = parsed.hostname || options.host.trim();
+  const dnsRes = await resolveHostIp(hostname);
+  if (!dnsRes.ok || !dnsRes.ip) {
+    return {
+      protocol: options.protocol,
+      port: Number(options.port) || 445,
+      priority: 1,
+      label: options.protocol.toUpperCase(),
+      role: options.protocol === 'fritz_upnp' ? 'media_only' : 'file_access',
+      useTls: Boolean(options.useTls),
+      tcpOpen: false,
+      protocolVerified: false,
+      authVerified: false,
+      authAttempted: false,
+      latencyMs: null,
+      errorCode: 'DNS_FAILED',
+      message: `DNS-Auflösung für „${hostname}“ fehlgeschlagen (${dnsRes.error || 'Host unbekannt'}).`,
+      resolvedIp: null,
+      isLan: isLocalLanTargetStrict(hostname, null),
+    };
+  }
+
+  const resolvedIp = dnsRes.ip;
+  const isLan = isLocalLanTargetStrict(hostname, resolvedIp);
+  const scope: NasConnectionScope = options.scope ?? (isLan ? 'lan' : 'internet');
+  const explicitPort = options.port ? Number(options.port) : parsed.port;
+  const allowLocalSelfSignedTls = options.allowLocalSelfSignedTls ?? true;
+
+  if (options.protocol === 'smb') {
+    const res = await probeSmb23Protocol({
+      hostname,
+      resolvedIp,
+      port: explicitPort || 445,
+      isLan,
+      scope,
+      username: options.username,
+      password: options.password,
+      domainOrWorkgroup: options.domainOrWorkgroup,
+      shareOrPath: options.shareOrPath,
+      timeoutMs: options.timeoutMs,
+    });
+    return { ...res, resolvedIp, isLan };
+  }
+
+  if (options.protocol === 'webdav') {
+    const useTls = options.useTls ?? parsed.explicitScheme !== 'http';
+    const res = await probeWebDavProtocol({
+      hostname,
+      port: explicitPort || (useTls ? 5006 : 5005),
+      useTls,
+      shareOrPath: options.shareOrPath || '/',
+      username: options.username,
+      password: options.password,
+      allowLocalSelfSignedTls,
+      customCaPem: options.customCaPem,
+      timeoutMs: options.timeoutMs,
+    });
+    return { ...res, resolvedIp, isLan };
+  }
+
+  if (options.protocol === 'sftp') {
+    const res = await probeSftpProtocol({
+      hostname,
+      resolvedIp,
+      port: explicitPort || 22,
+      timeoutMs: options.timeoutMs,
+    });
+    return { ...res, resolvedIp, isLan };
+  }
+
+  if (options.protocol === 'ftps') {
+    const res = await probeFtpsProtocol({
+      hostname,
+      resolvedIp,
+      port: explicitPort || (options.ftpsTlsMode === 'implicit' ? 990 : 21),
+      isLan,
+      scope,
+      ftpsTlsMode: options.ftpsTlsMode,
+      username: options.username,
+      password: options.password,
+      allowLocalSelfSignedTls,
+      customCaPem: options.customCaPem,
+      timeoutMs: options.timeoutMs,
+    });
+    return { ...res, resolvedIp, isLan };
+  }
+
+  if (options.protocol === 'fritz_upnp') {
+    const tracks = await evaluateFritzSeparatedTracks({
+      hostname,
+      resolvedIp,
+      isLan,
+      scope,
+      username: options.username,
+      password: options.password,
+      shareOrPath: options.shareOrPath,
+      useTls: options.useTls,
+      allowLocalSelfSignedTls,
+      customCaPem: options.customCaPem,
+    });
+    const mediaOk = Boolean(tracks?.upnpMediaOnly.reachable || tracks?.webuiSid.reachable);
+    return {
+      protocol: 'fritz_upnp',
+      port: explicitPort || 49000,
+      priority: 6,
+      label: 'FRITZ!Box (UPnP / TR-064 / SID getrennt)',
+      role: 'media_only',
+      useTls: Boolean(tracks?.webuiSid.scheme === 'https'),
+      tcpOpen: mediaOk,
+      protocolVerified: mediaOk,
+      authVerified: Boolean(tracks?.webuiSid.authenticated),
+      authAttempted: Boolean((options.password ?? '').length > 0),
+      latencyMs: 10,
+      errorCode: mediaOk ? null : 'FRITZ_UNREACHABLE',
+      warning: tracks?.mismatchWarning ?? tracks?.upnpMediaOnly.mediaOnlyNote ?? null,
+      message: tracks?.mismatchWarning
+        ? tracks.mismatchWarning
+        : mediaOk
+          ? `FRITZ!Box erkannt (${tracks?.webuiSid.authenticated ? 'WebUI SID aktiv' : 'WebUI erreichbar'} · UPnP nur für Medien${tracks?.smbAccess.authVerified ? ' · SMB Datei-Zugriff OK' : ''}).`
+          : `FRITZ!Box unter ${hostname} nicht erreichbar.`,
+      resolvedIp,
+      isLan,
+      fritzTracks: tracks,
+    };
+  }
+
+  // api_token / nfs Fallback
+  const vendor = await probeVendorApis({
+    hostname,
+    resolvedIp,
+    customPort: explicitPort,
+    username: options.username,
+    password: options.password,
+    useTls: options.useTls,
+    allowLocalSelfSignedTls,
+    customCaPem: options.customCaPem,
+  });
+  if (vendor.apiResult) {
+    return { ...vendor.apiResult, resolvedIp, isLan };
+  }
+  return {
+    protocol: options.protocol,
+    port: explicitPort || (options.protocol === 'nfs' ? 2049 : 5001),
+    priority: 5,
+    label: options.protocol.toUpperCase(),
+    role: 'vendor_api',
+    useTls: Boolean(options.useTls),
+    tcpOpen: false,
+    protocolVerified: false,
+    authVerified: false,
+    authAttempted: false,
+    latencyMs: null,
+    errorCode: 'ENDPOINT_NOT_VERIFIED',
+    message: `Kein gültiger ${options.protocol.toUpperCase()}-Endpunkt auf ${hostname}:${explicitPort || 5001} verifiziert.`,
+    resolvedIp,
+    isLan,
+  };
+}

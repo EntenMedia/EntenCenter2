@@ -8,14 +8,18 @@ import type {
   FritzUpnpProbeResult,
   Http400DiagnosticDetail,
   NasBrowseTreeResult,
+  NasConnectionScope,
   NasDirectoryTreeEntry,
   NasProtocolId,
+  NasProtocolVerificationResult,
   NasProvisionBackendResult,
   NasSecurityCertificateInfo,
+  NasUser,
   NetworkDiagnosticFinding,
   NetworkDiscoveryMethod,
   NetworkNasDiscoveryResponse,
   NetworkPortProbeEntry,
+  UniversalNasProbeResponse,
 } from '../types/marcente';
 
 const NAS_BASE_URL_STORAGE_KEY = 'entencenter_nas_base_url';
@@ -116,6 +120,8 @@ interface AndroidBridgeWindow extends Window {
     fritzBoxChallengeLogin?: (requestJson: string) => string;
     browseFritzNasDirectories?: (requestJson: string) => string;
     provisionFritzNasBackend?: (requestJson: string) => string;
+    probeUniversalNas?: (requestJson: string) => string;
+    testNasProtocolConnection?: (requestJson: string) => string;
   };
 }
 
@@ -181,13 +187,37 @@ export function isAiStudioPreviewUrl(rawUrl: string): boolean {
   return /^https?:\/\/ais-(dev|pre)-[a-z0-9-]+\.[^/]+\.run\.app\b/i.test(rawUrl.trim());
 }
 
+export function isStrictPrivateOrLanIpClient(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!clean) return false;
+  if (clean === '::1' || clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80:')) {
+    return true;
+  }
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(clean);
+  if (!match) return false;
+  const a = Number(match[1]);
+  const b = Number(match[2]);
+  const c = Number(match[3]);
+  const d = Number(match[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return false;
+}
+
 export function isLocalOrLanHost(hostOrInput: string): boolean {
-  const clean = hostOrInput.trim().replace(/^https?:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
+  const clean = hostOrInput
+    .trim()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+    .split('/')[0]
+    .split(':')[0]
+    .replace(/^\[|\]$/g, '')
+    .toLowerCase();
   if (!clean) return false;
   if (
     clean === 'localhost' ||
-    clean === '127.0.0.1' ||
-    clean === '[::1]' ||
     clean === '::1' ||
     clean.endsWith('.local') ||
     clean.endsWith('.box') ||
@@ -197,7 +227,7 @@ export function isLocalOrLanHost(hostOrInput: string): boolean {
   ) {
     return true;
   }
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(clean);
+  return isStrictPrivateOrLanIpClient(clean);
 }
 
 export function isNativeAndroidShell(): boolean {
@@ -2756,6 +2786,452 @@ export async function provisionNasBackend(request: {
     ],
   };
 }
+
+export interface UniversalNasProbeRequest {
+  host: string;
+  port?: string | number;
+  protocol?: NasProtocolId;
+  shareOrPath?: string;
+  username?: string;
+  password?: string;
+  domainOrWorkgroup?: string;
+  useTls?: boolean;
+  ftpsTlsMode?: 'explicit' | 'implicit';
+  scope?: NasConnectionScope;
+  timeoutMs?: number;
+  serverBaseUrl?: string;
+}
+
+function redactErrorMsg(raw: string, password?: string): string {
+  let msg = raw
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[geschützt]')
+    .replace(/([?&](?:sid|password|secret|pass|token)=)[^&\s]+/gi, '$1[geschützt]');
+  if (password && password.length >= 3) {
+    msg = msg.split(password).join('[geschützt]');
+  }
+  return msg;
+}
+
+export async function probeUniversalNas(
+  request: UniversalNasProbeRequest
+): Promise<UniversalNasProbeResponse> {
+  const cleanHost = request.host.trim();
+  const isLan = isLocalOrLanHost(cleanHost);
+  const effectiveScope: NasConnectionScope = request.scope ?? (isLan ? 'lan' : 'internet');
+  const startedAt = Date.now();
+
+  if (!cleanHost) {
+    return {
+      ok: false,
+      host: '',
+      resolvedIp: null,
+      isLan: false,
+      scope: effectiveScope,
+      vpnRequiredForSmb: false,
+      detectedVendor: 'standard_nas',
+      vendorLabel: 'Standard-NAS',
+      entenCenterDetected: false,
+      recommendedProtocol: null,
+      recommendedPort: null,
+      resultsByPriority: [],
+      fritzTracks: null,
+      userFriendlySummary: 'Bitte gib zuerst Hostname oder IP-Adresse des NAS ein.',
+      errors: ['Kein Zielhost angegeben.'],
+      measuredAt: new Date().toISOString(),
+      durationMs: 1,
+      executedOn: isNativeAndroidShell() ? 'android_native' : 'browser_fallback',
+    };
+  }
+
+  // 1. Auf Android direkt nativ im lokalen Socket/TLS/SMB-Stack prüfen (kein Port 3000 nötig!)
+  if (isNativeAndroidShell()) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.probeUniversalNas) {
+        const raw = bridge.probeUniversalNas(
+          JSON.stringify({
+            host: cleanHost,
+            port: request.port ? Number(request.port) : undefined,
+            protocol: request.protocol,
+            shareOrPath: request.shareOrPath ?? '/',
+            username: request.username?.trim() ?? '',
+            password: request.password ?? '',
+            domainOrWorkgroup: request.domainOrWorkgroup ?? '',
+            useTls: request.useTls,
+            ftpsTlsMode: request.ftpsTlsMode ?? 'explicit',
+            scope: effectiveScope,
+            timeoutMs: request.timeoutMs ?? 3000,
+          })
+        );
+        if (raw) {
+          return JSON.parse(raw) as UniversalNasProbeResponse;
+        }
+      }
+    } catch {
+      // Fallback unten
+    }
+  }
+
+  // 2. Server-seitige universelle Protokoll-Analyse (/api/nas/universal/probe)
+  const base = request.serverBaseUrl ? normalizeNasBaseUrl(request.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base ? `${base}/api/nas/universal/probe` : resolveNasUrl('/api/nas/universal/probe');
+    try {
+      const res = await nasFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: cleanHost,
+            port: request.port,
+            protocol: request.protocol,
+            shareOrPath: request.shareOrPath ?? '/',
+            username: request.username?.trim() ?? '',
+            password: request.password ?? '',
+            domainOrWorkgroup: request.domainOrWorkgroup ?? '',
+            useTls: request.useTls,
+            ftpsTlsMode: request.ftpsTlsMode ?? 'explicit',
+            scope: effectiveScope,
+            timeoutMs: request.timeoutMs,
+          }),
+        },
+        9000
+      );
+      const data = (await res.json().catch(() => null)) as UniversalNasProbeResponse & { error?: string } | null;
+      if (res.ok && data && Array.isArray(data.resultsByPriority)) {
+        return data;
+      }
+      if (res.status === 400 || res.status === 404) {
+        return {
+          ok: false,
+          host: cleanHost,
+          resolvedIp: null,
+          isLan,
+          scope: effectiveScope,
+          vpnRequiredForSmb: !isLan && effectiveScope !== 'vpn',
+          detectedVendor: cleanHost.toLowerCase().includes('fritz') ? 'avm_fritzbox' : 'standard_nas',
+          vendorLabel: cleanHost.toLowerCase().includes('fritz') ? 'AVM FRITZ!Box / FRITZ!NAS' : 'Standard-NAS',
+          entenCenterDetected: false,
+          recommendedProtocol: null,
+          recommendedPort: null,
+          resultsByPriority: [],
+          fritzTracks: null,
+          userFriendlySummary:
+            res.status === 404
+              ? `Kein EntenCenter-:3000-Backend auf "${cleanHost}" (HTTP 404). Verwende die Android-APK oder ein lokales NAS-Backend für native SMB/SFTP/FTPS-Prüfung.`
+              : redactErrorMsg(
+                  data?.error || `HTTP 400 von "${cleanHost}": Endpunkt gehört zu einem anderen NAS-Dienst, nicht zum EntenCenter-API-Server.`,
+                  request.password
+                ),
+          errors: [
+            res.status === 404
+              ? 'EntenCenter-Backend-Endpunkt nicht vorhanden (HTTP 404). Port 3000 ist für die direkte NAS-Anmeldung in der Android-App nicht erforderlich.'
+              : `HTTP 400: Endpunkt auf "${cleanHost}" erwartet ein anderes Protokoll.`,
+          ],
+          measuredAt: new Date().toISOString(),
+          durationMs: Math.max(1, Date.now() - startedAt),
+          executedOn: 'browser_fallback',
+        };
+      }
+    } catch {
+      // Fallback
+    }
+  }
+
+  return {
+    ok: false,
+    host: cleanHost,
+    resolvedIp: null,
+    isLan,
+    scope: effectiveScope,
+    vpnRequiredForSmb: !isLan && effectiveScope !== 'vpn',
+    detectedVendor: cleanHost.toLowerCase().includes('fritz') ? 'avm_fritzbox' : 'standard_nas',
+    vendorLabel: cleanHost.toLowerCase().includes('fritz') ? 'AVM FRITZ!Box / FRITZ!NAS' : 'Standard-NAS',
+    entenCenterDetected: false,
+    recommendedProtocol: null,
+    recommendedPort: null,
+    resultsByPriority: [],
+    fritzTracks: null,
+    userFriendlySummary:
+      'Direkte TCP/SMB/SFTP-Prüfung steht im Browser ohne lokales Backend nicht zur Verfügung — nutze die Android-APK oder starte das EntenCenter-Backend.',
+    errors: ['Universeller Protokoll-Scanner im aktuellen Browser-Kontext nicht erreichbar.'],
+    measuredAt: new Date().toISOString(),
+    durationMs: Math.max(1, Date.now() - startedAt),
+    executedOn: 'browser_fallback',
+  };
+}
+
+export async function testUniversalNasConnection(
+  request: UniversalNasProbeRequest & { protocol: NasProtocolId }
+): Promise<{
+  ok: boolean;
+  verification: NasProtocolVerificationResult | null;
+  error?: string | null;
+}> {
+  const cleanHost = request.host.trim();
+  const isLan = isLocalOrLanHost(cleanHost);
+  const effectiveScope: NasConnectionScope = request.scope ?? (isLan ? 'lan' : 'internet');
+
+  if (request.protocol === 'smb' && !isLan && effectiveScope !== 'vpn') {
+    const vpnMsg =
+      'SMB (Port 445) darf aus Sicherheitsgründen nicht ungeschützt über das öffentliche Internet verwendet werden. Bitte aktiviere zuerst VPN (WireGuard/IPSec) oder wechsle auf WebDAV über HTTPS / SFTP.';
+    return {
+      ok: false,
+      verification: {
+        protocol: 'smb',
+        port: Number(request.port) || 445,
+        priority: 1,
+        label: 'SMB 2/3',
+        role: 'file_access',
+        useTls: false,
+        tcpOpen: false,
+        protocolVerified: false,
+        authVerified: false,
+        authAttempted: false,
+        blockedByVpnPolicy: true,
+        latencyMs: null,
+        errorCode: 'SMB_INTERNET_BLOCKED_VPN_REQUIRED',
+        message: vpnMsg,
+      },
+      error: vpnMsg,
+    };
+  }
+
+  if (isNativeAndroidShell()) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.testNasProtocolConnection) {
+        const raw = bridge.testNasProtocolConnection(
+          JSON.stringify({
+            host: cleanHost,
+            port: request.port ? Number(request.port) : undefined,
+            protocol: request.protocol,
+            shareOrPath: request.shareOrPath ?? '/',
+            username: request.username?.trim() ?? '',
+            password: request.password ?? '',
+            domainOrWorkgroup: request.domainOrWorkgroup ?? '',
+            useTls: request.useTls,
+            ftpsTlsMode: request.ftpsTlsMode ?? 'explicit',
+            scope: effectiveScope,
+            timeoutMs: request.timeoutMs ?? 3200,
+          })
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            ok?: boolean;
+            verification?: NasProtocolVerificationResult | null;
+            error?: string | null;
+          };
+          return {
+            ok: Boolean(parsed.ok),
+            verification: parsed.verification ?? null,
+            error: parsed.error ? redactErrorMsg(parsed.error, request.password) : null,
+          };
+        }
+      }
+    } catch {
+      // Server-Fallback
+    }
+  }
+
+  const base = request.serverBaseUrl ? normalizeNasBaseUrl(request.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base ? `${base}/api/nas/universal/test` : resolveNasUrl('/api/nas/universal/test');
+    try {
+      const res = await nasFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: cleanHost,
+            port: request.port,
+            protocol: request.protocol,
+            shareOrPath: request.shareOrPath ?? '/',
+            username: request.username?.trim() ?? '',
+            password: request.password ?? '',
+            domainOrWorkgroup: request.domainOrWorkgroup ?? '',
+            useTls: request.useTls,
+            ftpsTlsMode: request.ftpsTlsMode ?? 'explicit',
+            scope: effectiveScope,
+          }),
+        },
+        7500
+      );
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        verification?: NasProtocolVerificationResult | null;
+        error?: string | null;
+      } | null;
+      if (data && (typeof data.ok === 'boolean' || data.verification)) {
+        return {
+          ok: Boolean(data.ok),
+          verification: data.verification ?? null,
+          error: data.error ? redactErrorMsg(data.error, request.password) : null,
+        };
+      }
+      if (res.status === 400 || res.status === 404) {
+        return {
+          ok: false,
+          verification: null,
+          error:
+            res.status === 404
+              ? `Endpunkt auf "${cleanHost}" nicht vorhanden (HTTP 404) — kein EntenCenter-Backend nötig, falls du direkt per Android-App verbindest.`
+              : `HTTP 400: Gegenstelle auf "${cleanHost}" hat einen anderen Dienst-Endpunkt.`,
+        };
+      }
+    } catch {
+      // Fallback
+    }
+  }
+
+  return {
+    ok: false,
+    verification: null,
+    error: `Verbindungstest zu "${cleanHost}" (${request.protocol.toUpperCase()}) im aktuellen Browser-Kontext nicht möglich.`,
+  };
+}
+
+export async function loginUniversalNas(request: {
+  host: string;
+  port?: string | number;
+  protocol?: NasProtocolId | 'auto';
+  shareOrPath?: string;
+  username?: string;
+  password?: string;
+  displayName?: string;
+  domainOrWorkgroup?: string;
+  useTls?: boolean;
+  ftpsTlsMode?: 'explicit' | 'implicit';
+  scope?: NasConnectionScope;
+  serverBaseUrl?: string;
+}): Promise<{
+  ok: boolean;
+  token?: string;
+  user?: NasUser;
+  verification?: NasProtocolVerificationResult | null;
+  probe?: UniversalNasProbeResponse | null;
+  warning?: string | null;
+  error?: string | null;
+}> {
+  const cleanHost = request.host.trim();
+  const base = request.serverBaseUrl ? normalizeNasBaseUrl(request.serverBaseUrl) : getNasBaseUrl();
+
+  // Wenn ein EntenCenter-Backend erreichbar ist (Browser oder konfiguriertes Server-Backend), serverseitig einloggen
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base ? `${base}/api/nas/universal/login` : resolveNasUrl('/api/nas/universal/login');
+    try {
+      const res = await nasFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(request),
+        },
+        10000
+      );
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        token?: string;
+        user?: NasUser;
+        verification?: NasProtocolVerificationResult | null;
+        probe?: UniversalNasProbeResponse | null;
+        warning?: string | null;
+        error?: string | null;
+      } | null;
+
+      if (res.ok && data?.ok && data.token && data.user) {
+        return {
+          ok: true,
+          token: data.token,
+          user: data.user,
+          verification: data.verification ?? null,
+          probe: data.probe ?? null,
+          warning: data.warning ?? null,
+        };
+      }
+      if (data && (data.error || data.verification || data.probe)) {
+        return {
+          ok: false,
+          verification: data.verification ?? null,
+          probe: data.probe ?? null,
+          error: data.error ? redactErrorMsg(data.error, request.password) : 'NAS-Anmeldung fehlgeschlagen.',
+        };
+      }
+      if (res.status === 400 || res.status === 404) {
+        // Bei fehlendem :3000-Backend unten auf direkte native NAS-Prüfung ausweichen
+      }
+    } catch {
+      // Direkt-Fallback unten
+    }
+  }
+
+  // Direkt-NAS-Pfad (ohne Port 3000!) z. B. in Android APK direkt gegen FRITZ!NAS / Synology / QNAP / WD / SMB / WebDAV / SFTP / FTPS
+  const probe =
+    !request.protocol || request.protocol === 'auto'
+      ? await probeUniversalNas({
+          host: cleanHost,
+          port: request.port,
+          shareOrPath: request.shareOrPath,
+          username: request.username,
+          password: request.password,
+          domainOrWorkgroup: request.domainOrWorkgroup,
+          useTls: request.useTls,
+          ftpsTlsMode: request.ftpsTlsMode,
+          scope: request.scope,
+        })
+      : null;
+
+  const chosenProtocol: NasProtocolId =
+    request.protocol && request.protocol !== 'auto'
+      ? request.protocol
+      : probe?.recommendedProtocol ?? 'smb';
+
+  const testRes =
+    probe && probe.recommendedProtocol
+      ? {
+          ok: probe.ok,
+          verification:
+            probe.resultsByPriority.find((r) => r.protocol === probe.recommendedProtocol) ?? null,
+          error: probe.ok ? null : probe.errors[0] || probe.userFriendlySummary,
+        }
+      : await testUniversalNasConnection({
+          host: cleanHost,
+          port: request.port,
+          protocol: chosenProtocol,
+          shareOrPath: request.shareOrPath,
+          username: request.username,
+          password: request.password,
+          domainOrWorkgroup: request.domainOrWorkgroup,
+          useTls: request.useTls,
+          ftpsTlsMode: request.ftpsTlsMode,
+          scope: request.scope,
+        });
+
+  if (!testRes.ok || !testRes.verification?.protocolVerified) {
+    return {
+      ok: false,
+      verification: testRes.verification,
+      probe,
+      error:
+        testRes.error ||
+        probe?.errors[0] ||
+        `Direkte NAS-Anmeldung an "${cleanHost}" fehlgeschlagen.`,
+    };
+  }
+
+  return {
+    ok: true,
+    verification: testRes.verification,
+    probe,
+    warning:
+      chosenProtocol === 'fritz_upnp'
+        ? 'UPnP/DLNA ist ausschließlich als Medienquelle aktiv — für direkten Datei-/Ordnerzugriff bitte SMB 2/3 oder WebDAV verwenden.'
+        : testRes.verification.warning ?? null,
+  };
+}
+
 
 
 

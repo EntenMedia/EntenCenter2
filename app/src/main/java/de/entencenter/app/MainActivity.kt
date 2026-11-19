@@ -192,17 +192,20 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getLocalOnboardingBuffer(): String {
-            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            val stored = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getString(KEY_ONBOARDING_BUFFER, "") ?: ""
+            return SecureVaultHelper.decryptString(stored)
         }
 
         @JavascriptInterface
         fun setLocalOnboardingBuffer(jsonPayload: String?): Boolean {
             val clean = jsonPayload?.trim() ?: ""
+            val valueToStore = if (clean.isEmpty()) "" else SecureVaultHelper.encryptString(clean)
+            if (clean.isNotEmpty() && valueToStore.isEmpty()) return false
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .apply {
-                    if (clean.isEmpty()) remove(KEY_ONBOARDING_BUFFER) else putString(KEY_ONBOARDING_BUFFER, clean)
+                    if (valueToStore.isEmpty()) remove(KEY_ONBOARDING_BUFFER) else putString(KEY_ONBOARDING_BUFFER, valueToStore)
                 }
                 .apply()
             return true
@@ -215,6 +218,24 @@ class MainActivity : AppCompatActivity() {
                 .remove(KEY_ONBOARDING_BUFFER)
                 .apply()
             return true
+        }
+
+        @JavascriptInterface
+        fun isKeystoreProtected(): Boolean = SecureVaultHelper.isKeystoreAvailable()
+
+        @JavascriptInterface
+        fun saveEncryptedNasVault(jsonPayload: String?): Boolean {
+            return SecureVaultHelper.saveMultiNasVault(applicationContext, jsonPayload)
+        }
+
+        @JavascriptInterface
+        fun loadEncryptedNasVault(): String {
+            return SecureVaultHelper.loadMultiNasVault(applicationContext)
+        }
+
+        @JavascriptInterface
+        fun clearEncryptedNasVault(): Boolean {
+            return SecureVaultHelper.clearMultiNasVault(applicationContext)
         }
 
         @JavascriptInterface
@@ -389,6 +410,24 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun scanFritzUpnp(): String {
             return performQuickFritzTr064Probe().toString()
+        }
+
+        @JavascriptInterface
+        fun probeUniversalNas(requestJson: String?): String {
+            return NasProtocolProbeHelper.probeUniversalNasJson(
+                requestJson = requestJson ?: "{}",
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            )
+        }
+
+        @JavascriptInterface
+        fun testNasProtocolConnection(requestJson: String?): String {
+            return NasProtocolProbeHelper.testSingleProtocolJson(
+                requestJson = requestJson ?: "{}",
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            )
         }
     }
 
@@ -2243,17 +2282,28 @@ class MainActivity : AppCompatActivity() {
                         val p49000 = isPortOpen(targetIp, 49000, 110)
 
                         if (p445) {
-                            addServiceToDevice(
-                                ip = targetIp,
+                            val smbCheck = NasProtocolProbeHelper.probeSmb23(
                                 hostname = targetIp,
-                                displayName = "Heim-NAS ($targetIp)",
-                                protocol = "smb",
-                                serviceType = "_smb._tcp.",
+                                resolvedIp = targetIp,
                                 port = 445,
-                                label = "SMB / CIFS",
-                                method = "port_probe",
-                                path = "/Medien"
+                                isLan = true,
+                                scope = "lan",
+                                timeoutMs = 600
                             )
+                            if (smbCheck.optBoolean("protocolVerified", false)) {
+                                val dialectStr = smbCheck.optString("smbDialect", "SMB 2/3")
+                                addServiceToDevice(
+                                    ip = targetIp,
+                                    hostname = targetIp,
+                                    displayName = "Heim-NAS ($targetIp)",
+                                    protocol = "smb",
+                                    serviceType = "_smb._tcp.",
+                                    port = 445,
+                                    label = "$dialectStr (Dateizugriff)",
+                                    method = "port_probe",
+                                    path = "/Medien"
+                                )
+                            }
                         }
 
                         if (p80 || p443 || p49000) {
@@ -2365,6 +2415,53 @@ class MainActivity : AppCompatActivity() {
                                 scheme = "https",
                                 path = "/Medien"
                             )
+                        }
+                        if (isPortOpen(targetIp, 8080, 100)) {
+                            try {
+                                val qnapConn = (URL("http://$targetIp:8080/cgi-bin/authLogin.cgi").openConnection() as HttpURLConnection).apply {
+                                    connectTimeout = 500; readTimeout = 500
+                                }
+                                val body = qnapConn.inputStream?.bufferedReader()?.use { it.readText() } ?: ""
+                                qnapConn.disconnect()
+                                if (body.contains("<QDocRoot>", true) || body.contains("qnap", true)) {
+                                    addServiceToDevice(
+                                        ip = targetIp,
+                                        hostname = targetIp,
+                                        displayName = "QNAP NAS ($targetIp)",
+                                        protocol = "api_token",
+                                        serviceType = "_http._tcp.",
+                                        port = 8080,
+                                        label = "QNAP QTS (HTTP)",
+                                        method = "port_probe",
+                                        scheme = "http",
+                                        path = "/cgi-bin/authLogin.cgi"
+                                    )
+                                }
+                            } catch (_: Exception) {}
+                        }
+                        if (p80) {
+                            try {
+                                val wdConn = (URL("http://$targetIp/api/2.1/rest/device_info").openConnection() as HttpURLConnection).apply {
+                                    connectTimeout = 450; readTimeout = 450
+                                }
+                                val code = wdConn.responseCode
+                                val body = (if (code in 200..399) wdConn.inputStream else wdConn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+                                wdConn.disconnect()
+                                if (body.contains("mycloud", true) || body.contains("western digital", true) || body.contains("wdc", true)) {
+                                    addServiceToDevice(
+                                        ip = targetIp,
+                                        hostname = targetIp,
+                                        displayName = "WD My Cloud ($targetIp)",
+                                        protocol = "api_token",
+                                        serviceType = "_http._tcp.",
+                                        port = 80,
+                                        label = "Western Digital My Cloud",
+                                        method = "port_probe",
+                                        scheme = "http",
+                                        path = "/api/2.1/rest/device_info"
+                                    )
+                                }
+                            } catch (_: Exception) {}
                         }
                     }
                 )

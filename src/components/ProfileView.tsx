@@ -1032,6 +1032,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       TrueNAS: 'TrueNAS Scale',
       Unraid: 'Unraid',
       OpenMediaVault: 'OpenMediaVault',
+      'Western Digital': 'Western Digital',
       'FRITZ!Box': 'Synology DSM',
       'Standard NAS': 'Synology DSM',
     };

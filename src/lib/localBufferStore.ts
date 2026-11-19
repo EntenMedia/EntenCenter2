@@ -8,6 +8,7 @@ import {
   diagnoseNativeServerConnection,
   isMixedContentBlocked,
   isNativeAndroidShell,
+  loginUniversalNas,
   nasFetch,
   nativeAndroidFetch,
   type NativeServerDiagnosis,
@@ -15,6 +16,11 @@ import {
   resolveNasUrl,
   setNasBaseUrl,
 } from './nasClient';
+import {
+  decryptBrowserSecret,
+  encryptBrowserSecret,
+  redactSensitiveText,
+} from './secureCredentialVault';
 
 const BUFFER_STORAGE_KEY = 'entencenter_onboarding_buffer_v1';
 const INDEXED_DB_NAME = 'entencenter_ondevice_db';
@@ -179,39 +185,137 @@ export function readLocalOnboardingBuffer(): LocalOnboardingBuffer | null {
 
 export async function hydrateLocalOnboardingBufferFromIndexedDb(): Promise<LocalOnboardingBuffer | null> {
   const syncExisting = readLocalOnboardingBuffer();
-  if (syncExisting) return syncExisting;
   const idbRaw = await readBufferFromIndexedDb();
-  const parsed = parseBufferJson(idbRaw);
-  if (parsed) {
-    writeLocalOnboardingBuffer(parsed);
+  if (idbRaw) {
+    try {
+      const parsed = JSON.parse(idbRaw) as Partial<LocalOnboardingBuffer> & {
+        encryptedUserPassword?: unknown;
+        encryptedNasSecret?: unknown;
+        encryptedFritzPassword?: unknown;
+      };
+      if (
+        parsed &&
+        parsed.version === 1 &&
+        typeof parsed.localToken === 'string' &&
+        parsed.localToken.startsWith(LOCAL_FALLBACK_TOKEN_PREFIX) &&
+        parsed.user &&
+        typeof parsed.user.username === 'string'
+      ) {
+        const decPass = await decryptBrowserSecret(
+          parsed.encryptedUserPassword as Parameters<typeof decryptBrowserSecret>[0]
+        );
+        const decNasSecret = await decryptBrowserSecret(
+          parsed.encryptedNasSecret as Parameters<typeof decryptBrowserSecret>[0]
+        );
+        const decFritzSecret = await decryptBrowserSecret(
+          parsed.encryptedFritzPassword as Parameters<typeof decryptBrowserSecret>[0]
+        );
+        const hydrated: LocalOnboardingBuffer = {
+          ...(parsed as LocalOnboardingBuffer),
+          user: {
+            ...parsed.user,
+            password: decPass || parsed.user.password || '',
+          },
+          nasConnection: parsed.nasConnection
+            ? {
+                ...parsed.nasConnection,
+                secret: decNasSecret || parsed.nasConnection.secret || '',
+                fritzPassword: decFritzSecret || parsed.nasConnection.fritzPassword,
+              }
+            : null,
+        };
+        if (!syncExisting || (!syncExisting.user.password && hydrated.user.password)) {
+          return hydrated;
+        }
+      }
+    } catch {
+      // Fallback
+    }
   }
-  return parsed;
+  return syncExisting;
+}
+
+async function writeEncryptedWebIdbBuffer(buffer: LocalOnboardingBuffer): Promise<void> {
+  const encUserPass = buffer.user.password ? await encryptBrowserSecret(buffer.user.password) : null;
+  const encNasSecret = buffer.nasConnection?.secret
+    ? await encryptBrowserSecret(buffer.nasConnection.secret)
+    : null;
+  const encFritzPass = buffer.nasConnection?.fritzPassword
+    ? await encryptBrowserSecret(buffer.nasConnection.fritzPassword)
+    : null;
+
+  const securedPayload = {
+    ...buffer,
+    user: {
+      ...buffer.user,
+      password: encUserPass ? '' : buffer.user.password,
+    },
+    nasConnection: buffer.nasConnection
+      ? {
+          ...buffer.nasConnection,
+          secret: encNasSecret ? '' : buffer.nasConnection.secret,
+          fritzPassword: encFritzPass ? undefined : buffer.nasConnection.fritzPassword,
+        }
+      : null,
+    encryptedUserPassword: encUserPass,
+    encryptedNasSecret: encNasSecret,
+    encryptedFritzPassword: encFritzPass,
+    updatedAt: new Date().toISOString(),
+  };
+  await writeBufferToIndexedDb(JSON.stringify(securedPayload));
 }
 
 export function writeLocalOnboardingBuffer(buffer: LocalOnboardingBuffer): void {
   if (typeof window === 'undefined') return;
-  const serialized = JSON.stringify({
+  const sanitizedBuffer: LocalOnboardingBuffer = {
     ...buffer,
+    lastTestError: buffer.lastTestError
+      ? redactSensitiveText(buffer.lastTestError, [
+          buffer.user.password,
+          buffer.nasConnection?.secret,
+          buffer.nasConnection?.fritzPassword,
+        ])
+      : null,
     updatedAt: new Date().toISOString(),
-  });
+  };
+  const serialized = JSON.stringify(sanitizedBuffer);
 
   if (isNativeAndroidShell()) {
     try {
-      (window as AndroidBufferBridgeWindow).EntenCenterAndroid?.setLocalOnboardingBuffer?.(
+      const savedNative = (window as AndroidBufferBridgeWindow).EntenCenterAndroid?.setLocalOnboardingBuffer?.(
         serialized
       );
+      if (savedNative) {
+        // Auf Android ist der vollständige Puffer im AndroidKeyStore verschlüsselt — nichts Unverschlüsseltes in localStorage ablegen
+        return;
+      }
     } catch {
       // Optional
     }
   }
 
+  // Im Web-Browser Klartext-Passwörter nicht im localStorage ablegen; verschlüsselt in WebCrypto+IndexedDB sichern
+  const redactedForStorage: LocalOnboardingBuffer = {
+    ...sanitizedBuffer,
+    user: {
+      ...sanitizedBuffer.user,
+      password: '',
+    },
+    nasConnection: sanitizedBuffer.nasConnection
+      ? {
+          ...sanitizedBuffer.nasConnection,
+          secret: '',
+          fritzPassword: undefined,
+        }
+      : null,
+  };
   try {
-    window.localStorage.setItem(BUFFER_STORAGE_KEY, serialized);
+    window.localStorage.setItem(BUFFER_STORAGE_KEY, JSON.stringify(redactedForStorage));
   } catch {
     // Speicherfehler ignorieren
   }
 
-  void writeBufferToIndexedDb(serialized);
+  void writeEncryptedWebIdbBuffer(sanitizedBuffer);
 }
 
 export async function clearLocalOnboardingBuffer(): Promise<void> {
@@ -406,10 +510,52 @@ export async function testAndTransferLocalBufferToNas(options: {
   }
 
   if (reachableTarget === undefined) {
+    const effectiveNasConnForDirect =
+      options.overrideNasConnection !== undefined
+        ? options.overrideNasConnection
+        : options.buffer.nasConnection;
+    const directHost = effectiveNasConnForDirect?.host?.trim() || rawServerInput;
+
+    // Ohne :3000-Backend direkt über das gewählte NAS-Protokoll (SMB 2/3, WebDAV, SFTP, FTPS, Vendor-API) anmelden
+    if (effectiveNasConnForDirect?.protocol && directHost) {
+      const directRes = await loginUniversalNas({
+        host: directHost,
+        port: effectiveNasConnForDirect.port,
+        protocol: effectiveNasConnForDirect.protocol,
+        shareOrPath: effectiveNasConnForDirect.shareOrPath,
+        username: effectiveNasConnForDirect.username || options.buffer.user.username,
+        password: effectiveNasConnForDirect.secret || options.buffer.user.password,
+        domainOrWorkgroup: effectiveNasConnForDirect.domainOrWorkgroup,
+        useTls: effectiveNasConnForDirect.useTls,
+        ftpsTlsMode: effectiveNasConnForDirect.ftpsTlsMode,
+        scope: options.buffer.connectionScope === 'internet' ? 'internet' : 'lan',
+      }).catch(() => null);
+
+      if (directRes?.ok && directRes.verification?.protocolVerified) {
+        if (directRes.token && directRes.user) {
+          await clearLocalOnboardingBuffer();
+          return {
+            ok: true,
+            token: directRes.token,
+            user: directRes.user,
+            resolvedServerUrl: directHost,
+            purgedLocalBuffer: true,
+          };
+        }
+        return {
+          ok: true,
+          token: options.buffer.localToken,
+          user: toNasUserFromBuffer(options.buffer),
+          resolvedServerUrl: directHost,
+          purgedLocalBuffer: false,
+        };
+      }
+    }
+
     const targetLabel = normalizeNasBaseUrl(rawServerInput) || usableCandidates[0] || window.location.origin;
     const errMsg = diag?.detail
-      ? `${diag.detail} Die lokalen Daten bleiben sicher im On-Device-Puffer gespeichert.`
-      : `NAS-Server unter "${targetLabel}" noch nicht erreichbar. Die lokalen Daten bleiben sicher im On-Device-Puffer gespeichert.`;
+      ? `${diag.detail} Die lokalen Daten bleiben sicher im geschützten On-Device-Puffer gespeichert.`
+      : `NAS-Server unter "${targetLabel}" noch nicht erreichbar. Die lokalen Daten bleiben sicher im geschützten On-Device-Puffer gespeichert.`;
     writeLocalOnboardingBuffer({
       ...options.buffer,
       serverUrl: rawServerInput ? normalizeNasBaseUrl(rawServerInput) || rawServerInput : '',

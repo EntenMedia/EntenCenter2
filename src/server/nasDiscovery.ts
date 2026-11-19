@@ -4,6 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import type { Request } from 'express';
 import { requestWithLocalTlsPolicy } from './localTlsFetch.ts';
+import { probeSftpProtocol, probeSmb23Protocol } from './nasProtocolProber.ts';
 import type {
   DiscoveredNasDevice,
   DiscoveredNasService,
@@ -44,6 +45,8 @@ const KNOWN_LOCAL_NAS_HOSTNAMES = [
   'tower.local',
   'openmediavault.local',
   'omv.local',
+  'mycloud.local',
+  'wdmycloud.local',
   'nas.local',
   'fritz.nas',
   'fritz.box',
@@ -462,6 +465,9 @@ function detectVendor(
   }
   if (lower.includes('qnap') || lower.includes('qts') || services.some((s) => s.port === '8080')) {
     return 'QNAP';
+  }
+  if (lower.includes('western digital') || lower.includes('mycloud') || lower.includes('wdc')) {
+    return 'Western Digital';
   }
   if (lower.includes('truenas') || lower.includes('freenas') || lower.includes('ixsystems')) {
     return 'TrueNAS';
@@ -1047,7 +1053,7 @@ export async function discoverLocalNasDevices(
     }
   }
 
-  // 2. SSDP UPnP/DLNA Treffer einarbeiten
+  // 2. SSDP UPnP/DLNA Treffer einarbeiten (streng als Medienquelle markiert, kein Ersatz für SMB)
   for (const hit of ssdpHits) {
     if (!hit.ip || parseIpv4Int(hit.ip) === null) continue;
     const dev = ensureDevice(hit.ip, hit.ip, hit.name, 'ssdp');
@@ -1056,7 +1062,7 @@ export async function discoverLocalNasDevices(
       protocol: isFritz ? 'fritz_upnp' : 'api_token',
       serviceType: 'ssdp:mediaserver',
       port: hit.port,
-      label: isFritz ? 'FRITZ!Box UPnP/DLNA' : 'UPnP / DLNA MediaServer',
+      label: isFritz ? 'FRITZ!Box UPnP/DLNA (Nur Medien)' : 'UPnP / DLNA MediaServer (Nur Medien)',
       scheme: 'http',
       path: isFritz ? '/MediaServer' : '/',
     });
@@ -1236,7 +1242,23 @@ export async function discoverLocalNasDevices(
               });
             }
           } else if (p === 445) {
-            addService(dev, { protocol: 'smb', serviceType: '_smb._tcp.local', port: '445', label: 'SMB / CIFS', path: '/Medien' });
+            const smbCheck = await probeSmb23Protocol({
+              hostname: ip,
+              resolvedIp: ip,
+              port: 445,
+              isLan: true,
+              scope: 'lan',
+              timeoutMs: 650,
+            });
+            if (smbCheck.protocolVerified && !smbCheck.smb1Rejected) {
+              addService(dev, {
+                protocol: 'smb',
+                serviceType: '_smb._tcp.local',
+                port: '445',
+                label: `${smbCheck.smbDialect || 'SMB 2/3'} (Dateizugriff)`,
+                path: '/Medien',
+              });
+            }
           } else if (p === 5000) {
             addService(dev, { protocol: 'api_token', serviceType: '_http._tcp.local', port: '5000', label: 'Synology DSM (HTTP)', scheme: 'http', path: '/api/v3' });
           } else if (p === 5001) {
@@ -1248,7 +1270,15 @@ export async function discoverLocalNasDevices(
           } else if (p === 2049) {
             addService(dev, { protocol: 'nfs', serviceType: '_nfs._tcp.local', port: '2049', label: 'NFS', path: '/volume1/video' });
           } else if (p === 22) {
-            addService(dev, { protocol: 'sftp', serviceType: '_sftp-ssh._tcp.local', port: '22', label: 'SFTP / SSH', path: '/mnt/nas/medien' });
+            const sftpCheck = await probeSftpProtocol({
+              hostname: ip,
+              resolvedIp: ip,
+              port: 22,
+              timeoutMs: 550,
+            });
+            if (sftpCheck.protocolVerified) {
+              addService(dev, { protocol: 'sftp', serviceType: '_sftp-ssh._tcp.local', port: '22', label: 'SFTP / SSH-2.0', path: '/mnt/nas/medien' });
+            }
           } else if (p === 21) {
             addService(dev, { protocol: 'ftps', serviceType: '_ftp._tcp.local', port: '21', label: 'FTP / FTPS', path: '/' });
           } else if (p === 49000 || p === 49443) {
@@ -1320,14 +1350,14 @@ export async function discoverLocalNasDevices(
       const serviceLabels = dev.services.map((s) => `${s.serviceType} ${s.label}`).join(' ');
       const vendor = detectVendor(`${dev.name} ${dev.hostname} ${txtHint} ${serviceLabels}`, dev.services);
       const priorityOrder: Array<DiscoveredNasService['protocol']> = [
-        'entencenter',
         'smb',
         'webdav',
-        'nfs',
-        'api_token',
-        'fritz_upnp',
         'sftp',
         'ftps',
+        'api_token',
+        'nfs',
+        'fritz_upnp',
+        'entencenter',
       ];
       dev.services.sort((a, b) => priorityOrder.indexOf(a.protocol) - priorityOrder.indexOf(b.protocol));
 

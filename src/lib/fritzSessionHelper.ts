@@ -126,7 +126,10 @@ import {
   fritzBoxDirectLoginWithSession,
   getNasBaseUrl,
   isNativeAndroidShell,
+  nasFetch,
   normalizeNasBaseUrl,
+  resolveNasUrl,
+  testUniversalNasConnection,
 } from './nasClient';
 
 const LOCAL_NAS_PROFILES_STORAGE_KEY = 'entencenter_local_nas_profiles_v1';
@@ -243,6 +246,12 @@ function buildFallbackFritzStatus(
   };
 }
 
+function hasConfiguredBackendApi(token?: string | null): boolean {
+  if (isFallbackToken(token)) return false;
+  if (!isNativeAndroidShell()) return true;
+  return Boolean(getNasBaseUrl());
+}
+
 export async function fetchFritzSessionStatus(
   token: string,
   params?: { host?: string; port?: string; useTls?: boolean; username?: string }
@@ -250,7 +259,7 @@ export async function fetchFritzSessionStatus(
   const targetHost = cleanFritzHostInput(params?.host);
   const targetPortNum = Number(params?.port) || (params?.useTls ? 443 : 80);
 
-  if (!isFallbackToken(token)) {
+  if (hasConfiguredBackendApi(token)) {
     const qs = new URLSearchParams();
     if (params?.host) qs.set('host', params.host);
     if (params?.port) qs.set('port', params.port);
@@ -258,13 +267,15 @@ export async function fetchFritzSessionStatus(
     if (params?.username) qs.set('username', params.username);
     const query = qs.toString() ? `?${qs.toString()}` : '';
     try {
-      const res = await fetch(`/api/nas/fritz-session/status${query}`, {
+      const res = await nasFetch(`/api/nas/fritz-session/status${query}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await parseJsonSafe<FritzSidSessionStatus>(res);
-      if (data && typeof data.host === 'string') {
-        writeLocalFritzStatusCache(data);
-        return data;
+      if (res.status !== 400 && res.status !== 404) {
+        const data = await parseJsonSafe<FritzSidSessionStatus>(res);
+        if (data && typeof data.host === 'string') {
+          writeLocalFritzStatusCache(data);
+          return data;
+        }
       }
     } catch {
       // Weiter zu nativem/direktem FRITZ!Box-Check
@@ -345,9 +356,9 @@ export async function loginFritzSession(
     forceRefresh?: boolean;
   }
 ): Promise<FritzSidSessionStatus & { ok: boolean; reused?: boolean; error?: string }> {
-  if (!isFallbackToken(token)) {
+  if (hasConfiguredBackendApi(token)) {
     try {
-      const res = await fetch('/api/nas/fritz-session/login', {
+      const res = await nasFetch('/api/nas/fritz-session/login', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -355,12 +366,14 @@ export async function loginFritzSession(
         },
         body: JSON.stringify(payload),
       });
-      const parsed = await parseJsonSafe<
-        FritzSidSessionStatus & { ok: boolean; reused?: boolean; error?: string }
-      >(res);
-      if (parsed && typeof parsed.host === 'string') {
-        writeLocalFritzStatusCache(parsed);
-        return parsed;
+      if (res.status !== 400 && res.status !== 404) {
+        const parsed = await parseJsonSafe<
+          FritzSidSessionStatus & { ok: boolean; reused?: boolean; error?: string }
+        >(res);
+        if (parsed && typeof parsed.host === 'string') {
+          writeLocalFritzStatusCache(parsed);
+          return parsed;
+        }
       }
     } catch {
       // Direkter Fallback unten
@@ -427,9 +440,9 @@ export async function browseFritzNas(
   source: string;
   error?: string;
 }> {
-  if (!isFallbackToken(token)) {
+  if (hasConfiguredBackendApi(token)) {
     try {
-      const res = await fetch('/api/nas/fritz-session/browse', {
+      const res = await nasFetch('/api/nas/fritz-session/browse', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -437,16 +450,18 @@ export async function browseFritzNas(
         },
         body: JSON.stringify(payload),
       });
-      const parsed = await parseJsonSafe<{
-        ok: boolean;
-        sidPreview: string | null;
-        path: string;
-        items: FritzNasBrowseItem[];
-        source: string;
-        error?: string;
-      }>(res);
-      if (parsed && typeof parsed.path === 'string') {
-        return parsed;
+      if (res.status !== 400 && res.status !== 404) {
+        const parsed = await parseJsonSafe<{
+          ok: boolean;
+          sidPreview: string | null;
+          path: string;
+          items: FritzNasBrowseItem[];
+          source: string;
+          error?: string;
+        }>(res);
+        if (parsed && typeof parsed.path === 'string') {
+          return parsed;
+        }
       }
     } catch {
       // Weiter zu nativem Browse-Fallback
@@ -483,9 +498,9 @@ export async function logoutFritzSession(
   token: string,
   payload: { host: string; port?: string; useTls?: boolean; username?: string }
 ): Promise<{ ok: boolean }> {
-  if (!isFallbackToken(token)) {
+  if (hasConfiguredBackendApi(token)) {
     try {
-      const res = await fetch('/api/nas/fritz-session/logout', {
+      const res = await nasFetch('/api/nas/fritz-session/logout', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -512,9 +527,9 @@ export async function logoutFritzSession(
 export async function fetchNasConnectionProfiles(
   token: string
 ): Promise<{ profiles: NasConnectionProfile[]; error?: string }> {
-  if (!isFallbackToken(token)) {
+  if (hasConfiguredBackendApi(token)) {
     try {
-      const res = await fetch('/api/nas/connection/profiles', {
+      const res = await nasFetch('/api/nas/connection/profiles', {
         headers: { Authorization: `Bearer ${token}` },
       });
       const parsed = await parseJsonSafe<{ profiles: NasConnectionProfile[]; error?: string }>(res);
@@ -539,9 +554,9 @@ export async function saveNasConnectionProfile(
     secret?: string;
   }
 ): Promise<{ ok?: boolean; profile?: NasConnectionProfile; profiles?: NasConnectionProfile[]; error?: string }> {
-  if (!isFallbackToken(token)) {
+  if (hasConfiguredBackendApi(token)) {
     try {
-      const res = await fetch('/api/nas/connection/profiles', {
+      const res = await nasFetch('/api/nas/connection/profiles', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -600,9 +615,9 @@ export async function activateNasConnectionProfile(
   token: string,
   profileId: string
 ): Promise<{ ok?: boolean; profile?: NasConnectionProfile; profiles?: NasConnectionProfile[]; error?: string }> {
-  if (!isFallbackToken(token)) {
+  if (hasConfiguredBackendApi(token)) {
     try {
-      const res = await fetch(`/api/nas/connection/profiles/${encodeURIComponent(profileId)}/activate`, {
+      const res = await nasFetch(`/api/nas/connection/profiles/${encodeURIComponent(profileId)}/activate`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -650,23 +665,25 @@ export async function testNasConnectionProfile(
   error?: string;
   profile?: NasConnectionProfile;
 }> {
-  if (!isFallbackToken(token)) {
+  if (hasConfiguredBackendApi(token)) {
     try {
-      const res = await fetch(`/api/nas/connection/profiles/${encodeURIComponent(profileId)}/test`, {
+      const res = await nasFetch(`/api/nas/connection/profiles/${encodeURIComponent(profileId)}/test`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
-      const parsed = await parseJsonSafe<{
-        ok: boolean;
-        latencyMs?: number;
-        resolvedIp?: string;
-        scope?: string;
-        tlsBypassedForLocalSelfSigned?: boolean;
-        message?: string;
-        error?: string;
-        profile?: NasConnectionProfile;
-      }>(res);
-      if (parsed) return parsed;
+      if (res.status !== 400 && res.status !== 404) {
+        const parsed = await parseJsonSafe<{
+          ok: boolean;
+          latencyMs?: number;
+          resolvedIp?: string;
+          scope?: string;
+          tlsBypassedForLocalSelfSigned?: boolean;
+          message?: string;
+          error?: string;
+          profile?: NasConnectionProfile;
+        }>(res);
+        if (parsed) return parsed;
+      }
     } catch {
       // Direkter Test unten
     }
@@ -679,44 +696,42 @@ export async function testNasConnectionProfile(
   }
 
   const startedAt = Date.now();
-  const testUrl = `${target.useTls ? 'https' : 'http'}://${target.host}${target.port ? `:${target.port}` : ''}`;
-  let ok = false;
-  let resolvedIp: string | undefined;
-  let message = '';
+  const mappedScope = target.scope === 'lan' ? 'lan' : target.scope === 'vpn' ? 'vpn' : 'internet';
+  const universalTest = await testUniversalNasConnection({
+    host: target.host,
+    port: target.port,
+    protocol: target.protocol,
+    shareOrPath: target.shareOrPath,
+    username: target.username,
+    useTls: target.useTls,
+    ftpsTlsMode: target.ftpsTlsMode,
+    scope: mappedScope,
+  });
 
-  if (isNativeAndroidShell()) {
+  let ok = universalTest.ok;
+  let resolvedIp: string | undefined;
+  let message = universalTest.verification?.message || universalTest.error || '';
+
+  if (!ok && isNativeAndroidShell()) {
+    const testUrl = `${target.useTls ? 'https' : 'http'}://${target.host}${target.port ? `:${target.port}` : ''}`;
     const diag = diagnoseNativeServerConnection(testUrl);
     if (diag) {
       resolvedIp = diag.resolvedIp;
-      const matchingSvc = diag.openNasServices?.some((s) => s.port === target.port);
-      ok = Boolean(diag.ok || diag.tcpOk || matchingSvc || diag.detectedPureNas || diag.detectedFritzBox);
-      message = ok
-        ? `Verbindung zu ${target.host}:${target.port || 'Standard'} erfolgreich getestet${
-            diag.matchedBaseUrl ? ` (${diag.matchedBaseUrl})` : ''
-          }.`
-        : diag.detail || `Ziel ${target.host}:${target.port} noch nicht erreichbar.`;
-    }
-  } else {
-    const normalized = normalizeNasBaseUrl(testUrl);
-    if (normalized) {
-      try {
-        const res = await fetch(`${normalized}/api/nas/auth/bootstrap`, { method: 'GET' });
-        ok = res.status > 0 && res.status < 500;
-        message = ok
-          ? `Endpunkt ${normalized} antwortet (HTTP ${res.status}).`
-          : `Endpunkt ${normalized} liefert HTTP ${res.status}.`;
-      } catch {
-        message = `Browser konnte ${normalized} nicht direkt erreichen.`;
+      if (diag.detectedFritzBox && target.protocol === 'fritz_upnp') {
+        ok = true;
+        message = `FRITZ!Box / FRITZ!NAS unter ${target.host} erreichbar (${diag.detail || 'SID/TR-064 bereit'}).`;
+      } else if (!message) {
+        message = diag.detail || `Ziel ${target.host}:${target.port} noch nicht erreichbar.`;
       }
     }
   }
 
-  const latencyMs = Math.max(1, Date.now() - startedAt);
+  const latencyMs = universalTest.verification?.latencyMs ?? Math.max(1, Date.now() - startedAt);
   const updatedProfile: NasConnectionProfile = {
     ...target,
     lastTestedAt: new Date().toISOString(),
     lastTestOk: ok,
-    lastTestMessage: message || (ok ? 'Erreichbar' : 'Nicht erreichbar'),
+    lastTestMessage: message || (ok ? 'Protokoll verifiziert' : 'Nicht erreichbar'),
     lastLatencyMs: ok ? latencyMs : null,
     updatedAt: new Date().toISOString(),
   };
@@ -736,9 +751,9 @@ export async function deleteNasConnectionProfile(
   token: string,
   profileId: string
 ): Promise<{ ok?: boolean; profiles?: NasConnectionProfile[]; error?: string }> {
-  if (!isFallbackToken(token)) {
+  if (hasConfiguredBackendApi(token)) {
     try {
-      const res = await fetch(`/api/nas/connection/profiles/${encodeURIComponent(profileId)}`, {
+      const res = await nasFetch(`/api/nas/connection/profiles/${encodeURIComponent(profileId)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -762,3 +777,6 @@ export async function deleteNasConnectionProfile(
   writeLocalProfiles(updated);
   return { ok: true, profiles: updated };
 }
+
+export { resolveNasUrl };
+
