@@ -869,7 +869,10 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           }}
           className="cursor-pointer focus:outline-none"
         >
-          <div className="relative aspect-[3/4] overflow-hidden bg-slate-900">
+          <div
+            data-preserve-dark="true"
+            className="relative aspect-[3/4] overflow-hidden bg-slate-900"
+          >
             <img
               src={item.coverUrl}
               alt={item.title}
@@ -1911,15 +1914,16 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       </div>
 
       {currentRecommendedEntry ? (
-        <div
-          onMouseEnter={() => setIsSliderPaused(true)}
-          onMouseLeave={() => setIsSliderPaused(false)}
-          onFocusCapture={() => setIsSliderPaused(true)}
-          onBlurCapture={() => setIsSliderPaused(false)}
-          className="relative rounded-2xl overflow-hidden border border-slate-800 bg-[#0B0E14] min-h-[260px] sm:min-h-[280px] flex flex-col justify-between group"
-          aria-roledescription="carousel"
-          aria-label="Dein Enten Assistent empfiehlt"
-        >
+          <div
+            data-preserve-dark="true"
+            onMouseEnter={() => setIsSliderPaused(true)}
+            onMouseLeave={() => setIsSliderPaused(false)}
+            onFocusCapture={() => setIsSliderPaused(true)}
+            onBlurCapture={() => setIsSliderPaused(false)}
+            className="relative rounded-2xl overflow-hidden border border-slate-800 bg-[#0B0E14] min-h-[260px] sm:min-h-[280px] flex flex-col justify-between group"
+            aria-roledescription="carousel"
+            aria-label="Dein Enten Assistent empfiehlt"
+          >
           <img
             key={currentRecommendedEntry.item.id}
             src={currentRecommendedEntry.item.coverUrl}

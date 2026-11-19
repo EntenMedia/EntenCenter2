@@ -1,4 +1,6 @@
 import type {
+  AlternativePortScanEntry,
+  AlternativePortScanResult,
   DeepNetworkDiagnosticsResult,
   DiscoveredNasDevice,
   DiscoveredNasService,
@@ -18,7 +20,10 @@ import type {
 
 const NAS_BASE_URL_STORAGE_KEY = 'entencenter_nas_base_url';
 const NAS_SHARED_CERT_STORAGE_KEY = 'entencenter_nas_shared_cert';
+const NAS_PREFERRED_ALT_PORT_KEY = 'entencenter_preferred_alt_port';
+const NAS_AUTO_PORT_FALLBACK_KEY = 'entencenter_auto_port_fallback';
 export const DEFAULT_LOCAL_NAS_URL = '';
+export const DEFAULT_ALTERNATIVE_PORTS = [3001, 3002, 3005, 3010, 8000, 8080, 8081, 8443, 8888, 9000, 9090] as const;
 
 export const LOCAL_NAS_PRESETS: Array<{ label: string; url: string; hint: string }> = [];
 
@@ -68,6 +73,8 @@ export interface NativeServerDiagnosis {
   httpStatus?: number;
   bootstrapOk?: boolean;
   matchedBaseUrl?: string | null;
+  fallbackPortUsed?: boolean;
+  matchedPort?: number;
   port3000Reachable?: boolean;
   detectedPureNas?: boolean;
   detectedFritzBox?: boolean;
@@ -90,6 +97,10 @@ interface AndroidBridgeWindow extends Window {
     getDefaultServerUrl?: () => string;
     getSavedServerUrl?: () => string;
     setSavedServerUrl?: (url: string) => boolean;
+    getPreferredAlternativePort?: () => number;
+    setPreferredAlternativePort?: (port: number) => boolean;
+    scanAlternativePorts?: (rawTarget: string) => string;
+    scanAlternativePortsWithPref?: (rawTarget: string, preferredAltPort: number) => string;
     diagnoseServerConnection?: (url: string) => string;
     nativeHttpRequest?: (requestJson: string) => string;
     scanFritzUpnp?: () => string;
@@ -106,6 +117,61 @@ interface AndroidBridgeWindow extends Window {
     browseFritzNasDirectories?: (requestJson: string) => string;
     provisionFritzNasBackend?: (requestJson: string) => string;
   };
+}
+
+export function getPreferredAlternativePort(): number {
+  if (typeof window === 'undefined') return 3001;
+  try {
+    const raw = window.localStorage.getItem(NAS_PREFERRED_ALT_PORT_KEY);
+    const parsed = raw ? Number(raw) : NaN;
+    if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 && parsed !== 3000) {
+      return parsed;
+    }
+    const bridgePort = (window as AndroidBridgeWindow).EntenCenterAndroid?.getPreferredAlternativePort?.();
+    if (typeof bridgePort === 'number' && Number.isInteger(bridgePort) && bridgePort > 0 && bridgePort <= 65535 && bridgePort !== 3000) {
+      return bridgePort;
+    }
+  } catch {
+    // Fallback
+  }
+  return 3001;
+}
+
+export function setPreferredAlternativePort(port: number): number {
+  const safePort = Number.isInteger(port) && port > 0 && port <= 65535 && port !== 3000 ? port : 3001;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(NAS_PREFERRED_ALT_PORT_KEY, String(safePort));
+    } catch {
+      // Optional
+    }
+    try {
+      (window as AndroidBridgeWindow).EntenCenterAndroid?.setPreferredAlternativePort?.(safePort);
+    } catch {
+      // Optional
+    }
+  }
+  return safePort;
+}
+
+export function getAutoPortFallbackEnabled(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    return window.localStorage.getItem(NAS_AUTO_PORT_FALLBACK_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+export function setAutoPortFallbackEnabled(enabled: boolean): boolean {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(NAS_AUTO_PORT_FALLBACK_KEY, enabled ? '1' : '0');
+    } catch {
+      // Optional
+    }
+  }
+  return enabled;
 }
 
 let interceptorInstalled = false;
@@ -316,6 +382,21 @@ export function buildNasProbeCandidates(rawInput: string): string[] {
         addWithScheme('https:', undefined, '/entencenter');
       } else {
         addWithScheme(parsed.protocol as 'http:' | 'https:', parsed.port, '/entencenter');
+      }
+    }
+
+    // Automatische Ausweichports für Port 3000 anhängen (falls :3000 blockiert, belegt oder kein EntenCenter liefert)
+    if (getAutoPortFallbackEnabled()) {
+      const preferredAlt = getPreferredAlternativePort();
+      const altPortList = Array.from(new Set([preferredAlt, ...DEFAULT_ALTERNATIVE_PORTS]));
+      for (const altPort of altPortList) {
+        if (String(altPort) === parsed.port) continue;
+        const altScheme: 'http:' | 'https:' =
+          altPort === 8443 || altPort === 443 ? 'https:' : 'http:';
+        addWithScheme(altScheme, String(altPort));
+        if (altScheme === 'http:' && altPort !== 80 && (isLan || native)) {
+          addWithScheme('https:', String(altPort));
+        }
       }
     }
   } catch {
@@ -1557,11 +1638,17 @@ export async function runDeepNetworkDiagnostics(options?: {
   const probeCandidates: Array<{ port: number; label: string; proto: 'http' | 'https' }> = [
     { port: targetPort, label: `Ziel-Port (${targetPort})`, proto: scheme },
     { port: 3000, label: 'EntenCenter Standard', proto: 'http' },
-    { port: 3001, label: 'EntenCenter Alt.', proto: 'http' },
-    { port: 8080, label: 'HTTP-Alt / QNAP', proto: 'http' },
-    { port: 80, label: 'HTTP / Reverse-Proxy', proto: 'http' },
-    { port: 443, label: 'HTTPS / Reverse-Proxy', proto: 'https' },
-    { port: 8443, label: 'HTTPS-Alt / Proxy', proto: 'https' },
+    { port: 3001, label: 'EntenCenter Ausweichport 1', proto: 'http' },
+    { port: 3002, label: 'EntenCenter Ausweichport 2', proto: 'http' },
+    { port: 3005, label: 'EntenCenter Ausweichport 3', proto: 'http' },
+    { port: 8000, label: 'HTTP-Alt / Dev-Backend', proto: 'http' },
+    { port: 8080, label: 'HTTP-Alt / NAS-Proxy', proto: 'http' },
+    { port: 8081, label: 'HTTP-Alt 8081', proto: 'http' },
+    { port: 80, label: 'HTTP-Standard', proto: 'http' },
+    { port: 443, label: 'HTTPS / SSL-Proxy', proto: 'https' },
+    { port: 8443, label: 'HTTPS-Alternativ', proto: 'https' },
+    { port: 8888, label: 'HTTP-Alt 8888', proto: 'http' },
+    { port: 9000, label: 'NAS Service / Alt. 9000', proto: 'http' },
   ];
   const probeSpecs = probeCandidates.filter(
     (item, idx, arr) => arr.findIndex((x) => x.port === item.port) === idx
@@ -1801,6 +1888,196 @@ export async function runDeepNetworkDiagnostics(options?: {
     http400Analysis,
     fritzBoxInfo,
     findings,
+    executedOn: 'browser_fallback',
+    measuredAt: new Date().toISOString(),
+    durationMs: Math.max(1, Date.now() - startedAt),
+  };
+}
+
+export async function scanAlternativeNasPorts(
+  targetUrl?: string,
+  options?: { authToken?: string | null; preferredAltPort?: number }
+): Promise<AlternativePortScanResult> {
+  const startedAt = Date.now();
+  const preferredAlt =
+    options?.preferredAltPort && options.preferredAltPort > 0 && options.preferredAltPort !== 3000
+      ? options.preferredAltPort
+      : getPreferredAlternativePort();
+  const effectiveTarget = (targetUrl?.trim() || getEffectiveNasOrigin() || 'http://127.0.0.1:3000').trim();
+  const isFallback = Boolean(options?.authToken && options.authToken.startsWith('local-fallback-'));
+
+  // 1. Android APK: Native TCP + Bootstrap Scanner nutzen (erkennt alle offenen Ports inkl. non-HTTP)
+  if (typeof window !== 'undefined' && isNativeAndroidShell()) {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    try {
+      const raw = bridge?.scanAlternativePortsWithPref
+        ? bridge.scanAlternativePortsWithPref(effectiveTarget, preferredAlt)
+        : bridge?.scanAlternativePorts?.(effectiveTarget);
+      if (raw) {
+        return JSON.parse(raw) as AlternativePortScanResult;
+      }
+    } catch {
+      // Weiter zu Backend / Browser
+    }
+  }
+
+  // 2. Backend-API (/api/nas/network/port-scan) wenn Server erreichbar
+  if (!isNativeAndroidShell() || (getNasBaseUrl() && !isFallback)) {
+    try {
+      const res = await nasFetch('/api/nas/network/port-scan', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(options?.authToken && !isFallback
+            ? { Authorization: `Bearer ${options.authToken}` }
+            : {}),
+        },
+        body: JSON.stringify({
+          targetUrl: effectiveTarget,
+          preferredAltPort: preferredAlt,
+        }),
+      });
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && contentType.includes('application/json')) {
+        return (await res.json()) as AlternativePortScanResult;
+      }
+    } catch {
+      // Browser-Fallback nutzen
+    }
+  }
+
+  // 3. Browser-Fallback: HTTP/HTTPS Bootstrap-Scan
+  const normalized = normalizeNasBaseUrl(effectiveTarget) || effectiveTarget;
+  let hostname = '127.0.0.1';
+  let primaryPort = 3000;
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(normalized) ? normalized : `http://${normalized}`);
+    hostname = parsed.hostname || hostname;
+    primaryPort = parsed.port ? Number(parsed.port) : 3000;
+  } catch {
+    // Default behalten
+  }
+
+  const specs: Array<{
+    port: number;
+    scheme: 'http' | 'https';
+    label: string;
+    category: AlternativePortScanEntry['category'];
+  }> = [
+    { port: 3000, scheme: 'http', label: 'EntenCenter Standard', category: 'entencenter' },
+    {
+      port: preferredAlt,
+      scheme: preferredAlt === 8443 || preferredAlt === 443 ? 'https' : 'http',
+      label: `Bevorzugter Ausweichport :${preferredAlt}`,
+      category: 'alternative',
+    },
+    { port: 3001, scheme: 'http', label: 'EntenCenter Alt. 1', category: 'alternative' },
+    { port: 3002, scheme: 'http', label: 'EntenCenter Alt. 2', category: 'alternative' },
+    { port: 3005, scheme: 'http', label: 'EntenCenter Alt. 5', category: 'alternative' },
+    { port: 8000, scheme: 'http', label: 'HTTP-Alt 8000', category: 'alternative' },
+    { port: 8080, scheme: 'http', label: 'HTTP-Proxy / QNAP', category: 'proxy' },
+    { port: 8081, scheme: 'http', label: 'HTTP-Alt 8081', category: 'alternative' },
+    { port: 8443, scheme: 'https', label: 'HTTPS-Alt 8443', category: 'proxy' },
+    { port: 8888, scheme: 'http', label: 'HTTP-Alt 8888', category: 'alternative' },
+    { port: 9000, scheme: 'http', label: 'NAS Service / Alt. 9000', category: 'alternative' },
+    { port: 9090, scheme: 'http', label: 'Web-Alt 9090', category: 'alternative' },
+    { port: 80, scheme: 'http', label: 'HTTP / Router-UI', category: 'router' },
+    { port: 443, scheme: 'https', label: 'HTTPS / SSL-Proxy', category: 'router' },
+  ];
+  const uniqueSpecs = specs.filter(
+    (s, idx, arr) => arr.findIndex((x) => x.port === s.port) === idx
+  );
+
+  const entries: AlternativePortScanEntry[] = await Promise.all(
+    uniqueSpecs.map(async (spec): Promise<AlternativePortScanEntry> => {
+      const url = `${spec.scheme}://${hostname}:${spec.port}/api/nas/auth/bootstrap`;
+      if (isMixedContentBlocked(url)) {
+        return {
+          port: spec.port,
+          scheme: spec.scheme,
+          label: spec.label,
+          category: spec.category,
+          tcpOpen: false,
+          latencyMs: null,
+          isEntenCenter: false,
+          usableAsAlternative: false,
+          recommended: false,
+          errorCode: 'MIXED_CONTENT',
+        };
+      }
+      const pStart = Date.now();
+      const ctrl = new AbortController();
+      const tId = window.setTimeout(() => ctrl.abort(), 1600);
+      try {
+        const res = await fetch(url, { signal: ctrl.signal });
+        const latencyMs = Math.max(1, Date.now() - pStart);
+        let isEntenCenter = false;
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as { hasUsers?: unknown } | null;
+          isEntenCenter = Boolean(json && typeof json.hasUsers === 'boolean');
+        }
+        return {
+          port: spec.port,
+          scheme: spec.scheme,
+          label: spec.label,
+          category: spec.category,
+          tcpOpen: true,
+          latencyMs,
+          httpStatus: res.status,
+          serverHeader: res.headers.get('server'),
+          isEntenCenter,
+          usableAsAlternative: isEntenCenter || (spec.port !== 3000 && res.status < 500),
+          recommended: false,
+          errorCode: null,
+        };
+      } catch (err) {
+        return {
+          port: spec.port,
+          scheme: spec.scheme,
+          label: spec.label,
+          category: spec.category,
+          tcpOpen: false,
+          latencyMs: null,
+          isEntenCenter: false,
+          usableAsAlternative: false,
+          recommended: false,
+          errorCode: err instanceof DOMException && err.name === 'AbortError' ? 'ETIMEDOUT' : 'ECONNREFUSED',
+        };
+      } finally {
+        window.clearTimeout(tId);
+      }
+    })
+  );
+
+  const openEntenCenterPorts = entries.filter((e) => e.isEntenCenter).map((e) => e.port);
+  const openAlternativePorts = entries
+    .filter((e) => e.tcpOpen && e.port !== 3000)
+    .map((e) => e.port);
+  const rec =
+    entries.find((e) => e.isEntenCenter && e.port !== 3000) ??
+    entries.find((e) => e.isEntenCenter) ??
+    entries.find((e) => e.usableAsAlternative) ??
+    null;
+  if (rec) rec.recommended = true;
+
+  return {
+    targetInput: effectiveTarget,
+    hostname,
+    resolvedIp: /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) ? hostname : null,
+    primaryPort,
+    preferredAlternativePort: preferredAlt,
+    recommendedPort: rec?.port ?? null,
+    recommendedBaseUrl: rec ? `${rec.scheme}://${hostname}:${rec.port}` : null,
+    openEntenCenterPorts,
+    openAlternativePorts,
+    openStoragePorts: [],
+    ports: entries,
+    summary:
+      openEntenCenterPorts.length > 0
+        ? `EntenCenter-Backend gefunden auf Port ${openEntenCenterPorts.map((p) => `:${p}`).join(', ')}.`
+        : openAlternativePorts.length > 0
+          ? `Offene Ausweichports gefunden: ${openAlternativePorts.map((p) => `:${p}`).join(', ')}.`
+          : `Keine offenen EntenCenter- oder Ausweichports unter ${hostname} erkannt.`,
     executedOn: 'browser_fallback',
     measuredAt: new Date().toISOString(),
     durationMs: Math.max(1, Date.now() - startedAt),

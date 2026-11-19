@@ -50,12 +50,24 @@ import {
   Radar,
   FolderOpen,
   Upload,
+  Sun,
+  Moon,
+  Contrast,
+  MapPin,
+  Navigation,
+  Sunrise,
+  Sunset,
 } from 'lucide-react';
 import {
   ALL_NAS_PROTOCOLS,
   AudioPlayerMode,
+  AutoThemeConfig,
+  AutoThemeDayTarget,
+  AutoThemeMode,
+  AutoThemeNightTarget,
   CustomThemePalette,
   CustomThemeSettings,
+  DEFAULT_AUTO_THEME_CONFIG,
   DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_DESIGN1_CUSTOM_PALETTE,
   DEFAULT_DESIGN2_CUSTOM_PALETTE,
@@ -86,6 +98,12 @@ import {
   readLocalOnboardingBuffer,
   writeLocalOnboardingBuffer,
 } from '../lib/localBufferStore';
+import {
+  estimateCoordinatesFromTimezone,
+  evaluateAutoTheme,
+  normalizeAutoThemeConfig,
+  requestDeviceCoordinates,
+} from '../lib/autoTheme';
 import { SmartHomeSection } from './SmartHomeSection';
 import {
   buildProfileBackupPayload,
@@ -170,7 +188,7 @@ interface ProfileViewProps {
 
 const THEME_OPTIONS: Array<{
   id: ThemePresetId;
-  group: 'design1' | 'design2';
+  group: 'design1' | 'design2' | 'daylight';
   name: string;
   description: string;
   bgHex: string;
@@ -231,10 +249,32 @@ const THEME_OPTIONS: Array<{
     surfaceHex: '#525B6B',
     accentHex: '#E2E8F0',
   },
+  {
+    id: 'light',
+    group: 'daylight',
+    name: 'Light Mode (Tageslicht)',
+    description: 'Helle Oberflächen & klare Lesbarkeit bei Tag',
+    bgHex: '#F1F5F9',
+    surfaceHex: '#FFFFFF',
+    accentHex: '#D97706',
+  },
+  {
+    id: 'high-contrast',
+    group: 'daylight',
+    name: 'High Contrast (Hochkontrast)',
+    description: 'Reinschwarz, scharfe Konturen & Maximal-Kontrast',
+    bgHex: '#000000',
+    surfaceHex: '#141414',
+    accentHex: '#FACC15',
+  },
 ];
 
 const DESIGN_1_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design1');
 const DESIGN_2_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design2');
+const DAYLIGHT_THEMES = THEME_OPTIONS.filter((t) => t.group === 'daylight');
+const NIGHT_DARK_THEMES = THEME_OPTIONS.filter(
+  (t) => t.group === 'design1' || t.group === 'design2'
+);
 
 const CUSTOM_COLOR_COMPONENTS: Array<{
   key: keyof CustomThemePalette;
@@ -496,6 +536,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   });
   const [hexDrafts, setHexDrafts] = useState<Record<string, string>>({});
   const customSaveTimerRef = useRef<number | null>(null);
+  const [geoBusy, setGeoBusy] = useState(false);
+  const [geoError, setGeoError] = useState<string | null>(null);
+  const [geoNotice, setGeoNotice] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -624,7 +667,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   }, [token]);
 
   const loadProfileFolder = useCallback(async () => {
-    if (!token) return;
+    if (!token || isLocalFallbackToken(token)) {
+      setProfileFolder(null);
+      setProfileFolderError(null);
+      setProfileFolderLoading(false);
+      return;
+    }
     setProfileFolderLoading(true);
     setProfileFolderError(null);
     try {
@@ -1382,6 +1430,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     // Sofort lokal anwenden für unmittelbares visuelles Feedback
     onPreferencesUpdated(nextPrefs);
     setPrefsError(null);
+    if (isLocalFallbackToken(token)) {
+      setPrefsNotice(`${noticeText} (Lokal auf diesem Gerät gespeichert)`);
+      return;
+    }
     setSavingPrefs(true);
     try {
       const res = await fetch('/api/nas/preferences', {
@@ -1418,6 +1470,142 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     },
   };
 
+  const autoThemeConfig: AutoThemeConfig = normalizeAutoThemeConfig(
+    preferences.autoTheme ?? DEFAULT_AUTO_THEME_CONFIG,
+    preferences.theme
+  );
+  const autoThemeEval = evaluateAutoTheme(autoThemeConfig, new Date(), preferences.theme);
+
+  const handleUpdateAutoTheme = (
+    patch: Partial<AutoThemeConfig>,
+    noticeText: string
+  ) => {
+    const nextAuto = normalizeAutoThemeConfig(
+      {
+        ...autoThemeConfig,
+        ...patch,
+      },
+      preferences.theme
+    );
+    void persistPreferences(
+      {
+        ...preferences,
+        autoTheme: nextAuto,
+      },
+      noticeText
+    );
+  };
+
+  const handleSelectAutoThemeMode = async (mode: AutoThemeMode) => {
+    setGeoError(null);
+    setGeoNotice(null);
+    const modeLabel =
+      mode === 'time'
+        ? 'Automatische Theme-Umschaltung nach Systemzeit aktiviert.'
+        : mode === 'location'
+          ? 'Automatische Theme-Umschaltung nach Gerätestandort (Sonnenauf-/-untergang) aktiviert.'
+          : 'Automatische Theme-Umschaltung deaktiviert (manuelle Auswahl aktiv).';
+
+    const baseNext: AutoThemeConfig = normalizeAutoThemeConfig(
+      {
+        ...autoThemeConfig,
+        mode,
+      },
+      preferences.theme
+    );
+
+    if (mode === 'location' && (baseNext.latitude === null || baseNext.longitude === null)) {
+      await persistPreferences(
+        {
+          ...preferences,
+          autoTheme: baseNext,
+        },
+        modeLabel
+      );
+      void handleDetectDeviceLocation(baseNext);
+      return;
+    }
+
+    void persistPreferences(
+      {
+        ...preferences,
+        autoTheme: baseNext,
+      },
+      modeLabel
+    );
+  };
+
+  const handleDetectDeviceLocation = async (overrideBase?: AutoThemeConfig) => {
+    setGeoError(null);
+    setGeoNotice(null);
+    setGeoBusy(true);
+    const activeBase = overrideBase ?? autoThemeConfig;
+    try {
+      const coords = await requestDeviceCoordinates();
+      const updatedAuto = normalizeAutoThemeConfig(
+        {
+          ...activeBase,
+          mode: 'location',
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          locationLabel: coords.locationLabel,
+          lastLocationUpdatedAt: new Date().toISOString(),
+        },
+        preferences.theme
+      );
+      const evalRes = evaluateAutoTheme(updatedAuto, new Date(), preferences.theme);
+      setGeoNotice(
+        `Position erkannt (${coords.latitude.toFixed(2)}°, ${coords.longitude.toFixed(2)}°${
+          coords.accuracyMeters ? ` · ±${coords.accuracyMeters} m` : ''
+        }). Sonnenaufgang: ${evalRes.sunriseLabel || '—'} · Sonnenuntergang: ${
+          evalRes.sunsetLabel || '—'
+        }.`
+      );
+      void persistPreferences(
+        {
+          ...preferences,
+          autoTheme: updatedAuto,
+        },
+        'Gerätestandort für automatische Tag/Nacht-Umschaltung gespeichert.'
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Standort konnte nicht ermittelt werden. Zeitzonen-Schätzung bleibt aktiv.';
+      setGeoError(msg);
+    } finally {
+      setGeoBusy(false);
+    }
+  };
+
+  const handleApplyTimezoneFallbackCoords = () => {
+    setGeoError(null);
+    const fallback = estimateCoordinatesFromTimezone();
+    const updatedAuto = normalizeAutoThemeConfig(
+      {
+        ...autoThemeConfig,
+        mode: 'location',
+        latitude: fallback.latitude,
+        longitude: fallback.longitude,
+        locationLabel: fallback.locationLabel,
+        lastLocationUpdatedAt: new Date().toISOString(),
+      },
+      preferences.theme
+    );
+    const evalRes = evaluateAutoTheme(updatedAuto, new Date(), preferences.theme);
+    setGeoNotice(
+      `${fallback.locationLabel} übernommen. Sonnenaufgang ca. ${evalRes.sunriseLabel || '—'} · Sonnenuntergang ca. ${evalRes.sunsetLabel || '—'}.`
+    );
+    void persistPreferences(
+      {
+        ...preferences,
+        autoTheme: updatedAuto,
+      },
+      'Zeitzonen-Standort für Sonnenstand-Automatik gespeichert.'
+    );
+  };
+
   const resolveBaseThemeForTarget = (target: 'design1' | 'design2'): ThemePresetId => {
     if (target === 'design2') return 'silver-glass';
     return DESIGN_1_THEMES.some((t) => t.id === preferences.theme)
@@ -1427,16 +1615,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const handleSelectTheme = (themeId: ThemePresetId) => {
     const label = THEME_OPTIONS.find((t) => t.id === themeId)?.name ?? themeId;
+    const nextAuto =
+      autoThemeConfig.mode !== 'off'
+        ? { ...autoThemeConfig, mode: 'off' as const }
+        : autoThemeConfig;
     void persistPreferences(
       {
         ...preferences,
         theme: themeId,
+        autoTheme: nextAuto,
         customTheme: {
           ...customThemeSettings,
           activeFor: 'none',
         },
       },
-      `Design „${label}“ aktiviert und auf dem NAS gespeichert.`
+      `Design „${label}“ manuell aktiviert und gespeichert.`
     );
   };
 
@@ -1456,16 +1649,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setOpenCustomPicker((prev) => ({ ...prev, [target]: true }));
     const nextTheme = resolveBaseThemeForTarget(target);
     const label = target === 'design2' ? 'Design 2 (Glassy)' : 'Design 1';
+    const nextAuto =
+      autoThemeConfig.mode !== 'off'
+        ? { ...autoThemeConfig, mode: 'off' as const }
+        : autoThemeConfig;
     void persistPreferences(
       {
         ...preferences,
         theme: nextTheme,
+        autoTheme: nextAuto,
         customTheme: {
           ...customThemeSettings,
           activeFor: target,
         },
       },
-      `${label} · Freie Farbauswahl aktiviert und auf dem NAS gespeichert.`
+      `${label} · Freie Farbauswahl aktiviert und gespeichert.`
     );
   };
 
@@ -1802,8 +2000,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         });
   })();
 
-  const activeThemeName =
-    customThemeSettings.activeFor === 'design1'
+  const resolvedActiveThemeLabel =
+    THEME_OPTIONS.find((t) => t.id === autoThemeEval.targetTheme)?.name ??
+    autoThemeEval.targetTheme;
+
+  const activeThemeName = autoThemeEval.isAutoActive
+    ? `Automatik (${autoThemeConfig.mode === 'location' ? 'Standort' : 'Zeit'}) · ${resolvedActiveThemeLabel}`
+    : customThemeSettings.activeFor === 'design1'
       ? 'Design 1 · Freie Farbauswahl'
       : customThemeSettings.activeFor === 'design2'
         ? 'Design 2 · Freie Farbauswahl'
@@ -2335,8 +2538,410 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         {openSections.theme && (
           <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
             <p className="text-xs text-slate-400">
-              Passe Hintergrund, Kartenoberflächen und Akzentfarbe der gesamten App an.
+              Passe Hintergrund, Kartenoberflächen und Akzentfarbe manuell an oder aktiviere die
+              automatische Tag-/Nacht-Umschaltung nach Systemzeit oder Gerätestandort.
             </p>
+
+            {/* Automatische Theme-Umschaltung (Systemzeit & Gerätestandort) */}
+            <div className="rounded-xl bg-[#0B0E14]/70 border border-slate-800/80 p-4 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0">
+                  <span className="w-9 h-9 rounded-xl bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                    {autoThemeConfig.mode === 'location' ? (
+                      <MapPin className="w-4 h-4" />
+                    ) : autoThemeConfig.mode === 'time' ? (
+                      <Clock className="w-4 h-4" />
+                    ) : (
+                      <Sun className="w-4 h-4" />
+                    )}
+                  </span>
+                  <div className="min-w-0">
+                    <h4 className="font-display text-xs sm:text-sm font-semibold text-white">
+                      Automatische Theme-Umschaltung (Zeit &amp; Standort)
+                    </h4>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Wechselt nahtlos zwischen deinem Dark Mode und dem Light- oder High-Contrast-Modus.
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border whitespace-nowrap ${
+                    autoThemeEval.isAutoActive
+                      ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
+                      : 'bg-slate-900/80 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  {autoThemeEval.isAutoActive
+                    ? autoThemeEval.phase === 'day'
+                      ? 'Tagphase aktiv'
+                      : 'Nachtphase aktiv'
+                    : 'Manuell'}
+                </span>
+              </div>
+
+              {/* 3-Wege Moduswahl */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                {(
+                  [
+                    {
+                      id: 'off' as AutoThemeMode,
+                      label: 'Manuell (Aus)',
+                      sub: 'Fest gewähltes Theme',
+                      icon: Palette,
+                    },
+                    {
+                      id: 'time' as AutoThemeMode,
+                      label: 'Systemzeit',
+                      sub: `${autoThemeConfig.dayStartTime}–${autoThemeConfig.nightStartTime} Uhr`,
+                      icon: Clock,
+                    },
+                    {
+                      id: 'location' as AutoThemeMode,
+                      label: 'Gerätestandort',
+                      sub: 'Sonnenauf- & -untergang',
+                      icon: MapPin,
+                    },
+                  ] as const
+                ).map((item) => {
+                  const Icon = item.icon;
+                  const selected = autoThemeConfig.mode === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => void handleSelectAutoThemeMode(item.id)}
+                      aria-pressed={selected}
+                      className={`p-3 rounded-xl border text-left flex items-center gap-3 transition-colors ${
+                        selected
+                          ? 'bg-amber-400/15 border-amber-400 text-white'
+                          : 'bg-[#121722] border-slate-800 hover:border-slate-700 text-slate-200'
+                      }`}
+                    >
+                      <span
+                        className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                          selected
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-[#0B0E14] text-slate-400 border border-slate-800'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold truncate">{item.label}</p>
+                        <p className="text-[11px] text-slate-400 truncate">{item.sub}</p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {autoThemeConfig.mode !== 'off' && (
+                <div className="space-y-4 pt-2 border-t border-slate-800/80">
+                  {/* Live-Statusanzeige */}
+                  <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {autoThemeEval.phase === 'day' ? (
+                        <Sun className="w-4 h-4 text-amber-400 shrink-0" />
+                      ) : (
+                        <Moon className="w-4 h-4 text-amber-400 shrink-0" />
+                      )}
+                      <span className="text-slate-200">{autoThemeEval.reason}</span>
+                    </div>
+                    {autoThemeEval.nextSwitchLabel && (
+                      <span className="text-[11px] font-mono text-amber-300 whitespace-nowrap tabular-nums">
+                        Nächster Wechsel: {autoThemeEval.nextSwitchLabel}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Ziel-Themes für Tag & Nacht */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-2">
+                      <label className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5">
+                        <Sun className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Tag-Modus (bei Tageslicht)</span>
+                      </label>
+                      <div className="grid grid-cols-2 gap-2">
+                        {(
+                          [
+                            {
+                              id: 'light' as AutoThemeDayTarget,
+                              label: 'Light Mode',
+                              icon: Sun,
+                            },
+                            {
+                              id: 'high-contrast' as AutoThemeDayTarget,
+                              label: 'High Contrast',
+                              icon: Contrast,
+                            },
+                          ] as const
+                        ).map((dayOpt) => {
+                          const DIcon = dayOpt.icon;
+                          const isSelected = autoThemeConfig.dayTheme === dayOpt.id;
+                          return (
+                            <button
+                              key={dayOpt.id}
+                              type="button"
+                              onClick={() =>
+                                handleUpdateAutoTheme(
+                                  { dayTheme: dayOpt.id },
+                                  `Tag-Modus auf „${dayOpt.label}“ umgestellt.`
+                                )
+                              }
+                              aria-pressed={isSelected}
+                              className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                                isSelected
+                                  ? 'bg-amber-400 text-slate-950 border-amber-400 font-semibold'
+                                  : 'bg-[#0B0E14] text-slate-200 border-slate-800 hover:border-slate-700'
+                              }`}
+                            >
+                              <DIcon className="w-3.5 h-3.5 shrink-0" />
+                              <span>{dayOpt.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-2">
+                      <label
+                        htmlFor="auto-theme-night-select"
+                        className="text-[11px] font-semibold text-slate-300 flex items-center gap-1.5"
+                      >
+                        <Moon className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Nacht-Modus (Dark Theme)</span>
+                      </label>
+                      <select
+                        id="auto-theme-night-select"
+                        value={autoThemeConfig.nightTheme}
+                        onChange={(e) => {
+                          const val = e.target.value as AutoThemeNightTarget;
+                          const label = THEME_OPTIONS.find((t) => t.id === val)?.name ?? val;
+                          handleUpdateAutoTheme(
+                            { nightTheme: val },
+                            `Nacht-Theme auf „${label}“ umgestellt.`
+                          );
+                        }}
+                        className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                      >
+                        {NIGHT_DARK_THEMES.map((nightOpt) => (
+                          <option key={nightOpt.id} value={nightOpt.id}>
+                            {nightOpt.name} — {nightOpt.description}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Zeitplan-Konfiguration */}
+                  {autoThemeConfig.mode === 'time' && (
+                    <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800 space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor="auto-theme-day-start"
+                            className="block text-[11px] font-medium text-slate-300 mb-1"
+                          >
+                            Wechsel zu Tag-Modus ab
+                          </label>
+                          <input
+                            id="auto-theme-day-start"
+                            type="time"
+                            value={autoThemeConfig.dayStartTime}
+                            onChange={(e) =>
+                              handleUpdateAutoTheme(
+                                { dayStartTime: e.target.value },
+                                `Tag-Beginn auf ${e.target.value} Uhr gesetzt.`
+                              )
+                            }
+                            className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs font-mono text-white focus:outline-none focus:border-amber-400"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="auto-theme-night-start"
+                            className="block text-[11px] font-medium text-slate-300 mb-1"
+                          >
+                            Wechsel zu Dark-Modus ab
+                          </label>
+                          <input
+                            id="auto-theme-night-start"
+                            type="time"
+                            value={autoThemeConfig.nightStartTime}
+                            onChange={(e) =>
+                              handleUpdateAutoTheme(
+                                { nightStartTime: e.target.value },
+                                `Nacht-Beginn auf ${e.target.value} Uhr gesetzt.`
+                              )
+                            }
+                            className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs font-mono text-white focus:outline-none focus:border-amber-400"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] text-slate-400">Schnellwahl:</span>
+                        {[
+                          { day: '06:30', night: '18:30', label: '06:30 / 18:30' },
+                          { day: '07:00', night: '19:00', label: '07:00 / 19:00' },
+                          { day: '08:00', night: '20:00', label: '08:00 / 20:00' },
+                        ].map((preset) => (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateAutoTheme(
+                                { dayStartTime: preset.day, nightStartTime: preset.night },
+                                `Zeitplan auf ${preset.label} Uhr gesetzt.`
+                              )
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-[11px] font-mono text-slate-200 transition-colors"
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Standort / Sonnenstand-Konfiguration */}
+                  {autoThemeConfig.mode === 'location' && (
+                    <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-3 text-xs">
+                            <span className="inline-flex items-center gap-1.5 text-amber-300 font-medium tabular-nums">
+                              <Sunrise className="w-3.5 h-3.5" />
+                              Sonnenaufgang: {autoThemeEval.sunriseLabel || '—'}
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 text-slate-300 font-medium tabular-nums">
+                              <Sunset className="w-3.5 h-3.5 text-amber-400" />
+                              Sonnenuntergang: {autoThemeEval.sunsetLabel || '—'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {autoThemeConfig.latitude !== null && autoThemeConfig.longitude !== null
+                              ? `${autoThemeConfig.locationLabel || 'Standort gespeichert'} · ${autoThemeConfig.latitude.toFixed(4)}°, ${autoThemeConfig.longitude.toFixed(4)}°`
+                              : 'Noch keine GPS-Koordinaten hinterlegt — Zeitzonen-Schätzung aktiv.'}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleDetectDeviceLocation()}
+                            disabled={geoBusy}
+                            className="px-3 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <Navigation className="w-3.5 h-3.5" />
+                            <span>
+                              {geoBusy ? 'Ermittle Standort...' : 'Gerätestandort ermitteln'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleApplyTimezoneFallbackCoords}
+                            disabled={geoBusy}
+                            className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 transition-colors"
+                          >
+                            Zeitzonen-Fallback
+                          </button>
+                        </div>
+                      </div>
+
+                      {geoError && (
+                        <div
+                          role="alert"
+                          className="p-2.5 rounded-lg bg-red-950/50 border border-red-800/70 text-[11px] text-red-200 flex items-start gap-2"
+                        >
+                          <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                          <span>{geoError}</span>
+                        </div>
+                      )}
+
+                      {geoNotice && (
+                        <div
+                          role="status"
+                          className="p-2.5 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-[11px] text-emerald-200 flex items-start gap-2"
+                        >
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                          <span>{geoNotice}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Tageslicht & Hoher Kontrast (Direktauswahl) */}
+            <div className="rounded-xl bg-[#0B0E14]/60 border border-slate-800/80 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="font-display text-xs sm:text-sm font-semibold text-white">
+                    Tageslicht &amp; Barrierefreiheit (Light &amp; High Contrast)
+                  </h4>
+                  <p className="text-[11px] text-slate-400">
+                    Direkt umschaltbar oder oben über Zeit/Standort automatisch gesteuert
+                  </p>
+                </div>
+                {DAYLIGHT_THEMES.some((t) => t.id === autoThemeEval.targetTheme) && (
+                  <span className="text-[11px] font-semibold text-amber-400">Aktiv</span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {DAYLIGHT_THEMES.map((themeOpt) => {
+                  const active =
+                    preferences.theme === themeOpt.id &&
+                    customThemeSettings.activeFor === 'none' &&
+                    autoThemeConfig.mode === 'off';
+                  const autoApplied =
+                    autoThemeEval.isAutoActive && autoThemeEval.targetTheme === themeOpt.id;
+                  return (
+                    <button
+                      key={themeOpt.id}
+                      type="button"
+                      onClick={() => handleSelectTheme(themeOpt.id)}
+                      aria-pressed={active || autoApplied}
+                      className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors ${
+                        active || autoApplied
+                          ? 'bg-[#0B0E14] border-amber-400 text-white'
+                          : 'bg-[#0B0E14]/70 border-slate-800/80 hover:border-slate-700 text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-slate-700/80 shrink-0"
+                          style={{ backgroundColor: themeOpt.bgHex }}
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm border border-slate-400/30"
+                            style={{ backgroundColor: themeOpt.surfaceHex }}
+                          />
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm"
+                            style={{ backgroundColor: themeOpt.accentHex }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {themeOpt.name}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {themeOpt.description}
+                          </p>
+                        </div>
+                      </div>
+                      {(active || autoApplied) && (
+                        <span className="text-[11px] font-semibold text-amber-400 whitespace-nowrap shrink-0">
+                          {autoApplied ? 'Auto aktiv' : 'Aktiv'}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             {/* Bereich Design 1: Alle bisherigen Farbthemen + Freie Farbauswahl */}
             <div className="rounded-xl bg-[#0B0E14]/60 border border-slate-800/80 p-4 space-y-3">
@@ -2349,9 +2954,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     Aktuelles Kino-Design mit {DESIGN_1_THEMES.length} Farbvarianten &amp; freier Farbauswahl
                   </p>
                 </div>
-                {((DESIGN_1_THEMES.some((t) => t.id === preferences.theme) &&
+                {((DESIGN_1_THEMES.some((t) => t.id === autoThemeEval.targetTheme) &&
                   customThemeSettings.activeFor !== 'design2') ||
-                  customThemeSettings.activeFor === 'design1') && (
+                  (!autoThemeEval.isAutoActive && customThemeSettings.activeFor === 'design1')) && (
                   <span className="text-[11px] font-semibold text-amber-400">Aktiv</span>
                 )}
               </div>
@@ -2359,16 +2964,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 {DESIGN_1_THEMES.map((themeOpt) => {
                   const active =
+                    !autoThemeEval.isAutoActive &&
                     preferences.theme === themeOpt.id &&
                     customThemeSettings.activeFor === 'none';
+                  const autoApplied =
+                    autoThemeEval.isAutoActive && autoThemeEval.targetTheme === themeOpt.id;
                   return (
                     <button
                       key={themeOpt.id}
                       type="button"
                       onClick={() => handleSelectTheme(themeOpt.id)}
-                      aria-pressed={active}
+                      aria-pressed={active || autoApplied}
                       className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors ${
-                        active
+                        active || autoApplied
                           ? 'bg-[#0B0E14] border-amber-400 text-white'
                           : 'bg-[#0B0E14]/70 border-slate-800/80 hover:border-slate-700 text-slate-200'
                       }`}
@@ -2396,9 +3004,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           </p>
                         </div>
                       </div>
-                      {active && (
+                      {(active || autoApplied) && (
                         <span className="text-[11px] font-semibold text-amber-400 whitespace-nowrap shrink-0">
-                          Aktiv
+                          {autoApplied ? 'Auto aktiv' : 'Aktiv'}
                         </span>
                       )}
                     </button>
@@ -2605,9 +3213,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     Grau, Silber &amp; Glassy — halbtransparente Glas-Optik mit freier Farbauswahl
                   </p>
                 </div>
-                {((DESIGN_2_THEMES.some((t) => t.id === preferences.theme) &&
+                {((DESIGN_2_THEMES.some((t) => t.id === autoThemeEval.targetTheme) &&
                   customThemeSettings.activeFor !== 'design1') ||
-                  customThemeSettings.activeFor === 'design2') && (
+                  (!autoThemeEval.isAutoActive && customThemeSettings.activeFor === 'design2')) && (
                   <span className="text-[11px] font-semibold text-slate-200">Aktiv</span>
                 )}
               </div>
@@ -2615,16 +3223,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 {DESIGN_2_THEMES.map((themeOpt) => {
                   const active =
+                    !autoThemeEval.isAutoActive &&
                     preferences.theme === themeOpt.id &&
                     customThemeSettings.activeFor === 'none';
+                  const autoApplied =
+                    autoThemeEval.isAutoActive && autoThemeEval.targetTheme === themeOpt.id;
                   return (
                     <button
                       key={themeOpt.id}
                       type="button"
                       onClick={() => handleSelectTheme(themeOpt.id)}
-                      aria-pressed={active}
+                      aria-pressed={active || autoApplied}
                       className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 backdrop-blur-md transition-colors ${
-                        active
+                        active || autoApplied
                           ? 'bg-slate-600/40 border-slate-200/70 text-white shadow-lg'
                           : 'bg-slate-700/25 border-slate-400/25 hover:border-slate-300/50 text-slate-200'
                       }`}
@@ -2655,9 +3266,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           </p>
                         </div>
                       </div>
-                      {active && (
+                      {(active || autoApplied) && (
                         <span className="text-[11px] font-semibold text-slate-100 whitespace-nowrap shrink-0">
-                          Aktiv
+                          {autoApplied ? 'Auto aktiv' : 'Aktiv'}
                         </span>
                       )}
                     </button>
@@ -5039,7 +5650,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       {/* Bestätigungsdialog vor Überschreiben einer bestehenden Google-Drive-Sicherung */}
       {pendingOverwrite && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="drive-overwrite-title"

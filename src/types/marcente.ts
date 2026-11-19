@@ -436,7 +436,43 @@ export type ThemePresetId =
   | 'emerald-vault'
   | 'crimson-premiere'
   | 'amethyst-studio'
+  | 'silver-glass'
+  | 'light'
+  | 'high-contrast';
+
+export type AutoThemeMode = 'off' | 'time' | 'location';
+export type AutoThemeDayTarget = 'light' | 'high-contrast';
+export type AutoThemeNightTarget =
+  | 'cinema-amber'
+  | 'nordic-cyan'
+  | 'emerald-vault'
+  | 'crimson-premiere'
+  | 'amethyst-studio'
   | 'silver-glass';
+
+export interface AutoThemeConfig {
+  mode: AutoThemeMode;
+  dayTheme: AutoThemeDayTarget;
+  nightTheme: AutoThemeNightTarget;
+  dayStartTime: string;
+  nightStartTime: string;
+  latitude: number | null;
+  longitude: number | null;
+  locationLabel?: string | null;
+  lastLocationUpdatedAt?: string | null;
+}
+
+export const DEFAULT_AUTO_THEME_CONFIG: AutoThemeConfig = {
+  mode: 'off',
+  dayTheme: 'light',
+  nightTheme: 'cinema-amber',
+  dayStartTime: '07:00',
+  nightStartTime: '19:00',
+  latitude: null,
+  longitude: null,
+  locationLabel: null,
+  lastLocationUpdatedAt: null,
+};
 
 export interface CustomThemePalette {
   background: string;
@@ -509,6 +545,7 @@ export type FilmNotificationMode = 'favorites' | 'all';
 export interface UserPreferences {
   theme: ThemePresetId;
   customTheme?: CustomThemeSettings;
+  autoTheme?: AutoThemeConfig;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
   showHomeCategoryTabs?: boolean;
@@ -541,6 +578,7 @@ export const DEFAULT_HOME_ROW_ORDER: HomeRowKey[] = [
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   theme: 'cinema-amber',
   customTheme: DEFAULT_CUSTOM_THEME_SETTINGS,
+  autoTheme: DEFAULT_AUTO_THEME_CONFIG,
   homeSectionOrder: DEFAULT_HOME_ROW_ORDER,
   hiddenHomeSections: [],
   showHomeCategoryTabs: false,
@@ -815,6 +853,7 @@ export interface FritzSidSessionStatus {
   allowLocalSelfSignedTls: boolean;
   tlsBypassedForLocalSelfSigned?: boolean;
   message: string;
+  error?: string | null;
 }
 
 export interface FritzNasBrowseItem {
@@ -1313,4 +1352,35 @@ export interface NasProvisionBackendResult {
   warning?: string | null;
 }
 
+export interface AlternativePortScanEntry {
+  port: number;
+  scheme: 'http' | 'https' | 'tcp';
+  label: string;
+  category: 'entencenter' | 'alternative' | 'proxy' | 'storage' | 'router';
+  tcpOpen: boolean;
+  latencyMs: number | null;
+  httpStatus?: number | null;
+  serverHeader?: string | null;
+  isEntenCenter: boolean;
+  usableAsAlternative: boolean;
+  recommended: boolean;
+  errorCode?: string | null;
+}
 
+export interface AlternativePortScanResult {
+  targetInput: string;
+  hostname: string;
+  resolvedIp: string | null;
+  primaryPort: number;
+  preferredAlternativePort: number;
+  recommendedPort: number | null;
+  recommendedBaseUrl: string | null;
+  openEntenCenterPorts: number[];
+  openAlternativePorts: number[];
+  openStoragePorts: number[];
+  ports: AlternativePortScanEntry[];
+  summary: string;
+  executedOn: 'android_native' | 'server' | 'browser_fallback';
+  measuredAt: string;
+  durationMs: number;
+}

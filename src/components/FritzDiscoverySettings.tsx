@@ -15,6 +15,9 @@ import type {
   FritzUpnpDiscoveryConfig,
   FritzUpnpProbeResult,
 } from '../types/marcente';
+import { isLocalFallbackToken } from '../lib/localBufferStore';
+
+const LOCAL_FRITZ_DISCOVERY_KEY = 'entencenter_local_admin_fritz_discovery_v1';
 
 interface FritzDiscoverySettingsProps {
   token: string;
@@ -78,6 +81,18 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
     if (!token) return;
     setLoading(true);
     setError(null);
+    if (isLocalFallbackToken(token)) {
+      try {
+        const raw = window.localStorage.getItem(LOCAL_FRITZ_DISCOVERY_KEY);
+        const parsed = raw ? (JSON.parse(raw) as FritzUpnpDiscoveryConfig) : null;
+        applyServerConfig(parsed ? { ...DEFAULT_CONFIG, ...parsed } : DEFAULT_CONFIG);
+      } catch {
+        applyServerConfig(DEFAULT_CONFIG);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     try {
       const res = await fetch('/api/nas/admin/fritz-discovery', {
         headers: { Authorization: `Bearer ${token}` },
@@ -125,6 +140,31 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
     setSaving(true);
     const nextEnabled =
       typeof overrideEnabled === 'boolean' ? overrideEnabled : draftConfig.enabled;
+    if (isLocalFallbackToken(token)) {
+      try {
+        const localSaved: FritzUpnpDiscoveryConfig = {
+          ...draftConfig,
+          enabled: nextEnabled,
+          probeHosts:
+            parsedProbeHosts.length > 0 ? parsedProbeHosts : ['fritz.box', '192.168.178.1'],
+          probePort: draftConfig.probePort.trim() || '49000',
+          updatedAt: new Date().toISOString(),
+          updatedBy: 'local-buffer',
+        };
+        window.localStorage.setItem(LOCAL_FRITZ_DISCOVERY_KEY, JSON.stringify(localSaved));
+        applyServerConfig(localSaved);
+        setNotice(
+          localSaved.enabled
+            ? 'FRITZ!Box Discovery im On-Device-Puffer aktiviert.'
+            : 'FRITZ!Box Discovery im On-Device-Puffer gespeichert.'
+        );
+      } catch {
+        setError('Discovery-Einstellungen konnten lokal nicht gespeichert werden.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     try {
       const res = await fetch('/api/nas/admin/fritz-discovery', {
         method: 'PUT',
@@ -173,6 +213,12 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
   const handleScanNow = async () => {
     setError(null);
     setNotice(null);
+    if (isLocalFallbackToken(token)) {
+      setNotice(
+        'Subnetz-Scan erfordert ein verbundenes EntenCenter-Backend. Im lokalen Modus kannst du über Netzwerk-Konfig -> mDNS suchen direkt vom Gerät scannen.'
+      );
+      return;
+    }
     setScanning(true);
     try {
       const res = await fetch('/api/nas/admin/fritz-discovery/scan', {

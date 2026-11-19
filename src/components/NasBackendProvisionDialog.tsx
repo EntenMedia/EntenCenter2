@@ -344,7 +344,7 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
       role="dialog"
       aria-modal="true"
       aria-label="NAS-Dateistruktur & EntenCenter-Backend anlegen"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm px-3 sm:px-5 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-y-auto"
     >
       <div className="w-full max-w-3xl rounded-2xl bg-[#121722] border border-slate-700/80 shadow-2xl overflow-hidden my-auto">
         {/* Header */}

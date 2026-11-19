@@ -80,6 +80,7 @@ import {
 import { FritzDiscoverySettings } from './FritzDiscoverySettings';
 import { AdminNetworkConfigSection } from './AdminNetworkConfigSection';
 import { AdminNasPathSettings } from './AdminNasPathSettings';
+import { isLocalFallbackToken } from '../lib/localBufferStore';
 
 interface AdminProfileEntry {
   id: string;
@@ -482,8 +483,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [assistantAvatarUrl]);
 
   const loadProfiles = useCallback(async () => {
-    if (user.role !== 'admin') {
+    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
       setProfiles([]);
+      setAdminError(null);
       setLoading(false);
       return;
     }
@@ -506,7 +508,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [token, user.role]);
 
   const loadAllowedAuthMethods = useCallback(async () => {
-    if (user.role !== 'admin') {
+    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
+      setAuthMethodsError(null);
       setLoadingAuthMethods(false);
       return;
     }
@@ -530,7 +533,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [token, user.role]);
 
   const loadUserStorageSettings = useCallback(async () => {
-    if (user.role !== 'admin') {
+    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
+      setUserStorageError(null);
       setLoadingUserStorage(false);
       return;
     }
@@ -585,8 +589,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [googleAccessToken]);
 
   const loadAdminCatalog = useCallback(async () => {
-    if (user.role !== 'admin') {
+    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
       setAdminCatalog([]);
+      setCatalogError(null);
       setLoadingCatalog(false);
       return;
     }
@@ -607,7 +612,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [token, user.role]);
 
   const loadAssistantAvatar = useCallback(async () => {
-    if (user.role !== 'admin') {
+    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
+      setAssistantAvatarError(null);
       setLoadingAssistantAvatar(false);
       return;
     }
@@ -638,8 +644,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [token, user.role]);
 
   const loadAdminBroadcasts = useCallback(async () => {
-    if (user.role !== 'admin') {
+    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
       setBroadcastHistory([]);
+      setBroadcastError(null);
       setLoadingBroadcasts(false);
       return;
     }
@@ -1848,7 +1855,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const showStorageSection = activeTab === 'all' || activeTab === 'storage';
 
   return (
-    <div className="max-w-5xl mx-auto space-y-6">
+    <div className="max-w-5xl mx-auto space-y-6 pb-[calc(2rem+var(--app-bottom-clearance,0px))]">
       {/* Übersichtskarten */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-[#121722] border border-slate-800/80 rounded-2xl p-5">
@@ -5008,7 +5015,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       {/* Bestätigungsdialog vor Überschreiben des vorhandenen verschlüsselten Cloud-Tresors auf Google Drive */}
       {pendingDriveOverwrite && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="cloud-vault-overwrite-title"

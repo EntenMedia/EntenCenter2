@@ -31,6 +31,7 @@ import {
   AdminNetworkConfig,
   AdminNetworkConfigResponse,
   AdminNetworkConfigTestResult,
+  AlternativePortScanResult,
   DiscoveredNasDevice,
   FritzNasBrowseItem,
   FritzSidSessionStatus,
@@ -42,16 +43,26 @@ import {
   RemoteNasTransportType,
 } from '../types/marcente';
 import {
+  DEFAULT_ALTERNATIVE_PORTS,
   discoverLocalNasDevices,
+  getAutoPortFallbackEnabled,
   getEffectiveNasOrigin,
   getNasBaseUrl,
+  getPreferredAlternativePort,
   isMixedContentBlocked,
   normalizeNasBaseUrl,
   resolveNasUrl,
+  scanAlternativeNasPorts,
+  setAutoPortFallbackEnabled,
   setNasBaseUrl,
+  setPreferredAlternativePort,
   syncLocalTlsPolicyWithAndroidBridge,
   syncSharedNasCertificate,
 } from '../lib/nasClient';
+import {
+  isLocalFallbackToken,
+  readLocalOnboardingBuffer,
+} from '../lib/localBufferStore';
 import {
   activateNasConnectionProfile,
   browseFritzNas,
@@ -63,6 +74,19 @@ import {
   saveNasConnectionProfile,
   testNasConnectionProfile,
 } from '../lib/fritzSessionHelper';
+
+const LOCAL_NETWORK_CONFIG_KEY = 'entencenter_local_admin_network_config_v1';
+
+function extractHostnameSafe(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
+    return parsed.hostname || '';
+  } catch {
+    return trimmed.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0] || '';
+  }
+}
 
 interface AdminNetworkConfigSectionProps {
   token: string;
@@ -167,14 +191,32 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
   const [applyingDevice, setApplyingDevice] = useState(false);
   const [scanningLan, setScanningLan] = useState(false);
 
+  const initialBuf = readLocalOnboardingBuffer();
+  const initialLanHost =
+    initialBuf?.serverUrl ||
+    (initialBuf?.nasConnection?.host ? `http://${initialBuf.nasConnection.host}` : '') ||
+    getNasBaseUrl() ||
+    '';
+
   const [savedConfig, setSavedConfig] = useState<AdminNetworkConfig | null>(null);
   const [activeModeDraft, setActiveModeDraft] = useState<NetworkProfileMode>('lan');
-  const [lanAddressDraft, setLanAddressDraft] = useState('');
+  const [lanAddressDraft, setLanAddressDraft] = useState(initialLanHost);
   const [remoteAddressDraft, setRemoteAddressDraft] = useState('');
   const [remoteTransportDraft, setRemoteTransportDraft] =
     useState<RemoteNasTransportType>('wan_dyndns');
   const [autoFallbackDraft, setAutoFallbackDraft] = useState(true);
   const [allowLocalSelfSignedDraft, setAllowLocalSelfSignedDraft] = useState(true);
+
+  // Alternative zu Port 3000 & Automatischer Port-Scan
+  const [preferredAltPortDraft, setPreferredAltPortDraft] = useState<number>(() =>
+    getPreferredAlternativePort()
+  );
+  const [autoPortFallbackDraft, setAutoPortFallbackDraft] = useState<boolean>(() =>
+    getAutoPortFallbackEnabled()
+  );
+  const [portScanTargetDraft, setPortScanTargetDraft] = useState<string>(initialLanHost);
+  const [portScanBusy, setPortScanBusy] = useState(false);
+  const [portScanResult, setPortScanResult] = useState<AlternativePortScanResult | null>(null);
 
   const [detectedLanUrls, setDetectedLanUrls] = useState<string[]>([]);
   const [localSubnets, setLocalSubnets] = useState<string[]>([]);
@@ -197,10 +239,24 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
   const [certPemPasteDraft, setCertPemPasteDraft] = useState('');
 
   // FRITZ!Box Challenge-Response Session-State
-  const [fritzHostDraft, setFritzHostDraft] = useState('fritz.box');
-  const [fritzPortDraft, setFritzPortDraft] = useState('443');
-  const [fritzUseTlsDraft, setFritzUseTlsDraft] = useState(true);
-  const [fritzUserDraft, setFritzUserDraft] = useState('');
+  const [fritzHostDraft, setFritzHostDraft] = useState(() => {
+    const hostFromBuf =
+      initialBuf?.nasConnection?.host ||
+      extractHostnameSafe(initialBuf?.serverUrl || '') ||
+      extractHostnameSafe(getNasBaseUrl());
+    return hostFromBuf && hostFromBuf !== 'localhost' && hostFromBuf !== '127.0.0.1'
+      ? hostFromBuf
+      : 'fritz.box';
+  });
+  const [fritzPortDraft, setFritzPortDraft] = useState(() =>
+    initialBuf?.nasConnection?.useTls ? '443' : initialBuf?.nasConnection?.port || '80'
+  );
+  const [fritzUseTlsDraft, setFritzUseTlsDraft] = useState(() =>
+    Boolean(initialBuf?.nasConnection?.useTls)
+  );
+  const [fritzUserDraft, setFritzUserDraft] = useState(
+    () => initialBuf?.nasConnection?.username || ''
+  );
   const [fritzPasswordDraft, setFritzPasswordDraft] = useState('');
   const [fritzBusy, setFritzBusy] = useState(false);
   const [fritzStatus, setFritzStatus] = useState<FritzSidSessionStatus | null>(null);
@@ -240,6 +296,9 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
     setDetectedLanUrls(data.detectedLanUrls ?? []);
     setLocalSubnets(data.localSubnets ?? []);
     setClientIp(data.clientIp ?? '');
+    if (data.config.lanAddress) {
+      setPortScanTargetDraft((prev) => prev || data.config.lanAddress);
+    }
   }, []);
 
   const loadFritzAndProfiles = useCallback(async () => {
@@ -266,10 +325,53 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
   const loadNetworkConfig = useCallback(async () => {
     setLoading(true);
     setError(null);
+    if (isLocalFallbackToken(token)) {
+      try {
+        const raw = window.localStorage.getItem(LOCAL_NETWORK_CONFIG_KEY);
+        const buf = readLocalOnboardingBuffer();
+        const defaultLan =
+          buf?.serverUrl ||
+          (buf?.nasConnection?.host ? `http://${buf.nasConnection.host}` : '') ||
+          getNasBaseUrl() ||
+          '';
+        const parsed = raw ? (JSON.parse(raw) as AdminNetworkConfig) : null;
+        const effectiveConfig: AdminNetworkConfig = parsed ?? {
+          activeMode: buf?.connectionScope === 'internet' ? 'remote' : 'lan',
+          lanAddress: defaultLan,
+          remoteAddress: '',
+          remoteTransport: 'wan_dyndns',
+          autoFallbackToRemote: true,
+          allowLocalSelfSignedTls: true,
+          updatedAt: buf?.updatedAt ?? null,
+          updatedBy: 'local-buffer',
+        };
+        setSavedConfig(effectiveConfig);
+        setActiveModeDraft(effectiveConfig.activeMode);
+        setLanAddressDraft(effectiveConfig.lanAddress);
+        setRemoteAddressDraft(effectiveConfig.remoteAddress);
+        setRemoteTransportDraft(effectiveConfig.remoteTransport);
+        setAutoFallbackDraft(effectiveConfig.autoFallbackToRemote);
+        setAllowLocalSelfSignedDraft(effectiveConfig.allowLocalSelfSignedTls ?? true);
+        if (effectiveConfig.lanAddress) {
+          setPortScanTargetDraft((prev) => prev || effectiveConfig.lanAddress);
+        }
+        await loadFritzAndProfiles();
+      } catch {
+        // Fallback ignorieren
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     try {
       const res = await fetch('/api/nas/admin/network-config', {
         headers: { Authorization: `Bearer ${token}` },
       });
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        setError('Kein EntenCenter-NAS-Backend unter dem aktuellen Endpunkt aktiv.');
+        return;
+      }
       const data = (await res.json()) as AdminNetworkConfigResponse & { error?: string };
       if (!res.ok || !data.config) {
         setError(data.error || 'Netzwerk-Konfiguration konnte nicht vom NAS geladen werden.');
@@ -306,6 +408,44 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
     setError(null);
     setNotice(null);
     setMixedContentDirectUrl(null);
+    setPreferredAlternativePort(preferredAltPortDraft);
+    setAutoPortFallbackEnabled(autoPortFallbackDraft);
+
+    if (isLocalFallbackToken(token)) {
+      try {
+        const localSaved: AdminNetworkConfig = {
+          activeMode: targetMode,
+          lanAddress: lanAddressDraft.trim(),
+          remoteAddress: remoteAddressDraft.trim(),
+          remoteTransport: remoteTransportDraft,
+          autoFallbackToRemote: autoFallbackDraft,
+          allowLocalSelfSignedTls: allowLocalSelfSignedDraft,
+          updatedAt: new Date().toISOString(),
+          updatedBy: 'local-buffer',
+        };
+        window.localStorage.setItem(LOCAL_NETWORK_CONFIG_KEY, JSON.stringify(localSaved));
+        setSavedConfig(localSaved);
+        const preferredEndpoint =
+          targetMode === 'remote' ? localSaved.remoteAddress : localSaved.lanAddress;
+        if (preferredEndpoint) {
+          const normalized = normalizeNasBaseUrl(preferredEndpoint);
+          if (normalized) {
+            setNasBaseUrl(normalized);
+            setDeviceBaseUrl(normalized);
+          }
+        }
+        setNotice(
+          `Netzwerk-Konfiguration & Ausweichport (:${preferredAltPortDraft}) im On-Device-Puffer gespeichert.`
+        );
+        return localSaved;
+      } catch {
+        setError('Netzwerk-Konfiguration konnte lokal nicht gespeichert werden.');
+        return null;
+      } finally {
+        setSaving(false);
+      }
+    }
+
     try {
       const res = await fetch('/api/nas/admin/network-config', {
         method: 'PUT',
@@ -330,8 +470,8 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
       applyResponseToState(data);
       setNotice(
         data.config.activeMode === 'remote'
-          ? `Netzwerk-Konfiguration gespeichert. Aktives Profil: Remote-NAS (${data.config.remoteAddress || 'WAN/VPN'}).`
-          : `Netzwerk-Konfiguration gespeichert. Aktives Profil: Lokal LAN (${data.config.lanAddress || 'Standard-Heimnetz'}).`
+          ? `Netzwerk-Konfiguration gespeichert. Aktives Profil: Remote-NAS (${data.config.remoteAddress || 'WAN/VPN'}) · Ausweichport :${preferredAltPortDraft}.`
+          : `Netzwerk-Konfiguration gespeichert. Aktives Profil: Lokal LAN (${data.config.lanAddress || 'Standard-Heimnetz'}) · Ausweichport :${preferredAltPortDraft}.`
       );
       return data.config;
     } catch {
@@ -350,6 +490,40 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
     setNotice(null);
     setTestResult(null);
     setMixedContentDirectUrl(null);
+    if (isLocalFallbackToken(token)) {
+      try {
+        const scan = await scanAlternativeNasPorts(addressToTest || portScanTargetDraft, {
+          authToken: token,
+          preferredAltPort: preferredAltPortDraft,
+        });
+        setPortScanResult(scan);
+        if (scan.recommendedBaseUrl) {
+          setTestResult({
+            ok: true,
+            mode: modeToTest,
+            targetUrl: scan.recommendedBaseUrl,
+            latencyMs: scan.ports.find((p) => p.recommended)?.latencyMs ?? undefined,
+            resolvedIp: scan.hostname,
+            message: `EntenCenter-Backend erreichbar unter ${scan.recommendedBaseUrl}.`,
+          });
+          setNotice(`Endpunkt-Check abgeschlossen: ${scan.recommendedBaseUrl} aktiv.`);
+        } else {
+          setTestResult({
+            ok: false,
+            mode: modeToTest,
+            targetUrl: addressToTest,
+            resolvedIp: scan.hostname,
+            error: scan.summary,
+          });
+          setError(scan.summary);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Lokaler Port- & Verbindungstest fehlgeschlagen.');
+      } finally {
+        setTestingMode(null);
+      }
+      return;
+    }
     try {
       const res = await fetch('/api/nas/admin/network-config/test', {
         method: 'POST',
@@ -372,6 +546,63 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
       setError('Netzwerktest konnte nicht ausgeführt werden.');
     } finally {
       setTestingMode(null);
+    }
+  };
+
+  const handleRunPortScan = async (overrideTarget?: string) => {
+    const target = (
+      overrideTarget ??
+      (portScanTargetDraft.trim() || lanAddressDraft.trim() || remoteAddressDraft.trim() || getEffectiveNasOrigin())
+    ).trim();
+    setPortScanBusy(true);
+    setError(null);
+    try {
+      setPreferredAlternativePort(preferredAltPortDraft);
+      setAutoPortFallbackEnabled(autoPortFallbackDraft);
+      const scan = await scanAlternativeNasPorts(target, {
+        authToken: token,
+        preferredAltPort: preferredAltPortDraft,
+      });
+      setPortScanResult(scan);
+      if (scan.recommendedBaseUrl) {
+        setNotice(scan.summary);
+      } else {
+        setNotice(scan.summary);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Automatischer Port-Scan konnte nicht ausgeführt werden.'
+      );
+    } finally {
+      setPortScanBusy(false);
+    }
+  };
+
+  const handleAdoptScannedPortUrl = (
+    url: string,
+    targetField: 'lan' | 'remote' | 'device',
+    portNum?: number
+  ) => {
+    const normalized = normalizeNasBaseUrl(url) || url;
+    if (portNum && portNum !== 3000) {
+      setPreferredAltPortDraft(portNum);
+      setPreferredAlternativePort(portNum);
+    }
+    if (targetField === 'lan') {
+      setLanAddressDraft(normalized);
+      setActiveModeDraft('lan');
+      setNotice(`LAN-Adresse auf ${normalized} gesetzt.`);
+    } else if (targetField === 'remote') {
+      setRemoteAddressDraft(normalized);
+      setActiveModeDraft('remote');
+      setNotice(`Remote-Adresse auf ${normalized} gesetzt.`);
+    } else {
+      const applied = setNasBaseUrl(normalized);
+      setDeviceBaseUrl(applied);
+      setLanAddressDraft((prev) => prev || applied);
+      setNotice(`Aktives Geräte-Ziel auf ${applied} umgeschaltet.`);
     }
   };
 
@@ -466,6 +697,12 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
   };
 
   const uploadCertificatePayload = async (fileName: string, content: string) => {
+    if (isLocalFallbackToken(token)) {
+      setError(
+        'Im lokalen Fallback-Modus ohne EntenCenter-:3000-Backend kann das gemeinsame Zertifikat erst nach Kopplung mit dem Backend hochgeladen werden.'
+      );
+      return;
+    }
     setCertUploading(true);
     setError(null);
     setNotice(null);
@@ -533,6 +770,7 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
   };
 
   const handleDeleteCertificate = async () => {
+    if (isLocalFallbackToken(token)) return;
     setCertDeleting(true);
     setError(null);
     setNotice(null);
@@ -559,6 +797,7 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
   const handleFritzStatusCheck = async () => {
     setFritzBusy(true);
     setError(null);
+    setNotice(null);
     try {
       const status = await fetchFritzSessionStatus(token, {
         host: fritzHostDraft.trim(),
@@ -567,9 +806,17 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
         username: fritzUserDraft.trim(),
       });
       setFritzStatus(status);
-      setNotice(status.message);
-    } catch {
-      setError('FRITZ!Box Statusprüfung fehlgeschlagen.');
+      if (status.error) {
+        setError(status.error);
+      } else {
+        setNotice(status.message);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `FRITZ!Box Statusprüfung fehlgeschlagen: ${err.message}`
+          : 'FRITZ!Box Statusprüfung fehlgeschlagen.'
+      );
     } finally {
       setFritzBusy(false);
     }
@@ -599,8 +846,12 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
             : `FRITZ!Box Challenge-Response erfolgreich — neue SID aktiv (${res.sidPreview}).`
         );
       }
-    } catch {
-      setError('Verbindung zur FRITZ!Box beim Challenge-Response-Login fehlgeschlagen.');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `FRITZ!Box Challenge-Response-Login fehlgeschlagen: ${err.message}`
+          : 'Verbindung zur FRITZ!Box beim Challenge-Response-Login fehlgeschlagen.'
+      );
     } finally {
       setFritzBusy(false);
     }
@@ -1162,6 +1413,218 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
                   <span>WAN-Hosts bleiben streng geprüft</span>
                 </span>
               </div>
+            </div>
+
+            {/* Alternative zu Port 3000 & Automatischer Port-Scan */}
+            <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span className="w-9 h-9 rounded-lg border bg-[#121722] border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                    <Radar className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h4 className="text-xs sm:text-sm font-semibold text-white">
+                      Alternative zu Port 3000 &amp; Automatischer Port-Scan
+                    </h4>
+                    <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                      Falls Port <code className="font-mono text-amber-300">:3000</code> nicht reagiert
+                      oder den Zugriff verweigert, wechselt EntenCenter automatisch auf den gewählten
+                      Ausweichport oder sucht per Scan einen nutzbaren Port.
+                    </p>
+                  </div>
+                </div>
+                <span className="text-[10px] font-mono px-2.5 py-1 rounded border bg-amber-400/10 border-amber-400/35 text-amber-200 whitespace-nowrap">
+                  Ausweichport :{preferredAltPortDraft}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="space-y-2">
+                  <label
+                    htmlFor="admin-alt-port-select"
+                    className="block text-[11px] font-medium text-slate-300"
+                  >
+                    Bevorzugter Ausweichport (wenn :3000 blockiert ist)
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      id="admin-alt-port-select"
+                      value={preferredAltPortDraft}
+                      onChange={(e) => {
+                        const val = setPreferredAlternativePort(Number(e.target.value));
+                        setPreferredAltPortDraft(val);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs font-mono text-white focus:outline-none focus:border-amber-400"
+                    >
+                      {DEFAULT_ALTERNATIVE_PORTS.map((portOption) => (
+                        <option key={portOption} value={portOption}>
+                          Port {portOption}
+                          {portOption === 3001
+                            ? ' (Empfohlen Alt. 1)'
+                            : portOption === 8080
+                              ? ' (HTTP-Proxy)'
+                              : portOption === 8443
+                                ? ' (HTTPS-Alt)'
+                                : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <label className="flex items-center gap-2 text-[11px] text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoPortFallbackDraft}
+                        onChange={(e) => {
+                          const enabled = setAutoPortFallbackEnabled(e.target.checked);
+                          setAutoPortFallbackDraft(enabled);
+                        }}
+                        className="accent-amber-400 rounded"
+                      />
+                      <span>Automatisch ausweichen</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <label
+                    htmlFor="admin-port-scan-target"
+                    className="block text-[11px] font-medium text-slate-300"
+                  >
+                    Host / IP für automatischen Port-Scan
+                  </label>
+                  <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                    <input
+                      id="admin-port-scan-target"
+                      type="text"
+                      value={portScanTargetDraft}
+                      onChange={(e) => setPortScanTargetDraft(e.target.value)}
+                      placeholder={
+                        lanAddressDraft.trim() ||
+                        remoteAddressDraft.trim() ||
+                        '192.168.178.69'
+                      }
+                      className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                    />
+                    <button
+                      type="button"
+                      disabled={portScanBusy}
+                      onClick={() => void handleRunPortScan()}
+                      className="px-3.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    >
+                      <Radar className={`w-3.5 h-3.5 ${portScanBusy ? 'animate-spin' : ''}`} />
+                      <span>
+                        {portScanBusy ? 'Scanne Ports...' : 'Automatischen Port-Scan starten'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {portScanResult && (
+                <div className="rounded-lg bg-[#121722] border border-slate-800 p-3 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-200">{portScanResult.summary}</span>
+                    <span className="font-mono text-[10px] text-slate-400">
+                      {portScanResult.hostname} · {portScanResult.durationMs} ms ({portScanResult.executedOn})
+                    </span>
+                  </div>
+
+                  {portScanResult.recommendedBaseUrl && (
+                    <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-emerald-200 font-mono">
+                        Empfohlen: <strong>{portScanResult.recommendedBaseUrl}</strong>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleAdoptScannedPortUrl(
+                              portScanResult.recommendedBaseUrl!,
+                              'lan',
+                              portScanResult.recommendedPort ?? undefined
+                            )
+                          }
+                          className="px-2.5 py-1 rounded bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[10px] font-semibold"
+                        >
+                          Als LAN-Adresse übernehmen
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleAdoptScannedPortUrl(
+                              portScanResult.recommendedBaseUrl!,
+                              'device',
+                              portScanResult.recommendedPort ?? undefined
+                            )
+                          }
+                          className="px-2.5 py-1 rounded bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/45 text-emerald-200 text-[10px] font-medium"
+                        >
+                          Auf Gerät aktivieren
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead>
+                        <tr className="border-b border-slate-800 text-slate-400">
+                          <th className="py-1.5 pr-3 font-medium">Port</th>
+                          <th className="py-1.5 pr-3 font-medium">Dienst / Rolle</th>
+                          <th className="py-1.5 pr-3 font-medium">Status</th>
+                          <th className="py-1.5 pr-3 font-medium">Latenz</th>
+                          <th className="py-1.5 font-medium text-right">Aktion</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {portScanResult.ports
+                          .filter((entry) => entry.tcpOpen || entry.port === 3000 || entry.port === preferredAltPortDraft || entry.port === 8080)
+                          .map((entry) => {
+                            const portUrl = `${entry.scheme}://${portScanResult.hostname}:${entry.port}`;
+                            return (
+                              <tr key={`${entry.scheme}-${entry.port}`}>
+                                <td className="py-1.5 pr-3 font-mono text-white whitespace-nowrap">
+                                  :{entry.port} ({entry.scheme.toUpperCase()})
+                                </td>
+                                <td className="py-1.5 pr-3 text-slate-300">{entry.label}</td>
+                                <td className="py-1.5 pr-3 whitespace-nowrap">
+                                  {entry.isEntenCenter ? (
+                                    <span className="text-emerald-300 font-semibold">
+                                      EntenCenter aktiv
+                                    </span>
+                                  ) : entry.tcpOpen ? (
+                                    <span className="text-amber-300">
+                                      Offen{entry.httpStatus ? ` (HTTP ${entry.httpStatus})` : ' (TCP)'}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-500">
+                                      {entry.errorCode || 'Nicht erreichbar'}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-1.5 pr-3 font-mono text-slate-300 tabular-nums">
+                                  {entry.latencyMs !== null ? `${entry.latencyMs} ms` : '—'}
+                                </td>
+                                <td className="py-1.5 text-right whitespace-nowrap">
+                                  {(entry.isEntenCenter || entry.usableAsAlternative) && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleAdoptScannedPortUrl(portUrl, 'lan', entry.port)
+                                      }
+                                      className="px-2 py-0.5 rounded bg-[#0B0E14] hover:bg-slate-800 border border-amber-400/45 text-amber-200 text-[10px] font-medium"
+                                    >
+                                      Nutzen
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Sicherheitszertifikat hochladen (gilt für alle Nutzer dieses NAS) */}
@@ -1884,7 +2347,7 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 pb-[calc(1rem+var(--app-bottom-clearance,0px))]">
               <div className="text-[11px] text-slate-400">
                 {isDirty ? (
                   'Ungespeicherte Änderungen in der Netzwerk-Konfiguration.'

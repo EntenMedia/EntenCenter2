@@ -1,7 +1,9 @@
 package de.entencenter.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.http.SslCertificate
@@ -14,6 +16,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -24,7 +27,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -94,6 +99,23 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var pageLoadedForInsets: Boolean = false
 
+    private var pendingGeoOrigin: String? = null
+    private var pendingGeoCallback: GeolocationPermissions.Callback? = null
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted =
+            (grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true) ||
+            (grants[Manifest.permission.ACCESS_FINE_LOCATION] == true)
+        val origin = pendingGeoOrigin
+        val callback = pendingGeoCallback
+        pendingGeoOrigin = null
+        pendingGeoCallback = null
+        if (origin != null && callback != null) {
+            callback.invoke(origin, granted, false)
+        }
+    }
+
     private fun isTabletDevice(): Boolean {
         val cfg = resources.configuration
         return cfg.smallestScreenWidthDp >= 600 ||
@@ -125,12 +147,14 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val PREFS_NAME = "entencenter_prefs"
         private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_PREFERRED_ALT_PORT = "preferred_alt_port"
         private const val KEY_ONBOARDING_BUFFER = "onboarding_buffer_json"
         private const val KEY_SHARED_NAS_CERT_PEM = "shared_nas_cert_pem"
         private const val KEY_ALLOW_LOCAL_SELF_SIGNED_TLS = "allow_local_self_signed_tls"
         private const val LOCAL_APP_HOST = "app.entencenter.local"
         private const val LOCAL_APP_ENTRY = "https://$LOCAL_APP_HOST/index.html"
         private const val DEFAULT_SERVER_URL = ""
+        private val ALTERNATIVE_ENTENCENTER_PORTS = listOf(3001, 3002, 3005, 3010, 8000, 8080, 8081, 8443, 8888, 9000, 9090)
     }
 
     private fun isAllowLocalSelfSignedTlsEnabled(): Boolean {
@@ -232,6 +256,37 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getLocalNetworkScanResult(): String = lastScanResultJson
+
+        @JavascriptInterface
+        fun getPreferredAlternativePort(): Int {
+            val saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getInt(KEY_PREFERRED_ALT_PORT, 3001)
+            return if (saved in 1..65535 && saved != 3000) saved else 3001
+        }
+
+        @JavascriptInterface
+        fun setPreferredAlternativePort(port: Int): Boolean {
+            val safePort = if (port in 1..65535 && port != 3000) port else 3001
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_PREFERRED_ALT_PORT, safePort)
+                .apply()
+            return true
+        }
+
+        @JavascriptInterface
+        fun scanAlternativePorts(rawTarget: String?): String {
+            return performAlternativePortScan(rawTarget ?: "", getPreferredAlternativePort())
+        }
+
+        @JavascriptInterface
+        fun scanAlternativePortsWithPref(rawTarget: String?, preferredAltPort: Int): String {
+            val safeAlt = if (preferredAltPort in 1..65535 && preferredAltPort != 3000) {
+                preferredAltPort
+            } else {
+                getPreferredAlternativePort()
+            }
+            return performAlternativePortScan(rawTarget ?: "", safeAlt)
+        }
 
         @JavascriptInterface
         fun runDeepNetworkDiagnostics(rawTarget: String?): String {
@@ -657,35 +712,53 @@ class MainActivity : AppCompatActivity() {
             val resolvedIp = resolvedAddr.hostAddress ?: host
             result.put("dnsOk", true).put("resolvedIp", resolvedIp)
 
-            // Multi-Port-Kandidaten & NAS-Speicherports parallel prüfen
+            // Multi-Port-Kandidaten & NAS-Speicherports parallel prüfen (inkl. automatischem Ausweichport-Fallback für :3000)
             val basePath = parsed.path?.trimEnd('/') ?: ""
-            val candidateBases = LinkedHashSet<String>()
+            val preferredAlt = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getInt(KEY_PREFERRED_ALT_PORT, 3001)
+                .let { if (it in 1..65535 && it != 3000) it else 3001 }
+            val fallbackPortOrder = (listOf(preferredAlt) + ALTERNATIVE_ENTENCENTER_PORTS).distinct()
+
+            val primaryCandidates = LinkedHashSet<String>()
+            val fallbackCandidates = LinkedHashSet<String>()
             if (hasExplicitPort) {
-                candidateBases.add("${parsed.protocol}://$host:$port$basePath".trimEnd('/'))
-                candidateBases.add("${parsed.protocol}://$host:$port")
+                primaryCandidates.add("${parsed.protocol}://$host:$port$basePath".trimEnd('/'))
+                primaryCandidates.add("${parsed.protocol}://$host:$port")
                 val altProto = if (parsed.protocol.equals("https", ignoreCase = true)) "http" else "https"
-                candidateBases.add("$altProto://$host:$port")
+                primaryCandidates.add("$altProto://$host:$port")
                 if (basePath.isEmpty()) {
-                    candidateBases.add("${parsed.protocol}://$host:$port/entencenter")
+                    primaryCandidates.add("${parsed.protocol}://$host:$port/entencenter")
+                }
+                for (altPort in fallbackPortOrder) {
+                    if (altPort == port) continue
+                    val altScheme = if (altPort == 8443 || altPort == 443) "https" else "http"
+                    fallbackCandidates.add("$altScheme://$host:$altPort")
+                    if (altScheme == "http" && altPort != 80) {
+                        fallbackCandidates.add("https://$host:$altPort")
+                    }
                 }
             } else {
-                candidateBases.add("http://$host:3000")
-                candidateBases.add("http://$host:3001")
-                candidateBases.add("http://$host:8080")
-                candidateBases.add("http://$host:8000")
-                candidateBases.add("https://$host:3000")
-                candidateBases.add("https://$host:8443")
+                primaryCandidates.add("http://$host:3000")
+                primaryCandidates.add("https://$host:3000")
                 if (basePath.isNotEmpty()) {
-                    candidateBases.add("${parsed.protocol}://$host$basePath")
+                    primaryCandidates.add("${parsed.protocol}://$host$basePath")
                 }
-                candidateBases.add("http://$host")
-                candidateBases.add("https://$host")
-                candidateBases.add("http://$host/entencenter")
-                candidateBases.add("https://$host/entencenter")
+                primaryCandidates.add("http://$host")
+                primaryCandidates.add("https://$host")
+                primaryCandidates.add("http://$host/entencenter")
+                primaryCandidates.add("https://$host/entencenter")
+                for (altPort in fallbackPortOrder) {
+                    val altScheme = if (altPort == 8443 || altPort == 443) "https" else "http"
+                    fallbackCandidates.add("$altScheme://$host:$altPort")
+                }
+            }
+            val candidateBases = LinkedHashSet<String>().apply {
+                addAll(primaryCandidates)
+                addAll(fallbackCandidates)
             }
 
-            val pool = Executors.newFixedThreadPool(8)
+            val pool = Executors.newFixedThreadPool(10)
             var matchedBaseUrl: String? = null
+            var fallbackPortUsed = false
             var port3000Reachable = false
             var port80Open = false
             var port443Open = false
@@ -714,7 +787,7 @@ class MainActivity : AppCompatActivity() {
                     NasPortSpec(49000, "fritz_upnp", "FRITZ!Box UPnP/DLNA", "http", "/MediaServer")
                 )
 
-                val tcpCheckPorts = (nasSpecs.map { it.port } + listOf(3000, 3001, 8000, 8443, 80, 443, port)).distinct()
+                val tcpCheckPorts = (nasSpecs.map { it.port } + fallbackPortOrder + listOf(3000, 80, 443, port)).distinct()
                 val portOpenMap = ConcurrentHashMap<Int, Boolean>()
                 val portFutures = tcpCheckPorts.map { p ->
                     pool.submit {
@@ -723,7 +796,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 for (f in portFutures) {
                     try {
-                        f.get(900, TimeUnit.MILLISECONDS)
+                        f.get(1100, TimeUnit.MILLISECONDS)
                     } catch (_: Exception) {
                     }
                 }
@@ -766,14 +839,20 @@ class MainActivity : AppCompatActivity() {
                     val probeFutures = openCandidates.map { cand ->
                         cand to pool.submit<Pair<Boolean, Int>> { probeBootstrapAtBase(cand, 1500) }
                     }
+                    val okCandidates = mutableListOf<String>()
                     for ((cand, fut) in probeFutures) {
                         try {
                             val (ok, _) = fut.get(1900, TimeUnit.MILLISECONDS)
-                            if (ok && matchedBaseUrl == null) {
-                                matchedBaseUrl = cand
-                            }
+                            if (ok) okCandidates.add(cand)
                         } catch (_: Exception) {
                         }
+                    }
+                    // Primären Kandidaten bevorzugen; nur auf Ausweichport wechseln, wenn primär nicht antwortet
+                    matchedBaseUrl =
+                        okCandidates.firstOrNull { primaryCandidates.contains(it) }
+                            ?: okCandidates.firstOrNull()
+                    if (matchedBaseUrl != null && !primaryCandidates.contains(matchedBaseUrl)) {
+                        fallbackPortUsed = true
                     }
                 }
             } finally {
@@ -818,13 +897,28 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (matchedBaseUrl != null) {
+                val matchedPort = try {
+                    val mu = URL(matchedBaseUrl)
+                    if (mu.port > 0) mu.port else if (mu.protocol.equals("https", true)) 443 else 80
+                } catch (_: Exception) {
+                    port
+                }
                 return result
                     .put("ok", true)
                     .put("tcpOk", true)
                     .put("bootstrapOk", true)
                     .put("detectedPureNas", false)
                     .put("matchedBaseUrl", matchedBaseUrl)
-                    .put("detail", "EntenCenter-NAS-Backend unter $matchedBaseUrl ($resolvedIp) gefunden.")
+                    .put("fallbackPortUsed", fallbackPortUsed)
+                    .put("matchedPort", matchedPort)
+                    .put(
+                        "detail",
+                        if (fallbackPortUsed) {
+                            "Port $port nicht nutzbar — automatisch auf Ausweichport :$matchedPort ($matchedBaseUrl) ausgewichen."
+                        } else {
+                            "EntenCenter-NAS-Backend unter $matchedBaseUrl ($resolvedIp) gefunden."
+                        }
+                    )
                     .toString()
             }
 
@@ -1276,11 +1370,17 @@ class MainActivity : AppCompatActivity() {
         val rawSpecs = listOf(
             PortSpec(targetPort, "Ziel-Port ($targetPort)", scheme),
             PortSpec(3000, "EntenCenter Standard", "http"),
-            PortSpec(3001, "EntenCenter Alt.", "http"),
+            PortSpec(3001, "EntenCenter Ausweichport 1", "http"),
+            PortSpec(3002, "EntenCenter Ausweichport 2", "http"),
+            PortSpec(3005, "EntenCenter Ausweichport 3", "http"),
+            PortSpec(8000, "HTTP-Alt / Dev-Backend", "http"),
+            PortSpec(8080, "HTTP-Alt / QNAP / Proxy", "http"),
+            PortSpec(8081, "HTTP-Alt 8081", "http"),
+            PortSpec(8443, "HTTPS-Alt / Proxy", "https"),
+            PortSpec(8888, "EntenCenter Ausweichport 8888", "http"),
+            PortSpec(9000, "NAS Service / Ausweichport", "http"),
             PortSpec(80, "HTTP / Reverse-Proxy", "http"),
             PortSpec(443, "HTTPS / Reverse-Proxy", "https"),
-            PortSpec(8080, "HTTP-Alt / QNAP", "http"),
-            PortSpec(8443, "HTTPS-Alt / Proxy", "https"),
             PortSpec(445, "SMB / CIFS", "tcp"),
             PortSpec(5000, "Synology DSM (HTTP)", "http"),
             PortSpec(5001, "Synology DSM (HTTPS)", "https"),
@@ -1292,7 +1392,7 @@ class MainActivity : AppCompatActivity() {
         val uniqueSpecs = rawSpecs.filter { seenPorts.add(it.port) }
 
         val portResults = ConcurrentHashMap<Int, JSONObject>()
-        val matrixPool = Executors.newFixedThreadPool(8)
+        val matrixPool = Executors.newFixedThreadPool(10)
         try {
             val futures = uniqueSpecs.map { spec ->
                 matrixPool.submit {
@@ -1308,7 +1408,7 @@ class MainActivity : AppCompatActivity() {
                     if (tcpOpen && (spec.protocolHint == "http" || spec.protocolHint == "https")) {
                         val probeScheme = when (spec.port) {
                             443, 8443, 5001, 5006 -> "https"
-                            80, 3000, 3001, 5000, 5005 -> "http"
+                            80, 3000, 3001, 3002, 3005, 8000, 8081, 8888, 9000, 5000, 5005 -> "http"
                             else -> spec.protocolHint
                         }
                         try {
@@ -2120,26 +2220,28 @@ class MainActivity : AppCompatActivity() {
                 if (targetIp == localIp) continue
                 subnetTasks.add(
                     workerPool.submit {
-                        val p3000 = isPortOpen(targetIp, 3000, 120)
+                        val ecPortsToProbe = listOf(3000, 3001, 3002, 8080, 8000)
+                        for (ecPort in ecPortsToProbe) {
+                            if (isPortOpen(targetIp, ecPort, 110) && checkEntenCenterBootstrap("http://$targetIp:$ecPort")) {
+                                addServiceToDevice(
+                                    ip = targetIp,
+                                    hostname = targetIp,
+                                    displayName = "EntenCenter Server ($targetIp:$ecPort)",
+                                    protocol = "entencenter",
+                                    serviceType = "_entencenter._tcp.",
+                                    port = ecPort,
+                                    label = if (ecPort == 3000) "EntenCenter Server" else "EntenCenter (Ausweichport :$ecPort)",
+                                    method = "port_probe",
+                                    scheme = "http",
+                                    path = "/"
+                                )
+                            }
+                        }
                         val p445 = isPortOpen(targetIp, 445, 110)
                         val p80 = isPortOpen(targetIp, 80, 110)
                         val p443 = isPortOpen(targetIp, 443, 110)
                         val p49000 = isPortOpen(targetIp, 49000, 110)
 
-                        if (p3000 && checkEntenCenterBootstrap("http://$targetIp:3000")) {
-                            addServiceToDevice(
-                                ip = targetIp,
-                                hostname = targetIp,
-                                displayName = "EntenCenter Server ($targetIp)",
-                                protocol = "entencenter",
-                                serviceType = "_entencenter._tcp.",
-                                port = 3000,
-                                label = "EntenCenter Server",
-                                method = "port_probe",
-                                scheme = "http",
-                                path = "/"
-                            )
-                        }
                         if (p445) {
                             addServiceToDevice(
                                 ip = targetIp,
@@ -2480,6 +2582,7 @@ class MainActivity : AppCompatActivity() {
                 cacheMode = WebSettings.LOAD_DEFAULT
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                setGeolocationEnabled(true)
             }
 
             CookieManager.getInstance().setAcceptCookie(true)
@@ -2573,6 +2676,34 @@ class MainActivity : AppCompatActivity() {
                 override fun onHideCustomView() {
                     hideCustomView()
                 }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?
+                ) {
+                    if (origin == null || callback == null) return
+                    val hasCoarse = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val hasFine = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasCoarse || hasFine) {
+                        callback.invoke(origin, true, false)
+                    } else {
+                        pendingGeoCallback?.invoke(pendingGeoOrigin, false, false)
+                        pendingGeoOrigin = origin
+                        pendingGeoCallback = callback
+                        locationPermissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.ACCESS_COARSE_LOCATION,
+                                Manifest.permission.ACCESS_FINE_LOCATION
+                            )
+                        )
+                    }
+                }
             }
         }
 
@@ -2585,13 +2716,32 @@ class MainActivity : AppCompatActivity() {
                     or WindowInsetsCompat.Type.displayCutout()
                     or WindowInsetsCompat.Type.captionBar()
             )
+            val navBarsIgnoring = windowInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+            val statusBarsIgnoring = windowInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars())
             val imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
             val density = resources.displayMetrics.density.coerceAtLeast(1f)
-            val statusBarVisible = windowInsets.isVisible(WindowInsetsCompat.Type.statusBars())
-            val minStatusPx = if (statusBarVisible) (24f * density).toInt() else 0
+            val isInFullscreen = customView != null
+            val statusBarVisible = !isInFullscreen && windowInsets.isVisible(WindowInsetsCompat.Type.statusBars())
+            val navBarVisible = !isInFullscreen && windowInsets.isVisible(WindowInsetsCompat.Type.navigationBars())
 
-            val topPx = maxOf(systemAndCutout.top, minStatusPx)
-            val bottomPx = maxOf(systemAndCutout.bottom, imeInsets.bottom)
+            val minStatusPx = if (statusBarVisible) (24f * density).toInt() else 0
+            val minNavPx = if (navBarVisible) {
+                if (isTabletDevice()) (48f * density).toInt() else (40f * density).toInt()
+            } else {
+                0
+            }
+
+            val topPx = maxOf(
+                systemAndCutout.top,
+                if (statusBarVisible) statusBarsIgnoring.top else 0,
+                minStatusPx
+            )
+            val bottomPx = maxOf(
+                systemAndCutout.bottom,
+                if (navBarVisible) navBarsIgnoring.bottom else 0,
+                minNavPx,
+                imeInsets.bottom
+            )
             val leftPx = systemAndCutout.left
             val rightPx = systemAndCutout.right
 
@@ -2665,5 +2815,217 @@ class MainActivity : AppCompatActivity() {
         deepDiagExecutor.shutdownNow()
         webView.destroy()
         super.onDestroy()
+    }
+
+    private fun performAlternativePortScan(rawTarget: String, preferredAltPort: Int): String {
+        val startedMs = System.currentTimeMillis()
+        val trimmed = rawTarget.trim()
+        val withScheme = if (trimmed.isEmpty()) {
+            "http://192.168.178.1:3000"
+        } else if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+            trimmed
+        } else {
+            "http://$trimmed"
+        }
+
+        val parsed = try {
+            URL(withScheme)
+        } catch (_: Exception) {
+            null
+        }
+        val hostname = parsed?.host?.trim()?.takeIf { it.isNotBlank() } ?: trimmed.split("/")[0].split(":")[0]
+        val primaryPort = if (parsed != null && parsed.port > 0) parsed.port else 3000
+
+        val resolvedAddr = try {
+            if (hostname.isNotBlank()) InetAddress.getByName(hostname) else null
+        } catch (_: Exception) {
+            null
+        }
+
+        if (resolvedAddr == null || hostname.isBlank()) {
+            return JSONObject()
+                .put("targetInput", trimmed)
+                .put("hostname", hostname)
+                .put("resolvedIp", JSONObject.NULL)
+                .put("primaryPort", primaryPort)
+                .put("preferredAlternativePort", preferredAltPort)
+                .put("recommendedPort", JSONObject.NULL)
+                .put("recommendedBaseUrl", JSONObject.NULL)
+                .put("openEntenCenterPorts", JSONArray())
+                .put("openAlternativePorts", JSONArray())
+                .put("openStoragePorts", JSONArray())
+                .put("ports", JSONArray())
+                .put("summary", "Hostname \"$hostname\" konnte per DNS nicht aufgelöst werden.")
+                .put("executedOn", "android_native")
+                .put("measuredAt", isoNowUtc())
+                .put("durationMs", (System.currentTimeMillis() - startedMs).coerceAtLeast(1L))
+                .toString()
+        }
+
+        val resolvedIp = resolvedAddr.hostAddress ?: hostname
+
+        data class AltSpec(val port: Int, val scheme: String, val label: String, val category: String)
+        val rawSpecs = listOf(
+            AltSpec(3000, "http", "EntenCenter Standard", "entencenter"),
+            AltSpec(preferredAltPort, if (preferredAltPort == 8443 || preferredAltPort == 443) "https" else "http", "Bevorzugter Ausweichport :$preferredAltPort", "alternative"),
+            AltSpec(3001, "http", "EntenCenter Alt. 1", "alternative"),
+            AltSpec(3002, "http", "EntenCenter Alt. 2", "alternative"),
+            AltSpec(3003, "http", "EntenCenter Alt. 3", "alternative"),
+            AltSpec(3005, "http", "EntenCenter Alt. 5", "alternative"),
+            AltSpec(3010, "http", "EntenCenter Alt. 10", "alternative"),
+            AltSpec(3080, "http", "HTTP-Alt 3080", "alternative"),
+            AltSpec(8000, "http", "HTTP-Alt 8000", "alternative"),
+            AltSpec(8008, "http", "HTTP-Alt 8008", "alternative"),
+            AltSpec(8080, "http", "HTTP-Proxy / QNAP", "proxy"),
+            AltSpec(8081, "http", "HTTP-Alt 8081", "alternative"),
+            AltSpec(8443, "https", "HTTPS-Alt 8443", "proxy"),
+            AltSpec(8888, "http", "HTTP-Alt 8888", "alternative"),
+            AltSpec(9000, "http", "NAS Service / Alt. 9000", "alternative"),
+            AltSpec(9090, "http", "Web-Alt 9090", "alternative"),
+            AltSpec(80, "http", "HTTP / Router-UI", "router"),
+            AltSpec(443, "https", "HTTPS / SSL-Proxy", "router"),
+            AltSpec(445, "tcp", "SMB / CIFS Dateifreigabe", "storage"),
+            AltSpec(5000, "http", "Synology DSM (HTTP)", "storage"),
+            AltSpec(5001, "https", "Synology DSM (HTTPS)", "storage"),
+            AltSpec(5005, "http", "WebDAV (HTTP)", "storage"),
+            AltSpec(5006, "https", "WebDAV (HTTPS)", "storage"),
+            AltSpec(22, "tcp", "SFTP / SSH", "storage"),
+            AltSpec(21, "tcp", "FTP / FTPS", "storage"),
+            AltSpec(2049, "tcp", "NFS", "storage"),
+            AltSpec(49000, "http", "FRITZ!Box TR-064", "router")
+        )
+        val seen = HashSet<Int>()
+        val uniqueSpecs = rawSpecs.filter { seen.add(it.port) }
+
+        val entryMap = ConcurrentHashMap<Int, JSONObject>()
+        val scanPool = Executors.newFixedThreadPool(12)
+        try {
+            val futures = uniqueSpecs.map { spec ->
+                scanPool.submit {
+                    val (tcpOpen, tcpMs, errCode) = probeTcpWithLatency(resolvedAddr, spec.port, 950)
+                    var httpStatus: Int? = null
+                    var serverHeader: String? = null
+                    var isEntenCenter = false
+
+                    if (tcpOpen && (spec.scheme == "http" || spec.scheme == "https")) {
+                        try {
+                            val conn = (URL("${spec.scheme}://$resolvedIp:${spec.port}/api/nas/auth/bootstrap").openConnection() as HttpURLConnection).apply {
+                                applySharedNasTrustIfHttps(this)
+                                requestMethod = "GET"
+                                connectTimeout = 1200
+                                readTimeout = 1200
+                                instanceFollowRedirects = false
+                                setRequestProperty("Accept", "application/json")
+                                setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
+                                setRequestProperty("Connection", "close")
+                            }
+                            try {
+                                httpStatus = conn.responseCode
+                                serverHeader = conn.getHeaderField("Server")
+                                if (httpStatus in 200..299) {
+                                    val body = conn.inputStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                                    isEntenCenter = isValidEntenCenterBootstrapJson(body)
+                                }
+                            } finally {
+                                conn.disconnect()
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    val usableAsAlternative = isEntenCenter || (
+                        tcpOpen &&
+                        (spec.category == "alternative" || spec.category == "proxy") &&
+                        spec.port != 3000 &&
+                        (httpStatus == null || httpStatus in 200..499)
+                    )
+
+                    val obj = JSONObject()
+                        .put("port", spec.port)
+                        .put("scheme", spec.scheme)
+                        .put("label", spec.label)
+                        .put("category", spec.category)
+                        .put("tcpOpen", tcpOpen)
+                        .put("latencyMs", tcpMs ?: JSONObject.NULL)
+                        .put("httpStatus", httpStatus ?: JSONObject.NULL)
+                        .put("serverHeader", if (!serverHeader.isNullOrBlank()) serverHeader else JSONObject.NULL)
+                        .put("isEntenCenter", isEntenCenter)
+                        .put("usableAsAlternative", usableAsAlternative)
+                        .put("recommended", false)
+                        .put("errorCode", if (tcpOpen) JSONObject.NULL else (errCode ?: "UNREACHABLE"))
+                    entryMap[spec.port] = obj
+                }
+            }
+            for (f in futures) {
+                try {
+                    f.get(2500, TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {
+                }
+            }
+        } finally {
+            scanPool.shutdownNow()
+        }
+
+        val ordered = uniqueSpecs.mapNotNull { entryMap[it.port] }
+        val openEntenCenterPorts = JSONArray()
+        val openAlternativePorts = JSONArray()
+        val openStoragePorts = JSONArray()
+
+        for (e in ordered) {
+            val p = e.optInt("port")
+            val isOpen = e.optBoolean("tcpOpen", false)
+            val isEc = e.optBoolean("isEntenCenter", false)
+            val cat = e.optString("category")
+            if (isEc) openEntenCenterPorts.put(p)
+            if (isOpen && p != 3000 && (isEc || cat == "alternative" || cat == "proxy")) openAlternativePorts.put(p)
+            if (isOpen && (cat == "storage" || p == 80 || p == 443 || p == 49000)) openStoragePorts.put(p)
+        }
+
+        val recEntry =
+            ordered.firstOrNull { it.optBoolean("isEntenCenter", false) && it.optInt("port") != 3000 }
+                ?: ordered.firstOrNull { it.optBoolean("isEntenCenter", false) }
+                ?: ordered.firstOrNull { it.optBoolean("usableAsAlternative", false) }
+
+        if (recEntry != null) {
+            recEntry.put("recommended", true)
+        }
+
+        val portsArr = JSONArray()
+        for (e in ordered) portsArr.put(e)
+
+        val recommendedPort = recEntry?.optInt("port")
+        val recommendedBaseUrl = if (recEntry != null && recommendedPort != null) {
+            val sc = if (recEntry.optString("scheme") == "https") "https" else "http"
+            "$sc://$hostname:$recommendedPort"
+        } else null
+
+        val ecListText = (0 until openEntenCenterPorts.length()).map { ":${openEntenCenterPorts.optInt(it)}" }.joinToString(", ")
+        val altListText = (0 until openAlternativePorts.length()).map { ":${openAlternativePorts.optInt(it)}" }.joinToString(", ")
+        val stoListText = (0 until openStoragePorts.length()).map { ":${openStoragePorts.optInt(it)}" }.joinToString(", ")
+
+        val summary = when {
+            openEntenCenterPorts.length() > 0 -> "EntenCenter-Backend gefunden auf Port $ecListText."
+            openAlternativePorts.length() > 0 -> "Kein EntenCenter auf :3000 — offene Ausweichports gefunden: $altListText."
+            openStoragePorts.length() > 0 -> "Kein App-Backend-Port offen; NAS-Speicherports erreichbar: $stoListText."
+            else -> "Keine offenen EntenCenter- oder Ausweichports unter $hostname ($resolvedIp) gefunden."
+        }
+
+        return JSONObject()
+            .put("targetInput", trimmed.ifBlank { hostname })
+            .put("hostname", hostname)
+            .put("resolvedIp", resolvedIp)
+            .put("primaryPort", primaryPort)
+            .put("preferredAlternativePort", preferredAltPort)
+            .put("recommendedPort", recommendedPort ?: JSONObject.NULL)
+            .put("recommendedBaseUrl", recommendedBaseUrl ?: JSONObject.NULL)
+            .put("openEntenCenterPorts", openEntenCenterPorts)
+            .put("openAlternativePorts", openAlternativePorts)
+            .put("openStoragePorts", openStoragePorts)
+            .put("ports", portsArr)
+            .put("summary", summary)
+            .put("executedOn", "android_native")
+            .put("measuredAt", isoNowUtc())
+            .put("durationMs", (System.currentTimeMillis() - startedMs).coerceAtLeast(1L))
+            .toString()
     }
 }

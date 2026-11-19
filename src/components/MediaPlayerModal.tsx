@@ -887,6 +887,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   return (
     <div
+      data-preserve-dark="true"
       className="fixed inset-0 z-[100] bg-black text-white flex flex-col overflow-hidden select-none"
       role="dialog"
       aria-modal="true"

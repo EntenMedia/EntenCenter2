@@ -908,7 +908,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       {/* Serien-Detail Pop-up (Cover, Inhalt & Schauspieler) */}
       {selectedRelease && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
           onClick={() => setSelectedReleaseId(null)}
         >
           <div
@@ -1212,7 +1212,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       {/* Auswahlfenster bei mehreren Online-Serientreffern */}
       {showLookupModal && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="series-lookup-modal-title"

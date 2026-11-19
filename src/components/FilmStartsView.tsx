@@ -702,7 +702,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
       {/* Detail-Modal */}
       {selectedFilm && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="filmstart-detail-title"

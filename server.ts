@@ -19,6 +19,8 @@ import { discoverLocalNasDevices, startMdnsResponder } from './src/server/nasDis
 import { FritzBoxSessionClient, normalizeFritzHostAndScheme } from './src/server/fritzBoxSessionClient.ts';
 import { isLocalLanHostnameOrIp, requestWithLocalTlsPolicy } from './src/server/localTlsFetch.ts';
 import type {
+  AlternativePortScanEntry,
+  AlternativePortScanResult,
   DeepNetworkDiagnosticsResult,
   Http400DiagnosticDetail,
   NasBrowseTreeResult,
@@ -36,6 +38,8 @@ import type {
 const execFileAsync = promisify(execFile);
 
 const PORT = Number(process.env.PORT) || 3000;
+const ALTERNATIVE_ENTENCENTER_PORTS = [3001, 3002, 3005, 3010, 8000, 8080, 8081, 8443, 8888, 9000, 9090];
+let activeServerPort = PORT;
 const NAS_DATA_DIR = path.resolve(process.cwd(), 'data', 'marcente-nas');
 const NAS_UPLOADS_DIR = path.resolve(NAS_DATA_DIR, 'uploads');
 const MAX_NAS_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB pro Datei
@@ -197,7 +201,31 @@ type ThemePresetId =
   | 'emerald-vault'
   | 'crimson-premiere'
   | 'amethyst-studio'
+  | 'silver-glass'
+  | 'light'
+  | 'high-contrast';
+
+type AutoThemeMode = 'off' | 'time' | 'location';
+type AutoThemeDayTarget = 'light' | 'high-contrast';
+type AutoThemeNightTarget =
+  | 'cinema-amber'
+  | 'nordic-cyan'
+  | 'emerald-vault'
+  | 'crimson-premiere'
+  | 'amethyst-studio'
   | 'silver-glass';
+
+interface AutoThemeConfigRecord {
+  mode: AutoThemeMode;
+  dayTheme: AutoThemeDayTarget;
+  nightTheme: AutoThemeNightTarget;
+  dayStartTime: string;
+  nightStartTime: string;
+  latitude: number | null;
+  longitude: number | null;
+  locationLabel?: string | null;
+  lastLocationUpdatedAt?: string | null;
+}
 
 type HomeRowKey =
   | 'ask_duck'
@@ -255,6 +283,7 @@ interface CustomThemeSettingsRecord {
 interface UserPreferencesRecord {
   theme: ThemePresetId;
   customTheme?: CustomThemeSettingsRecord;
+  autoTheme?: AutoThemeConfigRecord;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
   showHomeCategoryTabs: boolean;
@@ -319,6 +348,73 @@ function sanitizeCustomTheme(
   };
 }
 
+const VALID_NIGHT_THEMES = new Set<AutoThemeNightTarget>([
+  'cinema-amber',
+  'nordic-cyan',
+  'emerald-vault',
+  'crimson-premiere',
+  'amethyst-studio',
+  'silver-glass',
+]);
+
+function sanitizeTimeHHMM(val: unknown, fallback: string): string {
+  if (typeof val !== 'string') return fallback;
+  const match = val.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return fallback;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return fallback;
+  }
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function sanitizeAutoTheme(
+  raw: Partial<AutoThemeConfigRecord> | undefined | null,
+  fallbackNight?: ThemePresetId
+): AutoThemeConfigRecord {
+  const mode: AutoThemeMode =
+    raw?.mode === 'time' || raw?.mode === 'location' ? raw.mode : 'off';
+  const dayTheme: AutoThemeDayTarget =
+    raw?.dayTheme === 'high-contrast' ? 'high-contrast' : 'light';
+  const nightCandidate = raw?.nightTheme ?? fallbackNight;
+  const nightTheme: AutoThemeNightTarget =
+    nightCandidate && VALID_NIGHT_THEMES.has(nightCandidate as AutoThemeNightTarget)
+      ? (nightCandidate as AutoThemeNightTarget)
+      : 'cinema-amber';
+  const latitude =
+    typeof raw?.latitude === 'number' &&
+    Number.isFinite(raw.latitude) &&
+    raw.latitude >= -90 &&
+    raw.latitude <= 90
+      ? Math.round(raw.latitude * 10000) / 10000
+      : null;
+  const longitude =
+    typeof raw?.longitude === 'number' &&
+    Number.isFinite(raw.longitude) &&
+    raw.longitude >= -180 &&
+    raw.longitude <= 180
+      ? Math.round(raw.longitude * 10000) / 10000
+      : null;
+  return {
+    mode,
+    dayTheme,
+    nightTheme,
+    dayStartTime: sanitizeTimeHHMM(raw?.dayStartTime, '07:00'),
+    nightStartTime: sanitizeTimeHHMM(raw?.nightStartTime, '19:00'),
+    latitude,
+    longitude,
+    locationLabel:
+      typeof raw?.locationLabel === 'string' && raw.locationLabel.trim().length > 0
+        ? raw.locationLabel.trim().slice(0, 100)
+        : null,
+    lastLocationUpdatedAt:
+      typeof raw?.lastLocationUpdatedAt === 'string' && raw.lastLocationUpdatedAt.trim().length > 0
+        ? raw.lastLocationUpdatedAt.trim().slice(0, 64)
+        : null,
+  };
+}
+
 interface PreferencesStore {
   users: Record<string, UserPreferencesRecord>;
 }
@@ -330,6 +426,8 @@ const VALID_THEMES = new Set<ThemePresetId>([
   'crimson-premiere',
   'amethyst-studio',
   'silver-glass',
+  'light',
+  'high-contrast',
 ]);
 
 const DEFAULT_HOME_ORDER: HomeRowKey[] = [
@@ -444,6 +542,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   return {
     theme,
     customTheme: sanitizeCustomTheme(input?.customTheme),
+    autoTheme: sanitizeAutoTheme(input?.autoTheme, theme),
     homeSectionOrder: ordered,
     hiddenHomeSections,
     showHomeCategoryTabs,
@@ -3005,6 +3104,8 @@ app.get('/api/nas/auth/bootstrap', (req: Request, res: Response) => {
     hasUsers: !isFirstUserRegistration,
     hasAdmin: list.some((u) => u.role === 'admin'),
     isFirstUserRegistration,
+    activePort: activeServerPort,
+    alternativePorts: ALTERNATIVE_ENTENCENTER_PORTS,
     allowedNasProtocols,
     fritzUpnpEnabled: allowedNasProtocols.includes('fritz_upnp'),
     securityCertificate,
@@ -4139,6 +4240,7 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
   const merged = sanitizePreferences({
     theme: body.theme ?? existing?.theme,
     customTheme: body.customTheme ?? existing?.customTheme,
+    autoTheme: body.autoTheme !== undefined ? body.autoTheme : existing?.autoTheme,
     homeSectionOrder: body.homeSectionOrder ?? existing?.homeSectionOrder,
     hiddenHomeSections:
       body.hiddenHomeSections !== undefined
@@ -4183,6 +4285,7 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
   syncUserProfileDataSnapshot(username);
   appendWal('USER_PREFERENCES_UPDATED', username, {
     theme: merged.theme,
+    autoThemeMode: merged.autoTheme?.mode ?? 'off',
     homeSectionOrder: merged.homeSectionOrder,
     hiddenHomeSections: merged.hiddenHomeSections,
     showHomeCategoryTabs: merged.showHomeCategoryTabs,
@@ -10161,11 +10264,17 @@ app.post('/api/nas/network/deep-diagnostics', requireNasAuth, async (req: Authed
   const portSpecs: Array<{ port: number; label: string; protocolHint: 'http' | 'https' | 'tcp' }> = [
     { port: targetPort, label: `Ziel-Port (${targetPort})`, protocolHint: scheme },
     { port: 3000, label: 'EntenCenter Standard', protocolHint: 'http' },
-    { port: 3001, label: 'EntenCenter Alt.', protocolHint: 'http' },
+    { port: 3001, label: 'EntenCenter Ausweichport 1', protocolHint: 'http' },
+    { port: 3002, label: 'EntenCenter Ausweichport 2', protocolHint: 'http' },
+    { port: 3005, label: 'EntenCenter Ausweichport 3', protocolHint: 'http' },
+    { port: 8000, label: 'HTTP-Alt / Dev-Backend', protocolHint: 'http' },
+    { port: 8080, label: 'HTTP-Alt / QNAP / Proxy', protocolHint: 'http' },
+    { port: 8081, label: 'HTTP-Alt 8081', protocolHint: 'http' },
+    { port: 8443, label: 'HTTPS-Alt / Proxy', protocolHint: 'https' },
+    { port: 8888, label: 'EntenCenter Ausweichport 8888', protocolHint: 'http' },
+    { port: 9000, label: 'NAS Service / Ausweichport', protocolHint: 'http' },
     { port: 80, label: 'HTTP / Reverse-Proxy', protocolHint: 'http' },
     { port: 443, label: 'HTTPS / Reverse-Proxy', protocolHint: 'https' },
-    { port: 8080, label: 'HTTP-Alt / QNAP', protocolHint: 'http' },
-    { port: 8443, label: 'HTTPS-Alt / Proxy', protocolHint: 'https' },
     { port: 445, label: 'SMB / CIFS', protocolHint: 'tcp' },
     { port: 5000, label: 'Synology DSM (HTTP)', protocolHint: 'http' },
     { port: 5001, label: 'Synology DSM (HTTPS)', protocolHint: 'https' },
@@ -10193,7 +10302,17 @@ app.post('/api/nas/network/deep-diagnostics', requireNasAuth, async (req: Authed
         const probeScheme =
           spec.port === 443 || spec.port === 8443 || spec.port === 5001 || spec.port === 5006
             ? 'https'
-            : spec.port === 80 || spec.port === 3000 || spec.port === 3001 || spec.port === 5000 || spec.port === 5005
+            : spec.port === 80 ||
+                spec.port === 3000 ||
+                spec.port === 3001 ||
+                spec.port === 3002 ||
+                spec.port === 3005 ||
+                spec.port === 8000 ||
+                spec.port === 8081 ||
+                spec.port === 8888 ||
+                spec.port === 9000 ||
+                spec.port === 5000 ||
+                spec.port === 5005
               ? 'http'
               : spec.protocolHint;
         const activeCert = readCurrentSecurityCertificate(settings);
@@ -10473,6 +10592,209 @@ app.post('/api/nas/network/deep-diagnostics', requireNasAuth, async (req: Authed
   };
 
   res.json(responsePayload);
+});
+
+// Automatischer Port-Scanner (findet Ausweichports wenn :3000 belegt/blockiert/kein EntenCenter liefert)
+app.post('/api/nas/network/port-scan', async (req: Request, res: Response) => {
+  const startedAt = Date.now();
+  const body = (req.body ?? {}) as { targetUrl?: string; preferredAltPort?: number | string };
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const networkConfig = normalizeAdminNetworkConfig(settings.networkConfig);
+  const rawTarget =
+    (typeof body.targetUrl === 'string' && body.targetUrl.trim()) ||
+    networkConfig.lanAddress ||
+    networkConfig.remoteAddress ||
+    `http://127.0.0.1:${activeServerPort}`;
+
+  const parsedTarget = parseNasHostInput(rawTarget);
+  const hostname = parsedTarget.hostname || '127.0.0.1';
+  if (!/^[a-zA-Z0-9.-]{1,253}$/.test(hostname)) {
+    res.status(400).json({ error: `Ungültiger Hostname "${hostname}".` });
+    return;
+  }
+
+  const parsedPreferredAlt = Number(body.preferredAltPort);
+  const preferredAltPort =
+    Number.isInteger(parsedPreferredAlt) && parsedPreferredAlt > 0 && parsedPreferredAlt <= 65535 && parsedPreferredAlt !== 3000
+      ? parsedPreferredAlt
+      : 3001;
+  const primaryPort = parsedTarget.port ? Number(parsedTarget.port) : 3000;
+
+  let resolvedIp: string | null = net.isIP(hostname) !== 0 ? hostname : null;
+  if (!resolvedIp) {
+    try {
+      const lookup4 = await dns.lookup(hostname, { family: 4 }).catch(() => null);
+      const lookup = lookup4 ?? (await dns.lookup(hostname));
+      resolvedIp = lookup.address;
+    } catch {
+      resolvedIp = null;
+    }
+  }
+
+  if (!resolvedIp) {
+    const emptyResult: AlternativePortScanResult = {
+      targetInput: rawTarget,
+      hostname,
+      resolvedIp: null,
+      primaryPort,
+      preferredAlternativePort: preferredAltPort,
+      recommendedPort: null,
+      recommendedBaseUrl: null,
+      openEntenCenterPorts: [],
+      openAlternativePorts: [],
+      openStoragePorts: [],
+      ports: [],
+      summary: `Hostname "${hostname}" konnte per DNS nicht aufgelöst werden.`,
+      executedOn: 'server',
+      measuredAt: new Date().toISOString(),
+      durationMs: Math.max(1, Date.now() - startedAt),
+    };
+    res.json(emptyResult);
+    return;
+  }
+
+  const scanSpecsRaw: Array<{
+    port: number;
+    scheme: 'http' | 'https' | 'tcp';
+    label: string;
+    category: AlternativePortScanEntry['category'];
+  }> = [
+    { port: 3000, scheme: 'http', label: 'EntenCenter Standard', category: 'entencenter' },
+    { port: preferredAltPort, scheme: preferredAltPort === 8443 || preferredAltPort === 443 ? 'https' : 'http', label: `Bevorzugter Ausweichport :${preferredAltPort}`, category: 'alternative' },
+    { port: 3001, scheme: 'http', label: 'EntenCenter Alt. 1', category: 'alternative' },
+    { port: 3002, scheme: 'http', label: 'EntenCenter Alt. 2', category: 'alternative' },
+    { port: 3003, scheme: 'http', label: 'EntenCenter Alt. 3', category: 'alternative' },
+    { port: 3005, scheme: 'http', label: 'EntenCenter Alt. 5', category: 'alternative' },
+    { port: 3010, scheme: 'http', label: 'EntenCenter Alt. 10', category: 'alternative' },
+    { port: 3080, scheme: 'http', label: 'HTTP-Alt 3080', category: 'alternative' },
+    { port: 8000, scheme: 'http', label: 'HTTP-Alt 8000', category: 'alternative' },
+    { port: 8008, scheme: 'http', label: 'HTTP-Alt 8008', category: 'alternative' },
+    { port: 8080, scheme: 'http', label: 'HTTP-Proxy / QNAP', category: 'proxy' },
+    { port: 8081, scheme: 'http', label: 'HTTP-Alt 8081', category: 'alternative' },
+    { port: 8443, scheme: 'https', label: 'HTTPS-Alt 8443', category: 'proxy' },
+    { port: 8888, scheme: 'http', label: 'HTTP-Alt 8888', category: 'alternative' },
+    { port: 9000, scheme: 'http', label: 'NAS Service / Alt. 9000', category: 'alternative' },
+    { port: 9090, scheme: 'http', label: 'Cockpit / Web-Alt 9090', category: 'alternative' },
+    { port: 80, scheme: 'http', label: 'HTTP / Router-UI', category: 'router' },
+    { port: 443, scheme: 'https', label: 'HTTPS / SSL-Proxy', category: 'router' },
+    { port: 445, scheme: 'tcp', label: 'SMB / CIFS Dateifreigabe', category: 'storage' },
+    { port: 5000, scheme: 'http', label: 'Synology DSM (HTTP)', category: 'storage' },
+    { port: 5001, scheme: 'https', label: 'Synology DSM (HTTPS)', category: 'storage' },
+    { port: 5005, scheme: 'http', label: 'WebDAV (HTTP)', category: 'storage' },
+    { port: 5006, scheme: 'https', label: 'WebDAV (HTTPS)', category: 'storage' },
+    { port: 22, scheme: 'tcp', label: 'SFTP / SSH', category: 'storage' },
+    { port: 21, scheme: 'tcp', label: 'FTP / FTPS', category: 'storage' },
+    { port: 2049, scheme: 'tcp', label: 'NFS', category: 'storage' },
+    { port: 49000, scheme: 'http', label: 'FRITZ!Box TR-064', category: 'router' },
+  ];
+
+  const uniqueSpecs = scanSpecsRaw.filter(
+    (s, idx, arr) => arr.findIndex((x) => x.port === s.port) === idx
+  );
+  const activeCert = readCurrentSecurityCertificate(settings);
+
+  const scannedEntries: AlternativePortScanEntry[] = await Promise.all(
+    uniqueSpecs.map(async (spec): Promise<AlternativePortScanEntry> => {
+      const tcp = await probeTcpConnection(resolvedIp!, spec.port, 1100);
+      let httpStatus: number | null = null;
+      let serverHeader: string | null = null;
+      let isEntenCenter = false;
+
+      if (tcp.ok && (spec.scheme === 'http' || spec.scheme === 'https')) {
+        try {
+          const httpResp = await requestHttpWithNasCertificate(
+            `${spec.scheme}://${resolvedIp}:${spec.port}/api/nas/auth/bootstrap`,
+            { timeoutMs: 1300, trustedPem: activeCert?.pem ?? null }
+          );
+          httpStatus = httpResp.status;
+          serverHeader = httpResp.serverHeader ?? null;
+          if (httpResp.status >= 200 && httpResp.status < 300) {
+            const parsed = JSON.parse(httpResp.body) as { hasUsers?: unknown };
+            isEntenCenter = Boolean(parsed && typeof parsed.hasUsers === 'boolean');
+          }
+        } catch {
+          // Non-HTTP oder geschlossene TLS-Verbindung
+        }
+      }
+
+      const usableAsAlternative =
+        isEntenCenter ||
+        (tcp.ok &&
+          (spec.category === 'alternative' || spec.category === 'proxy') &&
+          spec.port !== 3000 &&
+          (httpStatus === null || (httpStatus >= 200 && httpStatus < 500)));
+
+      return {
+        port: spec.port,
+        scheme: spec.scheme,
+        label: spec.label,
+        category: spec.category,
+        tcpOpen: tcp.ok,
+        latencyMs: tcp.ok ? tcp.latencyMs : null,
+        httpStatus,
+        serverHeader,
+        isEntenCenter,
+        usableAsAlternative,
+        recommended: false,
+        errorCode: tcp.ok ? null : tcp.errorCode || 'UNREACHABLE',
+      };
+    })
+  );
+
+  const openEntenCenterPorts = scannedEntries.filter((e) => e.isEntenCenter).map((e) => e.port);
+  const openAlternativePorts = scannedEntries
+    .filter((e) => e.tcpOpen && e.port !== 3000 && (e.isEntenCenter || e.category === 'alternative' || e.category === 'proxy'))
+    .map((e) => e.port);
+  const openStoragePorts = scannedEntries
+    .filter((e) => e.tcpOpen && (e.category === 'storage' || e.port === 80 || e.port === 443 || e.port === 49000))
+    .map((e) => e.port);
+
+  const recommendedEntry =
+    scannedEntries.find((e) => e.isEntenCenter && e.port !== 3000) ??
+    scannedEntries.find((e) => e.isEntenCenter) ??
+    scannedEntries.find((e) => e.usableAsAlternative) ??
+    null;
+
+  if (recommendedEntry) {
+    recommendedEntry.recommended = true;
+  }
+
+  const recommendedPort = recommendedEntry ? recommendedEntry.port : null;
+  const recommendedBaseUrl = recommendedEntry
+    ? `${recommendedEntry.scheme === 'https' ? 'https' : 'http'}://${hostname}:${recommendedEntry.port}`
+    : null;
+
+  const summary = openEntenCenterPorts.length > 0
+    ? `EntenCenter-Backend gefunden auf Port ${openEntenCenterPorts.map((p) => `:${p}`).join(', ')}.`
+    : openAlternativePorts.length > 0
+      ? `Kein EntenCenter auf :3000 — offene Ausweichports gefunden: ${openAlternativePorts.map((p) => `:${p}`).join(', ')}.`
+      : openStoragePorts.length > 0
+        ? `Kein App-Backend-Port offen; NAS-Speicherports erreichbar: ${openStoragePorts.map((p) => `:${p}`).join(', ')}.`
+        : `Keine offenen EntenCenter- oder Ausweichports unter ${hostname} (${resolvedIp}) gefunden.`;
+
+  const result: AlternativePortScanResult = {
+    targetInput: rawTarget,
+    hostname,
+    resolvedIp,
+    primaryPort,
+    preferredAlternativePort: preferredAltPort,
+    recommendedPort,
+    recommendedBaseUrl,
+    openEntenCenterPorts,
+    openAlternativePorts,
+    openStoragePorts,
+    ports: scannedEntries,
+    summary,
+    executedOn: 'server',
+    measuredAt: new Date().toISOString(),
+    durationMs: Math.max(1, Date.now() - startedAt),
+  };
+
+  res.json(result);
 });
 
 app.get('/api/nas/storage', requireNasAuth, (_req: AuthedRequest, res: Response) => {
@@ -12269,6 +12591,54 @@ app.get('/api/nas/fritz-session/status', requireNasAuth, async (req: AuthedReque
         err instanceof Error
           ? err.message
           : 'FRITZ!Box Status konnte nicht abgerufen werden.',
+    });
+  }
+});
+
+// Pre-Login & Client-kompatibler Challenge-Response Auth Endpunkt (behebt 404 bei fritzBoxDirectLoginWithSession)
+app.post('/api/nas/fritz-session/auth', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    host?: string;
+    port?: string | number;
+    useTls?: boolean;
+    username?: string;
+    password?: string;
+    allowLocalSelfSignedTls?: boolean;
+    forceRefresh?: boolean;
+  };
+  try {
+    const { client, stored } = buildFritzSessionClientFromInput(body);
+    const authResult = await client.getValidSession(Boolean(body.forceRefresh));
+    const snapshot = await client.getStatusSnapshot();
+    if (authResult.ok) {
+      const nextStored: StoredFritzSessionConfig = {
+        host: client.host,
+        port: client.port,
+        useTls: client.useTls,
+        username: client.username,
+        encryptedPassword:
+          typeof body.password === 'string' && body.password.length > 0
+            ? encryptNasSecret(body.password)
+            : stored.encryptedPassword,
+        allowLocalSelfSignedTls: client.allowLocalSelfSignedTls,
+        updatedAt: new Date().toISOString(),
+        updatedBy: client.username || 'fritz-auth',
+      };
+      writeJsonAtomic('fritz_session.json', nextStored);
+    }
+    res.status(authResult.ok ? 200 : 401).json({
+      ok: authResult.ok,
+      status: snapshot,
+      reused: authResult.reused,
+      error: authResult.error,
+    });
+  } catch (err) {
+    res.status(502).json({
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'FRITZ!Box Challenge-Response Auth fehlgeschlagen.',
     });
   }
 });
@@ -16647,10 +17017,47 @@ async function startServer() {
     });
   });
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`EntenCenter NAS & Web Server läuft auf http://0.0.0.0:${PORT}`);
-    startMdnsResponder({ port: PORT });
+  const preferredFallbackPort = Number(process.env.PORT_FALLBACK);
+  const candidateListenPorts = Array.from(
+    new Set([
+      PORT,
+      ...(Number.isInteger(preferredFallbackPort) && preferredFallbackPort > 0 && preferredFallbackPort <= 65535
+        ? [preferredFallbackPort]
+        : []),
+      ...ALTERNATIVE_ENTENCENTER_PORTS,
+    ])
+  );
+  const autoPortFallbackEnabled = process.env.PORT_AUTO_FALLBACK !== '0';
+  let portCandidateIndex = 0;
+
+  const listenOnNextPort = () => {
+    const targetPort = candidateListenPorts[portCandidateIndex];
+    activeServerPort = targetPort;
+    httpServer.listen(targetPort, '0.0.0.0');
+  };
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    const isPortIssue = err?.code === 'EADDRINUSE' || err?.code === 'EACCES';
+    if (isPortIssue && autoPortFallbackEnabled && portCandidateIndex + 1 < candidateListenPorts.length) {
+      const failedPort = candidateListenPorts[portCandidateIndex];
+      portCandidateIndex += 1;
+      const nextPort = candidateListenPorts[portCandidateIndex];
+      console.warn(
+        `Port ${failedPort} nicht verfügbar (${err.code}). Weiche automatisch auf Ausweichport :${nextPort} aus...`
+      );
+      setTimeout(listenOnNextPort, 80);
+      return;
+    }
+    console.error(`EntenCenter-Server konnte nicht gestartet werden (${err?.code || 'ERR'}):`, err);
+    process.exit(1);
   });
+
+  httpServer.on('listening', () => {
+    console.log(`EntenCenter NAS & Web Server läuft auf http://0.0.0.0:${activeServerPort}`);
+    startMdnsResponder({ port: activeServerPort });
+  });
+
+  listenOnNextPort();
 }
 
 process.on('unhandledRejection', (reason) => {

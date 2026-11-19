@@ -53,12 +53,14 @@ import {
   MARCENTE_ASSETS,
 } from './data/coverAssets';
 import {
+  AlternativePortScanResult,
   AskDuckCollectionType,
   AskDuckMode,
   AskDuckResponse,
   CalendarNotificationMode,
   CalendarRelease,
   DeepNetworkDiagnosticsResult,
+  DEFAULT_AUTO_THEME_CONFIG,
   DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_USER_PREFERENCES,
   DuckRecommendationData,
@@ -87,9 +89,13 @@ import type { AdminSectionTab } from './components/AdminView';
 import { LiveClockBadge } from './components/LiveClockBadge';
 import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTable';
 import {
+  DEFAULT_ALTERNATIVE_PORTS,
   fritzBoxChallengeLoginNative,
+  getAutoPortFallbackEnabled,
   getEffectiveNasOrigin,
+  getPreferredAlternativePort,
   getStoredSharedNasCertificate,
+  isLocalOrLanHost,
   isNativeAndroidShell,
   type NativeServerDiagnosis,
   normalizeNasBaseUrl,
@@ -97,8 +103,13 @@ import {
   resolveNasUrl,
   resolveNasWsUrl,
   runDeepNetworkDiagnostics,
+  scanAlternativeNasPorts,
+  setAutoPortFallbackEnabled,
+  setNasBaseUrl,
+  setPreferredAlternativePort,
 } from './lib/nasClient';
 import { initDeviceDisplayListener } from './lib/deviceDisplay';
+import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
 import {
   clearLocalOnboardingBuffer,
   hydrateLocalOnboardingBufferFromIndexedDb,
@@ -257,6 +268,10 @@ function readStoredPreferences(): UserPreferences {
             },
           }
         : DEFAULT_CUSTOM_THEME_SETTINGS,
+      autoTheme: normalizeAutoThemeConfig(
+        parsed.autoTheme ?? DEFAULT_AUTO_THEME_CONFIG,
+        parsed.theme ?? DEFAULT_USER_PREFERENCES.theme
+      ),
       homeSectionOrder:
         Array.isArray(parsed.homeSectionOrder) && parsed.homeSectionOrder.length > 0
           ? parsed.homeSectionOrder
@@ -456,15 +471,51 @@ export default function App() {
   const [playbackQueue, setPlaybackQueue] = useState<PlaybackQueueItem[]>([]);
   const [savedCollections, setSavedCollections] = useState<NasSavedCollection[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(() => readStoredPreferences());
+  const [autoThemeNowMs, setAutoThemeNowMs] = useState<number>(() => Date.now());
   const [assistantAvatarUrl, setAssistantAvatarUrl] = useState<string>(
     DEFAULT_ASSISTANT_AVATAR_URL
   );
 
   useEffect(() => {
+    const mode = preferences.autoTheme?.mode ?? 'off';
+    if (mode === 'off') return;
+    setAutoThemeNowMs(Date.now());
+    const timerId = window.setInterval(() => {
+      setAutoThemeNowMs(Date.now());
+    }, 30000);
+    const refreshNow = () => {
+      if (document.visibilityState === 'visible') {
+        setAutoThemeNowMs(Date.now());
+      }
+    };
+    window.addEventListener('focus', refreshNow);
+    document.addEventListener('visibilitychange', refreshNow);
+    return () => {
+      window.clearInterval(timerId);
+      window.removeEventListener('focus', refreshNow);
+      document.removeEventListener('visibilitychange', refreshNow);
+    };
+  }, [preferences.autoTheme?.mode]);
+
+  const autoThemeEvaluation = useMemo(
+    () =>
+      evaluateAutoTheme(
+        preferences.autoTheme,
+        new Date(autoThemeNowMs),
+        preferences.theme
+      ),
+    [preferences.autoTheme, preferences.theme, autoThemeNowMs]
+  );
+
+  useEffect(() => {
     const root = document.documentElement;
-    root.dataset.theme = preferences.theme;
+    root.dataset.theme = autoThemeEvaluation.targetTheme;
     const custom = preferences.customTheme;
-    if (custom && (custom.activeFor === 'design1' || custom.activeFor === 'design2')) {
+    if (
+      !autoThemeEvaluation.isAutoActive &&
+      custom &&
+      (custom.activeFor === 'design1' || custom.activeFor === 'design2')
+    ) {
       const activePalette = custom.activeFor === 'design2' ? custom.design2 : custom.design1;
       root.dataset.customTheme = custom.activeFor;
       root.style.setProperty('--mc-custom-bg', activePalette.background);
@@ -482,7 +533,7 @@ export default function App() {
       root.style.removeProperty('--mc-custom-text');
       root.style.removeProperty('--mc-custom-border');
     }
-  }, [preferences.theme, preferences.customTheme]);
+  }, [autoThemeEvaluation, preferences.customTheme]);
 
   useEffect(() => {
     return initDeviceDisplayListener();
@@ -540,6 +591,16 @@ export default function App() {
     null
   );
   const [nasDeepDiagError, setNasDeepDiagError] = useState<string | null>(null);
+  const [appPreferredAltPort, setAppPreferredAltPort] = useState<number>(() =>
+    getPreferredAlternativePort()
+  );
+  const [appAutoPortFallback, setAppAutoPortFallback] = useState<boolean>(() =>
+    getAutoPortFallbackEnabled()
+  );
+  const [appPortScanBusy, setAppPortScanBusy] = useState(false);
+  const [appPortScanResult, setAppPortScanResult] = useState<AlternativePortScanResult | null>(
+    null
+  );
   const [sharedNasCert, setSharedNasCert] = useState<NasSecurityCertificateInfo | null>(
     () => getStoredSharedNasCertificate()?.certificate ?? null
   );
@@ -1232,6 +1293,65 @@ export default function App() {
       }
     },
     [fallbackServerInput, nasDeepDiagLoading, nasDeepDiagTarget, token]
+  );
+
+  const handleRunAppPortScan = useCallback(
+    async (overrideTarget?: string) => {
+      if (appPortScanBusy) return;
+      const effectiveTarget = (
+        overrideTarget ??
+        (nasDeepDiagTarget.trim() || fallbackServerInput.trim() || getEffectiveNasOrigin())
+      ).trim();
+      setAppPortScanBusy(true);
+      setNasDeepDiagError(null);
+      try {
+        const res = await scanAlternativeNasPorts(effectiveTarget, {
+          preferredAltPort: appPreferredAltPort,
+          authToken: token,
+        });
+        setAppPortScanResult(res);
+        if (res.recommendedPort && res.recommendedPort !== 3000) {
+          setAppPreferredAltPort(res.recommendedPort);
+          setPreferredAlternativePort(res.recommendedPort);
+        }
+      } catch (err) {
+        setNasDeepDiagError(
+          err instanceof Error
+            ? err.message
+            : 'Automatischer Port-Scan konnte nicht ausgeführt werden.'
+        );
+      } finally {
+        setAppPortScanBusy(false);
+      }
+    },
+    [appPortScanBusy, appPreferredAltPort, fallbackServerInput, nasDeepDiagTarget, token]
+  );
+
+  const handleAdoptAppScannedUrl = useCallback(
+    (url: string, portNum?: number) => {
+      const normalized = normalizeNasBaseUrl(url) || url;
+      setNasBaseUrl(normalized);
+      setFallbackServerInput(normalized);
+      setNasDeepDiagTarget(normalized);
+      if (portNum && portNum !== 3000) {
+        setAppPreferredAltPort(portNum);
+        setPreferredAlternativePort(portNum);
+      }
+      const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+      if (current) {
+        const updated: LocalOnboardingBuffer = {
+          ...current,
+          serverUrl: normalized,
+          connectionScope: isLocalOrLanHost(normalized) ? 'lan' : 'internet',
+          updatedAt: new Date().toISOString(),
+        };
+        writeLocalOnboardingBuffer(updated);
+        setFallbackBuffer(updated);
+      }
+      setFallbackSyncError(null);
+      setFallbackSyncNotice(`Neuer NAS-Endpunkt übernommen: ${normalized}`);
+    },
+    [fallbackBuffer]
   );
 
   useEffect(() => {
@@ -2335,12 +2455,12 @@ export default function App() {
       className={
         activePlayerItem
           ? 'min-h-screen bg-black text-slate-100'
-          : 'min-h-screen bg-[#0B0E14] text-slate-100 flex pl-[var(--app-safe-left,0px)] pr-[var(--app-safe-right,0px)] pb-[var(--app-safe-bottom,0px)]'
+          : 'min-h-screen bg-[#0B0E14] text-slate-100 flex pl-[var(--app-safe-left,0px)] pr-[var(--app-safe-right,0px)] pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]'
       }
     >
       <div className={activePlayerItem ? 'hidden' : 'contents'}>
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#0F141E] border-r border-slate-800/80 pb-[var(--app-safe-bottom,0px)]">
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#0F141E] border-r border-slate-800/80 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]">
         <div className="min-h-16 px-5 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2 flex items-center border-b border-slate-800/80">
           <button
             type="button"
@@ -2419,7 +2539,7 @@ export default function App() {
             className="fixed inset-0 bg-black/70"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative w-72 max-w-full bg-[#0F141E] border-r border-slate-800 flex flex-col z-10 pb-[var(--app-safe-bottom,0px)]">
+          <aside className="relative w-72 max-w-full bg-[#0F141E] border-r border-slate-800 flex flex-col z-10 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]">
             <div className="min-h-16 px-5 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2 flex items-center justify-between border-b border-slate-800">
               <button
                 type="button"
@@ -2579,7 +2699,7 @@ export default function App() {
 
                 {nasStatusMenuOpen && (
                   <div
-                    className={`absolute right-0 top-12 bg-[#121722] border border-slate-700/90 rounded-xl shadow-2xl p-3.5 space-y-2.5 z-50 max-h-[calc(100dvh-7.5rem-var(--app-top-clearance,0px))] overflow-y-auto transition-all ${
+                    className={`absolute right-0 top-12 bg-[#121722] border border-slate-700/90 rounded-xl shadow-2xl p-3.5 space-y-2.5 z-50 max-h-[calc(100dvh-7.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] overflow-y-auto transition-all ${
                       nasDeepDiagResult || nasDeepDiagLoading || nasDeepDiagError
                         ? 'w-[min(94vw,42rem)]'
                         : 'w-80'
@@ -2746,6 +2866,104 @@ export default function App() {
                             : 'Tiefergehende Netzwerkanalyse'}
                         </span>
                       </button>
+
+                      {/* Alternative zu Port 3000 & Automatischer Port-Scan */}
+                      <div className="rounded-lg bg-[#0B0E14] border border-slate-800 p-2 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <label
+                            htmlFor="app-popover-alt-port"
+                            className="text-[10px] font-medium text-slate-400"
+                          >
+                            Alt. Port zu :3000
+                          </label>
+                          <select
+                            id="app-popover-alt-port"
+                            value={appPreferredAltPort}
+                            onChange={(e) => {
+                              const next = Number(e.target.value) || 3001;
+                              setAppPreferredAltPort(next);
+                              setPreferredAlternativePort(next);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-[#121722] border border-slate-700 text-[10px] font-mono text-amber-300"
+                          >
+                            {DEFAULT_ALTERNATIVE_PORTS.map((portNum) => (
+                              <option key={portNum} value={portNum}>
+                                :{portNum}
+                              </option>
+                            ))}
+                          </select>
+                          <label className="inline-flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={appAutoPortFallback}
+                              onChange={(e) => {
+                                const next = e.target.checked;
+                                setAppAutoPortFallback(next);
+                                setAutoPortFallbackEnabled(next);
+                              }}
+                              className="accent-amber-400 rounded"
+                            />
+                            <span>Auto-Fallback</span>
+                          </label>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={appPortScanBusy}
+                          onClick={() => void handleRunAppPortScan()}
+                          className="w-full py-1.5 px-2.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-60 border border-slate-700 text-[11px] font-medium text-amber-200 flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Radar className={`w-3.5 h-3.5 ${appPortScanBusy ? 'animate-spin' : ''}`} />
+                          <span>
+                            {appPortScanBusy ? 'Scanne Ausweichports…' : 'Port-Scan (Alt. zu :3000)'}
+                          </span>
+                        </button>
+                        {appPortScanResult && (
+                          <div className="space-y-1.5 pt-1 border-t border-slate-800/80 text-[10px]">
+                            <p className="text-slate-300 leading-snug">{appPortScanResult.summary}</p>
+                            <div className="flex flex-wrap gap-1">
+                              {appPortScanResult.recommendedBaseUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleAdoptAppScannedUrl(
+                                      appPortScanResult.recommendedBaseUrl!,
+                                      appPortScanResult.recommendedPort ?? undefined
+                                    )
+                                  }
+                                  className="px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/50 text-emerald-200 font-mono font-semibold"
+                                >
+                                  Übernehmen: {appPortScanResult.recommendedBaseUrl}
+                                </button>
+                              )}
+                              {appPortScanResult.ports
+                                .filter((p) => p.isEntenCenter || p.tcpOpen)
+                                .map((p) => {
+                                  const entryUrl = `${p.scheme === 'https' ? 'https' : 'http'}://${appPortScanResult.hostname}:${p.port}`;
+                                  return (
+                                    <button
+                                      key={`pop-scan-${p.scheme}-${p.port}`}
+                                      type="button"
+                                      onClick={() => handleAdoptAppScannedUrl(entryUrl, p.port)}
+                                      className={`px-1.5 py-0.5 rounded border font-mono ${
+                                        p.isEntenCenter
+                                          ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+                                          : 'bg-[#121722] border-slate-700 text-amber-200'
+                                      }`}
+                                      title={p.label}
+                                    >
+                                      {p.scheme}:{p.port}{' '}
+                                      {p.isEntenCenter
+                                        ? '✓'
+                                        : p.httpStatus
+                                          ? `HTTP ${p.httpStatus}`
+                                          : 'offen'}
+                                    </button>
+                                  );
+                                })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
 
                       {nasDeepDiagError && (
                         <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/40 text-xs text-rose-200 flex items-start gap-2">
@@ -3193,7 +3411,7 @@ export default function App() {
         )}
 
         {/* Aktiver Inhaltsbereich */}
-        <main className="flex-1 px-4 sm:px-8 py-8 max-w-7xl w-full mx-auto space-y-6">
+        <main className="flex-1 px-4 sm:px-8 pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] max-w-7xl w-full mx-auto space-y-6">
           {fallbackSyncNotice && (
             <div
               role="status"
@@ -3300,23 +3518,99 @@ export default function App() {
                 </button>
               </div>
 
-              <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer w-fit">
-                <input
-                  type="checkbox"
-                  checked={fallbackAutoCheck}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setFallbackAutoCheck(next);
-                    if (fallbackBuffer) {
-                      const updated = { ...fallbackBuffer, autoBackgroundCheck: next };
-                      writeLocalOnboardingBuffer(updated);
-                      setFallbackBuffer(updated);
-                    }
-                  }}
-                  className="accent-amber-400 rounded"
-                />
-                <span>Automatischer Background-Check alle 10 Sek. aktiv</span>
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-0.5">
+                <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer w-fit">
+                  <input
+                    type="checkbox"
+                    checked={fallbackAutoCheck}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setFallbackAutoCheck(next);
+                      if (fallbackBuffer) {
+                        const updated = { ...fallbackBuffer, autoBackgroundCheck: next };
+                        writeLocalOnboardingBuffer(updated);
+                        setFallbackBuffer(updated);
+                      }
+                    }}
+                    className="accent-amber-400 rounded"
+                  />
+                  <span>Automatischer Background-Check alle 10 Sek. aktiv</span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Bevorzugter Ausweichport statt 3000"
+                    value={appPreferredAltPort}
+                    onChange={(e) => {
+                      const next = Number(e.target.value) || 3001;
+                      setAppPreferredAltPort(next);
+                      setPreferredAlternativePort(next);
+                    }}
+                    className="px-2 py-1 rounded bg-[#0B0E14] border border-slate-700 text-[11px] font-mono text-amber-300"
+                  >
+                    {DEFAULT_ALTERNATIVE_PORTS.map((portNum) => (
+                      <option key={portNum} value={portNum}>
+                        Alt. :{portNum}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={appPortScanBusy}
+                    onClick={() => void handleRunAppPortScan(fallbackServerInput.trim())}
+                    className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 disabled:opacity-60 border border-amber-400/45 text-[11px] font-medium text-amber-200 flex items-center gap-1.5 transition-colors"
+                  >
+                    <Radar className={`w-3.5 h-3.5 ${appPortScanBusy ? 'animate-spin' : ''}`} />
+                    <span>{appPortScanBusy ? 'Scanne Ports…' : 'Port-Scan (Alt. zu :3000)'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {appPortScanResult && (
+                <div className="rounded-lg bg-[#0B0E14] border border-slate-800 p-2.5 space-y-1.5 text-[11px]">
+                  <p className="text-slate-300">{appPortScanResult.summary}</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {appPortScanResult.recommendedBaseUrl && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleAdoptAppScannedUrl(
+                            appPortScanResult.recommendedBaseUrl!,
+                            appPortScanResult.recommendedPort ?? undefined
+                          )
+                        }
+                        className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/50 text-emerald-200 font-mono text-[10px] font-semibold"
+                      >
+                        Empfohlen übernehmen: {appPortScanResult.recommendedBaseUrl}
+                      </button>
+                    )}
+                    {appPortScanResult.ports
+                      .filter((p) => p.isEntenCenter || p.tcpOpen)
+                      .map((p) => {
+                        const entryUrl = `${p.scheme === 'https' ? 'https' : 'http'}://${appPortScanResult.hostname}:${p.port}`;
+                        return (
+                          <button
+                            key={`fb-scan-${p.scheme}-${p.port}`}
+                            type="button"
+                            onClick={() => handleAdoptAppScannedUrl(entryUrl, p.port)}
+                            className={`px-2 py-0.5 rounded border font-mono text-[10px] ${
+                              p.isEntenCenter
+                                ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+                                : 'bg-[#121722] border-slate-700 text-amber-200'
+                            }`}
+                          >
+                            {p.scheme}:{p.port}{' '}
+                            {p.isEntenCenter
+                              ? '✓ EntenCenter'
+                              : p.httpStatus
+                                ? `HTTP ${p.httpStatus}`
+                                : 'offen'}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
 
               {fallbackSyncError && (
                 <div className="text-xs text-rose-200 bg-rose-950/50 border border-rose-800/70 rounded-lg px-3 py-2 space-y-2">
@@ -3609,7 +3903,7 @@ export default function App() {
                   setAssistantAvatarUrl(nextAvatarUrl);
                 }}
                 onNotificationsBroadcasted={() => {
-                  if (!token) return;
+                  if (!token || isLocalFallbackToken(token)) return;
                   void fetch('/api/nas/notifications', {
                     headers: { Authorization: `Bearer ${token}` },
                   })
@@ -3673,7 +3967,7 @@ export default function App() {
       {/* Externer Audio-Player Dialog (wenn in Profil → Audio „Externer Player“ gewählt ist) */}
       {externalAudioItem && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="external-audio-title"

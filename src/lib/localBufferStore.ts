@@ -373,13 +373,29 @@ export async function testAndTransferLocalBufferToNas(options: {
     };
   }
 
-  const probeOutcomes = await Promise.all(
-    usableCandidates.map(async (candidate) => ({
+  const primaryProbeSet = rawServerInput
+    ? Array.from(new Set([normalizeNasBaseUrl(rawServerInput), usableCandidates[0]].filter(Boolean)))
+    : usableCandidates;
+  const fallbackProbeSet = usableCandidates.filter((c) => !primaryProbeSet.includes(c));
+
+  const primaryOutcomes = await Promise.all(
+    primaryProbeSet.map(async (candidate) => ({
       candidate,
       reachable: await probeBootstrapTarget(candidate),
     }))
   );
-  let reachableTarget = probeOutcomes.find((o) => o.reachable)?.candidate;
+  let reachableTarget = primaryOutcomes.find((o) => o.reachable)?.candidate;
+
+  if (reachableTarget === undefined && fallbackProbeSet.length > 0) {
+    const fallbackOutcomes = await Promise.all(
+      fallbackProbeSet.map(async (candidate) => ({
+        candidate,
+        reachable: await probeBootstrapTarget(candidate),
+      }))
+    );
+    reachableTarget = fallbackOutcomes.find((o) => o.reachable)?.candidate;
+  }
+
   let diag: NativeServerDiagnosis | null = null;
 
   if (reachableTarget === undefined && native && rawServerInput) {

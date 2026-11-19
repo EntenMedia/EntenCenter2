@@ -16,6 +16,9 @@ import {
   AdminNasPathSettingsResponse,
   MediaKind,
 } from '../types/marcente';
+import { isLocalFallbackToken } from '../lib/localBufferStore';
+
+const LOCAL_PATH_SETTINGS_KEY = 'entencenter_local_admin_path_settings_v1';
 
 interface AdminNasPathSettingsProps {
   token: string;
@@ -81,6 +84,27 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
   const loadPathSettings = useCallback(async () => {
     setLoading(true);
     setError(null);
+    if (isLocalFallbackToken(token)) {
+      try {
+        const raw = window.localStorage.getItem(LOCAL_PATH_SETTINGS_KEY);
+        const parsed = raw ? (JSON.parse(raw) as AdminNasPathSettingsType) : null;
+        const effective = parsed ? { ...DEFAULT_PATH_SETTINGS, ...parsed } : DEFAULT_PATH_SETTINGS;
+        setSaved(effective);
+        setDraft(effective);
+        setMeta({
+          effectiveServerDataDir: effective.vaultBasePath,
+          effectiveUploadsDir: `${effective.vaultBasePath}/${effective.uploadsSubdir}`,
+          resolvedVaultFilePath: `${effective.vaultBasePath}/${effective.vaultFileName}`,
+          writable: true,
+        });
+      } catch {
+        setSaved(DEFAULT_PATH_SETTINGS);
+        setDraft(DEFAULT_PATH_SETTINGS);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     try {
       const res = await fetch('/api/nas/admin/path-settings', {
         headers: { Authorization: `Bearer ${token}` },
@@ -114,6 +138,34 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
     setSaving(true);
     setError(null);
     setNotice(null);
+    if (isLocalFallbackToken(token)) {
+      try {
+        const nextLocal: AdminNasPathSettingsType = {
+          ...payload,
+          updatedAt: new Date().toISOString(),
+          updatedBy: 'local-buffer',
+        };
+        window.localStorage.setItem(LOCAL_PATH_SETTINGS_KEY, JSON.stringify(nextLocal));
+        setSaved(nextLocal);
+        setDraft(nextLocal);
+        const resolvedFile = `${nextLocal.vaultBasePath.replace(/\/+$/, '')}/${nextLocal.vaultFileName}`;
+        setMeta({
+          effectiveServerDataDir: nextLocal.vaultBasePath,
+          effectiveUploadsDir: `${nextLocal.vaultBasePath.replace(/\/+$/, '')}/${nextLocal.uploadsSubdir}`,
+          resolvedVaultFilePath: resolvedFile,
+          writable: true,
+        });
+        onPathsSaved?.(nextLocal);
+        setNotice(
+          `Pfad-Einstellungen im On-Device-Puffer gespeichert (${resolvedFile}).`
+        );
+      } catch {
+        setError('Pfad-Einstellungen konnten lokal nicht gespeichert werden.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     try {
       const res = await fetch('/api/nas/admin/path-settings', {
         method: 'PUT',

@@ -40,13 +40,16 @@ import {
 } from '../lib/localBufferStore';
 import {
   buildNasProbeCandidates,
+  DEFAULT_ALTERNATIVE_PORTS,
   diagnoseNativeServerConnection,
   discoverFritzboxNas,
   discoverLocalNasDevices,
   FritzboxNasDiscoveryResult,
   fritzBoxDirectLoginWithSession,
   getAndroidDefaultServerUrl,
+  getAutoPortFallbackEnabled,
   getNasBaseUrl,
+  getPreferredAlternativePort,
   hasSavedNasBaseUrl,
   isAiStudioPreviewUrl,
   isLocalOrLanHost,
@@ -58,11 +61,15 @@ import {
   normalizeNasBaseUrl,
   resolveNasUrl,
   saveLocalProvisionedBackendFolder,
+  scanAlternativeNasPorts,
+  setAutoPortFallbackEnabled,
   setNasBaseUrl,
+  setPreferredAlternativePort,
   syncSharedNasCertificate,
 } from '../lib/nasClient';
 import {
   ALL_NAS_PROTOCOLS,
+  AlternativePortScanResult,
   AuthBootstrapResponse,
   DiscoveredNasDevice,
   DiscoveredNasService,
@@ -145,6 +152,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [networkScanning, setNetworkScanning] = useState(false);
   const [networkScanSummary, setNetworkScanSummary] = useState<string | null>(null);
   const [networkScanExpanded, setNetworkScanExpanded] = useState(false);
+
+  const [preferredAltPort, setPreferredAltPort] = useState<number>(() =>
+    getPreferredAlternativePort()
+  );
+  const [autoPortFallback, setAutoPortFallback] = useState<boolean>(() =>
+    getAutoPortFallbackEnabled()
+  );
+  const [portScanBusy, setPortScanBusy] = useState(false);
+  const [portScanResult, setPortScanResult] = useState<AlternativePortScanResult | null>(null);
 
   const [provisionDialogOpen, setProvisionDialogOpen] = useState(false);
   const [provisionDialogTarget, setProvisionDialogTarget] =
@@ -795,6 +811,72 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       setNetworkScanning(false);
     }
   }, [homeNasInput, useCustomHomeNas]);
+
+  const handleRunPortScan = useCallback(
+    async (targetOverride?: string) => {
+      const candidateTarget = (
+        targetOverride ??
+        (useCustomHomeNas ? homeNasInput.trim() : '') ??
+        localBuffer?.serverUrl ??
+        nativeDiagnosis?.resolvedIp ??
+        nativeDiagnosis?.host ??
+        ''
+      ).trim();
+      setPortScanBusy(true);
+      setError(null);
+      try {
+        const res = await scanAlternativeNasPorts(
+          candidateTarget || (nativeShell ? '192.168.178.1' : window.location.origin),
+          { preferredAltPort: preferredAltPort }
+        );
+        setPortScanResult(res);
+        if (res.recommendedBaseUrl && res.recommendedPort && res.recommendedPort !== 3000) {
+          setPreferredAltPort(res.recommendedPort);
+          setPreferredAlternativePort(res.recommendedPort);
+        }
+      } catch {
+        setError('Automatischer Port-Scan konnte nicht ausgeführt werden.');
+      } finally {
+        setPortScanBusy(false);
+      }
+    },
+    [
+      homeNasInput,
+      localBuffer?.serverUrl,
+      nativeDiagnosis?.host,
+      nativeDiagnosis?.resolvedIp,
+      nativeShell,
+      preferredAltPort,
+      useCustomHomeNas,
+    ]
+  );
+
+  const handleAdoptPortUrl = useCallback(
+    async (url: string, portNum?: number) => {
+      const normalized = normalizeNasBaseUrl(url) || url;
+      setError(null);
+      setUseCustomHomeNas(true);
+      setHomeNasInput(normalized);
+      setNasBaseUrl(normalized);
+      setConnectionScope(isLocalOrLanHost(normalized) ? 'lan' : 'internet');
+      if (portNum && portNum !== 3000) {
+        setPreferredAltPort(portNum);
+        setPreferredAlternativePort(portNum);
+      }
+      if (localBuffer) {
+        const updated: LocalOnboardingBuffer = {
+          ...localBuffer,
+          serverUrl: normalized,
+          connectionScope: isLocalOrLanHost(normalized) ? 'lan' : 'internet',
+          updatedAt: new Date().toISOString(),
+        };
+        writeLocalOnboardingBuffer(updated);
+        setLocalBuffer(updated);
+      }
+      await fetchBootstrap(normalized);
+    },
+    [fetchBootstrap, localBuffer]
+  );
 
   const handleSelectDiscoveredServer = async (device: DiscoveredNasDevice) => {
     const entenSvc = device.services.find((s) => s.protocol === 'entencenter');
@@ -1458,7 +1540,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   };
 
   return (
-    <div className="min-h-screen bg-[#0B0E14] text-slate-100 flex items-center justify-center px-4 sm:px-6 pt-[max(1rem,calc(1rem+var(--app-top-clearance,0px)))] pb-[max(1rem,calc(1rem+var(--app-safe-bottom,0px)))]">
+    <div className="min-h-screen bg-[#0B0E14] text-slate-100 flex items-center justify-center px-4 sm:px-6 pt-[max(1rem,calc(1rem+var(--app-top-clearance,0px)))] pb-[max(1rem,calc(1rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px)))]">
       <div
         className={`w-full ${
           mode === 'register' ? 'max-w-5xl' : 'max-w-4xl'
@@ -1796,10 +1878,109 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                     </>
                   ) : (
                     <>
-                      Für lokales WLAN/LAN: Nutze oben <strong className="text-slate-300">„Im Netzwerk suchen (mDNS)“</strong> oder gib IP, Hostname (z. B. <code className="font-mono text-slate-300">.local</code>) bzw. Port (z. B. <code className="font-mono text-slate-300">:3000</code>) ein.
+                      Für lokales WLAN/LAN: Nutze oben <strong className="text-slate-300">„Im Netzwerk suchen (mDNS)“</strong> oder gib IP, Hostname (z. B. <code className="font-mono text-slate-300">.local</code>) bzw. Port (z. B. <code className="font-mono text-slate-300">:3000</code> oder Ausweichport) ein.
                     </>
                   )}
                 </p>
+
+                {/* Ausweichport zu Port 3000 & Automatischer Port-Scan */}
+                <div className="rounded-lg bg-[#121722] border border-slate-800/90 p-2.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label
+                        htmlFor="login-alt-port"
+                        className="text-[11px] font-medium text-slate-300"
+                      >
+                        Alternative zu :3000
+                      </label>
+                      <select
+                        id="login-alt-port"
+                        value={preferredAltPort}
+                        onChange={(e) => {
+                          const next = Number(e.target.value) || 3001;
+                          setPreferredAltPort(next);
+                          setPreferredAlternativePort(next);
+                        }}
+                        className="px-2 py-1 rounded bg-[#0B0E14] border border-slate-700 text-[11px] font-mono text-amber-300 focus:outline-none focus:border-amber-400"
+                      >
+                        {DEFAULT_ALTERNATIVE_PORTS.map((portNum) => (
+                          <option key={portNum} value={portNum}>
+                            Port {portNum}
+                          </option>
+                        ))}
+                      </select>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoPortFallback}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setAutoPortFallback(next);
+                            setAutoPortFallbackEnabled(next);
+                          }}
+                          className="accent-amber-400 rounded"
+                        />
+                        <span>Auto-Fallback aktiv</span>
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={portScanBusy}
+                      onClick={() => void handleRunPortScan()}
+                      className="px-2.5 py-1 rounded-md bg-amber-400/15 hover:bg-amber-400/25 disabled:opacity-60 border border-amber-400/45 text-[11px] font-semibold text-amber-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Radar className={`w-3 h-3 ${portScanBusy ? 'animate-spin' : ''}`} />
+                      <span>{portScanBusy ? 'Scanne Ports…' : 'Port-Scan (Alt. zu :3000)'}</span>
+                    </button>
+                  </div>
+
+                  {portScanResult && (
+                    <div className="space-y-1.5 pt-1 border-t border-slate-800/80 text-[11px]">
+                      <p className="text-slate-300 leading-snug">{portScanResult.summary}</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {portScanResult.recommendedBaseUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleAdoptPortUrl(
+                                portScanResult.recommendedBaseUrl!,
+                                portScanResult.recommendedPort ?? undefined
+                              )
+                            }
+                            className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/50 text-emerald-200 font-mono text-[10px] font-semibold transition-colors"
+                          >
+                            Empfohlen übernehmen: {portScanResult.recommendedBaseUrl}
+                          </button>
+                        )}
+                        {portScanResult.ports
+                          .filter((p) => p.isEntenCenter || p.tcpOpen)
+                          .map((p) => {
+                            const entryUrl = `${p.scheme === 'https' ? 'https' : 'http'}://${portScanResult.hostname}:${p.port}`;
+                            return (
+                              <button
+                                key={`login-scan-${p.scheme}-${p.port}`}
+                                type="button"
+                                onClick={() => void handleAdoptPortUrl(entryUrl, p.port)}
+                                className={`px-2 py-0.5 rounded border font-mono text-[10px] transition-colors ${
+                                  p.isEntenCenter
+                                    ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200 hover:bg-emerald-500/25'
+                                    : 'bg-[#0B0E14] border-slate-700 text-amber-200 hover:bg-slate-800'
+                                }`}
+                                title={p.label}
+                              >
+                                {p.scheme}:{p.port}{' '}
+                                {p.isEntenCenter
+                                  ? '✓ EntenCenter'
+                                  : p.httpStatus
+                                    ? `HTTP ${p.httpStatus}`
+                                    : 'offen'}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 {nativeDiagnosisText && (
                   <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/35 rounded-lg p-2.5 space-y-2">
@@ -3279,6 +3460,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                     </button>
                     <button
                       type="button"
+                      disabled={portScanBusy}
+                      onClick={() => void handleRunPortScan()}
+                      className="px-3.5 py-2.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-amber-400/45 text-xs font-medium text-amber-200 flex items-center justify-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Radar className={`w-3.5 h-3.5 ${portScanBusy ? 'animate-spin' : ''}`} />
+                      <span>{portScanBusy ? 'Scanne Ports…' : 'Port-Scan (Alt. zu :3000)'}</span>
+                    </button>
+                    <button
+                      type="button"
                       disabled={wizardSyncing}
                       onClick={() => void handleWizardTestAndTransfer(false)}
                       className="flex-1 py-2.5 px-4 bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-semibold text-sm rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
@@ -3291,6 +3481,38 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       </span>
                     </button>
                   </div>
+
+                  {portScanResult && (
+                    <div className="rounded-lg bg-[#0B0E14] border border-slate-800 p-2.5 space-y-1.5 text-[11px]">
+                      <p className="text-slate-300">{portScanResult.summary}</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {portScanResult.ports
+                          .filter((p) => p.isEntenCenter || p.tcpOpen)
+                          .map((p) => {
+                            const entryUrl = `${p.scheme === 'https' ? 'https' : 'http'}://${portScanResult.hostname}:${p.port}`;
+                            return (
+                              <button
+                                key={`wiz-scan-${p.scheme}-${p.port}`}
+                                type="button"
+                                onClick={() => void handleAdoptPortUrl(entryUrl, p.port)}
+                                className={`px-2 py-0.5 rounded border font-mono text-[10px] transition-colors ${
+                                  p.isEntenCenter
+                                    ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200 hover:bg-emerald-500/25'
+                                    : 'bg-[#121722] border-slate-700 text-amber-200 hover:bg-slate-800'
+                                }`}
+                              >
+                                {p.scheme}:{p.port}{' '}
+                                {p.isEntenCenter
+                                  ? '✓ EntenCenter übernehmen'
+                                  : p.httpStatus
+                                    ? `HTTP ${p.httpStatus}`
+                                    : 'offen'}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
 
                   <button
                     type="button"

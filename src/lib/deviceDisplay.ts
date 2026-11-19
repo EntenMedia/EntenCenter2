@@ -130,15 +130,22 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
     safeEnvActive ? 'env(safe-area-inset-right, 0px)' : '0px'
   );
 
-  // Zusätzlicher Abstand nach unten für Tablet & Smartphone, damit Header & Bedienelemente
-  // nie von Systemleisten, Notches oder schwebenden Tablet-Fensterleisten verdeckt werden.
+  // Zusätzlicher Abstand oben & unten für Tablet & Smartphone, damit Header & untere Bedienelemente
+  // nie von Statusleisten, Notches, 3-Button-Navigationsleisten oder schwebenden Fensterleisten verdeckt werden.
   const headerOffset =
     snapshot.deviceForm === 'tablet'
       ? '16px'
       : snapshot.deviceForm === 'phone'
         ? '12px'
         : '0px';
+  const bottomClearance =
+    snapshot.deviceForm === 'tablet'
+      ? '24px'
+      : snapshot.deviceForm === 'phone'
+        ? '18px'
+        : '0px';
   root.style.setProperty('--app-header-offset', headerOffset);
+  root.style.setProperty('--app-bottom-clearance', bottomClearance);
 
   return snapshot;
 }

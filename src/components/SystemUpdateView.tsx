@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { resolveNasUrl } from '../lib/nasClient';
+import { isLocalFallbackToken } from '../lib/localBufferStore';
 import {
   AlertCircle,
   CheckCircle2,
@@ -76,6 +77,12 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
 
   const loadLatestApkBuild = useCallback(
     async (options?: { repository?: string; silent?: boolean }) => {
+      if (isLocalFallbackToken(token)) {
+        setApkLoading(false);
+        setApkRefreshing(false);
+        setApkError(null);
+        return;
+      }
       const isInitial = !options?.silent && !apkLoadedRef.current;
       if (isInitial) {
         setApkLoading(true);
@@ -124,6 +131,11 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
   );
 
   const loadStatus = useCallback(async () => {
+    if (isLocalFallbackToken(token)) {
+      setLoadingConfig(false);
+      setErrorMessage(null);
+      return;
+    }
     setLoadingConfig(true);
     try {
       const res = await fetch('/api/nas/system/update/status', {
