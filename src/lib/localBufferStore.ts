@@ -310,15 +310,19 @@ async function probeBootstrapTarget(baseUrl: string): Promise<boolean> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), 5000);
   try {
-    const res = await fetch(endpoint, {
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
+    const res = await nasFetch(
+      endpoint,
+      {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      },
+      4500
+    );
     if (await isBootstrapJsonResponse(res)) {
       return true;
     }
   } catch {
-    // Im nativen WebView ggf. durch CORS/PNA blockiert -> nativen Bridge-Fallback prüfen
+    // Im nativen WebView ggf. durch CORS/PNA blockiert -> expliziten nativen Bridge-Fallback prüfen
   } finally {
     window.clearTimeout(timeoutId);
   }

@@ -670,6 +670,8 @@ export interface NasConnectionConfig {
   backendPath?: string;
   backendProvisioned?: boolean;
   storageBridgeMode?: boolean;
+  hasFritzSecret?: boolean;
+  fritzSidVerifiedAt?: string | null;
   updatedAt: string | null;
 }
 
@@ -704,6 +706,8 @@ export interface NasRegistrationConnectionPayload {
   backendPath?: string;
   backendProvisioned?: boolean;
   storageBridgeMode?: boolean;
+  fritzPassword?: string;
+  fritzSidVerifiedAt?: string | null;
 }
 
 export interface FritzUpnpDiscoveredDevice {

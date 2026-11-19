@@ -292,8 +292,15 @@ export function buildNasProbeCandidates(rawInput: string): string[] {
         addWithScheme(altProto, '3000');
       }
     } else if (parsed.protocol === 'https:') {
-      if (isPort3000 || !hasExplicitPort) {
-        addWithScheme('http:', parsed.port || '3000');
+      if (parsed.port === '49443') {
+        addWithScheme('http:', '49000');
+      } else if (!hasExplicitPort || parsed.port === '443') {
+        if (isLan) {
+          addWithScheme('http:', undefined);
+        }
+        addWithScheme('http:', '3000');
+      } else if (isPort3000 || isLan) {
+        addWithScheme('http:', parsed.port);
       }
     } else if (parsed.protocol === 'http:') {
       addWithScheme('https:', parsed.port || undefined);
@@ -513,6 +520,49 @@ export async function nativeAndroidFetch(
   }
 }
 
+export function buildLocalHttpFallbackUrl(rawUrl: string): string | null {
+  if (!rawUrl || !/^https:\/\//i.test(rawUrl)) return null;
+  // In einer regulären HTTPS-Webseite blockiert der Browser Mixed Content;
+  // in der Android-APK oder auf HTTP-Seiten greift der automatische LAN-HTTP-Fallback.
+  if (
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'https:' &&
+    !isNativeAndroidShell()
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (!isLocalOrLanHost(parsed.hostname)) return null;
+    const mappedPort =
+      parsed.port === '49443'
+        ? '49000'
+        : parsed.port === '443' || !parsed.port
+          ? ''
+          : parsed.port;
+    const portSuffix = mappedPort ? `:${mappedPort}` : '';
+    return `http://${parsed.hostname}${portSuffix}${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchSingleWithNativeFallback(
+  url: string,
+  init?: RequestInit,
+  timeoutMs = 7500
+): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (isNativeAndroidShell() && /^https?:\/\//i.test(url)) {
+      const nativeRes = await nativeAndroidFetch(url, init, timeoutMs);
+      if (nativeRes) return nativeRes;
+    }
+    throw err;
+  }
+}
+
 export async function nasFetch(
   input: string,
   init?: RequestInit,
@@ -520,11 +570,16 @@ export async function nasFetch(
 ): Promise<Response> {
   const resolved = resolveNasUrl(input);
   try {
-    return await fetch(resolved, init);
+    return await fetchSingleWithNativeFallback(resolved, init, timeoutMs);
   } catch (err) {
-    if (isNativeAndroidShell() && /^https?:\/\//i.test(resolved)) {
-      const nativeRes = await nativeAndroidFetch(resolved, init, timeoutMs);
-      if (nativeRes) return nativeRes;
+    const httpFallbackUrl =
+      !init?.signal?.aborted ? buildLocalHttpFallbackUrl(resolved) : null;
+    if (httpFallbackUrl) {
+      try {
+        return await fetchSingleWithNativeFallback(httpFallbackUrl, init, timeoutMs);
+      } catch {
+        // Originalfehler unten weiterreichen, falls auch lokales HTTP nicht erreichbar ist
+      }
     }
     throw err;
   }
@@ -1884,6 +1939,160 @@ export async function fritzBoxChallengeLoginNative(request: {
   }
 }
 
+export interface FritzBoxDirectLoginRequest {
+  host: string;
+  port?: number | string;
+  useTls?: boolean;
+  username?: string;
+  password?: string;
+  allowLocalSelfSignedTls?: boolean;
+  forceRefresh?: boolean;
+  serverBaseUrl?: string;
+  verifyBrowseTree?: boolean;
+}
+
+export interface FritzBoxDirectLoginResult extends NativeFritzChallengeLoginResult {
+  host: string;
+  source: 'android_native' | 'server_api' | 'unavailable';
+  browseTree?: NasBrowseTreeResult | null;
+}
+
+export async function fritzBoxDirectLoginWithSession(
+  request: FritzBoxDirectLoginRequest
+): Promise<FritzBoxDirectLoginResult> {
+  const cleanHost =
+    request.host
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .split('/')[0]
+      .split(':')[0] || 'fritz.box';
+  const rawPortNum = Number(request.port);
+  const cleanPort =
+    Number.isFinite(rawPortNum) && rawPortNum > 0 && rawPortNum !== 49000 && rawPortNum !== 49443
+      ? rawPortNum
+      : request.useTls
+        ? 443
+        : 80;
+  const allowSelfSigned = request.allowLocalSelfSignedTls ?? true;
+
+  if (isNativeAndroidShell()) {
+    const nativeRes = await fritzBoxChallengeLoginNative({
+      host: cleanHost,
+      port: cleanPort,
+      useTls: Boolean(request.useTls),
+      username: request.username?.trim() || '',
+      password: request.password ?? '',
+      allowLocalSelfSignedTls: allowSelfSigned,
+      forceRefresh: request.forceRefresh ?? true,
+    });
+    if (nativeRes) {
+      let browseTree: NasBrowseTreeResult | null = null;
+      if (nativeRes.ok && request.verifyBrowseTree !== false) {
+        try {
+          browseTree = await browseNasDirectoryTree({
+            protocol: 'fritz_upnp',
+            host: cleanHost,
+            port: nativeRes.effectivePort || cleanPort,
+            path: '/',
+            username: request.username?.trim() || '',
+            secret: request.password ?? '',
+            useTls: nativeRes.effectiveScheme === 'https',
+            serverBaseUrl: request.serverBaseUrl,
+          });
+        } catch {
+          browseTree = null;
+        }
+      }
+      return {
+        ...nativeRes,
+        host: cleanHost,
+        source: 'android_native',
+        browseTree,
+      };
+    }
+  }
+
+  const base = request.serverBaseUrl ? normalizeNasBaseUrl(request.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base
+      ? `${base}/api/nas/fritz-session/auth`
+      : '/api/nas/fritz-session/auth';
+    try {
+      const res = await nasFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: cleanHost,
+            port: cleanPort,
+            useTls: Boolean(request.useTls),
+            username: request.username?.trim() || '',
+            password: request.password ?? '',
+            allowLocalSelfSignedTls: allowSelfSigned,
+            forceRefresh: request.forceRefresh ?? true,
+          }),
+        },
+        6000
+      );
+      const data = (await res.json().catch(() => null)) as
+        | {
+            ok?: boolean;
+            status?: {
+              connected?: boolean;
+              host?: string;
+              port?: number;
+              useTls?: boolean;
+              sidPreview?: string | null;
+              blockTimeSec?: number;
+              tr064Available?: boolean;
+              friendlyName?: string | null;
+              modelName?: string | null;
+              tlsBypassedForLocalSelfSigned?: boolean;
+              message?: string;
+            };
+            error?: string;
+          }
+        | null;
+      if (res.ok && data?.ok) {
+        return {
+          ok: true,
+          host: data.status?.host || cleanHost,
+          sidPreview: data.status?.sidPreview ?? 'aktiv',
+          effectiveScheme: data.status?.useTls ? 'https' : 'http',
+          effectivePort: data.status?.port || cleanPort,
+          tr064Available: data.status?.tr064Available ?? false,
+          friendlyName: data.status?.friendlyName ?? null,
+          modelName: data.status?.modelName ?? null,
+          httpsFallbackToHttp: Boolean(
+            request.useTls && data.status && !data.status.useTls
+          ),
+          source: 'server_api',
+        };
+      }
+      if (data?.error) {
+        return {
+          ok: false,
+          host: cleanHost,
+          requiresAuth: true,
+          error: data.error,
+          source: 'server_api',
+        };
+      }
+    } catch {
+      // Weiter zu Fallback-Meldung
+    }
+  }
+
+  return {
+    ok: false,
+    host: cleanHost,
+    requiresAuth: true,
+    error: `FRITZ!Box Challenge-Response Login auf "${cleanHost}" konnte nicht direkt erreicht werden. Prüfe WLAN-Verbindung und FRITZ!Box-Passwort.`,
+    source: 'unavailable',
+  };
+}
+
 const LOCAL_PROVISIONED_BACKENDS_KEY = 'entencenter_provisioned_nas_backends_v1';
 
 interface LocalProvisionedRegistryEntry {
@@ -2043,6 +2252,7 @@ export async function browseNasDirectoryTree(request: {
   username?: string;
   password?: string;
   secret?: string;
+  fritzPassword?: string;
   useTls?: boolean;
   serverBaseUrl?: string;
   token?: string | null;
@@ -2050,9 +2260,14 @@ export async function browseNasDirectoryTree(request: {
   const host = request.host.trim() || (request.protocol === 'fritz_upnp' ? 'fritz.box' : '192.168.178.1');
   const currentPath = normalizeClientNasPath(request.path ?? '/');
   const password = request.secret ?? request.password ?? '';
+  const effectiveFritzPass = request.fritzPassword?.trim() ? request.fritzPassword : password;
+  const shouldUseNativeFritzBridge =
+    request.protocol === 'fritz_upnp' ||
+    Boolean(request.fritzPassword?.trim()) ||
+    host.toLowerCase().includes('fritz');
 
   // 1. In der Android-APK für FRITZ!Box/FRITZ!NAS direkt nativ über das lokale WLAN abfragen
-  if (isNativeAndroidShell() && request.protocol === 'fritz_upnp') {
+  if (isNativeAndroidShell() && shouldUseNativeFritzBridge) {
     try {
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
       if (bridge?.browseFritzNasDirectories) {
@@ -2062,7 +2277,7 @@ export async function browseNasDirectoryTree(request: {
             port: request.port ? Number(request.port) : request.useTls ? 443 : 80,
             path: currentPath,
             username: request.username ?? '',
-            password,
+            password: effectiveFritzPass,
             useTls: Boolean(request.useTls),
           })
         );
@@ -2140,6 +2355,7 @@ export async function provisionNasBackend(request: {
   username?: string;
   password?: string;
   secret?: string;
+  fritzPassword?: string;
   useTls?: boolean;
   ownerUsername?: string;
   serverBaseUrl?: string;
@@ -2147,6 +2363,11 @@ export async function provisionNasBackend(request: {
 }): Promise<NasProvisionBackendResult> {
   const host = request.host.trim() || (request.protocol === 'fritz_upnp' ? 'fritz.box' : '192.168.178.1');
   const password = request.secret ?? request.password ?? '';
+  const effectiveFritzPass = request.fritzPassword?.trim() ? request.fritzPassword : password;
+  const shouldUseNativeFritzBridge =
+    request.protocol === 'fritz_upnp' ||
+    Boolean(request.fritzPassword?.trim()) ||
+    host.toLowerCase().includes('fritz');
   let chosenPath = normalizeClientNasPath(request.targetPath || (request.protocol === 'fritz_upnp' ? '/FRITZ/EntenCenter-Backend' : '/EntenCenter-Backend'));
   const cleanFolder = (request.customFolderName ?? '').trim().replace(/[\\/]+/g, '');
   if (cleanFolder && !chosenPath.toLowerCase().endsWith(cleanFolder.toLowerCase())) {
@@ -2166,7 +2387,7 @@ export async function provisionNasBackend(request: {
     `${chosenPath}/wal`,
   ]);
 
-  if (isNativeAndroidShell() && request.protocol === 'fritz_upnp') {
+  if (isNativeAndroidShell() && shouldUseNativeFritzBridge) {
     try {
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
       if (bridge?.provisionFritzNasBackend) {
@@ -2177,7 +2398,7 @@ export async function provisionNasBackend(request: {
             host,
             port: request.port ? Number(request.port) : request.useTls ? 443 : 80,
             username: request.username ?? '',
-            password,
+            password: effectiveFritzPass,
             useTls: Boolean(request.useTls),
           })
         );

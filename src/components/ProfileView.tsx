@@ -76,7 +76,16 @@ import {
   ThemePresetId,
   UserPreferences,
 } from '../types/marcente';
-import { discoverLocalNasDevices } from '../lib/nasClient';
+import {
+  discoverLocalNasDevices,
+  fritzBoxDirectLoginWithSession,
+  isNativeAndroidShell,
+} from '../lib/nasClient';
+import {
+  isLocalFallbackToken,
+  readLocalOnboardingBuffer,
+  writeLocalOnboardingBuffer,
+} from '../lib/localBufferStore';
 import { SmartHomeSection } from './SmartHomeSection';
 import {
   buildProfileBackupPayload,
@@ -457,6 +466,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   ]);
   const [nasConnSecret, setNasConnSecret] = useState('');
   const [showNasConnSecret, setShowNasConnSecret] = useState(false);
+  const [nasFritzExtraSecret, setNasFritzExtraSecret] = useState('');
+  const [showNasFritzExtraSecret, setShowNasFritzExtraSecret] = useState(false);
+  const [showExtraFritzField, setShowExtraFritzField] = useState(false);
   const [nasConnLoading, setNasConnLoading] = useState(false);
   const [nasConnSaving, setNasConnSaving] = useState(false);
   const [nasConnTesting, setNasConnTesting] = useState(false);
@@ -543,6 +555,38 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const loadNasConnection = useCallback(async () => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const bufConn = readLocalOnboardingBuffer()?.nasConnection;
+      if (bufConn) {
+        setNasConn({
+          protocol: bufConn.protocol,
+          host: bufConn.host,
+          port: bufConn.port,
+          shareOrPath: bufConn.shareOrPath,
+          username: bufConn.username,
+          hasSecret: Boolean(bufConn.secret),
+          domainOrWorkgroup: bufConn.domainOrWorkgroup,
+          nfsVersion: bufConn.nfsVersion,
+          nfsAuthMode: bufConn.nfsAuthMode,
+          sftpAuthMode: bufConn.sftpAuthMode,
+          ftpsTlsMode: bufConn.ftpsTlsMode,
+          apiVendor: bufConn.apiVendor,
+          useTls: bufConn.useTls,
+          backendPath: bufConn.backendPath,
+          backendProvisioned: bufConn.backendProvisioned,
+          storageBridgeMode: bufConn.storageBridgeMode,
+          hasFritzSecret: Boolean(bufConn.fritzPassword),
+          fritzSidVerifiedAt: bufConn.fritzSidVerifiedAt ?? null,
+          updatedAt: null,
+        });
+        if (bufConn.secret) setNasConnSecret(bufConn.secret);
+        if (bufConn.fritzPassword) {
+          setNasFritzExtraSecret(bufConn.fritzPassword);
+          setShowExtraFritzField(true);
+        }
+      }
+      return;
+    }
     setNasConnLoading(true);
     try {
       const res = await fetch('/api/nas/connection', {
@@ -720,6 +764,50 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       return;
     }
 
+    if (isLocalFallbackToken(token)) {
+      const currentBuf = readLocalOnboardingBuffer();
+      if (currentBuf) {
+        const nextSecret = clearSecret ? '' : nasConnSecret;
+        const nextFritzExtra = clearSecret ? '' : nasFritzExtraSecret;
+        writeLocalOnboardingBuffer({
+          ...currentBuf,
+          nasConnection: {
+            protocol: nasConn.protocol,
+            host: effectiveHost,
+            port: nasConn.port.trim() || (isFritzUpnp ? (nasConn.useTls ? '443' : '80') : '445'),
+            shareOrPath: nasConn.shareOrPath.trim() || (isFritzUpnp ? '/FRITZ' : '/Medien'),
+            username: nasConn.username.trim(),
+            secret: nextSecret,
+            fritzPassword: nextFritzExtra || undefined,
+            domainOrWorkgroup: nasConn.domainOrWorkgroup,
+            nfsVersion: nasConn.nfsVersion,
+            nfsAuthMode: nasConn.nfsAuthMode,
+            sftpAuthMode: nasConn.sftpAuthMode,
+            ftpsTlsMode: nasConn.ftpsTlsMode,
+            apiVendor: nasConn.apiVendor,
+            useTls: Boolean(nasConn.useTls),
+            backendPath: nasConn.backendPath || '/FRITZ/EntenCenter-Backend',
+            backendProvisioned: nasConn.backendProvisioned ?? true,
+            storageBridgeMode: true,
+          },
+          updatedAt: new Date().toISOString(),
+        });
+        setNasConn((prev) => ({
+          ...prev,
+          host: effectiveHost,
+          hasSecret: Boolean(nextSecret),
+          hasFritzSecret: Boolean(nextFritzExtra),
+          updatedAt: new Date().toISOString(),
+        }));
+        setNasConnNotice(
+          clearSecret
+            ? 'Gespeicherte NAS-/FRITZ!Box-Passwörter wurden aus dem Puffer entfernt.'
+            : 'NAS- & FRITZ!Box-Zugangsdaten wurden lokal in der Storage-Bridge gespeichert.'
+        );
+        return;
+      }
+    }
+
     setNasConnSaving(true);
     try {
       const res = await fetch('/api/nas/connection', {
@@ -733,16 +821,22 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           host: effectiveHost,
           port: nasConn.port.trim() || (isFritzUpnp ? '49000' : ''),
           shareOrPath: nasConn.shareOrPath.trim() || (isFritzUpnp ? '/MediaServer' : '/'),
-          username: isFritzUpnp ? '' : nasConn.username.trim(),
-          secret: isFritzUpnp || clearSecret ? undefined : nasConnSecret,
-          clearSecret: isFritzUpnp ? true : clearSecret,
+          username: nasConn.username.trim(),
+          secret: clearSecret ? undefined : nasConnSecret,
+          clearSecret,
+          fritzPassword:
+            clearSecret
+              ? undefined
+              : !isFritzUpnp && nasFritzExtraSecret
+                ? nasFritzExtraSecret
+                : undefined,
           domainOrWorkgroup: nasConn.domainOrWorkgroup,
           nfsVersion: nasConn.nfsVersion,
           nfsAuthMode: nasConn.nfsAuthMode,
           sftpAuthMode: nasConn.sftpAuthMode,
           ftpsTlsMode: nasConn.ftpsTlsMode,
           apiVendor: nasConn.apiVendor,
-          useTls: isFritzUpnp ? false : nasConn.useTls,
+          useTls: Boolean(nasConn.useTls),
         }),
       });
       const data = (await res.json()) as {
@@ -759,10 +853,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       }
       setNasConn(data.connection);
       setNasConnSecret('');
+      setNasFritzExtraSecret('');
       setNasConnNotice(
         clearSecret
           ? 'Gespeichertes NAS-Passwort/Token wurde entfernt.'
-          : 'NAS-Anmeldedaten wurden verschlüsselt im NAS-Vault gespeichert.'
+          : 'NAS- & FRITZ!Box-Anmeldedaten wurden verschlüsselt im NAS-Vault gespeichert.'
       );
     } catch {
       setNasConnError('Verbindung zum NAS-Server fehlgeschlagen.');
@@ -775,7 +870,44 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setNasConnError(null);
     setNasConnNotice(null);
     setNasConnTesting(true);
+    const isFritzUpnp = nasConn.protocol === 'fritz_upnp';
+    const effectiveHost = nasConn.host.trim() || (isFritzUpnp ? 'fritz.box' : '');
     try {
+      // Im lokalen Storage-Bridge-Modus (Android APK ohne :3000) direkt gegen die FRITZ!Box testen
+      if (
+        isLocalFallbackToken(token) ||
+        (isNativeAndroidShell() && (isFritzUpnp || Boolean(nasFritzExtraSecret.trim())))
+      ) {
+        const directRes = await fritzBoxDirectLoginWithSession({
+          host: effectiveHost,
+          port: nasConn.port.trim() || (nasConn.useTls ? '443' : '80'),
+          useTls: Boolean(nasConn.useTls),
+          username: nasConn.username.trim(),
+          password: isFritzUpnp ? nasConnSecret : nasFritzExtraSecret || nasConnSecret,
+          allowLocalSelfSignedTls: true,
+          forceRefresh: true,
+          verifyBrowseTree: true,
+        });
+        if (directRes.ok) {
+          const folderCount = directRes.browseTree?.entries?.length ?? 0;
+          setNasConnNotice(
+            `FRITZ!Box Challenge-Response Login OK (SID ${directRes.sidPreview || 'aktiv'} · ${
+              directRes.httpsFallbackToHttp
+                ? 'HTTP-Fallback :80'
+                : `${(directRes.effectiveScheme || 'http').toUpperCase()}:${directRes.effectivePort || 80}`
+            }${folderCount > 0 ? ` · ${folderCount} NAS-Ordner erreichbar` : ''}).`
+          );
+          if (isLocalFallbackToken(token)) return;
+        } else if (isLocalFallbackToken(token)) {
+          setNasConnError(
+            directRes.requiresAuth && !(isFritzUpnp ? nasConnSecret : nasFritzExtraSecret || nasConnSecret)
+              ? 'Bitte gib das Feld „Passwort für die FRITZ!Box“ ein, bevor auf FRITZ!NAS zugegriffen wird.'
+              : directRes.error || 'FRITZ!Box-Verbindungsprüfung fehlgeschlagen.'
+          );
+          return;
+        }
+      }
+
       const res = await fetch('/api/nas/connection/test', {
         method: 'POST',
         headers: {
@@ -784,14 +916,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         },
         body: JSON.stringify({
           protocol: nasConn.protocol,
-          host:
-            nasConn.host.trim() || (nasConn.protocol === 'fritz_upnp' ? 'fritz.box' : ''),
-          port: nasConn.port.trim() || (nasConn.protocol === 'fritz_upnp' ? '49000' : ''),
-          username: nasConn.protocol === 'fritz_upnp' ? '' : nasConn.username.trim(),
-          secret: nasConn.protocol === 'fritz_upnp' ? '' : nasConnSecret,
+          host: effectiveHost,
+          port: nasConn.port.trim() || (isFritzUpnp ? '49000' : ''),
+          username: nasConn.username.trim(),
+          secret: nasConnSecret,
+          fritzPassword: !isFritzUpnp && nasFritzExtraSecret ? nasFritzExtraSecret : undefined,
           nfsAuthMode: nasConn.nfsAuthMode,
           ftpsTlsMode: nasConn.ftpsTlsMode,
-          useTls: nasConn.protocol === 'fritz_upnp' ? false : nasConn.useTls,
+          useTls: Boolean(nasConn.useTls),
         }),
       });
       const data = (await res.json()) as {
@@ -4399,16 +4531,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     )}
 
                     {nasConn.protocol === 'fritz_upnp' ? (
-                      <div className="sm:col-span-2 rounded-xl bg-emerald-500/10 border border-emerald-500/35 p-4 space-y-2.5">
+                      <div className="sm:col-span-2 rounded-xl bg-emerald-500/10 border border-emerald-500/35 p-4 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
                             <span className="text-xs sm:text-sm font-semibold text-white">
-                              FRITZ!Box UPnP / DLNA · Ohne extra Anmeldung im Heimnetz
+                              FRITZ!Box / FRITZ!NAS (UPnP / Challenge-Response)
                             </span>
                           </div>
                           <div className="flex items-center gap-1.5">
-                            {['fritz.box', '192.168.178.1'].map((presetHost) => (
+                            {['fritz.box', 'fritz.nas', '192.168.178.1'].map((presetHost) => (
                               <button
                                 key={presetHost}
                                 type="button"
@@ -4425,10 +4557,91 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           </div>
                         </div>
                         <p className="text-xs text-slate-300 leading-relaxed">
-                          Für den FRITZ!Box UPnP/DLNA-Mediaserver sind im Heimnetz keine zusätzlichen
-                          Benutzerdaten oder Passwörter erforderlich. Lese- &amp; Schreibrechte auf dem
-                          NAS sowie dein automatischer Profilordner sind direkt aktiv.
+                          Wenn deine FRITZ!Box vor dem FRITZ!NAS-Zugriff eine Anmeldung verlangt,
+                          trage hier deinen FRITZ!Box-Benutzernamen (optional) und das{' '}
+                          <strong className="text-white">Passwort für die FRITZ!Box</strong> ein. Bei
+                          HTTPS-Zertifikatsfehlern im Heimnetz weicht die App automatisch auf lokales
+                          HTTP (:80) aus.
                         </p>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor="nas-fritz-user"
+                              className="text-xs font-medium text-slate-300 flex items-center gap-1.5"
+                            >
+                              <User className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>FRITZ!Box Benutzername (optional)</span>
+                            </label>
+                            <input
+                              id="nas-fritz-user"
+                              type="text"
+                              value={nasConn.username}
+                              onChange={(e) => setNasConn({ ...nasConn, username: e.target.value })}
+                              placeholder="z. B. fritz1234 oder leer lassen"
+                              autoComplete="off"
+                              className="w-full px-3.5 py-2.5 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-emerald-400"
+                            />
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <label
+                              htmlFor="nas-fritz-secret"
+                              className="text-xs font-medium text-slate-300 flex items-center justify-between gap-2"
+                            >
+                              <span className="flex items-center gap-1.5">
+                                <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                                <span>Passwort für die FRITZ!Box</span>
+                              </span>
+                              {nasConn.hasSecret && (
+                                <span className="text-[11px] text-emerald-400">
+                                  Gespeichert
+                                </span>
+                              )}
+                            </label>
+                            <div className="relative">
+                              <input
+                                id="nas-fritz-secret"
+                                type={showNasConnSecret ? 'text' : 'password'}
+                                value={nasConnSecret}
+                                onChange={(e) => setNasConnSecret(e.target.value)}
+                                placeholder={
+                                  nasConn.hasSecret
+                                    ? '•••••••••••• (leer lassen, um bestehendes zu behalten)'
+                                    : 'Passwort für die FRITZ!Box eingeben'
+                                }
+                                autoComplete="new-password"
+                                className="w-full px-3.5 py-2.5 pr-10 rounded-lg bg-[#121722] border border-slate-800 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:border-emerald-400"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowNasConnSecret((s) => !s)}
+                                aria-label={
+                                  showNasConnSecret ? 'Passwort verbergen' : 'Passwort anzeigen'
+                                }
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                              >
+                                {showNasConnSecret ? (
+                                  <EyeOff className="w-4 h-4" />
+                                ) : (
+                                  <Eye className="w-4 h-4" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
+                        <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer w-fit">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(nasConn.useTls)}
+                            onChange={(e) => setNasConn({ ...nasConn, useTls: e.target.checked })}
+                            className="accent-emerald-400 rounded"
+                          />
+                          <span>
+                            HTTPS bevorzugen (mit automatischem HTTP-Fallback :80 bei Zertifikatsfehlern im LAN)
+                          </span>
+                        </label>
                       </div>
                     ) : (
                       <>
@@ -4514,6 +4727,60 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                             </button>
                           </div>
                         </div>
+
+                        {(nasConn.host.toLowerCase().includes('fritz') ||
+                          nasConn.host.startsWith('192.168.178.') ||
+                          nasConn.hasFritzSecret ||
+                          Boolean(nasFritzExtraSecret) ||
+                          showExtraFritzField) ? (
+                          <div className="sm:col-span-2 rounded-xl bg-sky-500/10 border border-sky-500/35 p-3.5 space-y-1.5">
+                            <label
+                              htmlFor="nas-conn-fritz-extra-secret"
+                              className="text-xs font-semibold text-sky-200 flex items-center justify-between gap-2"
+                            >
+                              <span className="flex items-center gap-1.5">
+                                <KeyRound className="w-3.5 h-3.5 text-sky-400" />
+                                <span>Passwort für die FRITZ!Box (falls zusätzlich benötigt)</span>
+                              </span>
+                              {nasConn.hasFritzSecret && (
+                                <span className="text-[11px] text-sky-300">Gespeichert</span>
+                              )}
+                            </label>
+                            <div className="relative">
+                              <input
+                                id="nas-conn-fritz-extra-secret"
+                                type={showNasFritzExtraSecret ? 'text' : 'password'}
+                                value={nasFritzExtraSecret}
+                                onChange={(e) => setNasFritzExtraSecret(e.target.value)}
+                                placeholder="Separates Passwort für die FRITZ!Box (falls vom Router verlangt)"
+                                autoComplete="new-password"
+                                className="w-full px-3.5 py-2.5 pr-10 rounded-lg bg-[#121722] border border-sky-500/40 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowNasFritzExtraSecret((s) => !s)}
+                                aria-label="Passwort für die FRITZ!Box anzeigen"
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                              >
+                                {showNasFritzExtraSecret ? (
+                                  <EyeOff className="w-4 h-4" />
+                                ) : (
+                                  <Eye className="w-4 h-4" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="sm:col-span-2 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => setShowExtraFritzField(true)}
+                              className="text-xs text-sky-300 hover:text-sky-200 underline underline-offset-2"
+                            >
+                              + Passwort für die FRITZ!Box zusätzlich eingeben
+                            </button>
+                          </div>
+                        )}
                       </>
                     )}
                   </div>
