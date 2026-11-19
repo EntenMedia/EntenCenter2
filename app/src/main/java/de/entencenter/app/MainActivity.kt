@@ -687,6 +687,9 @@ class MainActivity : AppCompatActivity() {
             val pool = Executors.newFixedThreadPool(8)
             var matchedBaseUrl: String? = null
             var port3000Reachable = false
+            var port80Open = false
+            var port443Open = false
+            var port445Open = false
             val openNasServices = JSONArray()
 
             try {
@@ -726,6 +729,9 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 port3000Reachable = portOpenMap[3000] == true
+                port80Open = portOpenMap[80] == true
+                port443Open = portOpenMap[443] == true
+                port445Open = portOpenMap[445] == true
 
                 for (spec in nasSpecs) {
                     if (portOpenMap[spec.port] == true) {
@@ -775,7 +781,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             var fritzProbeInfo: JSONObject? = null
-            val portOpenMapForFritz = (nasSpecs.any { it.port == 445 } && openNasServices.length() > 0)
+            val portOpenMapForFritz = port445Open || port80Open || port443Open
             if (matchedBaseUrl == null && (port3000Reachable || openNasServices.length() > 0 || host.contains("fritz", true) || portOpenMapForFritz || port == 80 || port == 443 || isPortOpen(resolvedIp, 80, 350) || isPortOpen(resolvedIp, 443, 350))) {
                 fritzProbeInfo = FritzBoxSessionHelper.probeLoginSid(
                     host = resolvedIp,
@@ -1364,6 +1370,7 @@ class MainActivity : AppCompatActivity() {
             portMatrix.put(e)
             orderedEntries.add(e)
         }
+        val entenCenterEntry = orderedEntries.firstOrNull { it.optBoolean("isEntenCenter", false) }
 
         // TCP-SYN-Fallback, wenn ICMP blockiert ist
         if (!pingObj.optBoolean("reachable", false)) {
