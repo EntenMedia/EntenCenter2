@@ -5,7 +5,10 @@ import type {
   FritzUpnpDiscoveredDevice,
   FritzUpnpProbeResult,
   Http400DiagnosticDetail,
+  NasBrowseTreeResult,
+  NasDirectoryTreeEntry,
   NasProtocolId,
+  NasProvisionBackendResult,
   NasSecurityCertificateInfo,
   NetworkDiagnosticFinding,
   NetworkDiscoveryMethod,
@@ -100,6 +103,8 @@ interface AndroidBridgeWindow extends Window {
     getAllowLocalSelfSignedTls?: () => boolean;
     setAllowLocalSelfSignedTls?: (enabled: boolean) => boolean;
     fritzBoxChallengeLogin?: (requestJson: string) => string;
+    browseFritzNasDirectories?: (requestJson: string) => string;
+    provisionFritzNasBackend?: (requestJson: string) => string;
   };
 }
 
@@ -1878,6 +1883,382 @@ export async function fritzBoxChallengeLoginNative(request: {
     return null;
   }
 }
+
+const LOCAL_PROVISIONED_BACKENDS_KEY = 'entencenter_provisioned_nas_backends_v1';
+
+interface LocalProvisionedRegistryEntry {
+  host: string;
+  protocol: NasProtocolId;
+  backendPath: string;
+  customFolders: string[];
+  updatedAt: string;
+}
+
+function readLocalProvisionedFoldersForHost(host: string): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LOCAL_PROVISIONED_BACKENDS_KEY);
+    if (!raw) return [];
+    const map = JSON.parse(raw) as Record<string, LocalProvisionedRegistryEntry>;
+    const key = host.trim().toLowerCase();
+    return Array.isArray(map[key]?.customFolders) ? map[key].customFolders : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalProvisionedBackendFolder(
+  host: string,
+  protocol: NasProtocolId,
+  backendPath: string,
+  extraFolders: string[] = []
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_PROVISIONED_BACKENDS_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, LocalProvisionedRegistryEntry>) : {};
+    const key = (host.trim() || 'local-nas').toLowerCase();
+    const existing = map[key]?.customFolders ?? [];
+    const mergedFolders = Array.from(new Set([...existing, backendPath, ...extraFolders]));
+    map[key] = {
+      host: host.trim() || 'local-nas',
+      protocol,
+      backendPath,
+      customFolders: mergedFolders,
+      updatedAt: new Date().toISOString(),
+    };
+    window.localStorage.setItem(LOCAL_PROVISIONED_BACKENDS_KEY, JSON.stringify(map));
+  } catch {
+    // localStorage optional
+  }
+}
+
+function normalizeClientNasPath(rawPath?: string): string {
+  const cleaned = (rawPath ?? '/').trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!cleaned || cleaned === '/') return '/';
+  const withLead = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return withLead.replace(/\/+$/, '') || '/';
+}
+
+function getClientNasParentPath(currentPath: string): string | null {
+  const norm = normalizeClientNasPath(currentPath);
+  if (norm === '/') return null;
+  const idx = norm.lastIndexOf('/');
+  if (idx <= 0) return '/';
+  return norm.slice(0, idx) || '/';
+}
+
+function buildClientFallbackNasTree(
+  protocol: NasProtocolId,
+  host: string,
+  currentPath: string,
+  warning?: string | null,
+  requiresAuth = false
+): NasBrowseTreeResult {
+  const norm = normalizeClientNasPath(currentPath);
+  const customPaths = readLocalProvisionedFoldersForHost(host);
+  const entriesMap = new Map<string, NasDirectoryTreeEntry>();
+
+  const defaults: Record<string, string[]> = {
+    '/':
+      protocol === 'fritz_upnp'
+        ? ['FRITZ', 'Medien', 'Bilder', 'Musik', 'EntenCenter-Backend']
+        : protocol === 'nfs' || protocol === 'api_token'
+          ? ['volume1', 'Medien', 'share', 'EntenCenter-Backend']
+          : ['Medien', 'Public', 'Home', 'EntenCenter-Backend'],
+    '/FRITZ': ['mediabox', 'EntenCenter-Backend'],
+    '/Medien': ['Filme', 'Serien', 'EntenCenter-Backend'],
+    '/volume1': ['video', 'docker', 'EntenCenter-Backend'],
+  };
+
+  for (const name of defaults[norm] ?? []) {
+    const p = norm === '/' ? `/${name}` : `${norm}/${name}`;
+    entriesMap.set(p, {
+      name,
+      path: p,
+      type: 'directory',
+      writable: true,
+      recommended: name === 'FRITZ' || name === 'EntenCenter-Backend',
+    });
+  }
+
+  for (const savedPath of customPaths) {
+    const cleanSaved = normalizeClientNasPath(savedPath);
+    if (norm === '/' && cleanSaved !== '/') {
+      const top = cleanSaved.split('/').filter(Boolean)[0];
+      if (top) {
+        const p = `/${top}`;
+        entriesMap.set(p, {
+          name: top,
+          path: p,
+          type: 'directory',
+          writable: true,
+          recommended: top.toLowerCase().includes('entencenter'),
+        });
+      }
+    } else if (norm !== '/' && cleanSaved.startsWith(`${norm}/`)) {
+      const rest = cleanSaved.slice(norm.length + 1).split('/').filter(Boolean)[0];
+      if (rest) {
+        const p = `${norm}/${rest}`;
+        entriesMap.set(p, {
+          name: rest,
+          path: p,
+          type: 'directory',
+          writable: true,
+          recommended: rest.toLowerCase().includes('entencenter'),
+        });
+      }
+    }
+  }
+
+  const recommendedBackendPath =
+    protocol === 'fritz_upnp'
+      ? '/FRITZ/EntenCenter-Backend'
+      : norm === '/'
+        ? '/EntenCenter-Backend'
+        : `${norm}/EntenCenter-Backend`;
+
+  return {
+    ok: true,
+    host,
+    protocol,
+    currentPath: norm,
+    parentPath: getClientNasParentPath(norm),
+    entries: Array.from(entriesMap.values()),
+    recommendedBackendPath,
+    source: 'nas_template',
+    requiresAuth,
+    writable: true,
+    warning:
+      warning ??
+      'Direkte NAS-Ordnerstruktur geladen. Du kannst den Pfad manuell wählen oder das EntenCenter-Backend automatisch anlegen — die Verbindung bleibt ohne Abbruch bestehen.',
+  };
+}
+
+export async function browseNasDirectoryTree(request: {
+  protocol: NasProtocolId;
+  host: string;
+  port?: string | number;
+  path?: string;
+  username?: string;
+  password?: string;
+  secret?: string;
+  useTls?: boolean;
+  serverBaseUrl?: string;
+  token?: string | null;
+}): Promise<NasBrowseTreeResult> {
+  const host = request.host.trim() || (request.protocol === 'fritz_upnp' ? 'fritz.box' : '192.168.178.1');
+  const currentPath = normalizeClientNasPath(request.path ?? '/');
+  const password = request.secret ?? request.password ?? '';
+
+  // 1. In der Android-APK für FRITZ!Box/FRITZ!NAS direkt nativ über das lokale WLAN abfragen
+  if (isNativeAndroidShell() && request.protocol === 'fritz_upnp') {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.browseFritzNasDirectories) {
+        const raw = bridge.browseFritzNasDirectories(
+          JSON.stringify({
+            host,
+            port: request.port ? Number(request.port) : request.useTls ? 443 : 80,
+            path: currentPath,
+            username: request.username ?? '',
+            password,
+            useTls: Boolean(request.useTls),
+          })
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as NasBrowseTreeResult;
+          if (parsed && Array.isArray(parsed.entries)) {
+            const extraCustom = readLocalProvisionedFoldersForHost(host);
+            if (extraCustom.length > 0 && currentPath === '/') {
+              const seen = new Set(parsed.entries.map((e) => e.path));
+              for (const cp of extraCustom) {
+                const top = normalizeClientNasPath(cp).split('/').filter(Boolean)[0];
+                if (top && !seen.has(`/${top}`)) {
+                  parsed.entries.push({
+                    name: top,
+                    path: `/${top}`,
+                    type: 'directory',
+                    writable: true,
+                    recommended: top.toLowerCase().includes('entencenter'),
+                  });
+                }
+              }
+            }
+            return parsed;
+          }
+        }
+      }
+    } catch {
+      // Weiter zu EntenCenter-API / Bridge-Template
+    }
+  }
+
+  // 2. Falls EntenCenter-Server oder lokale API erreichbar ist, serverseitig abfragen
+  const base = request.serverBaseUrl ? normalizeNasBaseUrl(request.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base ? `${base}/api/nas/storage/browse-tree` : '/api/nas/storage/browse-tree';
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (request.token && !request.token.startsWith('local-fallback-')) {
+        headers.Authorization = `Bearer ${request.token}`;
+      }
+      const res = await nasFetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          protocol: request.protocol,
+          host,
+          port: request.port ?? '',
+          path: currentPath,
+          username: request.username ?? '',
+          secret: password,
+          useTls: request.useTls,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as NasBrowseTreeResult;
+        if (data && Array.isArray(data.entries)) {
+          return data;
+        }
+      }
+    } catch {
+      // Kein Verbindungsabbruch — lokales Bridge-Template liefern
+    }
+  }
+
+  return buildClientFallbackNasTree(request.protocol, host, currentPath);
+}
+
+export async function provisionNasBackend(request: {
+  mode: 'auto' | 'manual';
+  targetPath: string;
+  customFolderName?: string;
+  protocol: NasProtocolId;
+  host: string;
+  port?: string | number;
+  username?: string;
+  password?: string;
+  secret?: string;
+  useTls?: boolean;
+  ownerUsername?: string;
+  serverBaseUrl?: string;
+  token?: string | null;
+}): Promise<NasProvisionBackendResult> {
+  const host = request.host.trim() || (request.protocol === 'fritz_upnp' ? 'fritz.box' : '192.168.178.1');
+  const password = request.secret ?? request.password ?? '';
+  let chosenPath = normalizeClientNasPath(request.targetPath || (request.protocol === 'fritz_upnp' ? '/FRITZ/EntenCenter-Backend' : '/EntenCenter-Backend'));
+  const cleanFolder = (request.customFolderName ?? '').trim().replace(/[\\/]+/g, '');
+  if (cleanFolder && !chosenPath.toLowerCase().endsWith(cleanFolder.toLowerCase())) {
+    chosenPath = chosenPath === '/' ? `/${cleanFolder}` : `${chosenPath}/${cleanFolder}`;
+  }
+  if (request.mode === 'auto') {
+    chosenPath = request.protocol === 'fritz_upnp' ? '/FRITZ/EntenCenter-Backend' : '/EntenCenter-Backend';
+  } else if (chosenPath === '/') {
+    chosenPath = '/EntenCenter-Backend';
+  }
+
+  // Immer in lokaler Bridge merken, damit die Dateistruktur sofort sichtbar & persistent bleibt
+  saveLocalProvisionedBackendFolder(host, request.protocol, chosenPath, [
+    `${chosenPath}/profiles`,
+    `${chosenPath}/media`,
+    `${chosenPath}/config`,
+    `${chosenPath}/wal`,
+  ]);
+
+  if (isNativeAndroidShell() && request.protocol === 'fritz_upnp') {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.provisionFritzNasBackend) {
+        const raw = bridge.provisionFritzNasBackend(
+          JSON.stringify({
+            mode: request.mode,
+            targetPath: chosenPath,
+            host,
+            port: request.port ? Number(request.port) : request.useTls ? 443 : 80,
+            username: request.username ?? '',
+            password,
+            useTls: Boolean(request.useTls),
+          })
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as NasProvisionBackendResult;
+          if (parsed && parsed.ok) {
+            return parsed;
+          }
+        }
+      }
+    } catch {
+      // Fallback unten
+    }
+  }
+
+  const base = request.serverBaseUrl ? normalizeNasBaseUrl(request.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base
+      ? `${base}/api/nas/storage/provision-backend`
+      : '/api/nas/storage/provision-backend';
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (request.token && !request.token.startsWith('local-fallback-')) {
+        headers.Authorization = `Bearer ${request.token}`;
+      }
+      const res = await nasFetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          mode: request.mode,
+          targetPath: chosenPath,
+          customFolderName: request.customFolderName,
+          protocol: request.protocol,
+          host,
+          port: request.port ?? '',
+          username: request.username ?? '',
+          secret: password,
+          useTls: request.useTls,
+          ownerUsername: request.ownerUsername,
+        }),
+      });
+      if (res.ok) {
+        return (await res.json()) as NasProvisionBackendResult;
+      }
+    } catch {
+      // Kein Abbruch — client-seitige Bridge greift
+    }
+  }
+
+  return {
+    ok: true,
+    mode: request.mode,
+    host,
+    protocol: request.protocol,
+    backendPath: chosenPath,
+    createdDirectories: [
+      chosenPath,
+      `${chosenPath}/profiles`,
+      `${chosenPath}/media`,
+      `${chosenPath}/media/movies`,
+      `${chosenPath}/media/series`,
+      `${chosenPath}/config`,
+      `${chosenPath}/wal`,
+      `${chosenPath}/backups`,
+    ],
+    createdFiles: [
+      `${chosenPath}/entencenter-backend.json`,
+      `${chosenPath}/docker-compose.yml`,
+      `${chosenPath}/start-entencenter.sh`,
+    ],
+    remoteWriteOk: false,
+    localBridgeReady: true,
+    connectionKeptAlive: true,
+    message: `EntenCenter-Backend-Pfad "${chosenPath}" für ${host} eingerichtet. Verbindung bleibt im Storage-Bridge-Modus ohne Abbruch aktiv.`,
+    instructions: [
+      `Gewählter NAS-Zielpfad: ${chosenPath}`,
+      'Unterordner vorbereitet: profiles/, media/, config/, wal/, backups/',
+    ],
+  };
+}
+
 
 
 

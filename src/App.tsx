@@ -46,6 +46,7 @@ import {
   AlertTriangle,
   ShieldAlert,
   Terminal,
+  FolderTree,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -110,9 +111,14 @@ import {
 import type {
   EncryptedCloudVaultEnvelope,
   LocalOnboardingBuffer,
+  NasProvisionBackendResult,
   NasRegistrationConnectionPayload,
   UserDataStorageConfig,
 } from './types/marcente';
+import {
+  NasBackendProvisionDialog,
+  type NasBackendProvisionTarget,
+} from './components/NasBackendProvisionDialog';
 
 const SeriesCalendarView = lazy(() =>
   import('./components/SeriesCalendarView').then((m) => ({ default: m.SeriesCalendarView }))
@@ -370,6 +376,10 @@ export default function App() {
   const [fallbackFritzPass, setFallbackFritzPass] = useState('');
   const [fallbackFritzBusy, setFallbackFritzBusy] = useState(false);
   const [fallbackFritzResult, setFallbackFritzResult] = useState<string | null>(null);
+  const [provisionDialogOpen, setProvisionDialogOpen] = useState(false);
+  const [provisionDialogTarget, setProvisionDialogTarget] =
+    useState<NasBackendProvisionTarget | null>(null);
+  const autoOpenedAppProvisionRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (token) return;
@@ -1278,6 +1288,44 @@ export default function App() {
         }
         if (res.diagnosis) {
           setFallbackDiagnosis(res.diagnosis);
+          const diagHost = res.diagnosis.resolvedIp || res.diagnosis.host;
+          if (!silent && (res.diagnosis.detectedPureNas || res.diagnosis.detectedFritzBox)) {
+            setFallbackSyncError(null);
+            setFallbackSyncNotice(
+              `Speicher-NAS unter ${diagHost} aktiv (kein :3000 EntenCenter-Backend gefunden). Die Verbindung bleibt erhalten — wähle oder erstelle jetzt den Backend-Pfad in der NAS-Dateistruktur.`
+            );
+            if (diagHost && !autoOpenedAppProvisionRef.current.has(diagHost)) {
+              autoOpenedAppProvisionRef.current.add(diagHost);
+              const firstSvc = res.diagnosis.openNasServices?.[0];
+              setProvisionDialogTarget({
+                host: diagHost,
+                protocol:
+                  firstSvc?.protocol ||
+                  (res.diagnosis.detectedFritzBox ? 'fritz_upnp' : current.nasConnection?.protocol || 'smb'),
+                port: String(
+                  firstSvc?.port ||
+                    current.nasConnection?.port ||
+                    (res.diagnosis.fritzBoxInfo?.httpAvailable ? '80' : '443')
+                ),
+                useTls:
+                  firstSvc?.scheme === 'https' ||
+                  (!res.diagnosis.fritzBoxInfo?.httpAvailable && Boolean(current.nasConnection?.useTls)),
+                username: fallbackFritzUser.trim() || current.nasConnection?.username || '',
+                secret: fallbackFritzPass || current.nasConnection?.secret || '',
+                shareOrPath:
+                  current.nasConnection?.backendPath ||
+                  current.nasConnection?.shareOrPath ||
+                  (res.diagnosis.detectedFritzBox ? '/FRITZ' : '/'),
+                friendlyName:
+                  res.diagnosis.fritzBoxInfo?.friendlyName ||
+                  (res.diagnosis.detectedFritzBox ? `FRITZ!NAS (${diagHost})` : `NAS (${diagHost})`),
+                serverBaseUrl:
+                  fallbackServerInput.trim() || current.serverUrl || normalizeNasBaseUrl(diagHost) || '',
+              });
+              setProvisionDialogOpen(true);
+            }
+            return;
+          }
         }
         const refreshed = readLocalOnboardingBuffer();
         if (refreshed) {
@@ -1290,7 +1338,65 @@ export default function App() {
         setFallbackSyncBusy(false);
       }
     },
-    [fallbackBuffer, fallbackServerInput, fallbackSyncBusy]
+    [fallbackBuffer, fallbackFritzPass, fallbackFritzUser, fallbackServerInput, fallbackSyncBusy]
+  );
+
+  const openAppProvisionDialog = useCallback(
+    (overrides?: Partial<NasBackendProvisionTarget>) => {
+      const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+      const rawHost =
+        overrides?.host ||
+        fallbackDiagnosis?.resolvedIp ||
+        fallbackDiagnosis?.host ||
+        current?.nasConnection?.host ||
+        fallbackServerInput.trim() ||
+        current?.serverUrl ||
+        'fritz.box';
+      const cleanedHost = rawHost
+        .replace(/^https?:\/\//i, '')
+        .split('/')[0]
+        .split(':')[0] || 'fritz.box';
+      const firstSvc = fallbackDiagnosis?.openNasServices?.[0];
+      const detectedFritz = Boolean(
+        fallbackDiagnosis?.detectedFritzBox || fallbackDiagnosis?.fritzBoxInfo?.detected
+      );
+      setProvisionDialogTarget({
+        host: cleanedHost,
+        protocol:
+          overrides?.protocol ||
+          firstSvc?.protocol ||
+          current?.nasConnection?.protocol ||
+          (detectedFritz ? 'fritz_upnp' : 'smb'),
+        port: String(
+          overrides?.port ||
+            firstSvc?.port ||
+            current?.nasConnection?.port ||
+            (detectedFritz ? '80' : '445')
+        ),
+        useTls:
+          overrides?.useTls ??
+          (firstSvc ? firstSvc.scheme === 'https' : current?.nasConnection?.useTls ?? false),
+        username: overrides?.username ?? (fallbackFritzUser.trim() || current?.nasConnection?.username || ''),
+        secret: overrides?.secret ?? (fallbackFritzPass || current?.nasConnection?.secret || ''),
+        shareOrPath:
+          overrides?.shareOrPath ||
+          current?.nasConnection?.backendPath ||
+          current?.nasConnection?.shareOrPath ||
+          (detectedFritz ? '/FRITZ' : '/'),
+        friendlyName:
+          overrides?.friendlyName ||
+          fallbackDiagnosis?.fritzBoxInfo?.friendlyName ||
+          `NAS (${cleanedHost})`,
+        serverBaseUrl:
+          overrides?.serverBaseUrl ||
+          fallbackServerInput.trim() ||
+          current?.serverUrl ||
+          normalizeNasBaseUrl(cleanedHost) ||
+          '',
+      });
+      setProvisionDialogOpen(true);
+    },
+    [fallbackBuffer, fallbackDiagnosis, fallbackFritzPass, fallbackFritzUser, fallbackServerInput]
   );
 
   const handleAdoptFallbackPureNas = useCallback(
@@ -3114,30 +3220,48 @@ export default function App() {
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
                     <h2 className="font-display text-sm sm:text-base font-semibold text-white">
-                      Lokaler Fallback-Modus aktiv (On-Device-Puffer)
+                      {fallbackBuffer?.nasConnection?.storageBridgeMode ||
+                      fallbackBuffer?.nasConnection?.backendProvisioned
+                        ? 'NAS-Storage-Bridge aktiv (ohne :3000-Abbruch)'
+                        : 'Lokaler Fallback-Modus aktiv (On-Device-Puffer)'}
                     </h2>
+                    {fallbackBuffer?.nasConnection?.backendPath && (
+                      <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-mono text-emerald-300">
+                        Backend-Pfad: {fallbackBuffer.nasConnection.backendPath}
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-slate-300">
-                    Du arbeitest im lokalen Eingabemodus ohne aktive NAS-Verbindung. Teste hier
-                    deine NAS-Adresse — sobald das NAS erreichbar ist, werden dein Konto und deine
-                    gepufferten Daten übertragen und der lokale Puffer automatisch gelöscht.
+                    Du arbeitest ohne Verbindungsabbruch weiter. Wenn dein NAS kein EntenCenter-:3000-Backend
+                    mitbringt, kannst du direkt die NAS-Dateistruktur öffnen und dort automatisch oder manuell
+                    ein EntenCenter-Backend anlegen.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void clearLocalOnboardingBuffer().then(() => {
-                      setFallbackBuffer(null);
-                      handleManualLogout();
-                    });
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 shrink-0"
-                >
-                  Puffer verwerfen &amp; zurück
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openAppProvisionDialog()}
+                    className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[11px] font-semibold flex items-center gap-1.5 transition-colors"
+                  >
+                    <FolderTree className="w-3.5 h-3.5" />
+                    <span>NAS-Dateistruktur &amp; Backend anlegen</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void clearLocalOnboardingBuffer().then(() => {
+                        setFallbackBuffer(null);
+                        handleManualLogout();
+                      });
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 shrink-0"
+                  >
+                    Puffer verwerfen &amp; zurück
+                  </button>
+                </div>
               </div>
 
               <div className="flex flex-col sm:flex-row gap-2.5">
@@ -3295,22 +3419,28 @@ export default function App() {
                       </div>
                     </div>
                   )}
-                  {fallbackDiagnosis?.detectedPureNas &&
-                    fallbackDiagnosis.openNasServices &&
-                    fallbackDiagnosis.openNasServices.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 pt-1">
-                        {fallbackDiagnosis.openNasServices.map((svc) => (
-                          <button
-                            key={`adopt-fb-${svc.protocol}-${svc.port}`}
-                            type="button"
-                            onClick={() => handleAdoptFallbackPureNas(fallbackDiagnosis, svc)}
-                            className="px-2.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold transition-colors"
-                          >
-                            {svc.label} (:{svc.port}) im Puffer speichern
-                          </button>
-                        ))}
-                      </div>
-                    )}
+                  {(fallbackDiagnosis?.detectedPureNas || fallbackDiagnosis?.detectedFritzBox) && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => openAppProvisionDialog()}
+                        className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                      >
+                        <FolderTree className="w-3.5 h-3.5" />
+                        <span>NAS-Dateistruktur öffnen &amp; Backend anlegen</span>
+                      </button>
+                      {fallbackDiagnosis.openNasServices?.map((svc) => (
+                        <button
+                          key={`adopt-fb-${svc.protocol}-${svc.port}`}
+                          type="button"
+                          onClick={() => handleAdoptFallbackPureNas(fallbackDiagnosis, svc)}
+                          className="px-2.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold transition-colors"
+                        >
+                          {svc.label} (:{svc.port}) im Puffer speichern
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </section>
@@ -3670,6 +3800,53 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <NasBackendProvisionDialog
+        open={provisionDialogOpen}
+        target={provisionDialogTarget}
+        onClose={() => setProvisionDialogOpen(false)}
+        onProvisioned={(
+          result: NasProvisionBackendResult,
+          updatedCredentials: { username: string; secret: string; useTls: boolean }
+        ) => {
+          const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+          if (current) {
+            const effectiveHost = result.host || provisionDialogTarget?.host || current.nasConnection?.host || 'fritz.box';
+            const effectiveProtocol = result.protocol || provisionDialogTarget?.protocol || current.nasConnection?.protocol || 'fritz_upnp';
+            const updated: LocalOnboardingBuffer = {
+              ...current,
+              nasConnection: {
+                protocol: effectiveProtocol,
+                host: effectiveHost,
+                port:
+                  provisionDialogTarget?.port ||
+                  current.nasConnection?.port ||
+                  (effectiveProtocol === 'fritz_upnp'
+                    ? updatedCredentials.useTls
+                      ? '443'
+                      : '80'
+                    : '445'),
+                shareOrPath: result.backendPath,
+                username: updatedCredentials.username,
+                secret: updatedCredentials.secret,
+                useTls: updatedCredentials.useTls,
+                backendPath: result.backendPath,
+                backendProvisioned: true,
+                storageBridgeMode: true,
+              },
+              updatedAt: new Date().toISOString(),
+            };
+            writeLocalOnboardingBuffer(updated);
+            setFallbackBuffer(updated);
+          }
+          setFallbackSyncError(null);
+          setFallbackSyncNotice(
+            `EntenCenter-Backend unter "${result.backendPath}" eingerichtet (${
+              result.remoteWriteOk ? 'direkt auf dem NAS gespeichert' : 'Storage-Bridge aktiv'
+            }). Die NAS-Verbindung bleibt ohne Abbruch bestehen.`
+          );
+        }}
+      />
     </div>
   );
 }

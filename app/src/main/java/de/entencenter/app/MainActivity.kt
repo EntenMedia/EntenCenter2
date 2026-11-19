@@ -314,6 +314,24 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun browseFritzNasDirectories(requestJson: String?): String {
+            return FritzBoxSessionHelper.browseFritzNasDirectories(
+                requestJson = requestJson ?: "{}",
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            )
+        }
+
+        @JavascriptInterface
+        fun provisionFritzNasBackend(requestJson: String?): String {
+            return FritzBoxSessionHelper.provisionFritzNasBackend(
+                requestJson = requestJson ?: "{}",
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            )
+        }
+
+        @JavascriptInterface
         fun scanFritzUpnp(): String {
             return performQuickFritzTr064Probe().toString()
         }

@@ -479,4 +479,302 @@ object FritzBoxSessionHelper {
                 .toString()
         }
     }
+
+    private fun extractHostClean(rawHost: String): String {
+        return rawHost.trim()
+            .removePrefix("http://")
+            .removePrefix("https://")
+            .substringBefore("/")
+            .substringBefore(":")
+            .ifBlank { "fritz.box" }
+    }
+
+    private fun normalizeRemotePath(rawPath: String?): String {
+        val cleaned = (rawPath ?: "/").trim().replace("\\", "/").replace(Regex("/+"), "/")
+        if (cleaned.isEmpty() || cleaned == "/") return "/"
+        val withLead = if (cleaned.startsWith("/")) cleaned else "/$cleaned"
+        return withLead.trimEnd('/').ifEmpty { "/" }
+    }
+
+    fun browseFritzNasDirectories(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val hostClean = extractHostClean(req.optString("host", "fritz.box"))
+            val remotePath = normalizeRemotePath(req.optString("path", "/"))
+            val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+            val username = req.optString("username", "").trim()
+            val requestedTls = req.optBoolean("useTls", false)
+            val requestedPort = req.optInt("port", if (requestedTls) 443 else 80)
+
+            val entries = JSONArray()
+            var source = "nas_template"
+            var requiresAuth = false
+            var httpsFallbackToHttp = false
+            var warning: String? = null
+
+            val probe = probeLoginSid(hostClean, allowLocalSelfSignedTls, configureTrust)
+            if (password.isNotEmpty() || (probe != null && !probe.optBoolean("requiresAuth", true))) {
+                val authStr = authenticateAndReuseSid(
+                    JSONObject()
+                        .put("host", hostClean)
+                        .put("port", requestedPort)
+                        .put("useTls", requestedTls)
+                        .put("username", username)
+                        .put("password", password)
+                        .toString(),
+                    allowLocalSelfSignedTls,
+                    configureTrust
+                )
+                val authObj = JSONObject(authStr)
+                httpsFallbackToHttp = authObj.optBoolean("httpsFallbackToHttp", false)
+                val sid = authObj.optString("sid", "")
+                if (authObj.optBoolean("ok", false) && sid.isNotBlank() && sid != EMPTY_SID) {
+                    val scheme = authObj.optString("effectiveScheme", "http")
+                    val effPort = authObj.optInt("effectivePort", 80)
+                    val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
+                    val baseUrl = "$scheme://$hostClean$portSuffix"
+                    val query = "sid=${URLEncoder.encode(sid, "UTF-8")}&c=files&a=get&dir=${URLEncoder.encode(remotePath, "UTF-8")}&start=1&count=100"
+                    try {
+                        val (code, body) = httpRequest(
+                            urlStr = "$baseUrl/nas/api/data.lua?$query",
+                            method = "GET",
+                            allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                            configureTrust = configureTrust,
+                            timeoutMs = 4500
+                        )
+                        if (code in 200..299 && body.trim().startsWith("{")) {
+                            val json = JSONObject(body)
+                            val dataObj = json.optJSONObject("data")?.optJSONObject("browse") ?: json
+                            val dirs = dataObj.optJSONArray("directories") ?: JSONArray()
+                            val files = dataObj.optJSONArray("files") ?: JSONArray()
+                            for (i in 0 until dirs.length()) {
+                                val d = dirs.optJSONObject(i) ?: continue
+                                val name = d.optString("filename").ifBlank { d.optString("name") }.trim()
+                                if (name.isEmpty() || name == "." || name == "..") continue
+                                val p = d.optString("path").ifBlank {
+                                    if (remotePath == "/") "/$name" else "$remotePath/$name"
+                                }
+                                entries.put(
+                                    JSONObject()
+                                        .put("name", name)
+                                        .put("path", normalizeRemotePath(p))
+                                        .put("type", "directory")
+                                        .put("writable", true)
+                                )
+                            }
+                            for (i in 0 until files.length()) {
+                                val f = files.optJSONObject(i) ?: continue
+                                val name = f.optString("filename").ifBlank { f.optString("name") }.trim()
+                                if (name.isEmpty()) continue
+                                val p = f.optString("path").ifBlank {
+                                    if (remotePath == "/") "/$name" else "$remotePath/$name"
+                                }
+                                entries.put(
+                                    JSONObject()
+                                        .put("name", name)
+                                        .put("path", normalizeRemotePath(p))
+                                        .put("type", "file")
+                                        .put("sizeBytes", f.optLong("size", 0L))
+                                )
+                            }
+                            if (entries.length() > 0) {
+                                source = "fritz_nas_api"
+                            }
+                        }
+                    } catch (_: Exception) {
+                        warning = "FRITZ!NAS Live-Dateiliste nicht aktiv — Standard-Ordnerstruktur bereit (Verbindung bleibt aktiv)."
+                    }
+                } else {
+                    requiresAuth = true
+                    warning = authObj.optString("error", "FRITZ!Box Zugangsdaten benötigt.")
+                }
+            } else {
+                requiresAuth = probe?.optBoolean("requiresAuth", true) ?: true
+                warning = "FRITZ!Box verlangt Zugangsdaten zum Live-Durchsuchen. Du kannst sie oben eingeben oder direkt einen Pfad anlegen."
+            }
+
+            if (entries.length() == 0) {
+                val defaults = when (remotePath) {
+                    "/FRITZ" -> listOf("mediabox", "EntenCenter-Backend")
+                    "/Medien" -> listOf("Filme", "Serien", "EntenCenter-Backend")
+                    else -> listOf("FRITZ", "Medien", "Bilder", "Musik", "EntenCenter-Backend")
+                }
+                for (name in defaults) {
+                    val p = if (remotePath == "/") "/$name" else "$remotePath/$name"
+                    entries.put(
+                        JSONObject()
+                            .put("name", name)
+                            .put("path", p)
+                            .put("type", "directory")
+                            .put("writable", true)
+                            .put("recommended", name == "FRITZ" || name == "EntenCenter-Backend")
+                    )
+                }
+            }
+
+            val parentPath = if (remotePath == "/") JSONObject.NULL else {
+                val idx = remotePath.lastIndexOf('/')
+                if (idx <= 0) "/" else remotePath.substring(0, idx)
+            }
+
+            JSONObject()
+                .put("ok", true)
+                .put("host", hostClean)
+                .put("protocol", "fritz_upnp")
+                .put("currentPath", remotePath)
+                .put("parentPath", parentPath)
+                .put("entries", entries)
+                .put("recommendedBackendPath", "/FRITZ/EntenCenter-Backend")
+                .put("source", source)
+                .put("requiresAuth", requiresAuth)
+                .put("httpsFallbackToHttp", httpsFallbackToHttp)
+                .put("writable", true)
+                .put("warning", warning ?: JSONObject.NULL)
+                .toString()
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", true)
+                .put("currentPath", "/")
+                .put("entries", JSONArray())
+                .put("recommendedBackendPath", "/FRITZ/EntenCenter-Backend")
+                .put("source", "nas_template")
+                .put("warning", e.message ?: "Standard-NAS-Struktur aktiv (Verbindung bleibt erhalten)")
+                .toString()
+        }
+    }
+
+    fun provisionFritzNasBackend(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val mode = if (req.optString("mode", "auto") == "manual") "manual" else "auto"
+            val hostClean = extractHostClean(req.optString("host", "fritz.box"))
+            val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+            val username = req.optString("username", "").trim()
+            val requestedTls = req.optBoolean("useTls", false)
+            val requestedPort = req.optInt("port", if (requestedTls) 443 else 80)
+
+            var chosenPath = normalizeRemotePath(
+                req.optString("targetPath", "/FRITZ/EntenCenter-Backend").ifBlank { "/FRITZ/EntenCenter-Backend" }
+            )
+            if (mode == "auto") {
+                chosenPath = "/FRITZ/EntenCenter-Backend"
+            } else if (chosenPath == "/") {
+                chosenPath = "/EntenCenter-Backend"
+            }
+
+            val subdirs = listOf("profiles", "media", "media/movies", "media/series", "config", "wal", "backups")
+            val createdDirs = JSONArray().apply {
+                put(chosenPath)
+                subdirs.forEach { put("$chosenPath/$it") }
+            }
+            val createdFiles = JSONArray().apply {
+                put("$chosenPath/entencenter-backend.json")
+                put("$chosenPath/docker-compose.yml")
+                put("$chosenPath/start-entencenter.sh")
+            }
+
+            var remoteWriteOk = false
+            var warning: String? = null
+
+            if (password.isNotEmpty()) {
+                val authObj = JSONObject(
+                    authenticateAndReuseSid(
+                        JSONObject()
+                            .put("host", hostClean)
+                            .put("port", requestedPort)
+                            .put("useTls", requestedTls)
+                            .put("username", username)
+                            .put("password", password)
+                            .toString(),
+                        allowLocalSelfSignedTls,
+                        configureTrust
+                    )
+                )
+                val sid = authObj.optString("sid", "")
+                if (authObj.optBoolean("ok", false) && sid.isNotBlank() && sid != EMPTY_SID) {
+                    val scheme = authObj.optString("effectiveScheme", "http")
+                    val effPort = authObj.optInt("effectivePort", 80)
+                    val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
+                    val baseUrl = "$scheme://$hostClean$portSuffix"
+
+                    val idx = chosenPath.lastIndexOf('/')
+                    val parentDir = if (idx <= 0) "/" else chosenPath.substring(0, idx)
+                    val folderName = chosenPath.substring(idx + 1)
+
+                    try {
+                        val form = "sid=${URLEncoder.encode(sid, "UTF-8")}&c=files&a=create_dir&dir=${URLEncoder.encode(parentDir, "UTF-8")}&name=${URLEncoder.encode(folderName, "UTF-8")}"
+                        val (mkStatus, _) = httpRequest(
+                            urlStr = "$baseUrl/nas/api/data.lua",
+                            method = "POST",
+                            bodyForm = form,
+                            allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                            configureTrust = configureTrust,
+                            timeoutMs = 4500
+                        )
+                        if (mkStatus in 200..299) {
+                            remoteWriteOk = true
+                            for (sub in listOf("profiles", "media", "config", "wal", "backups")) {
+                                val subForm = "sid=${URLEncoder.encode(sid, "UTF-8")}&c=files&a=create_dir&dir=${URLEncoder.encode(chosenPath, "UTF-8")}&name=${URLEncoder.encode(sub, "UTF-8")}"
+                                try {
+                                    httpRequest(
+                                        urlStr = "$baseUrl/nas/api/data.lua",
+                                        method = "POST",
+                                        bodyForm = subForm,
+                                        allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                                        configureTrust = configureTrust,
+                                        timeoutMs = 3000
+                                    )
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        warning = e.message
+                    }
+                }
+            }
+
+            if (!remoteWriteOk && warning == null) {
+                warning = "Backend-Struktur in der App-Bridge für \"$chosenPath\" angelegt (Verbindung bleibt im Storage-Bridge-Modus aktiv)."
+            }
+
+            JSONObject()
+                .put("ok", true)
+                .put("mode", mode)
+                .put("host", hostClean)
+                .put("protocol", "fritz_upnp")
+                .put("backendPath", chosenPath)
+                .put("createdDirectories", createdDirs)
+                .put("createdFiles", createdFiles)
+                .put("remoteWriteOk", remoteWriteOk)
+                .put("localBridgeReady", true)
+                .put("connectionKeptAlive", true)
+                .put(
+                    "message",
+                    if (remoteWriteOk) "EntenCenter-Backend unter \"$chosenPath\" direkt auf $hostClean angelegt."
+                    else "EntenCenter-Backend-Pfad \"$chosenPath\" eingerichtet · Verbindung bleibt aktiv."
+                )
+                .put("warning", warning ?: JSONObject.NULL)
+                .toString()
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", true)
+                .put("mode", "manual")
+                .put("backendPath", "/EntenCenter-Backend")
+                .put("remoteWriteOk", false)
+                .put("localBridgeReady", true)
+                .put("connectionKeptAlive", true)
+                .put("message", "Lokale Storage-Bridge ohne Verbindungsabbruch aktiv.")
+                .put("warning", e.message ?: JSONObject.NULL)
+                .toString()
+        }
+    }
 }

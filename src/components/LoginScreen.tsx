@@ -22,8 +22,13 @@ import {
   ExternalLink,
   HardDriveDownload,
   RotateCcw,
+  FolderTree,
 } from 'lucide-react';
 import { MARCENTE_ASSETS } from '../data/coverAssets';
+import {
+  NasBackendProvisionDialog,
+  type NasBackendProvisionTarget,
+} from './NasBackendProvisionDialog';
 import {
   clearLocalOnboardingBuffer,
   createLocalOnboardingBuffer,
@@ -63,6 +68,7 @@ import {
   LocalOnboardingBuffer,
   NAS_PROTOCOL_CATALOG,
   NasProtocolId,
+  NasProvisionBackendResult,
   NasRegistrationConnectionPayload,
   NasUser,
 } from '../types/marcente';
@@ -129,11 +135,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   const [discoveryScanning, setDiscoveryScanning] = useState(false);
   const autoTokenlessAttemptedRef = React.useRef(false);
   const initialBootstrapRanRef = React.useRef(false);
+  const autoOpenedProvisionHostsRef = React.useRef<Set<string>>(new Set());
 
   const [networkScanDevices, setNetworkScanDevices] = useState<DiscoveredNasDevice[]>([]);
   const [networkScanning, setNetworkScanning] = useState(false);
   const [networkScanSummary, setNetworkScanSummary] = useState<string | null>(null);
   const [networkScanExpanded, setNetworkScanExpanded] = useState(false);
+
+  const [provisionDialogOpen, setProvisionDialogOpen] = useState(false);
+  const [provisionDialogTarget, setProvisionDialogTarget] =
+    useState<NasBackendProvisionTarget | null>(null);
+  const [lastProvisionResult, setLastProvisionResult] =
+    useState<NasProvisionBackendResult | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -419,12 +432,76 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         if (diag.detail) {
           setNativeDiagnosisText(diag.detail);
         }
+        if (diag.detectedPureNas || diag.detectedFritzBox) {
+          const diagHost = diag.resolvedIp || diag.host || rawTarget;
+          const primarySvc =
+            diag.openNasServices?.find((s) => s.protocol === 'fritz_upnp') ??
+            diag.openNasServices?.[0];
+          const detectedProtocol: NasProtocolId =
+            diag.detectedFritzBox ? 'fritz_upnp' : primarySvc?.protocol ?? 'smb';
+          const detectedPort =
+            primarySvc?.port || (diag.detectedFritzBox ? '80' : '445');
+          const detectedPath =
+            primarySvc?.path || (diag.detectedFritzBox ? '/FRITZ' : '/Medien');
+          const detectedTls =
+            primarySvc?.scheme === 'https' && !diag.fritzBoxInfo?.httpAvailable;
+
+          if (diag.detectedFritzBox && diagHost) {
+            setFritzUpnpHost(diagHost);
+          }
+
+          setNasConn((prev) => ({
+            ...prev,
+            protocol: detectedProtocol,
+            host: diagHost || prev.host,
+            port: detectedPort || prev.port,
+            shareOrPath: prev.backendPath || detectedPath,
+            useTls: detectedTls,
+            storageBridgeMode: true,
+          }));
+          setShowOptionalNasSetup(true);
+          // Verbindung bleibt im Storage-Bridge-Modus aktiv — kein Abbruch!
+          setNasStatus('online');
+          setBootstrap(null);
+          setError(null);
+
+          const hostKey = (diagHost || '').toLowerCase();
+          if (hostKey && !autoOpenedProvisionHostsRef.current.has(hostKey)) {
+            autoOpenedProvisionHostsRef.current.add(hostKey);
+            setProvisionDialogTarget({
+              host: diagHost,
+              port: detectedPort,
+              protocol: detectedProtocol,
+              shareOrPath: detectedPath,
+              username: diag.detectedFritzBox ? fritzUsername : nasConn.username,
+              secret: diag.detectedFritzBox ? fritzPassword : nasConn.secret,
+              useTls: detectedTls,
+              friendlyName: diag.fritzBoxInfo?.friendlyName || undefined,
+              requiresAuth: Boolean(diag.fritzBoxInfo?.requiresAuth),
+              ownerUsername: username.trim() || localBuffer?.user.username || 'admin',
+            });
+            setProvisionDialogOpen(true);
+          }
+          return null;
+        }
       }
       setBootstrap(null);
       setNasStatus('unreachable');
       return null;
     },
-    [homeNasInput, nativeShell, probeSingleBootstrap, runFritzDiscoveryCheck, useCustomHomeNas]
+    [
+      fritzPassword,
+      fritzUsername,
+      homeNasInput,
+      localBuffer?.user.username,
+      nasConn.secret,
+      nasConn.username,
+      nativeShell,
+      probeSingleBootstrap,
+      runFritzDiscoveryCheck,
+      useCustomHomeNas,
+      username,
+    ]
   );
 
   useEffect(() => {
@@ -516,6 +593,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       }
       const reachable = await fetchBootstrap(homeNasInput);
       if (reachable === null) {
+        const latestDiag = nativeShell
+          ? diagnoseNativeServerConnection(homeNasInput.trim() || normalized)
+          : nativeDiagnosis;
+        if (latestDiag?.detectedPureNas || latestDiag?.detectedFritzBox) {
+          setNativeDiagnosis(latestDiag);
+          if (latestDiag.detail) setNativeDiagnosisText(latestDiag.detail);
+          setNasStatus('online');
+          return;
+        }
         setError(formatUnreachableError(normalized));
       }
       return;
@@ -552,6 +638,126 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     }
   };
 
+  const openProvisionDialogForNas = useCallback(
+    (overrides?: Partial<NasBackendProvisionTarget>) => {
+      const host =
+        overrides?.host?.trim() ||
+        nativeDiagnosis?.resolvedIp ||
+        nativeDiagnosis?.host ||
+        nasConn.host.trim() ||
+        fritzUpnpHost.trim() ||
+        homeNasInput.trim() ||
+        'fritz.box';
+      const protocol: NasProtocolId =
+        overrides?.protocol ??
+        (nativeDiagnosis?.detectedFritzBox
+          ? 'fritz_upnp'
+          : nasConn.protocol || 'fritz_upnp');
+      setProvisionDialogTarget({
+        host,
+        port: overrides?.port || nasConn.port || (protocol === 'fritz_upnp' ? '80' : '445'),
+        protocol,
+        shareOrPath: overrides?.shareOrPath || nasConn.backendPath || nasConn.shareOrPath || '/',
+        username: overrides?.username ?? (protocol === 'fritz_upnp' ? fritzUsername || nasConn.username : nasConn.username),
+        secret: overrides?.secret ?? (protocol === 'fritz_upnp' ? fritzPassword || nasConn.secret : nasConn.secret),
+        useTls: overrides?.useTls ?? (protocol === 'fritz_upnp' ? fritzUseTls : Boolean(nasConn.useTls)),
+        friendlyName: overrides?.friendlyName || nativeDiagnosis?.fritzBoxInfo?.friendlyName,
+        requiresAuth: overrides?.requiresAuth ?? Boolean(nativeDiagnosis?.fritzBoxInfo?.requiresAuth),
+        ownerUsername: username.trim() || localBuffer?.user.username || 'admin',
+      });
+      setProvisionDialogOpen(true);
+    },
+    [
+      fritzPassword,
+      fritzUpnpHost,
+      fritzUseTls,
+      fritzUsername,
+      homeNasInput,
+      localBuffer?.user.username,
+      nasConn.backendPath,
+      nasConn.host,
+      nasConn.port,
+      nasConn.protocol,
+      nasConn.secret,
+      nasConn.shareOrPath,
+      nasConn.useTls,
+      nasConn.username,
+      nativeDiagnosis,
+      username,
+    ]
+  );
+
+  const handleBackendProvisioned = useCallback(
+    (
+      result: NasProvisionBackendResult,
+      updatedCredentials: { username: string; secret: string; useTls: boolean }
+    ) => {
+      setLastProvisionResult(result);
+      setNasStatus('online');
+      setError(null);
+      const nextConn: NasRegistrationConnectionPayload = {
+        ...nasConn,
+        protocol: result.protocol,
+        host: result.host,
+        port: nasConn.port || (result.protocol === 'fritz_upnp' ? (updatedCredentials.useTls ? '443' : '80') : '445'),
+        shareOrPath: result.backendPath,
+        username: updatedCredentials.username || nasConn.username,
+        secret: updatedCredentials.secret || nasConn.secret,
+        useTls: updatedCredentials.useTls,
+        backendPath: result.backendPath,
+        backendProvisioned: true,
+        storageBridgeMode: true,
+      };
+      setNasConn(nextConn);
+      setShowOptionalNasSetup(true);
+
+      if (result.protocol === 'fritz_upnp') {
+        setFritzUpnpHost(result.host);
+        if (updatedCredentials.username) setFritzUsername(updatedCredentials.username);
+        if (updatedCredentials.secret) setFritzPassword(updatedCredentials.secret);
+        setFritzUseTls(updatedCredentials.useTls);
+      }
+
+      const existingBuf = localBuffer ?? readLocalOnboardingBuffer();
+      if (existingBuf) {
+        const updatedBuf: LocalOnboardingBuffer = {
+          ...existingBuf,
+          serverUrl: existingBuf.serverUrl || (useCustomHomeNas ? normalizeNasBaseUrl(homeNasInput) || result.host : ''),
+          nasConnection: nextConn,
+          updatedAt: new Date().toISOString(),
+        };
+        writeLocalOnboardingBuffer(updatedBuf);
+        setLocalBuffer(updatedBuf);
+      } else {
+        const autoUser = username.trim() || 'admin';
+        const autoPass = password.length >= 4 ? password : 'entencenter-bridge';
+        const createdBuf = createLocalOnboardingBuffer({
+          username: autoUser,
+          displayName: displayName.trim() || autoUser,
+          password: autoPass,
+          serverUrl: normalizeNasBaseUrl(homeNasInput) || `http://${result.host}`,
+          connectionScope,
+          nasConnection: nextConn,
+          autoBackgroundCheck: wizardAutoCheck,
+        });
+        setLocalBuffer(createdBuf);
+      }
+
+      setWizardStatusMsg(result.message);
+    },
+    [
+      connectionScope,
+      displayName,
+      homeNasInput,
+      localBuffer,
+      nasConn,
+      password,
+      useCustomHomeNas,
+      username,
+      wizardAutoCheck,
+    ]
+  );
+
   const runNetworkNasScan = useCallback(async () => {
     setNetworkScanning(true);
     setNetworkScanExpanded(true);
@@ -586,7 +792,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       return;
     }
     const reachable = await fetchBootstrap(targetUrl);
-    if (reachable === null) {
+    if (reachable === null && !nativeDiagnosis?.detectedPureNas && !nativeDiagnosis?.detectedFritzBox) {
       setError(formatUnreachableError(targetUrl));
     }
   };
@@ -607,8 +813,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     const chosenHost = device.ip || device.hostname;
     const chosenPort = fallbackService?.port || protoMeta?.defaultPort || device.port || '';
     const chosenPath = fallbackService?.path || device.suggestedShareOrPath || protoMeta?.defaultPath || '/Medien';
+    const nextTls = fallbackService?.scheme ? fallbackService.scheme === 'https' : false;
 
     setError(null);
+    setNasStatus('online');
     setMode('register');
     setShowOptionalNasSetup(true);
     setNasConn((prev) => ({
@@ -617,9 +825,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       host: chosenHost,
       port: chosenPort,
       shareOrPath: chosenPath,
-      useTls: fallbackService?.scheme ? fallbackService.scheme === 'https' : prev.useTls,
+      useTls: nextTls,
       apiVendor: mapVendorToApiVendor(device.vendor),
+      storageBridgeMode: true,
     }));
+
+    if (!device.isEntenCenterServer) {
+      openProvisionDialogForNas({
+        host: chosenHost,
+        port: chosenPort,
+        protocol: nextProtocol,
+        shareOrPath: chosenPath,
+        useTls: nextTls,
+        friendlyName: device.name,
+        requiresAuth: device.vendor === 'FRITZ!Box',
+      });
+    }
   };
 
   const isFirstUser = Boolean(
@@ -1051,18 +1272,40 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           setLocalBuffer(refreshed);
         }
         if (!silent) {
-          setNasStatus('unreachable');
-          setWizardStatusMsg(null);
-          setError(
-            result.error ||
-              'NAS derzeit noch nicht erreichbar. Du kannst jederzeit im lokalen Fallback-Modus starten.'
-          );
+          if (result.diagnosis?.detectedPureNas || result.diagnosis?.detectedFritzBox) {
+            // Kein Verbindungsabbruch! Direkter Übergang zur NAS-Dateistruktur & Backend-Anlage
+            setNasStatus('online');
+            setError(null);
+            setWizardStatusMsg(
+              'NAS erkannt (ohne laufendes :3000 Backend). Verbindung bleibt aktiv — lege jetzt den EntenCenter-Backend-Pfad an.'
+            );
+            openProvisionDialogForNas({
+              host: result.diagnosis.resolvedIp || result.diagnosis.host || current.nasConnection?.host || '',
+              protocol: result.diagnosis.detectedFritzBox ? 'fritz_upnp' : current.nasConnection?.protocol ?? 'smb',
+              friendlyName: result.diagnosis.fritzBoxInfo?.friendlyName,
+              requiresAuth: Boolean(result.diagnosis.fritzBoxInfo?.requiresAuth),
+            });
+          } else {
+            setNasStatus('unreachable');
+            setWizardStatusMsg(null);
+            setError(
+              result.error ||
+                'NAS derzeit noch nicht erreichbar. Du kannst jederzeit im lokalen Fallback-Modus starten.'
+            );
+          }
         }
       } finally {
         setWizardSyncing(false);
       }
     },
-    [buildCleanedNasConnPayload, homeNasInput, localBuffer, onAuthenticated, useCustomHomeNas]
+    [
+      buildCleanedNasConnPayload,
+      homeNasInput,
+      localBuffer,
+      onAuthenticated,
+      openProvisionDialogForNas,
+      useCustomHomeNas,
+    ]
   );
 
   // Automatisierter Background-Check auf Schritt 3 des Setup-Assistenten
@@ -1456,29 +1699,51 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 {nativeDiagnosisText && (
                   <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/35 rounded-lg p-2.5 space-y-2">
                     <p>{nativeDiagnosisText}</p>
-                    {nativeDiagnosis?.detectedPureNas &&
-                      nativeDiagnosis.openNasServices &&
-                      nativeDiagnosis.openNasServices.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          {nativeDiagnosis.openNasServices.map((svc) => (
-                            <button
-                              key={`adopt-top-${svc.protocol}-${svc.port}`}
-                              type="button"
-                              onClick={() => handleAdoptDetectedPureNas(nativeDiagnosis, svc)}
-                              className="px-2 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[10px] font-semibold transition-colors"
-                            >
-                              Als {svc.label} (:{svc.port}) übernehmen
-                            </button>
-                          ))}
+                    {(nativeDiagnosis?.detectedPureNas || nativeDiagnosis?.detectedFritzBox) && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => openProvisionDialogForNas()}
+                          className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 text-[10px] font-semibold flex items-center gap-1 transition-colors"
+                        >
+                          <FolderTree className="w-3 h-3" />
+                          <span>NAS-Dateistruktur öffnen &amp; Backend anlegen</span>
+                        </button>
+                        {nativeDiagnosis.openNasServices?.map((svc) => (
+                          <button
+                            key={`adopt-top-${svc.protocol}-${svc.port}`}
+                            type="button"
+                            onClick={() => handleAdoptDetectedPureNas(nativeDiagnosis, svc)}
+                            className="px-2 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[10px] font-semibold transition-colors"
+                          >
+                            Als {svc.label} (:{svc.port}) übernehmen
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => void runNetworkNasScan()}
+                          className="px-2 py-1 rounded bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/45 text-emerald-300 text-[10px] font-medium transition-colors"
+                        >
+                          Heimnetz nach :3000 scannen
+                        </button>
+                      </div>
+                    )}
+                    {lastProvisionResult && (
+                      <div className="pt-1.5 border-t border-amber-500/25 flex flex-wrap items-center justify-between gap-2 text-emerald-200">
+                        <span>
+                          Backend-Pfad angelegt: <code className="font-mono">{lastProvisionResult.backendPath}</code>
+                        </span>
+                        {localBuffer && (
                           <button
                             type="button"
-                            onClick={() => void runNetworkNasScan()}
-                            className="px-2 py-1 rounded bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/45 text-emerald-300 text-[10px] font-medium transition-colors"
+                            onClick={() => handleWizardEnterFallbackMode(localBuffer)}
+                            className="px-2.5 py-1 rounded bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[10px] font-semibold"
                           >
-                            Heimnetz nach :3000 scannen
+                            Mit NAS-Bridge starten
                           </button>
-                        </div>
-                      )}
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1506,6 +1771,36 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 {nativeShell ? '.' : ` (${window.location.origin}).`}{' '}
                 Bei Bedarf kannst du oben optional eine eigene Server-Adresse angeben.
               </p>
+            )}
+
+            {lastProvisionResult && !nativeDiagnosisText && (
+              <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/40 text-[11px] text-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Backend-Pfad angelegt:{' '}
+                  <code className="font-mono text-emerald-100">{lastProvisionResult.backendPath}</code>
+                  {lastProvisionResult.remoteWriteOk
+                    ? ' (direkt auf NAS gespeichert)'
+                    : ' (Storage-Bridge aktiv · Verbindung bleibt offen)'}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openProvisionDialogForNas({ shareOrPath: lastProvisionResult.backendPath })}
+                    className="px-2 py-1 rounded bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/40 text-emerald-200 text-[10px] font-medium"
+                  >
+                    Ordnerstruktur prüfen
+                  </button>
+                  {localBuffer && (
+                    <button
+                      type="button"
+                      onClick={() => handleWizardEnterFallbackMode(localBuffer)}
+                      className="px-2.5 py-1 rounded bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[10px] font-semibold"
+                    >
+                      Mit NAS-Bridge starten
+                    </button>
+                  )}
+                </div>
+              </div>
             )}
           </div>
 
@@ -1870,6 +2165,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                               ? 'Mit FRITZ!Box-Zugangsdaten anmelden'
                               : 'Mit FRITZ!Box verbinden'}
                         </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openProvisionDialogForNas({
+                            host: fritzUpnpHost.trim() || 'fritz.box',
+                            port: fritzUseTls ? '443' : '80',
+                            protocol: 'fritz_upnp',
+                            username: fritzUsername,
+                            secret: fritzPassword,
+                            useTls: fritzUseTls,
+                          })
+                        }
+                        className="py-2.5 px-3 bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-500/45 font-semibold text-xs rounded-lg transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap"
+                      >
+                        <FolderTree className="w-3.5 h-3.5 text-sky-300" />
+                        <span>Dateistruktur &amp; Backend</span>
                       </button>
                     </div>
                   </div>
@@ -2741,15 +3054,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 space-y-2"
                     >
                       <p>{error}</p>
-                      {nativeDiagnosis?.detectedPureNas &&
-                        nativeDiagnosis.openNasServices &&
-                        nativeDiagnosis.openNasServices.length > 0 && (
+                      {(nativeDiagnosis?.detectedPureNas || nativeDiagnosis?.detectedFritzBox) && (
                           <div className="pt-2 border-t border-red-800/50 space-y-2">
                             <p className="text-[11px] text-amber-200">
-                              Erkanntes NAS-Gerät ({nativeDiagnosis.resolvedIp || nativeDiagnosis.host}): Übernimm es als NAS-Speicherfreigabe oder suche im Heimnetz nach deinem EntenCenter-Backend (:3000):
+                              Erkanntes NAS-Gerät ({nativeDiagnosis.resolvedIp || nativeDiagnosis.host}): Lege über die NAS-Dateistruktur ein EntenCenter-Backend an (Verbindung bleibt aktiv) oder übernimm den Dienst:
                             </p>
                             <div className="flex flex-wrap gap-1.5">
-                              {nativeDiagnosis.openNasServices.map((svc) => (
+                              <button
+                                type="button"
+                                onClick={() => openProvisionDialogForNas()}
+                                className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 text-slate-950 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                              >
+                                <FolderTree className="w-3 h-3" />
+                                <span>NAS-Dateistruktur öffnen &amp; Backend anlegen</span>
+                              </button>
+                              {nativeDiagnosis.openNasServices?.map((svc) => (
                                 <button
                                   key={`adopt-wiz-${svc.protocol}-${svc.port}`}
                                   type="button"
@@ -2811,6 +3130,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           )}
         </div>
       </div>
+
+      <NasBackendProvisionDialog
+        open={provisionDialogOpen}
+        target={provisionDialogTarget}
+        onClose={() => setProvisionDialogOpen(false)}
+        onProvisioned={handleBackendProvisioned}
+      />
     </div>
   );
 };

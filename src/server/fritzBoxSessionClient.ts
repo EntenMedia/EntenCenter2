@@ -47,6 +47,8 @@ export interface FritzLoginSidProbeResult {
   httpsAvailable: boolean;
   httpsError: string | null;
   loginSidUrl: string | null;
+  preferredPort: number;
+  preferredScheme: 'http' | 'https';
   users: string[];
   tlsBypassedForLocalSelfSigned: boolean;
 }
@@ -379,6 +381,14 @@ export class FritzBoxSessionClient {
     const detected = loginSidAvailable || tr064.available;
     const activeInfo = httpProbe.info ?? httpsProbe.info;
     const requiresAuth = activeInfo ? !activeInfo.sid || activeInfo.sid === EMPTY_SID : false;
+    const preferredScheme: 'http' | 'https' = httpProbe.ok || !httpsProbe.ok ? 'http' : 'https';
+    const preferredPort = httpProbe.ok
+      ? 80
+      : httpsProbe.ok
+        ? 443
+        : tr064.available
+          ? 49000
+          : 80;
 
     return {
       detected,
@@ -391,6 +401,8 @@ export class FritzBoxSessionClient {
       httpsAvailable: httpsProbe.ok,
       httpsError: httpsProbe.ok ? null : httpsProbe.error,
       loginSidUrl: httpProbe.ok ? httpProbe.url : httpsProbe.ok ? httpsProbe.url : null,
+      preferredPort,
+      preferredScheme,
       users: activeInfo?.users ?? [],
       tlsBypassedForLocalSelfSigned:
         httpProbe.tlsBypassed || httpsProbe.tlsBypassed || tr064.tlsBypassedForLocalSelfSigned,
@@ -826,6 +838,137 @@ export class FritzBoxSessionClient {
         ? undefined
         : 'FRITZ!NAS Verzeichnis-API nicht aktiv (TR-064/SID bereit).',
     };
+  }
+
+  public async createFritzNasDirectory(
+    remoteParentPath = '/',
+    folderName: string
+  ): Promise<{ ok: boolean; createdPath: string; error?: string }> {
+    const cleanName = folderName.trim().replace(/[\\/]+/g, '');
+    const cleanParent = (remoteParentPath.trim() || '/').replace(/\/+$/, '') || '/';
+    const targetPath = cleanParent === '/' ? `/${cleanName}` : `${cleanParent}/${cleanName}`;
+    if (!cleanName) {
+      return { ok: false, createdPath: targetPath, error: 'Ordnername fehlt.' };
+    }
+
+    const auth = await this.getValidSession(false);
+    if (!auth.ok || !auth.sid || auth.sid === EMPTY_SID) {
+      return {
+        ok: false,
+        createdPath: targetPath,
+        error: auth.error || 'Keine gültige FRITZ!Box SID vorhanden.',
+      };
+    }
+
+    const attempts: Array<{ url: string; method: 'POST' | 'GET'; body?: string }> = [
+      {
+        url: `${this.effectiveWebBaseUrl}/nas/api/data.lua`,
+        method: 'POST',
+        body: new URLSearchParams({
+          sid: auth.sid,
+          c: 'files',
+          a: 'create_dir',
+          dir: cleanParent,
+          name: cleanName,
+        }).toString(),
+      },
+      {
+        url: `${this.effectiveWebBaseUrl}/nas/api/data.lua?${new URLSearchParams({
+          sid: auth.sid,
+          c: 'files',
+          a: 'mkdir',
+          dir: cleanParent,
+          name: cleanName,
+        }).toString()}`,
+        method: 'GET',
+      },
+    ];
+
+    for (const attempt of attempts) {
+      try {
+        const res = await requestWithLocalTlsPolicy(attempt.url, {
+          method: attempt.method,
+          headers:
+            attempt.method === 'POST'
+              ? { 'Content-Type': 'application/x-www-form-urlencoded' }
+              : undefined,
+          body: attempt.body,
+          timeoutMs: 4500,
+          allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+          customCaPem: this.customCaPem,
+        });
+        if (res.ok) {
+          const lower = res.body.toLowerCase();
+          if (!lower.includes('"error"') || lower.includes('"error":0') || lower.includes('"done":true')) {
+            return { ok: true, createdPath: targetPath };
+          }
+        }
+      } catch {
+        // Nächsten Endpunkt testen
+      }
+    }
+
+    return {
+      ok: false,
+      createdPath: targetPath,
+      error: 'FRITZ!NAS hat die direkte Ordneranlage per WebUI nicht bestätigt.',
+    };
+  }
+
+  public async uploadFritzNasTextFile(
+    remoteDirPath: string,
+    fileName: string,
+    content: string
+  ): Promise<{ ok: boolean; filePath: string; error?: string }> {
+    const cleanDir = (remoteDirPath.trim() || '/').replace(/\/+$/, '') || '/';
+    const cleanFile = fileName.trim().replace(/[\\/]+/g, '');
+    const filePath = cleanDir === '/' ? `/${cleanFile}` : `${cleanDir}/${cleanFile}`;
+    const auth = await this.getValidSession(false);
+    if (!auth.ok || !auth.sid || auth.sid === EMPTY_SID) {
+      return { ok: false, filePath, error: auth.error || 'Keine gültige FRITZ!Box SID vorhanden.' };
+    }
+
+    const boundary = `----EntenCenterBoundary${crypto.randomBytes(8).toString('hex')}`;
+    const multipartBody = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="sid"',
+      '',
+      auth.sid,
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="dir"',
+      '',
+      cleanDir,
+      `--${boundary}`,
+      `Content-Disposition: form-data; name="UploadFile"; filename="${cleanFile}"`,
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      content,
+      `--${boundary}--`,
+      '',
+    ].join('\r\n');
+
+    try {
+      const res = await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/nas/cgi-bin/luacgi_notimeout`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        },
+        body: multipartBody,
+        timeoutMs: 6000,
+        allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+        customCaPem: this.customCaPem,
+      });
+      if (res.ok) {
+        return { ok: true, filePath };
+      }
+      return { ok: false, filePath, error: `HTTP ${res.status}` };
+    } catch (err) {
+      return {
+        ok: false,
+        filePath,
+        error: err instanceof Error ? err.message : 'Upload fehlgeschlagen',
+      };
+    }
   }
 
   public async logout(): Promise<boolean> {

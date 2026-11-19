@@ -1,0 +1,575 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  ChevronRight,
+  CornerLeftUp,
+  FileCode2,
+  Folder,
+  FolderPlus,
+  HardDrive,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  Server,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import {
+  browseNasDirectoryTree,
+  provisionNasBackend,
+  saveLocalProvisionedBackendFolder,
+} from '../lib/nasClient';
+import {
+  NAS_PROTOCOL_CATALOG,
+  NasBrowseTreeResult,
+  NasDirectoryTreeEntry,
+  NasProtocolId,
+  NasProvisionBackendResult,
+} from '../types/marcente';
+
+export interface NasBackendProvisionTarget {
+  host: string;
+  port?: string;
+  protocol: NasProtocolId;
+  shareOrPath?: string;
+  username?: string;
+  secret?: string;
+  useTls?: boolean;
+  friendlyName?: string;
+  requiresAuth?: boolean;
+  serverBaseUrl?: string;
+  ownerUsername?: string;
+  token?: string | null;
+}
+
+interface NasBackendProvisionDialogProps {
+  open: boolean;
+  target: NasBackendProvisionTarget | null;
+  onClose: () => void;
+  onProvisioned: (
+    result: NasProvisionBackendResult,
+    updatedCredentials: { username: string; secret: string; useTls: boolean }
+  ) => void;
+}
+
+function normalizePathInput(raw: string): string {
+  const cleaned = raw.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!cleaned || cleaned === '/') return '/';
+  const withLead = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return withLead.replace(/\/+$/, '') || '/';
+}
+
+export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps> = ({
+  open,
+  target,
+  onClose,
+  onProvisioned,
+}) => {
+  const [currentPath, setCurrentPath] = useState('/');
+  const [manualPath, setManualPath] = useState('/FRITZ/EntenCenter-Backend');
+  const [newSubfolderName, setNewSubfolderName] = useState('');
+  const [nasUser, setNasUser] = useState('');
+  const [nasSecret, setNasSecret] = useState('');
+  const [useTls, setUseTls] = useState(false);
+  const [showCreds, setShowCreds] = useState(false);
+
+  const [loadingTree, setLoadingTree] = useState(false);
+  const [treeData, setTreeData] = useState<NasBrowseTreeResult | null>(null);
+  const [provisioning, setProvisioning] = useState(false);
+  const [provisionResult, setProvisionResult] = useState<NasProvisionBackendResult | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  const loadDirectory = useCallback(
+    async (pathToLoad: string, overrideUser?: string, overrideSecret?: string, overrideTls?: boolean) => {
+      if (!target?.host) return;
+      setLoadingTree(true);
+      setLocalError(null);
+      try {
+        const res = await browseNasDirectoryTree({
+          protocol: target.protocol,
+          host: target.host,
+          port: target.port,
+          path: pathToLoad,
+          username: overrideUser ?? nasUser,
+          secret: overrideSecret ?? nasSecret,
+          useTls: overrideTls ?? useTls,
+          serverBaseUrl: target.serverBaseUrl,
+          token: target.token,
+        });
+        setTreeData(res);
+        setCurrentPath(res.currentPath || pathToLoad);
+        if (res.requiresAuth) {
+          setShowCreds(true);
+        }
+      } catch (err) {
+        setLocalError(
+          err instanceof Error
+            ? err.message
+            : 'Verzeichnisstruktur wird lokal gepuffert (Verbindung bleibt aktiv).'
+        );
+      } finally {
+        setLoadingTree(false);
+      }
+    },
+    [nasSecret, nasUser, target, useTls]
+  );
+
+  useEffect(() => {
+    if (!open || !target) return;
+    const initUser = target.username ?? '';
+    const initSecret = target.secret ?? '';
+    const initTls = Boolean(target.useTls);
+    const defaultManual =
+      target.shareOrPath && target.shareOrPath !== '/' && target.shareOrPath !== '/MediaServer'
+        ? target.shareOrPath.toLowerCase().includes('entencenter')
+          ? normalizePathInput(target.shareOrPath)
+          : `${normalizePathInput(target.shareOrPath)}/EntenCenter-Backend`
+        : target.protocol === 'fritz_upnp'
+          ? '/FRITZ/EntenCenter-Backend'
+          : '/EntenCenter-Backend';
+
+    setNasUser(initUser);
+    setNasSecret(initSecret);
+    setUseTls(initTls);
+    setManualPath(defaultManual);
+    setCurrentPath('/');
+    setProvisionResult(null);
+    setLocalError(null);
+    setShowCreds(Boolean(target.requiresAuth || !initSecret));
+
+    void browseNasDirectoryTree({
+      protocol: target.protocol,
+      host: target.host,
+      port: target.port,
+      path: '/',
+      username: initUser,
+      secret: initSecret,
+      useTls: initTls,
+      serverBaseUrl: target.serverBaseUrl,
+      token: target.token,
+    }).then((res) => {
+      setTreeData(res);
+      if (res.requiresAuth) {
+        setShowCreds(true);
+      }
+    });
+  }, [open, target]);
+
+  const protocolLabel = useMemo(() => {
+    if (!target) return '';
+    return (
+      NAS_PROTOCOL_CATALOG.find((p) => p.id === target.protocol)?.label ??
+      target.protocol.toUpperCase()
+    );
+  }, [target]);
+
+  const breadcrumbs = useMemo(() => {
+    const clean = normalizePathInput(currentPath);
+    if (clean === '/') return [{ label: '/ (NAS-Root)', path: '/' }];
+    const parts = clean.split('/').filter(Boolean);
+    const items = [{ label: '/ (NAS-Root)', path: '/' }];
+    let acc = '';
+    for (const part of parts) {
+      acc += `/${part}`;
+      items.push({ label: part, path: acc });
+    }
+    return items;
+  }, [currentPath]);
+
+  if (!open || !target) return null;
+
+  const handleEntryClick = (entry: NasDirectoryTreeEntry) => {
+    if (entry.type !== 'directory') return;
+    if (entry.name.toLowerCase().includes('entencenter')) {
+      setManualPath(entry.path);
+    } else {
+      const nextSuggested =
+        entry.path === '/' ? '/EntenCenter-Backend' : `${entry.path}/EntenCenter-Backend`;
+      setManualPath(nextSuggested);
+    }
+    void loadDirectory(entry.path);
+  };
+
+  const handleCreateVirtualSubfolder = () => {
+    const cleanName = newSubfolderName.trim().replace(/[\\/]+/g, '');
+    if (!cleanName) return;
+    const base = normalizePathInput(currentPath);
+    const createdPath = base === '/' ? `/${cleanName}` : `${base}/${cleanName}`;
+    saveLocalProvisionedBackendFolder(target.host, target.protocol, createdPath);
+    setManualPath(
+      cleanName.toLowerCase().includes('entencenter')
+        ? createdPath
+        : `${createdPath}/EntenCenter-Backend`
+    );
+    setNewSubfolderName('');
+    void loadDirectory(base);
+  };
+
+  const handleProvision = async (mode: 'auto' | 'manual') => {
+    setProvisioning(true);
+    setLocalError(null);
+    const chosenTarget =
+      mode === 'auto'
+        ? treeData?.recommendedBackendPath ||
+          (target.protocol === 'fritz_upnp' ? '/FRITZ/EntenCenter-Backend' : '/EntenCenter-Backend')
+        : normalizePathInput(manualPath || '/EntenCenter-Backend');
+
+    try {
+      const result = await provisionNasBackend({
+        mode,
+        targetPath: chosenTarget,
+        protocol: target.protocol,
+        host: target.host,
+        port: target.port,
+        username: nasUser.trim(),
+        secret: nasSecret,
+        useTls,
+        ownerUsername: target.ownerUsername,
+        serverBaseUrl: target.serverBaseUrl,
+        token: target.token,
+      });
+      setProvisionResult(result);
+      setManualPath(result.backendPath);
+      onProvisioned(result, {
+        username: nasUser.trim(),
+        secret: nasSecret,
+        useTls,
+      });
+    } catch (err) {
+      setLocalError(
+        err instanceof Error
+          ? err.message
+          : 'Backend-Pfad wird in der lokalen Storage-Bridge gespeichert (kein Verbindungsabbruch).'
+      );
+    } finally {
+      setProvisioning(false);
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="NAS-Dateistruktur & EntenCenter-Backend anlegen"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
+    >
+      <div className="w-full max-w-3xl rounded-2xl bg-[#121722] border border-slate-700/80 shadow-2xl overflow-hidden my-auto">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3 px-5 py-4 bg-[#0F141E] border-b border-slate-800">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <HardDrive className="w-4 h-4 text-amber-400 shrink-0" />
+              <h2 className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                {target.friendlyName || `NAS (${target.host})`} — EntenCenter-Backend einrichten
+              </h2>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-medium">
+                <CheckCircle2 className="w-3 h-3" />
+                Verbindung bleibt aktiv (Storage-Bridge · kein Abbruch)
+              </span>
+              <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-slate-300">
+                {protocolLabel} · {target.host}
+                {target.port ? `:${target.port}` : ''}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Dialog schließen (Verbindung bleibt bestehen)"
+            className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-4 sm:p-5 space-y-4 max-h-[82vh] overflow-y-auto">
+          {/* Erklärungsbanner: Warum kein Verbindungsabbruch */}
+          <div className="rounded-xl bg-sky-500/10 border border-sky-500/35 px-3.5 py-2.5 text-xs text-sky-100 flex items-start gap-2.5">
+            <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-semibold text-sky-200">
+                Auf diesem NAS wurde noch kein laufendes EntenCenter-Backend (:3000) gefunden.
+              </p>
+              <p className="text-[11px] text-sky-100/85">
+                Die Verbindung wird <strong>nicht getrennt oder abgebrochen</strong>. Wähle unten
+                in der Dateistruktur einen Ordner oder gib einen Zielpfad vor — die App legt dort
+                manuell oder automatisch die EntenCenter-Backend-Struktur an.
+              </p>
+            </div>
+          </div>
+
+          {/* Zugangsdaten (falls NAS Live-Listing Schutz verlangt, z.B. FRITZ!Box / WebDAV) */}
+          <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCreds((prev) => !prev)}
+                className="text-xs font-medium text-slate-200 flex items-center gap-1.5 hover:text-amber-300 transition-colors"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                <span>
+                  NAS-Zugangsdaten für Live-Dateibaum &amp; direktes Anlegen ({showCreds ? 'ausblenden' : 'einblenden'})
+                </span>
+              </button>
+              {treeData?.requiresAuth && (
+                <span className="text-[10px] px-2 py-0.5 rounded bg-amber-400/15 border border-amber-400/40 text-amber-300 font-medium">
+                  Zugangsdaten empfohlen
+                </span>
+              )}
+            </div>
+
+            {showCreds && (
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1">
+                <input
+                  type="text"
+                  value={nasUser}
+                  onChange={(e) => setNasUser(e.target.value)}
+                  placeholder="Benutzername (bei FRITZ!Box optional)"
+                  className="sm:col-span-4 px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                />
+                <div className="sm:col-span-4 relative">
+                  <Lock className="w-3 h-3 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="password"
+                    value={nasSecret}
+                    onChange={(e) => setNasSecret(e.target.value)}
+                    placeholder="NAS- / FRITZ!Box-Kennwort"
+                    className="w-full pl-7 pr-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadDirectory(currentPath, nasUser, nasSecret, useTls)}
+                  disabled={loadingTree}
+                  className="sm:col-span-4 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-medium text-white flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-amber-400 ${loadingTree ? 'animate-spin' : ''}`} />
+                  <span>Dateistruktur live laden</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* NAS-Verzeichnisbaum */}
+          <div className="rounded-xl bg-[#0B0E14] border border-slate-800 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 bg-[#0F141E] border-b border-slate-800">
+              <div className="flex flex-wrap items-center gap-1 text-xs min-w-0">
+                {breadcrumbs.map((crumb, idx) => (
+                  <React.Fragment key={crumb.path}>
+                    {idx > 0 && <ChevronRight className="w-3 h-3 text-slate-600 shrink-0" />}
+                    <button
+                      type="button"
+                      onClick={() => void loadDirectory(crumb.path)}
+                      className={`px-1.5 py-0.5 rounded font-mono text-[11px] transition-colors ${
+                        crumb.path === currentPath
+                          ? 'bg-amber-400/15 text-amber-300 font-semibold'
+                          : 'text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      {crumb.label}
+                    </button>
+                  </React.Fragment>
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {treeData?.parentPath && (
+                  <button
+                    type="button"
+                    onClick={() => void loadDirectory(treeData.parentPath!)}
+                    className="px-2 py-1 rounded bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 flex items-center gap-1"
+                  >
+                    <CornerLeftUp className="w-3 h-3" />
+                    <span>Hoch</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void loadDirectory(currentPath)}
+                  className="px-2 py-1 rounded bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-200 flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingTree ? 'animate-spin' : ''}`} />
+                  <span>Aktualisieren</span>
+                </button>
+              </div>
+            </div>
+
+            {treeData?.warning && (
+              <div className="px-3 py-2 bg-amber-400/5 border-b border-slate-800/80 text-[11px] text-amber-200/90">
+                {treeData.warning}
+              </div>
+            )}
+
+            <div className="divide-y divide-slate-800/60 max-h-52 overflow-y-auto">
+              {loadingTree ? (
+                <div className="p-4 text-xs text-slate-400 flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
+                  <span>Lade NAS-Dateistruktur…</span>
+                </div>
+              ) : (treeData?.entries ?? []).length === 0 ? (
+                <div className="p-4 text-xs text-slate-400">
+                  Dieser Ordner enthält noch keine sichtbaren Unterordner. Erstelle unten einen
+                  neuen Ordner oder gib den Pfad direkt ein.
+                </div>
+              ) : (
+                (treeData?.entries ?? []).map((entry) => (
+                  <div
+                    key={entry.path}
+                    className="flex items-center justify-between gap-2 px-3 py-2 hover:bg-[#121722] transition-colors"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleEntryClick(entry)}
+                      className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                    >
+                      {entry.type === 'directory' ? (
+                        <Folder
+                          className={`w-4 h-4 shrink-0 ${
+                            entry.recommended ? 'text-amber-400' : 'text-sky-400'
+                          }`}
+                        />
+                      ) : (
+                        <FileCode2 className="w-4 h-4 shrink-0 text-slate-500" />
+                      )}
+                      <span className="text-xs font-mono text-white truncate">{entry.name}</span>
+                      {entry.recommended && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-400/35 text-amber-300 shrink-0">
+                          Empfohlen
+                        </span>
+                      )}
+                    </button>
+                    {entry.type === 'directory' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setManualPath(
+                            entry.name.toLowerCase().includes('entencenter')
+                              ? entry.path
+                              : `${entry.path}/EntenCenter-Backend`
+                          )
+                        }
+                        className="px-2 py-1 rounded bg-slate-800 hover:bg-amber-400 hover:text-slate-950 border border-slate-700 text-[10px] font-medium text-slate-200 transition-colors whitespace-nowrap"
+                      >
+                        Als Zielpfad
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+
+            {/* Inline neuen Ordner zur Dateistruktur hinzufügen */}
+            <div className="flex flex-col sm:flex-row gap-2 px-3 py-2.5 bg-[#0F141E] border-t border-slate-800">
+              <div className="relative flex-1">
+                <FolderPlus className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={newSubfolderName}
+                  onChange={(e) => setNewSubfolderName(e.target.value)}
+                  placeholder={`Neuen Unterordner in ${currentPath} erstellen (z. B. EntenCenter)`}
+                  className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleCreateVirtualSubfolder}
+                disabled={!newSubfolderName.trim()}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-medium text-slate-200 whitespace-nowrap"
+              >
+                Ordner vormerken
+              </button>
+            </div>
+          </div>
+
+          {/* Manueller Backend-Zielpfad */}
+          <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-3.5 space-y-2">
+            <label
+              htmlFor="nas-manual-backend-path"
+              className="block text-xs font-semibold text-white"
+            >
+              Manueller Backend-Pfad auf dem NAS
+            </label>
+            <input
+              id="nas-manual-backend-path"
+              type="text"
+              value={manualPath}
+              onChange={(e) => setManualPath(e.target.value)}
+              placeholder="/FRITZ/EntenCenter-Backend oder /volume1/EntenCenter-Backend"
+              className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-700 text-xs sm:text-sm font-mono text-amber-300 focus:outline-none focus:border-amber-400"
+            />
+            <p className="text-[11px] text-slate-400">
+              EntenCenter legt dort automatisch <code className="font-mono text-slate-300">profiles/</code>,{' '}
+              <code className="font-mono text-slate-300">media/</code>,{' '}
+              <code className="font-mono text-slate-300">config/</code>,{' '}
+              <code className="font-mono text-slate-300">wal/</code> sowie{' '}
+              <code className="font-mono text-slate-300">entencenter-backend.json</code> &amp;{' '}
+              <code className="font-mono text-slate-300">docker-compose.yml</code> an.
+            </p>
+          </div>
+
+          {localError && (
+            <div className="rounded-lg bg-amber-500/10 border border-amber-500/40 px-3 py-2 text-xs text-amber-200">
+              {localError}
+            </div>
+          )}
+
+          {provisionResult && (
+            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/40 p-3.5 space-y-2 text-xs text-emerald-100">
+              <div className="flex items-center gap-2 font-semibold text-emerald-300">
+                <Server className="w-4 h-4 shrink-0" />
+                <span>{provisionResult.message}</span>
+              </div>
+              {provisionResult.warning && (
+                <p className="text-[11px] text-amber-200">{provisionResult.warning}</p>
+              )}
+              <div className="text-[11px] font-mono text-emerald-200/90 space-y-0.5">
+                <p>Pfad: {provisionResult.backendPath}</p>
+                <p>Ordner: {provisionResult.createdDirectories.join(', ')}</p>
+              </div>
+            </div>
+          )}
+
+          {/* Aktions-Buttons: Automatisch vs. Manuell */}
+          <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={provisioning}
+              onClick={() => void handleProvision('auto')}
+              className="flex-1 py-2.5 px-4 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors"
+            >
+              <Sparkles className="w-4 h-4 shrink-0" />
+              <span>
+                {provisioning
+                  ? 'Lege Backend an…'
+                  : 'EntenCenter-Backend automatisch anlegen'}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={provisioning || !manualPath.trim()}
+              onClick={() => void handleProvision('manual')}
+              className="flex-1 py-2.5 px-4 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 disabled:opacity-50 border border-sky-400/50 text-sky-200 font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors"
+            >
+              <FolderPlus className="w-4 h-4 shrink-0" />
+              <span>Manuell an gewähltem Pfad anlegen</span>
+            </button>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 transition-colors"
+            >
+              {provisionResult
+                ? 'Verbunden bleiben & Dialog schließen'
+                : 'Verbunden bleiben (später einrichten)'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

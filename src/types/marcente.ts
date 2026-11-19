@@ -667,6 +667,9 @@ export interface NasConnectionConfig {
   ftpsTlsMode?: 'explicit' | 'implicit';
   apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
   useTls?: boolean;
+  backendPath?: string;
+  backendProvisioned?: boolean;
+  storageBridgeMode?: boolean;
   updatedAt: string | null;
 }
 
@@ -698,6 +701,9 @@ export interface NasRegistrationConnectionPayload {
   ftpsTlsMode?: 'explicit' | 'implicit';
   apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
   useTls?: boolean;
+  backendPath?: string;
+  backendProvisioned?: boolean;
+  storageBridgeMode?: boolean;
 }
 
 export interface FritzUpnpDiscoveredDevice {
@@ -1260,4 +1266,47 @@ export interface DeepNetworkDiagnosticsResult {
   measuredAt: string;
   durationMs: number;
 }
+
+export interface NasDirectoryTreeEntry {
+  name: string;
+  path: string;
+  type: 'directory' | 'file';
+  sizeBytes?: number;
+  modifiedAt?: string;
+  writable?: boolean;
+  recommended?: boolean;
+}
+
+export interface NasBrowseTreeResult {
+  ok: boolean;
+  host: string;
+  protocol: NasProtocolId;
+  currentPath: string;
+  parentPath: string | null;
+  entries: NasDirectoryTreeEntry[];
+  recommendedBackendPath: string;
+  source: 'fritz_nas_api' | 'webdav' | 'local_fs' | 'nas_template';
+  requiresAuth?: boolean;
+  httpsFallbackToHttp?: boolean;
+  writable?: boolean;
+  warning?: string | null;
+  error?: string | null;
+}
+
+export interface NasProvisionBackendResult {
+  ok: boolean;
+  mode: 'auto' | 'manual';
+  host: string;
+  protocol: NasProtocolId;
+  backendPath: string;
+  createdDirectories: string[];
+  createdFiles: string[];
+  remoteWriteOk: boolean;
+  localBridgeReady: boolean;
+  connectionKeptAlive: true;
+  message: string;
+  instructions?: string[];
+  warning?: string | null;
+}
+
 

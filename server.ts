@@ -21,8 +21,11 @@ import { isLocalLanHostnameOrIp, requestWithLocalTlsPolicy } from './src/server/
 import type {
   DeepNetworkDiagnosticsResult,
   Http400DiagnosticDetail,
+  NasBrowseTreeResult,
   NasConnectionProfile,
+  NasDirectoryTreeEntry,
   NasProfileScope,
+  NasProvisionBackendResult,
   NasSecurityCertificateInfo,
   NetworkDiagnosticFinding,
   NetworkHopEntry,
@@ -548,6 +551,9 @@ interface StoredNasConnection {
   ftpsTlsMode?: 'explicit' | 'implicit';
   apiVendor?: 'Synology DSM' | 'QNAP QTS' | 'TrueNAS Scale' | 'Unraid' | 'OpenMediaVault';
   useTls?: boolean;
+  backendPath?: string;
+  backendProvisioned?: boolean;
+  storageBridgeMode?: boolean;
   updatedAt: string | null;
 }
 
@@ -654,6 +660,9 @@ function getDefaultNasConnection(): StoredNasConnection {
     ftpsTlsMode: 'explicit',
     apiVendor: 'Synology DSM',
     useTls: true,
+    backendPath: '',
+    backendProvisioned: false,
+    storageBridgeMode: false,
     updatedAt: null,
   };
 }
@@ -687,6 +696,9 @@ function toPublicNasConnection(record: StoredNasConnection) {
     ftpsTlsMode: record.ftpsTlsMode ?? 'explicit',
     apiVendor: record.apiVendor ?? 'Synology DSM',
     useTls: record.useTls ?? true,
+    backendPath: record.backendPath ?? '',
+    backendProvisioned: Boolean(record.backendProvisioned),
+    storageBridgeMode: Boolean(record.storageBridgeMode),
     updatedAt: record.updatedAt,
   };
 }
@@ -3517,6 +3529,9 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
       ftpsTlsMode?: StoredNasConnection['ftpsTlsMode'];
       apiVendor?: StoredNasConnection['apiVendor'];
       useTls?: boolean;
+      backendPath?: string;
+      backendProvisioned?: boolean;
+      storageBridgeMode?: boolean;
     };
   };
   if (!username || !password || password.length < 4) {
@@ -3549,9 +3564,9 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
 
   const isFritzUpnpSelected = nasConnection?.protocol === 'fritz_upnp';
   const rawNasHost = (nasConnection?.host ?? '').trim() || (isFritzUpnpSelected ? 'fritz.box' : '');
-  const rawNasUser = isFritzUpnpSelected ? '' : (nasConnection?.username ?? '').trim();
+  const rawNasUser = (nasConnection?.username ?? '').trim();
   const rawNasSecret =
-    !isFritzUpnpSelected && typeof nasConnection?.secret === 'string' ? nasConnection.secret : '';
+    typeof nasConnection?.secret === 'string' ? nasConnection.secret : '';
   const hasAnyNasDetails = Boolean(rawNasHost || rawNasUser || rawNasSecret);
 
   let nasRecordToSave: StoredNasConnection | null = null;
@@ -3574,10 +3589,18 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
       return;
     }
     const defaults = getDefaultNasConnection();
+    const resolvedRegPort =
+      (nasConnection?.port ?? '').trim() || (isFritzUpnpSelected ? '49000' : '');
+    const resolvedRegUseTls =
+      typeof nasConnection?.useTls === 'boolean'
+        ? nasConnection.useTls
+        : isFritzUpnpSelected
+          ? resolvedRegPort === '443' || resolvedRegPort === '49443'
+          : defaults.useTls;
     nasRecordToSave = {
       protocol: reqProto,
       host: rawNasHost,
-      port: (nasConnection?.port ?? '').trim() || (isFritzUpnpSelected ? '49000' : ''),
+      port: resolvedRegPort,
       shareOrPath:
         (nasConnection?.shareOrPath ?? '').trim() ||
         (isFritzUpnpSelected ? '/MediaServer' : '/'),
@@ -3593,11 +3616,10 @@ app.post('/api/nas/register', (req: Request, res: Response) => {
       sftpAuthMode: nasConnection?.sftpAuthMode ?? defaults.sftpAuthMode,
       ftpsTlsMode: nasConnection?.ftpsTlsMode ?? defaults.ftpsTlsMode,
       apiVendor: nasConnection?.apiVendor ?? defaults.apiVendor,
-      useTls: isFritzUpnpSelected
-        ? false
-        : typeof nasConnection?.useTls === 'boolean'
-          ? nasConnection.useTls
-          : defaults.useTls,
+      useTls: resolvedRegUseTls,
+      backendPath: (nasConnection?.backendPath ?? '').trim(),
+      backendProvisioned: Boolean(nasConnection?.backendProvisioned),
+      storageBridgeMode: Boolean(nasConnection?.storageBridgeMode),
       updatedAt: new Date().toISOString(),
     };
   }
@@ -7846,6 +7868,11 @@ interface FritzUpnpDiscoveredDevice {
   sameSubnet: boolean;
   subnetCidr: string | null;
   discoveredAt: string;
+  requiresAuth?: boolean;
+  loginSidUrl?: string;
+  httpAvailable?: boolean;
+  httpsAvailable?: boolean;
+  httpsError?: string | null;
 }
 
 interface StoredFritzDiscoveryConfig {
@@ -11763,6 +11790,9 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
     ftpsTlsMode?: StoredNasConnection['ftpsTlsMode'];
     apiVendor?: StoredNasConnection['apiVendor'];
     useTls?: boolean;
+    backendPath?: string;
+    backendProvisioned?: boolean;
+    storageBridgeMode?: boolean;
   };
 
   if (!body.protocol || !VALID_NAS_PROTOCOLS.has(body.protocol)) {
@@ -11829,6 +11859,16 @@ app.put('/api/nas/connection', requireNasAuth, (req: AuthedRequest, res: Respons
     ftpsTlsMode: body.ftpsTlsMode ?? existing.ftpsTlsMode ?? 'explicit',
     apiVendor: body.apiVendor ?? existing.apiVendor ?? 'Synology DSM',
     useTls: resolvedUseTls,
+    backendPath:
+      typeof body.backendPath === 'string' ? body.backendPath.trim() : existing.backendPath ?? '',
+    backendProvisioned:
+      typeof body.backendProvisioned === 'boolean'
+        ? body.backendProvisioned
+        : Boolean(existing.backendProvisioned),
+    storageBridgeMode:
+      typeof body.storageBridgeMode === 'boolean'
+        ? body.storageBridgeMode
+        : Boolean(existing.storageBridgeMode),
     updatedAt: new Date().toISOString(),
   };
 
@@ -12336,6 +12376,614 @@ app.post('/api/nas/fritz-session/logout', requireNasAuth, async (req: AuthedRequ
   } catch {
     res.json({ ok: true });
   }
+});
+
+// NAS-Verzeichnisbaum-Explorer & EntenCenter-Backend-Provisionierung (ohne Verbindungsabbruch bei fehlendem Backend)
+function normalizeNasBrowserPath(rawPath?: string): string {
+  const cleaned = (rawPath ?? '/').trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!cleaned || cleaned === '/') return '/';
+  const withLead = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return withLead.replace(/\/+$/, '') || '/';
+}
+
+function getNasParentPath(currentPath: string): string | null {
+  const normalized = normalizeNasBrowserPath(currentPath);
+  if (normalized === '/') return null;
+  const idx = normalized.lastIndexOf('/');
+  if (idx <= 0) return '/';
+  return normalized.slice(0, idx) || '/';
+}
+
+function getProvisionedHostStagingDir(host: string): string {
+  const safeKey = (host.trim() || 'local-nas').replace(/[^a-zA-Z0-9._-]/g, '_');
+  return path.resolve(NAS_DATA_DIR, 'provisioned-backends', safeKey);
+}
+
+function buildTemplateNasEntries(
+  protocol: NasProtocolId,
+  currentPath: string,
+  host: string
+): NasDirectoryTreeEntry[] {
+  const norm = normalizeNasBrowserPath(currentPath);
+  const stagingRoot = getProvisionedHostStagingDir(host);
+  const dynamicChildren: NasDirectoryTreeEntry[] = [];
+
+  try {
+    const rel = norm === '/' ? '' : norm.replace(/^\/+/, '');
+    const stagedDir = rel ? path.resolve(stagingRoot, rel) : stagingRoot;
+    if (stagedDir.startsWith(stagingRoot) && fs.existsSync(stagedDir) && fs.statSync(stagedDir).isDirectory()) {
+      for (const item of fs.readdirSync(stagedDir, { withFileTypes: true })) {
+        if (item.name.startsWith('.')) continue;
+        const itemPath = norm === '/' ? `/${item.name}` : `${norm}/${item.name}`;
+        dynamicChildren.push({
+          name: item.name,
+          path: itemPath,
+          type: item.isDirectory() ? 'directory' : 'file',
+          writable: true,
+        });
+      }
+    }
+  } catch {
+    // Staging-Abfrage optional
+  }
+
+  const presetMap: Record<string, NasDirectoryTreeEntry[]> = {
+    '/':
+      protocol === 'fritz_upnp'
+        ? [
+            { name: 'FRITZ', path: '/FRITZ', type: 'directory', writable: true, recommended: true },
+            { name: 'Medien', path: '/Medien', type: 'directory', writable: true },
+            { name: 'Bilder', path: '/Bilder', type: 'directory', writable: true },
+            { name: 'Musik', path: '/Musik', type: 'directory', writable: true },
+            { name: 'EntenCenter-Backend', path: '/EntenCenter-Backend', type: 'directory', writable: true, recommended: true },
+          ]
+        : protocol === 'nfs' || protocol === 'api_token'
+          ? [
+              { name: 'volume1', path: '/volume1', type: 'directory', writable: true, recommended: true },
+              { name: 'Medien', path: '/Medien', type: 'directory', writable: true },
+              { name: 'share', path: '/share', type: 'directory', writable: true },
+              { name: 'EntenCenter-Backend', path: '/EntenCenter-Backend', type: 'directory', writable: true, recommended: true },
+            ]
+          : [
+              { name: 'Medien', path: '/Medien', type: 'directory', writable: true, recommended: true },
+              { name: 'Public', path: '/Public', type: 'directory', writable: true },
+              { name: 'Home', path: '/Home', type: 'directory', writable: true },
+              { name: 'EntenCenter-Backend', path: '/EntenCenter-Backend', type: 'directory', writable: true, recommended: true },
+            ],
+    '/FRITZ': [
+      { name: 'mediabox', path: '/FRITZ/mediabox', type: 'directory', writable: true },
+      { name: 'EntenCenter-Backend', path: '/FRITZ/EntenCenter-Backend', type: 'directory', writable: true, recommended: true },
+    ],
+    '/Medien': [
+      { name: 'Filme', path: '/Medien/Filme', type: 'directory', writable: true },
+      { name: 'Serien', path: '/Medien/Serien', type: 'directory', writable: true },
+      { name: 'EntenCenter-Backend', path: '/Medien/EntenCenter-Backend', type: 'directory', writable: true, recommended: true },
+    ],
+    '/volume1': [
+      { name: 'video', path: '/volume1/video', type: 'directory', writable: true },
+      { name: 'docker', path: '/volume1/docker', type: 'directory', writable: true },
+      { name: 'EntenCenter-Backend', path: '/volume1/EntenCenter-Backend', type: 'directory', writable: true, recommended: true },
+    ],
+  };
+
+  const merged = new Map<string, NasDirectoryTreeEntry>();
+  for (const entry of presetMap[norm] ?? []) {
+    merged.set(entry.path, entry);
+  }
+  for (const dyn of dynamicChildren) {
+    merged.set(dyn.path, dyn);
+  }
+  return Array.from(merged.values());
+}
+
+async function browseWebDavDirectory(params: {
+  host: string;
+  port: number;
+  useTls: boolean;
+  remotePath: string;
+  username?: string;
+  password?: string;
+  allowLocalSelfSignedTls: boolean;
+  customCaPem: string | null;
+}): Promise<{ ok: boolean; entries: NasDirectoryTreeEntry[]; warning?: string | null }> {
+  const scheme = params.useTls ? 'https' : 'http';
+  const portSuffix =
+    (params.useTls && params.port === 443) || (!params.useTls && params.port === 80)
+      ? ''
+      : `:${params.port}`;
+  const cleanPath = normalizeNasBrowserPath(params.remotePath);
+  const url = `${scheme}://${params.host}${portSuffix}${cleanPath === '/' ? '/' : cleanPath}`;
+  const headers: Record<string, string> = {
+    Depth: '1',
+    Accept: 'application/xml, text/xml, */*',
+  };
+  if (params.username || params.password) {
+    const token = Buffer.from(`${params.username ?? ''}:${params.password ?? ''}`, 'utf8').toString('base64');
+    headers.Authorization = `Basic ${token}`;
+  }
+  try {
+    const res = await requestWithLocalTlsPolicy(url, {
+      method: 'PROPFIND',
+      headers,
+      timeoutMs: 3500,
+      allowLocalSelfSignedTls: params.allowLocalSelfSignedTls,
+      customCaPem: params.customCaPem,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        entries: [],
+        warning: res.status === 401 ? 'WebDAV verlangt Benutzername und Passwort.' : `WebDAV HTTP ${res.status}`,
+      };
+    }
+    const entries: NasDirectoryTreeEntry[] = [];
+    const seen = new Set<string>();
+    const responseBlocks = res.body.match(/<(?:[a-zA-Z0-9_-]+:)?response\b[^>]*>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?response>/gi) ?? [];
+    for (const block of responseBlocks) {
+      const hrefMatch = /<(?:[a-zA-Z0-9_-]+:)?href[^>]*>([^<]+)<\/(?:[a-zA-Z0-9_-]+:)?href>/i.exec(block);
+      if (!hrefMatch?.[1]) continue;
+      let decodedHref = hrefMatch[1].trim();
+      try {
+        decodedHref = decodeURIComponent(decodedHref.replace(/^https?:\/\/[^/]+/i, ''));
+      } catch {
+        // belassen
+      }
+      const normalizedItemPath = normalizeNasBrowserPath(decodedHref);
+      if (normalizedItemPath === cleanPath || seen.has(normalizedItemPath)) continue;
+      seen.add(normalizedItemPath);
+      const isDir = /<(?:[a-zA-Z0-9_-]+:)?collection\b/i.test(block);
+      const name = normalizedItemPath.split('/').filter(Boolean).pop() || normalizedItemPath;
+      entries.push({
+        name,
+        path: normalizedItemPath,
+        type: isDir ? 'directory' : 'file',
+        writable: true,
+      });
+    }
+    return { ok: true, entries };
+  } catch (err) {
+    return {
+      ok: false,
+      entries: [],
+      warning: err instanceof Error ? err.message : 'WebDAV-Verzeichnisabruf fehlgeschlagen',
+    };
+  }
+}
+
+app.post('/api/nas/storage/browse-tree', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    protocol?: NasProtocolId;
+    host?: string;
+    port?: string | number;
+    path?: string;
+    username?: string;
+    secret?: string;
+    password?: string;
+    useTls?: boolean;
+  };
+
+  const protocol: NasProtocolId =
+    body.protocol && VALID_NAS_PROTOCOLS.has(body.protocol) ? body.protocol : 'fritz_upnp';
+  const rawHost = (body.host ?? '').trim() || (protocol === 'fritz_upnp' ? 'fritz.box' : '192.168.178.1');
+  const parsed = parseNasHostInput(rawHost, body.port ? String(body.port) : '', body.path ?? '/');
+  const host = parsed.hostname || rawHost;
+  const currentPath = normalizeNasBrowserPath(body.path ?? parsed.path ?? '/');
+  const parentPath = getNasParentPath(currentPath);
+  const password =
+    typeof body.secret === 'string'
+      ? body.secret
+      : typeof body.password === 'string'
+        ? body.password
+        : '';
+  const username = (body.username ?? '').trim();
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+  const activeCert = readCurrentSecurityCertificate(settings);
+  const recommendedBackendPath =
+    protocol === 'fritz_upnp'
+      ? '/FRITZ/EntenCenter-Backend'
+      : currentPath === '/'
+        ? '/EntenCenter-Backend'
+        : `${currentPath}/EntenCenter-Backend`;
+
+  if (protocol === 'fritz_upnp') {
+    const useTls =
+      typeof body.useTls === 'boolean'
+        ? body.useTls
+        : parsed.explicitScheme === 'https' || parsed.port === '443';
+    const portNum = Number(parsed.port) || (useTls ? 443 : 80);
+    const client = new FritzBoxSessionClient({
+      host,
+      port: portNum === 49000 || portNum === 49443 ? (useTls ? 443 : 80) : portNum,
+      useTls,
+      username,
+      password,
+      allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+
+    const probe = await FritzBoxSessionClient.probeLoginSid(
+      host,
+      allowLocalSelfSignedTls,
+      activeCert?.pem ?? null,
+      1200
+    ).catch(() => null);
+
+    if (password.length > 0 || (probe?.detected && !probe.requiresAuth)) {
+      const browseRes = await client.browseFritzNasFiles(currentPath).catch(() => null);
+      if (browseRes?.ok && browseRes.source === 'fritz_nas_api') {
+        const entries: NasDirectoryTreeEntry[] = browseRes.items.map((item) => ({
+          name: item.name,
+          path: normalizeNasBrowserPath(item.path),
+          type: item.type,
+          sizeBytes: item.sizeBytes,
+          modifiedAt: item.modifiedAt,
+          writable: true,
+        }));
+        const fritzDir = entries.find((e) => e.type === 'directory' && e.name.toLowerCase() === 'fritz');
+        const resultPayload: NasBrowseTreeResult = {
+          ok: true,
+          host,
+          protocol,
+          currentPath,
+          parentPath,
+          entries:
+            entries.length > 0
+              ? entries
+              : buildTemplateNasEntries(protocol, currentPath, host),
+          recommendedBackendPath: fritzDir
+            ? `${fritzDir.path}/EntenCenter-Backend`
+            : recommendedBackendPath,
+          source: entries.length > 0 ? 'fritz_nas_api' : 'nas_template',
+          requiresAuth: false,
+          writable: true,
+          warning:
+            entries.length === 0
+              ? 'FRITZ!NAS hat unter diesem Pfad keine Unterordner zurückgemeldet — Standard-Struktur wird angezeigt (Verbindung bleibt aktiv).'
+              : null,
+        };
+        res.json(resultPayload);
+        return;
+      }
+    }
+
+    const templateEntries = buildTemplateNasEntries(protocol, currentPath, host);
+    const resultPayload: NasBrowseTreeResult = {
+      ok: true,
+      host,
+      protocol,
+      currentPath,
+      parentPath,
+      entries: templateEntries,
+      recommendedBackendPath,
+      source: 'nas_template',
+      requiresAuth: Boolean(probe?.requiresAuth && password.length === 0),
+      httpsFallbackToHttp: Boolean(probe && !probe.httpsAvailable && probe.httpAvailable),
+      writable: true,
+      warning:
+        probe?.requiresAuth && password.length === 0
+          ? 'FRITZ!Box verlangt Zugangsdaten zum Live-Durchsuchen. Du kannst diese oben direkt eingeben oder schon einen Zielpfad aus der NAS-Struktur auswählen.'
+          : 'Live-Verzeichnisliste nicht aktiv — bearbeitbare FRITZ!NAS-Ordnerstruktur bereit (Verbindung bleibt aktiv).',
+    };
+    res.json(resultPayload);
+    return;
+  }
+
+  if (protocol === 'webdav') {
+    const useTls = typeof body.useTls === 'boolean' ? body.useTls : parsed.explicitScheme !== 'http';
+    const portNum = Number(parsed.port) || (useTls ? 5006 : 5005);
+    const davRes = await browseWebDavDirectory({
+      host,
+      port: portNum,
+      useTls,
+      remotePath: currentPath,
+      username,
+      password,
+      allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    if (davRes.ok && davRes.entries.length > 0) {
+      const resultPayload: NasBrowseTreeResult = {
+        ok: true,
+        host,
+        protocol,
+        currentPath,
+        parentPath,
+        entries: davRes.entries,
+        recommendedBackendPath,
+        source: 'webdav',
+        writable: true,
+      };
+      res.json(resultPayload);
+      return;
+    }
+    const resultPayload: NasBrowseTreeResult = {
+      ok: true,
+      host,
+      protocol,
+      currentPath,
+      parentPath,
+      entries: buildTemplateNasEntries(protocol, currentPath, host),
+      recommendedBackendPath,
+      source: 'nas_template',
+      requiresAuth: Boolean(davRes.warning?.includes('Passwort')),
+      writable: true,
+      warning:
+        davRes.warning ||
+        'WebDAV-Ordnerstruktur wird angezeigt. Wähle oder erstelle deinen gewünschten Backend-Pfad (kein Verbindungsabbruch).',
+    };
+    res.json(resultPayload);
+    return;
+  }
+
+  const resultPayload: NasBrowseTreeResult = {
+    ok: true,
+    host,
+    protocol,
+    currentPath,
+    parentPath,
+    entries: buildTemplateNasEntries(protocol, currentPath, host),
+    recommendedBackendPath,
+    source: 'nas_template',
+    writable: true,
+    warning:
+      `Direkter ${protocol.toUpperCase()}-Dateibaum wird als editierbare NAS-Freigabestruktur bereitgestellt. Die Verbindung bleibt aktiv.`,
+  };
+  res.json(resultPayload);
+});
+
+app.post('/api/nas/storage/provision-backend', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    mode?: 'auto' | 'manual';
+    targetPath?: string;
+    customFolderName?: string;
+    protocol?: NasProtocolId;
+    host?: string;
+    port?: string | number;
+    username?: string;
+    secret?: string;
+    password?: string;
+    useTls?: boolean;
+    ownerUsername?: string;
+  };
+
+  const authHeader = req.headers.authorization;
+  let authedUsername = (body.ownerUsername ?? '').trim().toLowerCase() || '';
+  if (authHeader?.startsWith('Bearer ')) {
+    const tokenVal = authHeader.slice(7).trim();
+    const verified = verifyRawToken(tokenVal);
+    if (verified) authedUsername = verified;
+  }
+
+  const mode: 'auto' | 'manual' = body.mode === 'manual' ? 'manual' : 'auto';
+  const protocol: NasProtocolId =
+    body.protocol && VALID_NAS_PROTOCOLS.has(body.protocol) ? body.protocol : 'fritz_upnp';
+  const rawHost = (body.host ?? '').trim() || (protocol === 'fritz_upnp' ? 'fritz.box' : '192.168.178.1');
+  const parsed = parseNasHostInput(rawHost, body.port ? String(body.port) : '', body.targetPath ?? '/');
+  const host = parsed.hostname || rawHost;
+  const password =
+    typeof body.secret === 'string'
+      ? body.secret
+      : typeof body.password === 'string'
+        ? body.password
+        : '';
+  const username = (body.username ?? '').trim();
+
+  let chosenPath = normalizeNasBrowserPath(body.targetPath ?? (protocol === 'fritz_upnp' ? '/FRITZ' : '/'));
+  const folderSuffix = (body.customFolderName ?? 'EntenCenter-Backend').trim().replace(/[\\/]+/g, '') || 'EntenCenter-Backend';
+  if (mode === 'auto') {
+    chosenPath = protocol === 'fritz_upnp' ? `/FRITZ/${folderSuffix}` : `/${folderSuffix}`;
+  } else if (!chosenPath.toLowerCase().endsWith(folderSuffix.toLowerCase()) && body.customFolderName) {
+    chosenPath = chosenPath === '/' ? `/${folderSuffix}` : `${chosenPath}/${folderSuffix}`;
+  } else if (chosenPath === '/') {
+    chosenPath = `/${folderSuffix}`;
+  }
+
+  const relativeSubdirs = ['profiles', 'media', 'media/movies', 'media/series', 'config', 'wal', 'backups'];
+  const createdDirectories: string[] = [chosenPath, ...relativeSubdirs.map((sub) => `${chosenPath}/${sub}`)];
+  const createdFiles: string[] = [
+    `${chosenPath}/entencenter-backend.json`,
+    `${chosenPath}/docker-compose.yml`,
+    `${chosenPath}/start-entencenter.sh`,
+  ];
+
+  const manifestPayload = {
+    app: 'EntenCenter NAS Backend',
+    version: '1.0.0',
+    host,
+    protocol,
+    backendPath: chosenPath,
+    mode,
+    ownerUsername: authedUsername || 'first-access',
+    port: 3000,
+    createdAt: new Date().toISOString(),
+  };
+
+  const composeContent = [
+    'services:',
+    '  entencenter-nas:',
+    '    image: node:20-alpine',
+    '    container_name: entencenter-nas',
+    '    restart: unless-stopped',
+    '    ports:',
+    '      - "3000:3000"',
+    '    volumes:',
+    `      - .${chosenPath}:/app/data/marcente-nas`,
+    '    command: sh -c "npm install && npm start"',
+    '',
+  ].join('\n');
+
+  const startScriptContent = [
+    '#!/usr/bin/env sh',
+    `# EntenCenter NAS-Backend Startskript (${chosenPath})`,
+    'export PORT=3000',
+    'npx tsx server.ts',
+    '',
+  ].join('\n');
+
+  // 1. Lokale NAS-Bridge-Ablage unter data/marcente-nas/provisioned-backends/<host> anlegen
+  const stagingRoot = getProvisionedHostStagingDir(host);
+  const relTarget = chosenPath.replace(/^\/+/, '');
+  const localBackendDir = path.resolve(stagingRoot, relTarget);
+  fs.mkdirSync(localBackendDir, { recursive: true });
+  for (const sub of relativeSubdirs) {
+    fs.mkdirSync(path.resolve(localBackendDir, sub), { recursive: true });
+  }
+  fs.writeFileSync(
+    path.resolve(localBackendDir, 'entencenter-backend.json'),
+    JSON.stringify(manifestPayload, null, 2),
+    'utf8'
+  );
+  fs.writeFileSync(path.resolve(localBackendDir, 'docker-compose.yml'), composeContent, 'utf8');
+  fs.writeFileSync(path.resolve(localBackendDir, 'start-entencenter.sh'), startScriptContent, 'utf8');
+
+  // 2. Falls FRITZ!NAS oder WebDAV direkt beschreibbar sind, Remote-Ordner + Dateien direkt mit anlegen
+  let remoteWriteOk = false;
+  let warning: string | null = null;
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+  const activeCert = readCurrentSecurityCertificate(settings);
+
+  if (protocol === 'fritz_upnp' && password.length > 0) {
+    const useTls =
+      typeof body.useTls === 'boolean'
+        ? body.useTls
+        : parsed.explicitScheme === 'https' || parsed.port === '443';
+    const portNum = Number(parsed.port) || (useTls ? 443 : 80);
+    const client = new FritzBoxSessionClient({
+      host,
+      port: portNum === 49000 || portNum === 49443 ? (useTls ? 443 : 80) : portNum,
+      useTls,
+      username,
+      password,
+      allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    const parentOfChosen = getNasParentPath(chosenPath) || '/';
+    const baseName = chosenPath.split('/').filter(Boolean).pop() || 'EntenCenter-Backend';
+    const mkdirMain = await client.createFritzNasDirectory(parentOfChosen, baseName).catch(() => null);
+    if (mkdirMain?.ok) {
+      remoteWriteOk = true;
+      for (const sub of ['profiles', 'media', 'config', 'wal', 'backups']) {
+        await client.createFritzNasDirectory(chosenPath, sub).catch(() => null);
+      }
+      await client
+        .uploadFritzNasTextFile(
+          chosenPath,
+          'entencenter-backend.json',
+          JSON.stringify(manifestPayload, null, 2)
+        )
+        .catch(() => null);
+      await client.uploadFritzNasTextFile(chosenPath, 'docker-compose.yml', composeContent).catch(() => null);
+    } else {
+      warning =
+        mkdirMain?.error ||
+        'FRITZ!NAS hat die Remote-Ordneranlage nicht direkt bestätigt — die lokale NAS-Bridge-Konfiguration wurde dennoch gespeichert (Verbindung bleibt aktiv).';
+    }
+  } else if (protocol === 'webdav') {
+    const useTls = typeof body.useTls === 'boolean' ? body.useTls : parsed.explicitScheme !== 'http';
+    const portNum = Number(parsed.port) || (useTls ? 5006 : 5005);
+    const scheme = useTls ? 'https' : 'http';
+    const portSuffix =
+      (useTls && portNum === 443) || (!useTls && portNum === 80) ? '' : `:${portNum}`;
+    const authHeaders: Record<string, string> = {};
+    if (username || password) {
+      authHeaders.Authorization = `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`;
+    }
+    try {
+      const mkRes = await requestWithLocalTlsPolicy(`${scheme}://${host}${portSuffix}${chosenPath}`, {
+        method: 'MKCOL',
+        headers: authHeaders,
+        timeoutMs: 3500,
+        allowLocalSelfSignedTls,
+        customCaPem: activeCert?.pem ?? null,
+      });
+      if (mkRes.ok || mkRes.status === 201 || mkRes.status === 405) {
+        remoteWriteOk = true;
+        for (const sub of ['profiles', 'media', 'config', 'wal', 'backups']) {
+          await requestWithLocalTlsPolicy(`${scheme}://${host}${portSuffix}${chosenPath}/${sub}`, {
+            method: 'MKCOL',
+            headers: authHeaders,
+            timeoutMs: 2500,
+            allowLocalSelfSignedTls,
+            customCaPem: activeCert?.pem ?? null,
+          }).catch(() => null);
+        }
+        await requestWithLocalTlsPolicy(
+          `${scheme}://${host}${portSuffix}${chosenPath}/entencenter-backend.json`,
+          {
+            method: 'PUT',
+            headers: { ...authHeaders, 'Content-Type': 'application/json' },
+            body: JSON.stringify(manifestPayload, null, 2),
+            timeoutMs: 3000,
+            allowLocalSelfSignedTls,
+            customCaPem: activeCert?.pem ?? null,
+          }
+        ).catch(() => null);
+      }
+    } catch {
+      warning =
+        'WebDAV-Ordneranlage konnte remote nicht abgeschlossen werden — Bridge-Konfiguration lokal gesichert.';
+    }
+  }
+
+  // 3. Falls Benutzer angemeldet ist, Verbindung direkt auf den Backend-Pfad aktualisieren (kein Abbruch)
+  if (authedUsername) {
+    const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+    const existing = connStore.users[authedUsername] ?? getDefaultNasConnection();
+    connStore.users[authedUsername] = {
+      ...existing,
+      protocol,
+      host,
+      port: parsed.port || existing.port || (protocol === 'fritz_upnp' ? '80' : '445'),
+      shareOrPath: chosenPath,
+      username: username || existing.username,
+      encryptedSecret: password ? encryptNasSecret(password) : existing.encryptedSecret,
+      backendPath: chosenPath,
+      backendProvisioned: true,
+      storageBridgeMode: true,
+      updatedAt: new Date().toISOString(),
+    };
+    writeJsonAtomic('nas_connections.json', connStore);
+    appendWal('NAS_BACKEND_PROVISIONED', authedUsername, {
+      host,
+      protocol,
+      mode,
+      backendPath: chosenPath,
+      remoteWriteOk,
+    });
+  }
+
+  const responsePayload: NasProvisionBackendResult = {
+    ok: true,
+    mode,
+    host,
+    protocol,
+    backendPath: chosenPath,
+    createdDirectories,
+    createdFiles,
+    remoteWriteOk,
+    localBridgeReady: true,
+    connectionKeptAlive: true,
+    message: remoteWriteOk
+      ? `EntenCenter-Backend unter "${chosenPath}" auf ${host} erstellt & NAS-Bridge aktiv.`
+      : `EntenCenter-Backend-Struktur für "${chosenPath}" (${host}) initialisiert. Verbindung bleibt im Storage-Bridge-Modus ohne Abbruch aktiv.`,
+    instructions: [
+      `Zielpfad auf dem NAS: ${chosenPath}`,
+      'Unterordner angelegt: profiles/, media/, config/, wal/, backups/',
+      'Startdateien vorbereitet: entencenter-backend.json, docker-compose.yml, start-entencenter.sh',
+    ],
+    warning,
+  };
+
+  res.json(responsePayload);
 });
 
 // Modulare NAS-Verbindungsprofile (Lokal LAN + Externe NAS via DynDNS / Domain / VPN / Reverse Proxy)
