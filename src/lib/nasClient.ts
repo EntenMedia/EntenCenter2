@@ -120,6 +120,8 @@ interface AndroidBridgeWindow extends Window {
     fritzBoxChallengeLogin?: (requestJson: string) => string;
     browseFritzNasDirectories?: (requestJson: string) => string;
     provisionFritzNasBackend?: (requestJson: string) => string;
+    browseNasDirectories?: (requestJson: string) => string;
+    provisionNasBackend?: (requestJson: string) => string;
     probeUniversalNas?: (requestJson: string) => string;
     testNasProtocolConnection?: (requestJson: string) => string;
   };
@@ -1325,9 +1327,9 @@ async function runAndroidBridgeDiscovery(): Promise<DiscoveredNasDevice[]> {
     return [];
   }
 
-  const deadline = Date.now() + 3400;
+  const deadline = Date.now() + 7000;
   while (Date.now() < deadline) {
-    await new Promise((resolve) => window.setTimeout(resolve, 250));
+    await new Promise((resolve) => window.setTimeout(resolve, 150));
     try {
       const raw = bridge.getLocalNetworkScanResult();
       if (!raw) continue;
@@ -2556,10 +2558,13 @@ export async function browseNasDirectoryTree(request: {
   host: string;
   port?: string | number;
   path?: string;
+  shareOrPath?: string;
   username?: string;
   password?: string;
   secret?: string;
+  fritzUsername?: string;
   fritzPassword?: string;
+  domainOrWorkgroup?: string;
   useTls?: boolean;
   serverBaseUrl?: string;
   token?: string | null;
@@ -2568,29 +2573,46 @@ export async function browseNasDirectoryTree(request: {
   const currentPath = normalizeClientNasPath(request.path ?? '/');
   const password = request.secret ?? request.password ?? '';
   const effectiveFritzPass = request.fritzPassword?.trim() ? request.fritzPassword : password;
+  const effectiveSmbPass = password || effectiveFritzPass;
+  const effectiveUser = (request.username ?? request.fritzUsername ?? '').trim();
   const shouldUseNativeFritzBridge =
     request.protocol === 'fritz_upnp' ||
     Boolean(request.fritzPassword?.trim()) ||
     host.toLowerCase().includes('fritz');
 
-  // 1. In der Android-APK für FRITZ!Box/FRITZ!NAS direkt nativ über das lokale WLAN abfragen
-  if (isNativeAndroidShell() && shouldUseNativeFritzBridge) {
+  // 1. In der Android-APK für alle NAS-Protokolle (FRITZ!NAS + SMB2 + WebDAV) direkt nativ im lokalen WLAN abfragen
+  if (isNativeAndroidShell()) {
     try {
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
-      if (bridge?.browseFritzNasDirectories) {
-        const raw = bridge.browseFritzNasDirectories(
-          JSON.stringify({
-            host,
-            port: request.port ? Number(request.port) : request.useTls ? 443 : 80,
-            path: currentPath,
-            username: request.username ?? '',
-            password: effectiveFritzPass,
-            useTls: Boolean(request.useTls),
-          })
-        );
-        if (raw) {
-          const parsed = JSON.parse(raw) as NasBrowseTreeResult;
-          if (parsed && Array.isArray(parsed.entries)) {
+      const bridgePayload = JSON.stringify({
+        protocol: request.protocol,
+        host,
+        port: request.port
+          ? Number(request.port)
+          : request.protocol === 'smb'
+            ? 445
+            : request.useTls
+              ? 443
+              : 80,
+        path: currentPath,
+        shareOrPath: request.shareOrPath ?? (request.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+        username: effectiveUser,
+        fritzUsername: (request.fritzUsername ?? effectiveUser).trim(),
+        password: request.protocol === 'smb' ? effectiveSmbPass : effectiveFritzPass,
+        secret: password,
+        fritzPassword: effectiveFritzPass,
+        domainOrWorkgroup: request.domainOrWorkgroup ?? '',
+        useTls: Boolean(request.useTls),
+      });
+      const raw = bridge?.browseNasDirectories
+        ? bridge.browseNasDirectories(bridgePayload)
+        : shouldUseNativeFritzBridge && bridge?.browseFritzNasDirectories
+          ? bridge.browseFritzNasDirectories(bridgePayload)
+          : '';
+      if (raw) {
+        const parsed = JSON.parse(raw) as NasBrowseTreeResult;
+        if (parsed && Array.isArray(parsed.entries)) {
+          if (parsed.source === 'nas_template') {
             const extraCustom = readLocalProvisionedFoldersForHost(host);
             if (extraCustom.length > 0 && currentPath === '/') {
               const seen = new Set(parsed.entries.map((e) => e.path));
@@ -2607,8 +2629,8 @@ export async function browseNasDirectoryTree(request: {
                 }
               }
             }
-            return parsed;
           }
+          return parsed;
         }
       }
     } catch {
@@ -2633,8 +2655,12 @@ export async function browseNasDirectoryTree(request: {
           host,
           port: request.port ?? '',
           path: currentPath,
-          username: request.username ?? '',
+          shareOrPath: request.shareOrPath ?? '',
+          username: effectiveUser,
           secret: password,
+          fritzUsername: (request.fritzUsername ?? effectiveUser).trim(),
+          fritzPassword: effectiveFritzPass,
+          domainOrWorkgroup: request.domainOrWorkgroup ?? '',
           useTls: request.useTls,
         }),
       });
@@ -2654,15 +2680,19 @@ export async function browseNasDirectoryTree(request: {
 
 export async function provisionNasBackend(request: {
   mode: 'auto' | 'manual';
+  createSingleFolder?: boolean;
   targetPath: string;
   customFolderName?: string;
+  shareOrPath?: string;
   protocol: NasProtocolId;
   host: string;
   port?: string | number;
   username?: string;
   password?: string;
   secret?: string;
+  fritzUsername?: string;
   fritzPassword?: string;
+  domainOrWorkgroup?: string;
   useTls?: boolean;
   ownerUsername?: string;
   serverBaseUrl?: string;
@@ -2671,49 +2701,80 @@ export async function provisionNasBackend(request: {
   const host = request.host.trim() || (request.protocol === 'fritz_upnp' ? 'fritz.box' : '192.168.178.1');
   const password = request.secret ?? request.password ?? '';
   const effectiveFritzPass = request.fritzPassword?.trim() ? request.fritzPassword : password;
+  const effectiveSmbPass = password || effectiveFritzPass;
+  const effectiveUser = (request.username ?? request.fritzUsername ?? '').trim();
+  const createSingleFolder = Boolean(request.createSingleFolder);
   const shouldUseNativeFritzBridge =
     request.protocol === 'fritz_upnp' ||
     Boolean(request.fritzPassword?.trim()) ||
     host.toLowerCase().includes('fritz');
-  let chosenPath = normalizeClientNasPath(request.targetPath || (request.protocol === 'fritz_upnp' ? '/FRITZ/EntenCenter-Backend' : '/EntenCenter-Backend'));
-  const cleanFolder = (request.customFolderName ?? '').trim().replace(/[\\/]+/g, '');
-  if (cleanFolder && !chosenPath.toLowerCase().endsWith(cleanFolder.toLowerCase())) {
-    chosenPath = chosenPath === '/' ? `/${cleanFolder}` : `${chosenPath}/${cleanFolder}`;
-  }
-  if (request.mode === 'auto') {
-    chosenPath = request.protocol === 'fritz_upnp' ? '/FRITZ/EntenCenter-Backend' : '/EntenCenter-Backend';
+
+  let chosenPath = normalizeClientNasPath(
+    request.targetPath || (request.protocol === 'fritz_upnp' ? '/FRITZ/EntenCenter-Backend' : '/EntenCenter-Backend')
+  );
+  if (!createSingleFolder) {
+    const cleanFolder = (request.customFolderName ?? '').trim().replace(/[\\/]+/g, '');
+    if (cleanFolder && !chosenPath.toLowerCase().endsWith(cleanFolder.toLowerCase())) {
+      chosenPath = chosenPath === '/' ? `/${cleanFolder}` : `${chosenPath}/${cleanFolder}`;
+    }
+    if (request.mode === 'auto' && !request.targetPath) {
+      chosenPath = request.protocol === 'fritz_upnp' ? '/FRITZ/EntenCenter-Backend' : '/EntenCenter-Backend';
+    } else if (chosenPath === '/') {
+      chosenPath = '/EntenCenter-Backend';
+    }
   } else if (chosenPath === '/') {
-    chosenPath = '/EntenCenter-Backend';
+    chosenPath = '/EntenCenter';
   }
 
   // Immer in lokaler Bridge merken, damit die Dateistruktur sofort sichtbar & persistent bleibt
-  saveLocalProvisionedBackendFolder(host, request.protocol, chosenPath, [
-    `${chosenPath}/profiles`,
-    `${chosenPath}/media`,
-    `${chosenPath}/config`,
-    `${chosenPath}/wal`,
-  ]);
+  saveLocalProvisionedBackendFolder(
+    host,
+    request.protocol,
+    chosenPath,
+    createSingleFolder
+      ? []
+      : [
+          `${chosenPath}/profiles`,
+          `${chosenPath}/media`,
+          `${chosenPath}/config`,
+          `${chosenPath}/wal`,
+        ]
+  );
 
-  if (isNativeAndroidShell() && shouldUseNativeFritzBridge) {
+  if (isNativeAndroidShell()) {
     try {
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
-      if (bridge?.provisionFritzNasBackend) {
-        const raw = bridge.provisionFritzNasBackend(
-          JSON.stringify({
-            mode: request.mode,
-            targetPath: chosenPath,
-            host,
-            port: request.port ? Number(request.port) : request.useTls ? 443 : 80,
-            username: request.username ?? '',
-            password: effectiveFritzPass,
-            useTls: Boolean(request.useTls),
-          })
-        );
-        if (raw) {
-          const parsed = JSON.parse(raw) as NasProvisionBackendResult;
-          if (parsed && parsed.ok) {
-            return parsed;
-          }
+      const bridgePayload = JSON.stringify({
+        mode: request.mode,
+        createSingleFolder,
+        targetPath: chosenPath,
+        shareOrPath: request.shareOrPath ?? (request.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+        protocol: request.protocol,
+        host,
+        port: request.port
+          ? Number(request.port)
+          : request.protocol === 'smb'
+            ? 445
+            : request.useTls
+              ? 443
+              : 80,
+        username: effectiveUser,
+        fritzUsername: (request.fritzUsername ?? effectiveUser).trim(),
+        password: request.protocol === 'smb' ? effectiveSmbPass : effectiveFritzPass,
+        secret: password,
+        fritzPassword: effectiveFritzPass,
+        domainOrWorkgroup: request.domainOrWorkgroup ?? '',
+        useTls: Boolean(request.useTls),
+      });
+      const raw = bridge?.provisionNasBackend
+        ? bridge.provisionNasBackend(bridgePayload)
+        : shouldUseNativeFritzBridge && bridge?.provisionFritzNasBackend
+          ? bridge.provisionFritzNasBackend(bridgePayload)
+          : '';
+      if (raw) {
+        const parsed = JSON.parse(raw) as NasProvisionBackendResult;
+        if (parsed && parsed.ok) {
+          return parsed;
         }
       }
     } catch {
@@ -2736,13 +2797,18 @@ export async function provisionNasBackend(request: {
         headers,
         body: JSON.stringify({
           mode: request.mode,
+          createSingleFolder,
           targetPath: chosenPath,
           customFolderName: request.customFolderName,
+          shareOrPath: request.shareOrPath ?? '',
           protocol: request.protocol,
           host,
           port: request.port ?? '',
-          username: request.username ?? '',
+          username: effectiveUser,
           secret: password,
+          fritzUsername: (request.fritzUsername ?? effectiveUser).trim(),
+          fritzPassword: effectiveFritzPass,
+          domainOrWorkgroup: request.domainOrWorkgroup ?? '',
           useTls: request.useTls,
           ownerUsername: request.ownerUsername,
         }),
@@ -2761,29 +2827,37 @@ export async function provisionNasBackend(request: {
     host,
     protocol: request.protocol,
     backendPath: chosenPath,
-    createdDirectories: [
-      chosenPath,
-      `${chosenPath}/profiles`,
-      `${chosenPath}/media`,
-      `${chosenPath}/media/movies`,
-      `${chosenPath}/media/series`,
-      `${chosenPath}/config`,
-      `${chosenPath}/wal`,
-      `${chosenPath}/backups`,
-    ],
-    createdFiles: [
-      `${chosenPath}/entencenter-backend.json`,
-      `${chosenPath}/docker-compose.yml`,
-      `${chosenPath}/start-entencenter.sh`,
-    ],
+    createdDirectories: createSingleFolder
+      ? [chosenPath]
+      : [
+          chosenPath,
+          `${chosenPath}/profiles`,
+          `${chosenPath}/media`,
+          `${chosenPath}/media/movies`,
+          `${chosenPath}/media/series`,
+          `${chosenPath}/config`,
+          `${chosenPath}/wal`,
+          `${chosenPath}/backups`,
+        ],
+    createdFiles: createSingleFolder
+      ? []
+      : [
+          `${chosenPath}/entencenter-backend.json`,
+          `${chosenPath}/docker-compose.yml`,
+          `${chosenPath}/start-entencenter.sh`,
+        ],
     remoteWriteOk: false,
     localBridgeReady: true,
     connectionKeptAlive: true,
-    message: `EntenCenter-Backend-Pfad "${chosenPath}" für ${host} eingerichtet. Verbindung bleibt im Storage-Bridge-Modus ohne Abbruch aktiv.`,
-    instructions: [
-      `Gewählter NAS-Zielpfad: ${chosenPath}`,
-      'Unterordner vorbereitet: profiles/, media/, config/, wal/, backups/',
-    ],
+    message: createSingleFolder
+      ? `Ordner "${chosenPath}" für ${host} lokal vorgemerkt (Verbindung bleibt aktiv).`
+      : `EntenCenter-Backend-Pfad "${chosenPath}" für ${host} eingerichtet. Verbindung bleibt im Storage-Bridge-Modus ohne Abbruch aktiv.`,
+    instructions: createSingleFolder
+      ? [`Zielordner: ${chosenPath}`]
+      : [
+          `Gewählter NAS-Zielpfad: ${chosenPath}`,
+          'Unterordner vorbereitet: profiles/, media/, config/, wal/, backups/',
+        ],
   };
 }
 
@@ -3022,11 +3096,26 @@ export async function testUniversalNasConnection(
             ok?: boolean;
             verification?: NasProtocolVerificationResult | null;
             error?: string | null;
+            protocolVerified?: boolean;
+            tcpOpen?: boolean;
+            authVerified?: boolean;
+            authAttempted?: boolean;
+            message?: string;
           };
+          const verification =
+            parsed.verification ??
+            (typeof parsed.protocolVerified === 'boolean' || typeof parsed.tcpOpen === 'boolean'
+              ? (parsed as unknown as NasProtocolVerificationResult)
+              : null);
+          const isOk =
+            typeof parsed.ok === 'boolean'
+              ? parsed.ok
+              : Boolean(verification?.protocolVerified && (!verification.authAttempted || verification.authVerified));
+          const rawErr = parsed.error ?? (!isOk ? verification?.message : null);
           return {
-            ok: Boolean(parsed.ok),
-            verification: parsed.verification ?? null,
-            error: parsed.error ? redactErrorMsg(parsed.error, request.password) : null,
+            ok: isOk,
+            verification,
+            error: rawErr ? redactErrorMsg(rawErr, request.password) : null,
           };
         }
       }
@@ -3063,12 +3152,27 @@ export async function testUniversalNasConnection(
         ok?: boolean;
         verification?: NasProtocolVerificationResult | null;
         error?: string | null;
+        protocolVerified?: boolean;
+        tcpOpen?: boolean;
+        authVerified?: boolean;
+        authAttempted?: boolean;
+        message?: string;
       } | null;
-      if (data && (typeof data.ok === 'boolean' || data.verification)) {
+      const verification =
+        data?.verification ??
+        (data && (typeof data.protocolVerified === 'boolean' || typeof data.tcpOpen === 'boolean')
+          ? (data as unknown as NasProtocolVerificationResult)
+          : null);
+      if (data && (typeof data.ok === 'boolean' || verification)) {
+        const isOk =
+          typeof data.ok === 'boolean'
+            ? data.ok
+            : Boolean(verification?.protocolVerified && (!verification.authAttempted || verification.authVerified));
+        const rawErr = data.error ?? (!isOk ? verification?.message : null);
         return {
-          ok: Boolean(data.ok),
-          verification: data.verification ?? null,
-          error: data.error ? redactErrorMsg(data.error, request.password) : null,
+          ok: isOk,
+          verification,
+          error: rawErr ? redactErrorMsg(rawErr, request.password) : null,
         };
       }
       if (res.status === 400 || res.status === 404) {

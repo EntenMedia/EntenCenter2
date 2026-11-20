@@ -1329,7 +1329,10 @@ export interface NasBrowseTreeResult {
   parentPath: string | null;
   entries: NasDirectoryTreeEntry[];
   recommendedBackendPath: string;
-  source: 'fritz_nas_api' | 'webdav' | 'local_fs' | 'nas_template';
+  source: 'fritz_nas_api' | 'smb_live' | 'webdav' | 'local_fs' | 'nas_template';
+  liveFilesystem?: boolean;
+  smbShare?: string | null;
+  effectiveUser?: string | null;
   requiresAuth?: boolean;
   httpsFallbackToHttp?: boolean;
   writable?: boolean;

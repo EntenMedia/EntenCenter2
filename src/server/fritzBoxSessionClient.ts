@@ -18,6 +18,8 @@ export interface FritzLoginSidXmlInfo {
   blockTimeSec: number;
   rights: string[];
   users: string[];
+  lastUser: string | null;
+  nasAccessLevel: number | null;
 }
 
 export interface FritzCachedSessionEntry {
@@ -50,6 +52,8 @@ export interface FritzLoginSidProbeResult {
   preferredPort: number;
   preferredScheme: 'http' | 'https';
   users: string[];
+  lastUser: string | null;
+  nasAccessLevel: number | null;
   tlsBypassedForLocalSelfSigned: boolean;
 }
 
@@ -63,6 +67,9 @@ export interface FritzAuthenticateResult {
   responseSignaturePreview: string;
   blockTimeSec: number;
   rights: string[];
+  selectedUser?: string | null;
+  lastUser?: string | null;
+  nasAccessLevel?: number | null;
   tlsBypassedForLocalSelfSigned: boolean;
   friendlyName?: string | null;
   modelName?: string | null;
@@ -92,6 +99,33 @@ function extractXmlTagList(xml: string, tag: string): string[] {
     if (val) results.push(val);
   }
   return results;
+}
+
+function extractFritzUsersFromXml(xml: string): { users: string[]; lastUser: string | null } {
+  const users: string[] = [];
+  let lastUser: string | null = null;
+  const regex = /<User([^>]*)>([^<]*)<\/User>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(xml)) !== null) {
+    const attrs = m[1] || '';
+    const name = (m[2] || '').trim();
+    if (!name) continue;
+    const isLast = /\blast\s*=\s*["']?1["']?/i.test(attrs);
+    if (isLast) {
+      lastUser = name;
+      if (!users.includes(name)) users.unshift(name);
+    } else if (!users.includes(name)) {
+      users.push(name);
+    }
+  }
+  return { users, lastUser: lastUser ?? users[0] ?? null };
+}
+
+function extractNasAccessLevelFromXml(xml: string): number | null {
+  const m = /<Name>\s*NAS\s*<\/Name>\s*<Access>\s*(\d+)\s*<\/Access>/is.exec(xml);
+  if (!m?.[1]) return null;
+  const num = Number.parseInt(m[1], 10);
+  return Number.isFinite(num) ? num : null;
 }
 
 export function normalizeFritzHostAndScheme(
@@ -263,8 +297,9 @@ export class FritzBoxSessionClient {
     const challenge = extractXmlTagText(xml, 'Challenge');
     const blockTimeSec = Math.max(0, Number.parseInt(extractXmlTagText(xml, 'BlockTime') || '0', 10) || 0);
     const rights = extractXmlTagList(xml, 'Name');
-    const users = extractXmlTagList(xml, 'User');
-    return { sid, challenge, blockTimeSec, rights, users };
+    const { users, lastUser } = extractFritzUsersFromXml(xml);
+    const nasAccessLevel = extractNasAccessLevelFromXml(xml);
+    return { sid, challenge, blockTimeSec, rights, users, lastUser, nasAccessLevel };
   }
 
   public static getCachedSession(
@@ -322,14 +357,25 @@ export class FritzBoxSessionClient {
       url: string;
     }> => {
       const portSuffix = (scheme === 'http' && port === 80) || (scheme === 'https' && port === 443) ? '' : `:${port}`;
-      const url = `${scheme}://${cleanHost}${portSuffix}/login_sid.lua`;
+      const urlV2 = `${scheme}://${cleanHost}${portSuffix}/login_sid.lua?version=2`;
+      const urlV1 = `${scheme}://${cleanHost}${portSuffix}/login_sid.lua`;
+      let url = urlV2;
       try {
-        const res = await requestWithLocalTlsPolicy(url, {
+        let res = await requestWithLocalTlsPolicy(urlV2, {
           method: 'GET',
           timeoutMs,
           allowLocalSelfSignedTls: allowSelfSigned,
           customCaPem,
         });
+        if (!res.ok) {
+          url = urlV1;
+          res = await requestWithLocalTlsPolicy(urlV1, {
+            method: 'GET',
+            timeoutMs,
+            allowLocalSelfSignedTls: allowSelfSigned,
+            customCaPem,
+          });
+        }
         if (!res.ok) {
           return {
             ok: false,
@@ -404,6 +450,8 @@ export class FritzBoxSessionClient {
       preferredPort,
       preferredScheme,
       users: activeInfo?.users ?? [],
+      lastUser: activeInfo?.lastUser ?? null,
+      nasAccessLevel: activeInfo?.nasAccessLevel ?? null,
       tlsBypassedForLocalSelfSigned:
         httpProbe.tlsBypassed || httpsProbe.tlsBypassed || tr064.tlsBypassedForLocalSelfSigned,
     };
@@ -413,15 +461,26 @@ export class FritzBoxSessionClient {
     info: FritzLoginSidXmlInfo;
     tlsBypassedForLocalSelfSigned: boolean;
   }> {
-    const query = existingSid ? `?sid=${encodeURIComponent(existingSid)}` : '';
+    const query = existingSid
+      ? `?version=2&sid=${encodeURIComponent(existingSid)}`
+      : '?version=2';
+    const fallbackQuery = existingSid ? `?sid=${encodeURIComponent(existingSid)}` : '';
     const primaryUrl = `${this.effectiveWebBaseUrl}/login_sid.lua${query}`;
     try {
-      const res = await requestWithLocalTlsPolicy(primaryUrl, {
+      let res = await requestWithLocalTlsPolicy(primaryUrl, {
         method: 'GET',
         timeoutMs: 4000,
         allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
         customCaPem: this.customCaPem,
       });
+      if (!res.ok && fallbackQuery !== query) {
+        res = await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/login_sid.lua${fallbackQuery}`, {
+          method: 'GET',
+          timeoutMs: 4000,
+          allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+          customCaPem: this.customCaPem,
+        });
+      }
       if (!res.ok) {
         throw new Error(`FRITZ!Box login_sid.lua lieferte HTTP ${res.status}.`);
       }
@@ -634,35 +693,76 @@ export class FritzBoxSessionClient {
       throw new Error('FRITZ!Box lieferte keine gültige Login-Challenge zurück.');
     }
 
-    const computed = FritzBoxSessionClient.computeChallengeResponse(
-      challengeInfo.challenge,
-      this.password
-    );
-    const effectiveUser = this.username || challengeInfo.users[0] || '';
-    const formParams = new URLSearchParams();
-    if (effectiveUser) {
-      formParams.set('username', effectiveUser);
-    }
-    formParams.set('response', computed.response);
-
-    const loginRes = await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/login_sid.lua`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: formParams.toString(),
-      timeoutMs: 5000,
-      allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
-      customCaPem: this.customCaPem,
-    });
-
-    if (!loginRes.ok) {
-      throw new Error(`FRITZ!Box Challenge-Response POST fehlgeschlagen (HTTP ${loginRes.status}).`);
+    const candidateUsers: string[] = [];
+    if (this.username) {
+      candidateUsers.push(this.username);
+    } else {
+      if (challengeInfo.lastUser) candidateUsers.push(challengeInfo.lastUser);
+      for (const u of challengeInfo.users) {
+        if (!candidateUsers.includes(u)) candidateUsers.push(u);
+      }
+      if (!candidateUsers.includes('')) candidateUsers.push('');
     }
 
-    const authInfo = FritzBoxSessionClient.parseSessionInfoXml(loginRes.body);
+    let currentChallenge = challengeInfo.challenge;
+    let computed = FritzBoxSessionClient.computeChallengeResponse(currentChallenge, this.password);
+    let authInfo: FritzLoginSidXmlInfo = {
+      sid: EMPTY_SID,
+      challenge: currentChallenge,
+      blockTimeSec: 0,
+      rights: [],
+      users: challengeInfo.users,
+      lastUser: challengeInfo.lastUser,
+      nasAccessLevel: challengeInfo.nasAccessLevel,
+    };
+    let effectiveUser = candidateUsers[0] ?? '';
+
+    for (let i = 0; i < Math.min(candidateUsers.length, 4); i += 1) {
+      const cand = candidateUsers[i];
+      if (i > 0) {
+        const fresh = await this.fetchChallenge();
+        tlsBypassed = tlsBypassed || fresh.tlsBypassedForLocalSelfSigned;
+        if (fresh.info.blockTimeSec > 0) {
+          authInfo = fresh.info;
+          break;
+        }
+        if (fresh.info.challenge) {
+          currentChallenge = fresh.info.challenge;
+        }
+      }
+
+      computed = FritzBoxSessionClient.computeChallengeResponse(currentChallenge, this.password);
+      const formParams = new URLSearchParams();
+      if (cand) {
+        formParams.set('username', cand);
+      }
+      formParams.set('response', computed.response);
+
+      const loginRes = await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/login_sid.lua`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: formParams.toString(),
+        timeoutMs: 5000,
+        allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+        customCaPem: this.customCaPem,
+      });
+
+      if (!loginRes.ok) {
+        throw new Error(`FRITZ!Box Challenge-Response POST fehlgeschlagen (HTTP ${loginRes.status}).`);
+      }
+
+      tlsBypassed = tlsBypassed || loginRes.tlsBypassedForLocalSelfSigned;
+      authInfo = FritzBoxSessionClient.parseSessionInfoXml(loginRes.body);
+      effectiveUser = cand;
+      if ((authInfo.sid && authInfo.sid !== EMPTY_SID) || authInfo.blockTimeSec > 0) {
+        break;
+      }
+    }
+
     const tr064 = await tr064Promise;
-    tlsBypassed = tlsBypassed || loginRes.tlsBypassedForLocalSelfSigned || tr064.tlsBypassedForLocalSelfSigned;
+    tlsBypassed = tlsBypassed || tr064.tlsBypassedForLocalSelfSigned;
 
     if (!authInfo.sid || authInfo.sid === EMPTY_SID) {
       return {
@@ -670,11 +770,14 @@ export class FritzBoxSessionClient {
         reused: false,
         sid: EMPTY_SID,
         sidPreview: null,
-        challenge: challengeInfo.challenge,
+        challenge: currentChallenge,
         challengeVersion: computed.version,
-        responseSignaturePreview: `${challengeInfo.challenge.slice(0, 6)}…-${computed.hashHex.slice(0, 8)}…`,
+        responseSignaturePreview: `${currentChallenge.slice(0, 6)}…-${computed.hashHex.slice(0, 8)}…`,
         blockTimeSec: authInfo.blockTimeSec,
         rights: [],
+        selectedUser: effectiveUser || null,
+        lastUser: challengeInfo.lastUser,
+        nasAccessLevel: authInfo.nasAccessLevel,
         tlsBypassedForLocalSelfSigned: tlsBypassed,
         friendlyName: tr064.friendlyName,
         modelName: tr064.modelName,
@@ -714,11 +817,14 @@ export class FritzBoxSessionClient {
       reused: false,
       sid: authInfo.sid,
       sidPreview: maskSidPreview(authInfo.sid),
-      challenge: challengeInfo.challenge,
+      challenge: currentChallenge,
       challengeVersion: computed.version,
-      responseSignaturePreview: `${challengeInfo.challenge.slice(0, 6)}…-${computed.hashHex.slice(0, 8)}…`,
+      responseSignaturePreview: `${currentChallenge.slice(0, 6)}…-${computed.hashHex.slice(0, 8)}…`,
       blockTimeSec: authInfo.blockTimeSec,
       rights: authInfo.rights,
+      selectedUser: effectiveUser || null,
+      lastUser: challengeInfo.lastUser,
+      nasAccessLevel: authInfo.nasAccessLevel,
       tlsBypassedForLocalSelfSigned: tlsBypassed,
       friendlyName: tr064.friendlyName,
       modelName: tr064.modelName,
@@ -752,6 +858,97 @@ export class FritzBoxSessionClient {
     }
 
     const cleanDir = remotePath.trim().startsWith('/') ? remotePath.trim() : `/${remotePath.trim()}`;
+    const parseBrowseBody = (body: string): FritzNasBrowseItem[] | null => {
+      const trimmed = body.trim();
+      if (!trimmed.startsWith('{')) return null;
+      try {
+        type RawDir = { filename?: string; name?: string; path?: string; timestamp?: string };
+        type RawFile = {
+          filename?: string;
+          name?: string;
+          path?: string;
+          size?: number | string;
+          type?: string;
+          timestamp?: string;
+        };
+        type RawEntry = { filename?: string; name?: string; path?: string; type?: string; isDir?: boolean; size?: number | string; timestamp?: string };
+        type RawBrowseContainer = {
+          error?: unknown;
+          directories?: RawDir[];
+          dirs?: RawDir[];
+          files?: RawFile[];
+          entries?: RawEntry[];
+        };
+        const rawParsed = JSON.parse(trimmed) as {
+          error?: unknown;
+          status?: string;
+          directories?: RawDir[];
+          dirs?: RawDir[];
+          files?: RawFile[];
+          entries?: RawEntry[];
+          browse?: RawBrowseContainer;
+          data?: RawBrowseContainer & { browse?: RawBrowseContainer };
+        };
+        if (
+          (rawParsed.error && rawParsed.error !== 0 && rawParsed.error !== '0') ||
+          (rawParsed.data?.error && rawParsed.data.error !== 0 && rawParsed.data.error !== '0')
+        ) {
+          return null;
+        }
+        const rootObj = rawParsed.data?.browse ?? rawParsed.browse ?? rawParsed.data ?? rawParsed;
+        if (
+          !('directories' in rootObj) &&
+          !('dirs' in rootObj) &&
+          !('files' in rootObj) &&
+          !('entries' in rootObj) &&
+          !('data' in rawParsed)
+        ) {
+          return null;
+        }
+        const directories = rootObj.directories ?? rootObj.dirs ?? [];
+        const files = rootObj.files ?? [];
+        const mixed = rootObj.entries ?? [];
+        const items: FritzNasBrowseItem[] = [];
+        for (const d of directories) {
+          const name = (d.filename ?? d.name ?? '').trim();
+          if (!name || name === '.' || name === '..') continue;
+          const p = d.path || `${cleanDir.replace(/\/$/, '')}/${name}`;
+          items.push({ name, path: p, type: 'directory', modifiedAt: d.timestamp });
+        }
+        for (const f of files) {
+          const name = (f.filename ?? f.name ?? '').trim();
+          if (!name) continue;
+          const p = f.path || `${cleanDir.replace(/\/$/, '')}/${name}`;
+          const sizeBytes = Number(f.size);
+          items.push({
+            name,
+            path: p,
+            type: 'file',
+            sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : undefined,
+            mimeType: f.type || undefined,
+            url: `${this.effectiveWebBaseUrl}/nas/cgi-bin/luacgi_notimeout?sid=${encodeURIComponent(auth.sid)}&cmd=get_file&path=${encodeURIComponent(p)}`,
+            modifiedAt: f.timestamp,
+          });
+        }
+        for (const m of mixed) {
+          const name = (m.filename ?? m.name ?? '').trim();
+          if (!name || name === '.' || name === '..') continue;
+          const isDir = m.type === 'directory' || m.type === 'dir' || Boolean(m.isDir);
+          const p = m.path || `${cleanDir.replace(/\/$/, '')}/${name}`;
+          items.push({
+            name,
+            path: p,
+            type: isDir ? 'directory' : 'file',
+            sizeBytes: isDir ? undefined : (Number.isFinite(Number(m.size)) ? Number(m.size) : undefined),
+            modifiedAt: m.timestamp,
+          });
+        }
+        return items;
+      } catch {
+        return null;
+      }
+    };
+
     try {
       const apiParams = new URLSearchParams({
         sid: auth.sid,
@@ -770,58 +967,48 @@ export class FritzBoxSessionClient {
           customCaPem: this.customCaPem,
         }
       );
-      if (nasRes.ok && nasRes.body.trim().startsWith('{')) {
-        type RawDir = { filename?: string; name?: string; path?: string; timestamp?: string };
-        type RawFile = {
-          filename?: string;
-          name?: string;
-          path?: string;
-          size?: number | string;
-          type?: string;
-          timestamp?: string;
-        };
-        const rawParsed = JSON.parse(nasRes.body) as {
-          directories?: RawDir[];
-          files?: RawFile[];
-          data?: { browse?: { directories?: RawDir[]; files?: RawFile[] } };
-        };
-        const directories =
-          rawParsed.directories ?? rawParsed.data?.browse?.directories ?? [];
-        const files = rawParsed.files ?? rawParsed.data?.browse?.files ?? [];
-        const items: FritzNasBrowseItem[] = [];
-        for (const d of directories) {
-          const name = (d.filename ?? d.name ?? '').trim();
-          if (!name || name === '.' || name === '..') continue;
-          const p = d.path || `${cleanDir.replace(/\/$/, '')}/${name}`;
-          items.push({
-            name,
-            path: p,
-            type: 'directory',
-            modifiedAt: d.timestamp,
-          });
+      if (nasRes.ok) {
+        const items = parseBrowseBody(nasRes.body);
+        if (items !== null) {
+          return {
+            ok: true,
+            sidPreview: auth.sidPreview,
+            path: cleanDir,
+            items,
+            source: 'fritz_nas_api',
+          };
         }
-        for (const f of files) {
-          const name = (f.filename ?? f.name ?? '').trim();
-          if (!name) continue;
-          const p = f.path || `${cleanDir.replace(/\/$/, '')}/${name}`;
-          const sizeBytes = Number(f.size);
-          items.push({
-            name,
-            path: p,
-            type: 'file',
-            sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : undefined,
-            mimeType: f.type || undefined,
-            url: `${this.effectiveWebBaseUrl}/nas/cgi-bin/luacgi_notimeout?sid=${encodeURIComponent(auth.sid)}&cmd=get_file&path=${encodeURIComponent(p)}`,
-            modifiedAt: f.timestamp,
-          });
+      }
+
+      const postForm = new URLSearchParams({
+        xhr: '1',
+        lang: 'de',
+        sid: auth.sid,
+        c: 'files',
+        a: 'get',
+        path: cleanDir,
+        start: '1',
+        count: '100',
+      });
+      const postRes = await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/nas/api/data.lua`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: postForm.toString(),
+        timeoutMs: 5000,
+        allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+        customCaPem: this.customCaPem,
+      });
+      if (postRes.ok) {
+        const items = parseBrowseBody(postRes.body);
+        if (items !== null) {
+          return {
+            ok: true,
+            sidPreview: auth.sidPreview,
+            path: cleanDir,
+            items,
+            source: 'fritz_nas_api',
+          };
         }
-        return {
-          ok: true,
-          sidPreview: auth.sidPreview,
-          path: cleanDir,
-          items,
-          source: 'fritz_nas_api',
-        };
       }
     } catch {
       // Fallback auf TR-064 Storage-Info versuchen
@@ -844,10 +1031,20 @@ export class FritzBoxSessionClient {
     remoteParentPath = '/',
     folderName: string
   ): Promise<{ ok: boolean; createdPath: string; error?: string }> {
-    const cleanName = folderName.trim().replace(/[\\/]+/g, '');
-    const cleanParent = (remoteParentPath.trim() || '/').replace(/\/+$/, '') || '/';
-    const targetPath = cleanParent === '/' ? `/${cleanName}` : `${cleanParent}/${cleanName}`;
-    if (!cleanName) {
+    const folderSegments = folderName
+      .trim()
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== '.' && s !== '..');
+    const cleanParent = (remoteParentPath.trim() || '/').replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+    const targetPath =
+      folderSegments.length === 0
+        ? cleanParent
+        : cleanParent === '/'
+          ? `/${folderSegments.join('/')}`
+          : `${cleanParent}/${folderSegments.join('/')}`;
+    if (folderSegments.length === 0) {
       return { ok: false, createdPath: targetPath, error: 'Ordnername fehlt.' };
     }
 
@@ -860,59 +1057,75 @@ export class FritzBoxSessionClient {
       };
     }
 
-    const attempts: Array<{ url: string; method: 'POST' | 'GET'; body?: string }> = [
-      {
-        url: `${this.effectiveWebBaseUrl}/nas/api/data.lua`,
-        method: 'POST',
-        body: new URLSearchParams({
-          sid: auth.sid,
-          c: 'files',
-          a: 'create_dir',
-          dir: cleanParent,
-          name: cleanName,
-        }).toString(),
-      },
-      {
-        url: `${this.effectiveWebBaseUrl}/nas/api/data.lua?${new URLSearchParams({
-          sid: auth.sid,
-          c: 'files',
-          a: 'mkdir',
-          dir: cleanParent,
-          name: cleanName,
-        }).toString()}`,
-        method: 'GET',
-      },
-    ];
+    let parentCursor = cleanParent;
+    for (const seg of folderSegments) {
+      const attempts: Array<{ url: string; method: 'POST' | 'GET'; body?: string }> = [
+        {
+          url: `${this.effectiveWebBaseUrl}/nas/api/data.lua`,
+          method: 'POST',
+          body: new URLSearchParams({
+            xhr: '1',
+            lang: 'de',
+            sid: auth.sid,
+            c: 'files',
+            a: 'create_dir',
+            path: parentCursor,
+            dir: parentCursor,
+            name: seg,
+          }).toString(),
+        },
+        {
+          url: `${this.effectiveWebBaseUrl}/nas/api/data.lua?${new URLSearchParams({
+            sid: auth.sid,
+            c: 'files',
+            a: 'mkdir',
+            dir: parentCursor,
+            name: seg,
+          }).toString()}`,
+          method: 'GET',
+        },
+      ];
 
-    for (const attempt of attempts) {
-      try {
-        const res = await requestWithLocalTlsPolicy(attempt.url, {
-          method: attempt.method,
-          headers:
-            attempt.method === 'POST'
-              ? { 'Content-Type': 'application/x-www-form-urlencoded' }
-              : undefined,
-          body: attempt.body,
-          timeoutMs: 4500,
-          allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
-          customCaPem: this.customCaPem,
-        });
-        if (res.ok) {
-          const lower = res.body.toLowerCase();
-          if (!lower.includes('"error"') || lower.includes('"error":0') || lower.includes('"done":true')) {
-            return { ok: true, createdPath: targetPath };
+      let segOk = false;
+      for (const attempt of attempts) {
+        try {
+          const res = await requestWithLocalTlsPolicy(attempt.url, {
+            method: attempt.method,
+            headers:
+              attempt.method === 'POST'
+                ? { 'Content-Type': 'application/x-www-form-urlencoded' }
+                : undefined,
+            body: attempt.body,
+            timeoutMs: 4500,
+            allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+            customCaPem: this.customCaPem,
+          });
+          if (res.ok && res.body.trim().startsWith('{')) {
+            const parsed = JSON.parse(res.body.trim()) as { error?: unknown; status?: string };
+            const hasErr =
+              (parsed.error && parsed.error !== 0 && parsed.error !== '0') ||
+              parsed.status === 'error' ||
+              parsed.status === 'denied';
+            if (!hasErr) {
+              segOk = true;
+              break;
+            }
           }
+        } catch {
+          // Nächsten Endpunkt testen
         }
-      } catch {
-        // Nächsten Endpunkt testen
       }
+      if (!segOk) {
+        return {
+          ok: false,
+          createdPath: targetPath,
+          error: `FRITZ!NAS lehnte Ordneranlage „${seg}“ über Web-API ab.`,
+        };
+      }
+      parentCursor = parentCursor === '/' ? `/${seg}` : `${parentCursor}/${seg}`;
     }
 
-    return {
-      ok: false,
-      createdPath: targetPath,
-      error: 'FRITZ!NAS hat die direkte Ordneranlage per WebUI nicht bestätigt.',
-    };
+    return { ok: true, createdPath: targetPath };
   }
 
   public async uploadFritzNasTextFile(

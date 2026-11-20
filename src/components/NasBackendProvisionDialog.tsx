@@ -89,6 +89,7 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
   const [showCreds, setShowCreds] = useState(false);
 
   const [loadingTree, setLoadingTree] = useState(false);
+  const [creatingSubfolder, setCreatingSubfolder] = useState(false);
   const [treeData, setTreeData] = useState<NasBrowseTreeResult | null>(null);
   const [provisioning, setProvisioning] = useState(false);
   const [testingFritzLogin, setTestingFritzLogin] = useState(false);
@@ -237,19 +238,51 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
     void loadDirectory(entry.path);
   };
 
-  const handleCreateVirtualSubfolder = () => {
+  const handleCreateSubfolderLive = async () => {
     const cleanName = newSubfolderName.trim().replace(/[\\/]+/g, '');
-    if (!cleanName) return;
+    if (!cleanName || creatingSubfolder) return;
     const base = normalizePathInput(currentPath);
     const createdPath = base === '/' ? `/${cleanName}` : `${base}/${cleanName}`;
-    saveLocalProvisionedBackendFolder(target.host, target.protocol, createdPath);
-    setManualPath(
-      cleanName.toLowerCase().includes('entencenter')
-        ? createdPath
-        : `${createdPath}/EntenCenter-Backend`
-    );
-    setNewSubfolderName('');
-    void loadDirectory(base);
+    setCreatingSubfolder(true);
+    setLocalError(null);
+    try {
+      const folderRes = await provisionNasBackend({
+        mode: 'manual',
+        createSingleFolder: true,
+        targetPath: createdPath,
+        protocol: target.protocol,
+        host: target.host,
+        port: target.port,
+        username: nasUser.trim(),
+        secret: nasSecret,
+        fritzPassword: fritzExtraPassword || undefined,
+        useTls,
+        ownerUsername: target.ownerUsername,
+        serverBaseUrl: target.serverBaseUrl,
+        token: target.token,
+      });
+      saveLocalProvisionedBackendFolder(target.host, target.protocol, createdPath, []);
+      setManualPath(
+        cleanName.toLowerCase().includes('entencenter')
+          ? createdPath
+          : `${createdPath}/EntenCenter-Backend`
+      );
+      setNewSubfolderName('');
+      if (!folderRes.remoteWriteOk && folderRes.warning) {
+        setLocalError(folderRes.warning);
+      } else if (folderRes.remoteWriteOk) {
+        setFritzLoginNote(`Ordner „${createdPath}“ direkt auf dem NAS angelegt.`);
+      }
+      await loadDirectory(base, nasUser, nasSecret, useTls, fritzExtraPassword);
+    } catch (err) {
+      setLocalError(
+        err instanceof Error
+          ? err.message
+          : `Ordner „${createdPath}“ wurde in der Bridge vorgemerkt.`
+      );
+    } finally {
+      setCreatingSubfolder(false);
+    }
   };
 
   const handleVerifyFritzAndLoad = async () => {
@@ -615,6 +648,41 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#0F141E] border-b border-slate-800/80 text-[10px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {treeData && treeData.source !== 'nas_template' ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-semibold">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Live-Dateisystem (
+                    {treeData.source === 'smb_live'
+                      ? `SMB2${treeData.smbShare ? ` · ${treeData.smbShare}` : ''}`
+                      : treeData.source === 'fritz_nas_api'
+                        ? 'FRITZ!NAS API'
+                        : 'WebDAV'}
+                    )
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 font-medium">
+                    Vorlage (Offline/Schreibgeschützt — Login laden für Live-Baum)
+                  </span>
+                )}
+                {treeData && (
+                  <span
+                    className={`px-2 py-0.5 rounded border font-medium ${
+                      treeData.writable
+                        ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                        : 'bg-rose-500/10 border-rose-500/35 text-rose-300'
+                    }`}
+                  >
+                    {treeData.writable ? 'Schreibrechte OK' : 'Nur Lesen / Passwort nötig'}
+                  </span>
+                )}
+              </div>
+              {treeData?.effectiveUser && (
+                <span className="font-mono text-slate-400">Benutzer: {treeData.effectiveUser}</span>
+              )}
+            </div>
+
             {treeData?.warning && (
               <div className="px-3 py-2 bg-amber-400/5 border-b border-slate-800/80 text-[11px] text-amber-200/90">
                 {treeData.warning}
@@ -679,7 +747,7 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
               )}
             </div>
 
-            {/* Inline neuen Ordner zur Dateistruktur hinzufügen */}
+            {/* Inline neuen Ordner direkt auf dem NAS / in der Dateistruktur anlegen */}
             <div className="flex flex-col sm:flex-row gap-2 px-3 py-2.5 bg-[#0F141E] border-t border-slate-800">
               <div className="relative flex-1">
                 <FolderPlus className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -687,22 +755,29 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
                   type="text"
                   value={newSubfolderName}
                   onChange={(e) => setNewSubfolderName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newSubfolderName.trim() && !creatingSubfolder) {
+                      e.preventDefault();
+                      void handleCreateSubfolderLive();
+                    }
+                  }}
                   placeholder={`Neuen Unterordner in ${currentPath} erstellen (z. B. EntenCenter)`}
                   className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
                 />
               </div>
               <button
                 type="button"
-                onClick={handleCreateVirtualSubfolder}
-                disabled={!newSubfolderName.trim()}
-                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-xs font-medium text-slate-200 whitespace-nowrap"
+                onClick={() => void handleCreateSubfolderLive()}
+                disabled={!newSubfolderName.trim() || creatingSubfolder}
+                className="px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                Ordner vormerken
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>{creatingSubfolder ? 'Lege an…' : 'OK · Anlegen'}</span>
               </button>
             </div>
           </div>
 
-          {/* Manueller Backend-Zielpfad */}
+          {/* Manueller Backend-Zielpfad mit explizitem OK-Button */}
           <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-3.5 space-y-2">
             <label
               htmlFor="nas-manual-backend-path"
@@ -710,14 +785,31 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
             >
               Manueller Backend-Pfad auf dem NAS
             </label>
-            <input
-              id="nas-manual-backend-path"
-              type="text"
-              value={manualPath}
-              onChange={(e) => setManualPath(e.target.value)}
-              placeholder="/FRITZ/EntenCenter-Backend oder /volume1/EntenCenter-Backend"
-              className="w-full px-3 py-2 rounded-lg bg-[#121722] border border-slate-700 text-xs sm:text-sm font-mono text-amber-300 focus:outline-none focus:border-amber-400"
-            />
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="nas-manual-backend-path"
+                type="text"
+                value={manualPath}
+                onChange={(e) => setManualPath(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && manualPath.trim() && !provisioning) {
+                    e.preventDefault();
+                    void handleProvision('manual');
+                  }
+                }}
+                placeholder="/FRITZ/EntenCenter-Backend oder /EntenCenter-Backend"
+                className="flex-1 px-3 py-2 rounded-lg bg-[#121722] border border-slate-700 text-xs sm:text-sm font-mono text-amber-300 focus:outline-none focus:border-amber-400"
+              />
+              <button
+                type="button"
+                disabled={provisioning || !manualPath.trim()}
+                onClick={() => void handleProvision('manual')}
+                className="px-5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{provisioning ? 'Speichere…' : 'OK'}</span>
+              </button>
+            </div>
             <p className="text-[11px] text-slate-400">
               EntenCenter legt dort automatisch <code className="font-mono text-slate-300">profiles/</code>,{' '}
               <code className="font-mono text-slate-300">media/</code>,{' '}
@@ -735,15 +827,38 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
           )}
 
           {provisionResult && (
-            <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/40 p-3.5 space-y-2 text-xs text-emerald-100">
-              <div className="flex items-center gap-2 font-semibold text-emerald-300">
-                <Server className="w-4 h-4 shrink-0" />
-                <span>{provisionResult.message}</span>
+            <div
+              className={`rounded-xl border p-3.5 space-y-2 text-xs ${
+                provisionResult.remoteWriteOk
+                  ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-100'
+                  : 'bg-amber-500/10 border-amber-500/40 text-amber-100'
+              }`}
+            >
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 font-semibold ${
+                  provisionResult.remoteWriteOk ? 'text-emerald-300' : 'text-amber-300'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <Server className="w-4 h-4 shrink-0" />
+                  <span>{provisionResult.message}</span>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-mono ${
+                    provisionResult.remoteWriteOk
+                      ? 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-200'
+                      : 'bg-amber-500/20 border border-amber-500/40 text-amber-200'
+                  }`}
+                >
+                  {provisionResult.remoteWriteOk
+                    ? 'Direkt auf NAS geschrieben'
+                    : 'Nur Storage-Bridge'}
+                </span>
               </div>
               {provisionResult.warning && (
                 <p className="text-[11px] text-amber-200">{provisionResult.warning}</p>
               )}
-              <div className="text-[11px] font-mono text-emerald-200/90 space-y-0.5">
+              <div className="text-[11px] font-mono opacity-90 space-y-0.5">
                 <p>Pfad: {provisionResult.backendPath}</p>
                 <p>Ordner: {provisionResult.createdDirectories.join(', ')}</p>
               </div>
@@ -760,9 +875,7 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
             >
               <Sparkles className="w-4 h-4 shrink-0" />
               <span>
-                {provisioning
-                  ? 'Lege Backend an…'
-                  : 'EntenCenter-Backend automatisch anlegen'}
+                {provisioning ? 'Lege Backend an…' : 'Automatisch anlegen'}
               </span>
             </button>
             <button
@@ -772,7 +885,7 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
               className="flex-1 py-2.5 px-4 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 disabled:opacity-50 border border-sky-400/50 text-sky-200 font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors"
             >
               <FolderPlus className="w-4 h-4 shrink-0" />
-              <span>Manuell an gewähltem Pfad anlegen</span>
+              <span>OK — Am Pfad anlegen</span>
             </button>
           </div>
 
@@ -782,9 +895,7 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
               onClick={onClose}
               className="px-4 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 transition-colors"
             >
-              {provisionResult
-                ? 'Verbunden bleiben & Dialog schließen'
-                : 'Verbunden bleiben (später einrichten)'}
+              {provisionResult ? 'OK · Schließen' : 'Schließen'}
             </button>
           </div>
         </div>

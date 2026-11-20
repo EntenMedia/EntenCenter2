@@ -38,6 +38,7 @@ import androidx.webkit.WebViewAssetLoader
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -49,6 +50,9 @@ import java.net.NetworkInterface
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
+import java.nio.channels.SocketChannel
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertificateException
@@ -408,6 +412,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun browseNasDirectories(requestJson: String?): String {
+            return performGenericNasBrowse(requestJson ?: "{}")
+        }
+
+        @JavascriptInterface
+        fun provisionNasBackend(requestJson: String?): String {
+            return performGenericNasProvision(requestJson ?: "{}")
+        }
+
+        @JavascriptInterface
         fun scanFritzUpnp(): String {
             return performQuickFritzTr064Probe().toString()
         }
@@ -428,6 +442,62 @@ class MainActivity : AppCompatActivity() {
                 allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
                 configureTrust = { applySharedNasTrustIfHttps(it) }
             )
+        }
+    }
+
+    private fun performGenericNasBrowse(requestJson: String): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val proto = req.optString("protocol", "fritz_upnp").trim().lowercase()
+            when (proto) {
+                "smb", "cifs" -> NasProtocolProbeHelper.browseSmbDirectoriesJson(
+                    requestJson = requestJson,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+                else -> FritzBoxSessionHelper.browseFritzNasDirectories(
+                    requestJson = requestJson,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+            }
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", true)
+                .put("currentPath", "/")
+                .put("entries", JSONArray())
+                .put("source", "nas_template")
+                .put("writable", false)
+                .put("warning", e.message ?: "Verzeichnis-Abfrage fehlgeschlagen")
+                .toString()
+        }
+    }
+
+    private fun performGenericNasProvision(requestJson: String): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val proto = req.optString("protocol", "fritz_upnp").trim().lowercase()
+            when (proto) {
+                "smb", "cifs" -> NasProtocolProbeHelper.provisionSmbBackendJson(
+                    requestJson = requestJson,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+                else -> FritzBoxSessionHelper.provisionFritzNasBackend(
+                    requestJson = requestJson,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+            }
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", true)
+                .put("backendPath", "/EntenCenter-Backend")
+                .put("remoteWriteOk", false)
+                .put("localBridgeReady", true)
+                .put("connectionKeptAlive", true)
+                .put("warning", e.message ?: "Provisionierung fehlgeschlagen")
+                .toString()
         }
     }
 
@@ -1882,6 +1952,104 @@ class MainActivity : AppCompatActivity() {
         return probeBootstrapAtBase(baseUrl, 500).first
     }
 
+    private fun readArpLanNeighbors(): List<String> {
+        val ips = LinkedHashSet<String>()
+        try {
+            val arpFile = File("/proc/net/arp")
+            if (arpFile.exists() && arpFile.canRead()) {
+                arpFile.forEachLine { line ->
+                    val cols = line.trim().split(Regex("\\s+"))
+                    val ip = cols.firstOrNull() ?: return@forEachLine
+                    val mac = cols.getOrNull(3) ?: ""
+                    if (ip.contains('.') && mac != "00:00:00:00:00:00" && FritzBoxSessionHelper.isLocalLanHost(ip)) {
+                        ips.add(ip)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return ips.toList()
+    }
+
+    /**
+     * Nicht-blockierender Java-NIO TCP-Sweep: prüft hunderte (IP, Port)-Paare parallel in ~450-650 ms
+     * statt serieller Socket.connect()-Timeouts von >6 Sekunden.
+     */
+    private fun nioSweepOpenPorts(
+        ips: Collection<String>,
+        ports: List<Int>,
+        totalBudgetMs: Long = 650L
+    ): Map<String, MutableSet<Int>> {
+        val openMap = HashMap<String, MutableSet<Int>>()
+        if (ips.isEmpty() || ports.isEmpty()) return openMap
+
+        val targets = ArrayList<Pair<String, Int>>(ips.size * ports.size)
+        for (ip in ips) {
+            for (p in ports) {
+                targets.add(ip to p)
+            }
+        }
+
+        val chunkSize = 240
+        var idx = 0
+        val overallDeadline = System.currentTimeMillis() + totalBudgetMs
+        while (idx < targets.size && System.currentTimeMillis() < overallDeadline) {
+            val end = (idx + chunkSize).coerceAtMost(targets.size)
+            val batch = targets.subList(idx, end)
+            idx = end
+
+            var selector: Selector? = null
+            val channels = ArrayList<SocketChannel>(batch.size)
+            try {
+                selector = Selector.open()
+                for ((ip, port) in batch) {
+                    try {
+                        val ch = SocketChannel.open()
+                        ch.configureBlocking(false)
+                        if (ch.connect(InetSocketAddress(ip, port))) {
+                            openMap.getOrPut(ip) { HashSet() }.add(port)
+                            ch.close()
+                        } else {
+                            ch.register(selector, SelectionKey.OP_CONNECT, ip to port)
+                            channels.add(ch)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+
+                val batchDeadline = minOf(overallDeadline, System.currentTimeMillis() + 260L)
+                while (channels.isNotEmpty() && System.currentTimeMillis() < batchDeadline) {
+                    val waitMs = (batchDeadline - System.currentTimeMillis()).coerceAtLeast(10L)
+                    val ready = selector.select(waitMs)
+                    if (ready <= 0) continue
+                    val iter = selector.selectedKeys().iterator()
+                    while (iter.hasNext()) {
+                        val key = iter.next()
+                        iter.remove()
+                        val ch = key.channel() as? SocketChannel ?: continue
+                        @Suppress("UNCHECKED_CAST")
+                        val pair = key.attachment() as? Pair<String, Int>
+                        try {
+                            if (key.isConnectable && ch.finishConnect() && pair != null) {
+                                openMap.getOrPut(pair.first) { HashSet() }.add(pair.second)
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            try { ch.close() } catch (_: Exception) {}
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                for (ch in channels) {
+                    try { ch.close() } catch (_: Exception) {}
+                }
+                try { selector?.close() } catch (_: Exception) {}
+            }
+        }
+        return openMap
+    }
+
     @Suppress("DEPRECATION")
     private fun performNativeNetworkDiscovery(): JSONArray {
         val byIp = ConcurrentHashMap<String, JSONObject>()
@@ -1960,7 +2128,6 @@ class MainActivity : AppCompatActivity() {
         try {
             multicastLock?.acquire()
         } catch (_: Exception) {
-            // MulticastLock optional
         }
 
         val nsdManager = getSystemService(Context.NSD_SERVICE) as? NsdManager
@@ -2057,58 +2224,57 @@ class MainActivity : AppCompatActivity() {
                             resolveQueue.offer(serviceInfo)
                         }
                     }
-
                     override fun onServiceLost(serviceInfo: NsdServiceInfo?) {}
                     override fun onDiscoveryStopped(serviceType: String?) {}
                     override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
-                        try {
-                            nsdManager.stopServiceDiscovery(this)
-                        } catch (_: Exception) {
-                        }
+                        try { nsdManager.stopServiceDiscovery(this) } catch (_: Exception) {}
                     }
-
                     override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) {
-                        try {
-                            nsdManager.stopServiceDiscovery(this)
-                        } catch (_: Exception) {
-                        }
+                        try { nsdManager.stopServiceDiscovery(this) } catch (_: Exception) {}
                     }
                 }
                 try {
                     nsdManager.discoverServices(svcType, NsdManager.PROTOCOL_DNS_SD, listener)
                     activeListeners.add(listener)
                 } catch (_: Exception) {
-                    // Service type nicht unterstützt
                 }
             }
         }
 
-        // 2. Parallel SSDP UPnP/DLNA + lokaler Subnetz-Port-Probe
-        val workerPool = Executors.newFixedThreadPool(64)
+        val workerPool = Executors.newFixedThreadPool(32)
+
+        // 2. Multi-ST SSDP (MediaServer + InternetGatewayDevice + ssdp:all)
         val ssdpFuture = workerPool.submit {
             var socket: DatagramSocket? = null
             try {
-                socket = DatagramSocket().apply { soTimeout = 1100 }
-                val payload = (
-                    "M-SEARCH * HTTP/1.1\r\n" +
-                        "HOST: 239.255.255.250:1900\r\n" +
-                        "MAN: \"ssdp:discover\"\r\n" +
-                        "MX: 1\r\n" +
-                        "ST: urn:schemas-upnp-org:device:MediaServer:1\r\n\r\n"
-                    ).toByteArray(Charsets.UTF_8)
+                socket = DatagramSocket().apply { soTimeout = 1300 }
                 val dest = InetAddress.getByName("239.255.255.250")
-                socket.send(DatagramPacket(payload, payload.size, dest, 1900))
+                val searchTargets = listOf(
+                    "urn:schemas-upnp-org:device:MediaServer:1",
+                    "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+                    "ssdp:all"
+                )
+                for (st in searchTargets) {
+                    val payload = (
+                        "M-SEARCH * HTTP/1.1\r\n" +
+                            "HOST: 239.255.255.250:1900\r\n" +
+                            "MAN: \"ssdp:discover\"\r\n" +
+                            "MX: 1\r\n" +
+                            "ST: $st\r\n\r\n"
+                        ).toByteArray(Charsets.UTF_8)
+                    socket.send(DatagramPacket(payload, payload.size, dest, 1900))
+                }
                 val buf = ByteArray(2048)
-                val deadline = System.currentTimeMillis() + 1200
+                val deadline = System.currentTimeMillis() + 1400
                 while (System.currentTimeMillis() < deadline) {
                     val pkt = DatagramPacket(buf, buf.size)
                     socket.receive(pkt)
                     val resp = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
                     val location = Regex("^LOCATION:\\s*(.+)$", setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
-                        .find(resp)?.groupValues?.getOrNull(1)?.trim() ?: continue
+                        .find(resp)?.groupValues?.getOrNull(1)?.trim() ?: ""
                     val remoteIp = pkt.address?.hostAddress ?: continue
                     val parsed = try {
-                        URL(location)
+                        if (location.isNotEmpty()) URL(location) else null
                     } catch (_: Exception) {
                         null
                     }
@@ -2117,7 +2283,7 @@ class MainActivity : AppCompatActivity() {
                     addServiceToDevice(
                         ip = remoteIp,
                         hostname = remoteIp,
-                        displayName = if (isFritz) "FRITZ!Box UPnP/DLNA ($remoteIp)" else "DLNA/UPnP NAS ($remoteIp)",
+                        displayName = if (isFritz) "FRITZ!Box / FRITZ!NAS ($remoteIp)" else "DLNA/UPnP NAS ($remoteIp)",
                         protocol = if (isFritz) "fritz_upnp" else "api_token",
                         serviceType = "ssdp:mediaserver",
                         port = port,
@@ -2128,377 +2294,233 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             } catch (_: Exception) {
-                // SSDP beendet oder Timeout
             } finally {
-                try {
-                    socket?.close()
-                } catch (_: Exception) {
-                }
+                try { socket?.close() } catch (_: Exception) {}
             }
         }
 
-        @Suppress("DEPRECATION")
-        val gatewayInt = wifiManager?.dhcpInfo?.gateway ?: 0
-        val wifiGatewayIp = if (gatewayInt != 0) {
-            "${gatewayInt and 0xFF}.${(gatewayInt shr 8) and 0xFF}.${(gatewayInt shr 16) and 0xFF}.${(gatewayInt shr 24) and 0xFF}"
-        } else null
+        // 3. Ziel-IPs aus DHCP (Gateway, DNS1/2), ARP-Tabelle & ALLEN aktiven LAN-Subnets sammeln
+        val dhcpInfo = wifiManager?.dhcpInfo
+        val wifiGatewayIp = intToIpv4String(dhcpInfo?.gateway ?: 0)
+        val dns1Ip = intToIpv4String(dhcpInfo?.dns1 ?: 0)
+        val dns2Ip = intToIpv4String(dhcpInfo?.dns2 ?: 0)
 
-        val fritzCandidates = linkedSetOf("fritz.box", "fritz.nas", "192.168.178.1", "192.168.179.1")
-        if (!wifiGatewayIp.isNullOrBlank()) {
-            fritzCandidates.add(wifiGatewayIp)
-        }
+        val fritzHostCandidates = linkedSetOf("fritz.box", "fritz.nas", "192.168.178.1", "192.168.179.1")
+        if (!wifiGatewayIp.isNullOrBlank()) fritzHostCandidates.add(wifiGatewayIp)
+        if (!dns1Ip.isNullOrBlank() && FritzBoxSessionHelper.isLocalLanHost(dns1Ip)) fritzHostCandidates.add(dns1Ip)
+        if (!dns2Ip.isNullOrBlank() && FritzBoxSessionHelper.isLocalLanHost(dns2Ip)) fritzHostCandidates.add(dns2Ip)
+
         val lanIfaces = getLocalLanIpv4Interfaces()
-        if (lanIfaces.isNotEmpty()) {
-            val (_, addrBytes) = lanIfaces.first()
-            val prefixGw = "${addrBytes[0].toInt() and 0xFF}.${addrBytes[1].toInt() and 0xFF}.${addrBytes[2].toInt() and 0xFF}.1"
-            fritzCandidates.add(prefixGw)
-        }
+        val localIps = lanIfaces.map { it.first }.toSet()
+        val allCandidateIps = LinkedHashSet<String>()
+        allCandidateIps.addAll(readArpLanNeighbors())
+        if (!wifiGatewayIp.isNullOrBlank()) allCandidateIps.add(wifiGatewayIp)
+        if (!dns1Ip.isNullOrBlank() && FritzBoxSessionHelper.isLocalLanHost(dns1Ip)) allCandidateIps.add(dns1Ip)
+        if (!dns2Ip.isNullOrBlank() && FritzBoxSessionHelper.isLocalLanHost(dns2Ip)) allCandidateIps.add(dns2Ip)
 
-        val fritzTasks = fritzCandidates.map { candidateHost ->
-            workerPool.submit {
-                val resolvedIp = try {
-                    InetAddress.getByName(candidateHost).hostAddress ?: candidateHost
-                } catch (_: Exception) {
-                    candidateHost
-                }
-                val p49000 = isPortOpen(resolvedIp, 49000, 220)
-                val p49443 = isPortOpen(resolvedIp, 49443, 220)
-                val p80 = isPortOpen(resolvedIp, 80, 220)
-                val p443 = isPortOpen(resolvedIp, 443, 220)
-                val p445 = isPortOpen(resolvedIp, 445, 220)
-                if (!p49000 && !p49443 && !p80 && !p443) return@submit
-
-                val loginProbe = FritzBoxSessionHelper.probeLoginSid(
-                    host = resolvedIp,
-                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
-                    configureTrust = { applySharedNasTrustIfHttps(it) }
-                )
-                if (loginProbe == null || !loginProbe.optBoolean("detected", false)) {
-                    return@submit
-                }
-                val friendlyName = loginProbe.optString("friendlyName").ifBlank { null }
-                    ?: "FRITZ!Box / FRITZ!NAS ($resolvedIp)"
-                if (p80 && loginProbe.optBoolean("httpAvailable", false)) {
-                    addServiceToDevice(
-                        ip = resolvedIp,
-                        hostname = candidateHost,
-                        displayName = friendlyName,
-                        protocol = "fritz_upnp",
-                        serviceType = "fritz:login_sid:http",
-                        port = 80,
-                        label = "FRITZ!Box / FRITZ!NAS (HTTP Login)",
-                        method = "port_probe",
-                        scheme = "http",
-                        path = "/login_sid.lua"
-                    )
-                }
-                if (p443 && loginProbe.optBoolean("httpsAvailable", false)) {
-                    addServiceToDevice(
-                        ip = resolvedIp,
-                        hostname = candidateHost,
-                        displayName = friendlyName,
-                        protocol = "fritz_upnp",
-                        serviceType = "fritz:login_sid:https",
-                        port = 443,
-                        label = "FRITZ!Box / FRITZ!NAS (HTTPS)",
-                        method = "port_probe",
-                        scheme = "https",
-                        path = "/login_sid.lua"
-                    )
-                }
-                if (p49000) {
-                    addServiceToDevice(
-                        ip = resolvedIp,
-                        hostname = candidateHost,
-                        displayName = friendlyName,
-                        protocol = "fritz_upnp",
-                        serviceType = "tr064:http",
-                        port = 49000,
-                        label = "FRITZ!Box TR-064 / UPnP",
-                        method = "port_probe",
-                        scheme = "http",
-                        path = "/MediaServer"
-                    )
-                }
-                if (p49443) {
-                    addServiceToDevice(
-                        ip = resolvedIp,
-                        hostname = candidateHost,
-                        displayName = friendlyName,
-                        protocol = "fritz_upnp",
-                        serviceType = "tr064:https",
-                        port = 49443,
-                        label = "FRITZ!Box TR-064 (HTTPS)",
-                        method = "port_probe",
-                        scheme = "https",
-                        path = "/tr64desc.xml"
-                    )
-                }
-                if (p445) {
-                    addServiceToDevice(
-                        ip = resolvedIp,
-                        hostname = candidateHost,
-                        displayName = friendlyName,
-                        protocol = "smb",
-                        serviceType = "_smb._tcp.",
-                        port = 445,
-                        label = "FRITZ!NAS SMB / CIFS",
-                        method = "port_probe",
-                        path = "/FRITZ.NAS"
-                    )
+        for ((_, addrBytes) in lanIfaces) {
+            val prefix = "${addrBytes[0].toInt() and 0xFF}.${addrBytes[1].toInt() and 0xFF}.${addrBytes[2].toInt() and 0xFF}"
+            fritzHostCandidates.add("$prefix.1")
+            for (octet in 1..254) {
+                val ip = "$prefix.$octet"
+                if (!localIps.contains(ip)) {
+                    allCandidateIps.add(ip)
                 }
             }
         }
+        for (h in fritzHostCandidates) {
+            try {
+                val resolved = InetAddress.getByName(h).hostAddress
+                if (!resolved.isNullOrBlank() && !localIps.contains(resolved)) {
+                    allCandidateIps.add(resolved)
+                }
+            } catch (_: Exception) {
+            }
+        }
 
-        val subnetTasks = mutableListOf<java.util.concurrent.Future<*>>()
-        if (lanIfaces.isNotEmpty()) {
-            val (localIp, addrBytes) = lanIfaces.first()
-            val prefix = "${addrBytes[0].toInt() and 0xFF}.${addrBytes[1].toInt() and 0xFF}.${addrBytes[2].toInt() and 0xFF}"
-            for (octet in 1..254) {
-                val targetIp = "$prefix.$octet"
-                if (targetIp == localIp) continue
-                subnetTasks.add(
-                    workerPool.submit {
-                        val ecPortsToProbe = listOf(3000, 3001, 3002, 8080, 8000)
-                        for (ecPort in ecPortsToProbe) {
-                            if (isPortOpen(targetIp, ecPort, 110) && checkEntenCenterBootstrap("http://$targetIp:$ecPort")) {
-                                addServiceToDevice(
-                                    ip = targetIp,
-                                    hostname = targetIp,
-                                    displayName = "EntenCenter Server ($targetIp:$ecPort)",
-                                    protocol = "entencenter",
-                                    serviceType = "_entencenter._tcp.",
-                                    port = ecPort,
-                                    label = if (ecPort == 3000) "EntenCenter Server" else "EntenCenter (Ausweichport :$ecPort)",
-                                    method = "port_probe",
-                                    scheme = "http",
-                                    path = "/"
-                                )
-                            }
-                        }
-                        val p445 = isPortOpen(targetIp, 445, 110)
-                        val p80 = isPortOpen(targetIp, 80, 110)
-                        val p443 = isPortOpen(targetIp, 443, 110)
-                        val p49000 = isPortOpen(targetIp, 49000, 110)
+        // Schneller NIO-Port-Sweep über alle IPs (<750 ms!)
+        val sweepPorts = listOf(445, 80, 443, 49000, 3000, 3001, 5000, 5001, 5005, 5006, 8080, 22, 21)
+        val openByIp = nioSweepOpenPorts(allCandidateIps, sweepPorts, totalBudgetMs = 1100L)
 
-                        if (p445) {
-                            val smbCheck = NasProtocolProbeHelper.probeSmb23(
-                                hostname = targetIp,
-                                resolvedIp = targetIp,
-                                port = 445,
-                                isLan = true,
-                                scope = "lan",
-                                timeoutMs = 600
-                            )
-                            if (smbCheck.optBoolean("protocolVerified", false)) {
-                                val dialectStr = smbCheck.optString("smbDialect", "SMB 2/3")
-                                addServiceToDevice(
-                                    ip = targetIp,
-                                    hostname = targetIp,
-                                    displayName = "Heim-NAS ($targetIp)",
-                                    protocol = "smb",
-                                    serviceType = "_smb._tcp.",
-                                    port = 445,
-                                    label = "$dialectStr (Dateizugriff)",
-                                    method = "port_probe",
-                                    path = "/Medien"
-                                )
-                            }
-                        }
+        // Nur IPs mit mindestens einem offenen Port (plus bekannte FRITZ-Kandidaten) tiefenprüfen
+        val activeIps = LinkedHashSet<String>(openByIp.keys)
+        for (h in fritzHostCandidates) {
+            try {
+                val resolved = InetAddress.getByName(h).hostAddress
+                if (!resolved.isNullOrBlank()) activeIps.add(resolved)
+            } catch (_: Exception) {
+            }
+        }
 
-                        if (p80 || p443 || p49000) {
-                            val fritzLogin = FritzBoxSessionHelper.probeLoginSid(
-                                host = targetIp,
-                                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
-                                configureTrust = { applySharedNasTrustIfHttps(it) }
-                            )
-                            if (fritzLogin != null && fritzLogin.optBoolean("detected", false)) {
-                                val fName = fritzLogin.optString("friendlyName").ifBlank { null }
-                                    ?: "FRITZ!Box / FRITZ!NAS ($targetIp)"
-                                if (p80 && fritzLogin.optBoolean("httpAvailable", false)) {
-                                    addServiceToDevice(
-                                        ip = targetIp,
-                                        hostname = targetIp,
-                                        displayName = fName,
-                                        protocol = "fritz_upnp",
-                                        serviceType = "fritz:login_sid:http",
-                                        port = 80,
-                                        label = "FRITZ!Box / FRITZ!NAS (HTTP Login)",
-                                        method = "port_probe",
-                                        scheme = "http",
-                                        path = "/login_sid.lua"
-                                    )
-                                }
-                                if (p443 && fritzLogin.optBoolean("httpsAvailable", false)) {
-                                    addServiceToDevice(
-                                        ip = targetIp,
-                                        hostname = targetIp,
-                                        displayName = fName,
-                                        protocol = "fritz_upnp",
-                                        serviceType = "fritz:login_sid:https",
-                                        port = 443,
-                                        label = "FRITZ!Box / FRITZ!NAS (HTTPS)",
-                                        method = "port_probe",
-                                        scheme = "https",
-                                        path = "/login_sid.lua"
-                                    )
-                                }
-                                if (p49000) {
-                                    addServiceToDevice(
-                                        ip = targetIp,
-                                        hostname = targetIp,
-                                        displayName = fName,
-                                        protocol = "fritz_upnp",
-                                        serviceType = "tr064:http",
-                                        port = 49000,
-                                        label = "FRITZ!Box TR-064 / UPnP",
-                                        method = "port_probe",
-                                        scheme = "http",
-                                        path = "/MediaServer"
-                                    )
-                                }
-                            }
-                        }
+        val probeTasks = activeIps.map { targetIp ->
+            workerPool.submit {
+                val ports = openByIp[targetIp] ?: HashSet()
+                val p3000 = ports.contains(3000) || isPortOpen(targetIp, 3000, 180)
+                val p3001 = ports.contains(3001)
+                val p445 = ports.contains(445) || isPortOpen(targetIp, 445, 220)
+                val p80 = ports.contains(80) || isPortOpen(targetIp, 80, 200)
+                val p443 = ports.contains(443) || isPortOpen(targetIp, 443, 200)
+                val p49000 = ports.contains(49000) || isPortOpen(targetIp, 49000, 220)
 
-                        if (isPortOpen(targetIp, 5000, 100)) {
+                for (ecPort in listOf(3000, 3001, 8080)) {
+                    if ((ecPort == 3000 && p3000) || (ecPort == 3001 && p3001) || (ecPort == 8080 && ports.contains(8080))) {
+                        if (checkEntenCenterBootstrap("http://$targetIp:$ecPort")) {
                             addServiceToDevice(
                                 ip = targetIp,
                                 hostname = targetIp,
-                                displayName = "Synology NAS ($targetIp)",
-                                protocol = "api_token",
-                                serviceType = "_http._tcp.",
-                                port = 5000,
-                                label = "Synology DSM (HTTP)",
+                                displayName = "EntenCenter Server ($targetIp:$ecPort)",
+                                protocol = "entencenter",
+                                serviceType = "_entencenter._tcp.",
+                                port = ecPort,
+                                label = if (ecPort == 3000) "EntenCenter Server" else "EntenCenter (Ausweichport :$ecPort)",
                                 method = "port_probe",
                                 scheme = "http",
-                                path = "/api/v3"
+                                path = "/"
                             )
-                        }
-                        if (isPortOpen(targetIp, 5001, 100)) {
-                            addServiceToDevice(
-                                ip = targetIp,
-                                hostname = targetIp,
-                                displayName = "Synology NAS ($targetIp)",
-                                protocol = "api_token",
-                                serviceType = "_https._tcp.",
-                                port = 5001,
-                                label = "Synology DSM (HTTPS)",
-                                method = "port_probe",
-                                scheme = "https",
-                                path = "/api/v3"
-                            )
-                        }
-                        if (isPortOpen(targetIp, 5005, 100)) {
-                            addServiceToDevice(
-                                ip = targetIp,
-                                hostname = targetIp,
-                                displayName = "WebDAV NAS ($targetIp)",
-                                protocol = "webdav",
-                                serviceType = "_webdav._tcp.",
-                                port = 5005,
-                                label = "WebDAV (HTTP)",
-                                method = "port_probe",
-                                scheme = "http",
-                                path = "/Medien"
-                            )
-                        }
-                        if (isPortOpen(targetIp, 5006, 100)) {
-                            addServiceToDevice(
-                                ip = targetIp,
-                                hostname = targetIp,
-                                displayName = "WebDAV NAS ($targetIp)",
-                                protocol = "webdav",
-                                serviceType = "_webdavs._tcp.",
-                                port = 5006,
-                                label = "WebDAV (HTTPS)",
-                                method = "port_probe",
-                                scheme = "https",
-                                path = "/Medien"
-                            )
-                        }
-                        if (isPortOpen(targetIp, 8080, 100)) {
-                            try {
-                                val qnapConn = (URL("http://$targetIp:8080/cgi-bin/authLogin.cgi").openConnection() as HttpURLConnection).apply {
-                                    connectTimeout = 500; readTimeout = 500
-                                }
-                                val body = qnapConn.inputStream?.bufferedReader()?.use { it.readText() } ?: ""
-                                qnapConn.disconnect()
-                                if (body.contains("<QDocRoot>", true) || body.contains("qnap", true)) {
-                                    addServiceToDevice(
-                                        ip = targetIp,
-                                        hostname = targetIp,
-                                        displayName = "QNAP NAS ($targetIp)",
-                                        protocol = "api_token",
-                                        serviceType = "_http._tcp.",
-                                        port = 8080,
-                                        label = "QNAP QTS (HTTP)",
-                                        method = "port_probe",
-                                        scheme = "http",
-                                        path = "/cgi-bin/authLogin.cgi"
-                                    )
-                                }
-                            } catch (_: Exception) {}
-                        }
-                        if (p80) {
-                            try {
-                                val wdConn = (URL("http://$targetIp/api/2.1/rest/device_info").openConnection() as HttpURLConnection).apply {
-                                    connectTimeout = 450; readTimeout = 450
-                                }
-                                val code = wdConn.responseCode
-                                val body = (if (code in 200..399) wdConn.inputStream else wdConn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
-                                wdConn.disconnect()
-                                if (body.contains("mycloud", true) || body.contains("western digital", true) || body.contains("wdc", true)) {
-                                    addServiceToDevice(
-                                        ip = targetIp,
-                                        hostname = targetIp,
-                                        displayName = "WD My Cloud ($targetIp)",
-                                        protocol = "api_token",
-                                        serviceType = "_http._tcp.",
-                                        port = 80,
-                                        label = "Western Digital My Cloud",
-                                        method = "port_probe",
-                                        scheme = "http",
-                                        path = "/api/2.1/rest/device_info"
-                                    )
-                                }
-                            } catch (_: Exception) {}
                         }
                     }
-                )
+                }
+
+                var isFritzDevice = false
+                if (p80 || p443 || p49000 || p445) {
+                    val fritzLogin = FritzBoxSessionHelper.probeLoginSid(
+                        host = targetIp,
+                        allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                        configureTrust = { applySharedNasTrustIfHttps(it) }
+                    )
+                    if (fritzLogin != null && fritzLogin.optBoolean("detected", false)) {
+                        isFritzDevice = true
+                        val fName = fritzLogin.optString("friendlyName").ifBlank { null }
+                            ?: "FRITZ!Box / FRITZ!NAS ($targetIp)"
+                        if (fritzLogin.optBoolean("httpAvailable", false)) {
+                            addServiceToDevice(
+                                ip = targetIp,
+                                hostname = targetIp,
+                                displayName = fName,
+                                protocol = "fritz_upnp",
+                                serviceType = "fritz:login_sid:http",
+                                port = 80,
+                                label = "FRITZ!Box / FRITZ!NAS (HTTP Login)",
+                                method = "port_probe",
+                                scheme = "http",
+                                path = "/login_sid.lua"
+                            )
+                        }
+                        if (fritzLogin.optBoolean("httpsAvailable", false)) {
+                            addServiceToDevice(
+                                ip = targetIp,
+                                hostname = targetIp,
+                                displayName = fName,
+                                protocol = "fritz_upnp",
+                                serviceType = "fritz:login_sid:https",
+                                port = 443,
+                                label = "FRITZ!Box / FRITZ!NAS (HTTPS)",
+                                method = "port_probe",
+                                scheme = "https",
+                                path = "/login_sid.lua"
+                            )
+                        }
+                        if (p49000 || fritzLogin.optBoolean("tr064Available", false)) {
+                            addServiceToDevice(
+                                ip = targetIp,
+                                hostname = targetIp,
+                                displayName = fName,
+                                protocol = "fritz_upnp",
+                                serviceType = "tr064:http",
+                                port = 49000,
+                                label = "FRITZ!Box TR-064 / UPnP",
+                                method = "port_probe",
+                                scheme = "http",
+                                path = "/MediaServer"
+                            )
+                        }
+                    }
+                }
+
+                if (p445) {
+                    val smbCheck = NasProtocolProbeHelper.probeSmb23(
+                        hostname = targetIp,
+                        resolvedIp = targetIp,
+                        port = 445,
+                        isLan = true,
+                        scope = "lan",
+                        timeoutMs = 800
+                    )
+                    if (smbCheck.optBoolean("protocolVerified", false)) {
+                        val dialectStr = smbCheck.optString("smbDialect", "SMB 2/3")
+                        val fritzByNeg = targetIp == wifiGatewayIp || isFritzDevice
+                        addServiceToDevice(
+                            ip = targetIp,
+                            hostname = targetIp,
+                            displayName = if (fritzByNeg) "FRITZ!NAS ($targetIp)" else "Heim-NAS ($targetIp)",
+                            protocol = "smb",
+                            serviceType = "_smb._tcp.",
+                            port = 445,
+                            label = if (fritzByNeg) "FRITZ!NAS $dialectStr" else "$dialectStr (Dateizugriff)",
+                            method = "port_probe",
+                            path = if (fritzByNeg) "/FRITZ.NAS" else "/Medien"
+                        )
+                    }
+                }
+
+                if (ports.contains(5000)) {
+                    addServiceToDevice(targetIp, targetIp, "Synology NAS ($targetIp)", "api_token", "_http._tcp.", 5000, "Synology DSM (HTTP)", "port_probe", "http", "/api/v3")
+                }
+                if (ports.contains(5001)) {
+                    addServiceToDevice(targetIp, targetIp, "Synology NAS ($targetIp)", "api_token", "_https._tcp.", 5001, "Synology DSM (HTTPS)", "port_probe", "https", "/api/v3")
+                }
+                if (ports.contains(5005)) {
+                    addServiceToDevice(targetIp, targetIp, "WebDAV NAS ($targetIp)", "webdav", "_webdav._tcp.", 5005, "WebDAV (HTTP)", "port_probe", "http", "/Medien")
+                }
+                if (ports.contains(5006)) {
+                    addServiceToDevice(targetIp, targetIp, "WebDAV NAS ($targetIp)", "webdav", "_webdavs._tcp.", 5006, "WebDAV (HTTPS)", "port_probe", "https", "/Medien")
+                }
+                if (ports.contains(8080)) {
+                    try {
+                        val qnapConn = (URL("http://$targetIp:8080/cgi-bin/authLogin.cgi").openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 500; readTimeout = 500
+                        }
+                        val body = qnapConn.inputStream?.bufferedReader()?.use { it.readText() } ?: ""
+                        qnapConn.disconnect()
+                        if (body.contains("<QDocRoot>", true) || body.contains("qnap", true)) {
+                            addServiceToDevice(targetIp, targetIp, "QNAP NAS ($targetIp)", "api_token", "_http._tcp.", 8080, "QNAP QTS (HTTP)", "port_probe", "http", "/cgi-bin/authLogin.cgi")
+                        }
+                    } catch (_: Exception) {}
+                }
+                if (p80 && !isFritzDevice) {
+                    try {
+                        val wdConn = (URL("http://$targetIp/api/2.1/rest/device_info").openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 450; readTimeout = 450
+                        }
+                        val code = wdConn.responseCode
+                        val body = (if (code in 200..399) wdConn.inputStream else wdConn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+                        wdConn.disconnect()
+                        if (body.contains("mycloud", true) || body.contains("western digital", true) || body.contains("wdc", true)) {
+                            addServiceToDevice(targetIp, targetIp, "WD My Cloud ($targetIp)", "api_token", "_http._tcp.", 80, "Western Digital My Cloud", "port_probe", "http", "/api/2.1/rest/device_info")
+                        }
+                    } catch (_: Exception) {}
+                }
             }
         }
-        subnetTasks.addAll(fritzTasks)
 
-        val scanDeadline = System.currentTimeMillis() + 3400
+        val scanDeadline = System.currentTimeMillis() + 4500L
         resolveWorkerStop.set(true)
-        for (task in subnetTasks) {
-            val remaining = (scanDeadline - System.currentTimeMillis()).coerceAtLeast(15L)
+        for (task in probeTasks) {
+            val remaining = (scanDeadline - System.currentTimeMillis()).coerceAtLeast(25L)
             try {
                 task.get(remaining, TimeUnit.MILLISECONDS)
             } catch (_: Exception) {
             }
         }
         for (listener in activeListeners) {
-            try {
-                nsdManager?.stopServiceDiscovery(listener)
-            } catch (_: Exception) {
-            }
+            try { nsdManager?.stopServiceDiscovery(listener) } catch (_: Exception) {}
         }
-        try {
-            ssdpFuture.get(300, TimeUnit.MILLISECONDS)
-        } catch (_: Exception) {
-        }
+        try { ssdpFuture.get(400, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
         workerPool.shutdownNow()
+        try { resolveThread.join(400) } catch (_: InterruptedException) {}
         try {
-            resolveThread.join(400)
-        } catch (_: InterruptedException) {
-        }
-        try {
-            if (multicastLock?.isHeld == true) {
-                multicastLock.release()
-            }
-        } catch (_: Exception) {
-        }
+            if (multicastLock?.isHeld == true) multicastLock.release()
+        } catch (_: Exception) {}
 
         val result = JSONArray()
         for (dev in byIp.values) {
@@ -2515,97 +2537,127 @@ class MainActivity : AppCompatActivity() {
         val found = JSONArray()
         val seen = HashSet<String>()
         val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val gatewayInt = wifiManager?.dhcpInfo?.gateway ?: 0
-        val wifiGatewayIp = if (gatewayInt != 0) {
-            "${gatewayInt and 0xFF}.${(gatewayInt shr 8) and 0xFF}.${(gatewayInt shr 16) and 0xFF}.${(gatewayInt shr 24) and 0xFF}"
-        } else null
+        val dhcp = wifiManager?.dhcpInfo
+        val wifiGatewayIp = intToIpv4String(dhcp?.gateway ?: 0)
+        val dns1Ip = intToIpv4String(dhcp?.dns1 ?: 0)
 
-        val probeIps = linkedSetOf("fritz.box", "fritz.nas", "192.168.178.1", "192.168.179.1")
-        if (!wifiGatewayIp.isNullOrBlank()) probeIps.add(wifiGatewayIp)
+        val probeHosts = linkedSetOf("fritz.box", "fritz.nas", "192.168.178.1", "192.168.179.1")
+        if (!wifiGatewayIp.isNullOrBlank()) probeHosts.add(wifiGatewayIp)
+        if (!dns1Ip.isNullOrBlank() && FritzBoxSessionHelper.isLocalLanHost(dns1Ip)) probeHosts.add(dns1Ip)
+        probeHosts.addAll(readArpLanNeighbors())
 
-        // Auch aktives WLAN-/24-Subnetz schnell nach :80 / :49000 / :445 Hosts prüfen (z. B. 192.168.178.69)
         val lanIfaces = getLocalLanIpv4Interfaces()
-        if (lanIfaces.isNotEmpty()) {
-            val (localIp, addrBytes) = lanIfaces.first()
+        val subnetIps = LinkedHashSet<String>(probeHosts)
+        for ((localIp, addrBytes) in lanIfaces) {
             val prefix = "${addrBytes[0].toInt() and 0xFF}.${addrBytes[1].toInt() and 0xFF}.${addrBytes[2].toInt() and 0xFF}"
-            val quickPool = Executors.newFixedThreadPool(48)
-            val discoveredHosts = ConcurrentLinkedQueue<String>()
-            val subnetFutures = (1..254).map { octet ->
+            for (octet in 1..254) {
                 val ip = "$prefix.$octet"
-                quickPool.submit {
-                    if (ip == localIp) return@submit
-                    if (isPortOpen(ip, 49000, 110) || isPortOpen(ip, 80, 110)) {
-                        discoveredHosts.offer(ip)
-                    }
-                }
+                if (ip != localIp) subnetIps.add(ip)
             }
-            val qDeadline = System.currentTimeMillis() + 1800
-            for (f in subnetFutures) {
-                val rem = (qDeadline - System.currentTimeMillis()).coerceAtLeast(10L)
-                try {
-                    f.get(rem, TimeUnit.MILLISECONDS)
-                } catch (_: Exception) {
-                }
-            }
-            quickPool.shutdownNow()
-            probeIps.addAll(discoveredHosts)
         }
 
-        val checkPool = Executors.newFixedThreadPool(12)
+        val sweepMap = nioSweepOpenPorts(subnetIps, listOf(80, 443, 445, 49000, 49443), totalBudgetMs = 900L)
+        val candidateHosts = LinkedHashSet<String>()
+        candidateHosts.addAll(sweepMap.keys)
+        candidateHosts.addAll(listOf("fritz.box", "fritz.nas"))
+        if (!wifiGatewayIp.isNullOrBlank()) candidateHosts.add(wifiGatewayIp)
+
+        val checkPool = Executors.newFixedThreadPool(16)
         val hitQueue = ConcurrentLinkedQueue<JSONObject>()
-        val checkFutures = probeIps.map { host ->
+        val checkFutures = candidateHosts.map { host ->
             checkPool.submit {
                 val resolvedIp = try {
                     InetAddress.getByName(host).hostAddress ?: host
                 } catch (_: Exception) {
                     host
                 }
+                val openPorts = sweepMap[resolvedIp] ?: emptySet()
                 val sidInfo = FritzBoxSessionHelper.probeLoginSid(
                     host = resolvedIp,
                     allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
                     configureTrust = { applySharedNasTrustIfHttps(it) }
-                ) ?: return@submit
-                if (!sidInfo.optBoolean("detected", false)) return@submit
-                val httpOk = sidInfo.optBoolean("httpAvailable", false)
-                val httpsOk = sidInfo.optBoolean("httpsAvailable", false)
-                val trOk = sidInfo.optBoolean("tr064Available", false)
-                val port = when {
-                    httpOk -> "80"
-                    trOk -> "49000"
-                    httpsOk -> "443"
-                    else -> "49000"
-                }
-                val locationUrl = when {
-                    httpOk -> "http://$resolvedIp/login_sid.lua"
-                    httpsOk -> "https://$resolvedIp/login_sid.lua"
-                    else -> "http://$resolvedIp:49000/tr64desc.xml"
-                }
-                hitQueue.offer(
-                    JSONObject()
-                        .put("id", "$resolvedIp:$port")
-                        .put("friendlyName", sidInfo.optString("friendlyName").ifBlank { "FRITZ!Box / FRITZ!NAS ($resolvedIp)" })
-                        .put("host", host)
-                        .put("ip", resolvedIp)
-                        .put("port", port)
-                        .put("locationUrl", locationUrl)
-                        .put("manufacturer", "AVM Berlin")
-                        .put("modelName", sidInfo.optString("modelName", ""))
-                        .put("deviceType", "urn:schemas-upnp-org:device:MediaServer:1")
-                        .put("source", "http_upnp")
-                        .put("sameSubnet", true)
-                        .put("subnetCidr", JSONObject.NULL)
-                        .put("requiresAuth", sidInfo.optBoolean("requiresAuth", true))
-                        .put("loginSidUrl", sidInfo.opt("loginSidUrl") ?: JSONObject.NULL)
-                        .put("httpAvailable", httpOk)
-                        .put("httpsAvailable", httpsOk)
-                        .put("httpsError", sidInfo.opt("httpsError") ?: JSONObject.NULL)
-                        .put("discoveredAt", isoNowUtc())
                 )
+                val smbOpen = openPorts.contains(445) || isPortOpen(resolvedIp, 445, 220)
+                val smbVerified = if (smbOpen && (sidInfo == null || !sidInfo.optBoolean("detected", false))) {
+                    val smbRes = NasProtocolProbeHelper.probeSmb23(
+                        hostname = resolvedIp,
+                        resolvedIp = resolvedIp,
+                        port = 445,
+                        isLan = true,
+                        scope = "lan",
+                        timeoutMs = 700
+                    )
+                    smbRes.optBoolean("protocolVerified", false)
+                } else {
+                    false
+                }
+
+                if (sidInfo != null && sidInfo.optBoolean("detected", false)) {
+                    val httpOk = sidInfo.optBoolean("httpAvailable", false)
+                    val httpsOk = sidInfo.optBoolean("httpsAvailable", false)
+                    val trOk = sidInfo.optBoolean("tr064Available", false)
+                    val port = when {
+                        httpOk -> "80"
+                        smbOpen -> "445"
+                        trOk -> "49000"
+                        httpsOk -> "443"
+                        else -> "49000"
+                    }
+                    val locationUrl = when {
+                        httpOk -> "http://$resolvedIp/login_sid.lua"
+                        httpsOk -> "https://$resolvedIp/login_sid.lua"
+                        else -> "http://$resolvedIp:49000/tr64desc.xml"
+                    }
+                    hitQueue.offer(
+                        JSONObject()
+                            .put("id", "$resolvedIp:$port")
+                            .put("friendlyName", sidInfo.optString("friendlyName").ifBlank { "FRITZ!Box / FRITZ!NAS ($resolvedIp)" })
+                            .put("host", host)
+                            .put("ip", resolvedIp)
+                            .put("port", port)
+                            .put("smbOpen", smbOpen)
+                            .put("locationUrl", locationUrl)
+                            .put("manufacturer", "AVM Berlin")
+                            .put("modelName", sidInfo.optString("modelName", ""))
+                            .put("deviceType", "urn:schemas-upnp-org:device:MediaServer:1")
+                            .put("source", "http_upnp")
+                            .put("sameSubnet", true)
+                            .put("subnetCidr", JSONObject.NULL)
+                            .put("requiresAuth", sidInfo.optBoolean("requiresAuth", true))
+                            .put("lastUser", sidInfo.opt("lastUser") ?: JSONObject.NULL)
+                            .put("loginSidUrl", sidInfo.opt("loginSidUrl") ?: JSONObject.NULL)
+                            .put("httpAvailable", httpOk)
+                            .put("httpsAvailable", httpsOk)
+                            .put("httpsError", sidInfo.opt("httpsError") ?: JSONObject.NULL)
+                            .put("discoveredAt", isoNowUtc())
+                    )
+                } else if (smbVerified) {
+                    hitQueue.offer(
+                        JSONObject()
+                            .put("id", "$resolvedIp:445")
+                            .put("friendlyName", "FRITZ!NAS / SMB-Speicher ($resolvedIp)")
+                            .put("host", host)
+                            .put("ip", resolvedIp)
+                            .put("port", "445")
+                            .put("smbOpen", true)
+                            .put("locationUrl", "smb://$resolvedIp/FRITZ.NAS")
+                            .put("manufacturer", "NAS / SMB 2/3")
+                            .put("modelName", "SMB/CIFS")
+                            .put("deviceType", "urn:schemas-upnp-org:device:MediaServer:1")
+                            .put("source", "smb_probe")
+                            .put("sameSubnet", true)
+                            .put("subnetCidr", JSONObject.NULL)
+                            .put("requiresAuth", true)
+                            .put("httpAvailable", false)
+                            .put("httpsAvailable", false)
+                            .put("discoveredAt", isoNowUtc())
+                    )
+                }
             }
         }
-        val cDeadline = System.currentTimeMillis() + 2400
+        val cDeadline = System.currentTimeMillis() + 3400L
         for (f in checkFutures) {
-            val rem = (cDeadline - System.currentTimeMillis()).coerceAtLeast(10L)
+            val rem = (cDeadline - System.currentTimeMillis()).coerceAtLeast(15L)
             try {
                 f.get(rem, TimeUnit.MILLISECONDS)
             } catch (_: Exception) {

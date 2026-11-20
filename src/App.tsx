@@ -47,6 +47,8 @@ import {
   ShieldAlert,
   Terminal,
   FolderTree,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -91,6 +93,7 @@ import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTa
 import {
   DEFAULT_ALTERNATIVE_PORTS,
   fritzBoxChallengeLoginNative,
+  fritzBoxDirectLoginWithSession,
   getAutoPortFallbackEnabled,
   getEffectiveNasOrigin,
   getPreferredAlternativePort,
@@ -103,6 +106,7 @@ import {
   resolveNasUrl,
   resolveNasWsUrl,
   runDeepNetworkDiagnostics,
+  saveLocalProvisionedBackendFolder,
   scanAlternativeNasPorts,
   setAutoPortFallbackEnabled,
   setNasBaseUrl,
@@ -387,10 +391,23 @@ export default function App() {
   const [fallbackSyncError, setFallbackSyncError] = useState<string | null>(null);
   const [fallbackSyncNotice, setFallbackSyncNotice] = useState<string | null>(null);
   const [fallbackDiagnosis, setFallbackDiagnosis] = useState<NativeServerDiagnosis | null>(null);
-  const [fallbackFritzUser, setFallbackFritzUser] = useState('');
-  const [fallbackFritzPass, setFallbackFritzPass] = useState('');
+  const [fallbackFritzUser, setFallbackFritzUser] = useState(
+    () => readLocalOnboardingBuffer()?.nasConnection?.username ?? ''
+  );
+  const [fallbackFritzPass, setFallbackFritzPass] = useState(
+    () =>
+      readLocalOnboardingBuffer()?.nasConnection?.fritzPassword ??
+      readLocalOnboardingBuffer()?.nasConnection?.secret ??
+      ''
+  );
+  const [fallbackShowFritzPass, setFallbackShowFritzPass] = useState(false);
   const [fallbackFritzBusy, setFallbackFritzBusy] = useState(false);
   const [fallbackFritzResult, setFallbackFritzResult] = useState<string | null>(null);
+  const isBridgeActive = Boolean(
+    fallbackBuffer?.nasConnection?.storageBridgeMode ||
+      fallbackBuffer?.nasConnection?.backendProvisioned ||
+      fallbackBuffer?.nasConnection?.host
+  );
   const [provisionDialogOpen, setProvisionDialogOpen] = useState(false);
   const [provisionDialogTarget, setProvisionDialogTarget] =
     useState<NasBackendProvisionTarget | null>(null);
@@ -1431,7 +1448,15 @@ export default function App() {
                   firstSvc?.scheme === 'https' ||
                   (!res.diagnosis.fritzBoxInfo?.httpAvailable && Boolean(current.nasConnection?.useTls)),
                 username: fallbackFritzUser.trim() || current.nasConnection?.username || '',
-                secret: fallbackFritzPass || current.nasConnection?.secret || '',
+                secret: current.nasConnection?.secret || fallbackFritzPass || '',
+                fritzPassword:
+                  fallbackFritzPass ||
+                  current.nasConnection?.fritzPassword ||
+                  current.nasConnection?.secret ||
+                  undefined,
+                requiresAuth: Boolean(
+                  res.diagnosis.fritzBoxInfo?.requiresAuth || res.diagnosis.detectedFritzBox
+                ),
                 shareOrPath:
                   current.nasConnection?.backendPath ||
                   current.nasConnection?.shareOrPath ||
@@ -1478,7 +1503,10 @@ export default function App() {
         .split(':')[0] || 'fritz.box';
       const firstSvc = fallbackDiagnosis?.openNasServices?.[0];
       const detectedFritz = Boolean(
-        fallbackDiagnosis?.detectedFritzBox || fallbackDiagnosis?.fritzBoxInfo?.detected
+        fallbackDiagnosis?.detectedFritzBox ||
+          fallbackDiagnosis?.fritzBoxInfo?.detected ||
+          cleanedHost.toLowerCase().includes('fritz') ||
+          cleanedHost.startsWith('192.168.178.')
       );
       setProvisionDialogTarget({
         host: cleanedHost,
@@ -1497,7 +1525,16 @@ export default function App() {
           overrides?.useTls ??
           (firstSvc ? firstSvc.scheme === 'https' : current?.nasConnection?.useTls ?? false),
         username: overrides?.username ?? (fallbackFritzUser.trim() || current?.nasConnection?.username || ''),
-        secret: overrides?.secret ?? (fallbackFritzPass || current?.nasConnection?.secret || ''),
+        secret: overrides?.secret ?? (current?.nasConnection?.secret || fallbackFritzPass || ''),
+        fritzPassword:
+          overrides?.fritzPassword ??
+          (fallbackFritzPass ||
+            current?.nasConnection?.fritzPassword ||
+            current?.nasConnection?.secret ||
+            undefined),
+        requiresAuth:
+          overrides?.requiresAuth ??
+          Boolean(fallbackDiagnosis?.fritzBoxInfo?.requiresAuth || detectedFritz),
         shareOrPath:
           overrides?.shareOrPath ||
           current?.nasConnection?.backendPath ||
@@ -2653,12 +2690,14 @@ export default function App() {
                   title={`NAS-Status: ${
                     nasConnStatus === 'connected'
                       ? `Verbunden (${nasTransport === 'websocket' ? 'WebSocket' : 'Polling'})`
-                      : nasConnStatus === 'offline'
-                        ? 'Offline'
-                        : 'Verbinde...'
+                      : nasConnStatus === 'offline' && isFallbackMode && isBridgeActive
+                        ? 'Storage-Bridge aktiv'
+                        : nasConnStatus === 'offline'
+                          ? 'Offline'
+                          : 'Verbinde...'
                   }`}
                   className={`px-2.5 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
-                    nasConnStatus === 'connected'
+                    nasConnStatus === 'connected' || (nasConnStatus === 'offline' && isFallbackMode && isBridgeActive)
                       ? 'border-emerald-500/35 text-slate-200'
                       : nasConnStatus === 'offline'
                         ? 'border-rose-500/45 text-rose-200'
@@ -2667,14 +2706,16 @@ export default function App() {
                 >
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
-                      nasConnStatus === 'connected'
+                      nasConnStatus === 'connected' || (nasConnStatus === 'offline' && isFallbackMode && isBridgeActive)
                         ? 'bg-emerald-400'
                         : nasConnStatus === 'offline'
                           ? 'bg-rose-400'
                           : 'bg-amber-400'
                     }`}
                   />
-                  {nasConnStatus === 'offline' ? (
+                  {nasConnStatus === 'offline' && isFallbackMode && isBridgeActive ? (
+                    <HardDrive className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : nasConnStatus === 'offline' ? (
                     <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                   ) : nasTransport === 'polling' ? (
                     <Activity className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
@@ -2686,9 +2727,13 @@ export default function App() {
                       ? nasTransport === 'websocket'
                         ? 'NAS Live'
                         : 'NAS Polling'
-                      : nasConnStatus === 'offline'
-                        ? 'NAS Offline'
-                        : 'Verbinde...'}
+                      : nasConnStatus === 'offline' && isFallbackMode && isBridgeActive
+                        ? fallbackBuffer?.nasConnection?.protocol === 'fritz_upnp'
+                          ? 'FRITZ!NAS Aktiv'
+                          : 'Storage-Bridge'
+                        : nasConnStatus === 'offline'
+                          ? 'NAS Offline'
+                          : 'Verbinde...'}
                   </span>
                   {nasLatencyMs !== null && nasConnStatus === 'connected' && (
                     <span className="hidden md:inline font-mono text-[11px] text-slate-400 tabular-nums">
@@ -2711,7 +2756,7 @@ export default function App() {
                       </span>
                       <span
                         className={`text-[11px] font-medium ${
-                          nasConnStatus === 'connected'
+                          nasConnStatus === 'connected' || (isFallbackMode && isBridgeActive)
                             ? 'text-emerald-400'
                             : nasConnStatus === 'offline'
                               ? 'text-rose-400'
@@ -2719,7 +2764,9 @@ export default function App() {
                         }`}
                       >
                         {isFallbackMode
-                          ? 'Lokaler Fallback-Modus'
+                          ? isBridgeActive
+                            ? 'Storage-Bridge aktiv'
+                            : 'Lokaler Fallback-Modus'
                           : nasConnStatus === 'connected'
                             ? 'Verbunden'
                             : nasConnStatus === 'offline'
@@ -2733,7 +2780,9 @@ export default function App() {
                         <span>Kanal</span>
                         <span className="text-slate-200 font-medium">
                           {isFallbackMode
-                            ? 'On-Device-Puffer'
+                            ? isBridgeActive
+                              ? 'Lokale NAS-Bridge (Direkt)'
+                              : 'On-Device-Puffer'
                             : nasTransport === 'websocket'
                               ? 'WebSocket (/ws/nas-status)'
                               : 'HTTP-Polling (Fallback)'}
@@ -3087,41 +3136,50 @@ export default function App() {
                           })()}
 
                           {/* Findings / Erkannte Ursachen */}
-                          {nasDeepDiagResult.findings.length > 0 && (
-                            <div className="space-y-1.5">
-                              {nasDeepDiagResult.findings.map((finding, idx) => {
-                                const tone =
-                                  finding.severity === 'ok'
-                                    ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
-                                    : finding.severity === 'error'
-                                      ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
-                                      : finding.severity === 'warn'
-                                        ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
-                                        : 'bg-slate-800/70 border-slate-700 text-slate-200';
-                                return (
-                                  <div
-                                    key={`${finding.code}-${idx}`}
-                                    className={`p-2 rounded-lg border text-[11px] space-y-0.5 ${tone}`}
-                                  >
-                                    <div className="font-semibold flex items-center gap-1.5">
-                                      {finding.severity === 'ok' ? (
-                                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                      ) : finding.severity === 'info' ? (
-                                        <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                                      ) : (
-                                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                                      )}
-                                      <span>{finding.title}</span>
-                                    </div>
-                                    <p className="text-slate-300 leading-snug">{finding.detail}</p>
-                                    <p className="text-amber-200/95 leading-snug">
-                                      Tipp: {finding.recommendation}
-                                    </p>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
+                          {(() => {
+                            const visibleFindings = nasDeepDiagResult.http400Analysis?.detected
+                              ? nasDeepDiagResult.findings.filter(
+                                  (f) => !/^HTTP_\d+_CONFLICT$/i.test(f.code)
+                                )
+                              : nasDeepDiagResult.findings;
+                            return (
+                              visibleFindings.length > 0 && (
+                                <div className="space-y-1.5">
+                                  {visibleFindings.map((finding, idx) => {
+                                    const tone =
+                                      finding.severity === 'ok'
+                                        ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+                                        : finding.severity === 'error'
+                                          ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+                                          : finding.severity === 'warn'
+                                            ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                                            : 'bg-slate-800/70 border-slate-700 text-slate-200';
+                                    return (
+                                      <div
+                                        key={`${finding.code}-${idx}`}
+                                        className={`p-2 rounded-lg border text-[11px] space-y-0.5 ${tone}`}
+                                      >
+                                        <div className="font-semibold flex items-center gap-1.5">
+                                          {finding.severity === 'ok' ? (
+                                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                          ) : finding.severity === 'info' ? (
+                                            <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                                          ) : (
+                                            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                          )}
+                                          <span>{finding.title}</span>
+                                        </div>
+                                        <p className="text-slate-300 leading-snug">{finding.detail}</p>
+                                        <p className="text-amber-200/95 leading-snug">
+                                          Tipp: {finding.recommendation}
+                                        </p>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )
+                            );
+                          })()}
 
                           {/* ICMP-Ping & DNS Metriken */}
                           <div className="grid grid-cols-2 gap-2">
@@ -3612,107 +3670,176 @@ export default function App() {
                 </div>
               )}
 
-              {fallbackSyncError && (
-                <div className="text-xs text-rose-200 bg-rose-950/50 border border-rose-800/70 rounded-lg px-3 py-2 space-y-2">
-                  <p>{fallbackSyncError}</p>
-                  {(fallbackDiagnosis?.detectedFritzBox || fallbackDiagnosis?.fritzBoxInfo?.detected) && (
-                    <div className="rounded-lg bg-[#0B0E14]/90 border border-sky-500/40 p-2.5 space-y-2 text-slate-200">
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="text-[11px] font-semibold text-sky-200 flex items-center gap-1.5">
-                          <Wifi className="w-3.5 h-3.5 text-sky-400" />
-                          {fallbackDiagnosis.fritzBoxInfo?.friendlyName ||
-                            `FRITZ!Box / FRITZ!NAS (${fallbackDiagnosis.resolvedIp || fallbackDiagnosis.host})`}
-                        </span>
-                        <span className="text-[10px] font-mono text-sky-300">
-                          {fallbackDiagnosis.fritzBoxInfo?.requiresAuth
-                            ? 'Zugangsdaten erforderlich'
-                            : 'Challenge-Response bereit'}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <input
-                          type="text"
-                          value={fallbackFritzUser}
-                          onChange={(e) => setFallbackFritzUser(e.target.value)}
-                          placeholder="FRITZ!Box-Benutzer (optional)"
-                          className="px-2.5 py-1.5 rounded bg-[#121722] border border-slate-700 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
-                        />
-                        <input
-                          type="password"
-                          value={fallbackFritzPass}
-                          onChange={(e) => setFallbackFritzPass(e.target.value)}
-                          placeholder="FRITZ!Box-Kennwort"
-                          className="px-2.5 py-1.5 rounded bg-[#121722] border border-slate-700 text-[11px] text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
-                        />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={fallbackFritzBusy}
-                          onClick={async () => {
-                            const hostTarget =
-                              fallbackDiagnosis.resolvedIp ||
-                              fallbackDiagnosis.host ||
-                              fallbackServerInput.trim();
-                            if (!hostTarget) return;
-                            setFallbackFritzBusy(true);
-                            setFallbackFritzResult(null);
-                            try {
-                              const nativeRes = await fritzBoxChallengeLoginNative({
+              {/* Immer erreichbare FRITZ!Box / NAS-Zugangsdaten (Passwort für die FRITZ!Box) */}
+              {(fallbackDiagnosis?.detectedFritzBox ||
+                fallbackDiagnosis?.fritzBoxInfo?.detected ||
+                fallbackBuffer?.nasConnection?.protocol === 'fritz_upnp' ||
+                fallbackServerInput.toLowerCase().includes('fritz') ||
+                fallbackServerInput.includes('192.168.178.')) && (
+                <div className="rounded-xl bg-[#0B0E14]/90 border border-sky-500/40 p-3 space-y-2 text-slate-200">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-semibold text-sky-200 flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-sky-400" />
+                      <span>
+                        {fallbackDiagnosis?.fritzBoxInfo?.friendlyName ||
+                          `FRITZ!Box / FRITZ!NAS Zugangsdaten (${
+                            fallbackDiagnosis?.resolvedIp ||
+                            fallbackDiagnosis?.host ||
+                            fallbackBuffer?.nasConnection?.host ||
+                            'fritz.box'
+                          })`}
+                      </span>
+                    </span>
+                    <span className="text-[10px] font-mono text-sky-300">
+                      {fallbackDiagnosis?.fritzBoxInfo?.requiresAuth
+                        ? 'Zugangsdaten erforderlich'
+                        : 'Challenge-Response & SMB2 (:445) bereit'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={fallbackFritzUser}
+                      onChange={(e) => setFallbackFritzUser(e.target.value)}
+                      placeholder="FRITZ!Box-Benutzername (leer = automatisch)"
+                      aria-label="FRITZ!Box-Benutzername"
+                      className="px-2.5 py-1.5 rounded bg-[#121722] border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                    />
+                    <div className="relative flex items-center">
+                      <input
+                        type={fallbackShowFritzPass ? 'text' : 'password'}
+                        value={fallbackFritzPass}
+                        onChange={(e) => setFallbackFritzPass(e.target.value)}
+                        placeholder="Passwort für die FRITZ!Box"
+                        aria-label="Passwort für die FRITZ!Box"
+                        className="w-full pl-2.5 pr-8 py-1.5 rounded bg-[#121722] border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setFallbackShowFritzPass((v) => !v)}
+                        aria-label="FRITZ!Box-Passwort anzeigen"
+                        className="absolute right-2 text-slate-400 hover:text-slate-200"
+                      >
+                        {fallbackShowFritzPass ? (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={fallbackFritzBusy}
+                      onClick={async () => {
+                        const rawTarget =
+                          fallbackDiagnosis?.resolvedIp ||
+                          fallbackDiagnosis?.host ||
+                          fallbackBuffer?.nasConnection?.host ||
+                          fallbackServerInput.trim() ||
+                          'fritz.box';
+                        const hostTarget = rawTarget
+                          .replace(/^https?:\/\//i, '')
+                          .split('/')[0]
+                          .split(':')[0];
+                        if (!hostTarget) return;
+                        setFallbackFritzBusy(true);
+                        setFallbackFritzResult(null);
+                        try {
+                          const directRes = await fritzBoxDirectLoginWithSession({
+                            host: hostTarget,
+                            port: fallbackDiagnosis?.fritzBoxInfo?.httpAvailable === false ? 443 : 80,
+                            useTls: fallbackDiagnosis?.fritzBoxInfo?.httpAvailable === false,
+                            username: fallbackFritzUser.trim(),
+                            password: fallbackFritzPass,
+                            allowLocalSelfSignedTls: true,
+                            forceRefresh: true,
+                            verifyBrowseTree: false,
+                          });
+                          const fallbackChallenge = !directRes.ok
+                            ? await fritzBoxChallengeLoginNative({
                                 host: hostTarget,
-                                port: fallbackDiagnosis.fritzBoxInfo?.httpAvailable ? 80 : 443,
-                                useTls: !fallbackDiagnosis.fritzBoxInfo?.httpAvailable,
+                                port: fallbackDiagnosis?.fritzBoxInfo?.httpAvailable === false ? 443 : 80,
+                                useTls: fallbackDiagnosis?.fritzBoxInfo?.httpAvailable === false,
                                 username: fallbackFritzUser.trim(),
                                 password: fallbackFritzPass,
                                 allowLocalSelfSignedTls: true,
                                 forceRefresh: true,
-                              });
-                              if (nativeRes?.ok) {
-                                const current = fallbackBuffer ?? readLocalOnboardingBuffer();
-                                if (current) {
-                                  const updated: LocalOnboardingBuffer = {
-                                    ...current,
-                                    nasConnection: {
-                                      protocol: 'fritz_upnp',
-                                      host: hostTarget,
-                                      port: String(nativeRes.effectivePort || 80),
-                                      shareOrPath: '/MediaServer',
-                                      username: fallbackFritzUser.trim(),
-                                      secret: fallbackFritzPass,
-                                      useTls: nativeRes.effectiveScheme === 'https',
-                                    },
-                                    updatedAt: new Date().toISOString(),
-                                  };
-                                  writeLocalOnboardingBuffer(updated);
-                                  setFallbackBuffer(updated);
-                                }
-                                setFallbackFritzResult(
-                                  `FRITZ!Box Challenge-Response Login OK (SID ${nativeRes.sidPreview || 'aktiv'}${
-                                    nativeRes.httpsFallbackToHttp ? ' · HTTP-Fallback :80' : ''
-                                  }) & Zugangsdaten im Puffer gespeichert.`
-                                );
-                              } else {
-                                setFallbackFritzResult(
-                                  nativeRes?.error ||
-                                    'Challenge-Response Test fehlgeschlagen (HTTP / Kennwort prüfen).'
-                                );
-                              }
-                            } finally {
-                              setFallbackFritzBusy(false);
+                              })
+                            : null;
+                          const loginOk = Boolean(directRes.ok || fallbackChallenge?.ok);
+                          const effectiveScheme =
+                            directRes.effectiveScheme || fallbackChallenge?.effectiveScheme || 'http';
+                          const effectivePort =
+                            directRes.effectivePort || fallbackChallenge?.effectivePort || 80;
+                          const sidPreview =
+                            directRes.sidPreview || fallbackChallenge?.sidPreview || 'aktiv';
+                          const httpFallback = Boolean(
+                            directRes.httpsFallbackToHttp || fallbackChallenge?.httpsFallbackToHttp
+                          );
+
+                          if (loginOk) {
+                            const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+                            if (current) {
+                              const updated: LocalOnboardingBuffer = {
+                                ...current,
+                                nasConnection: {
+                                  ...(current.nasConnection ?? {
+                                    protocol: 'fritz_upnp',
+                                    host: hostTarget,
+                                    port: String(effectivePort),
+                                    shareOrPath: '/FRITZ',
+                                    username: fallbackFritzUser.trim(),
+                                    secret: fallbackFritzPass,
+                                    useTls: effectiveScheme === 'https',
+                                  }),
+                                  host: hostTarget,
+                                  port: String(effectivePort),
+                                  username: fallbackFritzUser.trim(),
+                                  secret: fallbackFritzPass,
+                                  fritzPassword: fallbackFritzPass,
+                                  useTls: effectiveScheme === 'https',
+                                  storageBridgeMode: true,
+                                },
+                                updatedAt: new Date().toISOString(),
+                              };
+                              writeLocalOnboardingBuffer(updated);
+                              setFallbackBuffer(updated);
                             }
-                          }}
-                          className="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 text-[11px] font-semibold transition-colors"
-                        >
-                          {fallbackFritzBusy
-                            ? 'Prüfe FRITZ!Box-Login…'
-                            : 'FRITZ!Box-Zugangsdaten testen & puffern'}
-                        </button>
-                        {fallbackFritzResult && (
-                          <span className="text-[11px] text-sky-200">{fallbackFritzResult}</span>
-                        )}
-                      </div>
-                    </div>
-                  )}
+                            setFallbackSyncError(null);
+                            setFallbackFritzResult(
+                              `FRITZ!Box Login OK (SID ${sidPreview}${
+                                httpFallback ? ' · HTTP-Fallback :80' : ''
+                              }) & Zugangsdaten im Puffer gespeichert.`
+                            );
+                          } else {
+                            setFallbackFritzResult(
+                              directRes.error ||
+                                fallbackChallenge?.error ||
+                                'FRITZ!Box Login fehlgeschlagen (Benutzername / Kennwort prüfen).'
+                            );
+                          }
+                        } finally {
+                          setFallbackFritzBusy(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 text-[11px] font-semibold transition-colors"
+                    >
+                      {fallbackFritzBusy
+                        ? 'Prüfe FRITZ!Box-Login…'
+                        : 'FRITZ!Box-Zugangsdaten testen & puffern'}
+                    </button>
+                    {fallbackFritzResult && (
+                      <span className="text-[11px] text-sky-200">{fallbackFritzResult}</span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {fallbackSyncError && (
+                <div className="text-xs text-rose-200 bg-rose-950/50 border border-rose-800/70 rounded-lg px-3 py-2 space-y-2">
+                  <p>{fallbackSyncError}</p>
                   {(fallbackDiagnosis?.detectedPureNas || fallbackDiagnosis?.detectedFritzBox) && (
                     <div className="flex flex-wrap gap-1.5 pt-1">
                       <button
@@ -4101,12 +4228,26 @@ export default function App() {
         onClose={() => setProvisionDialogOpen(false)}
         onProvisioned={(
           result: NasProvisionBackendResult,
-          updatedCredentials: { username: string; secret: string; useTls: boolean }
+          updatedCredentials: {
+            username: string;
+            secret: string;
+            useTls: boolean;
+            fritzPassword?: string;
+          }
         ) => {
           const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+          const effectiveHost =
+            result.host || provisionDialogTarget?.host || current?.nasConnection?.host || 'fritz.box';
+          const effectiveProtocol =
+            result.protocol || provisionDialogTarget?.protocol || current?.nasConnection?.protocol || 'fritz_upnp';
+          saveLocalProvisionedBackendFolder(effectiveHost, effectiveProtocol, result.backendPath);
+          if (updatedCredentials.username) {
+            setFallbackFritzUser(updatedCredentials.username);
+          }
+          if (updatedCredentials.fritzPassword || updatedCredentials.secret) {
+            setFallbackFritzPass(updatedCredentials.fritzPassword || updatedCredentials.secret);
+          }
           if (current) {
-            const effectiveHost = result.host || provisionDialogTarget?.host || current.nasConnection?.host || 'fritz.box';
-            const effectiveProtocol = result.protocol || provisionDialogTarget?.protocol || current.nasConnection?.protocol || 'fritz_upnp';
             const updated: LocalOnboardingBuffer = {
               ...current,
               nasConnection: {
@@ -4123,6 +4264,7 @@ export default function App() {
                 shareOrPath: result.backendPath,
                 username: updatedCredentials.username,
                 secret: updatedCredentials.secret,
+                fritzPassword: updatedCredentials.fritzPassword ?? current.nasConnection?.fritzPassword,
                 useTls: updatedCredentials.useTls,
                 backendPath: result.backendPath,
                 backendProvisioned: true,

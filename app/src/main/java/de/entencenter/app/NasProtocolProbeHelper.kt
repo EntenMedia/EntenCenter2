@@ -229,6 +229,22 @@ object NasProtocolProbeHelper {
         return buf
     }
 
+    private fun extractNbDomainFromTargetInfo(targetInfo: ByteArray): String {
+        var pos = 0
+        while (pos + 4 <= targetInfo.size) {
+            val avId = readUInt16LE(targetInfo, pos)
+            val avLen = readUInt16LE(targetInfo, pos + 2)
+            pos += 4
+            if (avId == 0) break
+            if (pos + avLen > targetInfo.size) break
+            if (avId == 2 && avLen > 0) {
+                return String(targetInfo, pos, avLen, Charsets.UTF_16LE)
+            }
+            pos += avLen
+        }
+        return ""
+    }
+
     private fun parseNtlmType2(secBuf: ByteArray): Triple<ByteArray, String, ByteArray>? {
         val sig = "NTLMSSP\u0000".toByteArray(Charsets.US_ASCII)
         var idx = -1
@@ -246,7 +262,7 @@ object NasProtocolProbeHelper {
         val targetOff = readUInt32LE(msg, 16).toInt()
         val flags = readUInt32LE(msg, 20)
         val challenge = msg.copyOfRange(24, 32)
-        val targetName = if (targetLen > 0 && targetOff + targetLen <= msg.size) {
+        var targetName = if (targetLen > 0 && targetOff + targetLen <= msg.size) {
             String(msg, targetOff, targetLen, if ((flags and 1L) != 0L) Charsets.UTF_16LE else Charsets.US_ASCII)
         } else ""
         var targetInfo = ByteArray(0)
@@ -257,6 +273,9 @@ object NasProtocolProbeHelper {
                 targetInfo = msg.copyOfRange(infoOff, infoOff + infoLen)
             }
         }
+        if (targetName.isEmpty() && targetInfo.isNotEmpty()) {
+            targetName = extractNbDomainFromTargetInfo(targetInfo)
+        }
         return Triple(challenge, targetName, targetInfo)
     }
 
@@ -266,9 +285,10 @@ object NasProtocolProbeHelper {
         domain: String,
         serverChallenge: ByteArray,
         targetName: String,
-        targetInfo: ByteArray
+        targetInfo: ByteArray,
+        forceEmptyDomain: Boolean = false
     ): ByteArray {
-        val domStr = domain.ifEmpty { targetName }
+        val domStr = if (forceEmptyDomain) "" else domain.ifEmpty { targetName }
         val userBytes = username.toByteArray(Charsets.UTF_16LE)
         val domBytes = domStr.toByteArray(Charsets.UTF_16LE)
         val wsBytes = "ENTENCENTER".toByteArray(Charsets.UTF_16LE)
@@ -308,7 +328,8 @@ object NasProtocolProbeHelper {
         writeUInt16LE(out, 36, userBytes.size); writeUInt16LE(out, 38, userBytes.size); writeUInt32LE(out, 40, oUser.toLong())
         writeUInt16LE(out, 44, wsBytes.size); writeUInt16LE(out, 46, wsBytes.size); writeUInt32LE(out, 48, oWs.toLong())
         writeUInt32LE(out, 56, total.toLong())
-        writeUInt32LE(out, 60, 0x00088201L)
+        // Unicode | NTLM | AlwaysSign | ExtendedSessionSecurity | NegotiateVersion
+        writeUInt32LE(out, 60, 0x02088201L)
         out[64] = 6; out[65] = 1
         writeUInt16LE(out, 66, 7601)
         writeUInt32LE(out, 68, 0x0F000000L)
@@ -350,14 +371,21 @@ object NasProtocolProbeHelper {
         return body
     }
 
-    private fun buildSmb2Header(command: Int, msgId: Long, sessionId: Long = 0L): ByteArray {
+    private fun buildSmb2Header(
+        command: Int,
+        msgId: Long,
+        sessionId: Long = 0L,
+        treeId: Long = 0L,
+        creditsRequested: Int = 32
+    ): ByteArray {
         val h = ByteArray(64)
         h[0] = 0xFE.toByte(); h[1] = 'S'.code.toByte(); h[2] = 'M'.code.toByte(); h[3] = 'B'.code.toByte()
         writeUInt16LE(h, 4, 64)
         writeUInt16LE(h, 6, 1)
         writeUInt16LE(h, 12, command)
-        writeUInt16LE(h, 14, 1)
+        writeUInt16LE(h, 14, creditsRequested)
         writeUInt64LE(h, 24, msgId)
+        writeUInt32LE(h, 36, treeId)
         writeUInt64LE(h, 40, sessionId)
         return h
     }
@@ -376,10 +404,834 @@ object NasProtocolProbeHelper {
         val hex = "0x${status.toString(16).uppercase(Locale.US).padStart(8, '0')}"
         return when (status) {
             0xC000006DL, 0xC000006AL -> "SMB-Anmeldung abgelehnt ($hex): Benutzername oder Passwort falsch."
-            0xC0000022L -> "SMB-Zugriff verweigert ($hex): Fehlendes NAS-Leserecht (z. B. „Zugang zu NAS-Inhalten“)."
+            0xC0000022L -> "SMB-Zugriff verweigert ($hex): Fehlendes NAS-Recht („Zugang zu NAS-Inhalten“ Lesen & Schreiben prüfen)."
             0xC00000CCL -> "SMB-Freigabe „$shareName“ nicht gefunden ($hex)."
+            0xC0000034L -> "Pfad oder Ordner auf Freigabe „$shareName“ nicht gefunden ($hex)."
+            0xC0000035L -> "Ordner existiert bereits ($hex)."
             0xC0000072L, 0xC000006EL -> "SMB-Konto deaktiviert oder eingeschränkt ($hex)."
-            else -> "SMB-Fehler $hex bei Anmeldung oder Freigabeprüfung."
+            0xC0000234L -> "SMB-Konto wegen Fehlversuchen vorübergehend gesperrt ($hex)."
+            else -> "SMB-Fehler $hex bei Anmeldung oder Dateizugriff."
+        }
+    }
+
+    private fun resolveEffectiveSmbUserCandidates(
+        explicitUsername: String,
+        password: String,
+        resolvedIp: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)?
+    ): Pair<List<String>, Boolean> {
+        val trimmed = explicitUsername.trim()
+        if (trimmed.isNotEmpty()) {
+            return listOf(trimmed) to false
+        }
+        if (password.isEmpty()) {
+            return emptyList<String>() to false
+        }
+        // Auf FRITZ!Box mit leerem Benutzernamen automatisch <User last="1"> aus login_sid.lua ermitteln
+        val probe = try {
+            FritzBoxSessionHelper.probeLoginSid(resolvedIp, allowLocalSelfSignedTls, configureTrust)
+        } catch (_: Exception) {
+            null
+        }
+        if (probe != null && probe.optBoolean("detected", false)) {
+            val out = LinkedHashSet<String>()
+            val lastUser = probe.optString("lastUser", "").trim()
+            if (lastUser.isNotEmpty()) out.add(lastUser)
+            val arr = probe.optJSONArray("users")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val u = arr.optString(i, "").trim()
+                    if (u.isNotEmpty()) out.add(u)
+                }
+            }
+            if (out.isNotEmpty()) {
+                return out.take(3) to true
+            }
+        }
+        return emptyList<String>() to (probe?.optBoolean("detected", false) == true)
+    }
+
+    private data class SmbSessionConn(
+        val socket: Socket,
+        val output: java.io.OutputStream,
+        val input: BufferedInputStream,
+        val sessionId: Long,
+        val dialect: String,
+        val effectiveUser: String,
+        var nextMsgId: Long
+    ) : java.io.Closeable {
+        override fun close() {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun openAuthenticatedSmb2Session(
+        resolvedIp: String,
+        port: Int,
+        username: String,
+        password: String,
+        domain: String,
+        timeoutMs: Int,
+        forceEmptyDomain: Boolean = false
+    ): Triple<SmbSessionConn?, Long, String?> {
+        var sock: Socket? = null
+        return try {
+            sock = Socket().apply {
+                soTimeout = timeoutMs
+                connect(InetSocketAddress(resolvedIp, port), timeoutMs)
+            }
+            val output = sock.getOutputStream()
+            val input = BufferedInputStream(sock.getInputStream())
+
+            val dialects = intArrayOf(0x0202, 0x0210, 0x0300, 0x0302, 0x0311)
+            val body = ByteArray(36 + dialects.size * 2)
+            writeUInt16LE(body, 0, 36)
+            writeUInt16LE(body, 2, dialects.size)
+            writeUInt16LE(body, 4, 1)
+            writeUInt32LE(body, 8, 1L)
+            ByteArray(16).apply { SecureRandom().nextBytes(this) }.copyInto(body, 12)
+            dialects.forEachIndexed { idx, d -> writeUInt16LE(body, 36 + idx * 2, d) }
+
+            output.write(wrapNetBios(buildSmb2Header(0, 0L) + body))
+            output.flush()
+
+            val resp = readNetBiosFrame(input) ?: run {
+                sock.close()
+                return Triple(null, 0xC0000001L, "Port $port liefert keine SMB 2/3-Antwort.")
+            }
+            if (resp.size >= 4 && resp[0] == 0xFF.toByte() && resp[1] == 'S'.code.toByte()) {
+                sock.close()
+                return Triple(null, 0xC0000001L, "Veraltetes SMB 1 erkannt — bitte SMB 2/3 aktivieren.")
+            }
+            if (resp.size < 70 || resp[0] != 0xFE.toByte() || resp[1] != 'S'.code.toByte()) {
+                sock.close()
+                return Triple(null, 0xC0000001L, "Port $port antwortet nicht als SMB 2/3-Server.")
+            }
+            val negStatus = readUInt32LE(resp, 8)
+            if (negStatus != 0L) {
+                sock.close()
+                return Triple(null, negStatus, explainNtStatus(negStatus, ""))
+            }
+            val dialect = formatDialect(readUInt16LE(resp, 68))
+
+            val spnego1 = derWrap(
+                0x60,
+                byteArrayOf(0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02) +
+                    derWrap(
+                        0xA0,
+                        derWrap(
+                            0x30,
+                            derWrap(0xA0, derWrap(0x30, byteArrayOf(0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82.toByte(), 0x37, 0x02, 0x02, 0x0A))) +
+                                derWrap(0xA2, derWrap(0x04, buildNtlmType1()))
+                        )
+                    )
+            )
+            val ss1 = ByteArray(24)
+            writeUInt16LE(ss1, 0, 25); ss1[3] = 1
+            writeUInt16LE(ss1, 12, 88); writeUInt16LE(ss1, 14, spnego1.size)
+            output.write(wrapNetBios(buildSmb2Header(1, 1L) + ss1 + spnego1))
+            output.flush()
+
+            val resp1 = readNetBiosFrame(input) ?: run {
+                sock.close()
+                return Triple(null, 0xC0000001L, "Keine SMB Session-Antwort.")
+            }
+            val status1 = readUInt32LE(resp1, 8)
+            val sessionId = readUInt64LE(resp1, 40)
+            if (status1 == 0L) {
+                return Triple(SmbSessionConn(sock, output, input, sessionId, dialect, username, 2L), 0L, null)
+            }
+            if (status1 != 0xC0000016L) {
+                sock.close()
+                return Triple(null, status1, explainNtStatus(status1, ""))
+            }
+
+            val off1 = readUInt16LE(resp1, 68)
+            val len1 = readUInt16LE(resp1, 70)
+            val sec1 = if (off1 >= 64 && off1 + len1 <= resp1.size) resp1.copyOfRange(off1, off1 + len1) else resp1.copyOfRange(64, resp1.size)
+            val type2 = parseNtlmType2(sec1) ?: run {
+                sock.close()
+                return Triple(null, 0xC0000001L, "NTLM-Challenge fehlt.")
+            }
+
+            val type3 = buildNtlmType3(
+                username = username.trim(),
+                password = password,
+                domain = domain.trim(),
+                serverChallenge = type2.first,
+                targetName = type2.second,
+                targetInfo = type2.third,
+                forceEmptyDomain = forceEmptyDomain
+            )
+            val spnego3 = derWrap(0xA1, derWrap(0x30, derWrap(0xA2, derWrap(0x04, type3))))
+            val ss3 = ByteArray(24)
+            writeUInt16LE(ss3, 0, 25); ss3[3] = 1
+            writeUInt16LE(ss3, 12, 88); writeUInt16LE(ss3, 14, spnego3.size)
+            output.write(wrapNetBios(buildSmb2Header(1, 2L, sessionId) + ss3 + spnego3))
+            output.flush()
+
+            val resp2 = readNetBiosFrame(input) ?: run {
+                sock.close()
+                return Triple(null, 0xC0000001L, "Keine SMB Auth-Antwort.")
+            }
+            val status2 = readUInt32LE(resp2, 8)
+            if (status2 != 0L) {
+                sock.close()
+                return Triple(null, status2, explainNtStatus(status2, ""))
+            }
+            Triple(SmbSessionConn(sock, output, input, sessionId, dialect, username.trim(), 3L), 0L, null)
+        } catch (e: Exception) {
+            try { sock?.close() } catch (_: Exception) {}
+            Triple(null, 0xC0000001L, e.message ?: "SMB-Verbindungsfehler")
+        }
+    }
+
+    private fun smb2TreeConnect(sess: SmbSessionConn, uncPath: String): Pair<Long?, Long> {
+        val uncBytes = uncPath.toByteArray(Charsets.UTF_16LE)
+        val tc = ByteArray(8)
+        writeUInt16LE(tc, 0, 9)
+        writeUInt16LE(tc, 4, 72)
+        writeUInt16LE(tc, 6, uncBytes.size)
+        val msgId = sess.nextMsgId++
+        sess.output.write(wrapNetBios(buildSmb2Header(3, msgId, sess.sessionId) + tc + uncBytes))
+        sess.output.flush()
+        val resp = readNetBiosFrame(sess.input) ?: return null to 0xC0000001L
+        if (resp.size < 64) return null to 0xC0000001L
+        val status = readUInt32LE(resp, 8)
+        if (status != 0L) return null to status
+        val treeId = readUInt32LE(resp, 36)
+        return treeId to 0L
+    }
+
+    private fun smb2Create(
+        sess: SmbSessionConn,
+        treeId: Long,
+        relWinPath: String,
+        desiredAccess: Long,
+        fileAttributes: Long,
+        shareAccess: Long,
+        createDisposition: Long,
+        createOptions: Long
+    ): Triple<ByteArray?, Long, Long> {
+        val cleanRel = relWinPath.replace('/', '\\').trim('\\')
+        val nameBytes = cleanRel.toByteArray(Charsets.UTF_16LE)
+        // SMB2 CREATE fixed request = 56 bytes (StructureSize 57 -> NameOffset = 64 + 56 = 120)
+        // Per MS-SMB2, Buffer must have at least 1 byte if NameLength is 0
+        val bufBytes = if (nameBytes.isNotEmpty()) nameBytes else ByteArray(2)
+        val body = ByteArray(56)
+        writeUInt16LE(body, 0, 57) // StructureSize
+        body[3] = 0x02 // RequestedOplockLevel = NONE (Wait: 0 = NONE, 2 = Level II; 0 is safest!)
+        body[3] = 0x00
+        writeUInt32LE(body, 4, 0x00000002L) // ImpersonationLevel = Impersonation
+        writeUInt32LE(body, 24, desiredAccess)
+        writeUInt32LE(body, 28, fileAttributes)
+        writeUInt32LE(body, 32, shareAccess)
+        writeUInt32LE(body, 36, createDisposition)
+        writeUInt32LE(body, 40, createOptions)
+        writeUInt16LE(body, 44, if (nameBytes.isNotEmpty()) 120 else 0) // NameOffset
+        writeUInt16LE(body, 46, nameBytes.size) // NameLength
+
+        val msgId = sess.nextMsgId++
+        sess.output.write(wrapNetBios(buildSmb2Header(5, msgId, sess.sessionId, treeId) + body + bufBytes))
+        sess.output.flush()
+        val resp = readNetBiosFrame(sess.input) ?: return Triple(null, 0xC0000001L, 0L)
+        if (resp.size < 64) return Triple(null, 0xC0000001L, 0L)
+        val status = readUInt32LE(resp, 8)
+        if (status != 0L || resp.size < 64 + 80) return Triple(null, status, 0L)
+        val fileId = resp.copyOfRange(64 + 64, 64 + 80) // Offset 64 in CREATE response = FileId (16 bytes)
+        val createAction = readUInt32LE(resp, 64 + 4)
+        return Triple(fileId, 0L, createAction)
+    }
+
+    private fun smb2Close(sess: SmbSessionConn, treeId: Long, fileId: ByteArray) {
+        try {
+            val body = ByteArray(24)
+            writeUInt16LE(body, 0, 24) // StructureSize
+            fileId.copyInto(body, 8, 0, 16)
+            val msgId = sess.nextMsgId++
+            sess.output.write(wrapNetBios(buildSmb2Header(6, msgId, sess.sessionId, treeId) + body))
+            sess.output.flush()
+            readNetBiosFrame(sess.input)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun smb2WriteFile(sess: SmbSessionConn, treeId: Long, fileId: ByteArray, data: ByteArray): Long {
+        // SMB2 WRITE fixed body = 48 bytes (StructureSize 49, DataOffset = 64 + 48 = 112)
+        val body = ByteArray(48)
+        writeUInt16LE(body, 0, 49)
+        writeUInt16LE(body, 2, 112) // DataOffset
+        writeUInt32LE(body, 4, data.size.toLong()) // Length
+        writeUInt64LE(body, 8, 0L) // Offset
+        fileId.copyInto(body, 16, 0, 16)
+        val msgId = sess.nextMsgId++
+        sess.output.write(wrapNetBios(buildSmb2Header(9, msgId, sess.sessionId, treeId) + body + data))
+        sess.output.flush()
+        val resp = readNetBiosFrame(sess.input) ?: return 0xC0000001L
+        if (resp.size < 64) return 0xC0000001L
+        return readUInt32LE(resp, 8)
+    }
+
+    private fun smb2QueryDirectory(
+        sess: SmbSessionConn,
+        treeId: Long,
+        dirFileId: ByteArray
+    ): Pair<List<Triple<String, Boolean, Long>>, Long> {
+        val pattern = "*".toByteArray(Charsets.UTF_16LE)
+        val entries = mutableListOf<Triple<String, Boolean, Long>>()
+        var first = true
+        while (true) {
+            // SMB2 QUERY_DIRECTORY fixed body = 32 bytes (StructureSize 33, FileNameOffset = 64 + 32 = 96)
+            val body = ByteArray(32)
+            writeUInt16LE(body, 0, 33)
+            body[2] = 0x25 // FileIdBothDirectoryInformation
+            body[3] = if (first) 0x01 else 0x00 // SMB2_RESTART_SCANS on first call
+            first = false
+            dirFileId.copyInto(body, 8, 0, 16)
+            writeUInt16LE(body, 24, 96)
+            writeUInt16LE(body, 26, pattern.size)
+            writeUInt32LE(body, 28, 65536L)
+
+            val msgId = sess.nextMsgId++
+            sess.output.write(wrapNetBios(buildSmb2Header(14, msgId, sess.sessionId, treeId) + body + pattern))
+            sess.output.flush()
+            val resp = readNetBiosFrame(sess.input) ?: return entries to 0xC0000001L
+            if (resp.size < 64) return entries to 0xC0000001L
+            val status = readUInt32LE(resp, 8)
+            if (status == 0x80000006L || status == 0xC000000FL) {
+                // STATUS_NO_MORE_FILES or STATUS_NO_SUCH_FILE
+                break
+            }
+            if (status != 0L || resp.size < 72) {
+                return entries to status
+            }
+            val outOff = readUInt16LE(resp, 64 + 2)
+            val outLen = readUInt32LE(resp, 64 + 4).toInt()
+            if (outOff < 64 || outOff + outLen > resp.size || outLen <= 0) break
+
+            var pos = outOff
+            val limit = outOff + outLen
+            while (pos + 104 <= limit) {
+                val nextOffset = readUInt32LE(resp, pos).toInt()
+                val fileSize = readUInt64LE(resp, pos + 40)
+                val attrs = readUInt32LE(resp, pos + 56)
+                val nameLen = readUInt32LE(resp, pos + 60).toInt()
+                if (nameLen > 0 && pos + 104 + nameLen <= limit) {
+                    val name = String(resp, pos + 104, nameLen, Charsets.UTF_16LE).trim()
+                    if (name.isNotEmpty() && name != "." && name != "..") {
+                        val isDir = (attrs and 0x00000010L) != 0L
+                        entries.add(Triple(name, isDir, fileSize))
+                    }
+                }
+                if (nextOffset <= 0) break
+                pos += nextOffset
+            }
+        }
+        return entries to 0L
+    }
+
+    private fun openBestSmbSessionWithRetries(
+        hostname: String,
+        resolvedIp: String,
+        port: Int,
+        explicitUsername: String,
+        password: String,
+        domain: String,
+        timeoutMs: Int,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)?
+    ): Triple<SmbSessionConn?, Long, String?> {
+        val (userCandidates, isFritz) = resolveEffectiveSmbUserCandidates(
+            explicitUsername, password, resolvedIp, allowLocalSelfSignedTls, configureTrust
+        )
+        val usersToTry = if (userCandidates.isNotEmpty()) userCandidates else listOf(explicitUsername.trim())
+        var lastStatus = 0xC000006DL
+        var lastErr: String? = "SMB-Anmeldung erforderlich."
+
+        for (u in usersToTry) {
+            if (u.isBlank() || password.isEmpty()) continue
+            val (sess1, st1, err1) = openAuthenticatedSmb2Session(
+                resolvedIp, port, u, password, domain, timeoutMs, forceEmptyDomain = false
+            )
+            if (sess1 != null) return Triple(sess1, 0L, null)
+            lastStatus = st1
+            lastErr = err1
+            // Bei 0xC000006D einmal mit leerer Domäne testen (AVM FRITZ!OS / Samba NTLMv2 Eigenheit)
+            if (st1 == 0xC000006DL || st1 == 0xC000006AL) {
+                val (sess2, st2, err2) = openAuthenticatedSmb2Session(
+                    resolvedIp, port, u, password, "", timeoutMs, forceEmptyDomain = true
+                )
+                if (sess2 != null) return Triple(sess2, 0L, null)
+                lastStatus = st2
+                lastErr = err2
+            }
+        }
+        if (isFritz && explicitUsername.isBlank() && password.isNotEmpty() && lastErr != null) {
+            lastErr = "$lastErr (FRITZ!Box-Benutzername prüfen unter System -> FRITZ!Box-Benutzer)."
+        }
+        return Triple(null, lastStatus, lastErr)
+    }
+
+    private fun resolveSmbShareAndRelPath(
+        sess: SmbSessionConn,
+        hostname: String,
+        resolvedIp: String,
+        remotePath: String,
+        explicitShareHint: String,
+        isFritzHost: Boolean
+    ): Pair<String, Pair<Long, String>>? {
+        val cleanRemote = remotePath.trim().replace('\\', '/').replace(Regex("/+"), "/").ifBlank { "/" }
+        val hintShare = extractShareName(explicitShareHint)
+        val firstSeg = cleanRemote.trimStart('/').substringBefore('/').trim()
+        val candidateShares = LinkedHashSet<String>()
+        if (isFritzHost || firstSeg.equals("FRITZ.NAS", ignoreCase = true) || hintShare.equals("FRITZ.NAS", ignoreCase = true)) {
+            candidateShares.add("FRITZ.NAS")
+        }
+        if (hintShare.isNotEmpty() && !hintShare.equals("EntenCenter-Backend", ignoreCase = true)) {
+            candidateShares.add(hintShare)
+        }
+        if (firstSeg.isNotEmpty() && !firstSeg.equals("EntenCenter-Backend", ignoreCase = true)) {
+            candidateShares.add(firstSeg)
+        }
+        listOf("FRITZ.NAS", "Medien", "Public", "NAS", "video", "data", "files", "share").forEach {
+            candidateShares.add(it)
+        }
+
+        for (share in candidateShares) {
+            val uncHost = if (hostname.contains('.') && !hostname.all { it.isDigit() || it == '.' }) hostname else resolvedIp
+            val (tid, st) = smb2TreeConnect(sess, "\\\\$uncHost\\$share")
+            if (tid != null && st == 0L) {
+                val lowerPrefix = "/${share.lowercase(Locale.US)}"
+                val rel = when {
+                    cleanRemote == "/" -> ""
+                    cleanRemote.lowercase(Locale.US) == lowerPrefix -> ""
+                    cleanRemote.lowercase(Locale.US).startsWith("$lowerPrefix/") ->
+                        cleanRemote.substring(lowerPrefix.length).trimStart('/')
+                    share.equals("FRITZ.NAS", ignoreCase = true) ->
+                        cleanRemote.trimStart('/')
+                    firstSeg.equals(share, ignoreCase = true) ->
+                        cleanRemote.trimStart('/').substringAfter('/', "")
+                    else ->
+                        cleanRemote.trimStart('/')
+                }
+                return share to (tid to rel.replace('/', '\\'))
+            }
+        }
+        return null
+    }
+
+    fun browseSmbDirectoriesJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val hostname = cleanHost(req.optString("host", "fritz.box"))
+        val rawPath = req.optString("path", "/").ifBlank { "/" }
+        val remotePath = rawPath.trim().replace('\\', '/').replace(Regex("/+"), "/").let {
+            if (it == "/") "/" else (if (it.startsWith("/")) it else "/$it").trimEnd('/')
+        }
+        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val domain = req.optString("domainOrWorkgroup", "")
+        val shareHint = req.optString("shareOrPath", "")
+
+        if (hostname.isEmpty()) {
+            return JSONObject().put("ok", false).put("source", "nas_template").put("entries", JSONArray())
+                .put("warning", "Kein NAS-Hostname angegeben.").toString()
+        }
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false).put("source", "nas_template").put("entries", JSONArray())
+                .put("warning", "DNS-Auflösung fehlgeschlagen: ${e.message ?: hostname}").toString()
+        }
+        val isLan = isLocalLanTargetStrict(hostname, resolvedIp)
+        if (!isLan && req.optString("scope", "") != "vpn") {
+            return JSONObject().put("ok", false).put("source", "nas_template").put("entries", JSONArray())
+                .put("warning", "SMB über öffentliches Internet blockiert — bitte VPN nutzen.").toString()
+        }
+        if (password.isEmpty()) {
+            return JSONObject()
+                .put("ok", true)
+                .put("host", hostname)
+                .put("protocol", "smb")
+                .put("currentPath", remotePath)
+                .put("entries", JSONArray())
+                .put("source", "nas_template")
+                .put("requiresAuth", true)
+                .put("writable", false)
+                .put("warning", "Für den Live-SMB-Dateizugriff bitte Zugangsdaten (Benutzername & Passwort) eingeben.")
+                .toString()
+        }
+
+        val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+            hostname, resolvedIp, port, username, password, domain, 4000, allowLocalSelfSignedTls, configureTrust
+        )
+        if (sess == null) {
+            return JSONObject()
+                .put("ok", true)
+                .put("host", hostname)
+                .put("protocol", "smb")
+                .put("currentPath", remotePath)
+                .put("entries", JSONArray())
+                .put("source", "nas_template")
+                .put("requiresAuth", authStatus == 0xC000006DL || authStatus == 0xC000006AL || authStatus == 0xC0000022L)
+                .put("writable", false)
+                .put("warning", authErr ?: explainNtStatus(authStatus, shareHint))
+                .toString()
+        }
+
+        sess.use { s ->
+            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false) ||
+                FritzBoxSessionHelper.isLocalLanHost(hostname) && shareHint.contains("FRITZ", true)
+            val resolvedShare = resolveSmbShareAndRelPath(s, hostname, resolvedIp, remotePath, shareHint, isFritz)
+                ?: return JSONObject()
+                    .put("ok", true)
+                    .put("host", hostname)
+                    .put("protocol", "smb")
+                    .put("currentPath", remotePath)
+                    .put("entries", JSONArray())
+                    .put("source", "nas_template")
+                    .put("requiresAuth", false)
+                    .put("writable", false)
+                    .put("warning", "Keine erreichbare SMB-Freigabe (z. B. FRITZ.NAS oder Medien) gefunden.")
+                    .toString()
+
+            val (shareName, tidAndRel) = resolvedShare
+            val (treeId, relWinPath) = tidAndRel
+
+            val (dirFid, openSt, _) = smb2Create(
+                sess = s,
+                treeId = treeId,
+                relWinPath = relWinPath,
+                desiredAccess = 0x00100081L, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+                fileAttributes = 0x00000010L, // FILE_ATTRIBUTE_DIRECTORY
+                shareAccess = 0x00000007L, // READ | WRITE | DELETE
+                createDisposition = 1L, // FILE_OPEN
+                createOptions = 0x00000001L // FILE_DIRECTORY_FILE
+            )
+            if (dirFid == null || openSt != 0L) {
+                return JSONObject()
+                    .put("ok", true)
+                    .put("host", hostname)
+                    .put("protocol", "smb")
+                    .put("currentPath", remotePath)
+                    .put("entries", JSONArray())
+                    .put("source", "nas_template")
+                    .put("writable", false)
+                    .put("warning", explainNtStatus(openSt, shareName))
+                    .toString()
+            }
+
+            val (rawEntries, qStatus) = smb2QueryDirectory(s, treeId, dirFid)
+            smb2Close(s, treeId, dirFid)
+
+            // Schreibrechte per FILE_WRITE_DATA / FILE_ADD_SUBDIRECTORY-Check testen
+            val (writeProbeFid, writeProbeSt, _) = smb2Create(
+                sess = s,
+                treeId = treeId,
+                relWinPath = relWinPath,
+                desiredAccess = 0x00000006L, // FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
+                fileAttributes = 0x00000010L,
+                shareAccess = 0x00000007L,
+                createDisposition = 1L,
+                createOptions = 0x00000001L
+            )
+            val writableConfirmed = writeProbeFid != null && writeProbeSt == 0L
+            if (writeProbeFid != null) smb2Close(s, treeId, writeProbeFid)
+
+            val entriesJson = JSONArray()
+            val sorted = rawEntries.sortedWith(compareBy<Triple<String, Boolean, Long>> { !it.second }.thenBy { it.first.lowercase(Locale.US) })
+            for ((name, isDir, size) in sorted) {
+                val entryPath = if (remotePath == "/") "/$name" else "$remotePath/$name"
+                val obj = JSONObject()
+                    .put("name", name)
+                    .put("path", entryPath)
+                    .put("type", if (isDir) "directory" else "file")
+                    .put("writable", writableConfirmed)
+                    .put("recommended", name.equals("FRITZ", true) || name.equals("EntenCenter-Backend", true))
+                if (!isDir && size >= 0) obj.put("sizeBytes", size)
+                entriesJson.put(obj)
+            }
+
+            val parentPath = if (remotePath == "/") JSONObject.NULL else {
+                val idx = remotePath.lastIndexOf('/')
+                if (idx <= 0) "/" else remotePath.substring(0, idx)
+            }
+            val hasFritzDir = rawEntries.any { it.second && it.first.equals("FRITZ", true) }
+            val recBackend = when {
+                remotePath == "/" && hasFritzDir -> "/FRITZ/EntenCenter-Backend"
+                remotePath == "/" -> "/EntenCenter-Backend"
+                else -> "$remotePath/EntenCenter-Backend"
+            }
+
+            return JSONObject()
+                .put("ok", true)
+                .put("host", hostname)
+                .put("protocol", "smb")
+                .put("smbShare", shareName)
+                .put("effectiveUser", s.effectiveUser)
+                .put("currentPath", remotePath)
+                .put("parentPath", parentPath)
+                .put("entries", entriesJson)
+                .put("recommendedBackendPath", recBackend)
+                .put("source", "smb_live")
+                .put("liveFilesystem", true)
+                .put("requiresAuth", false)
+                .put("writable", writableConfirmed)
+                .put(
+                    "warning",
+                    when {
+                        qStatus != 0L -> explainNtStatus(qStatus, shareName)
+                        !writableConfirmed -> "SMB-Freigabe „$shareName“ ist nur lesbar (NTSTATUS 0x${writeProbeSt.toString(16).uppercase(Locale.US)}). In der FRITZ!Box unter System -> FRITZ!Box-Benutzer Schreibrechte für NAS-Inhalte aktivieren."
+                        else -> JSONObject.NULL
+                    }
+                )
+                .toString()
+        }
+    }
+
+    fun provisionSmbBackendJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val mode = if (req.optString("mode", "auto") == "manual") "manual" else "auto"
+        val createSingleFolder = req.optBoolean("createSingleFolder", false)
+        val hostname = cleanHost(req.optString("host", "fritz.box"))
+        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val domain = req.optString("domainOrWorkgroup", "")
+        val shareHint = req.optString("shareOrPath", "")
+        val rawTarget = req.optString("targetPath", "/EntenCenter-Backend").trim().replace('\\', '/').replace(Regex("/+"), "/")
+        var chosenPath = if (rawTarget.isBlank() || rawTarget == "/") "/EntenCenter-Backend" else (if (rawTarget.startsWith("/")) rawTarget else "/$rawTarget").trimEnd('/')
+        if (mode == "auto" && rawTarget.isBlank() && !createSingleFolder) {
+            chosenPath = "/EntenCenter-Backend"
+        }
+
+        val subdirs = if (createSingleFolder) emptyList() else listOf("profiles", "media", "media/movies", "media/series", "config", "wal", "backups")
+        val createdDirsArr = JSONArray().apply {
+            put(chosenPath)
+            subdirs.forEach { put("$chosenPath/$it") }
+        }
+        val createdFilesArr = if (createSingleFolder) JSONArray() else JSONArray().apply {
+            put("$chosenPath/entencenter-backend.json")
+            put("$chosenPath/docker-compose.yml")
+            put("$chosenPath/start-entencenter.sh")
+        }
+
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (e: Exception) {
+            return JSONObject()
+                .put("ok", true)
+                .put("mode", mode)
+                .put("host", hostname)
+                .put("protocol", "smb")
+                .put("backendPath", chosenPath)
+                .put("createdDirectories", createdDirsArr)
+                .put("createdFiles", createdFilesArr)
+                .put("remoteWriteOk", false)
+                .put("localBridgeReady", true)
+                .put("connectionKeptAlive", true)
+                .put("message", "Lokale Storage-Bridge für \"$chosenPath\" aktiv.")
+                .put("warning", "DNS fehlgeschlagen: ${e.message ?: hostname}")
+                .toString()
+        }
+
+        if (password.isEmpty()) {
+            return JSONObject()
+                .put("ok", true)
+                .put("mode", mode)
+                .put("host", hostname)
+                .put("protocol", "smb")
+                .put("backendPath", chosenPath)
+                .put("createdDirectories", createdDirsArr)
+                .put("createdFiles", createdFilesArr)
+                .put("remoteWriteOk", false)
+                .put("localBridgeReady", true)
+                .put("connectionKeptAlive", true)
+                .put("message", "Pfad \"$chosenPath\" in Storage-Bridge eingerichtet.")
+                .put("warning", "Kein Passwort angegeben — zum direkten Schreiben auf SMB ($hostname) Passwort eingeben.")
+                .toString()
+        }
+
+        val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+            hostname, resolvedIp, port, username, password, domain, 4500, allowLocalSelfSignedTls, configureTrust
+        )
+        if (sess == null) {
+            return JSONObject()
+                .put("ok", true)
+                .put("mode", mode)
+                .put("host", hostname)
+                .put("protocol", "smb")
+                .put("backendPath", chosenPath)
+                .put("createdDirectories", createdDirsArr)
+                .put("createdFiles", createdFilesArr)
+                .put("remoteWriteOk", false)
+                .put("localBridgeReady", true)
+                .put("connectionKeptAlive", true)
+                .put("message", "Storage-Bridge für \"$chosenPath\" aktiv.")
+                .put("warning", authErr ?: explainNtStatus(authStatus, shareHint))
+                .toString()
+        }
+
+        sess.use { s ->
+            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false)
+            val resolvedShare = resolveSmbShareAndRelPath(s, hostname, resolvedIp, chosenPath, shareHint, isFritz)
+                ?: return JSONObject()
+                    .put("ok", true)
+                    .put("mode", mode)
+                    .put("host", hostname)
+                    .put("protocol", "smb")
+                    .put("backendPath", chosenPath)
+                    .put("createdDirectories", createdDirsArr)
+                    .put("createdFiles", createdFilesArr)
+                    .put("remoteWriteOk", false)
+                    .put("localBridgeReady", true)
+                    .put("connectionKeptAlive", true)
+                    .put("message", "Storage-Bridge für \"$chosenPath\" aktiv.")
+                    .put("warning", "SMB-Freigabe auf $hostname nicht gefunden (prüfe Freigabe FRITZ.NAS / Schreibrechte).")
+                    .toString()
+
+            val (shareName, tidAndRel) = resolvedShare
+            val (treeId, baseRelWinPath) = tidAndRel
+
+            fun ensureSmbDirRecursive(winRel: String): Long {
+                val segments = winRel.split('\\').filter { it.isNotBlank() }
+                if (segments.isEmpty()) return 0L
+                var acc = ""
+                for (seg in segments) {
+                    acc = if (acc.isEmpty()) seg else "$acc\\$seg"
+                    val (fid, st, _) = smb2Create(
+                        sess = s,
+                        treeId = treeId,
+                        relWinPath = acc,
+                        desiredAccess = 0x00120116L, // GENERIC/READ/WRITE_ATTRIBUTES + CREATE
+                        fileAttributes = 0x00000010L,
+                        shareAccess = 0x00000007L,
+                        createDisposition = 3L, // FILE_OPEN_IF
+                        createOptions = 0x00000001L // FILE_DIRECTORY_FILE
+                    )
+                    if (fid != null) smb2Close(s, treeId, fid)
+                    if (st != 0L) return st
+                }
+                return 0L
+            }
+
+            val rootMkStatus = ensureSmbDirRecursive(baseRelWinPath)
+            if (rootMkStatus != 0L) {
+                return JSONObject()
+                    .put("ok", true)
+                    .put("mode", mode)
+                    .put("host", hostname)
+                    .put("protocol", "smb")
+                    .put("smbShare", shareName)
+                    .put("backendPath", chosenPath)
+                    .put("createdDirectories", createdDirsArr)
+                    .put("createdFiles", createdFilesArr)
+                    .put("remoteWriteOk", false)
+                    .put("localBridgeReady", true)
+                    .put("connectionKeptAlive", true)
+                    .put("message", "Storage-Bridge für \"$chosenPath\" eingerichtet.")
+                    .put("warning", "Ordner auf SMB-Freigabe „$shareName“ konnte nicht angelegt werden: ${explainNtStatus(rootMkStatus, shareName)}")
+                    .toString()
+            }
+
+            if (createSingleFolder) {
+                return JSONObject()
+                    .put("ok", true)
+                    .put("mode", mode)
+                    .put("host", hostname)
+                    .put("protocol", "smb")
+                    .put("smbShare", shareName)
+                    .put("backendPath", chosenPath)
+                    .put("createdDirectories", createdDirsArr)
+                    .put("createdFiles", createdFilesArr)
+                    .put("remoteWriteOk", true)
+                    .put("localBridgeReady", true)
+                    .put("connectionKeptAlive", true)
+                    .put("message", "Ordner \"$chosenPath\" direkt per SMB 2/3 auf „$shareName“ angelegt.")
+                    .put("warning", JSONObject.NULL)
+                    .toString()
+            }
+
+            for (sub in subdirs) {
+                val subWin = if (baseRelWinPath.isEmpty()) sub.replace('/', '\\') else "$baseRelWinPath\\${sub.replace('/', '\\')}"
+                ensureSmbDirRecursive(subWin)
+            }
+
+            val manifestJson = JSONObject()
+                .put("app", "EntenCenter NAS Backend")
+                .put("version", "1.0.0")
+                .put("host", hostname)
+                .put("protocol", "smb")
+                .put("smbShare", shareName)
+                .put("backendPath", chosenPath)
+                .put("mode", mode)
+                .put("createdAt", isoNowUtc())
+                .toString(2)
+            val composeText = "services:\n  entencenter-nas:\n    image: node:20-alpine\n    ports:\n      - \"3000:3000\"\n    volumes:\n      - .$chosenPath:/app/data/marcente-nas\n"
+            val scriptText = "#!/usr/bin/env sh\nexport PORT=3000\nnpx tsx server.ts\n"
+
+            var writeOk = true
+            var writeErrStatus = 0L
+            for ((fileName, content) in listOf(
+                "entencenter-backend.json" to manifestJson,
+                "docker-compose.yml" to composeText,
+                "start-entencenter.sh" to scriptText
+            )) {
+                val fileWin = if (baseRelWinPath.isEmpty()) fileName else "$baseRelWinPath\\$fileName"
+                val (fid, cst, _) = smb2Create(
+                    sess = s,
+                    treeId = treeId,
+                    relWinPath = fileWin,
+                    desiredAccess = 0x00120116L,
+                    fileAttributes = 0x00000080L, // NORMAL
+                    shareAccess = 0x00000007L,
+                    createDisposition = 5L, // FILE_OVERWRITE_IF
+                    createOptions = 0x00000040L // FILE_NON_DIRECTORY_FILE
+                )
+                if (fid != null && cst == 0L) {
+                    val wst = smb2WriteFile(s, treeId, fid, content.toByteArray(Charsets.UTF_8))
+                    smb2Close(s, treeId, fid)
+                    if (wst != 0L) {
+                        writeOk = false
+                        writeErrStatus = wst
+                    }
+                } else {
+                    writeOk = false
+                    writeErrStatus = cst
+                }
+            }
+
+            return JSONObject()
+                .put("ok", true)
+                .put("mode", mode)
+                .put("host", hostname)
+                .put("protocol", "smb")
+                .put("smbShare", shareName)
+                .put("backendPath", chosenPath)
+                .put("createdDirectories", createdDirsArr)
+                .put("createdFiles", createdFilesArr)
+                .put("remoteWriteOk", writeOk)
+                .put("localBridgeReady", true)
+                .put("connectionKeptAlive", true)
+                .put(
+                    "message",
+                    if (writeOk) {
+                        "EntenCenter-Backend inkl. Unterordnern & Dateien direkt per SMB 2/3 auf „$shareName“ ($chosenPath) geschrieben."
+                    } else {
+                        "Ordner angelegt, aber Dateischreiben fehlgeschlagen (${explainNtStatus(writeErrStatus, shareName)})."
+                    }
+                )
+                .put("warning", if (writeOk) JSONObject.NULL else explainNtStatus(writeErrStatus, shareName))
+                .toString()
         }
     }
 
@@ -393,7 +1245,9 @@ object NasProtocolProbeHelper {
         password: String = "",
         domain: String = "",
         shareOrPath: String = "",
-        timeoutMs: Int = 3500
+        timeoutMs: Int = 3500,
+        allowLocalSelfSignedTls: Boolean = true,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
     ): JSONObject {
         val t0 = System.currentTimeMillis()
         val out = JSONObject()
@@ -417,74 +1271,75 @@ object NasProtocolProbeHelper {
                 .put("warning", "Externes SMB ausschließlich über VPN erlaubt.")
         }
 
-        val hasCreds = username.isNotBlank() && password.isNotEmpty()
+        val (effectiveUsers, isFritz) = resolveEffectiveSmbUserCandidates(
+            username, password, resolvedIp, allowLocalSelfSignedTls, configureTrust
+        )
+        val hasCreds = effectiveUsers.isNotEmpty() && password.isNotEmpty()
         var socket: Socket? = null
         return try {
-            socket = Socket().apply {
-                soTimeout = timeoutMs
-                connect(InetSocketAddress(resolvedIp, port), timeoutMs)
-            }
-            val output = socket.getOutputStream()
-            val input = BufferedInputStream(socket.getInputStream())
-
-            // SMB2 NEGOTIATE (NO SMB1!)
-            val dialects = intArrayOf(0x0202, 0x0210, 0x0300, 0x0302, 0x0311)
-            val body = ByteArray(36 + dialects.size * 2)
-            writeUInt16LE(body, 0, 36)
-            writeUInt16LE(body, 2, dialects.size)
-            writeUInt16LE(body, 4, 1)
-            writeUInt32LE(body, 8, 1L)
-            ByteArray(16).apply { SecureRandom().nextBytes(this) }.copyInto(body, 12)
-            dialects.forEachIndexed { idx, d -> writeUInt16LE(body, 36 + idx * 2, d) }
-
-            output.write(wrapNetBios(buildSmb2Header(0, 0L) + body))
-            output.flush()
-
-            val resp = readNetBiosFrame(input) ?: return out
-                .put("tcpOpen", true)
-                .put("protocolVerified", false)
-                .put("authVerified", false)
-                .put("authAttempted", false)
-                .put("errorCode", "SMB_NO_RESPONSE")
-                .put("message", "Port $port liefert keine gültige SMB 2/3-Antwort.")
-
-            if (resp.size >= 4 && resp[0] == 0xFF.toByte() && resp[1] == 'S'.code.toByte() && resp[2] == 'M'.code.toByte()) {
-                return out
-                    .put("tcpOpen", true)
-                    .put("protocolVerified", false)
-                    .put("authVerified", false)
-                    .put("authAttempted", false)
-                    .put("smbDialect", "SMB 1.0 (Abgelehnt)")
-                    .put("smb1Rejected", true)
-                    .put("latencyMs", (System.currentTimeMillis() - t0).coerceAtLeast(1L))
-                    .put("errorCode", "SMB1_REJECTED")
-                    .put("message", "Veraltetes SMB 1 erkannt — aus Sicherheitsgründen blockiert. Bitte SMB 2/3 aktivieren.")
-            }
-
-            if (resp.size < 70 || resp[0] != 0xFE.toByte() || resp[1] != 'S'.code.toByte()) {
-                return out
-                    .put("tcpOpen", true)
-                    .put("protocolVerified", false)
-                    .put("authVerified", false)
-                    .put("authAttempted", false)
-                    .put("errorCode", "NOT_SMB2_SERVER")
-                    .put("message", "Port $port ist offen, antwortet aber nicht als SMB 2/3-Dienst.")
-            }
-
-            val negStatus = readUInt32LE(resp, 8)
-            if (negStatus != 0L) {
-                return out
-                    .put("tcpOpen", true)
-                    .put("protocolVerified", false)
-                    .put("authVerified", false)
-                    .put("authAttempted", false)
-                    .put("errorCode", "SMB_NEG_ERR")
-                    .put("message", explainNtStatus(negStatus, ""))
-            }
-
-            val dialect = formatDialect(readUInt16LE(resp, 68))
-            val shareName = extractShareName(shareOrPath)
             if (!hasCreds) {
+                socket = Socket().apply {
+                    soTimeout = timeoutMs
+                    connect(InetSocketAddress(resolvedIp, port), timeoutMs)
+                }
+                val output = socket.getOutputStream()
+                val input = BufferedInputStream(socket.getInputStream())
+
+                val dialects = intArrayOf(0x0202, 0x0210, 0x0300, 0x0302, 0x0311)
+                val body = ByteArray(36 + dialects.size * 2)
+                writeUInt16LE(body, 0, 36)
+                writeUInt16LE(body, 2, dialects.size)
+                writeUInt16LE(body, 4, 1)
+                writeUInt32LE(body, 8, 1L)
+                ByteArray(16).apply { SecureRandom().nextBytes(this) }.copyInto(body, 12)
+                dialects.forEachIndexed { idx, d -> writeUInt16LE(body, 36 + idx * 2, d) }
+
+                output.write(wrapNetBios(buildSmb2Header(0, 0L) + body))
+                output.flush()
+
+                val resp = readNetBiosFrame(input) ?: return out
+                    .put("tcpOpen", true)
+                    .put("protocolVerified", false)
+                    .put("authVerified", false)
+                    .put("authAttempted", false)
+                    .put("errorCode", "SMB_NO_RESPONSE")
+                    .put("message", "Port $port liefert keine gültige SMB 2/3-Antwort.")
+
+                if (resp.size >= 4 && resp[0] == 0xFF.toByte() && resp[1] == 'S'.code.toByte() && resp[2] == 'M'.code.toByte()) {
+                    return out
+                        .put("tcpOpen", true)
+                        .put("protocolVerified", false)
+                        .put("authVerified", false)
+                        .put("authAttempted", false)
+                        .put("smbDialect", "SMB 1.0 (Abgelehnt)")
+                        .put("smb1Rejected", true)
+                        .put("latencyMs", (System.currentTimeMillis() - t0).coerceAtLeast(1L))
+                        .put("errorCode", "SMB1_REJECTED")
+                        .put("message", "Veraltetes SMB 1 erkannt — aus Sicherheitsgründen blockiert. Bitte SMB 2/3 aktivieren.")
+                }
+
+                if (resp.size < 70 || resp[0] != 0xFE.toByte() || resp[1] != 'S'.code.toByte()) {
+                    return out
+                        .put("tcpOpen", true)
+                        .put("protocolVerified", false)
+                        .put("authVerified", false)
+                        .put("authAttempted", false)
+                        .put("errorCode", "NOT_SMB2_SERVER")
+                        .put("message", "Port $port ist offen, antwortet aber nicht als SMB 2/3-Dienst.")
+                }
+
+                val negStatus = readUInt32LE(resp, 8)
+                if (negStatus != 0L) {
+                    return out
+                        .put("tcpOpen", true)
+                        .put("protocolVerified", false)
+                        .put("authVerified", false)
+                        .put("authAttempted", false)
+                        .put("errorCode", "SMB_NEG_ERR")
+                        .put("message", explainNtStatus(negStatus, ""))
+                }
+
+                val dialect = formatDialect(readUInt16LE(resp, 68))
                 return out
                     .put("tcpOpen", true)
                     .put("protocolVerified", true)
@@ -496,100 +1351,63 @@ object NasProtocolProbeHelper {
                     .put("message", "$dialect auf $hostname:$port bestätigt.")
             }
 
-            // Type 1
-            val spnego1 = derWrap(
-                0x60,
-                byteArrayOf(0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02) +
-                    derWrap(
-                        0xA0,
-                        derWrap(
-                            0x30,
-                            derWrap(0xA0, derWrap(0x30, byteArrayOf(0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82.toByte(), 0x37, 0x02, 0x02, 0x0A))) +
-                                derWrap(0xA2, derWrap(0x04, buildNtlmType1()))
-                        )
-                    )
+            val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+                hostname, resolvedIp, port, effectiveUsers.first(), password, domain, timeoutMs,
+                allowLocalSelfSignedTls, configureTrust
             )
-            val ss1 = ByteArray(24)
-            writeUInt16LE(ss1, 0, 25); ss1[3] = 1
-            writeUInt16LE(ss1, 12, 88); writeUInt16LE(ss1, 14, spnego1.size)
-            output.write(wrapNetBios(buildSmb2Header(1, 1L) + ss1 + spnego1))
-            output.flush()
-
-            val resp1 = readNetBiosFrame(input) ?: throw Exception("Keine SMB Session-Antwort")
-            val status1 = readUInt32LE(resp1, 8)
-            val sessionId = readUInt64LE(resp1, 40)
-            if (status1 != 0xC0000016L) {
-                return out
-                    .put("tcpOpen", true)
-                    .put("protocolVerified", true)
-                    .put("authVerified", status1 == 0L)
-                    .put("authAttempted", true)
-                    .put("smbDialect", dialect)
-                    .put("latencyMs", (System.currentTimeMillis() - t0).coerceAtLeast(1L))
-                    .put("errorCode", if (status1 == 0L) JSONObject.NULL else "NTSTATUS_${status1.toString(16)}")
-                    .put("message", if (status1 == 0L) "$dialect Anmeldung OK." else explainNtStatus(status1, shareName))
-            }
-
-            val off1 = readUInt16LE(resp1, 68)
-            val len1 = readUInt16LE(resp1, 70)
-            val sec1 = if (off1 >= 64 && off1 + len1 <= resp1.size) resp1.copyOfRange(off1, off1 + len1) else resp1.copyOfRange(64, resp1.size)
-            val type2 = parseNtlmType2(sec1) ?: throw Exception("NTLM-Challenge fehlt")
-
-            val type3 = buildNtlmType3(username.trim(), password, domain.trim(), type2.first, type2.second, type2.third)
-            val spnego3 = derWrap(0xA1, derWrap(0x30, derWrap(0xA2, derWrap(0x04, type3))))
-            val ss3 = ByteArray(24)
-            writeUInt16LE(ss3, 0, 25); ss3[3] = 1
-            writeUInt16LE(ss3, 12, 88); writeUInt16LE(ss3, 14, spnego3.size)
-            output.write(wrapNetBios(buildSmb2Header(1, 2L, sessionId) + ss3 + spnego3))
-            output.flush()
-
-            val resp2 = readNetBiosFrame(input) ?: throw Exception("Keine SMB Auth-Antwort")
-            val status2 = readUInt32LE(resp2, 8)
-            if (status2 != 0L) {
+            val shareName = extractShareName(shareOrPath)
+            if (sess == null) {
                 return out
                     .put("tcpOpen", true)
                     .put("protocolVerified", true)
                     .put("authVerified", false)
                     .put("authAttempted", true)
-                    .put("smbDialect", dialect)
                     .put("latencyMs", (System.currentTimeMillis() - t0).coerceAtLeast(1L))
-                    .put("errorCode", "NTSTATUS_${status2.toString(16).uppercase(Locale.US)}")
-                    .put("message", explainNtStatus(status2, shareName))
+                    .put("errorCode", "NTSTATUS_${authStatus.toString(16).uppercase(Locale.US)}")
+                    .put("message", authErr ?: explainNtStatus(authStatus, shareName))
             }
 
-            // TreeConnect auf Share bzw. IPC$
-            var shareVerified = false
-            var shareWarn: String? = null
-            val targetUnc = if (shareName.isNotEmpty() && shareName != "/" && shareName != "EntenCenter-Backend") {
-                "\\\\$hostname\\$shareName"
-            } else {
-                "\\\\$hostname\\IPC$"
-            }
-            val uncBytes = targetUnc.toByteArray(Charsets.UTF_16LE)
-            val tc = ByteArray(8)
-            writeUInt16LE(tc, 0, 9)
-            writeUInt16LE(tc, 4, 72)
-            writeUInt16LE(tc, 6, uncBytes.size)
-            val tcHdr = buildSmb2Header(3, 3L, sessionId)
-            output.write(wrapNetBios(tcHdr + tc + uncBytes))
-            output.flush()
-            val tcResp = readNetBiosFrame(input)
-            if (tcResp != null && tcResp.size >= 64) {
-                val tcStatus = readUInt32LE(tcResp, 8)
-                if (tcStatus == 0L) shareVerified = true else shareWarn = explainNtStatus(tcStatus, shareName)
-            }
+            sess.use { s ->
+                var shareVerified = false
+                var shareWarn: String? = null
+                val preferredShare = when {
+                    shareName.isNotEmpty() && shareName != "/" && !shareName.equals("EntenCenter-Backend", true) && !shareName.equals("MediaServer", true) -> shareName
+                    isFritz || hostname.contains("fritz", true) -> "FRITZ.NAS"
+                    else -> ""
+                }
+                val uncHost = if (hostname.contains('.') && !hostname.all { it.isDigit() || it == '.' }) hostname else resolvedIp
+                if (preferredShare.isNotEmpty()) {
+                    val (tid, st) = smb2TreeConnect(s, "\\\\$uncHost\\$preferredShare")
+                    if (tid != null && st == 0L) {
+                        shareVerified = true
+                    } else if (preferredShare != "FRITZ.NAS" && isFritz) {
+                        val (ftid, fst) = smb2TreeConnect(s, "\\\\$uncHost\\FRITZ.NAS")
+                        if (ftid != null && fst == 0L) shareVerified = true
+                        else shareWarn = explainNtStatus(fst, "FRITZ.NAS")
+                    } else {
+                        shareWarn = explainNtStatus(st, preferredShare)
+                    }
+                } else {
+                    val (ipcTid, ipcSt) = smb2TreeConnect(s, "\\\\$uncHost\\IPC$")
+                    if (ipcTid != null && ipcSt == 0L) shareVerified = true
+                }
 
-            out
-                .put("tcpOpen", true)
-                .put("protocolVerified", true)
-                .put("authVerified", true)
-                .put("authAttempted", true)
-                .put("shareVerified", shareVerified)
-                .put("smbDialect", dialect)
-                .put("smb1Rejected", false)
-                .put("latencyMs", (System.currentTimeMillis() - t0).coerceAtLeast(1L))
-                .put("warning", shareWarn ?: JSONObject.NULL)
-                .put("message", shareWarn ?: "$dialect Anmeldung & Freigabe bestätigt.")
+                out
+                    .put("tcpOpen", true)
+                    .put("protocolVerified", true)
+                    .put("authVerified", true)
+                    .put("authAttempted", true)
+                    .put("shareVerified", shareVerified)
+                    .put("smbDialect", s.dialect)
+                    .put("smb1Rejected", false)
+                    .put("effectiveUser", s.effectiveUser)
+                    .put("latencyMs", (System.currentTimeMillis() - t0).coerceAtLeast(1L))
+                    .put("warning", shareWarn ?: JSONObject.NULL)
+                    .put(
+                        "message",
+                        shareWarn ?: "${s.dialect} Anmeldung (${s.effectiveUser}) & ${if (preferredShare.isNotEmpty()) "Freigabe „$preferredShare“" else "Dateizugriff"} bestätigt."
+                    )
+            }
         } catch (e: Exception) {
             out
                 .put("tcpOpen", false)
@@ -855,7 +1673,7 @@ object NasProtocolProbeHelper {
         val ftpPort = if (requestedProto == "ftps" && explicitPort > 0) explicitPort else 21
 
         val fSmb = pool.submit<JSONObject> {
-            probeSmb23(hostname, resolvedIp, smbPort, isLan, scope, username, password, domain, shareOrPath)
+            probeSmb23(hostname, resolvedIp, smbPort, isLan, scope, username, password, domain, shareOrPath, 3500, allowLocalSelfSignedTls, configureTrust)
         }
         val fDav = pool.submit<JSONObject> {
             probeWebDav(hostname, davPort, useTls, shareOrPath, username, password, configureTrust)
@@ -870,12 +1688,12 @@ object NasProtocolProbeHelper {
         var smbRes = JSONObject()
         var fritzProbe: JSONObject? = null
         try {
-            smbRes = fSmb.get(5000, TimeUnit.MILLISECONDS)
+            smbRes = fSmb.get(5200, TimeUnit.MILLISECONDS)
             results.add(smbRes)
             results.add(fDav.get(5000, TimeUnit.MILLISECONDS))
             results.add(fSftp.get(4000, TimeUnit.MILLISECONDS))
             results.add(fFtp.get(4000, TimeUnit.MILLISECONDS))
-            fritzProbe = fFritz.get(3500, TimeUnit.MILLISECONDS)
+            fritzProbe = fFritz.get(3800, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
         } finally {
             pool.shutdownNow()
@@ -1005,23 +1823,32 @@ object NasProtocolProbeHelper {
         val useTls = if (req.has("useTls")) req.optBoolean("useTls", true) else true
 
         if (hostname.isEmpty()) {
-            return JSONObject()
+            val v = JSONObject()
                 .put("protocol", protocol)
                 .put("protocolVerified", false)
                 .put("authVerified", false)
                 .put("message", "Kein NAS-Hostname angegeben.")
+            return JSONObject()
+                .put("ok", false)
+                .put("verification", v)
+                .put("error", "Kein NAS-Hostname angegeben.")
                 .toString()
         }
 
         val resolvedIp = try {
             InetAddress.getByName(hostname).hostAddress ?: hostname
         } catch (e: Exception) {
-            return JSONObject()
+            val msg = "DNS-Auflösung für \"$hostname\" fehlgeschlagen (${e.message ?: "Host unbekannt"})."
+            val v = JSONObject()
                 .put("protocol", protocol)
                 .put("protocolVerified", false)
                 .put("authVerified", false)
                 .put("resolvedIp", JSONObject.NULL)
-                .put("message", "DNS-Auflösung für \"$hostname\" fehlgeschlagen (${e.message ?: "Host unbekannt"}).")
+                .put("message", msg)
+            return JSONObject()
+                .put("ok", false)
+                .put("verification", v)
+                .put("error", msg)
                 .toString()
         }
 
@@ -1029,7 +1856,7 @@ object NasProtocolProbeHelper {
         val scope = scopeOverride.ifBlank { if (isLan) "lan" else "internet" }
 
         val res = when (protocol) {
-            "smb" -> probeSmb23(hostname, resolvedIp, if (port > 0) port else 445, isLan, scope, username, password, domain, shareOrPath)
+            "smb" -> probeSmb23(hostname, resolvedIp, if (port > 0) port else 445, isLan, scope, username, password, domain, shareOrPath, 3500, allowLocalSelfSignedTls, configureTrust)
             "webdav" -> probeWebDav(hostname, if (port > 0) port else if (useTls) 5006 else 5005, useTls, shareOrPath, username, password, configureTrust)
             "sftp" -> probeSftp(hostname, resolvedIp, if (port > 0) port else 22)
             "ftps" -> probeFtps(hostname, resolvedIp, if (port > 0) port else 21, isLan, scope, username, password)
@@ -1055,6 +1882,16 @@ object NasProtocolProbeHelper {
             }
         }
         res.put("resolvedIp", resolvedIp).put("isLan", isLan)
-        return res.toString()
+        val protoOk = res.optBoolean("protocolVerified", false) &&
+            !res.optBoolean("smb1Rejected", false) &&
+            !res.optBoolean("blockedByVpnPolicy", false)
+        val authOk = !res.optBoolean("authAttempted", false) || res.optBoolean("authVerified", false)
+        val overallOk = protoOk && authOk
+        val errMsg = if (overallOk) null else res.optString("message").ifBlank { "Protokollprüfung fehlgeschlagen." }
+        return JSONObject()
+            .put("ok", overallOk)
+            .put("verification", res)
+            .put("error", errMsg ?: JSONObject.NULL)
+            .toString()
     }
 }

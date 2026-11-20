@@ -144,6 +144,40 @@ object FritzBoxSessionHelper {
             .toList()
     }
 
+    /**
+     * Parst `<Users><User last="1">benutzer</User><User>...</User></Users>` aus FRITZ!OS login_sid.lua XML.
+     * Gibt (Alle Benutzer mit last="1" priorisiert, lastUser) zurück.
+     */
+    fun extractFritzUsers(xml: String): Pair<List<String>, String?> {
+        val regex = Regex("<User([^>]*)>([^<]*)</User>", RegexOption.IGNORE_CASE)
+        val users = mutableListOf<String>()
+        var lastUser: String? = null
+        for (m in regex.findAll(xml)) {
+            val attrs = m.groupValues.getOrNull(1) ?: ""
+            val name = m.groupValues.getOrNull(2)?.trim() ?: ""
+            if (name.isEmpty()) continue
+            val isLast = Regex("""\blast\s*=\s*["']?1["']?""", RegexOption.IGNORE_CASE).containsMatchIn(attrs)
+            if (isLast) {
+                lastUser = name
+                if (!users.contains(name)) users.add(0, name)
+            } else if (!users.contains(name)) {
+                users.add(name)
+            }
+        }
+        return users to (lastUser ?: users.firstOrNull())
+    }
+
+    /**
+     * Liest `<Rights><Name>NAS</Name><Access>2</Access></Rights>` (1=lesen, 2=lesen+schreiben).
+     */
+    fun extractNasRightAccess(xml: String): Int? {
+        val regex = Regex(
+            "<Name>\\s*NAS\\s*</Name>\\s*<Access>\\s*(\\d+)\\s*</Access>",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        return regex.find(xml)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
     private fun maskSid(sid: String): String? {
         if (sid.length < 8 || sid == EMPTY_SID) return null
         return "${sid.take(4)}••••${sid.takeLast(4)}"
@@ -359,6 +393,8 @@ object FritzBoxSessionHelper {
         val sid = if (bestXml != null) extractXmlTag(bestXml, "SID").ifBlank { EMPTY_SID } else EMPTY_SID
         val challenge = if (bestXml != null) extractXmlTag(bestXml, "Challenge") else ""
         val blockTime = if (bestXml != null) extractXmlTag(bestXml, "BlockTime").toIntOrNull() ?: 0 else 0
+        val (fritzUsers, lastUser) = if (bestXml != null) extractFritzUsers(bestXml) else (emptyList<String>() to null)
+        val nasAccessLevel = if (bestXml != null) extractNasRightAccess(bestXml) else null
         val challengeVersion = when {
             challenge.startsWith("2$") -> "pbkdf2_v2"
             challenge.isNotBlank() -> "md5_v1"
@@ -383,6 +419,9 @@ object FritzBoxSessionHelper {
             .put("requiresAuth", requiresAuth)
             .put("challengeVersion", challengeVersion ?: JSONObject.NULL)
             .put("blockTimeSec", blockTime)
+            .put("lastUser", lastUser ?: JSONObject.NULL)
+            .put("users", JSONArray().apply { fritzUsers.forEach { put(it) } })
+            .put("nasAccessLevel", nasAccessLevel ?: JSONObject.NULL)
     }
 
     fun authenticateAndReuseSid(
@@ -574,12 +613,14 @@ object FritzBoxSessionHelper {
             }
 
             val initialSid = extractXmlTag(initXml, "SID").ifBlank { EMPTY_SID }
-            val challenge = extractXmlTag(initXml, "Challenge")
+            var currentChallenge = extractXmlTag(initXml, "Challenge")
             val blockTime = extractXmlTag(initXml, "BlockTime").toIntOrNull() ?: 0
             val initialRights = JSONArray().apply {
                 extractXmlTagList(initXml, "Name").forEach { put(it) }
             }
-            val detectedVersion = if (challenge.startsWith("2$")) "pbkdf2_v2" else "md5_v1"
+            val (xmlUsers, xmlLastUser) = extractFritzUsers(initXml)
+            val initialNasAccess = extractNasRightAccess(initXml)
+            val detectedVersion = if (currentChallenge.startsWith("2$")) "pbkdf2_v2" else "md5_v1"
 
             if (blockTime > 0) {
                 return JSONObject()
@@ -589,6 +630,8 @@ object FritzBoxSessionHelper {
                     .put("httpsFallbackToHttp", httpsFallbackToHttp)
                     .put("httpFallbackToHttps", httpFallbackToHttps)
                     .put("httpsError", httpsFallbackError ?: JSONObject.NULL)
+                    .put("lastUser", xmlLastUser ?: JSONObject.NULL)
+                    .put("users", JSONArray().apply { xmlUsers.forEach { put(it) } })
                     .put("error", "FRITZ!Box Login gesperrt ($blockTime Sekunden warten).")
                     .toString()
             }
@@ -600,9 +643,13 @@ object FritzBoxSessionHelper {
                     .put("reused", false)
                     .put("sid", initialSid)
                     .put("sidPreview", maskSid(initialSid) ?: JSONObject.NULL)
-                    .put("challenge", challenge)
+                    .put("challenge", currentChallenge)
                     .put("challengeVersion", detectedVersion)
                     .put("rights", initialRights)
+                    .put("selectedUser", xmlLastUser ?: JSONObject.NULL)
+                    .put("lastUser", xmlLastUser ?: JSONObject.NULL)
+                    .put("users", JSONArray().apply { xmlUsers.forEach { put(it) } })
+                    .put("nasAccessLevel", initialNasAccess ?: JSONObject.NULL)
                     .put("effectiveScheme", activeScheme)
                     .put("effectivePort", activePort)
                     .put("httpsFallbackToHttp", httpsFallbackToHttp)
@@ -620,8 +667,10 @@ object FritzBoxSessionHelper {
                     .put("ok", false)
                     .put("requiresAuth", true)
                     .put("sid", EMPTY_SID)
-                    .put("challenge", challenge)
+                    .put("challenge", currentChallenge)
                     .put("challengeVersion", detectedVersion)
+                    .put("lastUser", xmlLastUser ?: JSONObject.NULL)
+                    .put("users", JSONArray().apply { xmlUsers.forEach { put(it) } })
                     .put("effectiveScheme", activeScheme)
                     .put("effectivePort", activePort)
                     .put("httpsFallbackToHttp", httpsFallbackToHttp)
@@ -633,29 +682,68 @@ object FritzBoxSessionHelper {
                     .toString()
             }
 
-            val (responseSig, _, usedVersion) = computeChallengeResponse(challenge, password)
-            val bodyBuilder = StringBuilder()
-            if (username.isNotBlank()) {
-                bodyBuilder.append("username=").append(URLEncoder.encode(username, "UTF-8")).append("&")
-            }
-            bodyBuilder.append("response=").append(URLEncoder.encode(responseSig, "UTF-8"))
+            // FRITZ!OS 7.20+: Wenn kein Benutzername eingetragen wurde, automatisch <User last="1"> bzw. User-Liste nutzen!
+            val candidateUsers = linkedListOfUsers(username, xmlLastUser, xmlUsers)
 
-            val (postStatus, postXml) = httpRequest(
-                urlStr = "$baseUrl$loginPath",
-                method = "POST",
-                bodyForm = bodyBuilder.toString(),
-                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
-                configureTrust = configureTrust,
-                timeoutMs = 3500
-            )
-            val sid = extractXmlTag(postXml, "SID").ifBlank { EMPTY_SID }
-            val postBlockTime = extractXmlTag(postXml, "BlockTime").toIntOrNull() ?: 0
+            var sid = EMPTY_SID
+            var postStatus = 0
+            var postXml = ""
+            var postBlockTime = 0
+            var usedVersion = detectedVersion
+            var selectedUser = username
+
+            for ((attemptIdx, candUser) in candidateUsers.withIndex()) {
+                if (attemptIdx > 0) {
+                    val (_, freshXml) = fetchChallengeWithLanFallback()
+                    val freshCh = extractXmlTag(freshXml, "Challenge")
+                    val freshBlock = extractXmlTag(freshXml, "BlockTime").toIntOrNull() ?: 0
+                    if (freshBlock > 0) {
+                        postBlockTime = freshBlock
+                        break
+                    }
+                    if (freshCh.isNotBlank()) currentChallenge = freshCh
+                }
+
+                val (responseSig, _, ver) = computeChallengeResponse(currentChallenge, password)
+                usedVersion = ver
+                val bodyBuilder = StringBuilder()
+                if (candUser.isNotBlank()) {
+                    bodyBuilder.append("username=").append(URLEncoder.encode(candUser, "UTF-8")).append("&")
+                }
+                bodyBuilder.append("response=").append(URLEncoder.encode(responseSig, "UTF-8"))
+
+                val respPair = httpRequest(
+                    urlStr = "$baseUrl$loginPath",
+                    method = "POST",
+                    bodyForm = bodyBuilder.toString(),
+                    allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                    configureTrust = configureTrust,
+                    timeoutMs = 3500
+                )
+                postStatus = respPair.first
+                postXml = respPair.second
+                sid = extractXmlTag(postXml, "SID").ifBlank { EMPTY_SID }
+                postBlockTime = extractXmlTag(postXml, "BlockTime").toIntOrNull() ?: 0
+                selectedUser = candUser
+
+                if (postStatus in 200..299 && sid != EMPTY_SID) {
+                    break
+                }
+                if (postBlockTime > 0) {
+                    break
+                }
+            }
+
             val rightsArr = JSONArray().apply {
                 extractXmlTagList(postXml, "Name").forEach { put(it) }
             }
+            val nasAccessLevel = extractNasRightAccess(postXml)
             val ok = postStatus in 200..299 && sid != EMPTY_SID
             if (ok) {
                 sidCache[effectiveCacheKey] = sid
+                if (selectedUser.isNotBlank()) {
+                    sidCache["$baseUrl|${selectedUser.lowercase()}"] = sid
+                }
             }
 
             val errorMsg = when {
@@ -669,10 +757,14 @@ object FritzBoxSessionHelper {
                 .put("reused", false)
                 .put("sid", sid)
                 .put("sidPreview", maskSid(sid) ?: JSONObject.NULL)
-                .put("challenge", challenge)
+                .put("challenge", currentChallenge)
                 .put("challengeVersion", usedVersion)
                 .put("blockTimeSec", postBlockTime)
                 .put("rights", rightsArr)
+                .put("selectedUser", selectedUser.ifBlank { JSONObject.NULL })
+                .put("lastUser", xmlLastUser ?: JSONObject.NULL)
+                .put("users", JSONArray().apply { xmlUsers.forEach { put(it) } })
+                .put("nasAccessLevel", nasAccessLevel ?: JSONObject.NULL)
                 .put("effectiveScheme", activeScheme)
                 .put("effectivePort", activePort)
                 .put("httpsFallbackToHttp", httpsFallbackToHttp)
@@ -689,6 +781,24 @@ object FritzBoxSessionHelper {
                 .put("error", e.message ?: "FRITZ!Box Login-Fehler")
                 .toString()
         }
+    }
+
+    private fun linkedListOfUsers(explicitUser: String, lastUser: String?, xmlUsers: List<String>): List<String> {
+        val list = mutableListOf<String>()
+        if (explicitUser.isNotBlank()) {
+            list.add(explicitUser)
+            if (lastUser != null && !list.contains(lastUser) && explicitUser.equals(lastUser, ignoreCase = true)) {
+                list.add(lastUser)
+            }
+            return list
+        }
+        if (!lastUser.isNullOrBlank()) list.add(lastUser)
+        for (u in xmlUsers) {
+            if (!list.contains(u)) list.add(u)
+        }
+        // Fallback für klassische Nur-Passwort-FRITZ!Box-Konfiguration (oder wenn keine Users zurückgegeben)
+        if (!list.contains("")) list.add("")
+        return list.take(4)
     }
 
     private fun extractHostClean(rawHost: String): String {
@@ -710,6 +820,18 @@ object FritzBoxSessionHelper {
         return withLead.trimEnd('/').ifEmpty { "/" }
     }
 
+    private fun hasFritzJsonError(json: JSONObject): Boolean {
+        if (json.has("error") && !json.isNull("error")) {
+            val raw = json.opt("error")
+            if (raw is Number && raw.toInt() != 0) return true
+            if (raw is Boolean && raw) return true
+            if (raw is String && raw.isNotBlank() && raw != "0" && raw.lowercase() != "false" && raw.lowercase() != "ok") return true
+        }
+        val statusStr = json.optString("status", "").lowercase()
+        if (statusStr == "error" || statusStr == "failed" || statusStr == "denied") return true
+        return false
+    }
+
     private fun parseFritzNasBrowseJson(
         body: String,
         remotePath: String,
@@ -719,8 +841,16 @@ object FritzBoxSessionHelper {
         if (!trimmed.startsWith("{")) return false
         return try {
             val json = JSONObject(trimmed)
+            if (hasFritzJsonError(json)) return false
             val dataRoot = json.optJSONObject("data") ?: json
+            if (hasFritzJsonError(dataRoot)) return false
             val dataObj = dataRoot.optJSONObject("browse") ?: dataRoot
+
+            val hasStruct = dataObj.has("directories") || dataObj.has("folders") ||
+                dataObj.has("files") || dataObj.has("entries") ||
+                json.has("data") || json.has("browse")
+            if (!hasStruct) return false
+
             val dirs = dataObj.optJSONArray("directories")
                 ?: dataObj.optJSONArray("folders")
                 ?: JSONArray()
@@ -774,10 +904,56 @@ object FritzBoxSessionHelper {
                         .put("writable", isDir)
                 )
             }
-            entries.length() > 0 || json.has("data") || json.has("directories") || json.has("browse")
+            true
         } catch (_: Exception) {
             false
         }
+    }
+
+    private fun tryFritzNasWebBrowse(
+        baseUrl: String,
+        sid: String,
+        remotePath: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)?
+    ): Pair<Boolean, JSONArray> {
+        val entries = JSONArray()
+        val encSid = URLEncoder.encode(sid, "UTF-8")
+        val encPath = URLEncoder.encode(remotePath, "UTF-8")
+
+        // 1. GET mit dir=<path> (klassisches FRITZ!OS)
+        try {
+            val getQuery = "sid=$encSid&c=files&a=get&dir=$encPath&start=1&count=100"
+            val (code, body) = httpRequest(
+                urlStr = "$baseUrl/nas/api/data.lua?$getQuery",
+                method = "GET",
+                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                configureTrust = configureTrust,
+                timeoutMs = 4500
+            )
+            if (code in 200..299 && parseFritzNasBrowseJson(body, remotePath, entries)) {
+                return true to entries
+            }
+        } catch (_: Exception) {
+        }
+
+        // 2. POST mit path=<path> (FRITZ!OS 7.5x / 8.0)
+        try {
+            val postForm = "xhr=1&lang=de&sid=$encSid&c=files&a=get&path=$encPath&start=1&count=100"
+            val (postCode, postBody) = httpRequest(
+                urlStr = "$baseUrl/nas/api/data.lua",
+                method = "POST",
+                bodyForm = postForm,
+                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                configureTrust = configureTrust,
+                timeoutMs = 4500
+            )
+            if (postCode in 200..299 && parseFritzNasBrowseJson(postBody, remotePath, entries)) {
+                return true to entries
+            }
+        } catch (_: Exception) {
+        }
+        return false to entries
     }
 
     fun browseFritzNasDirectories(
@@ -794,20 +970,29 @@ object FritzBoxSessionHelper {
             val requestedTls = req.optBoolean("useTls", false)
             val requestedPort = req.optInt("port", if (requestedTls) 443 else 80)
 
-            val entries = JSONArray()
+            var entries = JSONArray()
             var source = "nas_template"
             var requiresAuth = false
             var httpsFallbackToHttp = false
+            var effectiveUser = username
+            var nasAccessLevel: Int? = null
+            var writable = false
             var warning: String? = null
 
             val probe = probeLoginSid(hostClean, allowLocalSelfSignedTls, configureTrust)
+            if (username.isBlank() && probe != null) {
+                val pLast = probe.optString("lastUser", "").takeIf { it.isNotBlank() && it != "null" }
+                if (pLast != null) effectiveUser = pLast
+            }
+
+            // 1. Zuerst FRITZ!NAS Web-API (/nas/api/data.lua) versuchen
             if (password.isNotEmpty() || (probe != null && !probe.optBoolean("requiresAuth", true))) {
                 val authStr = authenticateAndReuseSid(
                     JSONObject()
                         .put("host", hostClean)
                         .put("port", requestedPort)
                         .put("useTls", requestedTls)
-                        .put("username", username)
+                        .put("username", effectiveUser)
                         .put("password", password)
                         .toString(),
                     allowLocalSelfSignedTls,
@@ -815,49 +1000,25 @@ object FritzBoxSessionHelper {
                 )
                 val authObj = JSONObject(authStr)
                 httpsFallbackToHttp = authObj.optBoolean("httpsFallbackToHttp", false)
+                val selUser = authObj.optString("selectedUser", "").takeIf { it.isNotBlank() && it != "null" }
+                if (selUser != null) effectiveUser = selUser
+                if (authObj.has("nasAccessLevel") && !authObj.isNull("nasAccessLevel")) {
+                    nasAccessLevel = authObj.optInt("nasAccessLevel")
+                }
+
                 val sid = authObj.optString("sid", "")
                 if (authObj.optBoolean("ok", false) && sid.isNotBlank() && sid != EMPTY_SID) {
                     val scheme = authObj.optString("effectiveScheme", "http")
                     val effPort = authObj.optInt("effectivePort", 80)
                     val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
                     val baseUrl = "$scheme://$hostClean$portSuffix"
-                    val encSid = URLEncoder.encode(sid, "UTF-8")
-                    val encPath = URLEncoder.encode(remotePath, "UTF-8")
-
-                    var apiOk = false
-                    try {
-                        val getQuery = "sid=$encSid&c=files&a=get&dir=$encPath&path=$encPath&start=1&count=100"
-                        val (code, body) = httpRequest(
-                            urlStr = "$baseUrl/nas/api/data.lua?$getQuery",
-                            method = "GET",
-                            allowLocalSelfSignedTls = allowLocalSelfSignedTls,
-                            configureTrust = configureTrust,
-                            timeoutMs = 4500
-                        )
-                        if (code in 200..299 && parseFritzNasBrowseJson(body, remotePath, entries)) {
-                            apiOk = entries.length() > 0
-                            if (entries.length() > 0) source = "fritz_nas_api"
-                        }
-                    } catch (_: Exception) {
-                        // POST-Variante (FRITZ!OS 7.5x) unten versuchen
-                    }
-
-                    if (!apiOk) {
-                        try {
-                            val postForm = "xhr=1&lang=de&sid=$encSid&c=files&a=get&path=$encPath&dir=$encPath&start=1&count=100"
-                            val (postCode, postBody) = httpRequest(
-                                urlStr = "$baseUrl/nas/api/data.lua",
-                                method = "POST",
-                                bodyForm = postForm,
-                                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
-                                configureTrust = configureTrust,
-                                timeoutMs = 4500
-                            )
-                            if (postCode in 200..299 && parseFritzNasBrowseJson(postBody, remotePath, entries)) {
-                                if (entries.length() > 0) source = "fritz_nas_api"
-                            }
-                        } catch (_: Exception) {
-                            warning = "FRITZ!NAS Live-Dateiliste nicht aktiv — Standard-Ordnervorlage wird angezeigt (kein aktiver SMB-Dateizugriff)."
+                    val (webOk, webEntries) = tryFritzNasWebBrowse(baseUrl, sid, remotePath, allowLocalSelfSignedTls, configureTrust)
+                    if (webOk) {
+                        entries = webEntries
+                        source = "fritz_nas_api"
+                        writable = nasAccessLevel == null || nasAccessLevel >= 2
+                        if (nasAccessLevel == 1) {
+                            warning = "FRITZ!Box-Benutzer hat aktuell nur Leserechte auf NAS-Inhalte (Access=1). Bitte Schreibrechte in der FRITZ!Box aktivieren."
                         }
                     }
                 } else {
@@ -866,10 +1027,60 @@ object FritzBoxSessionHelper {
                 }
             } else {
                 requiresAuth = probe?.optBoolean("requiresAuth", true) ?: true
-                warning = "FRITZ!Box verlangt Zugangsdaten zum Live-Durchsuchen. Du kannst sie oben eingeben oder direkt einen Pfad anlegen."
+                warning = "FRITZ!Box verlangt Zugangsdaten zum Live-Durchsuchen."
             }
 
-            if (entries.length() == 0) {
+            // 2. Live-SMB2-Fallback (:445) falls Web-API kein Live-Listing geliefert hat
+            if (source != "fritz_nas_api" && password.isNotEmpty()) {
+                val smbReq = JSONObject()
+                    .put("host", hostClean)
+                    .put("port", 445)
+                    .put("path", remotePath)
+                    .put("shareOrPath", "FRITZ.NAS")
+                    .put("username", effectiveUser)
+                    .put("password", password)
+                    .put("isFritzBox", true)
+                    .toString()
+                val smbRes = JSONObject(
+                    NasProtocolProbeHelper.browseSmbDirectoriesJson(
+                        requestJson = smbReq,
+                        allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                        configureTrust = configureTrust
+                    )
+                )
+                if (smbRes.optString("source") == "smb_live") {
+                    val smbEntries = smbRes.optJSONArray("entries") ?: JSONArray()
+                    val smbShare = smbRes.optString("smbShare", "FRITZ.NAS")
+                    val smbUser = smbRes.optString("effectiveUser", effectiveUser)
+                    val smbWritable = smbRes.optBoolean("writable", false)
+                    val smbWarn = smbRes.optString("warning", "").takeIf { it.isNotBlank() && it != "null" }
+                    return JSONObject()
+                        .put("ok", true)
+                        .put("host", hostClean)
+                        .put("protocol", "fritz_upnp")
+                        .put("transportUsed", "smb")
+                        .put("smbShare", smbShare)
+                        .put("effectiveUser", smbUser)
+                        .put("currentPath", remotePath)
+                        .put("parentPath", smbRes.opt("parentPath") ?: JSONObject.NULL)
+                        .put("entries", smbEntries)
+                        .put("recommendedBackendPath", smbRes.optString("recommendedBackendPath", "/EntenCenter-Backend"))
+                        .put("source", "smb_live")
+                        .put("liveFilesystem", true)
+                        .put("requiresAuth", false)
+                        .put("httpsFallbackToHttp", httpsFallbackToHttp)
+                        .put("writable", smbWritable)
+                        .put("warning", smbWarn ?: JSONObject.NULL)
+                        .toString()
+                } else {
+                    val smbWarn = smbRes.optString("warning", "").takeIf { it.isNotBlank() && it != "null" }
+                    if (!smbWarn.isNullOrBlank()) {
+                        warning = if (warning.isNullOrBlank()) smbWarn else "$warning · SMB: $smbWarn"
+                    }
+                }
+            }
+
+            if (source == "nas_template" && entries.length() == 0) {
                 val defaults = when (remotePath) {
                     "/FRITZ" -> listOf("mediabox", "EntenCenter-Backend")
                     "/Medien" -> listOf("Filme", "Serien", "EntenCenter-Backend")
@@ -882,7 +1093,7 @@ object FritzBoxSessionHelper {
                             .put("name", name)
                             .put("path", p)
                             .put("type", "directory")
-                            .put("writable", source == "fritz_nas_api")
+                            .put("writable", false)
                             .put("recommended", name == "FRITZ" || name == "EntenCenter-Backend")
                     )
                 }
@@ -897,14 +1108,17 @@ object FritzBoxSessionHelper {
                 .put("ok", true)
                 .put("host", hostClean)
                 .put("protocol", "fritz_upnp")
+                .put("effectiveUser", effectiveUser.ifBlank { JSONObject.NULL })
+                .put("nasAccessLevel", nasAccessLevel ?: JSONObject.NULL)
                 .put("currentPath", remotePath)
                 .put("parentPath", parentPath)
                 .put("entries", entries)
                 .put("recommendedBackendPath", "/FRITZ/EntenCenter-Backend")
                 .put("source", source)
+                .put("liveFilesystem", source != "nas_template")
                 .put("requiresAuth", requiresAuth)
                 .put("httpsFallbackToHttp", httpsFallbackToHttp)
-                .put("writable", source == "fritz_nas_api")
+                .put("writable", writable)
                 .put("warning", warning ?: JSONObject.NULL)
                 .toString()
         } catch (e: Exception) {
@@ -914,10 +1128,69 @@ object FritzBoxSessionHelper {
                 .put("entries", JSONArray())
                 .put("recommendedBackendPath", "/FRITZ/EntenCenter-Backend")
                 .put("source", "nas_template")
+                .put("liveFilesystem", false)
                 .put("writable", false)
                 .put("warning", e.message ?: "Standard-NAS-Vorlage aktiv (Live-Dateizugriff noch nicht bestätigt)")
                 .toString()
         }
+    }
+
+    private fun tryCreateFritzNasDirWebApi(
+        baseUrl: String,
+        sid: String,
+        fullDirPath: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)?
+    ): Pair<Boolean, String?> {
+        val segments = normalizeRemotePath(fullDirPath).split('/').filter { it.isNotBlank() }
+        if (segments.isEmpty()) return true to null
+        val encSid = URLEncoder.encode(sid, "UTF-8")
+        var parentAcc = "/"
+        for (seg in segments) {
+            val encParent = URLEncoder.encode(parentAcc, "UTF-8")
+            val encName = URLEncoder.encode(seg, "UTF-8")
+            val form = "xhr=1&lang=de&sid=$encSid&c=files&a=create_dir&path=$encParent&dir=$encParent&name=$encName"
+            try {
+                val (code, body) = httpRequest(
+                    urlStr = "$baseUrl/nas/api/data.lua",
+                    method = "POST",
+                    bodyForm = form,
+                    allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                    configureTrust = configureTrust,
+                    timeoutMs = 4500
+                )
+                if (code !in 200..299) {
+                    return false to "FRITZ!NAS Web-API lieferte HTTP $code beim Anlegen von „$seg“."
+                }
+                val trimmed = body.trim()
+                if (trimmed.startsWith("{")) {
+                    val json = JSONObject(trimmed)
+                    if (hasFritzJsonError(json)) {
+                        val errVal = json.optString("error", "Schreibfehler")
+                        // Fehlercode "already exists" (z.B. EEXIST) über Listing prüfen
+                        val (browseOk, children) = tryFritzNasWebBrowse(baseUrl, sid, parentAcc, allowLocalSelfSignedTls, configureTrust)
+                        var alreadyExists = false
+                        if (browseOk) {
+                            for (i in 0 until children.length()) {
+                                if (children.optJSONObject(i)?.optString("name").equals(seg, ignoreCase = true)) {
+                                    alreadyExists = true
+                                    break
+                                }
+                            }
+                        }
+                        if (!alreadyExists) {
+                            return false to "FRITZ!NAS lehnte Ordneranlage „$seg“ ab ($errVal)."
+                        }
+                    }
+                } else {
+                    return false to "Unerwartete Antwort von FRITZ!NAS Web-API (kein JSON)."
+                }
+            } catch (e: Exception) {
+                return false to (e.message ?: "FRITZ!NAS Web-API Fehler")
+            }
+            parentAcc = if (parentAcc == "/") "/$seg" else "$parentAcc/$seg"
+        }
+        return true to null
     }
 
     fun provisionFritzNasBackend(
@@ -928,6 +1201,7 @@ object FritzBoxSessionHelper {
         return try {
             val req = JSONObject(requestJson)
             val mode = if (req.optString("mode", "auto") == "manual") "manual" else "auto"
+            val createSingleFolder = req.optBoolean("createSingleFolder", false)
             val hostClean = extractHostClean(req.optString("host", "fritz.box"))
             val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
             val username = req.optString("username", "").trim()
@@ -937,26 +1211,29 @@ object FritzBoxSessionHelper {
             var chosenPath = normalizeRemotePath(
                 req.optString("targetPath", "/FRITZ/EntenCenter-Backend").ifBlank { "/FRITZ/EntenCenter-Backend" }
             )
-            if (mode == "auto") {
+            if (mode == "auto" && !createSingleFolder && !req.has("targetPath")) {
                 chosenPath = "/FRITZ/EntenCenter-Backend"
             } else if (chosenPath == "/") {
                 chosenPath = "/EntenCenter-Backend"
             }
 
-            val subdirs = listOf("profiles", "media", "media/movies", "media/series", "config", "wal", "backups")
+            val subdirs = if (createSingleFolder) emptyList() else listOf("profiles", "media", "media/movies", "media/series", "config", "wal", "backups")
             val createdDirs = JSONArray().apply {
                 put(chosenPath)
                 subdirs.forEach { put("$chosenPath/$it") }
             }
-            val createdFiles = JSONArray().apply {
+            val createdFiles = if (createSingleFolder) JSONArray() else JSONArray().apply {
                 put("$chosenPath/entencenter-backend.json")
                 put("$chosenPath/docker-compose.yml")
                 put("$chosenPath/start-entencenter.sh")
             }
 
             var remoteWriteOk = false
+            var transportUsed = "bridge"
+            var effectiveUser = username
             var warning: String? = null
 
+            // 1. FRITZ!NAS Web-API testen
             if (password.isNotEmpty()) {
                 val authObj = JSONObject(
                     authenticateAndReuseSid(
@@ -971,6 +1248,8 @@ object FritzBoxSessionHelper {
                         configureTrust
                     )
                 )
+                val selUser = authObj.optString("selectedUser", "").takeIf { it.isNotBlank() && it != "null" }
+                if (selUser != null) effectiveUser = selUser
                 val sid = authObj.optString("sid", "")
                 if (authObj.optBoolean("ok", false) && sid.isNotBlank() && sid != EMPTY_SID) {
                     val scheme = authObj.optString("effectiveScheme", "http")
@@ -978,46 +1257,61 @@ object FritzBoxSessionHelper {
                     val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
                     val baseUrl = "$scheme://$hostClean$portSuffix"
 
-                    val idx = chosenPath.lastIndexOf('/')
-                    val parentDir = if (idx <= 0) "/" else chosenPath.substring(0, idx)
-                    val folderName = chosenPath.substring(idx + 1)
-                    val encSid = URLEncoder.encode(sid, "UTF-8")
-
-                    try {
-                        val form = "xhr=1&lang=de&sid=$encSid&c=files&a=create_dir&dir=${URLEncoder.encode(parentDir, "UTF-8")}&path=${URLEncoder.encode(parentDir, "UTF-8")}&name=${URLEncoder.encode(folderName, "UTF-8")}"
-                        val (mkStatus, _) = httpRequest(
-                            urlStr = "$baseUrl/nas/api/data.lua",
-                            method = "POST",
-                            bodyForm = form,
-                            allowLocalSelfSignedTls = allowLocalSelfSignedTls,
-                            configureTrust = configureTrust,
-                            timeoutMs = 4500
-                        )
-                        if (mkStatus in 200..299) {
-                            remoteWriteOk = true
-                            for (sub in listOf("profiles", "media", "config", "wal", "backups")) {
-                                val subForm = "xhr=1&lang=de&sid=$encSid&c=files&a=create_dir&dir=${URLEncoder.encode(chosenPath, "UTF-8")}&path=${URLEncoder.encode(chosenPath, "UTF-8")}&name=${URLEncoder.encode(sub, "UTF-8")}"
-                                try {
-                                    httpRequest(
-                                        urlStr = "$baseUrl/nas/api/data.lua",
-                                        method = "POST",
-                                        bodyForm = subForm,
-                                        allowLocalSelfSignedTls = allowLocalSelfSignedTls,
-                                        configureTrust = configureTrust,
-                                        timeoutMs = 3000
-                                    )
-                                } catch (_: Exception) {
-                                }
-                            }
+                    val (mkOk, mkErr) = tryCreateFritzNasDirWebApi(baseUrl, sid, chosenPath, allowLocalSelfSignedTls, configureTrust)
+                    if (mkOk) {
+                        var subsOk = true
+                        for (sub in subdirs) {
+                            val (sOk, _) = tryCreateFritzNasDirWebApi(baseUrl, sid, "$chosenPath/$sub", allowLocalSelfSignedTls, configureTrust)
+                            if (!sOk) subsOk = false
                         }
-                    } catch (e: Exception) {
-                        warning = e.message
+                        if (createSingleFolder || subsOk) {
+                            remoteWriteOk = true
+                            transportUsed = "fritz_nas_api"
+                        }
+                    } else if (!mkErr.isNullOrBlank()) {
+                        warning = mkErr
+                    }
+                } else {
+                    warning = authObj.optString("error", "FRITZ!Box Login fehlgeschlagen.")
+                }
+            } else {
+                warning = "Kein FRITZ!Box-Kennwort angegeben — direktes Schreiben auf FRITZ!NAS erfordert Anmeldung."
+            }
+
+            // 2. SMB2 (:445) Fallback zum echten Anlegen von Ordnern + Backend-Dateien
+            if (password.isNotEmpty() && (!remoteWriteOk || !createSingleFolder)) {
+                val smbReq = JSONObject()
+                    .put("host", hostClean)
+                    .put("port", 445)
+                    .put("mode", mode)
+                    .put("targetPath", chosenPath)
+                    .put("shareOrPath", "FRITZ.NAS")
+                    .put("username", effectiveUser)
+                    .put("password", password)
+                    .put("isFritzBox", true)
+                    .put("createSingleFolder", createSingleFolder)
+                    .toString()
+                val smbRes = JSONObject(
+                    NasProtocolProbeHelper.provisionSmbBackendJson(
+                        requestJson = smbReq,
+                        allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                        configureTrust = configureTrust
+                    )
+                )
+                if (smbRes.optBoolean("remoteWriteOk", false)) {
+                    remoteWriteOk = true
+                    transportUsed = "smb"
+                    warning = smbRes.optString("warning", "").takeIf { it.isNotBlank() && it != "null" }
+                } else if (!remoteWriteOk) {
+                    val smbWarn = smbRes.optString("warning", "").takeIf { it.isNotBlank() && it != "null" }
+                    if (!smbWarn.isNullOrBlank()) {
+                        warning = if (warning.isNullOrBlank()) smbWarn else "$warning · $smbWarn"
                     }
                 }
             }
 
             if (!remoteWriteOk && warning == null) {
-                warning = "Backend-Struktur in der App-Bridge für \"$chosenPath\" angelegt (Verbindung bleibt im Storage-Bridge-Modus aktiv)."
+                warning = "Backend-Struktur in der App-Bridge für \"$chosenPath\" vorgemerkt (Verbindung bleibt aktiv)."
             }
 
             JSONObject()
@@ -1025,6 +1319,7 @@ object FritzBoxSessionHelper {
                 .put("mode", mode)
                 .put("host", hostClean)
                 .put("protocol", "fritz_upnp")
+                .put("transportUsed", transportUsed)
                 .put("backendPath", chosenPath)
                 .put("createdDirectories", createdDirs)
                 .put("createdFiles", createdFiles)
@@ -1033,8 +1328,11 @@ object FritzBoxSessionHelper {
                 .put("connectionKeptAlive", true)
                 .put(
                     "message",
-                    if (remoteWriteOk) "EntenCenter-Backend unter \"$chosenPath\" direkt auf $hostClean angelegt."
-                    else "EntenCenter-Backend-Pfad \"$chosenPath\" eingerichtet · Verbindung bleibt aktiv."
+                    when {
+                        remoteWriteOk && createSingleFolder -> "Ordner \"$chosenPath\" direkt auf $hostClean angelegt."
+                        remoteWriteOk -> "EntenCenter-Backend inkl. Unterordnern & Dateien unter \"$chosenPath\" direkt auf $hostClean angelegt ($transportUsed)."
+                        else -> "EntenCenter-Backend-Pfad \"$chosenPath\" in Storage-Bridge eingerichtet · Verbindung bleibt aktiv."
+                    }
                 )
                 .put("warning", warning ?: JSONObject.NULL)
                 .toString()
