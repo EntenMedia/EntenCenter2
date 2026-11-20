@@ -962,6 +962,8 @@ export interface LocalOnboardingBuffer {
   autoBackgroundCheck: boolean;
   lastTestError?: string | null;
   lastTestedAt?: string | null;
+  nasSyncedAt?: string | null;
+  syncedBackendPath?: string | null;
   createdAt: string;
   updatedAt: string;
 }

@@ -1499,6 +1499,264 @@ object FritzBoxSessionHelper {
         }
     }
 
+    private fun inferFritzMediaKind(fileName: String): String {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
+                lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp") ||
+                lower.endsWith(".heic") || lower.endsWith(".tiff") || lower.endsWith(".tif") -> "image"
+            lower.endsWith(".mp3") || lower.endsWith(".flac") || lower.endsWith(".wav") ||
+                lower.endsWith(".ogg") || lower.endsWith(".m4a") || lower.endsWith(".aac") ||
+                lower.endsWith(".opus") || lower.endsWith(".wma") || lower.endsWith(".m4b") -> "music"
+            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
+                lower.endsWith(".mov") || lower.endsWith(".avi") || lower.endsWith(".m4v") ||
+                lower.endsWith(".ts") || lower.endsWith(".m2ts") || lower.endsWith(".mpg") ||
+                lower.endsWith(".mpeg") || lower.endsWith(".wmv") || lower.endsWith(".3gp") -> {
+                if (Regex("s\\d{1,2}e\\d{1,2}|staffel|episode|folge", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                    "series"
+                } else if (lower.endsWith(".mkv") || lower.endsWith(".m4v")) {
+                    "movie"
+                } else {
+                    "video"
+                }
+            }
+            else -> "other"
+        }
+    }
+
+    private fun isFritzScanMediaFilename(fileName: String): Boolean {
+        val lower = fileName.lowercase()
+        if (lower.startsWith(".") || lower == "thumbs.db" || lower == "desktop.ini") return false
+        return Regex(
+            "\\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp|mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b|jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif|pdf)$"
+        ).containsMatchIn(lower)
+    }
+
+    private fun tryDownloadFritzNasFileWebApi(
+        baseUrl: String,
+        sid: String,
+        targetPath: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): Triple<Boolean, String?, String?> {
+        val normPath = normalizeRemotePath(targetPath)
+        val encSid = URLEncoder.encode(sid, "UTF-8")
+        val encPath = URLEncoder.encode(normPath, "UTF-8")
+        val downloadUrls = listOf(
+            "$baseUrl/nas/cgi-bin/luacgi_notimeout?sid=$encSid&cmd=get_file&path=$encPath",
+            "$baseUrl/cgi-bin/luacgi_notimeout?sid=$encSid&cmd=get_file&path=$encPath"
+        )
+        var lastErr: String? = null
+        for (urlStr in downloadUrls) {
+            try {
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    applyLocalTlsIfAllowed(this, allowLocalSelfSignedTls, configureTrust)
+                    requestMethod = "GET"
+                    connectTimeout = 5000
+                    readTimeout = 12000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
+                    setRequestProperty("Origin", baseUrl)
+                    setRequestProperty("Referer", "$baseUrl/nas/")
+                }
+                try {
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val bytes = stream?.readBytes() ?: ByteArray(0)
+                    val cType = (conn.contentType ?: "").lowercase()
+                    if (code in 200..299 && bytes.isNotEmpty()) {
+                        val text = String(bytes, Charsets.UTF_8)
+                        val trimmed = text.trimStart()
+                        val looksHtmlLogin = cType.contains("text/html") &&
+                            (trimmed.startsWith("<!", true) || trimmed.startsWith("<html", true))
+                        if (!looksHtmlLogin) {
+                            return Triple(true, text, null)
+                        }
+                        lastErr = "FRITZ!NAS lieferte Login-HTML statt Dateiinhalt."
+                    } else {
+                        lastErr = "FRITZ!NAS Web-Download HTTP $code."
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                lastErr = e.message ?: "FRITZ!NAS Download-Fehler"
+            }
+        }
+        return Triple(false, null, lastErr)
+    }
+
+    fun openFritzNasFileStream(
+        requestJson: String,
+        rangeHeader: String?,
+        isHeadOnly: Boolean,
+        allowLocalSelfSignedTls: Boolean = true,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): HttpURLConnection? {
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val hostClean = extractHostClean(req.optString("host", "fritz.box"))
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val username = req.optString("username", "").trim()
+        val requestedTls = req.optBoolean("useTls", false)
+        val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
+        val targetPath = normalizeRemotePath(req.optString("targetPath", ""))
+        if (password.isEmpty() || targetPath == "/") return null
+
+        val authObj = JSONObject(
+            authenticateAndReuseSid(
+                JSONObject()
+                    .put("host", hostClean)
+                    .put("port", requestedPort)
+                    .put("useTls", requestedTls)
+                    .put("username", username)
+                    .put("password", password)
+                    .toString(),
+                allowLocalSelfSignedTls,
+                configureTrust
+            )
+        )
+        val sid = authObj.optString("sid", "")
+        if (!authObj.optBoolean("ok", false) || sid.isBlank() || sid == EMPTY_SID) return null
+
+        val scheme = authObj.optString("effectiveScheme", "http")
+        val effPort = authObj.optInt("effectivePort", 80)
+        val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
+        val baseUrl = "$scheme://$hostClean$portSuffix"
+        val encSid = URLEncoder.encode(sid, "UTF-8")
+        val encPath = URLEncoder.encode(targetPath, "UTF-8")
+        val urlStr = "$baseUrl/nas/cgi-bin/luacgi_notimeout?sid=$encSid&cmd=get_file&path=$encPath"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            applyLocalTlsIfAllowed(this, allowLocalSelfSignedTls, configureTrust)
+            requestMethod = if (isHeadOnly) "HEAD" else "GET"
+            connectTimeout = 7000
+            readTimeout = 30000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
+            setRequestProperty("Origin", baseUrl)
+            setRequestProperty("Referer", "$baseUrl/nas/")
+            if (!rangeHeader.isNullOrBlank()) {
+                setRequestProperty("Range", rangeHeader)
+            }
+        }
+        return conn
+    }
+
+    fun scanFritzNasFoldersForMediaJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean = true,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val hostClean = extractHostClean(req.optString("host", "fritz.box"))
+            val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+            val username = req.optString("username", "").trim()
+            val requestedTls = req.optBoolean("useTls", false)
+            val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
+            val scanMode = if (req.optString("scanMode", "all") == "selected") "selected" else "all"
+            val maxFiles = req.optInt("maxFiles", 600).coerceIn(20, 2000)
+            val maxDepth = req.optInt("maxDepth", 6).coerceIn(1, 8)
+            val rawFoldersArr = req.optJSONArray("folders")
+            val requestedFolders = mutableListOf<String>()
+            if (rawFoldersArr != null) {
+                for (i in 0 until rawFoldersArr.length()) {
+                    val p = normalizeRemotePath(rawFoldersArr.optString(i, ""))
+                    if (p.isNotEmpty()) requestedFolders.add(p)
+                }
+            }
+            val roots = if (scanMode == "selected" && requestedFolders.isNotEmpty()) {
+                requestedFolders.distinct()
+            } else {
+                listOf("/")
+            }
+
+            if (password.isEmpty()) {
+                return JSONObject().put("ok", false).put("files", JSONArray())
+                    .put("error", "FRITZ!Box-Passwort für Web-Scan erforderlich.").toString()
+            }
+            val authObj = JSONObject(
+                authenticateAndReuseSid(
+                    JSONObject()
+                        .put("host", hostClean)
+                        .put("port", requestedPort)
+                        .put("useTls", requestedTls)
+                        .put("username", username)
+                        .put("password", password)
+                        .toString(),
+                    allowLocalSelfSignedTls,
+                    configureTrust
+                )
+            )
+            val sid = authObj.optString("sid", "")
+            if (!authObj.optBoolean("ok", false) || sid.isBlank() || sid == EMPTY_SID) {
+                return JSONObject().put("ok", false).put("files", JSONArray())
+                    .put("error", authObj.optString("error", "FRITZ!Box Anmeldung fehlgeschlagen.")).toString()
+            }
+            val scheme = authObj.optString("effectiveScheme", "http")
+            val effPort = authObj.optInt("effectivePort", 80)
+            val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
+            val baseUrl = "$scheme://$hostClean$portSuffix"
+
+            val discoveredFiles = JSONArray()
+            val scannedFoldersArr = JSONArray()
+            val visited = HashSet<String>()
+            val queue = ArrayDeque<Pair<String, Int>>()
+            for (r in roots) queue.add(r to 0)
+
+            while (queue.isNotEmpty() && discoveredFiles.length() < maxFiles && visited.size < 250) {
+                val (dirPath, depth) = queue.removeFirst()
+                val normDir = normalizeRemotePath(dirPath)
+                if (!visited.add(normDir.lowercase())) continue
+
+                val (browseOk, entries) = tryFritzNasWebBrowse(baseUrl, sid, normDir, allowLocalSelfSignedTls, configureTrust)
+                if (!browseOk) continue
+                scannedFoldersArr.put(normDir)
+
+                for (i in 0 until entries.length()) {
+                    val entry = entries.optJSONObject(i) ?: continue
+                    val name = entry.optString("name", "").trim()
+                    if (name.isEmpty()) continue
+                    val entryPath = normalizeRemotePath(entry.optString("path", if (normDir == "/") "/$name" else "$normDir/$name"))
+                    val isDir = entry.optString("type", "") == "directory"
+                    val lower = name.lowercase()
+                    if (isDir) {
+                        if (depth < maxDepth &&
+                            !lower.startsWith(".") &&
+                            lower != "wal" &&
+                            lower != "backups" &&
+                            lower != "profiles" &&
+                            lower != "config"
+                        ) {
+                            queue.add(entryPath to (depth + 1))
+                        }
+                    } else if (isFritzScanMediaFilename(name) && discoveredFiles.length() < maxFiles) {
+                        discoveredFiles.put(
+                            JSONObject()
+                                .put("name", name)
+                                .put("path", entryPath)
+                                .put("dirPath", normDir)
+                                .put("sizeBytes", entry.optLong("sizeBytes", 0L))
+                                .put("inferredKind", inferFritzMediaKind(name))
+                        )
+                    }
+                }
+            }
+
+            JSONObject()
+                .put("ok", scannedFoldersArr.length() > 0)
+                .put("host", hostClean)
+                .put("shareName", "FRITZ.NAS (Web-API)")
+                .put("scanMode", scanMode)
+                .put("scannedFolders", scannedFoldersArr)
+                .put("files", discoveredFiles)
+                .put("error", if (scannedFoldersArr.length() == 0) "Keine FRITZ!NAS-Ordner über Web-API lesbar." else JSONObject.NULL)
+                .toString()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("files", JSONArray())
+                .put("error", e.message ?: "FRITZ!NAS Web-API Scan fehlgeschlagen").toString()
+        }
+    }
+
     fun readFritzNasFileJson(
         requestJson: String,
         allowLocalSelfSignedTls: Boolean = true,
@@ -1507,17 +1765,62 @@ object FritzBoxSessionHelper {
         return try {
             val req = JSONObject(requestJson)
             val hostClean = extractHostClean(req.optString("host", "fritz.box"))
+            val targetPath = normalizeRemotePath(req.optString("targetPath", ""))
             val smbReq = JSONObject(requestJson)
                 .put("host", hostClean)
                 .put("port", 445)
                 .put("shareOrPath", req.optString("shareOrPath", "FRITZ.NAS").ifBlank { "FRITZ.NAS" })
                 .put("isFritzBox", true)
                 .toString()
-            NasProtocolProbeHelper.readSmbFileJson(
+            val smbResStr = NasProtocolProbeHelper.readSmbFileJson(
                 requestJson = smbReq,
                 allowLocalSelfSignedTls = allowLocalSelfSignedTls,
                 configureTrust = configureTrust
             )
+            val smbRes = JSONObject(smbResStr)
+            if (smbRes.optBoolean("ok", false)) {
+                return smbResStr
+            }
+
+            // FRITZ!NAS Web-API Download-Fallback (luacgi_notimeout?cmd=get_file)
+            val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+            val username = req.optString("username", "").trim()
+            val requestedTls = req.optBoolean("useTls", false)
+            val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
+            if (password.isNotEmpty() && targetPath != "/") {
+                val authObj = JSONObject(
+                    authenticateAndReuseSid(
+                        JSONObject()
+                            .put("host", hostClean)
+                            .put("port", requestedPort)
+                            .put("useTls", requestedTls)
+                            .put("username", username)
+                            .put("password", password)
+                            .toString(),
+                        allowLocalSelfSignedTls,
+                        configureTrust
+                    )
+                )
+                val sid = authObj.optString("sid", "")
+                if (authObj.optBoolean("ok", false) && sid.isNotBlank() && sid != EMPTY_SID) {
+                    val scheme = authObj.optString("effectiveScheme", "http")
+                    val effPort = authObj.optInt("effectivePort", 80)
+                    val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
+                    val baseUrl = "$scheme://$hostClean$portSuffix"
+                    val (dlOk, text, _) = tryDownloadFritzNasFileWebApi(baseUrl, sid, targetPath, allowLocalSelfSignedTls, configureTrust)
+                    if (dlOk && text != null) {
+                        return JSONObject()
+                            .put("ok", true)
+                            .put("transport", "fritz_nas_api")
+                            .put("shareName", "FRITZ.NAS")
+                            .put("filePath", targetPath)
+                            .put("bytesRead", text.toByteArray(Charsets.UTF_8).size)
+                            .put("content", text)
+                            .toString()
+                    }
+                }
+            }
+            smbResStr
         } catch (e: Exception) {
             JSONObject().put("ok", false).put("error", e.message ?: "Fehler beim Lesen vom FRITZ!NAS").toString()
         }

@@ -694,6 +694,70 @@ object NasProtocolProbeHelper {
         return Triple(fileId, 0L, createAction)
     }
 
+    private data class SmbCreateStatResult(
+        val fileId: ByteArray?,
+        val status: Long,
+        val createAction: Long,
+        val endOfFile: Long
+    )
+
+    private fun smb2CreateStat(
+        sess: SmbSessionConn,
+        treeId: Long,
+        relWinPath: String,
+        desiredAccess: Long,
+        fileAttributes: Long,
+        shareAccess: Long,
+        createDisposition: Long,
+        createOptions: Long
+    ): SmbCreateStatResult {
+        val cleanRel = relWinPath.replace('/', '\\').trim('\\')
+        val nameBytes = cleanRel.toByteArray(Charsets.UTF_16LE)
+        val bufBytes = if (nameBytes.isNotEmpty()) nameBytes else ByteArray(2)
+        val body = ByteArray(56)
+        writeUInt16LE(body, 0, 57)
+        body[3] = 0x00
+        writeUInt32LE(body, 4, 0x00000002L)
+        writeUInt32LE(body, 24, desiredAccess)
+        writeUInt32LE(body, 28, fileAttributes)
+        writeUInt32LE(body, 32, shareAccess)
+        writeUInt32LE(body, 36, createDisposition)
+        writeUInt32LE(body, 40, createOptions)
+        writeUInt16LE(body, 44, 120)
+        writeUInt16LE(body, 46, nameBytes.size)
+
+        val msgId = sess.nextMsgId++
+        sess.output.write(wrapNetBios(buildSmb2Header(5, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body + bufBytes))
+        sess.output.flush()
+        val resp = readNetBiosFrame(sess.input) ?: return SmbCreateStatResult(null, 0xC0000001L, 0L, 0L)
+        if (resp.size < 64) return SmbCreateStatResult(null, 0xC0000001L, 0L, 0L)
+        val status = readUInt32LE(resp, 8)
+        if (status != 0L || resp.size < 64 + 80) return SmbCreateStatResult(null, status, 0L, 0L)
+        val endOfFile = readUInt64LE(resp, 64 + 48).coerceAtLeast(0L)
+        val fileId = resp.copyOfRange(64 + 64, 64 + 80)
+        val createAction = readUInt32LE(resp, 64 + 4)
+        return SmbCreateStatResult(fileId, 0L, createAction, endOfFile)
+    }
+
+    private fun smbRelWinPathForShare(cleanRemote: String, shareName: String): String {
+        val norm = cleanRemote.trim().replace('\\', '/').replace(Regex("/+"), "/").ifBlank { "/" }
+        val firstSeg = norm.trimStart('/').substringBefore('/').trim()
+        val lowerPrefix = "/${shareName.lowercase(Locale.US)}"
+        val rel = when {
+            norm == "/" -> ""
+            norm.lowercase(Locale.US) == lowerPrefix -> ""
+            norm.lowercase(Locale.US).startsWith("$lowerPrefix/") ->
+                norm.substring(lowerPrefix.length).trimStart('/')
+            shareName.equals("FRITZ.NAS", ignoreCase = true) ->
+                norm.trimStart('/')
+            firstSeg.equals(shareName, ignoreCase = true) ->
+                norm.trimStart('/').substringAfter('/', "")
+            else ->
+                norm.trimStart('/')
+        }
+        return rel.replace('/', '\\')
+    }
+
     private fun smb2Close(sess: SmbSessionConn, treeId: Long, fileId: ByteArray) {
         try {
             val body = ByteArray(24)
@@ -2587,13 +2651,14 @@ object NasProtocolProbeHelper {
         return when {
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
                 lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp") ||
-                lower.endsWith(".heic") -> "image"
+                lower.endsWith(".heic") || lower.endsWith(".tiff") || lower.endsWith(".tif") -> "image"
             lower.endsWith(".mp3") || lower.endsWith(".flac") || lower.endsWith(".wav") ||
                 lower.endsWith(".ogg") || lower.endsWith(".m4a") || lower.endsWith(".aac") ||
-                lower.endsWith(".opus") -> "music"
+                lower.endsWith(".opus") || lower.endsWith(".wma") || lower.endsWith(".m4b") -> "music"
             lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
                 lower.endsWith(".mov") || lower.endsWith(".avi") || lower.endsWith(".m4v") ||
-                lower.endsWith(".ts") -> {
+                lower.endsWith(".ts") || lower.endsWith(".m2ts") || lower.endsWith(".mpg") ||
+                lower.endsWith(".mpeg") || lower.endsWith(".wmv") || lower.endsWith(".3gp") -> {
                 if (Regex("s\\d{1,2}e\\d{1,2}|staffel|episode|folge", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
                     "series"
                 } else if (lower.endsWith(".mkv") || lower.endsWith(".m4v")) {
@@ -2610,7 +2675,7 @@ object NasProtocolProbeHelper {
         val lower = fileName.lowercase(Locale.US)
         if (lower.startsWith(".") || lower == "thumbs.db" || lower == "desktop.ini") return false
         return Regex(
-            "\\.(mp4|mkv|webm|mov|avi|m4v|ts|mp3|flac|wav|ogg|m4a|aac|opus|jpg|jpeg|png|webp|gif|pdf)$"
+            "\\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp|mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b|jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif|pdf)$"
         ).containsMatchIn(lower)
     }
 
@@ -2865,9 +2930,8 @@ object NasProtocolProbeHelper {
                 val normDir = dirPath.ifBlank { "/" }
                 if (!visitedDirs.add(normDir.lowercase(Locale.US))) continue
 
-                val resolvedPath = resolveSmbShareAndRelPath(s, hostname, resolvedIp, normDir, shareName, isFritz)
-                val relWin = resolvedPath?.second?.second ?: normDir.trimStart('/').replace('/', '\\')
-                val (dirFid, openSt, _) = smb2Create(
+                var relWin = smbRelWinPathForShare(normDir, shareName)
+                var createRes = smb2Create(
                     sess = s,
                     treeId = treeId,
                     relWinPath = relWin,
@@ -2877,6 +2941,26 @@ object NasProtocolProbeHelper {
                     createDisposition = 1L,
                     createOptions = 0x00000001L
                 )
+                if ((createRes.first == null || createRes.second != 0L) &&
+                    isFritz &&
+                    (relWin.equals("FRITZ", true) || relWin.startsWith("FRITZ\\", true))
+                ) {
+                    val altRel = relWin.removePrefix("FRITZ").removePrefix("fritz").trimStart('\\')
+                    val altRes = smb2Create(
+                        sess = s,
+                        treeId = treeId,
+                        relWinPath = altRel,
+                        desiredAccess = 0x00100081L,
+                        fileAttributes = 0x00000010L,
+                        shareAccess = 0x00000007L,
+                        createDisposition = 1L,
+                        createOptions = 0x00000001L
+                    )
+                    if (altRes.first != null && altRes.second == 0L) {
+                        createRes = altRes
+                    }
+                }
+                val (dirFid, openSt, _) = createRes
                 if (dirFid == null || openSt != 0L) continue
                 val (entries, _) = smb2QueryDirectory(s, treeId, dirFid)
                 smb2Close(s, treeId, dirFid)
@@ -2916,6 +3000,135 @@ object NasProtocolProbeHelper {
                 .put("scannedFolders", scannedFoldersArr)
                 .put("files", discoveredFiles)
                 .toString()
+        }
+    }
+
+    /**
+     * Streamt eine beliebige Datei direkt über SMB 2/3 mit Byte-Range-Support (ohne Komplett-Pufferung im RAM).
+     * Gibt `null` bei Erfolg zurück oder eine Fehlermeldung, falls SMB nicht öffnen/lesen konnte.
+     */
+    fun statAndStreamSmbFileRange(
+        requestJson: String,
+        rangeStart: Long?,
+        rangeEnd: Long?,
+        isHeadOnly: Boolean,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null,
+        onMetadata: (totalSize: Long, startByte: Long, endByte: Long) -> Boolean,
+        onChunk: (buffer: ByteArray, length: Int) -> Boolean
+    ): String? {
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val hostname = cleanHost(req.optString("host", "fritz.box"))
+        val port = sanitizeSmbPort(req.optInt("port", 445))
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val domain = req.optString("domainOrWorkgroup", "")
+        val shareHint = req.optString("shareOrPath", "FRITZ.NAS")
+        val rawTarget = req.optString("targetPath", "").trim().replace('\\', '/').replace(Regex("/+"), "/")
+        val targetPath = if (rawTarget.startsWith("/")) rawTarget else "/$rawTarget"
+
+        if (hostname.isEmpty() || targetPath == "/" || password.isEmpty()) {
+            return "SMB Host, Dateipfad und Passwort erforderlich."
+        }
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (e: Exception) {
+            return "DNS fehlgeschlagen: ${e.message}"
+        }
+        val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+            hostname, resolvedIp, port, username, password, domain, 6000, allowLocalSelfSignedTls, configureTrust
+        )
+        if (sess == null) {
+            return authErr ?: explainNtStatus(authStatus, shareHint)
+        }
+        return sess.use { s ->
+            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false)
+            val resolved = resolveSmbShareAndRelPath(s, hostname, resolvedIp, targetPath, shareHint, isFritz)
+                ?: return@use "SMB-Freigabe nicht erreichbar."
+            val (shareName, tidAndRel) = resolved
+            val (treeId, relWinPath) = tidAndRel
+
+            var statRes = smb2CreateStat(
+                sess = s,
+                treeId = treeId,
+                relWinPath = relWinPath,
+                desiredAccess = 0x00120089L,
+                fileAttributes = 0x00000080L,
+                shareAccess = 0x00000007L,
+                createDisposition = 1L,
+                createOptions = 0x00000060L
+            )
+            if ((statRes.fileId == null || statRes.status != 0L) &&
+                isFritz &&
+                (relWinPath.startsWith("FRITZ\\", true))
+            ) {
+                val altRel = relWinPath.removePrefix("FRITZ\\").removePrefix("fritz\\").trimStart('\\')
+                if (altRel.isNotEmpty()) {
+                    val altStat = smb2CreateStat(
+                        sess = s,
+                        treeId = treeId,
+                        relWinPath = altRel,
+                        desiredAccess = 0x00120089L,
+                        fileAttributes = 0x00000080L,
+                        shareAccess = 0x00000007L,
+                        createDisposition = 1L,
+                        createOptions = 0x00000060L
+                    )
+                    if (altStat.fileId != null && altStat.status == 0L) {
+                        statRes = altStat
+                    }
+                }
+            }
+            val fid = statRes.fileId
+            if (fid == null || statRes.status != 0L) {
+                return@use explainNtStatus(statRes.status, shareName)
+            }
+            try {
+                val totalSize = statRes.endOfFile
+                val startByte = (rangeStart ?: 0L).coerceAtLeast(0L)
+                val endByte = if (totalSize <= 0L) {
+                    -1L
+                } else {
+                    (rangeEnd ?: (totalSize - 1L)).coerceAtMost(totalSize - 1L)
+                }
+                val shouldStream = onMetadata(totalSize, startByte, endByte)
+                if (!shouldStream || isHeadOnly || totalSize <= 0L || endByte < startByte) {
+                    return@use null
+                }
+
+                val chunkMax = minOf(s.maxTransactSize, 65536).coerceIn(4096, 65536)
+                var offset = startByte
+                while (offset <= endByte) {
+                    val remaining = (endByte - offset + 1L).coerceAtMost(chunkMax.toLong()).toInt()
+                    val body = ByteArray(49)
+                    writeUInt16LE(body, 0, 49)
+                    body[2] = 0x50
+                    writeUInt32LE(body, 4, remaining.toLong())
+                    writeUInt64LE(body, 8, offset)
+                    fid.copyInto(body, 16, 0, 16)
+                    writeUInt32LE(body, 32, 1L)
+
+                    val msgId = s.nextMsgId++
+                    s.output.write(wrapNetBios(buildSmb2Header(8, msgId, s.sessionId, treeId, creditCharge = s.cmdCreditCharge) + body))
+                    s.output.flush()
+
+                    val resp = readNetBiosFrame(s.input) ?: return@use "SMB2 Lese-Timeout während Stream."
+                    if (resp.size < 64) return@use "Ungültige SMB2 Read-Antwort."
+                    val rSt = readUInt32LE(resp, 8)
+                    if (rSt == 0xC0000011L) break
+                    if (rSt != 0L || resp.size < 80) return@use explainNtStatus(rSt, shareName)
+                    val dataOff = (resp[64 + 2].toInt() and 0xFF)
+                    val dataLen = readUInt32LE(resp, 64 + 4).toInt()
+                    if (dataLen <= 0 || dataOff < 64 || dataOff + dataLen > resp.size) break
+                    val slice = resp.copyOfRange(dataOff, dataOff + dataLen)
+                    if (!onChunk(slice, dataLen)) break
+                    offset += dataLen.toLong()
+                    if (dataLen < remaining) break
+                }
+                null
+            } finally {
+                smb2Close(s, treeId, fid)
+            }
         }
     }
 }

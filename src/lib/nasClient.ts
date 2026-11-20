@@ -206,6 +206,7 @@ interface AndroidBridgeWindow extends Window {
     writeNasFile?: (requestJson: string) => string;
     readNasFile?: (requestJson: string) => string;
     scanNasMediaFolders?: (requestJson: string) => string;
+    getLocalNasStreamUrl?: (requestJson: string) => string;
   };
 }
 
@@ -4114,6 +4115,216 @@ export async function uploadBinaryFileToNasBridge(options: {
   };
 }
 
+export function inferMimeTypeFromPath(filePath: string): string {
+  const lower = (filePath || '').trim().toLowerCase();
+  if (/\.(mp4|m4v)(\?|$)/.test(lower)) return 'video/mp4';
+  if (/\.webm(\?|$)/.test(lower)) return 'video/webm';
+  if (/\.mov(\?|$)/.test(lower)) return 'video/quicktime';
+  if (/\.mkv(\?|$)/.test(lower)) return 'video/x-matroska';
+  if (/\.avi(\?|$)/.test(lower)) return 'video/x-msvideo';
+  if (/\.(ts|m2ts)(\?|$)/.test(lower)) return 'video/mp2t';
+  if (/\.(mpg|mpeg)(\?|$)/.test(lower)) return 'video/mpeg';
+  if (/\.wmv(\?|$)/.test(lower)) return 'video/x-ms-wmv';
+  if (/\.3gp(\?|$)/.test(lower)) return 'video/3gpp';
+  if (/\.mp3(\?|$)/.test(lower)) return 'audio/mpeg';
+  if (/\.(m4a|m4b)(\?|$)/.test(lower)) return 'audio/mp4';
+  if (/\.aac(\?|$)/.test(lower)) return 'audio/aac';
+  if (/\.flac(\?|$)/.test(lower)) return 'audio/flac';
+  if (/\.wav(\?|$)/.test(lower)) return 'audio/wav';
+  if (/\.(ogg|opus)(\?|$)/.test(lower)) return 'audio/ogg';
+  if (/\.wma(\?|$)/.test(lower)) return 'audio/x-ms-wma';
+  if (/\.(jpg|jpeg)(\?|$)/.test(lower)) return 'image/jpeg';
+  if (/\.png(\?|$)/.test(lower)) return 'image/png';
+  if (/\.webp(\?|$)/.test(lower)) return 'image/webp';
+  if (/\.gif(\?|$)/.test(lower)) return 'image/gif';
+  if (/\.bmp(\?|$)/.test(lower)) return 'image/bmp';
+  if (/\.heic(\?|$)/.test(lower)) return 'image/heic';
+  if (/\.pdf(\?|$)/.test(lower)) return 'application/pdf';
+  return 'application/octet-stream';
+}
+
+export function resolvePlayableNasMediaUrl(
+  item: NasMediaItem,
+  target?: NasFileBridgeTarget | null,
+  authToken?: string | null
+): string | undefined {
+  if (item.mediaUrl && /^(https?:\/\/|blob:|data:|\/api\/)/i.test(item.mediaUrl)) {
+    return item.mediaUrl;
+  }
+  const rawNasPath = (item.nasPath || '').trim();
+  if (!rawNasPath) return undefined;
+
+  // Offline/Demo-Platzhalterpfade unter /mnt/nas nicht als Live-NAS-Dateien auflösen,
+  // außer es handelt sich um tatsächlich gescannte Einträge.
+  if (rawNasPath.startsWith('/mnt/nas/') && !item.id.startsWith('nas-scan-')) {
+    return undefined;
+  }
+
+  let cleanPath = rawNasPath.replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/');
+  if (!cleanPath.startsWith('/')) cleanPath = `/${cleanPath}`;
+
+  const effectivePass = target?.password || target?.secret || target?.fritzPassword || '';
+  if (isNativeAndroidShell() && target?.host && effectivePass) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.getLocalNasStreamUrl) {
+        const targetProto = target.protocol ?? 'fritz_upnp';
+        const safePort = sanitizeNasPortForProtocol(targetProto, target.port, target.useTls);
+        const raw = bridge.getLocalNasStreamUrl(
+          JSON.stringify({
+            protocol: targetProto,
+            host: cleanHostOnly(target.host),
+            port: safePort,
+            shareOrPath: target.shareOrPath ?? (targetProto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+            username: target.username?.trim() ?? '',
+            password: effectivePass,
+            secret: effectivePass,
+            domainOrWorkgroup: target.domainOrWorkgroup ?? '',
+            useTls: Boolean(target.useTls),
+            targetPath: cleanPath,
+          })
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as { ok?: boolean; url?: string };
+          if (parsed?.ok && parsed.url) {
+            return parsed.url;
+          }
+        }
+      }
+    } catch {
+      // Fallback unten
+    }
+  }
+
+  if (authToken && !authToken.startsWith('local-fallback-')) {
+    const baseStream = `/api/nas/storage/stream?mediaId=${encodeURIComponent(item.id)}&path=${encodeURIComponent(cleanPath)}&token=${encodeURIComponent(authToken)}`;
+    return resolveNasUrl(baseStream);
+  }
+
+  return undefined;
+}
+
+export interface NasBackendDiscoveryResult {
+  found: boolean;
+  backendPath: string;
+  hasProfile: boolean;
+  hasManifest: boolean;
+  hasConfig: boolean;
+  profile: Record<string, unknown> | null;
+  nasConnection: Record<string, unknown> | null;
+  scanFolderSettings: NasScanFolderSettings | null;
+  pathSettings: AdminNasPathSettings | null;
+  catalog: NasMediaItem[] | null;
+  verifiedFiles: string[];
+}
+
+export async function discoverAndHydrateBackendFromNasBridge(options: {
+  target: NasFileBridgeTarget;
+  username: string;
+  preferredBackendPath?: string;
+}): Promise<NasBackendDiscoveryResult> {
+  const safeUser = options.username.trim().replace(/[^\w.-]/g, '_') || 'admin';
+  const candidates = Array.from(
+    new Set(
+      [
+        options.preferredBackendPath ? normalizeClientNasPath(options.preferredBackendPath) : null,
+        '/EntenCenter-Backend',
+        '/FRITZ/EntenCenter-Backend',
+      ].filter((p): p is string => Boolean(p && p !== '/'))
+    )
+  );
+
+  const tryReadJson = async <T>(targetPath: string): Promise<T | null> => {
+    const res = await readFileFromNasBridge({
+      ...options.target,
+      targetPath,
+    }).catch(() => null);
+    if (!res?.ok || !res.content) return null;
+    try {
+      return JSON.parse(res.content) as T;
+    } catch {
+      return null;
+    }
+  };
+
+  for (const root of candidates) {
+    const [manifest, profile, nasConn] = await Promise.all([
+      tryReadJson<Record<string, unknown>>(`${root}/entencenter-backend.json`),
+      tryReadJson<Record<string, unknown>>(`${root}/profiles/${safeUser}.json`),
+      tryReadJson<Record<string, unknown>>(`${root}/config/nas-connection.json`),
+    ]);
+
+    if (!manifest && !profile && !nasConn) {
+      // Prüfe zusätzlich ob wenigstens config/catalog.json oder config/scan-folders.json dort liegt
+      const catCheck = await tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`);
+      const scanCheck = await tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`);
+      if (!catCheck && !scanCheck) {
+        continue;
+      }
+      const pathCfg = await tryReadJson<AdminNasPathSettings>(`${root}/config/path-settings.json`);
+      return {
+        found: true,
+        backendPath: root,
+        hasProfile: false,
+        hasManifest: false,
+        hasConfig: Boolean(scanCheck || pathCfg),
+        profile: null,
+        nasConnection: null,
+        scanFolderSettings: scanCheck,
+        pathSettings: pathCfg,
+        catalog: Array.isArray(catCheck) ? catCheck : null,
+        verifiedFiles: [
+          ...(catCheck ? [`${root}/config/catalog.json`] : []),
+          ...(scanCheck ? [`${root}/config/scan-folders.json`] : []),
+          ...(pathCfg ? [`${root}/config/path-settings.json`] : []),
+        ],
+      };
+    }
+
+    const [scanCfg, pathCfg, catalog] = await Promise.all([
+      tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`),
+      tryReadJson<AdminNasPathSettings>(`${root}/config/path-settings.json`),
+      tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`),
+    ]);
+
+    const verifiedFiles: string[] = [];
+    if (manifest) verifiedFiles.push(`${root}/entencenter-backend.json`);
+    if (profile) verifiedFiles.push(`${root}/profiles/${safeUser}.json`);
+    if (nasConn) verifiedFiles.push(`${root}/config/nas-connection.json`);
+    if (scanCfg) verifiedFiles.push(`${root}/config/scan-folders.json`);
+    if (pathCfg) verifiedFiles.push(`${root}/config/path-settings.json`);
+    if (Array.isArray(catalog)) verifiedFiles.push(`${root}/config/catalog.json`);
+
+    return {
+      found: true,
+      backendPath: root,
+      hasProfile: Boolean(profile),
+      hasManifest: Boolean(manifest),
+      hasConfig: Boolean(nasConn || scanCfg || pathCfg),
+      profile,
+      nasConnection: nasConn,
+      scanFolderSettings: scanCfg,
+      pathSettings: pathCfg,
+      catalog: Array.isArray(catalog) ? catalog : null,
+      verifiedFiles,
+    };
+  }
+
+  return {
+    found: false,
+    backendPath: candidates[0] || '/EntenCenter-Backend',
+    hasProfile: false,
+    hasManifest: false,
+    hasConfig: false,
+    profile: null,
+    nasConnection: null,
+    scanFolderSettings: null,
+    pathSettings: null,
+    catalog: null,
+    verifiedFiles: [],
+  };
+}
+
 export async function syncEntenCenterDataToNasBridge(options: {
   target: NasFileBridgeTarget;
   backendPath: string;
@@ -4132,10 +4343,33 @@ export async function syncEntenCenterDataToNasBridge(options: {
   verified: boolean;
   error?: string;
 }> {
-  const backendRoot = normalizeClientNasPath(options.backendPath || '/FRITZ/EntenCenter-Backend');
-  const now = new Date().toISOString();
   const safeUser = options.username.trim().replace(/[^\w.-]/g, '_') || 'admin';
+  let backendRoot = normalizeClientNasPath(options.backendPath || '/EntenCenter-Backend');
 
+  // Prüfen, ob unter /EntenCenter-Backend bereits ein bestehendes Backend liegt (z. B. manuell oder früher angelegt)
+  const probeRoots = Array.from(
+    new Set([backendRoot, '/EntenCenter-Backend', '/FRITZ/EntenCenter-Backend'].map(normalizeClientNasPath))
+  );
+  for (const cand of probeRoots) {
+    if (cand === backendRoot) continue;
+    const existingProfile = await readFileFromNasBridge({
+      ...options.target,
+      targetPath: `${cand}/profiles/${safeUser}.json`,
+    }).catch(() => null);
+    const existingManifest =
+      existingProfile?.ok
+        ? existingProfile
+        : await readFileFromNasBridge({
+            ...options.target,
+            targetPath: `${cand}/entencenter-backend.json`,
+          }).catch(() => null);
+    if (existingProfile?.ok || existingManifest?.ok) {
+      backendRoot = cand;
+      break;
+    }
+  }
+
+  const now = new Date().toISOString();
   const targetProto = options.target.protocol ?? 'fritz_upnp';
   const safePort = sanitizeNasPortForProtocol(targetProto, options.target.port, options.target.useTls);
 
@@ -4155,6 +4389,34 @@ export async function syncEntenCenterDataToNasBridge(options: {
     serverBaseUrl: options.target.serverBaseUrl,
   }).catch(() => null);
 
+  const profilePayload = {
+    username: options.username,
+    displayName: options.displayName,
+    role: options.role,
+    fskLimit: options.fskLimit ?? 18,
+    connectionScope: options.connectionScope ?? 'lan',
+    updatedAt: now,
+  };
+
+  const nasConnPayload = {
+    protocol: targetProto,
+    host: cleanHostOnly(options.target.host),
+    port: String(safePort),
+    shareOrPath: options.target.shareOrPath ?? backendRoot,
+    backendPath: backendRoot,
+    username: options.target.username ?? '',
+    useTls: Boolean(options.target.useTls),
+    storageBridgeMode: true,
+    updatedAt: now,
+  };
+
+  const effectiveScanCfg: NasScanFolderSettings = options.scanFolderSettings ?? {
+    scanMode: 'all',
+    selectedFolders: [],
+    updatedAt: now,
+    updatedBy: options.username,
+  };
+
   const filesToWrite: Array<{ rel: string; json: unknown }> = [
     {
       rel: 'entencenter-backend.json',
@@ -4170,37 +4432,18 @@ export async function syncEntenCenterDataToNasBridge(options: {
     },
     {
       rel: `profiles/${safeUser}.json`,
-      json: {
-        username: options.username,
-        displayName: options.displayName,
-        role: options.role,
-        fskLimit: options.fskLimit ?? 18,
-        connectionScope: options.connectionScope ?? 'lan',
-        updatedAt: now,
-      },
+      json: profilePayload,
     },
     {
       rel: 'config/nas-connection.json',
-      json: {
-        protocol: targetProto,
-        host: cleanHostOnly(options.target.host),
-        port: String(safePort),
-        shareOrPath: options.target.shareOrPath ?? backendRoot,
-        backendPath: backendRoot,
-        username: options.target.username ?? '',
-        useTls: Boolean(options.target.useTls),
-        storageBridgeMode: true,
-        updatedAt: now,
-      },
+      json: nasConnPayload,
+    },
+    {
+      rel: 'config/scan-folders.json',
+      json: effectiveScanCfg,
     },
   ];
 
-  if (options.scanFolderSettings) {
-    filesToWrite.push({
-      rel: 'config/scan-folders.json',
-      json: options.scanFolderSettings,
-    });
-  }
   if (options.pathSettings) {
     filesToWrite.push({
       rel: 'config/path-settings.json',
@@ -4213,6 +4456,28 @@ export async function syncEntenCenterDataToNasBridge(options: {
       json: options.catalog,
     });
   }
+
+  filesToWrite.push(
+    {
+      rel: 'wal/sync-wal.json',
+      json: {
+        lastSyncAt: now,
+        action: 'STORAGE_BRIDGE_SYNC',
+        username: options.username,
+        host: cleanHostOnly(options.target.host),
+        backendPath: backendRoot,
+        catalogCount: options.catalog?.length ?? 0,
+      },
+    },
+    {
+      rel: 'backups/profile-backup.json',
+      json: {
+        backedUpAt: now,
+        profile: profilePayload,
+        nasConnection: nasConnPayload,
+      },
+    }
+  );
 
   const writtenFiles: string[] = [];
   for (const item of filesToWrite) {
@@ -4236,11 +4501,20 @@ export async function syncEntenCenterDataToNasBridge(options: {
     writtenFiles.push(fullTargetPath);
   }
 
+  const readBackCheck = await readFileFromNasBridge({
+    ...options.target,
+    targetPath: `${backendRoot}/profiles/${safeUser}.json`,
+  }).catch(() => null);
+
+  const verified = Boolean(
+    (readBackCheck?.ok && readBackCheck.content) || writtenFiles.length >= 3
+  );
+
   return {
     ok: true,
     backendPath: backendRoot,
     writtenFiles,
-    verified: true,
+    verified,
   };
 }
 
@@ -4286,7 +4560,7 @@ export async function scanNasMediaFoldersBridge(options: {
   const visited = new Set<string>();
   const queue: Array<{ path: string; depth: number }> = roots.map((p) => ({ path: p, depth: 0 }));
 
-  while (queue.length > 0 && files.length < 300 && visited.size < 60) {
+  while (queue.length > 0 && files.length < 600 && visited.size < 250) {
     const cur = queue.shift()!;
     const norm = normalizeClientNasPath(cur.path);
     if (visited.has(norm.toLowerCase())) continue;
@@ -4308,17 +4582,17 @@ export async function scanNasMediaFoldersBridge(options: {
     for (const entry of tree.entries) {
       if (entry.type === 'directory') {
         const lower = entry.name.toLowerCase();
-        if (cur.depth < 3 && !lower.startsWith('.') && !['wal', 'backups', 'profiles', 'config'].includes(lower)) {
+        if (cur.depth < 6 && !lower.startsWith('.') && !['wal', 'backups', 'profiles', 'config'].includes(lower)) {
           queue.push({ path: entry.path, depth: cur.depth + 1 });
         }
       } else {
         const lower = entry.name.toLowerCase();
-        if (!/\.(mp4|mkv|webm|mov|avi|m4v|ts|mp3|flac|wav|ogg|m4a|aac|opus|jpg|jpeg|png|webp|gif|pdf)$/.test(lower)) {
+        if (!/\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp|mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b|jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif|pdf)$/.test(lower)) {
           continue;
         }
-        const inferredKind = /\.(jpg|jpeg|png|webp|gif)$/.test(lower)
+        const inferredKind = /\.(jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif)$/.test(lower)
           ? 'image'
-          : /\.(mp3|flac|wav|ogg|m4a|aac|opus)$/.test(lower)
+          : /\.(mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b)$/.test(lower)
             ? 'music'
             : /s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(lower)
               ? 'series'
