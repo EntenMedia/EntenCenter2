@@ -5,7 +5,7 @@ import tls from 'node:tls';
 export interface LocalTlsRequestOptions {
   method?: 'GET' | 'POST' | 'HEAD' | 'OPTIONS' | 'PUT' | 'PROPFIND' | 'MKCOL' | 'DELETE';
   headers?: Record<string, string>;
-  body?: string;
+  body?: string | Buffer;
   timeoutMs?: number;
   allowLocalSelfSignedTls?: boolean;
   customCaPem?: string | null;
@@ -87,8 +87,11 @@ export async function requestWithLocalTlsPolicy(
         'User-Agent': 'EntenCenter-NAS/1.0',
         ...(options.headers ?? {}),
       };
-      const bodyBuf =
-        typeof options.body === 'string' && options.body.length > 0
+      const bodyBuf = Buffer.isBuffer(options.body)
+        ? options.body.length > 0
+          ? options.body
+          : null
+        : typeof options.body === 'string' && options.body.length > 0
           ? Buffer.from(options.body, 'utf8')
           : null;
       if (bodyBuf && !reqHeaders['Content-Length'] && !reqHeaders['content-length']) {

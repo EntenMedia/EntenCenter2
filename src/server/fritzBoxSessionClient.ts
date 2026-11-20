@@ -1187,7 +1187,7 @@ export class FritzBoxSessionClient {
   public async uploadFritzNasTextFile(
     remoteDirPath: string,
     fileName: string,
-    content: string
+    content: string | Buffer
   ): Promise<{ ok: boolean; filePath: string; error?: string }> {
     const cleanDir = (remoteDirPath.trim() || '/').replace(/\/+$/, '') || '/';
     const cleanFile = fileName.trim().replace(/[\\/]+/g, '');
@@ -1197,47 +1197,87 @@ export class FritzBoxSessionClient {
       return { ok: false, filePath, error: auth.error || 'Keine gültige FRITZ!Box SID vorhanden.' };
     }
 
-    const boundary = `----EntenCenterBoundary${crypto.randomBytes(8).toString('hex')}`;
-    const multipartBody = [
-      `--${boundary}`,
-      'Content-Disposition: form-data; name="sid"',
-      '',
-      auth.sid,
-      `--${boundary}`,
-      'Content-Disposition: form-data; name="dir"',
-      '',
-      cleanDir,
-      `--${boundary}`,
-      `Content-Disposition: form-data; name="UploadFile"; filename="${cleanFile}"`,
-      'Content-Type: text/plain; charset=utf-8',
-      '',
-      content,
-      `--${boundary}--`,
-      '',
-    ].join('\r\n');
+    const fileBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+    const contentType = cleanFile.toLowerCase().endsWith('.json')
+      ? 'application/json; charset=utf-8'
+      : 'application/octet-stream';
 
-    try {
-      const res = await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/nas/cgi-bin/luacgi_notimeout`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+    const attempts: Array<{ url: string; fields: Record<string, string> }> = [
+      {
+        url: `${this.effectiveWebBaseUrl}/nas/api/data.lua`,
+        fields: {
+          xhr: '1',
+          lang: 'de',
+          sid: auth.sid,
+          c: 'files',
+          a: 'upload',
+          dir: cleanDir,
+          path: cleanDir,
         },
-        body: multipartBody,
-        timeoutMs: 6000,
-        allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
-        customCaPem: this.customCaPem,
-      });
-      if (res.ok) {
-        return { ok: true, filePath };
+      },
+      {
+        url: `${this.effectiveWebBaseUrl}/nas/cgi-bin/luacgi_notimeout`,
+        fields: {
+          sid: auth.sid,
+          dir: cleanDir,
+          path: cleanDir,
+        },
+      },
+    ];
+
+    let lastError = 'Upload fehlgeschlagen';
+    for (const attempt of attempts) {
+      const boundary = `----EntenCenterBoundary${crypto.randomBytes(8).toString('hex')}`;
+      const headerParts: string[] = [];
+      for (const [k, v] of Object.entries(attempt.fields)) {
+        headerParts.push(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`);
       }
-      return { ok: false, filePath, error: `HTTP ${res.status}` };
-    } catch (err) {
-      return {
-        ok: false,
-        filePath,
-        error: err instanceof Error ? err.message : 'Upload fehlgeschlagen',
-      };
+      headerParts.push(
+        `--${boundary}\r\nContent-Disposition: form-data; name="UploadFile"; filename="${cleanFile}"\r\nContent-Type: ${contentType}\r\n\r\n`
+      );
+      const multipartBuf = Buffer.concat([
+        Buffer.from(headerParts.join(''), 'utf8'),
+        fileBuf,
+        Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
+      ]);
+
+      try {
+        const res = await requestWithLocalTlsPolicy(attempt.url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          },
+          body: multipartBuf,
+          timeoutMs: 8000,
+          allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+          customCaPem: this.customCaPem,
+        });
+        const trimmed = (res.body || '').trim();
+        if (res.ok) {
+          if (trimmed.startsWith('{')) {
+            const parsed = JSON.parse(trimmed) as { error?: unknown; status?: string };
+            const hasErr =
+              (parsed.error && parsed.error !== 0 && parsed.error !== '0' && parsed.error !== false) ||
+              parsed.status === 'error' ||
+              parsed.status === 'denied';
+            if (!hasErr) {
+              return { ok: true, filePath };
+            }
+            lastError = `FRITZ!NAS lehnte Upload „${cleanFile}“ ab (${String(parsed.error || parsed.status)}).`;
+          } else if (!/login|denied/i.test(trimmed)) {
+            return { ok: true, filePath };
+          } else {
+            lastError = 'FRITZ!NAS Schreibrechte fehlen oder Session abgelaufen.';
+          }
+        } else {
+          lastError = `HTTP ${res.status}`;
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'Upload fehlgeschlagen';
+      }
     }
+
+    return { ok: false, filePath, error: lastError };
   }
 
   public async logout(): Promise<boolean> {

@@ -744,6 +744,7 @@ export interface NasRegistrationConnectionPayload {
   backendPath?: string;
   backendProvisioned?: boolean;
   storageBridgeMode?: boolean;
+  fritzUsername?: string;
   fritzPassword?: string;
   fritzSidVerifiedAt?: string | null;
 }
@@ -1517,3 +1518,50 @@ export interface UniversalNasCredentialEntry {
   updatedAt: string;
 }
 
+export type NasScanFolderMode = 'all' | 'selected';
+
+export interface NasScanFolderSettings {
+  scanMode: NasScanFolderMode;
+  selectedFolders: string[];
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface NasStorageWriteFileResult {
+  ok: boolean;
+  transport?: string;
+  shareName?: string;
+  filePath?: string;
+  bytesWritten?: number;
+  verified?: boolean;
+  requiresAuth?: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface NasStorageReadFileResult {
+  ok: boolean;
+  shareName?: string;
+  filePath?: string;
+  bytesRead?: number;
+  content?: string;
+  error?: string;
+}
+
+export interface NasScannedMediaFile {
+  name: string;
+  path: string;
+  dirPath: string;
+  sizeBytes: number;
+  inferredKind: MediaKind;
+}
+
+export interface NasMediaFolderScanResult {
+  ok: boolean;
+  host?: string;
+  shareName?: string;
+  scanMode?: NasScanFolderMode;
+  scannedFolders: string[];
+  files: NasScannedMediaFile[];
+  error?: string;
+}

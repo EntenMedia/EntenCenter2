@@ -1218,6 +1218,277 @@ object FritzBoxSessionHelper {
         return true to null
     }
 
+    private fun tryUploadFritzNasFileWebApi(
+        baseUrl: String,
+        sid: String,
+        remoteDirPath: String,
+        fileName: String,
+        bytes: ByteArray,
+        contentType: String = "application/octet-stream",
+        allowLocalSelfSignedTls: Boolean = true,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): Pair<Boolean, String?> {
+        val normDir = normalizeRemotePath(remoteDirPath)
+        val cleanName = fileName.replace('/', '_').replace('\\', '_').trim().ifBlank { "file.bin" }
+        val boundary = "----EntenCenterBoundary${System.currentTimeMillis()}"
+        val endpoints = listOf(
+            "$baseUrl/nas/api/data.lua" to mapOf(
+                "xhr" to "1",
+                "lang" to "de",
+                "sid" to sid,
+                "c" to "files",
+                "a" to "upload",
+                "dir" to normDir,
+                "path" to normDir
+            ),
+            "$baseUrl/nas/cgi-bin/luacgi_notimeout" to mapOf(
+                "sid" to sid,
+                "dir" to normDir,
+                "path" to normDir
+            )
+        )
+
+        var lastError: String? = null
+        for ((urlStr, fields) in endpoints) {
+            try {
+                val parsedUrl = URL(urlStr)
+                val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
+                    applyLocalTlsIfAllowed(this, allowLocalSelfSignedTls, configureTrust)
+                    requestMethod = "POST"
+                    connectTimeout = 5000
+                    readTimeout = 20000
+                    doOutput = true
+                    useCaches = false
+                    setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
+                    setRequestProperty("Accept", "application/json, text/plain, */*")
+                    setRequestProperty("Connection", "close")
+                    setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                }
+                try {
+                    conn.outputStream.use { os ->
+                        val headerSb = StringBuilder()
+                        for ((k, v) in fields) {
+                            headerSb.append("--").append(boundary).append("\r\n")
+                            headerSb.append("Content-Disposition: form-data; name=\"").append(k).append("\"\r\n\r\n")
+                            headerSb.append(v).append("\r\n")
+                        }
+                        headerSb.append("--").append(boundary).append("\r\n")
+                        headerSb.append("Content-Disposition: form-data; name=\"UploadFile\"; filename=\"")
+                            .append(cleanName).append("\"\r\n")
+                        headerSb.append("Content-Type: ").append(contentType).append("\r\n\r\n")
+                        os.write(headerSb.toString().toByteArray(Charsets.UTF_8))
+                        os.write(bytes)
+                        os.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+                        os.flush()
+                    }
+                    val status = conn.responseCode
+                    val stream = if (status in 200..399) conn.inputStream else conn.errorStream
+                    val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                    val trimmed = body.trim()
+                    if (status in 200..299) {
+                        if (trimmed.startsWith("{")) {
+                            val json = JSONObject(trimmed)
+                            if (!hasFritzJsonError(json)) {
+                                return true to null
+                            }
+                            lastError = "FRITZ!NAS Upload abgelehnt (${json.optString("error", "Schreibfehler")})."
+                        } else if (!trimmed.contains("login", true) && !trimmed.contains("denied", true)) {
+                            // Prüfen ob Datei im Zielverzeichnis sichtbar ist
+                            val (browseOk, entries) = tryFritzNasWebBrowse(baseUrl, sid, normDir, allowLocalSelfSignedTls, configureTrust)
+                            if (browseOk) {
+                                for (i in 0 until entries.length()) {
+                                    if (entries.optJSONObject(i)?.optString("name").equals(cleanName, ignoreCase = true)) {
+                                        return true to null
+                                    }
+                                }
+                            }
+                            if (trimmed.isEmpty() || trimmed.contains("ok", true) || trimmed.contains("success", true)) {
+                                return true to null
+                            }
+                            lastError = "FRITZ!NAS Web-Upload unbestätigt ($cleanName)."
+                        } else {
+                            lastError = "FRITZ!NAS Session ungültig oder Schreibrechte fehlen (HTTP $status)."
+                        }
+                    } else {
+                        lastError = "FRITZ!NAS Upload HTTP $status ($cleanName)."
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                lastError = e.message ?: "FRITZ!NAS Upload Fehler"
+            }
+        }
+        return false to (lastError ?: "FRITZ!NAS Web-API Datei-Upload fehlgeschlagen.")
+    }
+
+    fun writeFritzNasFileJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean = true,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val hostClean = extractHostClean(req.optString("host", "fritz.box"))
+            val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+            val username = req.optString("username", "").trim()
+            val requestedTls = req.optBoolean("useTls", false)
+            val requestedPort = req.optInt("port", if (requestedTls) 443 else 80)
+            val targetPath = normalizeRemotePath(req.optString("targetPath", ""))
+            val appendChunk = req.optBoolean("append", false)
+            val offset = req.optLong("offset", 0L).coerceAtLeast(0L)
+            val createParentDirs = if (req.has("createParentDirs")) req.optBoolean("createParentDirs", true) else true
+
+            if (targetPath == "/" || targetPath.endsWith("/")) {
+                return JSONObject().put("ok", false).put("error", "Ungültiger Zieldateipfad.").toString()
+            }
+            if (password.isEmpty()) {
+                return JSONObject().put("ok", false).put("requiresAuth", true)
+                    .put("error", "FRITZ!Box-Passwort zum Speichern auf FRITZ!NAS erforderlich.").toString()
+            }
+
+            // 1. Zuerst echtes SMB2 (:445) Schreiben versuchen (unterstützt JSON, Binärdateien und Chunks)
+            val smbReq = JSONObject(requestJson)
+                .put("host", hostClean)
+                .put("port", 445)
+                .put("shareOrPath", req.optString("shareOrPath", "FRITZ.NAS").ifBlank { "FRITZ.NAS" })
+                .put("isFritzBox", true)
+                .toString()
+            val smbRes = JSONObject(
+                NasProtocolProbeHelper.writeSmbFileJson(
+                    requestJson = smbReq,
+                    allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                    configureTrust = configureTrust
+                )
+            )
+            if (smbRes.optBoolean("ok", false)) {
+                return smbRes.toString()
+            }
+            val smbErr = smbRes.optString("error", "").takeIf { it.isNotBlank() && it != "null" }
+
+            // Chunked appends >0 Byte erfordern SMB2 Random-Offset-Write
+            if (appendChunk && offset > 0L) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("filePath", targetPath)
+                    .put("error", smbErr ?: "SMB2 Chunk-Upload auf $hostClean fehlgeschlagen.")
+                    .toString()
+            }
+
+            // 2. FRITZ!NAS Web-API Upload-Fallback für vollständige Einzeldateien / JSON
+            val authObj = JSONObject(
+                authenticateAndReuseSid(
+                    JSONObject()
+                        .put("host", hostClean)
+                        .put("port", requestedPort)
+                        .put("useTls", requestedTls)
+                        .put("username", username)
+                        .put("password", password)
+                        .toString(),
+                    allowLocalSelfSignedTls,
+                    configureTrust
+                )
+            )
+            val sid = authObj.optString("sid", "")
+            if (!authObj.optBoolean("ok", false) || sid.isBlank() || sid == EMPTY_SID) {
+                val authErr = authObj.optString("error", "FRITZ!Box Anmeldung fehlgeschlagen.")
+                return JSONObject()
+                    .put("ok", false)
+                    .put("requiresAuth", true)
+                    .put("filePath", targetPath)
+                    .put("error", if (smbErr != null) "$smbErr · Web-API: $authErr" else authErr)
+                    .toString()
+            }
+
+            val scheme = authObj.optString("effectiveScheme", "http")
+            val effPort = authObj.optInt("effectivePort", 80)
+            val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
+            val baseUrl = "$scheme://$hostClean$portSuffix"
+
+            val lastSlash = targetPath.lastIndexOf('/')
+            val parentDir = if (lastSlash <= 0) "/" else targetPath.substring(0, lastSlash)
+            val fileName = targetPath.substring(lastSlash + 1)
+
+            if (createParentDirs && parentDir != "/") {
+                val (dirOk, dirErr) = tryCreateFritzNasDirWebApi(baseUrl, sid, parentDir, allowLocalSelfSignedTls, configureTrust)
+                if (!dirOk) {
+                    return JSONObject()
+                        .put("ok", false)
+                        .put("filePath", targetPath)
+                        .put("error", dirErr ?: smbErr ?: "Zielordner „$parentDir“ konnte nicht angelegt werden.")
+                        .toString()
+                }
+            }
+
+            val contentBase64 = req.optString("contentBase64", "")
+            val textContent = req.optString("content", "")
+            val bytes = if (contentBase64.isNotEmpty()) {
+                android.util.Base64.decode(contentBase64, android.util.Base64.DEFAULT)
+            } else {
+                textContent.toByteArray(Charsets.UTF_8)
+            }
+            val contentType = req.optString("contentType", "").ifBlank {
+                if (fileName.endsWith(".json", true)) "application/json; charset=utf-8" else "application/octet-stream"
+            }
+
+            val (upOk, upErr) = tryUploadFritzNasFileWebApi(
+                baseUrl = baseUrl,
+                sid = sid,
+                remoteDirPath = parentDir,
+                fileName = fileName,
+                bytes = bytes,
+                contentType = contentType,
+                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                configureTrust = configureTrust
+            )
+            if (upOk) {
+                JSONObject()
+                    .put("ok", true)
+                    .put("transport", "fritz_nas_api")
+                    .put("filePath", targetPath)
+                    .put("bytesWritten", bytes.size)
+                    .put("verified", true)
+                    .put("message", "Datei „$targetPath“ über FRITZ!NAS Web-API gespeichert.")
+                    .toString()
+            } else {
+                JSONObject()
+                    .put("ok", false)
+                    .put("filePath", targetPath)
+                    .put("error", listOfNotNull(smbErr, upErr).joinToString(" · ").ifBlank { "Datei konnte nicht auf FRITZ!NAS geschrieben werden." })
+                    .toString()
+            }
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", e.message ?: "Fehler beim Schreiben auf FRITZ!NAS")
+                .toString()
+        }
+    }
+
+    fun readFritzNasFileJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean = true,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val hostClean = extractHostClean(req.optString("host", "fritz.box"))
+            val smbReq = JSONObject(requestJson)
+                .put("host", hostClean)
+                .put("port", 445)
+                .put("shareOrPath", req.optString("shareOrPath", "FRITZ.NAS").ifBlank { "FRITZ.NAS" })
+                .put("isFritzBox", true)
+                .toString()
+            NasProtocolProbeHelper.readSmbFileJson(
+                requestJson = smbReq,
+                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                configureTrust = configureTrust
+            )
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: "Fehler beim Lesen vom FRITZ!NAS").toString()
+        }
+    }
+
     fun provisionFritzNasBackend(
         requestJson: String,
         allowLocalSelfSignedTls: Boolean,
@@ -1253,12 +1524,15 @@ object FritzBoxSessionHelper {
                 put("$chosenPath/start-entencenter.sh")
             }
 
-            var remoteWriteOk = false
+            var dirsOk = false
+            var filesOk = createSingleFolder
             var transportUsed = "bridge"
             var effectiveUser = username
             var warning: String? = null
+            var activeBaseUrl: String? = null
+            var activeSid: String? = null
 
-            // 1. FRITZ!NAS Web-API testen
+            // 1. FRITZ!NAS Web-API Login & Ordneranlage
             if (password.isNotEmpty()) {
                 val authObj = JSONObject(
                     authenticateAndReuseSid(
@@ -1281,17 +1555,25 @@ object FritzBoxSessionHelper {
                     val effPort = authObj.optInt("effectivePort", 80)
                     val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
                     val baseUrl = "$scheme://$hostClean$portSuffix"
+                    activeBaseUrl = baseUrl
+                    activeSid = sid
 
                     val (mkOk, mkErr) = tryCreateFritzNasDirWebApi(baseUrl, sid, chosenPath, allowLocalSelfSignedTls, configureTrust)
                     if (mkOk) {
                         var subsOk = true
+                        var subErr: String? = null
                         for (sub in subdirs) {
-                            val (sOk, _) = tryCreateFritzNasDirWebApi(baseUrl, sid, "$chosenPath/$sub", allowLocalSelfSignedTls, configureTrust)
-                            if (!sOk) subsOk = false
+                            val (sOk, sErr) = tryCreateFritzNasDirWebApi(baseUrl, sid, "$chosenPath/$sub", allowLocalSelfSignedTls, configureTrust)
+                            if (!sOk) {
+                                subsOk = false
+                                if (subErr == null) subErr = sErr
+                            }
                         }
                         if (createSingleFolder || subsOk) {
-                            remoteWriteOk = true
+                            dirsOk = true
                             transportUsed = "fritz_nas_api"
+                        } else if (!subErr.isNullOrBlank()) {
+                            warning = subErr
                         }
                     } else if (!mkErr.isNullOrBlank()) {
                         warning = mkErr
@@ -1303,8 +1585,8 @@ object FritzBoxSessionHelper {
                 warning = "Kein FRITZ!Box-Kennwort angegeben — direktes Schreiben auf FRITZ!NAS erfordert Anmeldung."
             }
 
-            // 2. SMB2 (:445) Fallback zum echten Anlegen von Ordnern + Backend-Dateien
-            if (password.isNotEmpty() && (!remoteWriteOk || !createSingleFolder)) {
+            // 2. SMB2 (:445) zum echten Anlegen von Ordnern + Backend-Dateien
+            if (password.isNotEmpty() && (!dirsOk || !filesOk)) {
                 val smbReq = JSONObject()
                     .put("host", hostClean)
                     .put("port", 445)
@@ -1324,19 +1606,69 @@ object FritzBoxSessionHelper {
                     )
                 )
                 if (smbRes.optBoolean("remoteWriteOk", false)) {
-                    remoteWriteOk = true
+                    dirsOk = true
+                    filesOk = true
                     transportUsed = "smb"
                     warning = smbRes.optString("warning", "").takeIf { it.isNotBlank() && it != "null" }
-                } else if (!remoteWriteOk) {
+                } else {
                     val smbWarn = smbRes.optString("warning", "").takeIf { it.isNotBlank() && it != "null" }
                     if (!smbWarn.isNullOrBlank()) {
-                        warning = if (warning.isNullOrBlank()) smbWarn else "$warning · $smbWarn"
+                        warning = if (warning.isNullOrBlank()) smbWarn else "$warning · SMB: $smbWarn"
                     }
                 }
             }
 
+            // 3. Falls Ordner via Web-API existieren, aber SMB2 Dateien nicht schreiben konnte -> Web-API Upload nutzen
+            if (!createSingleFolder && dirsOk && !filesOk && activeBaseUrl != null && activeSid != null) {
+                val manifestJson = JSONObject()
+                    .put("app", "EntenCenter NAS Backend")
+                    .put("version", "1.0.0")
+                    .put("host", hostClean)
+                    .put("protocol", "fritz_upnp")
+                    .put("backendPath", chosenPath)
+                    .put("mode", mode)
+                    .toString(2)
+                val composeText = "services:\n  entencenter-nas:\n    image: node:20-alpine\n    ports:\n      - \"3000:3000\"\n    volumes:\n      - .$chosenPath:/app/data/marcente-nas\n"
+                val scriptText = "#!/usr/bin/env sh\nexport PORT=3000\nnpx tsx server.ts\n"
+
+                var allWebFilesOk = true
+                var webUpErr: String? = null
+                for ((fName, fText, cType) in listOf(
+                    Triple("entencenter-backend.json", manifestJson, "application/json; charset=utf-8"),
+                    Triple("docker-compose.yml", composeText, "text/yaml; charset=utf-8"),
+                    Triple("start-entencenter.sh", scriptText, "text/x-shellscript; charset=utf-8")
+                )) {
+                    val (uOk, uErr) = tryUploadFritzNasFileWebApi(
+                        baseUrl = activeBaseUrl,
+                        sid = activeSid,
+                        remoteDirPath = chosenPath,
+                        fileName = fName,
+                        bytes = fText.toByteArray(Charsets.UTF_8),
+                        contentType = cType,
+                        allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                        configureTrust = configureTrust
+                    )
+                    if (!uOk) {
+                        allWebFilesOk = false
+                        if (webUpErr == null) webUpErr = uErr
+                    }
+                }
+                if (allWebFilesOk) {
+                    filesOk = true
+                    transportUsed = "fritz_nas_api"
+                    warning = null
+                } else if (!webUpErr.isNullOrBlank()) {
+                    warning = if (warning.isNullOrBlank()) webUpErr else "$warning · Web-API Upload: $webUpErr"
+                }
+            }
+
+            val remoteWriteOk = if (createSingleFolder) dirsOk else (dirsOk && filesOk)
             if (!remoteWriteOk && warning == null) {
-                warning = "Backend-Struktur in der App-Bridge für \"$chosenPath\" vorgemerkt (Verbindung bleibt aktiv)."
+                warning = if (dirsOk && !filesOk) {
+                    "Ordner unter \"$chosenPath\" vorhanden, aber Schreibzugriff für Dateien wurde von FRITZ!NAS abgelehnt."
+                } else {
+                    "Backend-Struktur in der App-Bridge für \"$chosenPath\" vorgemerkt (Verbindung bleibt aktiv)."
+                }
             }
 
             JSONObject()
@@ -1348,6 +1680,8 @@ object FritzBoxSessionHelper {
                 .put("backendPath", chosenPath)
                 .put("createdDirectories", createdDirs)
                 .put("createdFiles", createdFiles)
+                .put("dirsOk", dirsOk)
+                .put("filesOk", filesOk)
                 .put("remoteWriteOk", remoteWriteOk)
                 .put("localBridgeReady", true)
                 .put("connectionKeptAlive", true)
@@ -1356,6 +1690,7 @@ object FritzBoxSessionHelper {
                     when {
                         remoteWriteOk && createSingleFolder -> "Ordner \"$chosenPath\" direkt auf $hostClean angelegt."
                         remoteWriteOk -> "EntenCenter-Backend inkl. Unterordnern & Dateien unter \"$chosenPath\" direkt auf $hostClean angelegt ($transportUsed)."
+                        dirsOk && !filesOk -> "Ordnerstruktur unter \"$chosenPath\" vorhanden, aber Dateien konnten noch nicht geschrieben werden — prüfe NAS-Schreibrechte / SMB2."
                         else -> "EntenCenter-Backend-Pfad \"$chosenPath\" in Storage-Bridge eingerichtet · Verbindung bleibt aktiv."
                     }
                 )

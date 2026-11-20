@@ -45,8 +45,11 @@ import {
   Wifi,
   ChevronDown,
   ChevronRight,
+  Check,
+  Folder,
+  ArrowUp,
 } from 'lucide-react';
-import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
+import { DEFAULT_ASSISTANT_AVATAR_URL, MARCENTE_ASSETS } from '../data/coverAssets';
 import {
   ADMIN_NOTIFICATION_TYPE_OPTIONS,
   ALL_NAS_PROTOCOLS,
@@ -59,7 +62,11 @@ import {
   FskLevel,
   MediaKind,
   NAS_PROTOCOL_CATALOG,
+  NasBrowseTreeResult,
+  NasMediaItem,
   NasProtocolId,
+  NasScanFolderMode,
+  NasScanFolderSettings,
   NasUser,
   UserDataStorageConfig,
   UserDataStorageMode,
@@ -80,7 +87,18 @@ import {
 import { FritzDiscoverySettings } from './FritzDiscoverySettings';
 import { AdminNetworkConfigSection } from './AdminNetworkConfigSection';
 import { AdminNasPathSettings } from './AdminNasPathSettings';
-import { isLocalFallbackToken } from '../lib/localBufferStore';
+import { isLocalFallbackToken, readLocalOnboardingBuffer } from '../lib/localBufferStore';
+import {
+  browseNasDirectoryTree,
+  readFileFromNasBridge,
+  readLocalBridgeCatalog,
+  readLocalBridgeScanSettings,
+  saveLocalBridgeCatalog,
+  saveLocalBridgeScanSettings,
+  uploadBinaryFileToNasBridge,
+  upsertLocalBridgeCatalogItems,
+  writeFileToNasBridge,
+} from '../lib/nasClient';
 
 interface AdminProfileEntry {
   id: string;
@@ -120,6 +138,7 @@ type CollapsibleAdminSectionKey =
   | 'paths'
   | 'auth'
   | 'storage'
+  | 'contentScanFolders'
   | 'contentUpload'
   | 'contentManual'
   | 'contentCatalog';
@@ -132,6 +151,7 @@ const DEFAULT_COLLAPSED_SECTIONS: Record<CollapsibleAdminSectionKey, boolean> = 
   paths: false,
   auth: false,
   storage: false,
+  contentScanFolders: false,
   contentUpload: false,
   contentManual: false,
   contentCatalog: false,
@@ -200,6 +220,56 @@ function inferKindFromBrowserFile(file: File): MediaKind {
     return 'video';
   }
   return 'other';
+}
+
+function getFallbackCoverForKind(kind: MediaKind): string {
+  switch (kind) {
+    case 'series':
+      return MARCENTE_ASSETS.posterCyberBerlin;
+    case 'image':
+      return MARCENTE_ASSETS.coverNasBilder;
+    case 'music':
+      return MARCENTE_ASSETS.coverNasMusik;
+    case 'video':
+      return MARCENTE_ASSETS.coverNasVideo;
+    case 'other':
+      return MARCENTE_ASSETS.coverNasSonstiges;
+    case 'movie':
+    default:
+      return MARCENTE_ASSETS.posterDarkMatter;
+  }
+}
+
+function mapNasMediaItemToAdminCatalogItem(item: NasMediaItem): AdminNasCatalogItem {
+  return {
+    id: item.id,
+    title: item.title,
+    kind: item.kind,
+    genre: item.genre,
+    year: item.year,
+    fsk: item.fsk ?? 0,
+    synopsis: item.synopsis,
+    codec: item.codec,
+    nasPath: item.nasPath,
+    totalDurationMinutes: item.totalDurationMinutes,
+    totalEpisodes: item.totalEpisodes,
+    fileFormat: item.fileFormat,
+    fileSize: item.fileSize,
+    addedAt: item.addedAt,
+    hasUploadedFile: Boolean(item.uploadedFileName || item.mediaUrl),
+    uploadedFileName: item.uploadedFileName,
+    uploadedMimeType: item.uploadedMimeType,
+    uploadedByteSize: item.uploadedByteSize,
+    mediaUrl: item.mediaUrl,
+    customCoverUrl: item.customCoverUrl,
+  };
+}
+
+function normalizeScanFolderPath(rawPath: string): string {
+  const cleaned = rawPath.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!cleaned || cleaned === '/') return '/';
+  const withLead = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return withLead.replace(/\/+$/, '') || '/';
 }
 
 function deriveTitleFromFileName(fileName: string): string {
@@ -298,6 +368,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       paths: collapsed,
       auth: collapsed,
       storage: collapsed,
+      contentScanFolders: collapsed,
       contentUpload: collapsed,
       contentManual: collapsed,
       contentCatalog: collapsed,
@@ -327,6 +398,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     } else if (nextTab === 'content') {
       setCollapsedSections((prev) => ({
         ...prev,
+        contentScanFolders: false,
         contentUpload: false,
         contentManual: false,
         contentCatalog: false,
@@ -401,6 +473,31 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [addingNasItems, setAddingNasItems] = useState(false);
   const [nasAddError, setNasAddError] = useState<string | null>(null);
   const [nasAddNotice, setNasAddNotice] = useState<string | null>(null);
+
+  // Manueller NAS-Ordnerscan (Ordnerauswahl + klickbarer NAS-Explorer)
+  const [scanFolderSettings, setScanFolderSettings] = useState<NasScanFolderSettings>({
+    scanMode: 'all',
+    selectedFolders: [],
+    updatedAt: null,
+    updatedBy: null,
+  });
+  const [loadingScanFolders, setLoadingScanFolders] = useState(true);
+  const [savingScanFolders, setSavingScanFolders] = useState(false);
+  const [scanFolderError, setScanFolderError] = useState<string | null>(null);
+  const [scanFolderNotice, setScanFolderNotice] = useState<string | null>(null);
+  const [scanBrowserOpen, setScanBrowserOpen] = useState(false);
+  const [scanBrowserPath, setScanBrowserPath] = useState('/');
+  const [scanBrowserLoading, setScanBrowserLoading] = useState(false);
+  const [scanBrowserResult, setScanBrowserResult] = useState<NasBrowseTreeResult | null>(null);
+  const [scanBrowserHost, setScanBrowserHost] = useState('fritz.box');
+  const [scanBrowserProto, setScanBrowserProto] = useState<NasProtocolId>('fritz_upnp');
+  const [scanBrowserPort, setScanBrowserPort] = useState('80');
+  const [scanBrowserShare, setScanBrowserShare] = useState('FRITZ.NAS');
+  const [scanBrowserUser, setScanBrowserUser] = useState('');
+  const [scanBrowserPass, setScanBrowserPass] = useState('');
+  const [scanBrowserShowPass, setScanBrowserShowPass] = useState(false);
+  const [scanBrowserUseTls, setScanBrowserUseTls] = useState(false);
+  const [scanBrowserManualPath, setScanBrowserManualPath] = useState('');
 
   // Vorhandener NAS-Medienbestand (Admin-Verwaltung)
   const [adminCatalog, setAdminCatalog] = useState<AdminNasCatalogItem[]>([]);
@@ -589,10 +686,48 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [googleAccessToken]);
 
   const loadAdminCatalog = useCallback(async () => {
-    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
+    if (user.role !== 'admin') {
       setAdminCatalog([]);
       setCatalogError(null);
       setLoadingCatalog(false);
+      return;
+    }
+    if (isLocalFallbackToken(token)) {
+      setLoadingCatalog(true);
+      try {
+        const localItems = readLocalBridgeCatalog();
+        setAdminCatalog(localItems.map(mapNasMediaItemToAdminCatalogItem));
+        setCatalogError(null);
+
+        const buf = readLocalOnboardingBuffer();
+        const conn = buf?.nasConnection;
+        const pass = conn?.fritzPassword || conn?.secret || scanBrowserPass || '';
+        const backendRoot = (conn?.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
+        if (conn?.host && pass) {
+          const remoteRes = await readFileFromNasBridge({
+            protocol: conn.protocol,
+            host: conn.host,
+            port: conn.port,
+            shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
+            username: conn.username,
+            password: pass,
+            fritzPassword: pass,
+            useTls: conn.useTls,
+            targetPath: `${backendRoot}/config/catalog.json`,
+          });
+          if (remoteRes.ok && remoteRes.content) {
+            const parsed = JSON.parse(remoteRes.content) as NasMediaItem[];
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              const merged = upsertLocalBridgeCatalogItems(parsed);
+              setAdminCatalog(merged.map(mapNasMediaItemToAdminCatalogItem));
+            }
+          }
+        }
+      } catch {
+        setCatalogError('NAS-Medienbestand konnte in der Storage-Bridge nicht geladen werden.');
+      } finally {
+        setLoadingCatalog(false);
+      }
       return;
     }
     setLoadingCatalog(true);
@@ -608,6 +743,113 @@ export const AdminView: React.FC<AdminViewProps> = ({
       setCatalogError('NAS-Medienbestand konnte nicht geladen werden.');
     } finally {
       setLoadingCatalog(false);
+    }
+  }, [scanBrowserPass, token, user.role]);
+
+  const loadScanFolderSettings = useCallback(async () => {
+    if (user.role !== 'admin') {
+      setLoadingScanFolders(false);
+      return;
+    }
+    setLoadingScanFolders(true);
+    if (isLocalFallbackToken(token)) {
+      try {
+        const localCfg = readLocalBridgeScanSettings();
+        setScanFolderSettings(localCfg);
+        const buf = readLocalOnboardingBuffer();
+        const conn = buf?.nasConnection;
+        if (conn) {
+          if (conn.host) setScanBrowserHost(conn.host);
+          setScanBrowserProto(conn.protocol);
+          if (conn.port) setScanBrowserPort(conn.port);
+          setScanBrowserShare(conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath || '/');
+          if (conn.username) setScanBrowserUser(conn.username);
+          const storedPass = conn.fritzPassword || conn.secret || '';
+          if (storedPass) setScanBrowserPass(storedPass);
+          setScanBrowserUseTls(Boolean(conn.useTls));
+          const backendRoot = (conn.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
+          if (conn.host && storedPass) {
+            const remoteCfg = await readFileFromNasBridge({
+              protocol: conn.protocol,
+              host: conn.host,
+              port: conn.port,
+              shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
+              username: conn.username,
+              password: storedPass,
+              fritzPassword: storedPass,
+              useTls: conn.useTls,
+              targetPath: `${backendRoot}/config/scan-folders.json`,
+            });
+            if (remoteCfg.ok && remoteCfg.content) {
+              const parsed = JSON.parse(remoteCfg.content) as Partial<NasScanFolderSettings>;
+              const normalized: NasScanFolderSettings = {
+                scanMode: parsed.scanMode === 'selected' ? 'selected' : 'all',
+                selectedFolders: Array.isArray(parsed.selectedFolders)
+                  ? parsed.selectedFolders.map(normalizeScanFolderPath)
+                  : [],
+                updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+                updatedBy: typeof parsed.updatedBy === 'string' ? parsed.updatedBy : null,
+              };
+              setScanFolderSettings(normalized);
+              saveLocalBridgeScanSettings(normalized);
+            }
+          }
+        }
+      } catch {
+        setScanFolderError('Scan-Ordner-Einstellungen konnten nicht geladen werden.');
+      } finally {
+        setLoadingScanFolders(false);
+      }
+      return;
+    }
+
+    try {
+      const [scanRes, connRes] = await Promise.all([
+        fetch('/api/nas/admin/scan-folders', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch('/api/nas/connection', {
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => null),
+      ]);
+      if (scanRes.ok) {
+        const data = (await scanRes.json()) as { settings?: NasScanFolderSettings };
+        if (data.settings) {
+          setScanFolderSettings({
+            scanMode: data.settings.scanMode === 'selected' ? 'selected' : 'all',
+            selectedFolders: Array.isArray(data.settings.selectedFolders)
+              ? data.settings.selectedFolders.map(normalizeScanFolderPath)
+              : [],
+            updatedAt: data.settings.updatedAt ?? null,
+            updatedBy: data.settings.updatedBy ?? null,
+          });
+        }
+      }
+      if (connRes?.ok) {
+        const connData = (await connRes.json()) as {
+          config?: {
+            host?: string;
+            protocol?: NasProtocolId;
+            port?: string;
+            shareOrPath?: string;
+            username?: string;
+            useTls?: boolean;
+          };
+        };
+        const cfg = connData.config;
+        if (cfg) {
+          if (cfg.host) setScanBrowserHost(cfg.host);
+          if (cfg.protocol) setScanBrowserProto(cfg.protocol);
+          if (cfg.port) setScanBrowserPort(cfg.port);
+          if (cfg.shareOrPath) setScanBrowserShare(cfg.shareOrPath);
+          if (cfg.username) setScanBrowserUser(cfg.username);
+          setScanBrowserUseTls(Boolean(cfg.useTls));
+        }
+      }
+    } catch {
+      setScanFolderError('Scan-Ordner-Einstellungen konnten nicht geladen werden.');
+    } finally {
+      setLoadingScanFolders(false);
     }
   }, [token, user.role]);
 
@@ -673,6 +915,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     void loadAllowedAuthMethods();
     void loadUserStorageSettings();
     void loadAdminCatalog();
+    void loadScanFolderSettings();
     void loadAssistantAvatar();
     void loadAdminBroadcasts();
   }, [
@@ -680,6 +923,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     loadAllowedAuthMethods,
     loadUserStorageSettings,
     loadAdminCatalog,
+    loadScanFolderSettings,
     loadAssistantAvatar,
     loadAdminBroadcasts,
   ]);
@@ -1658,6 +1902,33 @@ export const AdminView: React.FC<AdminViewProps> = ({
       xhr.send(entry.file);
     });
 
+  const resolveBridgeTargetForAdmin = useCallback(() => {
+    const buf = readLocalOnboardingBuffer();
+    const conn = buf?.nasConnection;
+    const host = (conn?.host || scanBrowserHost || '').trim();
+    const protocol: NasProtocolId = conn?.protocol ?? scanBrowserProto ?? 'fritz_upnp';
+    const port = conn?.port || scanBrowserPort || (protocol === 'smb' ? '445' : '80');
+    const shareOrPath =
+      protocol === 'fritz_upnp'
+        ? 'FRITZ.NAS'
+        : conn?.shareOrPath || scanBrowserShare || '/';
+    const username = (conn?.username || scanBrowserUser || '').trim();
+    const password = (scanBrowserPass || conn?.fritzPassword || conn?.secret || '').trim();
+    const useTls = Boolean(conn?.useTls ?? scanBrowserUseTls);
+    const backendRoot = normalizeScanFolderPath(conn?.backendPath || '/FRITZ/EntenCenter-Backend');
+    return {
+      host,
+      protocol,
+      port,
+      shareOrPath,
+      username,
+      password,
+      fritzPassword: password,
+      useTls,
+      backendRoot,
+    };
+  }, [scanBrowserHost, scanBrowserPass, scanBrowserPort, scanBrowserProto, scanBrowserShare, scanBrowserUseTls, scanBrowserUser]);
+
   const handleStartNasUpload = async () => {
     const pendingItems = uploadQueue.filter(
       (item) => item.status === 'queued' || item.status === 'error'
@@ -1667,6 +1938,170 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setUploadingFiles(true);
     setUploadError(null);
     setUploadNotice(null);
+
+    if (isLocalFallbackToken(token)) {
+      const bridgeTarget = resolveBridgeTargetForAdmin();
+      if (!bridgeTarget.host || !bridgeTarget.password) {
+        setUploadingFiles(false);
+        setUploadError(
+          'Für den direkten Datei-Upload aufs NAS werden Hostname/IP und NAS-Passwort benötigt. Öffne oben im „NAS-Ordner-Explorer“ die Zugangsdaten oder hinterlege sie unter „Profil → NAS-Verbindung“.'
+        );
+        return;
+      }
+
+      const uploadedMediaItems: NasMediaItem[] = [];
+      let successCount = 0;
+      let errorCount = 0;
+
+      for (const entry of pendingItems) {
+        setUploadQueue((prev) =>
+          prev.map((q) =>
+            q.localId === entry.localId
+              ? { ...q, status: 'uploading', progress: 0, loadedBytes: 0, errorMessage: undefined }
+              : q
+          )
+        );
+
+        try {
+          const safeFileName =
+            entry.file.name.replace(/[/\\:*?"<>|]+/g, '_').trim() || `upload-${Date.now()}.bin`;
+          const rawFolder = entry.nasFolder.trim() || DEFAULT_NAS_FOLDER_BY_KIND[entry.kind];
+          const normalizedFolder = rawFolder.startsWith('/mnt/nas/')
+            ? `${bridgeTarget.backendRoot}/uploads/${rawFolder.slice('/mnt/nas/'.length).replace(/^\/+/, '')}`
+            : normalizeScanFolderPath(rawFolder);
+          const targetPath = `${normalizedFolder === '/' ? '' : normalizedFolder}/${safeFileName}`;
+
+          const uploadRes = await uploadBinaryFileToNasBridge({
+            target: {
+              protocol: bridgeTarget.protocol,
+              host: bridgeTarget.host,
+              port: bridgeTarget.port,
+              shareOrPath: bridgeTarget.shareOrPath,
+              username: bridgeTarget.username,
+              password: bridgeTarget.password,
+              fritzPassword: bridgeTarget.fritzPassword,
+              useTls: bridgeTarget.useTls,
+            },
+            targetPath,
+            file: entry.file,
+            onProgress: (pct) => {
+              const loadedApprox = Math.round((pct / 100) * entry.file.size);
+              setUploadQueue((prev) =>
+                prev.map((q) =>
+                  q.localId === entry.localId
+                    ? { ...q, status: 'uploading', progress: pct, loadedBytes: loadedApprox }
+                    : q
+                )
+              );
+            },
+          });
+
+          if (!uploadRes.ok) {
+            throw new Error(
+              uploadRes.error || 'Datei konnte nicht direkt auf das NAS geschrieben werden.'
+            );
+          }
+
+          const newItemId = `nas-up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const newItem: NasMediaItem = {
+            id: newItemId,
+            tmdbId: Math.floor(100000 + Math.random() * 800000),
+            title: entry.title.trim() || deriveTitleFromFileName(entry.file.name),
+            kind: entry.kind,
+            genre: entry.genre.trim() || MEDIA_KIND_LABELS[entry.kind],
+            year: entry.year || new Date().getFullYear(),
+            coverUrl: getFallbackCoverForKind(entry.kind),
+            synopsis:
+              entry.synopsis.trim() ||
+              `Direkt über Storage-Bridge nach ${uploadRes.filePath || targetPath} hochgeladen.`,
+            codec:
+              entry.kind === 'image'
+                ? 'Bild'
+                : entry.kind === 'music'
+                  ? 'Audio'
+                  : entry.kind === 'other'
+                    ? 'Dokument'
+                    : 'Video-Stream',
+            audioTracks: entry.kind === 'image' || entry.kind === 'other' ? [] : ['Deutsch'],
+            subtitles: [],
+            totalDurationMinutes: entry.durationMinutes || 1,
+            watchedMinutes: 0,
+            episodesWatchedCount: 0,
+            totalEpisodes: entry.kind === 'series' ? entry.totalEpisodes || 1 : undefined,
+            lastWatchedAt: null,
+            addedAt: new Date().toISOString(),
+            nasPath: uploadRes.filePath || targetPath,
+            fileFormat: entry.file.name.split('.').pop()?.toUpperCase() || 'FILE',
+            fileSize: formatFileSizeCompact(entry.file.size),
+            inWatchlist: false,
+            fsk: entry.fsk,
+            uploadedFileName: safeFileName,
+            uploadedMimeType: entry.file.type || 'application/octet-stream',
+            uploadedByteSize: entry.file.size,
+          };
+
+          uploadedMediaItems.push(newItem);
+          successCount += 1;
+          setUploadQueue((prev) =>
+            prev.map((q) =>
+              q.localId === entry.localId
+                ? {
+                    ...q,
+                    status: 'done',
+                    progress: 100,
+                    loadedBytes: entry.file.size,
+                    uploadedItemId: newItemId,
+                  }
+                : q
+            )
+          );
+        } catch (err) {
+          errorCount += 1;
+          const msg = err instanceof Error ? err.message : 'NAS-Upload fehlgeschlagen.';
+          setUploadQueue((prev) =>
+            prev.map((q) =>
+              q.localId === entry.localId
+                ? { ...q, status: 'error', errorMessage: msg }
+                : q
+            )
+          );
+        }
+      }
+
+      if (uploadedMediaItems.length > 0) {
+        const mergedCatalog = upsertLocalBridgeCatalogItems(uploadedMediaItems);
+        const catRes = await writeFileToNasBridge({
+          protocol: bridgeTarget.protocol,
+          host: bridgeTarget.host,
+          port: bridgeTarget.port,
+          shareOrPath: bridgeTarget.shareOrPath,
+          username: bridgeTarget.username,
+          password: bridgeTarget.password,
+          fritzPassword: bridgeTarget.fritzPassword,
+          useTls: bridgeTarget.useTls,
+          targetPath: `${bridgeTarget.backendRoot}/config/catalog.json`,
+          content: JSON.stringify(mergedCatalog, null, 2),
+          contentType: 'application/json; charset=utf-8',
+        });
+        if (!catRes.ok) {
+          setUploadError(
+            catRes.error ||
+              'Datei(en) hochgeladen, aber catalog.json konnte nicht auf das NAS aktualisiert werden.'
+          );
+        } else {
+          setUploadNotice(
+            `${successCount} Datei(en) direkt auf ${bridgeTarget.host} (${bridgeTarget.shareOrPath}) übertragen und im NAS-Katalog gespeichert.`
+          );
+        }
+        await loadAdminCatalog();
+        onNasItemsAdded?.();
+      }
+      if (errorCount > 0) {
+        setUploadError(`${errorCount} Datei(en) konnten nicht auf das NAS übertragen werden.`);
+      }
+      setUploadingFiles(false);
+      return;
+    }
 
     const createdIds: string[] = [];
     let successCount = 0;
@@ -1773,6 +2208,56 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setCatalogBusyId(itemId);
     setCatalogError(null);
     setCatalogNotice(null);
+    if (isLocalFallbackToken(token)) {
+      try {
+        const current = readLocalBridgeCatalog();
+        const nextList = current.map((item) =>
+          item.id === itemId
+            ? {
+                ...item,
+                title: updates.title ?? item.title,
+                kind: updates.kind ?? item.kind,
+                genre: updates.genre ?? item.genre,
+                year: updates.year ?? item.year,
+                fsk: updates.fsk ?? item.fsk,
+                nasPath: updates.nasPath ?? item.nasPath,
+                totalDurationMinutes:
+                  updates.totalDurationMinutes ?? item.totalDurationMinutes,
+                synopsis: updates.synopsis ?? item.synopsis,
+              }
+            : item
+        );
+        saveLocalBridgeCatalog(nextList);
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          const wr = await writeFileToNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/catalog.json`,
+            content: JSON.stringify(nextList, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          });
+          if (!wr.ok) {
+            setCatalogError(wr.error || 'Katalog konnte nicht auf das NAS geschrieben werden.');
+          }
+        }
+        setEditingCatalogItem(null);
+        setCatalogNotice(successMsg);
+        await loadAdminCatalog();
+        onNasItemsAdded?.();
+      } catch {
+        setCatalogError('Katalog-Eintrag konnte nicht aktualisiert werden.');
+      } finally {
+        setCatalogBusyId(null);
+      }
+      return;
+    }
     try {
       const res = await fetch(`/api/nas/admin/library/${encodeURIComponent(itemId)}`, {
         method: 'PUT',
@@ -1802,6 +2287,40 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setCatalogBusyId(itemId);
     setCatalogError(null);
     setCatalogNotice(null);
+    if (isLocalFallbackToken(token)) {
+      try {
+        const nextList = readLocalBridgeCatalog().filter((item) => item.id !== itemId);
+        saveLocalBridgeCatalog(nextList);
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          const wr = await writeFileToNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/catalog.json`,
+            content: JSON.stringify(nextList, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          });
+          if (!wr.ok) {
+            setCatalogError(wr.error || 'Gelöschter Katalog konnte nicht auf das NAS synchronisiert werden.');
+          }
+        }
+        setCatalogDeleteTarget(null);
+        setCatalogNotice('Eintrag aus dem NAS-Bestand entfernt.');
+        await loadAdminCatalog();
+        onNasItemsAdded?.();
+      } catch {
+        setCatalogError('Eintrag konnte nicht gelöscht werden.');
+      } finally {
+        setCatalogBusyId(null);
+      }
+      return;
+    }
     try {
       const res = await fetch(`/api/nas/admin/library/${encodeURIComponent(itemId)}`, {
         method: 'DELETE',
@@ -1820,6 +2339,180 @@ export const AdminView: React.FC<AdminViewProps> = ({
       setCatalogError('Verbindung zum NAS beim Löschen fehlgeschlagen.');
     } finally {
       setCatalogBusyId(null);
+    }
+  };
+
+  const loadScanBrowserDirectory = async (targetPath: string) => {
+    const cleanPath = normalizeScanFolderPath(targetPath);
+    setScanBrowserPath(cleanPath);
+    setScanBrowserLoading(true);
+    try {
+      const result = await browseNasDirectoryTree({
+        protocol: scanBrowserProto,
+        host: scanBrowserHost.trim() || 'fritz.box',
+        port: scanBrowserPort.trim() || undefined,
+        path: cleanPath,
+        shareOrPath: scanBrowserShare.trim() || (scanBrowserProto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+        username: scanBrowserUser.trim(),
+        password: scanBrowserPass,
+        fritzUsername: scanBrowserUser.trim(),
+        fritzPassword: scanBrowserPass,
+        useTls: scanBrowserUseTls,
+        token: isLocalFallbackToken(token) ? undefined : token,
+      });
+      setScanBrowserResult(result);
+    } catch (err) {
+      setScanBrowserResult({
+        ok: false,
+        host: scanBrowserHost.trim() || 'fritz.box',
+        protocol: scanBrowserProto,
+        currentPath: cleanPath,
+        parentPath: cleanPath === '/' ? null : '/',
+        entries: [],
+        recommendedBackendPath: '/FRITZ/EntenCenter-Backend',
+        source: 'nas_template',
+        error: err instanceof Error ? err.message : 'NAS-Ordner konnten nicht geladen werden.',
+      });
+    } finally {
+      setScanBrowserLoading(false);
+    }
+  };
+
+  const openScanBrowserModal = () => {
+    const bridgeTarget = resolveBridgeTargetForAdmin();
+    if (!scanBrowserHost.trim() && bridgeTarget.host) {
+      setScanBrowserHost(bridgeTarget.host);
+    }
+    if (!scanBrowserPass && bridgeTarget.password) {
+      setScanBrowserPass(bridgeTarget.password);
+    }
+    if (!scanBrowserUser && bridgeTarget.username) {
+      setScanBrowserUser(bridgeTarget.username);
+    }
+    setScanBrowserOpen(true);
+    void loadScanBrowserDirectory('/');
+  };
+
+  const toggleSelectedScanFolder = (folderPath: string) => {
+    const norm = normalizeScanFolderPath(folderPath);
+    setScanFolderNotice(null);
+    setScanFolderError(null);
+    setScanFolderSettings((prev) => {
+      const exists = prev.selectedFolders.some(
+        (p) => p.toLowerCase() === norm.toLowerCase()
+      );
+      const nextFolders = exists
+        ? prev.selectedFolders.filter((p) => p.toLowerCase() !== norm.toLowerCase())
+        : [...prev.selectedFolders, norm];
+      return {
+        ...prev,
+        scanMode: nextFolders.length > 0 ? 'selected' : prev.scanMode,
+        selectedFolders: nextFolders,
+      };
+    });
+  };
+
+  const handleSaveScanFolderSettings = async (overrideSettings?: NasScanFolderSettings) => {
+    const candidate = overrideSettings ?? scanFolderSettings;
+    const dedupedMap = new Map<string, string>();
+    for (const raw of candidate.selectedFolders) {
+      const norm = normalizeScanFolderPath(raw);
+      dedupedMap.set(norm.toLowerCase(), norm);
+    }
+    const cleanFolders = Array.from(dedupedMap.values());
+    const effectiveMode: NasScanFolderMode =
+      candidate.scanMode === 'selected' ? 'selected' : 'all';
+
+    if (effectiveMode === 'selected' && cleanFolders.length === 0) {
+      setScanFolderError(
+        'Bitte wähle mindestens einen NAS-Ordner aus oder stelle auf „Alle Ordner auf dem NAS scannen (Standard)“.'
+      );
+      return;
+    }
+
+    setSavingScanFolders(true);
+    setScanFolderError(null);
+    setScanFolderNotice(null);
+
+    if (isLocalFallbackToken(token)) {
+      try {
+        const nextLocal: NasScanFolderSettings = {
+          scanMode: effectiveMode,
+          selectedFolders: cleanFolders,
+          updatedAt: new Date().toISOString(),
+          updatedBy: user.username,
+        };
+        saveLocalBridgeScanSettings(nextLocal);
+        setScanFolderSettings(nextLocal);
+
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          const wr = await writeFileToNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/scan-folders.json`,
+            content: JSON.stringify(nextLocal, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          });
+          if (wr.ok) {
+            setScanFolderNotice(
+              effectiveMode === 'all'
+                ? `Scan-Modus gespeichert: Bei „Manueller Scan“ werden alle NAS-Ordner durchsucht (gesichert auf ${target.host}).`
+                : `Scan-Konfiguration gespeichert: ${cleanFolders.length} ausgewählte(r) NAS-Ordner direkt auf ${target.host} gesichert.`
+            );
+          } else {
+            setScanFolderError(
+              wr.error || 'Scan-Einstellungen lokal gespeichert, aber Schreibzugriff aufs NAS fehlgeschlagen.'
+            );
+          }
+        } else {
+          setScanFolderNotice(
+            effectiveMode === 'all'
+              ? 'Standard aktiviert: Beim manuellen Scan werden alle NAS-Ordner gescannt.'
+              : `${cleanFolders.length} Ordner für den manuellen Scan gespeichert (Storage-Bridge).`
+          );
+        }
+      } catch {
+        setScanFolderError('Scan-Ordner konnten nicht gespeichert werden.');
+      } finally {
+        setSavingScanFolders(false);
+      }
+      return;
+    }
+
+    try {
+      const res = await fetch('/api/nas/admin/scan-folders', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          scanMode: effectiveMode,
+          selectedFolders: cleanFolders,
+        }),
+      });
+      const data = (await res.json()) as { error?: string; settings?: NasScanFolderSettings };
+      if (!res.ok || !data.settings) {
+        setScanFolderError(data.error || 'Scan-Ordner konnten nicht gespeichert werden.');
+        return;
+      }
+      setScanFolderSettings(data.settings);
+      setScanFolderNotice(
+        data.settings.scanMode === 'all'
+          ? 'Scan-Modus gespeichert: Beim manuellen Scan werden standardmäßig alle NAS-Ordner durchsucht.'
+          : `Scan-Konfiguration gespeichert: ${data.settings.selectedFolders.length} ausgewählte(r) NAS-Ordner.`
+      );
+    } catch {
+      setScanFolderError('Verbindung zum Server beim Speichern der Scan-Ordner fehlgeschlagen.');
+    } finally {
+      setSavingScanFolders(false);
     }
   };
 
@@ -3699,9 +4392,226 @@ export const AdminView: React.FC<AdminViewProps> = ({
       </section>
       )}
 
-      {/* Dateien aufs NAS laden (Drag & Drop über /api/nas/upload) + Neue Inhalte hinzufügen + Bestand verwalten */}
+      {/* Ordner für manuellen NAS-Scan + Dateien aufs NAS laden + Neue Inhalte hinzufügen + Bestand verwalten */}
       {showContentSection && (
       <div className="space-y-6">
+        {/* 0. Ordner für manuellen NAS-Scan konfigurieren (mit klickbarem NAS-Explorer) */}
+        <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+          <button
+            type="button"
+            aria-expanded={!collapsedSections.contentScanFolders}
+            onClick={() => toggleSectionCollapse('contentScanFolders')}
+            className={`w-full px-6 py-5 flex flex-wrap items-center justify-between gap-4 text-left hover:bg-slate-800/30 transition-colors ${
+              !collapsedSections.contentScanFolders ? 'border-b border-slate-800/80' : ''
+            }`}
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <span className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                <FolderOpen className="w-5 h-5" />
+              </span>
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-semibold text-white">
+                  Ordner für manuellen NAS-Scan
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Standardmäßig werden bei „Manueller Scan“ alle NAS-Ordner durchsucht. Hier
+                  kannst du gezielt einzelne NAS-Ordner per Klick auswählen.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <span
+                className={`text-[11px] font-medium px-3 py-1 rounded-lg border whitespace-nowrap ${
+                  scanFolderSettings.scanMode === 'selected'
+                    ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
+                    : 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                }`}
+              >
+                {scanFolderSettings.scanMode === 'selected'
+                  ? `${scanFolderSettings.selectedFolders.length} Ordner ausgewählt`
+                  : 'Alle NAS-Ordner (Standard)'}
+              </span>
+              <span className="p-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300">
+                {collapsedSections.contentScanFolders ? (
+                  <ChevronRight className="w-4 h-4" />
+                ) : (
+                  <ChevronDown className="w-4 h-4" />
+                )}
+              </span>
+            </div>
+          </button>
+
+          {!collapsedSections.contentScanFolders && (
+            <div className="p-6 space-y-5">
+              {loadingScanFolders ? (
+                <div className="flex items-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                  <span>Lade Scan-Ordner-Einstellungen...</span>
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScanFolderError(null);
+                        setScanFolderNotice(null);
+                        setScanFolderSettings((prev) => ({ ...prev, scanMode: 'all' }));
+                      }}
+                      className={`p-4 rounded-xl border text-left transition-all ${
+                        scanFolderSettings.scanMode === 'all'
+                          ? 'bg-amber-400/10 border-amber-400/70'
+                          : 'bg-[#0B0E14] border-slate-800 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white">
+                          Alle Ordner auf dem NAS scannen (Standard)
+                        </span>
+                        <span
+                          className={`w-4 h-4 rounded-full border flex items-center justify-center ${
+                            scanFolderSettings.scanMode === 'all'
+                              ? 'border-amber-400 bg-amber-400 text-slate-950'
+                              : 'border-slate-600'
+                          }`}
+                        >
+                          {scanFolderSettings.scanMode === 'all' && <Check className="w-3 h-3" />}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-1">
+                        Alle freigegebenen Medienordner auf dem NAS werden beim manuellen Scan der
+                        Benutzer automatisch berücksichtigt.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScanFolderError(null);
+                        setScanFolderNotice(null);
+                        setScanFolderSettings((prev) => ({ ...prev, scanMode: 'selected' }));
+                      }}
+                      className={`p-4 rounded-xl border text-left transition-all ${
+                        scanFolderSettings.scanMode === 'selected'
+                          ? 'bg-amber-400/10 border-amber-400/70'
+                          : 'bg-[#0B0E14] border-slate-800 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white">
+                          Nur ausgewählte NAS-Ordner scannen
+                        </span>
+                        <span
+                          className={`w-4 h-4 rounded-full border flex items-center justify-center ${
+                            scanFolderSettings.scanMode === 'selected'
+                              ? 'border-amber-400 bg-amber-400 text-slate-950'
+                              : 'border-slate-600'
+                          }`}
+                        >
+                          {scanFolderSettings.scanMode === 'selected' && (
+                            <Check className="w-3 h-3" />
+                          )}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-1">
+                        Durchsuche live die Ordnerstruktur auf dem NAS und klicke exakt die
+                        Ordner an, die gescannt werden sollen.
+                      </p>
+                    </button>
+                  </div>
+
+                  <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-semibold text-white">
+                          Ausgewählte Ordner für „Manueller Scan“ ({scanFolderSettings.selectedFolders.length})
+                        </p>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Öffne den NAS-Ordner-Explorer, navigiere durch FRITZ!NAS / SMB2 / WebDAV
+                          und markiere gewünschte Ordner per Klick.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={openScanBrowserModal}
+                        className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>NAS-Ordner auswählen (Explorer)</span>
+                      </button>
+                    </div>
+
+                    {scanFolderSettings.selectedFolders.length > 0 ? (
+                      <div className="flex flex-wrap gap-2">
+                        {scanFolderSettings.selectedFolders.map((folderPath) => (
+                          <div
+                            key={folderPath}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#121722] border border-amber-400/40 text-xs font-mono text-amber-200 flex items-center gap-2"
+                          >
+                            <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <span>{folderPath}</span>
+                            <button
+                              type="button"
+                              onClick={() => toggleSelectedScanFolder(folderPath)}
+                              aria-label={`${folderPath} entfernen`}
+                              className="text-slate-400 hover:text-rose-300 transition-colors"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500">
+                        Noch keine spezifischen Ordner gewählt — solange „Alle Ordner“ aktiv ist,
+                        werden beim manuellen Scan alle NAS-Ordner erfasst.
+                      </p>
+                    )}
+                  </div>
+
+                  {scanFolderError && (
+                    <div
+                      role="alert"
+                      className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-center gap-2"
+                    >
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>{scanFolderError}</span>
+                    </div>
+                  )}
+
+                  {scanFolderNotice && (
+                    <div
+                      role="status"
+                      className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-center gap-2"
+                    >
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>{scanFolderNotice}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <span className="text-[11px] text-slate-500">
+                      {scanFolderSettings.updatedAt
+                        ? `Zuletzt gespeichert: ${new Date(scanFolderSettings.updatedAt).toLocaleString('de-DE')}`
+                        : 'Noch nicht angepasst (Standard aktiv)'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={savingScanFolders}
+                      onClick={() => void handleSaveScanFolderSettings()}
+                      className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{savingScanFolders ? 'Speichere...' : 'Scan-Ordner speichern'}</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </section>
+
         {/* 1. Drag-and-Drop Datei-Upload aufs NAS */}
         <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
           <button
@@ -4463,6 +5373,86 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   setAddingNasItems(true);
                   setNasAddError(null);
                   setNasAddNotice(null);
+
+                  if (isLocalFallbackToken(token)) {
+                    try {
+                      const bridgeTarget = resolveBridgeTargetForAdmin();
+                      const createdMediaItems: NasMediaItem[] = payloadItems.map((entry, idx) => ({
+                        id: `nas-man-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+                        tmdbId: Math.floor(100000 + Math.random() * 800000),
+                        title: entry.title,
+                        kind: entry.kind,
+                        genre: entry.genre || MEDIA_KIND_LABELS[entry.kind],
+                        year: entry.year,
+                        coverUrl: getFallbackCoverForKind(entry.kind),
+                        synopsis:
+                          entry.synopsis ||
+                          `${MEDIA_KIND_LABELS[entry.kind]} im NAS-Bestand (${entry.nasPath || DEFAULT_NAS_FOLDER_BY_KIND[entry.kind]}).`,
+                        codec:
+                          entry.kind === 'image'
+                            ? 'Bild'
+                            : entry.kind === 'music'
+                              ? 'Audio'
+                              : entry.kind === 'other'
+                                ? 'Dokument'
+                                : 'H.265 / 4K',
+                        audioTracks:
+                          entry.kind === 'image' || entry.kind === 'other' ? [] : ['Deutsch'],
+                        subtitles: [],
+                        totalDurationMinutes: entry.totalDurationMinutes || 90,
+                        watchedMinutes: 0,
+                        episodesWatchedCount: 0,
+                        lastWatchedAt: null,
+                        addedAt: new Date().toISOString(),
+                        nasPath: entry.nasPath || `${DEFAULT_NAS_FOLDER_BY_KIND[entry.kind]}/${entry.title}`,
+                        inWatchlist: false,
+                        fsk: entry.fsk,
+                      }));
+                      const mergedCatalog = upsertLocalBridgeCatalogItems(createdMediaItems);
+                      let remoteSynced = false;
+                      if (bridgeTarget.host && bridgeTarget.password) {
+                        const wr = await writeFileToNasBridge({
+                          protocol: bridgeTarget.protocol,
+                          host: bridgeTarget.host,
+                          port: bridgeTarget.port,
+                          shareOrPath: bridgeTarget.shareOrPath,
+                          username: bridgeTarget.username,
+                          password: bridgeTarget.password,
+                          fritzPassword: bridgeTarget.fritzPassword,
+                          useTls: bridgeTarget.useTls,
+                          targetPath: `${bridgeTarget.backendRoot}/config/catalog.json`,
+                          content: JSON.stringify(mergedCatalog, null, 2),
+                          contentType: 'application/json; charset=utf-8',
+                        });
+                        if (!wr.ok) {
+                          setNasAddError(
+                            wr.error ||
+                              'Inhalte lokal vorgemerkt, aber Katalog-Synchronisation aufs NAS fehlgeschlagen.'
+                          );
+                        } else {
+                          remoteSynced = true;
+                        }
+                      }
+                      setStagedNasItems([]);
+                      setNasItemTitle('');
+                      setNasItemGenre('');
+                      setNasItemPath('');
+                      setNasItemSynopsis('');
+                      setNasAddNotice(
+                        remoteSynced
+                          ? `${createdMediaItems.length} Inhalt(e) direkt in ${bridgeTarget.backendRoot}/config/catalog.json auf ${bridgeTarget.host} gespeichert.`
+                          : `${createdMediaItems.length} Inhalt(e) im Storage-Bridge-Katalog gespeichert.`
+                      );
+                      await loadAdminCatalog();
+                      onNasItemsAdded?.();
+                    } catch {
+                      setNasAddError('Inhalte konnten nicht gespeichert werden.');
+                    } finally {
+                      setAddingNasItems(false);
+                    }
+                    return;
+                  }
+
                   try {
                     const res = await fetch('/api/nas/library/items', {
                       method: 'POST',
@@ -5069,6 +6059,345 @@ export const AdminView: React.FC<AdminViewProps> = ({
               >
                 {cloudSyncBusy ? 'Aktualisiere...' : 'Verschlüsselt aktualisieren'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Klickbarer NAS-Ordner-Browser für manuelle Scan-Ordnerauswahl */}
+      {scanBrowserOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="nas-scan-browser-title"
+          onClick={() => setScanBrowserOpen(false)}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[86vh] flex flex-col bg-[#121722] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal-Header */}
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                  <FolderOpen className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <h4
+                    id="nas-scan-browser-title"
+                    className="font-display text-sm sm:text-base font-semibold text-white truncate"
+                  >
+                    NAS-Ordner für „Manueller Scan“ auswählen
+                  </h4>
+                  <p className="text-[11px] text-slate-400 truncate">
+                    Klicke auf einen Ordnernamen, um hineinzuwechseln, oder auf „Auswählen“, um ihn
+                    in die Scan-Liste aufzunehmen.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setScanBrowserOpen(false)}
+                aria-label="NAS-Explorer schließen"
+                className="p-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Verbindungs- & Zugangsdaten-Leiste (falls NAS Login verlangt) */}
+            <div className="px-5 py-3 bg-[#0B0E14]/90 border-b border-slate-800 space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                <input
+                  type="text"
+                  value={scanBrowserHost}
+                  onChange={(e) => setScanBrowserHost(e.target.value)}
+                  placeholder="Host (z. B. 192.168.178.1)"
+                  aria-label="NAS Hostname oder IP"
+                  className="px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+                <select
+                  value={scanBrowserProto}
+                  onChange={(e) => setScanBrowserProto(e.target.value as NasProtocolId)}
+                  aria-label="NAS-Protokoll"
+                  className="px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                >
+                  <option value="fritz_upnp">FRITZ!NAS (Web + SMB2)</option>
+                  <option value="smb">SMB 2/3 (:445)</option>
+                  <option value="webdav">WebDAV / HTTPS</option>
+                </select>
+                <input
+                  type="text"
+                  value={scanBrowserUser}
+                  onChange={(e) => setScanBrowserUser(e.target.value)}
+                  placeholder="NAS-Benutzer (optional)"
+                  aria-label="NAS Benutzername"
+                  className="px-2.5 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <input
+                      type={scanBrowserShowPass ? 'text' : 'password'}
+                      value={scanBrowserPass}
+                      onChange={(e) => setScanBrowserPass(e.target.value)}
+                      placeholder="NAS-Passwort"
+                      aria-label="NAS Passwort"
+                      className="w-full pl-2.5 pr-7 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setScanBrowserShowPass((v) => !v)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                      aria-label={scanBrowserShowPass ? 'Passwort verbergen' : 'Passwort anzeigen'}
+                    >
+                      {scanBrowserShowPass ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={scanBrowserLoading}
+                    onClick={() => void loadScanBrowserDirectory(scanBrowserPath)}
+                    className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold whitespace-nowrap transition-colors"
+                  >
+                    Verbinden
+                  </button>
+                </div>
+              </div>
+
+              {/* Pfad-Navigation */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    disabled={scanBrowserLoading || !scanBrowserResult?.parentPath}
+                    onClick={() => {
+                      if (scanBrowserResult?.parentPath) {
+                        void loadScanBrowserDirectory(scanBrowserResult.parentPath);
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-40 border border-slate-800 text-slate-200 flex items-center gap-1 transition-colors"
+                  >
+                    <ArrowUp className="w-3.5 h-3.5" />
+                    <span>Ebene höher</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={scanBrowserLoading}
+                    onClick={() => void loadScanBrowserDirectory('/')}
+                    className="px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition-colors"
+                  >
+                    /
+                  </button>
+                  <span className="font-mono text-amber-300 truncate">
+                    {scanBrowserPath}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {scanBrowserResult?.liveFilesystem && (
+                    <span className="text-[11px] px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+                      Live-NAS ({scanBrowserResult.source})
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={scanBrowserLoading}
+                    onClick={() => void loadScanBrowserDirectory(scanBrowserPath)}
+                    className="px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white flex items-center gap-1 transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${scanBrowserLoading ? 'animate-spin' : ''}`} />
+                    <span>Aktualisieren</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Verzeichnisliste */}
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {scanBrowserResult?.warning && (
+                <div className="p-3 rounded-lg bg-amber-950/40 border border-amber-700/60 text-xs text-amber-200 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>{scanBrowserResult.warning}</span>
+                </div>
+              )}
+              {scanBrowserResult?.error && (
+                <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-800/70 text-xs text-rose-200 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{scanBrowserResult.error}</span>
+                </div>
+              )}
+
+              {scanBrowserLoading ? (
+                <div className="py-10 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="w-5 h-5 animate-spin text-amber-400" />
+                  <span>Lese Ordnerstruktur vom NAS ({scanBrowserPath})...</span>
+                </div>
+              ) : (() => {
+                  const folders = (scanBrowserResult?.entries ?? []).filter(
+                    (entry) => entry.type === 'directory'
+                  );
+                  if (folders.length === 0) {
+                    return (
+                      <div className="py-8 text-center text-xs text-slate-400 space-y-2">
+                        <p>In diesem Pfad wurden keine Unterordner gefunden.</p>
+                        {scanBrowserPath !== '/' && (
+                          <button
+                            type="button"
+                            onClick={() => toggleSelectedScanFolder(scanBrowserPath)}
+                            className="px-3 py-1.5 rounded-lg bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 text-amber-200 text-xs font-medium"
+                          >
+                            Aktuellen Ordner „{scanBrowserPath}“ auswählen
+                          </button>
+                        )}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="space-y-1.5">
+                      {folders.map((entry) => {
+                        const normEntry = normalizeScanFolderPath(entry.path);
+                        const isSelected = scanFolderSettings.selectedFolders.some(
+                          (f) => f.toLowerCase() === normEntry.toLowerCase()
+                        );
+                        return (
+                          <div
+                            key={entry.path}
+                            className={`flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl border transition-colors ${
+                              isSelected
+                                ? 'bg-amber-400/10 border-amber-400/60'
+                                : 'bg-[#0B0E14] border-slate-800 hover:border-slate-700'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => void loadScanBrowserDirectory(entry.path)}
+                              className="flex items-center gap-2.5 min-w-0 flex-1 text-left group"
+                            >
+                              <Folder className="w-4 h-4 text-amber-400 shrink-0" />
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-white group-hover:text-amber-300 truncate transition-colors">
+                                  {entry.name}
+                                </p>
+                                <p className="text-[11px] font-mono text-slate-500 truncate">
+                                  {normEntry}
+                                </p>
+                              </div>
+                            </button>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => void loadScanBrowserDirectory(entry.path)}
+                                className="px-2.5 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-[11px] text-slate-300 hover:text-white transition-colors"
+                              >
+                                Öffnen
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => toggleSelectedScanFolder(entry.path)}
+                                className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 transition-colors ${
+                                  isSelected
+                                    ? 'bg-amber-400 border-amber-300 text-slate-950'
+                                    : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                                }`}
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>{isSelected ? 'Ausgewählt' : 'Auswählen'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+
+              {/* Manueller Pfad-Zusatz */}
+              <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={scanBrowserManualPath}
+                  onChange={(e) => setScanBrowserManualPath(e.target.value)}
+                  placeholder="Optional Pfad direkt hinzufügen (z. B. /FRITZ/Filme)"
+                  className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-xs font-mono text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const trimmed = scanBrowserManualPath.trim();
+                    if (!trimmed) return;
+                    const norm = normalizeScanFolderPath(trimmed);
+                    setScanFolderSettings((prev) => {
+                      const exists = prev.selectedFolders.some(
+                        (p) => p.toLowerCase() === norm.toLowerCase()
+                      );
+                      return {
+                        ...prev,
+                        scanMode: 'selected',
+                        selectedFolders: exists
+                          ? prev.selectedFolders
+                          : [...prev.selectedFolders, norm],
+                      };
+                    });
+                    setScanBrowserManualPath('');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1 transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Pfad hinzufügen</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Modal-Footer */}
+            <div className="px-5 py-3.5 border-t border-slate-800 bg-[#0B0E14] flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-slate-300">
+                <strong className="text-amber-300 tabular-nums">
+                  {scanFolderSettings.selectedFolders.length}
+                </strong>{' '}
+                Ordner für den manuellen Scan markiert
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {scanFolderSettings.selectedFolders.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setScanFolderSettings((prev) => ({
+                        ...prev,
+                        scanMode: 'all',
+                        selectedFolders: [],
+                      }))
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 hover:text-white transition-colors"
+                  >
+                    Auswahl zurücksetzen (Alle)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setScanBrowserOpen(false)}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 transition-colors"
+                >
+                  Schließen
+                </button>
+                <button
+                  type="button"
+                  disabled={savingScanFolders}
+                  onClick={async () => {
+                    setScanBrowserOpen(false);
+                    await handleSaveScanFolderSettings();
+                  }}
+                  className="px-4 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Übernehmen &amp; Speichern</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

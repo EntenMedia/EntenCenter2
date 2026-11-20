@@ -1,4 +1,5 @@
 import type {
+  AdminNasPathSettings,
   AlternativePortScanEntry,
   AlternativePortScanResult,
   DeepNetworkDiagnosticsResult,
@@ -10,10 +11,15 @@ import type {
   NasBrowseTreeResult,
   NasConnectionScope,
   NasDirectoryTreeEntry,
+  NasMediaFolderScanResult,
+  NasMediaItem,
   NasProtocolId,
   NasProtocolVerificationResult,
   NasProvisionBackendResult,
+  NasScanFolderSettings,
   NasSecurityCertificateInfo,
+  NasStorageReadFileResult,
+  NasStorageWriteFileResult,
   NasUser,
   NetworkDiagnosticFinding,
   NetworkDiscoveryMethod,
@@ -126,6 +132,9 @@ interface AndroidBridgeWindow extends Window {
     testNasProtocolConnection?: (requestJson: string) => string;
     probeBridgeNasHealth?: (requestJson: string) => string;
     wakeNasDevice?: (requestJson: string) => string;
+    writeNasFile?: (requestJson: string) => string;
+    readNasFile?: (requestJson: string) => string;
+    scanNasMediaFolders?: (requestJson: string) => string;
   };
 }
 
@@ -3710,7 +3719,557 @@ export async function wakeNasFromSleep(request: {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Storage-Bridge Direkt-Speicherung (FRITZ!NAS / SMB2 / WebDAV) & Ordnerscan
+// ---------------------------------------------------------------------------
+const LOCAL_BRIDGE_CATALOG_KEY = 'entencenter_bridge_catalog_v1';
+const LOCAL_BRIDGE_SCAN_SETTINGS_KEY = 'entencenter_bridge_scan_folders_v1';
+const LOCAL_BRIDGE_PATH_SETTINGS_KEY = 'entencenter_bridge_path_settings_v1';
 
+export function readLocalBridgeCatalog(): NasMediaItem[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LOCAL_BRIDGE_CATALOG_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as NasMediaItem[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
+export function saveLocalBridgeCatalog(items: NasMediaItem[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOCAL_BRIDGE_CATALOG_KEY, JSON.stringify(items));
+    notifyLocalBufferUpdated();
+  } catch {
+    // localStorage optional
+  }
+}
 
+export function upsertLocalBridgeCatalogItems(newItems: NasMediaItem[]): NasMediaItem[] {
+  const existing = readLocalBridgeCatalog();
+  const byIdOrPath = new Map<string, NasMediaItem>();
+  for (const item of newItems) {
+    byIdOrPath.set(item.nasPath?.toLowerCase() || item.id, item);
+  }
+  for (const item of existing) {
+    const key = item.nasPath?.toLowerCase() || item.id;
+    if (!byIdOrPath.has(key)) {
+      byIdOrPath.set(key, item);
+    }
+  }
+  const merged = Array.from(byIdOrPath.values());
+  saveLocalBridgeCatalog(merged);
+  return merged;
+}
+
+export function readLocalBridgeScanSettings(): NasScanFolderSettings {
+  const fallback: NasScanFolderSettings = {
+    scanMode: 'all',
+    selectedFolders: [],
+    updatedAt: null,
+    updatedBy: null,
+  };
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_BRIDGE_SCAN_SETTINGS_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<NasScanFolderSettings>;
+    return {
+      scanMode: parsed.scanMode === 'selected' ? 'selected' : 'all',
+      selectedFolders: Array.isArray(parsed.selectedFolders) ? parsed.selectedFolders : [],
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+      updatedBy: typeof parsed.updatedBy === 'string' ? parsed.updatedBy : null,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveLocalBridgeScanSettings(settings: NasScanFolderSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOCAL_BRIDGE_SCAN_SETTINGS_KEY, JSON.stringify(settings));
+    notifyLocalBufferUpdated();
+  } catch {
+    // localStorage optional
+  }
+}
+
+export function readLocalBridgePathSettings(): AdminNasPathSettings | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_BRIDGE_PATH_SETTINGS_KEY);
+    return raw ? (JSON.parse(raw) as AdminNasPathSettings) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalBridgePathSettings(settings: AdminNasPathSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LOCAL_BRIDGE_PATH_SETTINGS_KEY, JSON.stringify(settings));
+    notifyLocalBufferUpdated();
+  } catch {
+    // localStorage optional
+  }
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export interface NasFileBridgeTarget {
+  protocol?: NasProtocolId;
+  host: string;
+  port?: string | number;
+  shareOrPath?: string;
+  username?: string;
+  password?: string;
+  secret?: string;
+  fritzPassword?: string;
+  domainOrWorkgroup?: string;
+  useTls?: boolean;
+  backendPath?: string;
+  serverBaseUrl?: string;
+}
+
+export async function writeFileToNasBridge(
+  target: NasFileBridgeTarget & {
+    targetPath: string;
+    content?: string;
+    contentBase64?: string;
+    contentType?: string;
+    offset?: number;
+    append?: boolean;
+    createParentDirs?: boolean;
+  }
+): Promise<NasStorageWriteFileResult> {
+  const cleanHost = cleanHostOnly(target.host);
+  const effectivePass = target.password ?? target.secret ?? target.fritzPassword ?? '';
+  const cleanTargetPath = `/${target.targetPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  const payload = {
+    protocol: target.protocol ?? 'fritz_upnp',
+    host: cleanHost,
+    port: target.port ? Number(target.port) : target.protocol === 'smb' ? 445 : target.useTls ? 443 : 80,
+    shareOrPath: target.shareOrPath ?? ((target.protocol ?? 'fritz_upnp') === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    username: target.username?.trim() ?? '',
+    password: effectivePass,
+    secret: effectivePass,
+    fritzPassword: target.fritzPassword ?? effectivePass,
+    domainOrWorkgroup: target.domainOrWorkgroup ?? '',
+    useTls: Boolean(target.useTls),
+    targetPath: cleanTargetPath,
+    content: target.content,
+    contentBase64: target.contentBase64,
+    contentType: target.contentType,
+    offset: target.offset ?? 0,
+    append: Boolean(target.append),
+    createParentDirs: target.createParentDirs !== false,
+  };
+
+  if (isNativeAndroidShell()) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.writeNasFile) {
+        const raw = bridge.writeNasFile(JSON.stringify(payload));
+        if (raw) {
+          return JSON.parse(raw) as NasStorageWriteFileResult;
+        }
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        filePath: cleanTargetPath,
+        error: err instanceof Error ? err.message : 'Native Android NAS-Schreibfehler',
+      };
+    }
+  }
+
+  const base = target.serverBaseUrl ? normalizeNasBaseUrl(target.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base ? `${base}/api/nas/storage/write-file` : '/api/nas/storage/write-file';
+    try {
+      const res = await nasFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        15000
+      );
+      const data = (await res.json().catch(() => null)) as NasStorageWriteFileResult | null;
+      if (data && typeof data.ok === 'boolean') return data;
+    } catch (err) {
+      return {
+        ok: false,
+        filePath: cleanTargetPath,
+        error: err instanceof Error ? err.message : 'Server-NAS-Schreibfehler',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    filePath: cleanTargetPath,
+    error: 'Direktes Schreiben auf das NAS erfordert die Android-APK oder ein aktives EntenCenter-Backend.',
+  };
+}
+
+export async function readFileFromNasBridge(
+  target: NasFileBridgeTarget & { targetPath: string }
+): Promise<NasStorageReadFileResult> {
+  const cleanHost = cleanHostOnly(target.host);
+  const effectivePass = target.password ?? target.secret ?? target.fritzPassword ?? '';
+  const cleanTargetPath = `/${target.targetPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  const payload = {
+    protocol: target.protocol ?? 'fritz_upnp',
+    host: cleanHost,
+    port: target.port ? Number(target.port) : target.protocol === 'smb' ? 445 : 80,
+    shareOrPath: target.shareOrPath ?? ((target.protocol ?? 'fritz_upnp') === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    username: target.username?.trim() ?? '',
+    password: effectivePass,
+    secret: effectivePass,
+    domainOrWorkgroup: target.domainOrWorkgroup ?? '',
+    useTls: Boolean(target.useTls),
+    targetPath: cleanTargetPath,
+  };
+
+  if (isNativeAndroidShell()) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.readNasFile) {
+        const raw = bridge.readNasFile(JSON.stringify(payload));
+        if (raw) return JSON.parse(raw) as NasStorageReadFileResult;
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        filePath: cleanTargetPath,
+        error: err instanceof Error ? err.message : 'Native Android NAS-Lesefehler',
+      };
+    }
+  }
+
+  const base = target.serverBaseUrl ? normalizeNasBaseUrl(target.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base ? `${base}/api/nas/storage/read-file` : '/api/nas/storage/read-file';
+    try {
+      const res = await nasFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        10000
+      );
+      const data = (await res.json().catch(() => null)) as NasStorageReadFileResult | null;
+      if (data && typeof data.ok === 'boolean') return data;
+    } catch {
+      // Fallback
+    }
+  }
+
+  return {
+    ok: false,
+    filePath: cleanTargetPath,
+    error: 'Direktes Lesen vom NAS in dieser Umgebung nicht verfügbar.',
+  };
+}
+
+export async function uploadBinaryFileToNasBridge(options: {
+  target: NasFileBridgeTarget;
+  targetPath: string;
+  file: File;
+  onProgress?: (percent: number) => void;
+}): Promise<NasStorageWriteFileResult> {
+  const { target, targetPath, file, onProgress } = options;
+  const chunkSize = 1024 * 1024; // 1 MB Chunks für stabile SMB2/FRITZ!NAS-Übertragung
+  const totalBytes = file.size;
+
+  if (totalBytes === 0) {
+    const emptyRes = await writeFileToNasBridge({
+      ...target,
+      targetPath,
+      contentBase64: '',
+      contentType: file.type || 'application/octet-stream',
+      offset: 0,
+      append: false,
+    });
+    onProgress?.(100);
+    return emptyRes;
+  }
+
+  let offset = 0;
+  let lastResult: NasStorageWriteFileResult = { ok: false, error: 'Upload nicht gestartet.' };
+  while (offset < totalBytes) {
+    const end = Math.min(offset + chunkSize, totalBytes);
+    const slice = file.slice(offset, end);
+    const buf = new Uint8Array(await slice.arrayBuffer());
+    const b64 = uint8ToBase64(buf);
+    lastResult = await writeFileToNasBridge({
+      ...target,
+      targetPath,
+      contentBase64: b64,
+      contentType: file.type || 'application/octet-stream',
+      offset,
+      append: offset > 0,
+      createParentDirs: offset === 0,
+    });
+    if (!lastResult.ok) {
+      return lastResult;
+    }
+    offset = end;
+    onProgress?.(Math.min(100, Math.round((offset / totalBytes) * 100)));
+  }
+
+  return {
+    ...lastResult,
+    ok: true,
+    filePath: targetPath,
+    bytesWritten: totalBytes,
+    verified: true,
+  };
+}
+
+export async function syncEntenCenterDataToNasBridge(options: {
+  target: NasFileBridgeTarget;
+  backendPath: string;
+  username: string;
+  displayName: string;
+  role: 'admin' | 'family';
+  fskLimit?: number;
+  connectionScope?: 'lan' | 'internet';
+  catalog?: NasMediaItem[];
+  scanFolderSettings?: NasScanFolderSettings;
+  pathSettings?: AdminNasPathSettings | null;
+}): Promise<{
+  ok: boolean;
+  backendPath: string;
+  writtenFiles: string[];
+  verified: boolean;
+  error?: string;
+}> {
+  const backendRoot = normalizeClientNasPath(options.backendPath || '/FRITZ/EntenCenter-Backend');
+  const now = new Date().toISOString();
+  const safeUser = options.username.trim().replace(/[^\w.-]/g, '_') || 'admin';
+
+  await provisionNasBackend({
+    mode: 'manual',
+    targetPath: backendRoot,
+    protocol: options.target.protocol ?? 'fritz_upnp',
+    host: options.target.host,
+    port: options.target.port !== undefined ? String(options.target.port) : undefined,
+    shareOrPath: options.target.shareOrPath,
+    username: options.target.username,
+    password: options.target.password,
+    secret: options.target.secret,
+    fritzUsername: options.target.username,
+    fritzPassword: options.target.fritzPassword,
+    useTls: options.target.useTls,
+    serverBaseUrl: options.target.serverBaseUrl,
+  }).catch(() => null);
+
+  const filesToWrite: Array<{ rel: string; json: unknown }> = [
+    {
+      rel: 'entencenter-backend.json',
+      json: {
+        app: 'EntenCenter NAS Storage-Bridge',
+        version: '1.0.0',
+        host: cleanHostOnly(options.target.host),
+        protocol: options.target.protocol ?? 'fritz_upnp',
+        backendPath: backendRoot,
+        syncedAt: now,
+        ownerUsername: options.username,
+      },
+    },
+    {
+      rel: `profiles/${safeUser}.json`,
+      json: {
+        username: options.username,
+        displayName: options.displayName,
+        role: options.role,
+        fskLimit: options.fskLimit ?? 18,
+        connectionScope: options.connectionScope ?? 'lan',
+        updatedAt: now,
+      },
+    },
+    {
+      rel: 'config/nas-connection.json',
+      json: {
+        protocol: options.target.protocol ?? 'fritz_upnp',
+        host: cleanHostOnly(options.target.host),
+        port: String(options.target.port ?? (options.target.protocol === 'smb' ? '445' : '80')),
+        shareOrPath: options.target.shareOrPath ?? backendRoot,
+        backendPath: backendRoot,
+        username: options.target.username ?? '',
+        useTls: Boolean(options.target.useTls),
+        storageBridgeMode: true,
+        updatedAt: now,
+      },
+    },
+  ];
+
+  if (options.scanFolderSettings) {
+    filesToWrite.push({
+      rel: 'config/scan-folders.json',
+      json: options.scanFolderSettings,
+    });
+  }
+  if (options.pathSettings) {
+    filesToWrite.push({
+      rel: 'config/path-settings.json',
+      json: options.pathSettings,
+    });
+  }
+  if (options.catalog && options.catalog.length > 0) {
+    filesToWrite.push({
+      rel: 'config/catalog.json',
+      json: options.catalog,
+    });
+  }
+
+  const writtenFiles: string[] = [];
+  for (const item of filesToWrite) {
+    const fullTargetPath = `${backendRoot}/${item.rel}`;
+    const res = await writeFileToNasBridge({
+      ...options.target,
+      targetPath: fullTargetPath,
+      content: JSON.stringify(item.json, null, 2),
+      contentType: 'application/json; charset=utf-8',
+      createParentDirs: true,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        backendPath: backendRoot,
+        writtenFiles,
+        verified: false,
+        error: res.error || `Datei „${fullTargetPath}“ konnte nicht auf dem NAS gespeichert werden.`,
+      };
+    }
+    writtenFiles.push(fullTargetPath);
+  }
+
+  return {
+    ok: true,
+    backendPath: backendRoot,
+    writtenFiles,
+    verified: true,
+  };
+}
+
+export async function scanNasMediaFoldersBridge(options: {
+  target: NasFileBridgeTarget;
+  scanMode: 'all' | 'selected';
+  folders: string[];
+}): Promise<NasMediaFolderScanResult> {
+  const { target, scanMode, folders } = options;
+  const cleanHost = cleanHostOnly(target.host);
+  const effectivePass = target.password ?? target.secret ?? target.fritzPassword ?? '';
+
+  if (isNativeAndroidShell()) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.scanNasMediaFolders) {
+        const raw = bridge.scanNasMediaFolders(
+          JSON.stringify({
+            protocol: target.protocol ?? 'fritz_upnp',
+            host: cleanHost,
+            port: target.port ? Number(target.port) : 445,
+            shareOrPath: target.shareOrPath ?? ((target.protocol ?? 'fritz_upnp') === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+            username: target.username?.trim() ?? '',
+            password: effectivePass,
+            domainOrWorkgroup: target.domainOrWorkgroup ?? '',
+            scanMode,
+            folders,
+          })
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as NasMediaFolderScanResult;
+          if (parsed && typeof parsed.ok === 'boolean') return parsed;
+        }
+      }
+    } catch {
+      // Fallback unten
+    }
+  }
+
+  const roots = scanMode === 'selected' && folders.length > 0 ? folders : ['/'];
+  const scannedFolders: string[] = [];
+  const files: NasMediaFolderScanResult['files'] = [];
+  const visited = new Set<string>();
+  const queue: Array<{ path: string; depth: number }> = roots.map((p) => ({ path: p, depth: 0 }));
+
+  while (queue.length > 0 && files.length < 300 && visited.size < 60) {
+    const cur = queue.shift()!;
+    const norm = normalizeClientNasPath(cur.path);
+    if (visited.has(norm.toLowerCase())) continue;
+    visited.add(norm.toLowerCase());
+    const tree = await browseNasDirectoryTree({
+      protocol: target.protocol ?? 'fritz_upnp',
+      host: cleanHost,
+      port: target.port,
+      shareOrPath: target.shareOrPath,
+      path: norm,
+      username: target.username,
+      password: effectivePass,
+      fritzPassword: effectivePass,
+      useTls: target.useTls,
+      serverBaseUrl: target.serverBaseUrl,
+    });
+    if (!tree.ok || !tree.entries) continue;
+    scannedFolders.push(norm);
+    for (const entry of tree.entries) {
+      if (entry.type === 'directory') {
+        const lower = entry.name.toLowerCase();
+        if (cur.depth < 3 && !lower.startsWith('.') && !['wal', 'backups', 'profiles', 'config'].includes(lower)) {
+          queue.push({ path: entry.path, depth: cur.depth + 1 });
+        }
+      } else {
+        const lower = entry.name.toLowerCase();
+        if (!/\.(mp4|mkv|webm|mov|avi|m4v|ts|mp3|flac|wav|ogg|m4a|aac|opus|jpg|jpeg|png|webp|gif|pdf)$/.test(lower)) {
+          continue;
+        }
+        const inferredKind = /\.(jpg|jpeg|png|webp|gif)$/.test(lower)
+          ? 'image'
+          : /\.(mp3|flac|wav|ogg|m4a|aac|opus)$/.test(lower)
+            ? 'music'
+            : /s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(lower)
+              ? 'series'
+              : /\.(mkv|m4v)$/.test(lower)
+                ? 'movie'
+                : /\.(pdf)$/.test(lower)
+                  ? 'other'
+                  : 'video';
+        files.push({
+          name: entry.name,
+          path: entry.path,
+          dirPath: norm,
+          sizeBytes: entry.sizeBytes ?? 0,
+          inferredKind,
+        });
+      }
+    }
+  }
+
+  return {
+    ok: scannedFolders.length > 0,
+    host: cleanHost,
+    scanMode,
+    scannedFolders,
+    files,
+    error: scannedFolders.length === 0 ? 'Kein Live-Ordnerzugriff auf das NAS möglich (Zugangsdaten prüfen).' : undefined,
+  };
+}
 

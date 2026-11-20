@@ -461,6 +461,21 @@ class MainActivity : AppCompatActivity() {
                 configureTrust = { applySharedNasTrustIfHttps(it) }
             )
         }
+
+        @JavascriptInterface
+        fun writeNasFile(requestJson: String?): String {
+            return performGenericNasWriteFile(requestJson ?: "{}")
+        }
+
+        @JavascriptInterface
+        fun readNasFile(requestJson: String?): String {
+            return performGenericNasReadFile(requestJson ?: "{}")
+        }
+
+        @JavascriptInterface
+        fun scanNasMediaFolders(requestJson: String?): String {
+            return performGenericNasScanMediaFolders(requestJson ?: "{}")
+        }
     }
 
     private fun performGenericNasBrowse(requestJson: String): String {
@@ -515,6 +530,202 @@ class MainActivity : AppCompatActivity() {
                 .put("localBridgeReady", true)
                 .put("connectionKeptAlive", true)
                 .put("warning", e.message ?: "Provisionierung fehlgeschlagen")
+                .toString()
+        }
+    }
+
+    private fun performWebDavWriteFile(req: JSONObject): String {
+        val rawHost = req.optString("host", "").trim()
+            .removePrefix("http://").removePrefix("https://").substringBefore("/").substringBefore(":")
+        val useTls = req.optBoolean("useTls", false) || req.optString("protocol", "").contains("https", true)
+        val port = req.optInt("port", if (useTls) 443 else 80)
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val basePath = req.optString("shareOrPath", "").trim().trimEnd('/')
+        val targetPath = "/" + req.optString("targetPath", "").trim().replace('\\', '/').trimStart('/')
+        val fullPath = if (basePath.isNotBlank() && !targetPath.startsWith(basePath)) {
+            "${if (basePath.startsWith("/")) basePath else "/$basePath"}$targetPath"
+        } else targetPath
+        val scheme = if (useTls) "https" else "http"
+        val portSuffix = if ((useTls && port == 443) || (!useTls && port == 80)) "" else ":$port"
+        val contentBase64 = req.optString("contentBase64", "")
+        val bytes = if (contentBase64.isNotEmpty()) {
+            android.util.Base64.decode(contentBase64, android.util.Base64.DEFAULT)
+        } else {
+            req.optString("content", "").toByteArray(Charsets.UTF_8)
+        }
+        val basicAuth = if (username.isNotEmpty() || password.isNotEmpty()) {
+            "Basic " + android.util.Base64.encodeToString("$username:$password".toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+        } else null
+
+        val parentDir = fullPath.substringBeforeLast('/', "")
+        if (parentDir.isNotBlank()) {
+            val segments = parentDir.split('/').filter { it.isNotBlank() }
+            var acc = ""
+            for (seg in segments) {
+                acc += "/$seg"
+                try {
+                    val mkConn = (URL("$scheme://$rawHost$portSuffix$acc").openConnection() as HttpURLConnection).apply {
+                        applySharedNasTrustIfHttps(this)
+                        requestMethod = "MKCOL"
+                        connectTimeout = 4000
+                        readTimeout = 4000
+                        if (basicAuth != null) setRequestProperty("Authorization", basicAuth)
+                    }
+                    try { mkConn.responseCode } finally { mkConn.disconnect() }
+                } catch (_: Exception) {}
+            }
+        }
+
+        val url = "$scheme://$rawHost$portSuffix$fullPath"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            applySharedNasTrustIfHttps(this)
+            requestMethod = "PUT"
+            connectTimeout = 5000
+            readTimeout = 20000
+            doOutput = true
+            if (basicAuth != null) setRequestProperty("Authorization", basicAuth)
+            setRequestProperty("Content-Type", req.optString("contentType", "application/octet-stream"))
+        }
+        return try {
+            conn.outputStream.use { it.write(bytes) }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                JSONObject()
+                    .put("ok", true)
+                    .put("transport", "webdav")
+                    .put("filePath", targetPath)
+                    .put("bytesWritten", bytes.size)
+                    .put("verified", true)
+                    .put("message", "Datei „$targetPath“ per WebDAV gespeichert.")
+                    .toString()
+            } else {
+                JSONObject().put("ok", false).put("filePath", targetPath)
+                    .put("error", "WebDAV PUT HTTP $code ($url)").toString()
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun performWebDavReadFile(req: JSONObject): String {
+        val rawHost = req.optString("host", "").trim()
+            .removePrefix("http://").removePrefix("https://").substringBefore("/").substringBefore(":")
+        val useTls = req.optBoolean("useTls", false) || req.optString("protocol", "").contains("https", true)
+        val port = req.optInt("port", if (useTls) 443 else 80)
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val basePath = req.optString("shareOrPath", "").trim().trimEnd('/')
+        val targetPath = "/" + req.optString("targetPath", "").trim().replace('\\', '/').trimStart('/')
+        val fullPath = if (basePath.isNotBlank() && !targetPath.startsWith(basePath)) {
+            "${if (basePath.startsWith("/")) basePath else "/$basePath"}$targetPath"
+        } else targetPath
+        val scheme = if (useTls) "https" else "http"
+        val portSuffix = if ((useTls && port == 443) || (!useTls && port == 80)) "" else ":$port"
+        val url = "$scheme://$rawHost$portSuffix$fullPath"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            applySharedNasTrustIfHttps(this)
+            requestMethod = "GET"
+            connectTimeout = 5000
+            readTimeout = 10000
+            if (username.isNotEmpty() || password.isNotEmpty()) {
+                val auth = android.util.Base64.encodeToString("$username:$password".toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                setRequestProperty("Authorization", "Basic $auth")
+            }
+        }
+        return try {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val content = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            if (code in 200..299) {
+                JSONObject()
+                    .put("ok", true)
+                    .put("filePath", targetPath)
+                    .put("bytesRead", content.toByteArray(Charsets.UTF_8).size)
+                    .put("content", content)
+                    .toString()
+            } else {
+                JSONObject().put("ok", false).put("error", "WebDAV GET HTTP $code").toString()
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun performGenericNasWriteFile(requestJson: String): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val proto = req.optString("protocol", "fritz_upnp").trim().lowercase()
+            when (proto) {
+                "smb", "cifs" -> NasProtocolProbeHelper.writeSmbFileJson(
+                    requestJson = requestJson,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+                "webdav_http", "webdav_https", "webdav" -> performWebDavWriteFile(req)
+                else -> FritzBoxSessionHelper.writeFritzNasFileJson(
+                    requestJson = requestJson,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+            }
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", e.message ?: "Datei konnte nicht auf das NAS geschrieben werden")
+                .toString()
+        }
+    }
+
+    private fun performGenericNasReadFile(requestJson: String): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val proto = req.optString("protocol", "fritz_upnp").trim().lowercase()
+            when (proto) {
+                "smb", "cifs" -> NasProtocolProbeHelper.readSmbFileJson(
+                    requestJson = requestJson,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+                "webdav_http", "webdav_https", "webdav" -> performWebDavReadFile(req)
+                else -> FritzBoxSessionHelper.readFritzNasFileJson(
+                    requestJson = requestJson,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+            }
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", e.message ?: "Datei konnte nicht vom NAS gelesen werden")
+                .toString()
+        }
+    }
+
+    private fun performGenericNasScanMediaFolders(requestJson: String): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val smbReq = JSONObject(requestJson)
+            if (!smbReq.has("port") || smbReq.optInt("port", 0) in listOf(0, 80, 443)) {
+                smbReq.put("port", 445)
+            }
+            if (!smbReq.has("shareOrPath") || smbReq.optString("shareOrPath").isBlank()) {
+                val host = req.optString("host", "")
+                if (host.contains("fritz", true) || req.optString("protocol", "").contains("fritz", true)) {
+                    smbReq.put("shareOrPath", "FRITZ.NAS")
+                    smbReq.put("isFritzBox", true)
+                }
+            }
+            NasProtocolProbeHelper.scanSmbFoldersForMediaJson(
+                requestJson = smbReq.toString(),
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            )
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("files", JSONArray())
+                .put("error", e.message ?: "Ordnerscan auf dem NAS fehlgeschlagen")
                 .toString()
         }
     }

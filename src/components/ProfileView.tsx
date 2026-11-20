@@ -92,6 +92,7 @@ import {
   discoverLocalNasDevices,
   fritzBoxDirectLoginWithSession,
   isNativeAndroidShell,
+  writeFileToNasBridge,
 } from '../lib/nasClient';
 import {
   isLocalFallbackToken,
@@ -817,27 +818,29 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       if (currentBuf) {
         const nextSecret = clearSecret ? '' : nasConnSecret;
         const nextFritzExtra = clearSecret ? '' : nasFritzExtraSecret;
+        const backendRoot = (nasConn.backendPath || currentBuf.nasConnection?.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
+        const nextConnPayload = {
+          protocol: nasConn.protocol,
+          host: effectiveHost,
+          port: nasConn.port.trim() || (isFritzUpnp ? (nasConn.useTls ? '443' : '80') : '445'),
+          shareOrPath: nasConn.shareOrPath.trim() || (isFritzUpnp ? '/FRITZ' : '/Medien'),
+          username: nasConn.username.trim(),
+          secret: nextSecret,
+          fritzPassword: nextFritzExtra || undefined,
+          domainOrWorkgroup: nasConn.domainOrWorkgroup,
+          nfsVersion: nasConn.nfsVersion,
+          nfsAuthMode: nasConn.nfsAuthMode,
+          sftpAuthMode: nasConn.sftpAuthMode,
+          ftpsTlsMode: nasConn.ftpsTlsMode,
+          apiVendor: nasConn.apiVendor,
+          useTls: Boolean(nasConn.useTls),
+          backendPath: backendRoot,
+          backendProvisioned: nasConn.backendProvisioned ?? true,
+          storageBridgeMode: true,
+        };
         writeLocalOnboardingBuffer({
           ...currentBuf,
-          nasConnection: {
-            protocol: nasConn.protocol,
-            host: effectiveHost,
-            port: nasConn.port.trim() || (isFritzUpnp ? (nasConn.useTls ? '443' : '80') : '445'),
-            shareOrPath: nasConn.shareOrPath.trim() || (isFritzUpnp ? '/FRITZ' : '/Medien'),
-            username: nasConn.username.trim(),
-            secret: nextSecret,
-            fritzPassword: nextFritzExtra || undefined,
-            domainOrWorkgroup: nasConn.domainOrWorkgroup,
-            nfsVersion: nasConn.nfsVersion,
-            nfsAuthMode: nasConn.nfsAuthMode,
-            sftpAuthMode: nasConn.sftpAuthMode,
-            ftpsTlsMode: nasConn.ftpsTlsMode,
-            apiVendor: nasConn.apiVendor,
-            useTls: Boolean(nasConn.useTls),
-            backendPath: nasConn.backendPath || '/FRITZ/EntenCenter-Backend',
-            backendProvisioned: nasConn.backendProvisioned ?? true,
-            storageBridgeMode: true,
-          },
+          nasConnection: nextConnPayload,
           updatedAt: new Date().toISOString(),
         });
         setNasConn((prev) => ({
@@ -847,6 +850,46 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           hasFritzSecret: Boolean(nextFritzExtra),
           updatedAt: new Date().toISOString(),
         }));
+        const effectivePass = nextFritzExtra || nextSecret;
+        if (!clearSecret && effectivePass) {
+          setNasConnSaving(true);
+          try {
+            const writeRes = await writeFileToNasBridge({
+              protocol: nextConnPayload.protocol,
+              host: effectiveHost,
+              port: nextConnPayload.port,
+              shareOrPath: nextConnPayload.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : nextConnPayload.shareOrPath,
+              username: nextConnPayload.username,
+              password: effectivePass,
+              fritzPassword: effectivePass,
+              useTls: nextConnPayload.useTls,
+              targetPath: `${backendRoot}/config/nas-connection.json`,
+              content: JSON.stringify(
+                {
+                  ...nextConnPayload,
+                  secret: undefined,
+                  fritzPassword: undefined,
+                  updatedAt: new Date().toISOString(),
+                },
+                null,
+                2
+              ),
+              contentType: 'application/json; charset=utf-8',
+            });
+            if (writeRes.ok) {
+              setNasConnNotice(
+                `NAS- & FRITZ!Box-Konfiguration direkt auf ${effectiveHost} (${writeRes.filePath}) und in der Storage-Bridge gespeichert.`
+              );
+            } else {
+              setNasConnError(
+                writeRes.error || 'Zugangsdaten lokal gepuffert, aber direktes Schreiben auf das NAS fehlgeschlagen.'
+              );
+            }
+          } finally {
+            setNasConnSaving(false);
+          }
+          return;
+        }
         setNasConnNotice(
           clearSecret
             ? 'Gespeicherte NAS-/FRITZ!Box-Passwörter wurden aus dem Puffer entfernt.'

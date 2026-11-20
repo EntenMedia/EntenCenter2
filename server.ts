@@ -25,9 +25,12 @@ import {
   isLocalLanTargetStrict,
   probeBridgeNasHealthServer,
   provisionSmbBackend,
+  readSmbFile,
   runUniversalNasProbe,
+  scanSmbMediaFolders,
   testSingleUniversalProtocol,
   wakeNasDeviceServer,
+  writeSmbFile,
 } from './src/server/nasProtocolProber.ts';
 import type {
   AlternativePortScanEntry,
@@ -41,6 +44,7 @@ import type {
   NasProfileScope,
   NasProtocolVerificationResult,
   NasProvisionBackendResult,
+  NasScanFolderSettings,
   NasSecurityCertificateInfo,
   NetworkDiagnosticFinding,
   NetworkHopEntry,
@@ -8494,7 +8498,102 @@ interface NasSyncSettings {
   appUpdate?: StoredAppUpdateConfig;
   networkConfig?: StoredAdminNetworkConfig;
   nasPathSettings?: StoredNasPathSettings;
+  scanFolderSettings?: NasScanFolderSettings;
   securityCertificate?: NasSecurityCertificateInfo | null;
+}
+
+function getDefaultNasScanFolderSettings(): NasScanFolderSettings {
+  return {
+    scanMode: 'all',
+    selectedFolders: [],
+    updatedAt: null,
+    updatedBy: null,
+  };
+}
+
+function normalizeNasScanFolderSettings(
+  raw?: Partial<NasScanFolderSettings> | null
+): NasScanFolderSettings {
+  const mode = raw?.scanMode === 'selected' ? 'selected' : 'all';
+  const rawList = Array.isArray(raw?.selectedFolders) ? raw.selectedFolders : [];
+  const seen = new Set<string>();
+  const selectedFolders: string[] = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const clean = `/${item.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}` || '/';
+    if (!seen.has(clean.toLowerCase())) {
+      seen.add(clean.toLowerCase());
+      selectedFolders.push(clean);
+    }
+  }
+  return {
+    scanMode: mode,
+    selectedFolders,
+    updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : null,
+    updatedBy: typeof raw?.updatedBy === 'string' ? raw.updatedBy : null,
+  };
+}
+
+function readCurrentNasScanFolderSettings(): NasScanFolderSettings {
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  return normalizeNasScanFolderSettings(settings.scanFolderSettings);
+}
+
+function isMediaScanCandidateFile(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  if (lower.startsWith('.') || lower === 'thumbs.db' || lower === 'desktop.ini') return false;
+  return /\.(mp4|mkv|webm|mov|avi|m4v|ts|mp3|flac|wav|ogg|m4a|aac|opus|jpg|jpeg|png|webp|gif|pdf)$/.test(lower);
+}
+
+function walkLocalDirectoriesForScan(
+  roots: string[],
+  maxFiles = 400,
+  maxDepth = 4
+): Array<{ name: string; fullPath: string; sizeBytes: number; ext: string }> {
+  const results: Array<{ name: string; fullPath: string; sizeBytes: number; ext: string }> = [];
+  const visited = new Set<string>();
+  const queue: Array<{ dir: string; depth: number }> = roots.map((dir) => ({ dir, depth: 0 }));
+
+  while (queue.length > 0 && results.length < maxFiles && visited.size < 250) {
+    const next = queue.shift()!;
+    const resolved = path.resolve(next.dir);
+    if (visited.has(resolved)) continue;
+    visited.add(resolved);
+    let entries: fs.Dirent[];
+    try {
+      if (!fs.existsSync(resolved)) continue;
+      entries = fs.readdirSync(resolved, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const lower = entry.name.toLowerCase();
+      if (lower.startsWith('.')) continue;
+      const fullPath = path.join(resolved, entry.name);
+      if (entry.isDirectory()) {
+        if (next.depth < maxDepth && !['wal', 'backups', 'profiles', 'config', 'node_modules'].includes(lower)) {
+          queue.push({ dir: fullPath, depth: next.depth + 1 });
+        }
+      } else if (entry.isFile() && isMediaScanCandidateFile(entry.name) && results.length < maxFiles) {
+        let sizeBytes = 0;
+        try {
+          sizeBytes = fs.statSync(fullPath).size;
+        } catch {
+          sizeBytes = 0;
+        }
+        results.push({
+          name: entry.name,
+          fullPath,
+          sizeBytes,
+          ext: path.extname(entry.name),
+        });
+      }
+    }
+  }
+  return results;
 }
 
 function getDefaultNasPathSettings(): StoredNasPathSettings {
@@ -11274,10 +11373,41 @@ app.get('/api/nas/sync/settings', requireNasAuth, (_req: AuthedRequest, res: Res
   const assistantAvatar = resolveAssistantAvatar(settings);
   res.json({
     ...settings,
+    scanFolderSettings: normalizeNasScanFolderSettings(settings.scanFolderSettings),
     assistantAvatarUrl: assistantAvatar.avatarUrl,
     defaultAssistantAvatarUrl: assistantAvatar.defaultAvatarUrl,
     isCustomAssistantAvatar: assistantAvatar.isCustom,
   });
+});
+
+app.get('/api/nas/admin/scan-folders', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  res.json(readCurrentNasScanFolderSettings());
+});
+
+app.put('/api/nas/admin/scan-folders', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+  const body = (req.body ?? {}) as Partial<NasScanFolderSettings>;
+  const normalized = normalizeNasScanFolderSettings({
+    scanMode: body.scanMode,
+    selectedFolders: body.selectedFolders,
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.username,
+  });
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  settings.scanFolderSettings = normalized;
+  writeJsonAtomic('settings.json', settings);
+  appendWal('ADMIN_SCAN_FOLDERS_UPDATED', actor.username, {
+    scanMode: normalized.scanMode,
+    folderCount: normalized.selectedFolders.length,
+    selectedFolders: normalized.selectedFolders,
+  });
+  broadcastNasStatus('nas:status');
+  res.json(normalized);
 });
 
 app.get('/api/nas/assistant-avatar', requireNasAuth, (_req: AuthedRequest, res: Response) => {
@@ -11345,18 +11475,156 @@ app.post('/api/nas/sync/mode', requireNasAuth, (req: AuthedRequest, res: Respons
   res.json(settings);
 });
 
-app.post('/api/nas/sync/run', requireNasAuth, (req: AuthedRequest, res: Response) => {
+app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
-  const newlyAdded = detectAndNotifyNewCatalogItems();
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
     lastScanTimestamp: null,
   });
-  settings.lastScanTimestamp = new Date().toISOString();
-  writeJsonAtomic('settings.json', settings);
+  const scanConfig = normalizeNasScanFolderSettings(settings.scanFolderSettings);
+  const pathSettings = readCurrentNasPathSettings();
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const existingPaths = new Set(catalog.map((item) => item.nasPath.trim().toLowerCase()));
+  const scannedFoldersSummary: string[] = [];
+  let discoveredCount = 0;
+
+  // 1. Lokale / gemountete Ordner gemäß Scan-Konfiguration scannen
+  const localRoots =
+    scanConfig.scanMode === 'selected' && scanConfig.selectedFolders.length > 0
+      ? scanConfig.selectedFolders
+          .map((f) => {
+            if (fs.existsSync(f)) return f;
+            const underData = path.resolve(resolveEffectiveDataDir(pathSettings), f.replace(/^\/+/, ''));
+            return underData;
+          })
+          .filter((p) => fs.existsSync(p))
+      : Array.from(
+          new Set(
+            [
+              resolveEffectiveUploadsDir(pathSettings),
+              pathSettings.hostStorageOverrideDir,
+              ...Object.values(pathSettings.mediaFolders),
+            ].filter((p) => Boolean(p && fs.existsSync(p)))
+          )
+        );
+
+  if (localRoots.length > 0) {
+    scannedFoldersSummary.push(...localRoots);
+    const foundLocal = walkLocalDirectoriesForScan(localRoots);
+    for (const file of foundLocal) {
+      if (existingPaths.has(file.fullPath.toLowerCase())) continue;
+      const mimeType = inferMimeType(file.name);
+      const kind = inferMediaKindFromFile(file.name, mimeType);
+      const cleanTitle = path.basename(file.name, file.ext).replace(/[_-]+/g, ' ').trim() || file.name;
+      const record: NasLibraryRecord = {
+        id: `nas-scan-${crypto.randomBytes(4).toString('hex')}`,
+        tmdbId: Math.floor(100000 + Math.random() * 800000),
+        title: cleanTitle,
+        kind,
+        genre: NAS_CATEGORY_LABELS[kind],
+        year: new Date().getFullYear(),
+        coverKey: inferCoverKeyForKind(kind, NAS_CATEGORY_LABELS[kind]),
+        synopsis: `Beim NAS-Ordnerscan entdeckt (${file.name}).`,
+        codec:
+          kind === 'image'
+            ? 'JPEG / PNG'
+            : kind === 'music'
+              ? 'Audio / FLAC / MP3'
+              : kind === 'other'
+                ? 'Datei / Archiv'
+                : 'H.264 / HEVC Stream',
+        audioTracks: kind === 'image' || kind === 'other' ? [] : ['Deutsch', 'Original'],
+        subtitles: kind === 'movie' || kind === 'series' ? ['Deutsch'] : [],
+        totalDurationMinutes: kind === 'movie' ? 102 : kind === 'series' ? 44 : 10,
+        nasPath: file.fullPath,
+        addedAt: new Date().toISOString(),
+        fileFormat: file.ext.replace(/^\./, '').toUpperCase() || 'FILE',
+        fileSize: formatBytesHuman(file.sizeBytes),
+        fsk: 0,
+      };
+      catalog.unshift(record);
+      existingPaths.add(file.fullPath.toLowerCase());
+      discoveredCount += 1;
+    }
+  }
+
+  // 2. Live-NAS (SMB2 / FRITZ!NAS) gemäß Admin-Scan-Ordnerkonfiguration scannen
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const activeConn = connStore.users[username] ?? Object.values(connStore.users).find((c) => Boolean(c?.host && (c.encryptedSecret || c.encryptedFritzSecret)));
+  if (activeConn?.host && (activeConn.encryptedSecret || activeConn.encryptedFritzSecret)) {
+    const connHost = cleanHostInput(activeConn.host).hostname;
+    const connSecret = decryptNasSecret(activeConn.encryptedSecret || activeConn.encryptedFritzSecret);
+    if (connHost && connSecret) {
+      const remoteScan = await scanSmbMediaFolders({
+        host: connHost,
+        port: activeConn.protocol === 'smb' && Number(activeConn.port) > 0 ? Number(activeConn.port) : 445,
+        shareOrPath: activeConn.shareOrPath || (activeConn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+        username: activeConn.username || activeConn.fritzUsername || '',
+        password: connSecret,
+        domainOrWorkgroup: activeConn.domainOrWorkgroup,
+        scanMode: scanConfig.scanMode,
+        folders: scanConfig.selectedFolders,
+      }).catch(() => null);
+      if (remoteScan?.ok) {
+        for (const sf of remoteScan.scannedFolders) {
+          if (!scannedFoldersSummary.includes(sf)) scannedFoldersSummary.push(sf);
+        }
+        for (const f of remoteScan.files) {
+          const remoteRef = `smb://${connHost}${f.path}`;
+          if (existingPaths.has(remoteRef.toLowerCase()) || existingPaths.has(f.path.toLowerCase())) continue;
+          const cleanTitle = path.basename(f.name, path.extname(f.name)).replace(/[_-]+/g, ' ').trim() || f.name;
+          const kind = f.inferredKind;
+          const record: NasLibraryRecord = {
+            id: `nas-scan-${crypto.randomBytes(4).toString('hex')}`,
+            tmdbId: Math.floor(100000 + Math.random() * 800000),
+            title: cleanTitle,
+            kind,
+            genre: NAS_CATEGORY_LABELS[kind],
+            year: new Date().getFullYear(),
+            coverKey: inferCoverKeyForKind(kind, NAS_CATEGORY_LABELS[kind]),
+            synopsis: `Beim Live-NAS-Ordnerscan in „${f.dirPath}“ entdeckt (${f.name}).`,
+            codec:
+              kind === 'image'
+                ? 'JPEG / PNG'
+                : kind === 'music'
+                  ? 'Audio / FLAC / MP3'
+                  : kind === 'other'
+                    ? 'Datei / Archiv'
+                    : 'H.264 / HEVC Stream',
+            audioTracks: kind === 'image' || kind === 'other' ? [] : ['Deutsch', 'Original'],
+            subtitles: kind === 'movie' || kind === 'series' ? ['Deutsch'] : [],
+            totalDurationMinutes: kind === 'movie' ? 102 : kind === 'series' ? 44 : 10,
+            nasPath: remoteRef,
+            addedAt: new Date().toISOString(),
+            fileFormat: path.extname(f.name).replace(/^\./, '').toUpperCase() || 'FILE',
+            fileSize: formatBytesHuman(f.sizeBytes),
+            fsk: 0,
+          };
+          catalog.unshift(record);
+          existingPaths.add(remoteRef.toLowerCase());
+          discoveredCount += 1;
+        }
+      }
+    }
+  }
+
+  if (discoveredCount > 0) {
+    writeJsonAtomic('catalog.json', catalog);
+  }
+
+  const newlyAdded = detectAndNotifyNewCatalogItems();
+  const updatedSettings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  updatedSettings.lastScanTimestamp = new Date().toISOString();
+  writeJsonAtomic('settings.json', updatedSettings);
   appendWal('NAS_MEDIA_SCAN', username, {
-    lastScanTimestamp: settings.lastScanTimestamp,
+    lastScanTimestamp: updatedSettings.lastScanTimestamp,
     newlyAddedCount: newlyAdded.length,
+    discoveredCount,
+    scanMode: scanConfig.scanMode,
+    scannedFolders: scannedFoldersSummary,
   });
   broadcastNasStatus('nas:scan_completed');
 
@@ -11366,14 +11634,17 @@ app.post('/api/nas/sync/run', requireNasAuth, (req: AuthedRequest, res: Response
   const userAlerts = notifStore.alerts.filter((a) => a.username === username);
 
   res.json({
-    ...settings,
+    ...updatedSettings,
+    scanFolderSettings: scanConfig,
+    scannedFolders: scannedFoldersSummary,
     scanned: true,
     newlyAddedCount: newlyAdded.length,
+    discoveredFilesCount: discoveredCount,
     alerts: userAlerts,
     message:
       newlyAdded.length > 0
-        ? `NAS gescannt: ${newlyAdded.length} neue Inhalte erkannt und alle Benutzer per Enten-Assistent benachrichtigt.`
-        : 'NAS-Medienordner gescannt. Keine neuen Inhalte hinzugekommen.',
+        ? `NAS gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}): ${newlyAdded.length} neue Inhalte erkannt und alle Benutzer benachrichtigt.`
+        : `NAS-Ordner gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}). Keine neuen Inhalte hinzugekommen.`,
   });
 });
 
@@ -13769,14 +14040,17 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
   }
 
   // 2. Direkte Remote-Ordneranlage über FRITZ!NAS Web-API, SMB2 (:445) oder WebDAV
-  let remoteWriteOk = false;
-  let warning: string | null = null;
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
     lastScanTimestamp: null,
   });
   const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
   const activeCert = readCurrentSecurityCertificate(settings);
+  let dirsOk = false;
+  let filesOk = createSingleFolder;
+  let remoteWriteOk = false;
+  let warning: string | null = null;
+  let fritzClient: FritzBoxSessionClient | null = null;
 
   if (protocol === 'fritz_upnp' && fritzPassword.length > 0) {
     const useTls =
@@ -13784,7 +14058,7 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
         ? body.useTls
         : parsed.explicitScheme === 'https' || parsed.port === '443';
     const portNum = Number(parsed.port) || (useTls ? 443 : 80);
-    const client = new FritzBoxSessionClient({
+    fritzClient = new FritzBoxSessionClient({
       host,
       port: portNum === 49000 || portNum === 49443 ? (useTls ? 443 : 80) : portNum,
       useTls,
@@ -13795,34 +14069,24 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
     });
     const parentOfChosen = getNasParentPath(chosenPath) || '/';
     const baseName = chosenPath.split('/').filter(Boolean).pop() || 'EntenCenter-Backend';
-    const mkdirMain = await client.createFritzNasDirectory(parentOfChosen, baseName).catch(() => null);
+    const mkdirMain = await fritzClient.createFritzNasDirectory(parentOfChosen, baseName).catch(() => null);
     if (mkdirMain?.ok) {
       let subsOk = true;
       for (const sub of relativeSubdirs) {
-        const subRes = await client.createFritzNasDirectory(chosenPath, sub).catch(() => null);
+        const subRes = await fritzClient.createFritzNasDirectory(chosenPath, sub).catch(() => null);
         if (!subRes?.ok) subsOk = false;
       }
       if (createSingleFolder || subsOk) {
-        remoteWriteOk = true;
-      }
-      if (!createSingleFolder) {
-        await client
-          .uploadFritzNasTextFile(
-            chosenPath,
-            'entencenter-backend.json',
-            JSON.stringify(manifestPayload, null, 2)
-          )
-          .catch(() => null);
-        await client.uploadFritzNasTextFile(chosenPath, 'docker-compose.yml', composeContent).catch(() => null);
+        dirsOk = true;
       }
     } else if (mkdirMain?.error) {
       warning = mkdirMain.error;
     }
   }
 
-  // SMB2 (:445) Schreibweg für SMB oder als Fallback für FRITZ!NAS (writes real directories + backend files!)
+  // SMB2 (:445) Schreibweg für SMB oder als Haupt-/Fallback-Weg für FRITZ!NAS (schreibt echte Ordner + Dateien!)
   const smbPassword = password || fritzPassword;
-  if ((protocol === 'smb' || (protocol === 'fritz_upnp' && (!remoteWriteOk || !createSingleFolder))) && smbPassword.length > 0) {
+  if ((protocol === 'smb' || (protocol === 'fritz_upnp' && (!dirsOk || !filesOk))) && smbPassword.length > 0) {
     const smbRes = await provisionSmbBackend({
       host,
       port: protocol === 'smb' && Number(parsed.port) > 0 ? Number(parsed.port) : 445,
@@ -13842,12 +14106,37 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
     }).catch((e) => ({ ok: false, warning: e instanceof Error ? e.message : 'SMB-Fehler' }));
 
     if (smbRes.ok) {
-      remoteWriteOk = true;
+      dirsOk = true;
+      filesOk = true;
       warning = null;
-    } else if (!remoteWriteOk && smbRes.warning) {
+    } else if (smbRes.warning) {
       warning = warning ? `${warning} · SMB: ${smbRes.warning}` : smbRes.warning;
     }
   }
+
+  // Falls Web-API Ordner existieren, aber SMB2 Dateien nicht schreiben konnte -> Web-API Upload versuchen
+  if (!createSingleFolder && dirsOk && !filesOk && fritzClient) {
+    const up1 = await fritzClient
+      .uploadFritzNasTextFile(chosenPath, 'entencenter-backend.json', JSON.stringify(manifestPayload, null, 2))
+      .catch(() => ({ ok: false, error: 'Web-API Upload fehlgeschlagen' }));
+    const up2 = await fritzClient
+      .uploadFritzNasTextFile(chosenPath, 'docker-compose.yml', composeContent)
+      .catch(() => ({ ok: false, error: 'Web-API Upload fehlgeschlagen' }));
+    const up3 = await fritzClient
+      .uploadFritzNasTextFile(chosenPath, 'start-entencenter.sh', startScriptContent)
+      .catch(() => ({ ok: false, error: 'Web-API Upload fehlgeschlagen' }));
+    if (up1.ok && up2.ok && up3.ok) {
+      filesOk = true;
+      warning = null;
+    } else {
+      const upErr = up1.error || up2.error || up3.error;
+      if (upErr) {
+        warning = warning ? `${warning} · Web-API Upload: ${upErr}` : upErr;
+      }
+    }
+  }
+
+  remoteWriteOk = createSingleFolder ? dirsOk : dirsOk && filesOk;
 
   if (protocol === 'webdav') {
     const useTls = typeof body.useTls === 'boolean' ? body.useTls : parsed.explicitScheme !== 'http';
@@ -13868,7 +14157,7 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
         customCaPem: activeCert?.pem ?? null,
       });
       if (mkRes.ok || mkRes.status === 201 || mkRes.status === 405) {
-        remoteWriteOk = true;
+        dirsOk = true;
         for (const sub of relativeSubdirs) {
           await requestWithLocalTlsPolicy(`${scheme}://${host}${portSuffix}${chosenPath}/${sub}`, {
             method: 'MKCOL',
@@ -13879,7 +14168,7 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
           }).catch(() => null);
         }
         if (!createSingleFolder) {
-          await requestWithLocalTlsPolicy(
+          const putRes = await requestWithLocalTlsPolicy(
             `${scheme}://${host}${portSuffix}${chosenPath}/entencenter-backend.json`,
             {
               method: 'PUT',
@@ -13890,7 +14179,9 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
               customCaPem: activeCert?.pem ?? null,
             }
           ).catch(() => null);
+          filesOk = Boolean(putRes?.ok);
         }
+        remoteWriteOk = createSingleFolder ? dirsOk : dirsOk && filesOk;
       }
     } catch {
       warning =
@@ -13900,7 +14191,9 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
 
   if (!remoteWriteOk && !warning) {
     warning =
-      'Remote-Schreibzugriff auf dem NAS wurde nicht direkt bestätigt — bitte Schreibrechte in der FRITZ!Box aktivieren. Die Storage-Bridge bleibt ohne Verbindungsabbruch aktiv.';
+      dirsOk && !filesOk
+        ? `Ordnerstruktur unter "${chosenPath}" vorhanden, aber Dateien konnten nicht auf dem NAS gespeichert werden (prüfe SMB2 / Schreibrechte).`
+        : 'Remote-Schreibzugriff auf dem NAS wurde nicht direkt bestätigt — bitte Schreibrechte in der FRITZ!Box aktivieren. Die Storage-Bridge bleibt ohne Verbindungsabbruch aktiv.';
   }
 
   // 3. Falls Benutzer angemeldet ist und kein reiner Unterordner-Click war, Verbindung direkt aktualisieren (kein Abbruch)
@@ -13952,7 +14245,9 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
         : `Ordner "${chosenPath}" in der Storage-Bridge vorgemerkt (Remote-Schreibrechte prüfen).`
       : remoteWriteOk
         ? `EntenCenter-Backend unter "${chosenPath}" direkt auf ${host} erstellt & NAS-Bridge aktiv.`
-        : `EntenCenter-Backend-Struktur für "${chosenPath}" (${host}) als Storage-Bridge eingerichtet (kein direkter Remote-Schreibzugriff bestätigt).`,
+        : dirsOk && !filesOk
+          ? `Ordnerstruktur "${chosenPath}" vorhanden, aber Dateien konnten noch nicht auf ${host} geschrieben werden.`
+          : `EntenCenter-Backend-Struktur für "${chosenPath}" (${host}) als Storage-Bridge eingerichtet (kein direkter Remote-Schreibzugriff bestätigt).`,
     instructions: createSingleFolder
       ? [`Zielordner: ${chosenPath}`]
       : [
@@ -13964,6 +14259,170 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
   };
 
   res.json(responsePayload);
+});
+
+app.post('/api/nas/storage/write-file', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    protocol?: string;
+    host?: string;
+    port?: string | number;
+    shareOrPath?: string;
+    username?: string;
+    password?: string;
+    secret?: string;
+    fritzPassword?: string;
+    domainOrWorkgroup?: string;
+    useTls?: boolean;
+    targetPath?: string;
+    content?: string;
+    contentBase64?: string;
+    offset?: number;
+    append?: boolean;
+    createParentDirs?: boolean;
+  };
+  const parsed = parseNasHostInput(body.host || '', body.port ? String(body.port) : '');
+  const host = parsed.hostname || cleanHostInput(body.host || '').hostname;
+  const protocol = (body.protocol || 'fritz_upnp').toLowerCase();
+  const targetPath = `/${(body.targetPath || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  if (!host || targetPath === '/') {
+    res.status(400).json({ ok: false, error: 'Host und gültiger Ziel-Dateipfad erforderlich.' });
+    return;
+  }
+  const password = body.password ?? body.secret ?? body.fritzPassword ?? '';
+  const data = body.contentBase64
+    ? Buffer.from(body.contentBase64, 'base64')
+    : Buffer.from(body.content ?? '', 'utf8');
+
+  if (protocol === 'webdav') {
+    const useTls = typeof body.useTls === 'boolean' ? body.useTls : parsed.explicitScheme !== 'http';
+    const portNum = Number(body.port || parsed.port) || (useTls ? 5006 : 5005);
+    const scheme = useTls ? 'https' : 'http';
+    const portSuffix = (useTls && portNum === 443) || (!useTls && portNum === 80) ? '' : `:${portNum}`;
+    const settings = readJsonFile<NasSyncSettings>('settings.json', { syncMode: 'manual', lastScanTimestamp: null });
+    const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+    const activeCert = readCurrentSecurityCertificate(settings);
+    const authHeaders: Record<string, string> = {};
+    if (body.username || password) {
+      authHeaders.Authorization = `Basic ${Buffer.from(`${body.username || ''}:${password}`, 'utf8').toString('base64')}`;
+    }
+    try {
+      const putRes = await requestWithLocalTlsPolicy(`${scheme}://${host}${portSuffix}${targetPath}`, {
+        method: 'PUT',
+        headers: { ...authHeaders, 'Content-Type': 'application/octet-stream' },
+        body: data,
+        timeoutMs: 12000,
+        allowLocalSelfSignedTls,
+        customCaPem: activeCert?.pem ?? null,
+      });
+      res.json({
+        ok: putRes.ok,
+        transport: 'webdav',
+        filePath: targetPath,
+        bytesWritten: data.length,
+        verified: putRes.ok,
+        error: putRes.ok ? undefined : `WebDAV PUT HTTP ${putRes.status}`,
+      });
+    } catch (e) {
+      res.json({ ok: false, filePath: targetPath, error: e instanceof Error ? e.message : 'WebDAV-Schreibfehler' });
+    }
+    return;
+  }
+
+  const smbResult = await writeSmbFile({
+    host,
+    port: protocol === 'smb' && Number(body.port || parsed.port) > 0 ? Number(body.port || parsed.port) : 445,
+    targetPath,
+    shareOrPath: body.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    username: body.username || '',
+    password,
+    domainOrWorkgroup: body.domainOrWorkgroup,
+    data,
+    offset: body.offset,
+    append: body.append,
+    createParentDirs: body.createParentDirs,
+  }).catch((e) => ({ ok: false, filePath: targetPath, error: e instanceof Error ? e.message : 'SMB-Fehler' }));
+
+  if (smbResult.ok) {
+    res.json({ ...smbResult, transport: 'smb' });
+    return;
+  }
+
+  // Web-API Fallback für vollständige Dateien auf FRITZ!NAS
+  if (protocol === 'fritz_upnp' && !body.append && !(body.offset && body.offset > 0) && password) {
+    const useTls = typeof body.useTls === 'boolean' ? body.useTls : parsed.explicitScheme === 'https';
+    const portNum = Number(body.port || parsed.port) || (useTls ? 443 : 80);
+    const settings = readJsonFile<NasSyncSettings>('settings.json', { syncMode: 'manual', lastScanTimestamp: null });
+    const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+    const activeCert = readCurrentSecurityCertificate(settings);
+    const client = new FritzBoxSessionClient({
+      host,
+      port: portNum === 49000 || portNum === 49443 ? (useTls ? 443 : 80) : portNum,
+      useTls,
+      username: body.username || '',
+      password,
+      allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    const lastSlash = targetPath.lastIndexOf('/');
+    const parentDir = lastSlash <= 0 ? '/' : targetPath.slice(0, lastSlash);
+    const fileName = targetPath.slice(lastSlash + 1);
+    if (body.createParentDirs !== false && parentDir !== '/') {
+      const parentOfParent = getNasParentPath(parentDir) || '/';
+      const dirName = parentDir.split('/').filter(Boolean).pop() || '';
+      if (dirName) await client.createFritzNasDirectory(parentOfParent, dirName).catch(() => null);
+    }
+    const up = await client.uploadFritzNasTextFile(parentDir, fileName, data).catch((e) => ({
+      ok: false,
+      filePath: targetPath,
+      error: e instanceof Error ? e.message : 'Web-API Upload fehlgeschlagen',
+    }));
+    if (up.ok) {
+      res.json({ ok: true, transport: 'fritz_nas_api', filePath: targetPath, bytesWritten: data.length, verified: true });
+      return;
+    }
+    res.json({
+      ok: false,
+      filePath: targetPath,
+      error: [smbResult.error, up.error].filter(Boolean).join(' · '),
+    });
+    return;
+  }
+
+  res.json(smbResult);
+});
+
+app.post('/api/nas/storage/read-file', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    protocol?: string;
+    host?: string;
+    port?: string | number;
+    shareOrPath?: string;
+    username?: string;
+    password?: string;
+    secret?: string;
+    fritzPassword?: string;
+    domainOrWorkgroup?: string;
+    targetPath?: string;
+  };
+  const parsed = parseNasHostInput(body.host || '', body.port ? String(body.port) : '');
+  const host = parsed.hostname || cleanHostInput(body.host || '').hostname;
+  const protocol = (body.protocol || 'fritz_upnp').toLowerCase();
+  const targetPath = `/${(body.targetPath || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  const password = body.password ?? body.secret ?? body.fritzPassword ?? '';
+  if (!host || targetPath === '/' || !password) {
+    res.status(400).json({ ok: false, error: 'Host, Pfad und Passwort erforderlich.' });
+    return;
+  }
+  const result = await readSmbFile({
+    host,
+    port: protocol === 'smb' && Number(body.port || parsed.port) > 0 ? Number(body.port || parsed.port) : 445,
+    targetPath,
+    shareOrPath: body.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    username: body.username || '',
+    password,
+    domainOrWorkgroup: body.domainOrWorkgroup,
+  }).catch((e) => ({ ok: false, filePath: targetPath, error: e instanceof Error ? e.message : 'Lesefehler' }));
+  res.json(result);
 });
 
 // Modulare NAS-Verbindungsprofile (Lokal LAN + Externe NAS via DynDNS / Domain / VPN / Reverse Proxy)

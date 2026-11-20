@@ -16,9 +16,13 @@ import {
   normalizeNasBaseUrl,
   notifyLocalBufferUpdated,
   probeBridgeNasHealth,
+  readLocalBridgeCatalog,
+  readLocalBridgePathSettings,
+  readLocalBridgeScanSettings,
   readLocalProvisionedBackendForHost,
   resolveNasUrl,
   setNasBaseUrl,
+  syncEntenCenterDataToNasBridge,
   wakeNasFromSleep,
 } from './nasClient';
 import {
@@ -407,6 +411,9 @@ export interface NasBufferTransferResult {
   latencyMs?: number | null;
   bridgeTransportLabel?: string | null;
   wokeUp?: boolean;
+  remoteWriteVerified?: boolean;
+  remoteWriteWarning?: string | null;
+  transferredFilesCount?: number;
   mixedContentUrl?: string | null;
   diagnosis?: NativeServerDiagnosis | null;
   error?: string;
@@ -459,6 +466,7 @@ export async function testAndTransferLocalBufferToNas(options: {
   buffer: LocalOnboardingBuffer;
   overrideServerUrl?: string;
   overrideNasConnection?: NasRegistrationConnectionPayload | null;
+  overrideFritzCreds?: { username?: string; password?: string };
 }): Promise<NasBufferTransferResult> {
   const native = isNativeAndroidShell();
   const rawServerInput =
@@ -543,8 +551,20 @@ export async function testAndTransferLocalBufferToNas(options: {
           (rawServerInput.includes(':445') ? 'smb' : undefined));
     const directScope = options.buffer.connectionScope === 'internet' ? 'internet' : 'lan';
 
-    // Ohne :3000-Backend direkt über Storage-Bridge (FRITZ!NAS / SMB / WebDAV / SFTP) prüfen + ggf. aufwecken
+    // Ohne :3000-Backend direkt über Storage-Bridge (FRITZ!NAS / SMB / WebDAV / SFTP) prüfen + ggf. aufwecken + Daten übertragen
     if (directHost) {
+      const bridgeEffectiveUser =
+        options.overrideFritzCreds?.username?.trim() ||
+        effectiveNasConnForDirect?.fritzUsername?.trim() ||
+        effectiveNasConnForDirect?.username?.trim() ||
+        options.buffer.user.username;
+      const bridgeEffectivePass =
+        options.overrideFritzCreds?.password ||
+        effectiveNasConnForDirect?.fritzPassword ||
+        effectiveNasConnForDirect?.secret ||
+        options.buffer.user.password ||
+        '';
+
       let bridgeHealth = await probeBridgeNasHealth({
         host: directHost,
         port: effectiveNasConnForDirect?.port,
@@ -555,11 +575,8 @@ export async function testAndTransferLocalBufferToNas(options: {
       if (!bridgeHealth?.ok) {
         wakeRes = await wakeNasFromSleep({
           host: directHost,
-          username: effectiveNasConnForDirect?.username || options.buffer.user.username,
-          password:
-            effectiveNasConnForDirect?.fritzPassword ||
-            effectiveNasConnForDirect?.secret ||
-            options.buffer.user.password,
+          username: bridgeEffectiveUser,
+          password: bridgeEffectivePass,
           useTls: effectiveNasConnForDirect?.useTls,
           scope: directScope,
         }).catch(() => null);
@@ -593,8 +610,8 @@ export async function testAndTransferLocalBufferToNas(options: {
               effectiveNasConnForDirect?.backendPath ||
               effectiveNasConnForDirect?.shareOrPath ||
               provisionedEntry?.backendPath,
-            username: effectiveNasConnForDirect?.username || options.buffer.user.username,
-            password: effectiveNasConnForDirect?.secret || options.buffer.user.password,
+            username: bridgeEffectiveUser,
+            password: bridgeEffectivePass,
             domainOrWorkgroup: effectiveNasConnForDirect?.domainOrWorkgroup,
             useTls: effectiveNasConnForDirect?.useTls,
             ftpsTlsMode: effectiveNasConnForDirect?.ftpsTlsMode,
@@ -610,6 +627,7 @@ export async function testAndTransferLocalBufferToNas(options: {
           user: directRes.user,
           resolvedServerUrl: directHost,
           purgedLocalBuffer: true,
+          remoteWriteVerified: true,
           latencyMs: directRes.verification.latencyMs ?? bridgeHealth?.latencyMs ?? null,
         };
       }
@@ -618,16 +636,68 @@ export async function testAndTransferLocalBufferToNas(options: {
         effectiveNasConnForDirect?.backendProvisioned ||
           effectiveNasConnForDirect?.storageBridgeMode ||
           provisionedEntry ||
+          bridgeEffectivePass ||
           (directRes?.ok && directRes.verification?.protocolVerified)
       );
 
-      if (bridgeHealth?.ok && hasProvisionedOrCreds) {
+      if ((bridgeHealth?.ok || directRes?.ok) && hasProvisionedOrCreds) {
         const resolvedBackendPath =
           effectiveNasConnForDirect?.backendPath ||
           provisionedEntry?.backendPath ||
           effectiveNasConnForDirect?.shareOrPath ||
-          (bridgeHealth.fritzDetected ? '/FRITZ/EntenCenter-Backend' : '/EntenCenter-Backend');
-        const nextProtocol = effectiveProtoForTest || (bridgeHealth.smbOpen ? 'smb' : 'fritz_upnp');
+          (bridgeHealth?.fritzDetected || effectiveProtoForTest === 'fritz_upnp'
+            ? '/FRITZ/EntenCenter-Backend'
+            : '/EntenCenter-Backend');
+        const nextProtocol = effectiveProtoForTest || (bridgeHealth?.smbOpen ? 'smb' : 'fritz_upnp');
+
+        let remoteWriteVerified = false;
+        let transferredFilesCount = 0;
+        let remoteWriteWarning: string | null = null;
+
+        if (bridgeEffectivePass) {
+          const syncRes = await syncEntenCenterDataToNasBridge({
+            target: {
+              protocol: nextProtocol,
+              host: directHost,
+              port:
+                effectiveNasConnForDirect?.port ||
+                (bridgeHealth?.smbOpen ? '445' : bridgeHealth?.fritzHttpAvailable ? '80' : '443'),
+              shareOrPath: nextProtocol === 'fritz_upnp' ? 'FRITZ.NAS' : effectiveNasConnForDirect?.shareOrPath || '/',
+              username: bridgeEffectiveUser,
+              password: bridgeEffectivePass,
+              secret: bridgeEffectivePass,
+              fritzPassword: bridgeEffectivePass,
+              domainOrWorkgroup: effectiveNasConnForDirect?.domainOrWorkgroup,
+              useTls: effectiveNasConnForDirect?.useTls ?? false,
+              backendPath: resolvedBackendPath,
+            },
+            backendPath: resolvedBackendPath,
+            username: options.buffer.user.username,
+            displayName: options.buffer.user.displayName,
+            role: options.buffer.user.role,
+            fskLimit: options.buffer.user.fskLimit,
+            connectionScope: directScope,
+            catalog: readLocalBridgeCatalog(),
+            scanFolderSettings: readLocalBridgeScanSettings(),
+            pathSettings: readLocalBridgePathSettings(),
+          }).catch((e) => ({
+            ok: false,
+            backendPath: resolvedBackendPath,
+            writtenFiles: [],
+            verified: false,
+            error: e instanceof Error ? e.message : 'Übertragung auf das NAS fehlgeschlagen.',
+          }));
+
+          remoteWriteVerified = syncRes.ok && syncRes.verified;
+          transferredFilesCount = syncRes.writtenFiles.length;
+          remoteWriteWarning = syncRes.ok
+            ? null
+            : syncRes.error || 'Daten konnten nicht direkt auf das NAS geschrieben werden.';
+        } else {
+          remoteWriteWarning =
+            'Kein FRITZ!Box-/NAS-Passwort angegeben — bitte Zugangsdaten eingeben, damit Daten direkt auf das NAS übertragen werden können.';
+        }
+
         const updatedBuffer: LocalOnboardingBuffer = {
           ...options.buffer,
           serverUrl: rawServerInput ? normalizeNasBaseUrl(rawServerInput) || directHost : options.buffer.serverUrl || directHost,
@@ -636,17 +706,20 @@ export async function testAndTransferLocalBufferToNas(options: {
             host: directHost,
             port:
               effectiveNasConnForDirect?.port ||
-              (bridgeHealth.smbOpen ? '445' : bridgeHealth.fritzHttpAvailable ? '80' : '443'),
+              (bridgeHealth?.smbOpen ? '445' : bridgeHealth?.fritzHttpAvailable ? '80' : '443'),
             shareOrPath: effectiveNasConnForDirect?.shareOrPath || resolvedBackendPath,
-            username: effectiveNasConnForDirect?.username || options.buffer.user.username,
-            secret: effectiveNasConnForDirect?.secret || '',
-            fritzPassword: effectiveNasConnForDirect?.fritzPassword,
+            username: bridgeEffectiveUser,
+            secret: bridgeEffectivePass,
+            fritzUsername: bridgeEffectiveUser,
+            fritzPassword: bridgeEffectivePass,
             useTls: effectiveNasConnForDirect?.useTls ?? false,
             backendPath: resolvedBackendPath,
-            backendProvisioned: Boolean(effectiveNasConnForDirect?.backendProvisioned || provisionedEntry),
+            backendProvisioned: Boolean(
+              remoteWriteVerified || effectiveNasConnForDirect?.backendProvisioned || provisionedEntry
+            ),
             storageBridgeMode: true,
           },
-          lastTestError: null,
+          lastTestError: remoteWriteWarning,
           lastTestedAt: new Date().toISOString(),
         };
         writeLocalOnboardingBuffer(updatedBuffer);
@@ -656,15 +729,18 @@ export async function testAndTransferLocalBufferToNas(options: {
           user: toNasUserFromBuffer(updatedBuffer),
           resolvedServerUrl: directHost,
           purgedLocalBuffer: false,
+          remoteWriteVerified,
+          remoteWriteWarning,
+          transferredFilesCount,
           latencyMs:
             wakeRes?.latencyMs ??
-            bridgeHealth.latencyMs ??
+            bridgeHealth?.latencyMs ??
             directRes?.verification?.latencyMs ??
             null,
           bridgeTransportLabel:
             wakeRes?.transportLabel ??
-            bridgeHealth.transportLabel ??
-            (bridgeHealth.fritzDetected ? 'FRITZ!NAS Direkt (Storage-Bridge)' : 'SMB 2/3 Storage-Bridge'),
+            bridgeHealth?.transportLabel ??
+            (bridgeHealth?.fritzDetected ? 'FRITZ!NAS Direkt (Storage-Bridge)' : 'SMB 2/3 Storage-Bridge'),
           wokeUp: Boolean(wakeRes?.wokeUp),
         };
       }

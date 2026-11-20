@@ -107,19 +107,26 @@ import {
   normalizeNasBaseUrl,
   probeBridgeNasHealth,
   readAllLocalProvisionedBackends,
+  readFileFromNasBridge,
+  readLocalBridgeCatalog,
+  readLocalBridgeScanSettings,
   readLocalProvisionedBackendForHost,
   readSavedNasMacAddress,
   refreshSharedNasCertificateFromNas,
   resolveNasUrl,
   resolveNasWsUrl,
   runDeepNetworkDiagnostics,
+  saveLocalBridgeCatalog,
   saveLocalProvisionedBackendFolder,
   saveNasMacAddress,
   scanAlternativeNasPorts,
+  scanNasMediaFoldersBridge,
   setAutoPortFallbackEnabled,
   setNasBaseUrl,
   setPreferredAlternativePort,
+  upsertLocalBridgeCatalogItems,
   wakeNasFromSleep,
+  writeFileToNasBridge,
 } from './lib/nasClient';
 import { initDeviceDisplayListener } from './lib/deviceDisplay';
 import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
@@ -746,7 +753,52 @@ export default function App() {
   const loadAllNasData = useCallback(
     async (activeToken: string) => {
       if (isLocalFallbackToken(activeToken)) {
+        const localItems = readLocalBridgeCatalog().map((item) => ({
+          ...item,
+          coverUrl:
+            item.coverUrl ||
+            MARCENTE_ASSETS[
+              item.kind === 'series'
+                ? 'posterCyberBerlin'
+                : item.kind === 'image'
+                  ? 'coverNasBilder'
+                  : item.kind === 'music'
+                    ? 'coverNasMusik'
+                    : item.kind === 'video'
+                      ? 'coverNasVideo'
+                      : item.kind === 'other'
+                        ? 'coverNasSonstiges'
+                        : 'posterDarkMatter'
+            ],
+        }));
+        setLibraryItems(localItems);
         setLoadingData(false);
+        const buf = readLocalOnboardingBuffer();
+        const conn = buf?.nasConnection;
+        const pass = conn?.fritzPassword || conn?.secret || '';
+        const backendRoot = conn?.backendPath || '/FRITZ/EntenCenter-Backend';
+        if (conn?.host && pass) {
+          void readFileFromNasBridge({
+            protocol: conn.protocol,
+            host: conn.host,
+            port: conn.port,
+            shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
+            username: conn.username,
+            password: pass,
+            fritzPassword: pass,
+            useTls: conn.useTls,
+            targetPath: `${backendRoot.replace(/\/+$/, '')}/config/catalog.json`,
+          })
+            .then((res) => {
+              if (!res.ok || !res.content) return;
+              const parsed = JSON.parse(res.content) as NasMediaItem[];
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                const merged = upsertLocalBridgeCatalogItems(parsed);
+                setLibraryItems(merged);
+              }
+            })
+            .catch(() => null);
+        }
         return;
       }
       setLoadingData(true);
@@ -1639,14 +1691,18 @@ export default function App() {
         const res = await testAndTransferLocalBufferToNas({
           buffer: current,
           overrideServerUrl: fallbackServerInput.trim() || current.serverUrl,
+          overrideFritzCreds: {
+            username: fallbackFritzUser.trim() || undefined,
+            password: fallbackFritzPass || undefined,
+          },
         });
         if (res.ok && res.token && res.user) {
           persistStoredSession(res.token, res.user);
           setToken(res.token);
           setUser(res.user);
-          setFallbackSyncError(null);
           setFallbackDiagnosis(null);
           if (!isLocalFallbackToken(res.token)) {
+            setFallbackSyncError(null);
             setFallbackBuffer(null);
             setFallbackSyncNotice(
               'NAS-Verbindung erfolgreich! Lokale Daten wurden übertragen und der Initial-Puffer automatisch gelöscht.'
@@ -1668,11 +1724,20 @@ export default function App() {
               setNasMountPath(mount);
             }
             setNasLastHeartbeat(new Date().toISOString());
-            setFallbackSyncNotice(
-              res.wokeUp
-                ? `NAS / FRITZ!NAS aus dem Ruhemodus geweckt & aktiv (${res.resolvedServerUrl ?? effectiveBridgeHost}${typeof res.latencyMs === 'number' ? ` · ${res.latencyMs} ms` : ''}).`
-                : `FRITZ!NAS / Storage-Bridge aktiv & online (${res.resolvedServerUrl ?? effectiveBridgeHost}${typeof res.latencyMs === 'number' ? ` · ${res.latencyMs} ms` : ''}).`
-            );
+            if (res.remoteWriteVerified) {
+              setFallbackSyncError(null);
+              setFallbackSyncNotice(
+                `${res.wokeUp ? 'NAS geweckt & ' : ''}Daten erfolgreich auf das NAS übertragen (${res.transferredFilesCount ?? 0} Dateien unter ${mount ?? '/FRITZ/EntenCenter-Backend'} verifiziert · ${res.resolvedServerUrl ?? effectiveBridgeHost}).`
+              );
+            } else {
+              setFallbackSyncError(
+                res.remoteWriteWarning ||
+                  'FRITZ!NAS ist erreichbar, aber das Schreiben der Dateien wurde abgelehnt. Bitte Schreibrechte im FRITZ!Box-Benutzer & SMB2 prüfen.'
+              );
+              setFallbackSyncNotice(
+                `NAS erreichbar (${res.resolvedServerUrl ?? effectiveBridgeHost}${typeof res.latencyMs === 'number' ? ` · ${res.latencyMs} ms` : ''}), Dateischreiben noch ausstehend.`
+              );
+            }
           }
           return;
         }
@@ -2496,6 +2561,98 @@ export default function App() {
     if (!token || scanningNas) return;
     setScanningNas(true);
     try {
+      if (isLocalFallbackToken(token)) {
+        const currentBuf = fallbackBuffer ?? readLocalOnboardingBuffer();
+        const conn = currentBuf?.nasConnection;
+        const scanCfg = readLocalBridgeScanSettings();
+        const effectivePass = fallbackFritzPass || conn?.fritzPassword || conn?.secret || '';
+        if (conn?.host && effectivePass) {
+          const scanRes = await scanNasMediaFoldersBridge({
+            target: {
+              protocol: conn.protocol,
+              host: conn.host,
+              port: conn.port,
+              shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
+              username: fallbackFritzUser.trim() || conn.username || '',
+              password: effectivePass,
+              fritzPassword: effectivePass,
+              useTls: conn.useTls,
+            },
+            scanMode: scanCfg.scanMode,
+            folders: scanCfg.selectedFolders,
+          });
+          if (scanRes.ok) {
+            const existing = readLocalBridgeCatalog();
+            const knownPaths = new Set(existing.map((i) => i.nasPath.toLowerCase()));
+            const discoveredItems: NasMediaItem[] = [];
+            for (const f of scanRes.files) {
+              if (knownPaths.has(f.path.toLowerCase())) continue;
+              const coverKey: keyof typeof MARCENTE_ASSETS =
+                f.inferredKind === 'series'
+                  ? 'posterCyberBerlin'
+                  : f.inferredKind === 'image'
+                    ? 'coverNasBilder'
+                    : f.inferredKind === 'music'
+                      ? 'coverNasMusik'
+                      : f.inferredKind === 'video'
+                        ? 'coverNasVideo'
+                        : f.inferredKind === 'other'
+                          ? 'coverNasSonstiges'
+                          : 'posterDarkMatter';
+              discoveredItems.push({
+                id: `nas-scan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                tmdbId: Math.floor(100000 + Math.random() * 800000),
+                title: f.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || f.name,
+                kind: f.inferredKind,
+                genre: f.inferredKind === 'series' ? 'Serie' : f.inferredKind === 'movie' ? 'Film' : 'Medien',
+                year: new Date().getFullYear(),
+                coverUrl: MARCENTE_ASSETS[coverKey],
+                synopsis: `Beim NAS-Ordnerscan in „${f.dirPath}“ entdeckt (${f.name}).`,
+                codec: f.inferredKind === 'image' ? 'Bild' : f.inferredKind === 'music' ? 'Audio' : 'Video-Stream',
+                audioTracks: f.inferredKind === 'image' || f.inferredKind === 'other' ? [] : ['Deutsch'],
+                subtitles: [],
+                totalDurationMinutes: f.inferredKind === 'movie' ? 105 : 42,
+                watchedMinutes: 0,
+                episodesWatchedCount: 0,
+                lastWatchedAt: null,
+                addedAt: new Date().toISOString(),
+                nasPath: f.path,
+                fileFormat: f.name.split('.').pop()?.toUpperCase() || 'FILE',
+                fileSize: f.sizeBytes > 1024 * 1024 ? `${(f.sizeBytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(f.sizeBytes / 1024))} KB`,
+                inWatchlist: false,
+                fsk: 0,
+              });
+            }
+            const merged = discoveredItems.length > 0 ? upsertLocalBridgeCatalogItems(discoveredItems) : existing;
+            saveLocalBridgeCatalog(merged);
+            setLibraryItems(merged);
+            const backendRoot = (conn.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
+            void writeFileToNasBridge({
+              protocol: conn.protocol,
+              host: conn.host,
+              port: conn.port,
+              shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
+              username: fallbackFritzUser.trim() || conn.username || '',
+              password: effectivePass,
+              fritzPassword: effectivePass,
+              useTls: conn.useTls,
+              targetPath: `${backendRoot}/config/catalog.json`,
+              content: JSON.stringify(merged, null, 2),
+              contentType: 'application/json; charset=utf-8',
+            });
+            setLastScanTs(new Date().toISOString());
+            setFallbackSyncNotice(
+              discoveredItems.length > 0
+                ? `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${discoveredItems.length} neue Dateien gefunden.`
+                : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): Keine neuen Medien hinzugekommen.`
+            );
+          } else if (scanRes.error) {
+            setFallbackSyncError(scanRes.error);
+          }
+        }
+        return;
+      }
+
       const res = await fetch('/api/nas/sync/run', {
         method: 'POST',
         headers: authHeaders,

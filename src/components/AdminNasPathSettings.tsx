@@ -16,7 +16,14 @@ import {
   AdminNasPathSettingsResponse,
   MediaKind,
 } from '../types/marcente';
-import { isLocalFallbackToken } from '../lib/localBufferStore';
+import {
+  isLocalFallbackToken,
+  readLocalOnboardingBuffer,
+} from '../lib/localBufferStore';
+import {
+  saveLocalBridgePathSettings,
+  writeFileToNasBridge,
+} from '../lib/nasClient';
 
 const LOCAL_PATH_SETTINGS_KEY = 'entencenter_local_admin_path_settings_v1';
 
@@ -146,6 +153,7 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
           updatedBy: 'local-buffer',
         };
         window.localStorage.setItem(LOCAL_PATH_SETTINGS_KEY, JSON.stringify(nextLocal));
+        saveLocalBridgePathSettings(nextLocal);
         setSaved(nextLocal);
         setDraft(nextLocal);
         const resolvedFile = `${nextLocal.vaultBasePath.replace(/\/+$/, '')}/${nextLocal.vaultFileName}`;
@@ -156,9 +164,38 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
           writable: true,
         });
         onPathsSaved?.(nextLocal);
-        setNotice(
-          `Pfad-Einstellungen im On-Device-Puffer gespeichert (${resolvedFile}).`
-        );
+
+        const buf = readLocalOnboardingBuffer();
+        const conn = buf?.nasConnection;
+        const pass = conn?.fritzPassword || conn?.secret || '';
+        const backendRoot = (conn?.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
+        if (conn?.host && pass) {
+          const wr = await writeFileToNasBridge({
+            protocol: conn.protocol,
+            host: conn.host,
+            port: conn.port,
+            shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
+            username: conn.username,
+            password: pass,
+            fritzPassword: pass,
+            useTls: conn.useTls,
+            targetPath: `${backendRoot}/config/path-settings.json`,
+            content: JSON.stringify(nextLocal, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          });
+          if (wr.ok) {
+            setNotice(
+              `Pfad-Einstellungen direkt auf ${conn.host} (${wr.filePath}) und in der Storage-Bridge gespeichert.`
+            );
+          } else {
+            setNotice(`Pfad-Einstellungen lokal gespeichert (${resolvedFile}).`);
+            setError(wr.error || 'Direktschreiben auf das NAS fehlgeschlagen.');
+          }
+        } else {
+          setNotice(
+            `Pfad-Einstellungen im On-Device-Puffer gespeichert (${resolvedFile}).`
+          );
+        }
       } catch {
         setError('Pfad-Einstellungen konnten lokal nicht gespeichert werden.');
       } finally {

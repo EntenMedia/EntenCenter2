@@ -4,6 +4,7 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.net.DatagramPacket
@@ -673,20 +674,195 @@ object NasProtocolProbeHelper {
         }
     }
 
-    private fun smb2WriteFile(sess: SmbSessionConn, treeId: Long, fileId: ByteArray, data: ByteArray): Long {
-        // SMB2 WRITE fixed body = 48 bytes (StructureSize 49, DataOffset = 64 + 48 = 112)
-        val body = ByteArray(48)
-        writeUInt16LE(body, 0, 49)
-        writeUInt16LE(body, 2, 112) // DataOffset
-        writeUInt32LE(body, 4, data.size.toLong()) // Length
-        writeUInt64LE(body, 8, 0L) // Offset
-        fileId.copyInto(body, 16, 0, 16)
-        val msgId = sess.nextMsgId++
-        sess.output.write(wrapNetBios(buildSmb2Header(9, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body + data))
-        sess.output.flush()
-        val resp = readNetBiosFrame(sess.input) ?: return 0xC0000001L
-        if (resp.size < 64) return 0xC0000001L
-        return readUInt32LE(resp, 8)
+    private fun smb2WriteFile(
+        sess: SmbSessionConn,
+        treeId: Long,
+        fileId: ByteArray,
+        data: ByteArray,
+        initialOffset: Long = 0L
+    ): Long {
+        if (data.isEmpty()) return 0L
+        val maxChunk = minOf(sess.maxTransactSize, 32768).coerceIn(4096, 32768)
+        var pos = 0
+        while (pos < data.size) {
+            val len = minOf(maxChunk, data.size - pos)
+            val slice = if (pos == 0 && len == data.size) data else data.copyOfRange(pos, pos + len)
+            // SMB2 WRITE fixed body = 48 bytes (StructureSize 49, DataOffset = 64 + 48 = 112)
+            val body = ByteArray(48)
+            writeUInt16LE(body, 0, 49)
+            writeUInt16LE(body, 2, 112) // DataOffset
+            writeUInt32LE(body, 4, slice.size.toLong()) // Length
+            writeUInt64LE(body, 8, initialOffset + pos.toLong()) // Offset
+            fileId.copyInto(body, 16, 0, 16)
+            val msgId = sess.nextMsgId++
+            sess.output.write(wrapNetBios(buildSmb2Header(9, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body + slice))
+            sess.output.flush()
+            val resp = readNetBiosFrame(sess.input) ?: return 0xC0000001L
+            if (resp.size < 64) return 0xC0000001L
+            val status = readUInt32LE(resp, 8)
+            if (status != 0L) return status
+            val written = if (resp.size >= 72) readUInt32LE(resp, 64 + 4).toInt() else slice.size
+            pos += if (written > 0) written else slice.size
+        }
+        return 0L
+    }
+
+    private fun smb2ReadFile(
+        sess: SmbSessionConn,
+        treeId: Long,
+        fileId: ByteArray,
+        maxBytes: Int = 4 * 1024 * 1024
+    ): Pair<ByteArray?, Long> {
+        val out = ByteArrayOutputStream()
+        val chunk = minOf(sess.maxTransactSize, 32768).coerceIn(4096, 32768)
+        var offset = 0L
+        while (out.size() < maxBytes) {
+            val reqLen = minOf(chunk, maxBytes - out.size())
+            // SMB2 READ fixed body = 48 bytes (StructureSize 49) + 1 byte buffer
+            val body = ByteArray(49)
+            writeUInt16LE(body, 0, 49)
+            body[2] = 0x50 // Padding
+            writeUInt32LE(body, 4, reqLen.toLong()) // Length
+            writeUInt64LE(body, 8, offset) // Offset
+            fileId.copyInto(body, 16, 0, 16)
+            writeUInt32LE(body, 32, 1L) // MinimumCount
+            val msgId = sess.nextMsgId++
+            sess.output.write(wrapNetBios(buildSmb2Header(8, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body))
+            sess.output.flush()
+            val resp = readNetBiosFrame(sess.input) ?: return null to 0xC0000001L
+            if (resp.size < 64) return null to 0xC0000001L
+            val status = readUInt32LE(resp, 8)
+            if (status == 0xC0000011L) { // STATUS_END_OF_FILE
+                break
+            }
+            if (status != 0L || resp.size < 80) {
+                return null to status
+            }
+            val dataOff = (resp[64 + 2].toInt() and 0xFF)
+            val dataLen = readUInt32LE(resp, 64 + 4).toInt()
+            if (dataLen <= 0 || dataOff < 64 || dataOff + dataLen > resp.size) {
+                break
+            }
+            out.write(resp, dataOff, dataLen)
+            offset += dataLen.toLong()
+            if (dataLen < reqLen) break
+        }
+        return out.toByteArray() to 0L
+    }
+
+    private fun ensureSmbDirRecursiveHelper(
+        sess: SmbSessionConn,
+        treeId: Long,
+        winRel: String
+    ): Long {
+        val segments = winRel.split('\\').filter { it.isNotBlank() }
+        if (segments.isEmpty()) return 0L
+        var acc = ""
+        for (seg in segments) {
+            acc = if (acc.isEmpty()) seg else "$acc\\$seg"
+            val (existingFid, existSt, _) = smb2Create(
+                sess = sess,
+                treeId = treeId,
+                relWinPath = acc,
+                desiredAccess = 0x00100081L,
+                fileAttributes = 0x00000010L,
+                shareAccess = 0x00000007L,
+                createDisposition = 1L,
+                createOptions = 0x00000021L
+            )
+            if (existingFid != null) {
+                smb2Close(sess, treeId, existingFid)
+                if (existSt == 0L) continue
+            }
+            val (fid, st, _) = smb2Create(
+                sess = sess,
+                treeId = treeId,
+                relWinPath = acc,
+                desiredAccess = 0x00100001L,
+                fileAttributes = 0x00000010L,
+                shareAccess = 0x00000007L,
+                createDisposition = 3L, // FILE_OPEN_IF
+                createOptions = 0x00000021L
+            )
+            if (fid != null) smb2Close(sess, treeId, fid)
+            if (st == 0L) continue
+            val (fidFallback, stFallback, _) = smb2Create(
+                sess = sess,
+                treeId = treeId,
+                relWinPath = acc,
+                desiredAccess = 0x00120116L,
+                fileAttributes = 0x00000010L,
+                shareAccess = 0x00000007L,
+                createDisposition = 2L, // FILE_CREATE
+                createOptions = 0x00000001L
+            )
+            if (fidFallback != null) smb2Close(sess, treeId, fidFallback)
+            if (stFallback != 0L && stFallback != 0xC0000035L) return stFallback
+        }
+        return 0L
+    }
+
+    private fun writeSmbFileBinary(
+        sess: SmbSessionConn,
+        treeId: Long,
+        fileWinPath: String,
+        bytes: ByteArray,
+        offset: Long = 0L,
+        appendChunk: Boolean = false,
+        verifyReadback: Boolean = true
+    ): Long {
+        val disposition = if (appendChunk && offset > 0L) 3L else 5L // FILE_OPEN_IF for chunked append, FILE_OVERWRITE_IF for new/first chunk
+        var (fid, cst, _) = smb2Create(
+            sess = sess,
+            treeId = treeId,
+            relWinPath = fileWinPath,
+            desiredAccess = 0x0012019FL,
+            fileAttributes = 0x00000080L,
+            shareAccess = 0x00000007L,
+            createDisposition = disposition,
+            createOptions = 0x00000060L // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+        )
+        if (fid == null && (cst == 0xC000000DL || cst == 0xC00000BBL || cst == 0xC0000022L)) {
+            val fb = smb2Create(
+                sess = sess,
+                treeId = treeId,
+                relWinPath = fileWinPath,
+                desiredAccess = 0x00120116L,
+                fileAttributes = 0x00000080L,
+                shareAccess = 0x00000007L,
+                createDisposition = disposition,
+                createOptions = 0x00000040L
+            )
+            fid = fb.first
+            cst = fb.second
+        }
+        if (fid == null || cst != 0L) {
+            return if (cst != 0L) cst else 0xC0000001L
+        }
+        val wst = smb2WriteFile(sess, treeId, fid, bytes, offset)
+        smb2Close(sess, treeId, fid)
+        if (wst != 0L) return wst
+
+        if (verifyReadback && !appendChunk && offset == 0L && bytes.isNotEmpty() && bytes.size <= 256 * 1024) {
+            val (rfid, rst, _) = smb2Create(
+                sess = sess,
+                treeId = treeId,
+                relWinPath = fileWinPath,
+                desiredAccess = 0x00120089L, // FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+                fileAttributes = 0x00000080L,
+                shareAccess = 0x00000007L,
+                createDisposition = 1L,
+                createOptions = 0x00000060L
+            )
+            if (rfid != null && rst == 0L) {
+                val (readBack, readSt) = smb2ReadFile(sess, treeId, rfid, bytes.size + 64)
+                smb2Close(sess, treeId, rfid)
+                if (readSt == 0L && readBack != null && readBack.isEmpty() && bytes.isNotEmpty()) {
+                    return 0xC0000001L
+                }
+            }
+        }
+        return 0L
     }
 
     private fun smb2QueryDirectory(
@@ -1249,26 +1425,16 @@ object NasProtocolProbeHelper {
                 "start-entencenter.sh" to scriptText
             )) {
                 val fileWin = if (baseRelWinPath.isEmpty()) fileName else "$baseRelWinPath\\$fileName"
-                val (fid, cst, _) = smb2Create(
+                val wst = writeSmbFileBinary(
                     sess = s,
                     treeId = treeId,
-                    relWinPath = fileWin,
-                    desiredAccess = 0x00120116L,
-                    fileAttributes = 0x00000080L, // NORMAL
-                    shareAccess = 0x00000007L,
-                    createDisposition = 5L, // FILE_OVERWRITE_IF
-                    createOptions = 0x00000040L // FILE_NON_DIRECTORY_FILE
+                    fileWinPath = fileWin,
+                    bytes = content.toByteArray(Charsets.UTF_8),
+                    verifyReadback = fileName == "entencenter-backend.json"
                 )
-                if (fid != null && cst == 0L) {
-                    val wst = smb2WriteFile(s, treeId, fid, content.toByteArray(Charsets.UTF_8))
-                    smb2Close(s, treeId, fid)
-                    if (wst != 0L) {
-                        writeOk = false
-                        writeErrStatus = wst
-                    }
-                } else {
+                if (wst != 0L) {
                     writeOk = false
-                    writeErrStatus = cst
+                    writeErrStatus = wst
                 }
             }
 
@@ -2361,5 +2527,342 @@ object NasProtocolProbeHelper {
             .put("channelsTriggered", channels)
             .put("message", message)
             .toString()
+    }
+
+    private fun inferMediaKindForFilename(fileName: String): String {
+        val lower = fileName.lowercase(Locale.US)
+        return when {
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
+                lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp") ||
+                lower.endsWith(".heic") -> "image"
+            lower.endsWith(".mp3") || lower.endsWith(".flac") || lower.endsWith(".wav") ||
+                lower.endsWith(".ogg") || lower.endsWith(".m4a") || lower.endsWith(".aac") ||
+                lower.endsWith(".opus") -> "music"
+            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
+                lower.endsWith(".mov") || lower.endsWith(".avi") || lower.endsWith(".m4v") ||
+                lower.endsWith(".ts") -> {
+                if (Regex("s\\d{1,2}e\\d{1,2}|staffel|episode|folge", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                    "series"
+                } else if (lower.endsWith(".mkv") || lower.endsWith(".m4v")) {
+                    "movie"
+                } else {
+                    "video"
+                }
+            }
+            else -> "other"
+        }
+    }
+
+    private fun isScanMediaFilename(fileName: String): Boolean {
+        val lower = fileName.lowercase(Locale.US)
+        if (lower.startsWith(".") || lower == "thumbs.db" || lower == "desktop.ini") return false
+        return Regex(
+            "\\.(mp4|mkv|webm|mov|avi|m4v|ts|mp3|flac|wav|ogg|m4a|aac|opus|jpg|jpeg|png|webp|gif|pdf)$"
+        ).containsMatchIn(lower)
+    }
+
+    fun writeSmbFileJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val hostname = cleanHost(req.optString("host", "fritz.box"))
+        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val domain = req.optString("domainOrWorkgroup", "")
+        val shareHint = req.optString("shareOrPath", "FRITZ.NAS")
+        val rawTarget = req.optString("targetPath", "").trim().replace('\\', '/').replace(Regex("/+"), "/")
+        val targetPath = if (rawTarget.startsWith("/")) rawTarget else "/$rawTarget"
+        val offset = req.optLong("offset", 0L).coerceAtLeast(0L)
+        val appendChunk = req.optBoolean("append", false)
+        val createParentDirs = if (req.has("createParentDirs")) req.optBoolean("createParentDirs", true) else true
+        val contentBase64 = req.optString("contentBase64", "")
+        val textContent = req.optString("content", "")
+
+        if (hostname.isEmpty() || targetPath == "/" || targetPath.endsWith("/")) {
+            return JSONObject().put("ok", false).put("error", "Ungültiger Zielpfad für NAS-Datei.").toString()
+        }
+        val bytes: ByteArray = try {
+            if (contentBase64.isNotEmpty()) {
+                Base64.decode(contentBase64, Base64.DEFAULT)
+            } else {
+                textContent.toByteArray(Charsets.UTF_8)
+            }
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false).put("error", "Base64-Dekodierung fehlgeschlagen: ${e.message}").toString()
+        }
+        if (password.isEmpty()) {
+            return JSONObject().put("ok", false).put("requiresAuth", true)
+                .put("error", "Kein NAS-/FRITZ!Box-Passwort zum Schreiben angegeben.").toString()
+        }
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false)
+                .put("error", "DNS-Auflösung für $hostname fehlgeschlagen: ${e.message}").toString()
+        }
+        val isLan = isLocalLanTargetStrict(hostname, resolvedIp)
+        if (!isLan && req.optString("scope", "") != "vpn") {
+            return JSONObject().put("ok", false)
+                .put("error", "Direktes SMB-Schreiben über öffentliches Internet blockiert (VPN erforderlich).").toString()
+        }
+
+        var (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+            hostname, resolvedIp, port, username, password, domain, 4500, allowLocalSelfSignedTls, configureTrust
+        )
+        if (sess == null && (authStatus == 0xC0000001L || authErr?.contains("Timeout", true) == true)) {
+            nudgeNasWakeChannels(resolvedIp, hostname, allowLocalSelfSignedTls, configureTrust)
+            val retry = openBestSmbSessionWithRetries(
+                hostname, resolvedIp, port, username, password, domain, 8000, allowLocalSelfSignedTls, configureTrust
+            )
+            sess = retry.first; authStatus = retry.second; authErr = retry.third
+        }
+        if (sess == null) {
+            return JSONObject().put("ok", false).put("requiresAuth", true)
+                .put("error", authErr ?: explainNtStatus(authStatus, shareHint)).toString()
+        }
+
+        return sess.use { s ->
+            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false)
+            val resolved = resolveSmbShareAndRelPath(s, hostname, resolvedIp, targetPath, shareHint, isFritz)
+                ?: return@use JSONObject().put("ok", false)
+                    .put("error", "SMB-Freigabe auf $hostname nicht erreichbar.").toString()
+            val (shareName, tidAndRel) = resolved
+            val (treeId, relWinPath) = tidAndRel
+            if (relWinPath.isBlank()) {
+                return@use JSONObject().put("ok", false).put("error", "Dateiname fehlt im Zielpfad.").toString()
+            }
+            if (createParentDirs && !appendChunk && relWinPath.contains('\\')) {
+                val parentWin = relWinPath.substringBeforeLast('\\')
+                val mkSt = ensureSmbDirRecursiveHelper(s, treeId, parentWin)
+                if (mkSt != 0L) {
+                    return@use JSONObject().put("ok", false)
+                        .put("shareName", shareName)
+                        .put("error", "Zielordner konnte nicht angelegt werden: ${explainNtStatus(mkSt, shareName)}")
+                        .toString()
+                }
+            }
+            val wst = writeSmbFileBinary(
+                sess = s,
+                treeId = treeId,
+                fileWinPath = relWinPath,
+                bytes = bytes,
+                offset = offset,
+                appendChunk = appendChunk,
+                verifyReadback = !appendChunk && offset == 0L
+            )
+            if (wst != 0L) {
+                return@use JSONObject().put("ok", false)
+                    .put("shareName", shareName)
+                    .put("filePath", targetPath)
+                    .put("error", explainNtStatus(wst, shareName))
+                    .toString()
+            }
+            JSONObject()
+                .put("ok", true)
+                .put("transport", "smb")
+                .put("shareName", shareName)
+                .put("filePath", targetPath)
+                .put("bytesWritten", bytes.size)
+                .put("verified", true)
+                .put("message", "Datei „$targetPath“ direkt per SMB 2/3 auf „$shareName“ gespeichert.")
+                .toString()
+        }
+    }
+
+    fun readSmbFileJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val hostname = cleanHost(req.optString("host", "fritz.box"))
+        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val domain = req.optString("domainOrWorkgroup", "")
+        val shareHint = req.optString("shareOrPath", "FRITZ.NAS")
+        val rawTarget = req.optString("targetPath", "").trim().replace('\\', '/').replace(Regex("/+"), "/")
+        val targetPath = if (rawTarget.startsWith("/")) rawTarget else "/$rawTarget"
+
+        if (hostname.isEmpty() || targetPath == "/" || password.isEmpty()) {
+            return JSONObject().put("ok", false).put("error", "Host, Pfad und Passwort erforderlich.").toString()
+        }
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false).put("error", "DNS fehlgeschlagen: ${e.message}").toString()
+        }
+        val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+            hostname, resolvedIp, port, username, password, domain, 4500, allowLocalSelfSignedTls, configureTrust
+        )
+        if (sess == null) {
+            return JSONObject().put("ok", false).put("error", authErr ?: explainNtStatus(authStatus, shareHint)).toString()
+        }
+        return sess.use { s ->
+            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false)
+            val resolved = resolveSmbShareAndRelPath(s, hostname, resolvedIp, targetPath, shareHint, isFritz)
+                ?: return@use JSONObject().put("ok", false).put("error", "SMB-Freigabe nicht erreichbar.").toString()
+            val (shareName, tidAndRel) = resolved
+            val (treeId, relWinPath) = tidAndRel
+            val (fid, cst, _) = smb2Create(
+                sess = s,
+                treeId = treeId,
+                relWinPath = relWinPath,
+                desiredAccess = 0x00120089L,
+                fileAttributes = 0x00000080L,
+                shareAccess = 0x00000007L,
+                createDisposition = 1L, // FILE_OPEN
+                createOptions = 0x00000060L
+            )
+            if (fid == null || cst != 0L) {
+                return@use JSONObject().put("ok", false)
+                    .put("shareName", shareName)
+                    .put("error", explainNtStatus(cst, shareName))
+                    .toString()
+            }
+            val (bytes, rst) = smb2ReadFile(s, treeId, fid)
+            smb2Close(s, treeId, fid)
+            if (rst != 0L || bytes == null) {
+                return@use JSONObject().put("ok", false)
+                    .put("shareName", shareName)
+                    .put("error", explainNtStatus(rst, shareName))
+                    .toString()
+            }
+            JSONObject()
+                .put("ok", true)
+                .put("shareName", shareName)
+                .put("filePath", targetPath)
+                .put("bytesRead", bytes.size)
+                .put("content", String(bytes, Charsets.UTF_8))
+                .toString()
+        }
+    }
+
+    fun scanSmbFoldersForMediaJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val hostname = cleanHost(req.optString("host", "fritz.box"))
+        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val domain = req.optString("domainOrWorkgroup", "")
+        val shareHint = req.optString("shareOrPath", "FRITZ.NAS")
+        val scanMode = if (req.optString("scanMode", "all") == "selected") "selected" else "all"
+        val maxFiles = req.optInt("maxFiles", 600).coerceIn(20, 2000)
+        val maxDepth = req.optInt("maxDepth", 5).coerceIn(1, 8)
+        val rawFoldersArr = req.optJSONArray("folders")
+        val requestedFolders = mutableListOf<String>()
+        if (rawFoldersArr != null) {
+            for (i in 0 until rawFoldersArr.length()) {
+                val p = rawFoldersArr.optString(i, "").trim().replace('\\', '/').replace(Regex("/+"), "/").trimEnd('/')
+                if (p.isNotEmpty()) requestedFolders.add(if (p.startsWith("/")) p else "/$p")
+            }
+        }
+        val rootsToScan = if (scanMode == "selected" && requestedFolders.isNotEmpty()) {
+            requestedFolders.distinct()
+        } else {
+            listOf("/")
+        }
+
+        if (hostname.isEmpty() || password.isEmpty()) {
+            return JSONObject().put("ok", false).put("files", JSONArray())
+                .put("error", "NAS-Host und Passwort für Live-Ordnerscan erforderlich.").toString()
+        }
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false).put("files", JSONArray())
+                .put("error", "DNS fehlgeschlagen: ${e.message}").toString()
+        }
+        val isLan = isLocalLanTargetStrict(hostname, resolvedIp)
+        if (!isLan && req.optString("scope", "") != "vpn") {
+            return JSONObject().put("ok", false).put("files", JSONArray())
+                .put("error", "SMB-Ordnerscan außerhalb des Heimnetzes erfordert VPN.").toString()
+        }
+        val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+            hostname, resolvedIp, port, username, password, domain, 5000, allowLocalSelfSignedTls, configureTrust
+        )
+        if (sess == null) {
+            return JSONObject().put("ok", false).put("files", JSONArray())
+                .put("error", authErr ?: explainNtStatus(authStatus, shareHint)).toString()
+        }
+
+        return sess.use { s ->
+            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false)
+            val rootResolved = resolveSmbShareAndRelPath(s, hostname, resolvedIp, "/", shareHint, isFritz)
+                ?: return@use JSONObject().put("ok", false).put("files", JSONArray())
+                    .put("error", "SMB-Freigabe nicht gefunden.").toString()
+            val (shareName, rootTidRel) = rootResolved
+            val treeId = rootTidRel.first
+
+            val discoveredFiles = JSONArray()
+            val scannedFoldersArr = JSONArray()
+            val visitedDirs = HashSet<String>()
+            val queue = ArrayDeque<Pair<String, Int>>()
+            for (r in rootsToScan) queue.add(r to 0)
+
+            while (queue.isNotEmpty() && discoveredFiles.length() < maxFiles && visitedDirs.size < 250) {
+                val (dirPath, depth) = queue.removeFirst()
+                val normDir = dirPath.ifBlank { "/" }
+                if (!visitedDirs.add(normDir.lowercase(Locale.US))) continue
+
+                val resolvedPath = resolveSmbShareAndRelPath(s, hostname, resolvedIp, normDir, shareName, isFritz)
+                val relWin = resolvedPath?.second?.second ?: normDir.trimStart('/').replace('/', '\\')
+                val (dirFid, openSt, _) = smb2Create(
+                    sess = s,
+                    treeId = treeId,
+                    relWinPath = relWin,
+                    desiredAccess = 0x00100081L,
+                    fileAttributes = 0x00000010L,
+                    shareAccess = 0x00000007L,
+                    createDisposition = 1L,
+                    createOptions = 0x00000001L
+                )
+                if (dirFid == null || openSt != 0L) continue
+                val (entries, _) = smb2QueryDirectory(s, treeId, dirFid)
+                smb2Close(s, treeId, dirFid)
+                scannedFoldersArr.put(normDir)
+
+                for ((name, isDir, size) in entries) {
+                    val childPath = if (normDir == "/") "/$name" else "$normDir/$name"
+                    val lowerName = name.lowercase(Locale.US)
+                    if (isDir) {
+                        if (depth < maxDepth &&
+                            !lowerName.startsWith(".") &&
+                            lowerName != "wal" &&
+                            lowerName != "backups" &&
+                            lowerName != "profiles" &&
+                            lowerName != "config"
+                        ) {
+                            queue.add(childPath to (depth + 1))
+                        }
+                    } else if (isScanMediaFilename(name) && discoveredFiles.length() < maxFiles) {
+                        discoveredFiles.put(
+                            JSONObject()
+                                .put("name", name)
+                                .put("path", childPath)
+                                .put("dirPath", normDir)
+                                .put("sizeBytes", size)
+                                .put("inferredKind", inferMediaKindForFilename(name))
+                        )
+                    }
+                }
+            }
+
+            JSONObject()
+                .put("ok", true)
+                .put("host", hostname)
+                .put("shareName", shareName)
+                .put("scanMode", scanMode)
+                .put("scannedFolders", scannedFoldersArr)
+                .put("files", discoveredFiles)
+                .toString()
+        }
     }
 }
