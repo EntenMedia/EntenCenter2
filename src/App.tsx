@@ -49,6 +49,7 @@ import {
   FolderTree,
   Eye,
   EyeOff,
+  Power,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -92,6 +93,8 @@ import { LiveClockBadge } from './components/LiveClockBadge';
 import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTable';
 import {
   DEFAULT_ALTERNATIVE_PORTS,
+  LOCAL_BUFFER_UPDATED_EVENT,
+  cleanHostOnly,
   fritzBoxChallengeLoginNative,
   fritzBoxDirectLoginWithSession,
   getAutoPortFallbackEnabled,
@@ -102,15 +105,21 @@ import {
   isNativeAndroidShell,
   type NativeServerDiagnosis,
   normalizeNasBaseUrl,
+  probeBridgeNasHealth,
+  readAllLocalProvisionedBackends,
+  readLocalProvisionedBackendForHost,
+  readSavedNasMacAddress,
   refreshSharedNasCertificateFromNas,
   resolveNasUrl,
   resolveNasWsUrl,
   runDeepNetworkDiagnostics,
   saveLocalProvisionedBackendFolder,
+  saveNasMacAddress,
   scanAlternativeNasPorts,
   setAutoPortFallbackEnabled,
   setNasBaseUrl,
   setPreferredAlternativePort,
+  wakeNasFromSleep,
 } from './lib/nasClient';
 import { initDeviceDisplayListener } from './lib/deviceDisplay';
 import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
@@ -403,15 +412,80 @@ export default function App() {
   const [fallbackShowFritzPass, setFallbackShowFritzPass] = useState(false);
   const [fallbackFritzBusy, setFallbackFritzBusy] = useState(false);
   const [fallbackFritzResult, setFallbackFritzResult] = useState<string | null>(null);
+  const [provisionedRevision, setProvisionedRevision] = useState(0);
+  const [bridgeHealthStatus, setBridgeHealthStatus] = useState<
+    'unknown' | 'online' | 'sleeping' | 'waking'
+  >('unknown');
+  const [bridgeTransportLabel, setBridgeTransportLabel] = useState<string | null>(null);
+  const [nasMacInput, setNasMacInput] = useState<string>(() => readSavedNasMacAddress());
+  const [nasWakeBusy, setNasWakeBusy] = useState(false);
+  const [nasWakeFeedback, setNasWakeFeedback] = useState<string | null>(null);
+  const [showWakeMacInput, setShowWakeMacInput] = useState(false);
+  const autoWakeLastAttemptRef = useRef<number>(0);
+
+  const fallbackHostCandidate =
+    fallbackBuffer?.nasConnection?.host ||
+    fallbackServerInput.trim() ||
+    fallbackBuffer?.serverUrl ||
+    fallbackDiagnosis?.resolvedIp ||
+    fallbackDiagnosis?.host ||
+    '';
+  const matchedProvisionedEntry = useMemo(
+    () =>
+      readLocalProvisionedBackendForHost(fallbackHostCandidate) ??
+      readAllLocalProvisionedBackends()[0] ??
+      null,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [fallbackHostCandidate, provisionedRevision, fallbackBuffer]
+  );
+  const effectiveBridgeHost =
+    cleanHostOnly(fallbackBuffer?.nasConnection?.host) ||
+    cleanHostOnly(fallbackServerInput) ||
+    cleanHostOnly(fallbackBuffer?.serverUrl) ||
+    cleanHostOnly(matchedProvisionedEntry?.host) ||
+    cleanHostOnly(fallbackDiagnosis?.resolvedIp || fallbackDiagnosis?.host);
+
   const isBridgeActive = Boolean(
     fallbackBuffer?.nasConnection?.storageBridgeMode ||
       fallbackBuffer?.nasConnection?.backendProvisioned ||
-      fallbackBuffer?.nasConnection?.host
+      fallbackBuffer?.nasConnection?.host ||
+      matchedProvisionedEntry ||
+      bridgeHealthStatus === 'online'
   );
   const [provisionDialogOpen, setProvisionDialogOpen] = useState(false);
   const [provisionDialogTarget, setProvisionDialogTarget] =
     useState<NasBackendProvisionTarget | null>(null);
   const autoOpenedAppProvisionRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const syncFromStorage = () => {
+      const latest = readLocalOnboardingBuffer();
+      setFallbackBuffer(latest);
+      setProvisionedRevision((r) => r + 1);
+      if (latest?.nasConnection?.host) {
+        setFallbackServerInput((prev) => prev || latest.serverUrl || latest.nasConnection?.host || '');
+        setFallbackFritzUser((prev) => prev || latest.nasConnection?.username || '');
+        setFallbackFritzPass(
+          (prev) =>
+            prev || latest.nasConnection?.fritzPassword || latest.nasConnection?.secret || ''
+        );
+      }
+    };
+    window.addEventListener(LOCAL_BUFFER_UPDATED_EVENT, syncFromStorage);
+    window.addEventListener('storage', syncFromStorage);
+    return () => {
+      window.removeEventListener(LOCAL_BUFFER_UPDATED_EVENT, syncFromStorage);
+      window.removeEventListener('storage', syncFromStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!effectiveBridgeHost) return;
+    const savedMac = readSavedNasMacAddress(effectiveBridgeHost);
+    if (savedMac) {
+      setNasMacInput((prev) => prev || savedMac);
+    }
+  }, [effectiveBridgeHost]);
 
   useEffect(() => {
     if (token) return;
@@ -988,13 +1062,167 @@ export default function App() {
     }
   }, []);
 
+  const handleWakeNasDevice = useCallback(
+    async (silent = false): Promise<boolean> => {
+      const targetHost =
+        effectiveBridgeHost ||
+        cleanHostOnly(nasDeepDiagTarget) ||
+        cleanHostOnly(getEffectiveNasOrigin()) ||
+        'fritz.box';
+      if (!targetHost) return false;
+      if (!silent) {
+        setNasWakeBusy(true);
+        setNasWakeFeedback(null);
+      }
+      setBridgeHealthStatus('waking');
+      try {
+        const wakeRes = await wakeNasFromSleep({
+          host: targetHost,
+          username:
+            fallbackFritzUser.trim() || fallbackBuffer?.nasConnection?.username || '',
+          password:
+            fallbackFritzPass ||
+            fallbackBuffer?.nasConnection?.fritzPassword ||
+            fallbackBuffer?.nasConnection?.secret ||
+            fallbackBuffer?.user.password ||
+            '',
+          macAddress: nasMacInput.trim() || readSavedNasMacAddress(targetHost) || null,
+          useTls: fallbackBuffer?.nasConnection?.useTls,
+          scope: fallbackBuffer?.connectionScope === 'internet' ? 'internet' : 'lan',
+        });
+        if (wakeRes.discoveredMac) {
+          saveNasMacAddress(targetHost, wakeRes.discoveredMac);
+          setNasMacInput(wakeRes.discoveredMac);
+        }
+        setNasWakeFeedback(wakeRes.message);
+        if (wakeRes.ok) {
+          setBridgeHealthStatus('online');
+          setNasConnStatus('connected');
+          setNasLatencyMs(wakeRes.latencyMs ?? null);
+          setBridgeTransportLabel(
+            wakeRes.transportLabel ||
+              (wakeRes.fritzWebReady ? 'FRITZ!NAS Direkt (Storage-Bridge)' : 'NAS Storage-Bridge')
+          );
+          const mount =
+            fallbackBuffer?.nasConnection?.backendPath || matchedProvisionedEntry?.backendPath;
+          if (mount) setNasMountPath(mount);
+          setNasLastHeartbeat(new Date().toISOString());
+          return true;
+        }
+        setBridgeHealthStatus(wakeRes.status === 'waking' ? 'waking' : 'sleeping');
+        setNasConnStatus('offline');
+        return false;
+      } finally {
+        if (!silent) {
+          setNasWakeBusy(false);
+        }
+      }
+    },
+    [
+      effectiveBridgeHost,
+      fallbackBuffer,
+      fallbackFritzPass,
+      fallbackFritzUser,
+      matchedProvisionedEntry?.backendPath,
+      nasDeepDiagTarget,
+      nasMacInput,
+    ]
+  );
+
+  const probeBridgeStatusOnce = useCallback(
+    async (allowAutoWake = true): Promise<boolean> => {
+      const targetHost =
+        effectiveBridgeHost || cleanHostOnly(nasDeepDiagTarget);
+      if (!targetHost) {
+        setBridgeHealthStatus('unknown');
+        setNasConnStatus('offline');
+        setNasLatencyMs(null);
+        return false;
+      }
+      const health = await probeBridgeNasHealth({
+        host: targetHost,
+        port: fallbackBuffer?.nasConnection?.port,
+        scope: fallbackBuffer?.connectionScope === 'internet' ? 'internet' : 'lan',
+      }).catch(() => null);
+
+      if (health?.discoveredMac) {
+        saveNasMacAddress(targetHost, health.discoveredMac);
+        setNasMacInput((prev) => prev || health.discoveredMac || '');
+      }
+
+      if (health?.ok && health.status === 'online') {
+        setBridgeHealthStatus('online');
+        setNasConnStatus('connected');
+        setNasLatencyMs(health.latencyMs ?? null);
+        setBridgeTransportLabel(
+          health.transportLabel ||
+            (health.fritzDetected ? 'FRITZ!NAS Direkt (SMB :445 + Web)' : 'Storage-Bridge Direkt')
+        );
+        const mount =
+          fallbackBuffer?.nasConnection?.backendPath || matchedProvisionedEntry?.backendPath;
+        if (mount) setNasMountPath(mount);
+        setNasLastHeartbeat(new Date().toISOString());
+        return true;
+      }
+
+      if (allowAutoWake && Date.now() - autoWakeLastAttemptRef.current > 45000) {
+        autoWakeLastAttemptRef.current = Date.now();
+        const woke = await handleWakeNasDevice(true);
+        if (woke) return true;
+      }
+
+      setBridgeHealthStatus('sleeping');
+      setNasConnStatus('offline');
+      setNasLatencyMs(null);
+      return false;
+    },
+    [
+      effectiveBridgeHost,
+      fallbackBuffer?.connectionScope,
+      fallbackBuffer?.nasConnection?.backendPath,
+      fallbackBuffer?.nasConnection?.port,
+      handleWakeNasDevice,
+      matchedProvisionedEntry?.backendPath,
+      nasDeepDiagTarget,
+    ]
+  );
+
   useEffect(() => {
-    if (!token || isLocalFallbackToken(token)) {
+    if (!token) {
       wsRef.current?.close();
       wsRef.current = null;
       setNasConnStatus('offline');
       setNasLatencyMs(null);
       return;
+    }
+
+    if (isLocalFallbackToken(token)) {
+      wsRef.current?.close();
+      wsRef.current = null;
+      const knownMount =
+        fallbackBuffer?.nasConnection?.backendPath || matchedProvisionedEntry?.backendPath;
+      if (knownMount) {
+        setNasMountPath(knownMount);
+      }
+      if (!effectiveBridgeHost) {
+        setNasConnStatus('offline');
+        setNasLatencyMs(null);
+        return;
+      }
+      let disposedBridge = false;
+      const runCheck = () => {
+        if (!disposedBridge && document.visibilityState !== 'hidden') {
+          void probeBridgeStatusOnce(true);
+        }
+      };
+      runCheck();
+      const timer = window.setInterval(runCheck, 25000);
+      document.addEventListener('visibilitychange', runCheck);
+      return () => {
+        disposedBridge = true;
+        window.clearInterval(timer);
+        document.removeEventListener('visibilitychange', runCheck);
+      };
     }
 
     let disposed = false;
@@ -1272,6 +1500,7 @@ export default function App() {
   const handleManualStatusCheck = async () => {
     if (!token) return;
     if (isLocalFallbackToken(token)) {
+      await probeBridgeStatusOnce(true);
       await handleSyncFallbackBufferToNas(false);
       return;
     }
@@ -1415,12 +1644,36 @@ export default function App() {
           persistStoredSession(res.token, res.user);
           setToken(res.token);
           setUser(res.user);
-          setFallbackBuffer(null);
           setFallbackSyncError(null);
           setFallbackDiagnosis(null);
-          setFallbackSyncNotice(
-            'NAS-Verbindung erfolgreich! Lokale Daten wurden übertragen und der Initial-Puffer automatisch gelöscht.'
-          );
+          if (!isLocalFallbackToken(res.token)) {
+            setFallbackBuffer(null);
+            setFallbackSyncNotice(
+              'NAS-Verbindung erfolgreich! Lokale Daten wurden übertragen und der Initial-Puffer automatisch gelöscht.'
+            );
+          } else {
+            const refreshedBuf = readLocalOnboardingBuffer();
+            if (refreshedBuf) setFallbackBuffer(refreshedBuf);
+            setBridgeHealthStatus('online');
+            setNasConnStatus('connected');
+            if (typeof res.latencyMs === 'number') {
+              setNasLatencyMs(res.latencyMs);
+            }
+            if (res.bridgeTransportLabel) {
+              setBridgeTransportLabel(res.bridgeTransportLabel);
+            }
+            const mount =
+              refreshedBuf?.nasConnection?.backendPath || matchedProvisionedEntry?.backendPath;
+            if (mount) {
+              setNasMountPath(mount);
+            }
+            setNasLastHeartbeat(new Date().toISOString());
+            setFallbackSyncNotice(
+              res.wokeUp
+                ? `NAS / FRITZ!NAS aus dem Ruhemodus geweckt & aktiv (${res.resolvedServerUrl ?? effectiveBridgeHost}${typeof res.latencyMs === 'number' ? ` · ${res.latencyMs} ms` : ''}).`
+                : `FRITZ!NAS / Storage-Bridge aktiv & online (${res.resolvedServerUrl ?? effectiveBridgeHost}${typeof res.latencyMs === 'number' ? ` · ${res.latencyMs} ms` : ''}).`
+            );
+          }
           return;
         }
         if (res.diagnosis) {
@@ -1431,7 +1684,10 @@ export default function App() {
             setFallbackSyncNotice(
               `Speicher-NAS unter ${diagHost} aktiv (kein :3000 EntenCenter-Backend gefunden). Die Verbindung bleibt erhalten — wähle oder erstelle jetzt den Backend-Pfad in der NAS-Dateistruktur.`
             );
-            if (diagHost && !autoOpenedAppProvisionRef.current.has(diagHost)) {
+            const alreadyProvisioned = Boolean(
+              current.nasConnection?.backendProvisioned || matchedProvisionedEntry
+            );
+            if (diagHost && !alreadyProvisioned && !autoOpenedAppProvisionRef.current.has(diagHost)) {
               autoOpenedAppProvisionRef.current.add(diagHost);
               const firstSvc = res.diagnosis.openNasServices?.[0];
               setProvisionDialogTarget({
@@ -2688,54 +2944,74 @@ export default function App() {
                     void handleManualStatusCheck();
                   }}
                   title={`NAS-Status: ${
-                    nasConnStatus === 'connected'
-                      ? `Verbunden (${nasTransport === 'websocket' ? 'WebSocket' : 'Polling'})`
-                      : nasConnStatus === 'offline' && isFallbackMode && isBridgeActive
-                        ? 'Storage-Bridge aktiv'
-                        : nasConnStatus === 'offline'
-                          ? 'Offline'
-                          : 'Verbinde...'
+                    nasWakeBusy || bridgeHealthStatus === 'waking'
+                      ? 'Wecke NAS aus dem Ruhemodus…'
+                      : nasConnStatus === 'connected'
+                        ? isFallbackMode
+                          ? `${bridgeTransportLabel || 'FRITZ!NAS / Storage-Bridge Online'}`
+                          : `Verbunden (${nasTransport === 'websocket' ? 'WebSocket' : 'Polling'})`
+                        : bridgeHealthStatus === 'sleeping'
+                          ? 'NAS möglicherweise im Ruhemodus — tippen zum Aufwecken'
+                          : isFallbackMode && isBridgeActive
+                            ? 'Storage-Bridge bereit'
+                            : nasConnStatus === 'offline'
+                              ? 'Offline'
+                              : 'Verbinde...'
                   }`}
                   className={`px-2.5 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
-                    nasConnStatus === 'connected' || (nasConnStatus === 'offline' && isFallbackMode && isBridgeActive)
+                    nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
                       ? 'border-emerald-500/35 text-slate-200'
-                      : nasConnStatus === 'offline'
-                        ? 'border-rose-500/45 text-rose-200'
-                        : 'border-amber-400/40 text-amber-200'
+                      : nasWakeBusy || bridgeHealthStatus === 'waking' || bridgeHealthStatus === 'sleeping'
+                        ? 'border-amber-400/45 text-amber-200'
+                        : nasConnStatus === 'offline'
+                          ? 'border-rose-500/45 text-rose-200'
+                          : 'border-amber-400/40 text-amber-200'
                   }`}
                 >
                   <span
                     className={`w-2 h-2 rounded-full shrink-0 ${
-                      nasConnStatus === 'connected' || (nasConnStatus === 'offline' && isFallbackMode && isBridgeActive)
+                      nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
                         ? 'bg-emerald-400'
-                        : nasConnStatus === 'offline'
-                          ? 'bg-rose-400'
-                          : 'bg-amber-400'
+                        : nasWakeBusy || bridgeHealthStatus === 'waking' || bridgeHealthStatus === 'sleeping'
+                          ? 'bg-amber-400 animate-pulse'
+                          : nasConnStatus === 'offline'
+                            ? 'bg-rose-400'
+                            : 'bg-amber-400'
                     }`}
                   />
-                  {nasConnStatus === 'offline' && isFallbackMode && isBridgeActive ? (
+                  {isFallbackMode && (nasConnStatus === 'connected' || bridgeHealthStatus === 'online') ? (
                     <HardDrive className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : nasWakeBusy || bridgeHealthStatus === 'waking' ? (
+                    <Power className="w-3.5 h-3.5 text-amber-400 animate-pulse shrink-0" />
                   ) : nasConnStatus === 'offline' ? (
-                    <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                    <WifiOff className={`w-3.5 h-3.5 ${bridgeHealthStatus === 'sleeping' ? 'text-amber-400' : 'text-rose-400'} shrink-0`} />
                   ) : nasTransport === 'polling' ? (
                     <Activity className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   ) : (
                     <Wifi className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   )}
                   <span className="hidden xl:inline">
-                    {nasConnStatus === 'connected'
-                      ? nasTransport === 'websocket'
-                        ? 'NAS Live'
-                        : 'NAS Polling'
-                      : nasConnStatus === 'offline' && isFallbackMode && isBridgeActive
-                        ? fallbackBuffer?.nasConnection?.protocol === 'fritz_upnp'
-                          ? 'FRITZ!NAS Aktiv'
+                    {nasWakeBusy || bridgeHealthStatus === 'waking'
+                      ? 'Wecke NAS…'
+                      : isFallbackMode && (nasConnStatus === 'connected' || bridgeHealthStatus === 'online')
+                        ? fallbackBuffer?.nasConnection?.protocol === 'fritz_upnp' ||
+                          effectiveBridgeHost.includes('fritz') ||
+                          effectiveBridgeHost.startsWith('192.168.178.')
+                          ? 'FRITZ!NAS Online'
                           : 'Storage-Bridge'
-                        : nasConnStatus === 'offline'
-                          ? 'NAS Offline'
-                          : 'Verbinde...'}
+                        : nasConnStatus === 'connected'
+                          ? nasTransport === 'websocket'
+                            ? 'NAS Live'
+                            : 'NAS Polling'
+                          : bridgeHealthStatus === 'sleeping'
+                            ? 'NAS Ruhemodus'
+                            : isFallbackMode && isBridgeActive
+                              ? 'Bridge Bereit'
+                              : nasConnStatus === 'offline'
+                                ? 'NAS Offline'
+                                : 'Verbinde...'}
                   </span>
-                  {nasLatencyMs !== null && nasConnStatus === 'connected' && (
+                  {nasLatencyMs !== null && (nasConnStatus === 'connected' || bridgeHealthStatus === 'online') && (
                     <span className="hidden md:inline font-mono text-[11px] text-slate-400 tabular-nums">
                       {nasLatencyMs} ms
                     </span>
@@ -2756,33 +3032,42 @@ export default function App() {
                       </span>
                       <span
                         className={`text-[11px] font-medium ${
-                          nasConnStatus === 'connected' || (isFallbackMode && isBridgeActive)
+                          nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
                             ? 'text-emerald-400'
-                            : nasConnStatus === 'offline'
-                              ? 'text-rose-400'
-                              : 'text-amber-300'
+                            : nasWakeBusy || bridgeHealthStatus === 'waking' || bridgeHealthStatus === 'sleeping'
+                              ? 'text-amber-300'
+                              : nasConnStatus === 'offline'
+                                ? 'text-rose-400'
+                                : 'text-amber-300'
                         }`}
                       >
-                        {isFallbackMode
-                          ? isBridgeActive
-                            ? 'Storage-Bridge aktiv'
-                            : 'Lokaler Fallback-Modus'
-                          : nasConnStatus === 'connected'
-                            ? 'Verbunden'
-                            : nasConnStatus === 'offline'
-                              ? 'Offline'
-                              : 'Wiederverbinden'}
+                        {nasWakeBusy || bridgeHealthStatus === 'waking'
+                          ? 'Wecke NAS aus Ruhemodus…'
+                          : isFallbackMode
+                            ? nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
+                              ? 'FRITZ!NAS / Bridge Online'
+                              : bridgeHealthStatus === 'sleeping'
+                                ? 'Ruhemodus / Standby'
+                                : isBridgeActive
+                                  ? 'Storage-Bridge bereit'
+                                  : 'Lokaler Fallback-Modus'
+                            : nasConnStatus === 'connected'
+                              ? 'Verbunden'
+                              : nasConnStatus === 'offline'
+                                ? 'Offline'
+                                : 'Wiederverbinden'}
                       </span>
                     </div>
 
                     <div className="space-y-1.5 text-xs">
                       <div className="flex items-center justify-between text-slate-400">
                         <span>Kanal</span>
-                        <span className="text-slate-200 font-medium">
+                        <span className="text-slate-200 font-medium text-right max-w-[205px] truncate">
                           {isFallbackMode
-                            ? isBridgeActive
-                              ? 'Lokale NAS-Bridge (Direkt)'
-                              : 'On-Device-Puffer'
+                            ? bridgeTransportLabel ||
+                              (nasConnStatus === 'connected' || isBridgeActive
+                                ? 'FRITZ!NAS / Storage-Bridge (Direkt)'
+                                : 'On-Device-Puffer')
                             : nasTransport === 'websocket'
                               ? 'WebSocket (/ws/nas-status)'
                               : 'HTTP-Polling (Fallback)'}
@@ -2797,19 +3082,22 @@ export default function App() {
                       <div className="flex items-center justify-between text-slate-400">
                         <span>Heim-NAS</span>
                         <span
-                          title={getEffectiveNasOrigin()}
+                          title={effectiveBridgeHost || getEffectiveNasOrigin()}
                           className="font-mono text-[11px] text-amber-300 truncate max-w-[185px]"
                         >
-                          {(fallbackServerInput.trim() || getEffectiveNasOrigin()).replace(
-                            /^https?:\/\//,
-                            ''
-                          )}
+                          {(
+                            effectiveBridgeHost ||
+                            fallbackServerInput.trim() ||
+                            getEffectiveNasOrigin()
+                          ).replace(/^https?:\/\//, '')}
                         </span>
                       </div>
                       <div className="flex items-center justify-between text-slate-400">
                         <span>Mount-Pfad</span>
                         <span className="font-mono text-[11px] text-slate-300 truncate max-w-[175px]">
-                          {nasMountPath}
+                          {fallbackBuffer?.nasConnection?.backendPath ||
+                            matchedProvisionedEntry?.backendPath ||
+                            nasMountPath}
                         </span>
                       </div>
                       {nasCatalogCount !== null && (
@@ -2853,14 +3141,67 @@ export default function App() {
                       )}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => void handleManualStatusCheck()}
-                      className="w-full py-2 px-3 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Verbindung jetzt prüfen</span>
-                    </button>
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleManualStatusCheck()}
+                        className="w-full py-2 px-3 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Verbindung jetzt prüfen</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={nasWakeBusy}
+                        onClick={() => void handleWakeNasDevice(false)}
+                        className="w-full py-2 px-3 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 border border-emerald-500/45 text-xs font-semibold text-emerald-200 flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <Power className={`w-3.5 h-3.5 ${nasWakeBusy ? 'animate-spin' : ''}`} />
+                        <span>
+                          {nasWakeBusy
+                            ? 'Wecke FRITZ!NAS / Speicher…'
+                            : 'FRITZ!NAS aufwecken (Ruhemodus)'}
+                        </span>
+                      </button>
+
+                      <div className="flex items-center justify-between text-[11px] text-slate-400 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowWakeMacInput((v) => !v)}
+                          className="hover:text-slate-200 underline"
+                        >
+                          {showWakeMacInput
+                            ? 'MAC-Feld ausblenden'
+                            : nasMacInput
+                              ? `WoL-MAC: ${nasMacInput}`
+                              : 'Optionale WoL-MAC hinterlegen'}
+                        </button>
+                      </div>
+
+                      {showWakeMacInput && (
+                        <input
+                          type="text"
+                          value={nasMacInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setNasMacInput(val);
+                            if (effectiveBridgeHost) {
+                              saveNasMacAddress(effectiveBridgeHost, val);
+                            }
+                          }}
+                          placeholder="MAC-Adresse (z. B. AA:BB:CC:DD:EE:FF)"
+                          aria-label="Optionale NAS MAC-Adresse für Wake-on-LAN"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-700 text-[11px] font-mono text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                        />
+                      )}
+
+                      {nasWakeFeedback && (
+                        <p className="text-[11px] rounded-lg bg-[#0B0E14] border border-slate-800 px-2.5 py-1.5 text-slate-200">
+                          {nasWakeFeedback}
+                        </p>
+                      )}
+                    </div>
 
                     <div className="pt-2 border-t border-slate-800/90 space-y-2">
                       <div className="flex items-center justify-between gap-2">
@@ -3492,31 +3833,52 @@ export default function App() {
           {isFallbackMode && (
             <section
               aria-label="Lokaler Fallback-Modus und nachträglicher NAS-Verbindungstest"
-              className="rounded-2xl bg-[#121722] border border-amber-400/45 p-4 sm:p-5 space-y-3"
+              className={`rounded-2xl bg-[#121722] border p-4 sm:p-5 space-y-3 ${
+                nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
+                  ? 'border-emerald-500/40'
+                  : 'border-amber-400/45'
+              }`}
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="space-y-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+                    {nasConnStatus === 'connected' || bridgeHealthStatus === 'online' ? (
+                      <HardDrive className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+                    )}
                     <h2 className="font-display text-sm sm:text-base font-semibold text-white">
-                      {fallbackBuffer?.nasConnection?.storageBridgeMode ||
-                      fallbackBuffer?.nasConnection?.backendProvisioned
-                        ? 'NAS-Storage-Bridge aktiv (ohne :3000-Abbruch)'
-                        : 'Lokaler Fallback-Modus aktiv (On-Device-Puffer)'}
+                      {nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
+                        ? `NAS / FRITZ!NAS aktiv & online (${effectiveBridgeHost || 'Direkt-Bridge'}${nasLatencyMs !== null ? ` · ${nasLatencyMs} ms` : ''})`
+                        : fallbackBuffer?.nasConnection?.storageBridgeMode ||
+                            fallbackBuffer?.nasConnection?.backendProvisioned ||
+                            matchedProvisionedEntry
+                          ? 'NAS-Storage-Bridge bereit (ohne :3000-Abbruch)'
+                          : 'Lokaler Fallback-Modus aktiv (On-Device-Puffer)'}
                     </h2>
-                    {fallbackBuffer?.nasConnection?.backendPath && (
+                    {(fallbackBuffer?.nasConnection?.backendPath || matchedProvisionedEntry?.backendPath) && (
                       <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-mono text-emerald-300">
-                        Backend-Pfad: {fallbackBuffer.nasConnection.backendPath}
+                        Backend-Pfad:{' '}
+                        {fallbackBuffer?.nasConnection?.backendPath || matchedProvisionedEntry?.backendPath}
                       </span>
                     )}
                   </div>
                   <p className="text-xs text-slate-300">
-                    Du arbeitest ohne Verbindungsabbruch weiter. Wenn dein NAS kein EntenCenter-:3000-Backend
-                    mitbringt, kannst du direkt die NAS-Dateistruktur öffnen und dort automatisch oder manuell
-                    ein EntenCenter-Backend anlegen.
+                    {nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
+                      ? `Direkte Verbindung über ${bridgeTransportLabel || 'FRITZ!NAS / SMB Storage-Bridge'} aktiv — kein EntenCenter-:3000-Server erforderlich.`
+                      : 'Du arbeitest ohne Verbindungsabbruch weiter. Wenn dein NAS im Ruhemodus ist oder kein :3000-Backend mitbringt, kannst du es hier aufwecken oder die NAS-Dateistruktur öffnen.'}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={nasWakeBusy}
+                    onClick={() => void handleWakeNasDevice(false)}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 border border-emerald-500/45 text-emerald-200 text-[11px] font-semibold flex items-center gap-1.5 transition-colors"
+                  >
+                    <Power className={`w-3.5 h-3.5 ${nasWakeBusy ? 'animate-spin' : ''}`} />
+                    <span>{nasWakeBusy ? 'Wecke NAS…' : 'NAS aufwecken'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => openAppProvisionDialog()}
@@ -3539,6 +3901,11 @@ export default function App() {
                   </button>
                 </div>
               </div>
+              {nasWakeFeedback && (
+                <div className="rounded-lg bg-[#0B0E14] border border-emerald-500/35 px-3 py-2 text-[11px] text-emerald-200">
+                  {nasWakeFeedback}
+                </div>
+              )}
 
               <div className="flex flex-col sm:flex-row gap-2.5">
                 <input

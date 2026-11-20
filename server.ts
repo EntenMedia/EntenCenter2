@@ -23,9 +23,11 @@ import {
   cleanHostInput,
   evaluateFritzSeparatedTracks,
   isLocalLanTargetStrict,
+  probeBridgeNasHealthServer,
   provisionSmbBackend,
   runUniversalNasProbe,
   testSingleUniversalProtocol,
+  wakeNasDeviceServer,
 } from './src/server/nasProtocolProber.ts';
 import type {
   AlternativePortScanEntry,
@@ -3345,6 +3347,102 @@ app.post('/api/nas/universal/test', async (req: Request, res: Response) => {
     res.status(500).json({
       ok: false,
       error: err instanceof Error ? err.message : 'Verbindungstest fehlgeschlagen.',
+    });
+  }
+});
+
+// Schneller Storage-Bridge Live-Status (SMB :445, FRITZ!NAS Web :80/:443, TR-064, WebDAV, ARP-MAC)
+app.post('/api/nas/bridge-health', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    host?: string;
+    port?: string | number;
+    scope?: NasConnectionScope;
+  };
+  const host = (body.host ?? '').trim();
+  if (!host) {
+    res.status(400).json({
+      ok: false,
+      status: 'offline',
+      latencyMs: null,
+      warning: 'Keine NAS-Adresse konfiguriert.',
+    });
+    return;
+  }
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const networkCfg = normalizeAdminNetworkConfig(settings.networkConfig);
+  const activeCert = readCurrentSecurityCertificate(settings);
+
+  try {
+    const result = await probeBridgeNasHealthServer({
+      host,
+      port: body.port,
+      scope: body.scope,
+      allowLocalSelfSignedTls: networkCfg.allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      status: 'offline',
+      host,
+      latencyMs: null,
+      warning: err instanceof Error ? err.message : 'Bridge-Gesundheitsprüfung fehlgeschlagen.',
+    });
+  }
+});
+
+// NAS / FRITZ!NAS aus dem Ruhemodus wecken (Wake-on-LAN Magic Packet, TR-064 WakeOnLAN, FRITZ!NAS/SMB USB Spin-Up)
+app.post('/api/nas/wake', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    host?: string;
+    username?: string;
+    password?: string;
+    secret?: string;
+    macAddress?: string | null;
+    useTls?: boolean;
+    scope?: NasConnectionScope;
+  };
+  const host = (body.host ?? '').trim() || 'fritz.box';
+  const password =
+    typeof body.secret === 'string'
+      ? body.secret
+      : typeof body.password === 'string'
+        ? body.password
+        : '';
+
+  const settings = readJsonFile<NasSyncSettings>('settings.json', {
+    syncMode: 'manual',
+    lastScanTimestamp: null,
+  });
+  const networkCfg = normalizeAdminNetworkConfig(settings.networkConfig);
+  const activeCert = readCurrentSecurityCertificate(settings);
+
+  try {
+    const wakeRes = await wakeNasDeviceServer({
+      host,
+      username: (body.username ?? '').trim(),
+      password,
+      macAddress: body.macAddress ?? null,
+      useTls: body.useTls,
+      scope: body.scope,
+      allowLocalSelfSignedTls: networkCfg.allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    res.json(wakeRes);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      wokeUp: false,
+      status: 'offline',
+      host,
+      latencyMs: null,
+      channelsTriggered: [],
+      message: err instanceof Error ? err.message : 'NAS-Aufwecken fehlgeschlagen.',
     });
   }
 });

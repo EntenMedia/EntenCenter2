@@ -124,6 +124,8 @@ interface AndroidBridgeWindow extends Window {
     provisionNasBackend?: (requestJson: string) => string;
     probeUniversalNas?: (requestJson: string) => string;
     testNasProtocolConnection?: (requestJson: string) => string;
+    probeBridgeNasHealth?: (requestJson: string) => string;
+    wakeNasDevice?: (requestJson: string) => string;
   };
 }
 
@@ -2403,13 +2405,88 @@ export async function fritzBoxDirectLoginWithSession(
 }
 
 const LOCAL_PROVISIONED_BACKENDS_KEY = 'entencenter_provisioned_nas_backends_v1';
+const NAS_MAC_STORAGE_KEY = 'entencenter_nas_mac_addresses_v1';
+export const LOCAL_BUFFER_UPDATED_EVENT = 'entencenter:local-buffer-updated';
 
-interface LocalProvisionedRegistryEntry {
+export function notifyLocalBufferUpdated(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent(LOCAL_BUFFER_UPDATED_EVENT));
+  } catch {
+    // CustomEvent optional
+  }
+}
+
+export interface LocalProvisionedRegistryEntry {
   host: string;
   protocol: NasProtocolId;
   backendPath: string;
   customFolders: string[];
   updatedAt: string;
+}
+
+export function cleanHostOnly(rawHost?: string | null): string {
+  return (rawHost ?? '')
+    .trim()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+    .split('/')[0]
+    .split(':')[0]
+    .replace(/^\[|\]$/g, '')
+    .toLowerCase();
+}
+
+export function readAllLocalProvisionedBackends(): LocalProvisionedRegistryEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LOCAL_PROVISIONED_BACKENDS_KEY);
+    if (!raw) return [];
+    const map = JSON.parse(raw) as Record<string, LocalProvisionedRegistryEntry>;
+    return Object.values(map)
+      .filter((e): e is LocalProvisionedRegistryEntry => Boolean(e && typeof e.host === 'string' && typeof e.backendPath === 'string'))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  } catch {
+    return [];
+  }
+}
+
+export function readLocalProvisionedBackendForHost(host?: string | null): LocalProvisionedRegistryEntry | null {
+  const all = readAllLocalProvisionedBackends();
+  if (all.length === 0) return null;
+  const cleaned = cleanHostOnly(host);
+  if (!cleaned) return all[0] ?? null;
+  const exact = all.find((e) => cleanHostOnly(e.host) === cleaned);
+  if (exact) return exact;
+  return all.find((e) => e.host.toLowerCase().includes(cleaned) || cleaned.includes(cleanHostOnly(e.host))) ?? null;
+}
+
+export function readSavedNasMacAddress(host?: string | null): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const raw = window.localStorage.getItem(NAS_MAC_STORAGE_KEY);
+    if (!raw) return '';
+    const map = JSON.parse(raw) as Record<string, string>;
+    const key = cleanHostOnly(host) || 'default';
+    return map[key] || map['default'] || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveNasMacAddress(host: string, macAddress: string): void {
+  if (typeof window === 'undefined') return;
+  const hex = macAddress.trim().replace(/[^0-9a-fA-F]/g, '');
+  if (hex.length !== 12) return;
+  const formatted = Array.from({ length: 6 }, (_, i) => hex.slice(i * 2, i * 2 + 2).toUpperCase()).join(':');
+  try {
+    const raw = window.localStorage.getItem(NAS_MAC_STORAGE_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    const key = cleanHostOnly(host) || 'default';
+    map[key] = formatted;
+    window.localStorage.setItem(NAS_MAC_STORAGE_KEY, JSON.stringify(map));
+    notifyLocalBufferUpdated();
+  } catch {
+    // localStorage optional
+  }
 }
 
 function readLocalProvisionedFoldersForHost(host: string): string[] {
@@ -2418,8 +2495,9 @@ function readLocalProvisionedFoldersForHost(host: string): string[] {
     const raw = window.localStorage.getItem(LOCAL_PROVISIONED_BACKENDS_KEY);
     if (!raw) return [];
     const map = JSON.parse(raw) as Record<string, LocalProvisionedRegistryEntry>;
-    const key = host.trim().toLowerCase();
-    return Array.isArray(map[key]?.customFolders) ? map[key].customFolders : [];
+    const key = cleanHostOnly(host) || host.trim().toLowerCase();
+    const matched = map[key] ?? Object.values(map).find((e) => cleanHostOnly(e.host) === key);
+    return Array.isArray(matched?.customFolders) ? matched.customFolders : [];
   } catch {
     return [];
   }
@@ -2435,17 +2513,18 @@ export function saveLocalProvisionedBackendFolder(
   try {
     const raw = window.localStorage.getItem(LOCAL_PROVISIONED_BACKENDS_KEY);
     const map = raw ? (JSON.parse(raw) as Record<string, LocalProvisionedRegistryEntry>) : {};
-    const key = (host.trim() || 'local-nas').toLowerCase();
-    const existing = map[key]?.customFolders ?? [];
+    const cleaned = cleanHostOnly(host) || 'local-nas';
+    const existing = map[cleaned]?.customFolders ?? [];
     const mergedFolders = Array.from(new Set([...existing, backendPath, ...extraFolders]));
-    map[key] = {
-      host: host.trim() || 'local-nas',
+    map[cleaned] = {
+      host: cleaned,
       protocol,
       backendPath,
       customFolders: mergedFolders,
       updatedAt: new Date().toISOString(),
     };
     window.localStorage.setItem(LOCAL_PROVISIONED_BACKENDS_KEY, JSON.stringify(map));
+    notifyLocalBufferUpdated();
   } catch {
     // localStorage optional
   }
@@ -2604,42 +2683,63 @@ export async function browseNasDirectoryTree(request: {
         domainOrWorkgroup: request.domainOrWorkgroup ?? '',
         useTls: Boolean(request.useTls),
       });
-      const raw = bridge?.browseNasDirectories
-        ? bridge.browseNasDirectories(bridgePayload)
-        : shouldUseNativeFritzBridge && bridge?.browseFritzNasDirectories
-          ? bridge.browseFritzNasDirectories(bridgePayload)
-          : '';
-      if (raw) {
-        const parsed = JSON.parse(raw) as NasBrowseTreeResult;
-        if (parsed && Array.isArray(parsed.entries)) {
-          const dedupedMap = new Map<string, NasDirectoryTreeEntry>();
-          for (const entry of parsed.entries) {
-            if (entry?.path && !dedupedMap.has(entry.path)) {
-              dedupedMap.set(entry.path, entry);
-            }
+      const invokeNativeBrowse = () => {
+        const raw = bridge?.browseNasDirectories
+          ? bridge.browseNasDirectories(bridgePayload)
+          : shouldUseNativeFritzBridge && bridge?.browseFritzNasDirectories
+            ? bridge.browseFritzNasDirectories(bridgePayload)
+            : '';
+        return raw ? (JSON.parse(raw) as NasBrowseTreeResult) : null;
+      };
+      let parsed = invokeNativeBrowse();
+      const warnLower = (parsed?.warning ?? '').toLowerCase();
+      if (
+        parsed?.source === 'nas_template' &&
+        (password || effectiveFritzPass) &&
+        (warnLower.includes('timeout') ||
+          warnLower.includes('nicht erreichbar') ||
+          warnLower.includes('ruhemodus') ||
+          warnLower.includes('standby'))
+      ) {
+        await wakeNasFromSleep({
+          host,
+          username: effectiveUser,
+          password: effectiveSmbPass || effectiveFritzPass,
+          useTls: request.useTls,
+        }).catch(() => null);
+        const retryParsed = invokeNativeBrowse();
+        if (retryParsed && retryParsed.source !== 'nas_template') {
+          parsed = retryParsed;
+        }
+      }
+      if (parsed && Array.isArray(parsed.entries)) {
+        const dedupedMap = new Map<string, NasDirectoryTreeEntry>();
+        for (const entry of parsed.entries) {
+          if (entry?.path && !dedupedMap.has(entry.path)) {
+            dedupedMap.set(entry.path, entry);
           }
-          parsed.entries = Array.from(dedupedMap.values());
-          if (parsed.source === 'nas_template') {
-            const extraCustom = readLocalProvisionedFoldersForHost(host);
-            if (extraCustom.length > 0 && currentPath === '/') {
-              const seen = new Set(parsed.entries.map((e) => e.path));
-              for (const cp of extraCustom) {
-                const top = normalizeClientNasPath(cp).split('/').filter(Boolean)[0];
-                if (top && !seen.has(`/${top}`)) {
-                  seen.add(`/${top}`);
-                  parsed.entries.push({
-                    name: top,
-                    path: `/${top}`,
-                    type: 'directory',
-                    writable: true,
-                    recommended: top.toLowerCase().includes('entencenter'),
-                  });
-                }
+        }
+        parsed.entries = Array.from(dedupedMap.values());
+        if (parsed.source === 'nas_template') {
+          const extraCustom = readLocalProvisionedFoldersForHost(host);
+          if (extraCustom.length > 0 && currentPath === '/') {
+            const seen = new Set(parsed.entries.map((e) => e.path));
+            for (const cp of extraCustom) {
+              const top = normalizeClientNasPath(cp).split('/').filter(Boolean)[0];
+              if (top && !seen.has(`/${top}`)) {
+                seen.add(`/${top}`);
+                parsed.entries.push({
+                  name: top,
+                  path: `/${top}`,
+                  type: 'directory',
+                  writable: true,
+                  recommended: top.toLowerCase().includes('entencenter'),
+                });
               }
             }
           }
-          return parsed;
         }
+        return parsed;
       }
     } catch {
       // Weiter zu EntenCenter-API / Bridge-Template
@@ -3341,6 +3441,272 @@ export async function loginUniversalNas(request: {
       chosenProtocol === 'fritz_upnp'
         ? 'UPnP/DLNA ist ausschließlich als Medienquelle aktiv — für direkten Datei-/Ordnerzugriff bitte SMB 2/3 oder WebDAV verwenden.'
         : testRes.verification.warning ?? null,
+  };
+}
+
+export interface BridgeNasHealthStatus {
+  ok: boolean;
+  status: 'online' | 'sleeping' | 'offline';
+  host: string;
+  resolvedIp?: string | null;
+  latencyMs: number | null;
+  smbOpen?: boolean;
+  ftpOpen?: boolean;
+  fritzDetected?: boolean;
+  fritzHttpAvailable?: boolean;
+  fritzHttpsAvailable?: boolean;
+  tr064Available?: boolean;
+  entenCenterReady?: boolean;
+  friendlyName?: string | null;
+  discoveredMac?: string | null;
+  transportLabel?: string | null;
+  warning?: string | null;
+}
+
+export interface NasWakeDeviceResult {
+  ok: boolean;
+  wokeUp: boolean;
+  status: 'online' | 'waking' | 'offline';
+  host: string;
+  resolvedIp?: string | null;
+  latencyMs: number | null;
+  discoveredMac?: string | null;
+  smbReady?: boolean;
+  fritzWebReady?: boolean;
+  entenCenterReady?: boolean;
+  transportLabel?: string | null;
+  channelsTriggered: string[];
+  message: string;
+}
+
+export async function probeBridgeNasHealth(request: {
+  host: string;
+  port?: string | number;
+  scope?: NasConnectionScope;
+  serverBaseUrl?: string;
+}): Promise<BridgeNasHealthStatus> {
+  const cleanHost = cleanHostOnly(request.host);
+  if (!cleanHost) {
+    return {
+      ok: false,
+      status: 'offline',
+      host: '',
+      latencyMs: null,
+      warning: 'Keine NAS-Adresse hinterlegt.',
+    };
+  }
+
+  // 1. Auf Android direkt nativ im LAN/WLAN prüfen (ohne :3000)
+  if (isNativeAndroidShell()) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.probeBridgeNasHealth) {
+        const raw = bridge.probeBridgeNasHealth(
+          JSON.stringify({
+            host: cleanHost,
+            port: request.port ? Number(request.port) : undefined,
+            scope: request.scope ?? (isLocalOrLanHost(cleanHost) ? 'lan' : 'internet'),
+          })
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as BridgeNasHealthStatus;
+          if (parsed.discoveredMac) {
+            saveNasMacAddress(cleanHost, parsed.discoveredMac);
+          }
+          return parsed;
+        }
+      }
+    } catch {
+      // Weiter zu Server/Browser-Fallback
+    }
+  }
+
+  // 2. Falls lokales EntenCenter-Backend erreichbar ist: /api/nas/bridge-health nutzen
+  const base = request.serverBaseUrl ? normalizeNasBaseUrl(request.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base ? `${base}/api/nas/bridge-health` : resolveNasUrl('/api/nas/bridge-health');
+    try {
+      const res = await nasFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: cleanHost,
+            port: request.port,
+            scope: request.scope ?? (isLocalOrLanHost(cleanHost) ? 'lan' : 'internet'),
+          }),
+        },
+        4500
+      );
+      const data = (await res.json().catch(() => null)) as BridgeNasHealthStatus | null;
+      if (res.ok && data && typeof data.ok === 'boolean') {
+        if (data.discoveredMac) {
+          saveNasMacAddress(cleanHost, data.discoveredMac);
+        }
+        return data;
+      }
+    } catch {
+      // Browser-Direktprobe unten
+    }
+  }
+
+  // 3. Direkte Browser-Reachability-Probe für FRITZ!NAS / LAN (verhindert falsches Offline bei laufender FRITZ!Box)
+  if (typeof window !== 'undefined' && isLocalOrLanHost(cleanHost)) {
+    const started = performance.now();
+    const scheme =
+      window.location.protocol === 'https:' && !isNativeAndroidShell() ? 'https' : 'http';
+    try {
+      await fetch(`${scheme}://${cleanHost}/login_sid.lua`, {
+        method: 'GET',
+        mode: 'no-cors',
+        signal: AbortSignal.timeout(2200),
+      });
+      const rtt = Math.max(1, Math.round(performance.now() - started));
+      return {
+        ok: true,
+        status: 'online',
+        host: cleanHost,
+        latencyMs: rtt,
+        fritzDetected: cleanHost.includes('fritz') || cleanHost.startsWith('192.168.178.'),
+        transportLabel:
+          cleanHost.includes('fritz') || cleanHost.startsWith('192.168.178.')
+            ? 'FRITZ!NAS Direkt (LAN)'
+            : 'NAS Direkt (LAN)',
+        warning: null,
+      };
+    } catch {
+      // Host antwortet nicht
+    }
+  }
+
+  return {
+    ok: false,
+    status: 'sleeping',
+    host: cleanHost,
+    latencyMs: null,
+    warning: 'NAS antwortet nicht — möglicherweise im Ruhemodus / Standby.',
+  };
+}
+
+export async function wakeNasFromSleep(request: {
+  host: string;
+  username?: string;
+  password?: string;
+  secret?: string;
+  macAddress?: string | null;
+  useTls?: boolean;
+  scope?: NasConnectionScope;
+  serverBaseUrl?: string;
+}): Promise<NasWakeDeviceResult> {
+  const cleanHost = cleanHostOnly(request.host) || 'fritz.box';
+  const savedMac = readSavedNasMacAddress(cleanHost);
+  const effectiveMac = request.macAddress?.trim() || savedMac || null;
+  if (effectiveMac) {
+    saveNasMacAddress(cleanHost, effectiveMac);
+  }
+  const password = request.secret ?? request.password ?? '';
+
+  // 1. Android Native Bridge (sendet echte UDP Magic Packets, TR-064 WoL SOAP & SMB2/FRITZ!NAS Spin-Up)
+  if (isNativeAndroidShell()) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.wakeNasDevice) {
+        const raw = bridge.wakeNasDevice(
+          JSON.stringify({
+            host: cleanHost,
+            username: request.username?.trim() ?? '',
+            password,
+            macAddress: effectiveMac ?? '',
+            useTls: Boolean(request.useTls),
+            scope: request.scope ?? (isLocalOrLanHost(cleanHost) ? 'lan' : 'internet'),
+          })
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as NasWakeDeviceResult;
+          if (parsed.discoveredMac) {
+            saveNasMacAddress(cleanHost, parsed.discoveredMac);
+          }
+          return parsed;
+        }
+      }
+    } catch {
+      // Server-Fallback unten
+    }
+  }
+
+  // 2. Server-API (/api/nas/wake)
+  const base = request.serverBaseUrl ? normalizeNasBaseUrl(request.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base ? `${base}/api/nas/wake` : resolveNasUrl('/api/nas/wake');
+    try {
+      const res = await nasFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: cleanHost,
+            username: request.username?.trim() ?? '',
+            password,
+            macAddress: effectiveMac,
+            useTls: Boolean(request.useTls),
+            scope: request.scope ?? (isLocalOrLanHost(cleanHost) ? 'lan' : 'internet'),
+          }),
+        },
+        12000
+      );
+      const data = (await res.json().catch(() => null)) as NasWakeDeviceResult | null;
+      if (data && typeof data.status === 'string') {
+        if (data.discoveredMac) {
+          saveNasMacAddress(cleanHost, data.discoveredMac);
+        }
+        return data;
+      }
+    } catch {
+      // Browser-Fallback unten
+    }
+  }
+
+  // 3. Browser HTTP Wake-Nudge + FRITZ!NAS Challenge/Login Trigger
+  if (typeof window !== 'undefined' && isLocalOrLanHost(cleanHost)) {
+    const channels: string[] = [];
+    const t0 = performance.now();
+    try {
+      await fetch(`http://${cleanHost}/login_sid.lua`, {
+        method: 'GET',
+        mode: 'no-cors',
+        signal: AbortSignal.timeout(4000),
+      });
+      channels.push('FRITZ!NAS HTTP-Wake');
+      const rtt = Math.max(1, Math.round(performance.now() - t0));
+      return {
+        ok: true,
+        wokeUp: true,
+        status: 'online',
+        host: cleanHost,
+        latencyMs: rtt,
+        discoveredMac: effectiveMac,
+        fritzWebReady: true,
+        transportLabel: 'FRITZ!NAS Direkt (LAN)',
+        channelsTriggered: channels,
+        message: `FRITZ!NAS unter ${cleanHost} ist aktiv & erreichbar (${rtt} ms).`,
+      };
+    } catch {
+      // Noch offline
+    }
+  }
+
+  return {
+    ok: false,
+    wokeUp: false,
+    status: 'offline',
+    host: cleanHost,
+    latencyMs: null,
+    discoveredMac: effectiveMac,
+    channelsTriggered: [],
+    message:
+      'Weck-Signal konnte im Browser-Kontext nicht gesendet werden. Nutze die Android-APK oder ein laufendes EntenCenter-Backend für Wake-on-LAN.',
   };
 }
 

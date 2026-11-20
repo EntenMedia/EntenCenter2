@@ -4,10 +4,15 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.File
 import java.io.InputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.net.URL
 import java.security.SecureRandom
@@ -879,9 +884,19 @@ object NasProtocolProbeHelper {
                 .toString()
         }
 
-        val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
-            hostname, resolvedIp, port, username, password, domain, 4000, allowLocalSelfSignedTls, configureTrust
+        var (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+            hostname, resolvedIp, port, username, password, domain, 4500, allowLocalSelfSignedTls, configureTrust
         )
+        if (sess == null && (authStatus == 0xC0000001L || (authErr?.contains("Timeout", true) == true || authErr?.contains("erreichbar", true) == true))) {
+            // Bei möglichem Ruhemodus/Spin-Down: FRITZ!NAS / USB-Platte kurz anstoßen & mit Spin-Up-Timeout (8s) erneut versuchen
+            nudgeNasWakeChannels(resolvedIp, hostname, allowLocalSelfSignedTls, configureTrust)
+            val retry = openBestSmbSessionWithRetries(
+                hostname, resolvedIp, port, username, password, domain, 8000, allowLocalSelfSignedTls, configureTrust
+            )
+            sess = retry.first
+            authStatus = retry.second
+            authErr = retry.third
+        }
         if (sess == null) {
             return JSONObject()
                 .put("ok", true)
@@ -1073,9 +1088,18 @@ object NasProtocolProbeHelper {
                 .toString()
         }
 
-        val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+        var (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
             hostname, resolvedIp, port, username, password, domain, 4500, allowLocalSelfSignedTls, configureTrust
         )
+        if (sess == null && (authStatus == 0xC0000001L || (authErr?.contains("Timeout", true) == true || authErr?.contains("erreichbar", true) == true))) {
+            nudgeNasWakeChannels(resolvedIp, hostname, allowLocalSelfSignedTls, configureTrust)
+            val retry = openBestSmbSessionWithRetries(
+                hostname, resolvedIp, port, username, password, domain, 8000, allowLocalSelfSignedTls, configureTrust
+            )
+            sess = retry.first
+            authStatus = retry.second
+            authErr = retry.third
+        }
         if (sess == null) {
             return JSONObject()
                 .put("ok", true)
@@ -1930,6 +1954,412 @@ object NasProtocolProbeHelper {
             .put("ok", overallOk)
             .put("verification", res)
             .put("error", errMsg ?: JSONObject.NULL)
+            .toString()
+    }
+
+    private fun normalizeMacAddress(raw: String?): String? {
+        val hex = (raw ?: "").trim().replace(Regex("[^0-9a-fA-F]"), "")
+        if (hex.length != 12) return null
+        return (0 until 6).joinToString(":") { idx -> hex.substring(idx * 2, idx * 2 + 2).uppercase(Locale.US) }
+    }
+
+    private fun readArpMacForIp(ip: String): String? {
+        if (ip.isBlank()) return null
+        return try {
+            val arp = File("/proc/net/arp")
+            if (!arp.exists() || !arp.canRead()) return null
+            var found: String? = null
+            arp.forEachLine { line ->
+                val cols = line.trim().split(Regex("\\s+"))
+                if (cols.firstOrNull() == ip) {
+                    val mac = cols.getOrNull(3) ?: ""
+                    if (mac.isNotBlank() && mac != "00:00:00:00:00:00") {
+                        found = normalizeMacAddress(mac)
+                    }
+                }
+            }
+            found
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sendWakeOnLanMagicPackets(macAddress: String, targetIp: String?): Boolean {
+        val cleanMac = normalizeMacAddress(macAddress) ?: return false
+        val macBytes = cleanMac.split(":").map { it.toInt(16).toByte() }.toByteArray()
+        val magic = ByteArray(6 + 16 * 6)
+        for (i in 0 until 6) magic[i] = 0xFF.toByte()
+        for (rep in 0 until 16) {
+            macBytes.copyInto(magic, 6 + rep * 6)
+        }
+
+        val destinations = LinkedHashSet<InetAddress>()
+        try { destinations.add(InetAddress.getByName("255.255.255.255")) } catch (_: Exception) {}
+        if (!targetIp.isNullOrBlank()) {
+            try { destinations.add(InetAddress.getByName(targetIp)) } catch (_: Exception) {}
+            val parts = targetIp.split(".")
+            if (parts.size == 4) {
+                try { destinations.add(InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255")) } catch (_: Exception) {}
+            }
+        }
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                for (ifAddr in iface.interfaceAddresses) {
+                    val bcast = ifAddr.broadcast
+                    if (bcast is Inet4Address) destinations.add(bcast)
+                }
+            }
+        } catch (_: Exception) {}
+
+        var sentAny = false
+        var sock: DatagramSocket? = null
+        try {
+            sock = DatagramSocket().apply { broadcast = true }
+            for (burst in 0 until 3) {
+                for (dest in destinations) {
+                    for (port in intArrayOf(9, 7)) {
+                        try {
+                            sock.send(DatagramPacket(magic, magic.size, dest, port))
+                            sentAny = true
+                        } catch (_: Exception) {}
+                    }
+                }
+                if (burst < 2) Thread.sleep(60)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { sock?.close() } catch (_: Exception) {}
+        }
+        return sentAny
+    }
+
+    private fun testTcpQuick(ip: String, port: Int, timeoutMs: Int): Pair<Boolean, Int?> {
+        val t0 = System.currentTimeMillis()
+        var s: Socket? = null
+        return try {
+            s = Socket()
+            s.connect(InetSocketAddress(ip, port), timeoutMs)
+            true to (System.currentTimeMillis() - t0).toInt().coerceAtLeast(1)
+        } catch (_: Exception) {
+            false to null
+        } finally {
+            try { s?.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun nudgeNasWakeChannels(
+        resolvedIp: String,
+        hostname: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)?
+    ) {
+        val arpMac = readArpMacForIp(resolvedIp)
+        if (!arpMac.isNullOrBlank()) {
+            sendWakeOnLanMagicPackets(arpMac, resolvedIp)
+        }
+        try {
+            FritzBoxSessionHelper.probeLoginSid(resolvedIp, allowLocalSelfSignedTls, configureTrust)
+        } catch (_: Exception) {}
+        testTcpQuick(resolvedIp, 80, 700)
+        testTcpQuick(resolvedIp, 445, 700)
+    }
+
+    fun probeBridgeNasHealthJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        val started = System.currentTimeMillis()
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val rawHost = req.optString("host", "").trim()
+        val hostname = cleanHost(rawHost)
+        val explicitPort = req.optInt("port", 0)
+        if (hostname.isEmpty()) {
+            return JSONObject()
+                .put("ok", false)
+                .put("status", "offline")
+                .put("warning", "Keine NAS-Adresse konfiguriert.")
+                .toString()
+        }
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (e: Exception) {
+            return JSONObject()
+                .put("ok", false)
+                .put("host", hostname)
+                .put("status", "offline")
+                .put("warning", "DNS fehlgeschlagen: ${e.message ?: hostname}")
+                .toString()
+        }
+        val isLan = isLocalLanTargetStrict(hostname, resolvedIp)
+        if (!isLan && req.optString("scope", "") != "vpn") {
+            return JSONObject()
+                .put("ok", false)
+                .put("host", hostname)
+                .put("status", "offline")
+                .put("warning", "Direkt-Bridge im öffentlichen Netz nur per VPN erlaubt.")
+                .toString()
+        }
+
+        val pool = Executors.newFixedThreadPool(5)
+        val fSmb = pool.submit<Pair<Boolean, Int?>> { testTcpQuick(resolvedIp, 445, 1600) }
+        val fFtp = pool.submit<Pair<Boolean, Int?>> { testTcpQuick(resolvedIp, 21, 1400) }
+        val fDav = pool.submit<Pair<Boolean, Int?>> {
+            val dPort = if (explicitPort in listOf(5005, 5006, 8080, 443, 80)) explicitPort else 5006
+            testTcpQuick(resolvedIp, dPort, 1400)
+        }
+        val fEc = pool.submit<Boolean> {
+            val checkPort = if (explicitPort in listOf(3000, 3001, 8080)) explicitPort else 3000
+            val (open, _) = testTcpQuick(resolvedIp, checkPort, 900)
+            if (!open) return@submit false
+            try {
+                val url = URL("http://$resolvedIp:$checkPort/api/nas/auth/bootstrap")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 900
+                    readTimeout = 900
+                    requestMethod = "GET"
+                }
+                val code = conn.responseCode
+                val body = (if (code in 200..299) conn.inputStream else null)?.bufferedReader()?.use { it.readText() } ?: ""
+                conn.disconnect()
+                code in 200..299 && body.contains("hasUsers")
+            } catch (_: Exception) {
+                false
+            }
+        }
+        val fFritz = pool.submit<JSONObject?> {
+            FritzBoxSessionHelper.probeLoginSid(resolvedIp, allowLocalSelfSignedTls, configureTrust)
+        }
+
+        var smbRes: Pair<Boolean, Int?> = false to null
+        var ftpRes: Pair<Boolean, Int?> = false to null
+        var davRes: Pair<Boolean, Int?> = false to null
+        var ecReady = false
+        var fritzProbe: JSONObject? = null
+        try {
+            smbRes = fSmb.get(2000, TimeUnit.MILLISECONDS)
+            ftpRes = fFtp.get(1800, TimeUnit.MILLISECONDS)
+            davRes = fDav.get(1800, TimeUnit.MILLISECONDS)
+            ecReady = fEc.get(1800, TimeUnit.MILLISECONDS)
+            fritzProbe = fFritz.get(2800, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+        } finally {
+            pool.shutdownNow()
+        }
+
+        val fritzDetected = fritzProbe?.optBoolean("detected", false) == true
+        val fritzHttp = fritzProbe?.optBoolean("httpAvailable", false) == true
+        val fritzHttps = fritzProbe?.optBoolean("httpsAvailable", false) == true
+        val tr064 = fritzProbe?.optBoolean("tr064Available", false) == true
+        val discoveredMac = readArpMacForIp(resolvedIp)
+        val isOnline = smbRes.first || fritzDetected || tr064 || ecReady || ftpRes.first || davRes.first
+        val minLatency = listOfNotNull(smbRes.second, ftpRes.second, davRes.second).minOrNull()
+            ?: if (isOnline) (System.currentTimeMillis() - started).toInt().coerceAtLeast(1) else null
+
+        val transportLabel = when {
+            ecReady -> "EntenCenter-Server (:3000)"
+            fritzDetected && smbRes.first -> "FRITZ!NAS Direkt (SMB :445 + Web)"
+            smbRes.first -> "SMB 2/3 Storage-Bridge (:445)"
+            fritzDetected -> if (fritzHttp) "FRITZ!NAS Web (:80)" else "FRITZ!NAS Web (:443)"
+            davRes.first -> "WebDAV Bridge"
+            ftpRes.first -> "FTP/FTPS Bridge (:21)"
+            else -> null
+        }
+
+        return JSONObject()
+            .put("ok", isOnline)
+            .put("status", if (isOnline) "online" else "sleeping")
+            .put("host", hostname)
+            .put("resolvedIp", resolvedIp)
+            .put("latencyMs", minLatency ?: JSONObject.NULL)
+            .put("smbOpen", smbRes.first)
+            .put("ftpOpen", ftpRes.first)
+            .put("fritzDetected", fritzDetected)
+            .put("fritzHttpAvailable", fritzHttp)
+            .put("fritzHttpsAvailable", fritzHttps)
+            .put("tr064Available", tr064)
+            .put("entenCenterReady", ecReady)
+            .put("friendlyName", fritzProbe?.opt("friendlyName") ?: JSONObject.NULL)
+            .put("discoveredMac", discoveredMac ?: JSONObject.NULL)
+            .put("transportLabel", transportLabel ?: JSONObject.NULL)
+            .put(
+                "warning",
+                if (isOnline) JSONObject.NULL else "NAS antwortet nicht — möglicherweise im Ruhemodus / Standby."
+            )
+            .toString()
+    }
+
+    fun wakeNasDeviceJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        val started = System.currentTimeMillis()
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val rawHost = req.optString("host", "").trim()
+        val hostname = cleanHost(rawHost).ifBlank { "fritz.box" }
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val explicitMac = normalizeMacAddress(req.optString("macAddress", ""))
+        val useTls = req.optBoolean("useTls", false)
+
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (_: Exception) {
+            hostname
+        }
+        val isLan = isLocalLanTargetStrict(hostname, resolvedIp)
+        if (!isLan && req.optString("scope", "") != "vpn") {
+            return JSONObject()
+                .put("ok", false)
+                .put("wokeUp", false)
+                .put("status", "offline")
+                .put("message", "Aufwecken (Wake-on-LAN / Storage-Wake) ist nur im Heimnetz (LAN) oder per VPN zulässig.")
+                .toString()
+        }
+
+        val channels = JSONArray()
+        val arpMac = readArpMacForIp(resolvedIp)
+        val effectiveMac = explicitMac ?: arpMac
+        if (!effectiveMac.isNullOrBlank()) {
+            if (sendWakeOnLanMagicPackets(effectiveMac, resolvedIp)) {
+                channels.put("Wake-on-LAN Magic Packet (UDP :9/:7 · $effectiveMac)")
+            }
+        }
+
+        // 2. FRITZ!Box TR-064 & Web-API USB/NAS Spin-Up Wake
+        val fritzProbe = try {
+            FritzBoxSessionHelper.probeLoginSid(resolvedIp, allowLocalSelfSignedTls, configureTrust)
+        } catch (_: Exception) {
+            null
+        }
+        var fritzWebReady = fritzProbe?.optBoolean("detected", false) == true
+        var smbSpinUpOk = false
+
+        if (fritzWebReady) {
+            channels.put("FRITZ!Box HTTP/TR-064 Signal")
+            if (password.isNotEmpty()) {
+                try {
+                    val browseRes = JSONObject(
+                        FritzBoxSessionHelper.browseFritzNasDirectories(
+                            JSONObject()
+                                .put("host", hostname)
+                                .put("username", username)
+                                .put("password", password)
+                                .put("useTls", useTls)
+                                .put("path", "/")
+                                .toString(),
+                            allowLocalSelfSignedTls,
+                            configureTrust
+                        )
+                    )
+                    if (browseRes.optString("source") == "fritz_nas_api" || browseRes.optString("source") == "smb_live") {
+                        fritzWebReady = true
+                        channels.put("FRITZ!NAS USB-Speicher Spin-Up")
+                    }
+                } catch (_: Exception) {}
+            }
+            // Falls MAC bekannt + FRITZ!Box TR-064 aktiv: zusätzlich TR-064 WakeOnLANByMACAddress anfragen
+            if (!effectiveMac.isNullOrBlank() && fritzProbe?.optBoolean("tr064Available", false) == true) {
+                try {
+                    val soap = """<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:X_AVM-DE_WakeOnLANByMACAddress xmlns:u="urn:dslforum-org:service:Hosts:1"><NewMACAddress>$effectiveMac</NewMACAddress></u:X_AVM-DE_WakeOnLANByMACAddress></s:Body></s:Envelope>"""
+                    val url = URL("http://$resolvedIp:49000/upnp/control/hosts")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 1500
+                        readTimeout = 1500
+                        requestMethod = "POST"
+                        doOutput = true
+                        setRequestProperty("Content-Type", "text/xml; charset=utf-8")
+                        setRequestProperty("SOAPACTION", "\"urn:dslforum-org:service:Hosts:1#X_AVM-DE_WakeOnLANByMACAddress\"")
+                    }
+                    conn.outputStream.use { it.write(soap.toByteArray(Charsets.UTF_8)) }
+                    conn.responseCode
+                    conn.disconnect()
+                    channels.put("FRITZ!Box TR-064 WakeOnLAN")
+                } catch (_: Exception) {}
+            }
+        }
+
+        // 3. SMB2 (:445) mit verlängertem USB-Spin-Up-Timeout (bis 8.5s) anstoßen und prüfen
+        val (smbTcpOpen, _) = testTcpQuick(resolvedIp, 445, 2200)
+        if (smbTcpOpen || channels.length() > 0) {
+            val smbProbe = probeSmb23(
+                hostname = hostname,
+                resolvedIp = resolvedIp,
+                port = 445,
+                isLan = isLan,
+                scope = "lan",
+                username = username,
+                password = password,
+                shareOrPath = "FRITZ.NAS",
+                timeoutMs = 8500,
+                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                configureTrust = configureTrust
+            )
+            if (smbProbe.optBoolean("protocolVerified", false)) {
+                smbSpinUpOk = true
+                channels.put("SMB 2/3 Storage-Wake (:445)")
+            }
+        }
+
+        // Kurzes Nach-Polling falls der Host gerade über WoL hochfährt
+        var health = JSONObject(
+            probeBridgeNasHealthJson(
+                JSONObject().put("host", hostname).toString(),
+                allowLocalSelfSignedTls,
+                configureTrust
+            )
+        )
+        if (!health.optBoolean("ok", false) && !effectiveMac.isNullOrBlank()) {
+            for (waitStep in 0 until 2) {
+                try { Thread.sleep(1500) } catch (_: Exception) {}
+                health = JSONObject(
+                    probeBridgeNasHealthJson(
+                        JSONObject().put("host", hostname).toString(),
+                        allowLocalSelfSignedTls,
+                        configureTrust
+                    )
+                )
+                if (health.optBoolean("ok", false)) break
+            }
+        }
+
+        val isNowOnline = health.optBoolean("ok", false) || smbSpinUpOk || fritzWebReady
+        val latencyMs = if (health.has("latencyMs") && !health.isNull("latencyMs")) {
+            health.optInt("latencyMs")
+        } else {
+            (System.currentTimeMillis() - started).toInt().coerceAtLeast(1)
+        }
+        val status = when {
+            isNowOnline -> "online"
+            channels.length() > 0 -> "waking"
+            else -> "offline"
+        }
+
+        val channelList = (0 until channels.length()).mapNotNull { channels.optString(it).takeIf { s -> s.isNotBlank() } }
+        val message = when {
+            isNowOnline -> "NAS / FRITZ!NAS aktiv & geweckt (${channelList.joinToString(" · ").ifEmpty { "Direktzugriff" }} · ${latencyMs} ms)."
+            status == "waking" -> "Wecksignal (${channelList.joinToString(" · ")}) gesendet — Festplatte fährt hoch, bitte in wenigen Sekunden erneut prüfen."
+            else -> "NAS konnte nicht automatisch geweckt werden. Für Wake-on-LAN aus komplettem Standby optional MAC-Adresse angeben."
+        }
+
+        return JSONObject()
+            .put("ok", isNowOnline)
+            .put("wokeUp", isNowOnline)
+            .put("status", status)
+            .put("host", hostname)
+            .put("resolvedIp", resolvedIp)
+            .put("latencyMs", if (isNowOnline) latencyMs else JSONObject.NULL)
+            .put("discoveredMac", effectiveMac ?: JSONObject.NULL)
+            .put("smbReady", smbSpinUpOk || health.optBoolean("smbOpen", false))
+            .put("fritzWebReady", fritzWebReady)
+            .put("entenCenterReady", health.optBoolean("entenCenterReady", false))
+            .put("transportLabel", health.opt("transportLabel") ?: JSONObject.NULL)
+            .put("channelsTriggered", channels)
+            .put("message", message)
             .toString()
     }
 }

@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
+import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import tls from 'node:tls';
 import { FritzBoxSessionClient } from './fritzBoxSessionClient.ts';
 import { requestWithLocalTlsPolicy } from './localTlsFetch.ts';
@@ -3038,5 +3041,472 @@ export async function testSingleUniversalProtocol(
     message: `Kein gültiger ${options.protocol.toUpperCase()}-Endpunkt auf ${hostname}:${explicitPort || 5001} verifiziert.`,
     resolvedIp,
     isLan,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Storage-Bridge Health Check & Wake-on-LAN / FRITZ!NAS Sleep-Wake Engine
+// ---------------------------------------------------------------------------
+export interface BridgeNasHealthResult {
+  ok: boolean;
+  status: 'online' | 'sleeping' | 'offline';
+  host: string;
+  resolvedIp?: string | null;
+  latencyMs: number | null;
+  smbOpen?: boolean;
+  ftpOpen?: boolean;
+  fritzDetected?: boolean;
+  fritzHttpAvailable?: boolean;
+  fritzHttpsAvailable?: boolean;
+  tr064Available?: boolean;
+  entenCenterReady?: boolean;
+  friendlyName?: string | null;
+  discoveredMac?: string | null;
+  transportLabel?: string | null;
+  warning?: string | null;
+}
+
+export interface NasWakeResult {
+  ok: boolean;
+  wokeUp: boolean;
+  status: 'online' | 'waking' | 'offline';
+  host: string;
+  resolvedIp?: string | null;
+  latencyMs: number | null;
+  discoveredMac?: string | null;
+  smbReady?: boolean;
+  fritzWebReady?: boolean;
+  entenCenterReady?: boolean;
+  transportLabel?: string | null;
+  channelsTriggered: string[];
+  message: string;
+}
+
+export function normalizeMacAddress(raw?: string | null): string | null {
+  const hex = (raw ?? '').trim().replace(/[^0-9a-fA-F]/g, '');
+  if (hex.length !== 12) return null;
+  const parts: string[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    parts.push(hex.slice(i * 2, i * 2 + 2).toUpperCase());
+  }
+  return parts.join(':');
+}
+
+export async function readArpMacForIp(ip?: string | null): Promise<string | null> {
+  if (!ip) return null;
+  try {
+    const raw = await fs.promises.readFile('/proc/net/arp', 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const cols = line.trim().split(/\s+/);
+      if (cols[0] === ip) {
+        const mac = cols[3] ?? '';
+        if (mac && mac !== '00:00:00:00:00:00') {
+          return normalizeMacAddress(mac);
+        }
+      }
+    }
+  } catch {
+    // /proc/net/arp auf nicht-Linux-Systemen optional
+  }
+  return null;
+}
+
+function collectIpv4BroadcastTargets(targetIp?: string | null): string[] {
+  const targets = new Set<string>(['255.255.255.255']);
+  if (targetIp && net.isIPv4(targetIp)) {
+    targets.add(targetIp);
+    const parts = targetIp.split('.');
+    if (parts.length === 4) {
+      targets.add(`${parts[0]}.${parts[1]}.${parts[2]}.255`);
+    }
+  }
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const addrs of Object.values(ifaces)) {
+      if (!addrs) continue;
+      for (const addr of addrs) {
+        if (addr.internal || addr.family !== 'IPv4' || !addr.netmask) continue;
+        const ipParts = addr.address.split('.').map(Number);
+        const maskParts = addr.netmask.split('.').map(Number);
+        if (ipParts.length === 4 && maskParts.length === 4) {
+          const bcast = ipParts.map((octet, idx) => (octet | (~maskParts[idx] & 0xff)) & 0xff);
+          targets.add(bcast.join('.'));
+        }
+      }
+    }
+  } catch {
+    // Netzwerk-Interfaces optional
+  }
+  return Array.from(targets);
+}
+
+export async function sendWakeOnLanMagicPackets(
+  macAddress: string,
+  targetIp?: string | null
+): Promise<boolean> {
+  const cleanMac = normalizeMacAddress(macAddress);
+  if (!cleanMac) return false;
+  const macBytes = Buffer.from(cleanMac.replace(/:/g, ''), 'hex');
+  const magic = Buffer.alloc(6 + 16 * 6);
+  magic.fill(0xff, 0, 6);
+  for (let rep = 0; rep < 16; rep += 1) {
+    macBytes.copy(magic, 6 + rep * 6);
+  }
+
+  const destinations = collectIpv4BroadcastTargets(targetIp);
+  const socket = dgram.createSocket('udp4');
+  let sentAny = false;
+
+  try {
+    await new Promise<void>((resolve) => {
+      socket.bind(0, () => {
+        try {
+          socket.setBroadcast(true);
+        } catch {
+          // Optional
+        }
+        resolve();
+      });
+      socket.once('error', () => resolve());
+    });
+
+    for (let burst = 0; burst < 3; burst += 1) {
+      for (const dest of destinations) {
+        for (const port of [9, 7]) {
+          await new Promise<void>((resolve) => {
+            try {
+              socket.send(magic, 0, magic.length, port, dest, (err) => {
+                if (!err) sentAny = true;
+                resolve();
+              });
+            } catch {
+              resolve();
+            }
+          });
+        }
+      }
+      if (burst < 2) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+    }
+  } finally {
+    try {
+      socket.close();
+    } catch {
+      // ignore
+    }
+  }
+  return sentAny;
+}
+
+async function testTcpQuickServer(
+  host: string,
+  port: number,
+  timeoutMs: number
+): Promise<{ open: boolean; latencyMs: number | null }> {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const sock = new net.Socket();
+    let settled = false;
+    const finish = (open: boolean) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve({ open, latencyMs: open ? Math.max(1, Date.now() - started) : null });
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false));
+    sock.once('error', () => finish(false));
+    try {
+      sock.connect(port, host);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+export async function probeBridgeNasHealthServer(options: {
+  host: string;
+  port?: number | string;
+  scope?: NasConnectionScope;
+  allowLocalSelfSignedTls?: boolean;
+  customCaPem?: string | null;
+}): Promise<BridgeNasHealthResult> {
+  const started = Date.now();
+  const parsed = cleanHostInput(options.host);
+  const hostname = parsed.hostname || options.host.trim();
+  const explicitPort = options.port ? Number(options.port) : parsed.port ?? 0;
+
+  if (!hostname) {
+    return {
+      ok: false,
+      status: 'offline',
+      host: '',
+      latencyMs: null,
+      warning: 'Keine NAS-Adresse konfiguriert.',
+    };
+  }
+
+  const dnsRes = await resolveHostIp(hostname);
+  if (!dnsRes.ok || !dnsRes.ip) {
+    return {
+      ok: false,
+      status: 'offline',
+      host: hostname,
+      latencyMs: null,
+      warning: `DNS fehlgeschlagen: ${dnsRes.error || hostname}`,
+    };
+  }
+
+  const resolvedIp = dnsRes.ip;
+  const isLan = isLocalLanTargetStrict(hostname, resolvedIp);
+  const scope: NasConnectionScope = options.scope ?? (isLan ? 'lan' : 'internet');
+  if (!isLan && scope !== 'vpn') {
+    return {
+      ok: false,
+      status: 'offline',
+      host: hostname,
+      resolvedIp,
+      latencyMs: null,
+      warning: 'Direkt-Bridge im öffentlichen Netz nur per VPN erlaubt.',
+    };
+  }
+
+  const allowSelfSigned = options.allowLocalSelfSignedTls ?? true;
+  const davPort = [5005, 5006, 8080, 443, 80].includes(explicitPort) ? explicitPort : 5006;
+  const ecPort = [3000, 3001, 8080].includes(explicitPort) ? explicitPort : 3000;
+
+  const [smbRes, ftpRes, davRes, ecReady, fritzProbe, discoveredMac] = await Promise.all([
+    testTcpQuickServer(resolvedIp, 445, 1600),
+    testTcpQuickServer(resolvedIp, 21, 1400),
+    testTcpQuickServer(resolvedIp, davPort, 1400),
+    (async (): Promise<boolean> => {
+      const check = await testTcpQuickServer(resolvedIp, ecPort, 900);
+      if (!check.open) return false;
+      const r = await requestWithLocalTlsPolicy(
+        `http://${resolvedIp}:${ecPort}/api/nas/auth/bootstrap`,
+        { method: 'GET', timeoutMs: 1100, allowLocalSelfSignedTls: allowSelfSigned }
+      ).catch(() => null);
+      return Boolean(r && r.status >= 200 && r.status < 300 && r.body.includes('hasUsers'));
+    })(),
+    FritzBoxSessionClient.probeLoginSid(
+      resolvedIp,
+      allowSelfSigned,
+      options.customCaPem ?? null,
+      2400
+    ).catch(() => null),
+    readArpMacForIp(resolvedIp),
+  ]);
+
+  const fritzDetected = Boolean(fritzProbe?.detected);
+  const fritzHttp = Boolean(fritzProbe?.httpAvailable);
+  const fritzHttps = Boolean(fritzProbe?.httpsAvailable);
+  const tr064 = Boolean(fritzProbe?.tr064Available);
+  const isOnline = smbRes.open || fritzDetected || tr064 || ecReady || ftpRes.open || davRes.open;
+
+  const latencies = [smbRes.latencyMs, ftpRes.latencyMs, davRes.latencyMs].filter(
+    (n): n is number => typeof n === 'number' && n > 0
+  );
+  const latencyMs =
+    latencies.length > 0
+      ? Math.min(...latencies)
+      : isOnline
+        ? Math.max(1, Date.now() - started)
+        : null;
+
+  let transportLabel: string | null = null;
+  if (ecReady) transportLabel = 'EntenCenter-Server (:3000)';
+  else if (fritzDetected && smbRes.open) transportLabel = 'FRITZ!NAS Direkt (SMB :445 + Web)';
+  else if (smbRes.open) transportLabel = 'SMB 2/3 Storage-Bridge (:445)';
+  else if (fritzDetected) transportLabel = fritzHttp ? 'FRITZ!NAS Web (:80)' : 'FRITZ!NAS Web (:443)';
+  else if (davRes.open) transportLabel = 'WebDAV Bridge';
+  else if (ftpRes.open) transportLabel = 'FTP/FTPS Bridge (:21)';
+
+  return {
+    ok: isOnline,
+    status: isOnline ? 'online' : 'sleeping',
+    host: hostname,
+    resolvedIp,
+    latencyMs,
+    smbOpen: smbRes.open,
+    ftpOpen: ftpRes.open,
+    fritzDetected,
+    fritzHttpAvailable: fritzHttp,
+    fritzHttpsAvailable: fritzHttps,
+    tr064Available: tr064,
+    entenCenterReady: ecReady,
+    friendlyName: fritzProbe?.friendlyName ?? null,
+    discoveredMac,
+    transportLabel,
+    warning: isOnline ? null : 'NAS antwortet nicht — möglicherweise im Ruhemodus / Standby.',
+  };
+}
+
+export async function wakeNasDeviceServer(options: {
+  host: string;
+  username?: string;
+  password?: string;
+  macAddress?: string | null;
+  useTls?: boolean;
+  scope?: NasConnectionScope;
+  allowLocalSelfSignedTls?: boolean;
+  customCaPem?: string | null;
+}): Promise<NasWakeResult> {
+  const started = Date.now();
+  const parsed = cleanHostInput(options.host);
+  const hostname = parsed.hostname || options.host.trim() || 'fritz.box';
+  const username = (options.username ?? '').trim();
+  const password = options.password ?? '';
+  const allowSelfSigned = options.allowLocalSelfSignedTls ?? true;
+
+  const dnsRes = await resolveHostIp(hostname).catch(() => ({ ok: false, ip: null }));
+  const resolvedIp = dnsRes.ip || hostname;
+  const isLan = isLocalLanTargetStrict(hostname, resolvedIp);
+  const scope: NasConnectionScope = options.scope ?? (isLan ? 'lan' : 'internet');
+
+  if (!isLan && scope !== 'vpn') {
+    return {
+      ok: false,
+      wokeUp: false,
+      status: 'offline',
+      host: hostname,
+      resolvedIp,
+      latencyMs: null,
+      channelsTriggered: [],
+      message:
+        'Aufwecken (Wake-on-LAN / Storage-Wake) ist nur im Heimnetz (LAN) oder per VPN zulässig.',
+    };
+  }
+
+  const channelsTriggered: string[] = [];
+  const explicitMac = normalizeMacAddress(options.macAddress);
+  const arpMac = await readArpMacForIp(resolvedIp);
+  const effectiveMac = explicitMac ?? arpMac;
+
+  if (effectiveMac) {
+    const wolSent = await sendWakeOnLanMagicPackets(effectiveMac, resolvedIp).catch(() => false);
+    if (wolSent) {
+      channelsTriggered.push(`Wake-on-LAN Magic Packet (UDP :9/:7 · ${effectiveMac})`);
+    }
+  }
+
+  const fritzProbe = await FritzBoxSessionClient.probeLoginSid(
+    resolvedIp,
+    allowSelfSigned,
+    options.customCaPem ?? null,
+    2400
+  ).catch(() => null);
+
+  let fritzWebReady = Boolean(fritzProbe?.detected);
+  let smbSpinUpOk = false;
+
+  if (fritzWebReady) {
+    channelsTriggered.push('FRITZ!Box HTTP/TR-064 Signal');
+    if (password.length > 0) {
+      try {
+        const fbClient = new FritzBoxSessionClient({
+          host: hostname,
+          port: options.useTls && fritzProbe?.httpsAvailable ? 443 : fritzProbe?.httpAvailable ? 80 : 443,
+          useTls: Boolean(options.useTls && fritzProbe?.httpsAvailable) || !fritzProbe?.httpAvailable,
+          username,
+          password,
+          allowLocalSelfSignedTls: allowSelfSigned,
+          customCaPem: options.customCaPem ?? null,
+        });
+        const browseRes = await fbClient.browseFritzNasFiles('/');
+        if (browseRes.ok) {
+          fritzWebReady = true;
+          channelsTriggered.push('FRITZ!NAS USB-Speicher Spin-Up');
+        }
+      } catch {
+        // Optional
+      }
+    }
+
+    if (effectiveMac && fritzProbe?.tr064Available) {
+      const soap = `<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:X_AVM-DE_WakeOnLANByMACAddress xmlns:u="urn:dslforum-org:service:Hosts:1"><NewMACAddress>${effectiveMac}</NewMACAddress></u:X_AVM-DE_WakeOnLANByMACAddress></s:Body></s:Envelope>`;
+      const trRes = await requestWithLocalTlsPolicy(`http://${resolvedIp}:49000/upnp/control/hosts`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'text/xml; charset=utf-8',
+          SOAPACTION: '"urn:dslforum-org:service:Hosts:1#X_AVM-DE_WakeOnLANByMACAddress"',
+        },
+        body: soap,
+        timeoutMs: 1800,
+        allowLocalSelfSignedTls: true,
+      }).catch(() => null);
+      if (trRes && trRes.status >= 200 && trRes.status < 500) {
+        channelsTriggered.push('FRITZ!Box TR-064 WakeOnLAN');
+      }
+    }
+  }
+
+  const smbQuick = await testTcpQuickServer(resolvedIp, 445, 2200);
+  if (smbQuick.open || channelsTriggered.length > 0) {
+    const smbProbe = await probeSmb23Protocol({
+      hostname,
+      resolvedIp,
+      port: 445,
+      isLan,
+      scope: 'lan',
+      username,
+      password,
+      shareOrPath: 'FRITZ.NAS',
+      timeoutMs: 8500,
+    }).catch(() => null);
+    if (smbProbe?.protocolVerified) {
+      smbSpinUpOk = true;
+      channelsTriggered.push('SMB 2/3 Storage-Wake (:445)');
+    }
+  }
+
+  let health = await probeBridgeNasHealthServer({
+    host: hostname,
+    scope,
+    allowLocalSelfSignedTls: allowSelfSigned,
+    customCaPem: options.customCaPem ?? null,
+  });
+  if (!health.ok && effectiveMac) {
+    for (let i = 0; i < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 1500));
+      health = await probeBridgeNasHealthServer({
+        host: hostname,
+        scope,
+        allowLocalSelfSignedTls: allowSelfSigned,
+        customCaPem: options.customCaPem ?? null,
+      });
+      if (health.ok) break;
+    }
+  }
+
+  const isNowOnline = health.ok || smbSpinUpOk || fritzWebReady;
+  const latencyMs = health.latencyMs ?? Math.max(1, Date.now() - started);
+  const status: NasWakeResult['status'] = isNowOnline
+    ? 'online'
+    : channelsTriggered.length > 0
+      ? 'waking'
+      : 'offline';
+
+  const message = isNowOnline
+    ? `NAS / FRITZ!NAS aktiv & geweckt (${channelsTriggered.join(' · ') || 'Direktzugriff'} · ${latencyMs} ms).`
+    : status === 'waking'
+      ? `Wecksignal (${channelsTriggered.join(' · ')}) gesendet — Festplatte fährt hoch, bitte in wenigen Sekunden erneut prüfen.`
+      : 'NAS konnte nicht automatisch geweckt werden. Für Wake-on-LAN aus komplettem Standby optional MAC-Adresse angeben.';
+
+  return {
+    ok: isNowOnline,
+    wokeUp: isNowOnline,
+    status,
+    host: hostname,
+    resolvedIp,
+    latencyMs: isNowOnline ? latencyMs : null,
+    discoveredMac: effectiveMac,
+    smbReady: smbSpinUpOk || Boolean(health.smbOpen),
+    fritzWebReady,
+    entenCenterReady: Boolean(health.entenCenterReady),
+    transportLabel: health.transportLabel ?? null,
+    channelsTriggered,
+    message,
   };
 }

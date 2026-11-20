@@ -443,6 +443,24 @@ class MainActivity : AppCompatActivity() {
                 configureTrust = { applySharedNasTrustIfHttps(it) }
             )
         }
+
+        @JavascriptInterface
+        fun probeBridgeNasHealth(requestJson: String?): String {
+            return NasProtocolProbeHelper.probeBridgeNasHealthJson(
+                requestJson = requestJson ?: "{}",
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            )
+        }
+
+        @JavascriptInterface
+        fun wakeNasDevice(requestJson: String?): String {
+            return NasProtocolProbeHelper.wakeNasDeviceJson(
+                requestJson = requestJson ?: "{}",
+                allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                configureTrust = { applySharedNasTrustIfHttps(it) }
+            )
+        }
     }
 
     private fun performGenericNasBrowse(requestJson: String): String {
