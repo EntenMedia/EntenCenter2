@@ -129,6 +129,7 @@ import {
   nasFetch,
   normalizeNasBaseUrl,
   resolveNasUrl,
+  sanitizeNasPortForProtocol,
   testUniversalNasConnection,
 } from './nasClient';
 
@@ -585,17 +586,24 @@ export async function saveNasConnectionProfile(
   const id = payload.id || `prof-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const now = new Date().toISOString();
   const cleanHost = payload.host.trim();
+  const effectiveUseTls = payload.protocol === 'smb' ? false : Boolean(payload.useTls);
   const nextProfile: NasConnectionProfile = {
     id,
     name: payload.name.trim(),
     scope: payload.scope,
     protocol: payload.protocol,
     host: cleanHost,
-    port: payload.port?.trim() || (payload.useTls ? '443' : '80'),
+    port: String(
+      sanitizeNasPortForProtocol(
+        payload.protocol,
+        payload.port?.trim() || (effectiveUseTls ? '443' : '80'),
+        effectiveUseTls
+      )
+    ),
     shareOrPath: payload.shareOrPath?.trim() || '/',
     username: payload.username?.trim() || '',
     hasSecret: Boolean(payload.secret && payload.secret.length > 0),
-    useTls: Boolean(payload.useTls),
+    useTls: effectiveUseTls,
     allowSelfSignedLocalTls: payload.allowSelfSignedLocalTls ?? true,
     ddnsOrVpnHint: payload.ddnsOrVpnHint?.trim() || undefined,
     priority: payload.priority ?? existing.length + 1,
@@ -699,11 +707,11 @@ export async function testNasConnectionProfile(
   const mappedScope = target.scope === 'lan' ? 'lan' : target.scope === 'vpn' ? 'vpn' : 'internet';
   const universalTest = await testUniversalNasConnection({
     host: target.host,
-    port: target.port,
+    port: String(sanitizeNasPortForProtocol(target.protocol, target.port, target.useTls)),
     protocol: target.protocol,
     shareOrPath: target.shareOrPath,
     username: target.username,
-    useTls: target.useTls,
+    useTls: target.protocol === 'smb' ? false : target.useTls,
     ftpsTlsMode: target.ftpsTlsMode,
     scope: mappedScope,
   });

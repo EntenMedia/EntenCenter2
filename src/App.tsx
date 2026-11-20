@@ -119,6 +119,7 @@ import {
   saveLocalBridgeCatalog,
   saveLocalProvisionedBackendFolder,
   saveNasMacAddress,
+  sanitizeNasPortForProtocol,
   scanAlternativeNasPorts,
   scanNasMediaFoldersBridge,
   setAutoPortFallbackEnabled,
@@ -1755,19 +1756,28 @@ export default function App() {
             if (diagHost && !alreadyProvisioned && !autoOpenedAppProvisionRef.current.has(diagHost)) {
               autoOpenedAppProvisionRef.current.add(diagHost);
               const firstSvc = res.diagnosis.openNasServices?.[0];
+              const targetProto =
+                firstSvc?.protocol ||
+                (res.diagnosis.detectedFritzBox ? 'fritz_upnp' : current.nasConnection?.protocol || 'smb');
+              const targetUseTls =
+                targetProto === 'smb'
+                  ? false
+                  : firstSvc?.scheme === 'https' ||
+                    (!res.diagnosis.fritzBoxInfo?.httpAvailable &&
+                      (res.diagnosis.fritzBoxInfo?.httpsAvailable || Boolean(current.nasConnection?.useTls)));
               setProvisionDialogTarget({
                 host: diagHost,
-                protocol:
-                  firstSvc?.protocol ||
-                  (res.diagnosis.detectedFritzBox ? 'fritz_upnp' : current.nasConnection?.protocol || 'smb'),
+                protocol: targetProto,
                 port: String(
-                  firstSvc?.port ||
-                    current.nasConnection?.port ||
-                    (res.diagnosis.fritzBoxInfo?.httpAvailable ? '80' : '443')
+                  sanitizeNasPortForProtocol(
+                    targetProto,
+                    firstSvc?.port ||
+                      current.nasConnection?.port ||
+                      (res.diagnosis.fritzBoxInfo?.httpAvailable ? '80' : '443'),
+                    targetUseTls
+                  )
                 ),
-                useTls:
-                  firstSvc?.scheme === 'https' ||
-                  (!res.diagnosis.fritzBoxInfo?.httpAvailable && Boolean(current.nasConnection?.useTls)),
+                useTls: targetUseTls,
                 username: fallbackFritzUser.trim() || current.nasConnection?.username || '',
                 secret: current.nasConnection?.secret || fallbackFritzPass || '',
                 fritzPassword:
@@ -1829,22 +1839,35 @@ export default function App() {
           cleanedHost.toLowerCase().includes('fritz') ||
           cleanedHost.startsWith('192.168.178.')
       );
+      const openProto =
+        overrides?.protocol ||
+        firstSvc?.protocol ||
+        current?.nasConnection?.protocol ||
+        (detectedFritz ? 'fritz_upnp' : 'smb');
+      const openUseTls =
+        openProto === 'smb'
+          ? false
+          : overrides?.useTls ??
+            (firstSvc
+              ? firstSvc.scheme === 'https'
+              : fallbackDiagnosis?.fritzBoxInfo?.httpAvailable === false &&
+                  fallbackDiagnosis?.fritzBoxInfo?.httpsAvailable
+                ? true
+                : current?.nasConnection?.useTls ?? false);
       setProvisionDialogTarget({
         host: cleanedHost,
-        protocol:
-          overrides?.protocol ||
-          firstSvc?.protocol ||
-          current?.nasConnection?.protocol ||
-          (detectedFritz ? 'fritz_upnp' : 'smb'),
+        protocol: openProto,
         port: String(
-          overrides?.port ||
-            firstSvc?.port ||
-            current?.nasConnection?.port ||
-            (detectedFritz ? '80' : '445')
+          sanitizeNasPortForProtocol(
+            openProto,
+            overrides?.port ||
+              firstSvc?.port ||
+              current?.nasConnection?.port ||
+              (detectedFritz ? (openUseTls ? '443' : '80') : '445'),
+            openUseTls
+          )
         ),
-        useTls:
-          overrides?.useTls ??
-          (firstSvc ? firstSvc.scheme === 'https' : current?.nasConnection?.useTls ?? false),
+        useTls: openUseTls,
         username: overrides?.username ?? (fallbackFritzUser.trim() || current?.nasConnection?.username || ''),
         secret: overrides?.secret ?? (current?.nasConnection?.secret || fallbackFritzPass || ''),
         fritzPassword:
@@ -1886,21 +1909,30 @@ export default function App() {
       if (!current) return;
       const host = diag.resolvedIp || diag.host || '';
       if (!host) return;
+      const adoptedUseTls =
+        svc.protocol === 'smb'
+          ? false
+          : svc.scheme
+            ? svc.scheme === 'https'
+            : current.nasConnection?.useTls ?? true;
+      const adoptedPort = String(
+        sanitizeNasPortForProtocol(svc.protocol, svc.port, adoptedUseTls)
+      );
       const nextNasConn: NasRegistrationConnectionPayload = {
         ...(current.nasConnection ?? {
           protocol: svc.protocol,
           host,
-          port: svc.port,
+          port: adoptedPort,
           shareOrPath: svc.path || '/Medien',
           username: '',
           secret: '',
-          useTls: svc.scheme === 'https',
+          useTls: adoptedUseTls,
         }),
         protocol: svc.protocol,
         host,
-        port: svc.port,
+        port: adoptedPort,
         shareOrPath: svc.path || current.nasConnection?.shareOrPath || '/Medien',
-        useTls: svc.scheme ? svc.scheme === 'https' : current.nasConnection?.useTls ?? true,
+        useTls: adoptedUseTls,
       };
       const updated: LocalOnboardingBuffer = {
         ...current,
@@ -2567,16 +2599,19 @@ export default function App() {
         const scanCfg = readLocalBridgeScanSettings();
         const effectivePass = fallbackFritzPass || conn?.fritzPassword || conn?.secret || '';
         if (conn?.host && effectivePass) {
+          const scanPort = String(
+            sanitizeNasPortForProtocol(conn.protocol, conn.port, conn.useTls)
+          );
           const scanRes = await scanNasMediaFoldersBridge({
             target: {
               protocol: conn.protocol,
               host: conn.host,
-              port: conn.port,
+              port: scanPort,
               shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
               username: fallbackFritzUser.trim() || conn.username || '',
               password: effectivePass,
               fritzPassword: effectivePass,
-              useTls: conn.useTls,
+              useTls: conn.protocol === 'smb' ? false : conn.useTls,
             },
             scanMode: scanCfg.scanMode,
             folders: scanCfg.selectedFolders,
@@ -2630,12 +2665,12 @@ export default function App() {
             void writeFileToNasBridge({
               protocol: conn.protocol,
               host: conn.host,
-              port: conn.port,
+              port: String(sanitizeNasPortForProtocol(conn.protocol, conn.port, conn.useTls)),
               shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
               username: fallbackFritzUser.trim() || conn.username || '',
               password: effectivePass,
               fritzPassword: effectivePass,
-              useTls: conn.useTls,
+              useTls: conn.protocol === 'smb' ? false : conn.useTls,
               targetPath: `${backendRoot}/config/catalog.json`,
               content: JSON.stringify(merged, null, 2),
               contentType: 'application/json; charset=utf-8',
@@ -4306,24 +4341,34 @@ export default function App() {
                           if (loginOk) {
                             const current = fallbackBuffer ?? readLocalOnboardingBuffer();
                             if (current) {
+                              const existingProto = current.nasConnection?.protocol ?? 'fritz_upnp';
+                              const effectiveUseTls =
+                                existingProto === 'smb' ? false : effectiveScheme === 'https';
+                              const safePort = String(
+                                sanitizeNasPortForProtocol(
+                                  existingProto,
+                                  existingProto === 'smb' ? '445' : effectivePort,
+                                  effectiveUseTls
+                                )
+                              );
                               const updated: LocalOnboardingBuffer = {
                                 ...current,
                                 nasConnection: {
                                   ...(current.nasConnection ?? {
                                     protocol: 'fritz_upnp',
                                     host: hostTarget,
-                                    port: String(effectivePort),
+                                    port: safePort,
                                     shareOrPath: '/FRITZ',
                                     username: fallbackFritzUser.trim(),
                                     secret: fallbackFritzPass,
-                                    useTls: effectiveScheme === 'https',
+                                    useTls: effectiveUseTls,
                                   }),
                                   host: hostTarget,
-                                  port: String(effectivePort),
+                                  port: safePort,
                                   username: fallbackFritzUser.trim(),
                                   secret: fallbackFritzPass,
                                   fritzPassword: fallbackFritzPass,
-                                  useTls: effectiveScheme === 'https',
+                                  useTls: effectiveUseTls,
                                   storageBridgeMode: true,
                                 },
                                 updatedAt: new Date().toISOString(),
@@ -4772,24 +4817,30 @@ export default function App() {
             setFallbackFritzPass(updatedCredentials.fritzPassword || updatedCredentials.secret);
           }
           if (current) {
-            const updated: LocalOnboardingBuffer = {
-              ...current,
-              nasConnection: {
-                protocol: effectiveProtocol,
-                host: effectiveHost,
-                port:
-                  provisionDialogTarget?.port ||
+            const safeProvisionPort = String(
+              sanitizeNasPortForProtocol(
+                effectiveProtocol,
+                provisionDialogTarget?.port ||
                   current.nasConnection?.port ||
                   (effectiveProtocol === 'fritz_upnp'
                     ? updatedCredentials.useTls
                       ? '443'
                       : '80'
                     : '445'),
+                updatedCredentials.useTls
+              )
+            );
+            const updated: LocalOnboardingBuffer = {
+              ...current,
+              nasConnection: {
+                protocol: effectiveProtocol,
+                host: effectiveHost,
+                port: safeProvisionPort,
                 shareOrPath: result.backendPath,
                 username: updatedCredentials.username,
                 secret: updatedCredentials.secret,
                 fritzPassword: updatedCredentials.fritzPassword ?? current.nasConnection?.fritzPassword,
-                useTls: updatedCredentials.useTls,
+                useTls: effectiveProtocol === 'smb' ? false : updatedCredentials.useTls,
                 backendPath: result.backendPath,
                 backendProvisioned: true,
                 storageBridgeMode: true,

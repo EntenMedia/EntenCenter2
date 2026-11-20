@@ -27,6 +27,7 @@ import {
   provisionSmbBackend,
   readSmbFile,
   runUniversalNasProbe,
+  sanitizeSmbPort,
   scanSmbMediaFolders,
   testSingleUniversalProtocol,
   wakeNasDeviceServer,
@@ -11557,7 +11558,7 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     if (connHost && connSecret) {
       const remoteScan = await scanSmbMediaFolders({
         host: connHost,
-        port: activeConn.protocol === 'smb' && Number(activeConn.port) > 0 ? Number(activeConn.port) : 445,
+        port: activeConn.protocol === 'smb' ? sanitizeSmbPort(activeConn.port) : 445,
         shareOrPath: activeConn.shareOrPath || (activeConn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
         username: activeConn.username || activeConn.fritzUsername || '',
         password: connSecret,
@@ -13771,7 +13772,7 @@ app.post('/api/nas/storage/browse-tree', async (req: Request, res: Response) => 
   const smbPassword = password || fritzPassword;
   if (protocol === 'smb' || (protocol === 'fritz_upnp' && smbPassword.length > 0)) {
     const smbPort =
-      protocol === 'smb' && Number(parsed.port) > 0 ? Number(parsed.port) : 445;
+      protocol === 'smb' ? sanitizeSmbPort(parsed.port) : 445;
     const smbRes = await browseSmbDirectories({
       host,
       port: smbPort,
@@ -14057,11 +14058,14 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
       typeof body.useTls === 'boolean'
         ? body.useTls
         : parsed.explicitScheme === 'https' || parsed.port === '443';
-    const portNum = Number(parsed.port) || (useTls ? 443 : 80);
+    const rawPortNum = Number(parsed.port) || (useTls ? 443 : 80);
+    const safeHttpPort = [445, 139, 21, 22, 5005, 5006, 49000, 49443].includes(rawPortNum)
+      ? (useTls || rawPortNum === 49443 ? 443 : 80)
+      : rawPortNum;
     fritzClient = new FritzBoxSessionClient({
       host,
-      port: portNum === 49000 || portNum === 49443 ? (useTls ? 443 : 80) : portNum,
-      useTls,
+      port: safeHttpPort,
+      useTls: useTls || safeHttpPort === 443,
       username: fritzUsername,
       password: fritzPassword,
       allowLocalSelfSignedTls,
@@ -14089,7 +14093,7 @@ app.post('/api/nas/storage/provision-backend', async (req: Request, res: Respons
   if ((protocol === 'smb' || (protocol === 'fritz_upnp' && (!dirsOk || !filesOk))) && smbPassword.length > 0) {
     const smbRes = await provisionSmbBackend({
       host,
-      port: protocol === 'smb' && Number(parsed.port) > 0 ? Number(parsed.port) : 445,
+      port: protocol === 'smb' ? sanitizeSmbPort(parsed.port) : 445,
       targetPath: chosenPath,
       shareOrPath: body.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
       username: username || fritzUsername,
@@ -14330,7 +14334,7 @@ app.post('/api/nas/storage/write-file', async (req: Request, res: Response) => {
 
   const smbResult = await writeSmbFile({
     host,
-    port: protocol === 'smb' && Number(body.port || parsed.port) > 0 ? Number(body.port || parsed.port) : 445,
+    port: protocol === 'smb' ? sanitizeSmbPort(body.port || parsed.port) : 445,
     targetPath,
     shareOrPath: body.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
     username: body.username || '',
@@ -14350,14 +14354,17 @@ app.post('/api/nas/storage/write-file', async (req: Request, res: Response) => {
   // Web-API Fallback für vollständige Dateien auf FRITZ!NAS
   if (protocol === 'fritz_upnp' && !body.append && !(body.offset && body.offset > 0) && password) {
     const useTls = typeof body.useTls === 'boolean' ? body.useTls : parsed.explicitScheme === 'https';
-    const portNum = Number(body.port || parsed.port) || (useTls ? 443 : 80);
+    const rawPortNum = Number(body.port || parsed.port) || (useTls ? 443 : 80);
+    const safeHttpPort = [445, 139, 21, 22, 5005, 5006, 49000, 49443].includes(rawPortNum)
+      ? (useTls || rawPortNum === 49443 ? 443 : 80)
+      : rawPortNum;
     const settings = readJsonFile<NasSyncSettings>('settings.json', { syncMode: 'manual', lastScanTimestamp: null });
     const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
     const activeCert = readCurrentSecurityCertificate(settings);
     const client = new FritzBoxSessionClient({
       host,
-      port: portNum === 49000 || portNum === 49443 ? (useTls ? 443 : 80) : portNum,
-      useTls,
+      port: safeHttpPort,
+      useTls: useTls || safeHttpPort === 443,
       username: body.username || '',
       password,
       allowLocalSelfSignedTls,
@@ -14415,7 +14422,7 @@ app.post('/api/nas/storage/read-file', async (req: Request, res: Response) => {
   }
   const result = await readSmbFile({
     host,
-    port: protocol === 'smb' && Number(body.port || parsed.port) > 0 ? Number(body.port || parsed.port) : 445,
+    port: protocol === 'smb' ? sanitizeSmbPort(body.port || parsed.port) : 445,
     targetPath,
     shareOrPath: body.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
     username: body.username || '',

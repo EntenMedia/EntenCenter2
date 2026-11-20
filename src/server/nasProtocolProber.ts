@@ -162,6 +162,25 @@ export function extractShareName(shareOrPath?: string): string {
   return firstSegment;
 }
 
+const NON_SMB_PORTS = new Set([
+  20, 21, 22, 23, 25, 80, 110, 143, 443, 465, 587, 990, 993, 995,
+  3000, 3001, 3002, 3005, 3010, 5000, 5001, 5005, 5006, 8000, 8080,
+  8081, 8443, 8888, 9000, 9090, 49000, 49443,
+]);
+
+export function sanitizeSmbPort(rawPort?: number | string | null): number {
+  const parsed =
+    typeof rawPort === 'number'
+      ? Math.trunc(rawPort)
+      : typeof rawPort === 'string' && rawPort.trim()
+        ? Number.parseInt(rawPort.trim(), 10)
+        : 445;
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 65535 || NON_SMB_PORTS.has(parsed)) {
+    return 445;
+  }
+  return parsed;
+}
+
 // ---------------------------------------------------------------------------
 // Pure TypeScript MD4 + NTLMv2 helper (required for real SMB2 NTLMSSP auth)
 // ---------------------------------------------------------------------------
@@ -611,6 +630,10 @@ function explainNtStatusGerman(ntStatus: number, shareName: string): string {
     case 0xc0000072:
     case 0xc000006e:
       return `SMB-Konto deaktiviert oder eingeschränkt (${hex}).`;
+    case 0xc000007f:
+      return `USB-Speicher / NAS-Volume ist voll (${hex}, STATUS_DISK_FULL).`;
+    case 0xc00000a2:
+      return `USB-Speicher / FRITZ!NAS-Medium ist schreibgeschützt (${hex}, STATUS_MEDIA_WRITE_PROTECTED).`;
     case 0xc0000234:
       return `SMB-Konto wegen Fehlversuchen vorübergehend gesperrt (${hex}).`;
     default:
@@ -703,12 +726,13 @@ export async function probeSmb23Protocol(params: {
 }): Promise<NasProtocolVerificationResult> {
   const started = Date.now();
   const timeoutMs = params.timeoutMs ?? 4000;
+  const smbPort = sanitizeSmbPort(params.port);
 
   // Sicherheitsregel: SMB niemals ungeschützt über das öffentliche Internet erlauben
   if (!params.isLan && params.scope !== 'vpn') {
     return {
       protocol: 'smb',
-      port: params.port,
+      port: smbPort,
       priority: 1,
       label: 'SMB 2/3',
       role: 'file_access',
@@ -744,7 +768,7 @@ export async function probeSmb23Protocol(params: {
         done({ ok: false, errorCode: err.code || 'ECONNFAILED', errorMessage: err.message })
       );
       try {
-        socket.connect(params.port, params.resolvedIp);
+        socket.connect(smbPort, params.resolvedIp);
       } catch (err) {
         done({
           ok: false,
@@ -759,7 +783,7 @@ export async function probeSmb23Protocol(params: {
     socket.destroy();
     return {
       protocol: 'smb',
-      port: params.port,
+      port: smbPort,
       priority: 1,
       label: 'SMB 2/3',
       role: 'file_access',
@@ -770,7 +794,7 @@ export async function probeSmb23Protocol(params: {
       authAttempted: false,
       latencyMs: null,
       errorCode: connectResult.errorCode || 'ECONNREFUSED',
-      message: `SMB-Port ${params.port} auf ${params.hostname} (${params.resolvedIp}) nicht erreichbar (${connectResult.errorCode || 'Fehler'}).`,
+      message: `SMB-Port ${smbPort} auf ${params.hostname} (${params.resolvedIp}) nicht erreichbar (${connectResult.errorCode || 'Fehler'}).`,
     };
   }
 
@@ -790,7 +814,7 @@ export async function probeSmb23Protocol(params: {
       socket.destroy();
       return {
         protocol: 'smb',
-        port: params.port,
+        port: smbPort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -818,7 +842,7 @@ export async function probeSmb23Protocol(params: {
       socket.destroy();
       return {
         protocol: 'smb',
-        port: params.port,
+        port: smbPort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -829,7 +853,7 @@ export async function probeSmb23Protocol(params: {
         authAttempted: false,
         latencyMs: Math.max(1, Date.now() - started),
         errorCode: 'NOT_SMB2_SERVER',
-        message: `Port ${params.port} ist zwar offen, antwortet jedoch nicht als gültiger SMB 2/3-Server.`,
+        message: `Port ${smbPort} ist zwar offen, antwortet jedoch nicht als gültiger SMB 2/3-Server.`,
       };
     }
 
@@ -838,7 +862,7 @@ export async function probeSmb23Protocol(params: {
       socket.destroy();
       return {
         protocol: 'smb',
-        port: params.port,
+        port: smbPort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -861,7 +885,7 @@ export async function probeSmb23Protocol(params: {
     let effectiveUsername = (params.username ?? '').trim();
     const hasPassword = (params.password ?? '').length > 0;
     if (!effectiveUsername && hasPassword) {
-      const fritzProbe = await FritzBoxSessionClient.probeLoginSid(params.resolvedIp, true, null, 1400).catch(() => null);
+      const fritzProbe = await FritzBoxSessionClient.probeLoginSid(params.resolvedIp, true, null, 1800).catch(() => null);
       if (fritzProbe?.lastUser) effectiveUsername = fritzProbe.lastUser;
       else if (fritzProbe?.users?.[0]) effectiveUsername = fritzProbe.users[0];
     }
@@ -872,7 +896,7 @@ export async function probeSmb23Protocol(params: {
       socket.destroy();
       return {
         protocol: 'smb',
-        port: params.port,
+        port: smbPort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -887,7 +911,7 @@ export async function probeSmb23Protocol(params: {
         errorCode: hasPassword ? 'SMB_USERNAME_MISSING' : null,
         message: hasPassword
           ? `${dialectLabel} bestätigt — für SMB-Anmeldung bitte FRITZ!Box-Benutzernamen angeben.`
-          : `${dialectLabel} auf ${params.hostname}:${params.port} bestätigt (NTLMSSP-Anmeldung bereit).`,
+          : `${dialectLabel} auf ${params.hostname}:${smbPort} bestätigt (NTLMSSP-Anmeldung bereit).`,
       };
     }
 
@@ -901,7 +925,7 @@ export async function probeSmb23Protocol(params: {
       socket.destroy();
       return {
         protocol: 'smb',
-        port: params.port,
+        port: smbPort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -924,7 +948,7 @@ export async function probeSmb23Protocol(params: {
       socket.destroy();
       return {
         protocol: 'smb',
-        port: params.port,
+        port: smbPort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -954,7 +978,7 @@ export async function probeSmb23Protocol(params: {
       socket.destroy();
       return {
         protocol: 'smb',
-        port: params.port,
+        port: smbPort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -986,7 +1010,7 @@ export async function probeSmb23Protocol(params: {
       socket.destroy();
       return {
         protocol: 'smb',
-        port: params.port,
+        port: smbPort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -1005,23 +1029,22 @@ export async function probeSmb23Protocol(params: {
     const authStatus = setupResp2.readUInt32LE(8) >>> 0;
     if (authStatus !== 0) {
       socket.destroy();
-      if ((authStatus === 0xc000006d || authStatus === 0xc000006a) && !(params.domainOrWorkgroup?.trim())) {
-        // Fallback: leere Domäne bei FRITZ!Box / Samba probieren
-        const retrySession = await openAuthenticatedSmb2Session({
+      if (authStatus === 0xc000006d || authStatus === 0xc000006a) {
+        const retrySession = await openBestSmb2SessionWithRetries({
           hostname: params.hostname,
           resolvedIp: params.resolvedIp,
-          port: params.port,
+          port: smbPort,
           username: effectiveUsername,
           password: params.password ?? '',
-          domainOrWorkgroup: '',
-          forceEmptyDomain: true,
+          domainOrWorkgroup: params.domainOrWorkgroup,
           timeoutMs,
         }).catch(() => null);
         if (retrySession?.session) {
+          const usedName = retrySession.session.effectiveUser || effectiveUsername;
           retrySession.session.socket.destroy();
           return {
             protocol: 'smb',
-            port: params.port,
+            port: smbPort,
             priority: 1,
             label: 'SMB 2/3',
             role: 'file_access',
@@ -1034,13 +1057,13 @@ export async function probeSmb23Protocol(params: {
             smbDialect: dialectLabel,
             smb1Rejected: false,
             latencyMs: Math.max(1, Date.now() - started),
-            message: `${dialectLabel} Anmeldung erfolgreich (${effectiveUsername}).`,
+            message: `${dialectLabel} Anmeldung erfolgreich (${usedName}).`,
           };
         }
       }
       return {
         protocol: 'smb',
-        port: params.port,
+        port: smbPort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -1086,7 +1109,7 @@ export async function probeSmb23Protocol(params: {
     socket.destroy();
     return {
       protocol: 'smb',
-      port: params.port,
+      port: smbPort,
       priority: 1,
       label: 'SMB 2/3',
       role: 'file_access',
@@ -1108,7 +1131,7 @@ export async function probeSmb23Protocol(params: {
     socket.destroy();
     return {
       protocol: 'smb',
-      port: params.port,
+      port: smbPort,
       priority: 1,
       label: 'SMB 2/3',
       role: 'file_access',
@@ -1150,6 +1173,7 @@ async function openAuthenticatedSmb2Session(params: {
   timeoutMs?: number;
 }): Promise<{ session: OpenSmb2Session | null; status?: number; error?: string }> {
   const timeoutMs = params.timeoutMs ?? 4000;
+  const smbPort = sanitizeSmbPort(params.port);
   const socket = new net.Socket();
   const state = { buf: Buffer.alloc(0) };
 
@@ -1165,7 +1189,7 @@ async function openAuthenticatedSmb2Session(params: {
     socket.once('timeout', () => done(false));
     socket.once('error', () => done(false));
     try {
-      socket.connect(params.port, params.resolvedIp);
+      socket.connect(smbPort, params.resolvedIp);
     } catch {
       done(false);
     }
@@ -1277,23 +1301,28 @@ async function openBestSmb2SessionWithRetries(params: {
   domainOrWorkgroup?: string;
   timeoutMs?: number;
 }): Promise<{ session: OpenSmb2Session | null; error?: string }> {
+  const smbPort = sanitizeSmbPort(params.port);
   const candidates: string[] = [];
-  if (params.username?.trim()) {
-    candidates.push(params.username.trim());
-  } else {
-    const fritz = await FritzBoxSessionClient.probeLoginSid(params.resolvedIp, true, null, 1400).catch(() => null);
-    if (fritz?.lastUser) candidates.push(fritz.lastUser);
+  const explicitUser = params.username?.trim() || '';
+  if (explicitUser) {
+    candidates.push(explicitUser);
+  }
+  const fritz = await FritzBoxSessionClient.probeLoginSid(params.resolvedIp, true, null, 1600).catch(() => null);
+  if (!explicitUser || (fritz?.users && fritz.users.length > 0 && !fritz.users.some((u) => u.toLowerCase() === explicitUser.toLowerCase()))) {
+    if (fritz?.lastUser && !candidates.some((c) => c.toLowerCase() === fritz.lastUser!.toLowerCase())) {
+      candidates.push(fritz.lastUser);
+    }
     for (const u of fritz?.users ?? []) {
-      if (!candidates.includes(u)) candidates.push(u);
+      if (!candidates.some((c) => c.toLowerCase() === u.toLowerCase())) candidates.push(u);
     }
     if (!candidates.includes('ftpuser')) candidates.push('ftpuser');
   }
   let lastError: string | undefined;
-  for (const user of candidates.slice(0, 4)) {
+  for (const user of candidates.slice(0, 5)) {
     const s1 = await openAuthenticatedSmb2Session({
       hostname: params.hostname,
       resolvedIp: params.resolvedIp,
-      port: params.port,
+      port: smbPort,
       username: user,
       password: params.password,
       domainOrWorkgroup: params.domainOrWorkgroup,
@@ -1305,7 +1334,7 @@ async function openBestSmb2SessionWithRetries(params: {
     const s2 = await openAuthenticatedSmb2Session({
       hostname: params.hostname,
       resolvedIp: params.resolvedIp,
-      port: params.port,
+      port: smbPort,
       username: user,
       password: params.password,
       domainOrWorkgroup: '',
@@ -1537,9 +1566,11 @@ async function resolveSmbTreeAndRel(
 ): Promise<{ shareName: string; treeId: number; relWinPath: string } | null> {
   const cleanRemote = remotePath.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
   const firstSeg = cleanRemote.replace(/^\/+/, '').split('/')[0] || '';
+  const fritzPrefixed = cleanRemote.toLowerCase().startsWith('/fritz');
   const candidates = Array.from(
     new Set(
       [
+        fritzPrefixed ? 'FRITZ.NAS' : '',
         extractShareName(shareHint),
         'FRITZ.NAS',
         firstSeg && !['fritz', 'entencenter-backend'].includes(firstSeg.toLowerCase()) ? firstSeg : '',
@@ -1612,6 +1643,9 @@ async function writeSmbFileBinaryVerified(
     cr = await smb2Create(sess, treeId, fileWin, 0x00120116, 0x80, disposition, 0x40);
   }
   if (!cr.fileId || cr.status !== 0) {
+    cr = await smb2Create(sess, treeId, fileWin, 0x40120080, 0x80, disposition, 0x40);
+  }
+  if (!cr.fileId || cr.status !== 0) {
     return cr.status || 0xc0000022;
   }
   const wst = await smb2WriteFile(sess, treeId, cr.fileId, bytes, offset);
@@ -1657,7 +1691,7 @@ export async function browseSmbDirectories(params: {
   const sessRes = await openBestSmb2SessionWithRetries({
     hostname: params.host,
     resolvedIp: dnsRes.ip,
-    port: params.port || 445,
+    port: sanitizeSmbPort(params.port),
     username: params.username,
     password: params.password,
     domainOrWorkgroup: params.domainOrWorkgroup,
@@ -1736,7 +1770,7 @@ export async function provisionSmbBackend(params: {
   const sessRes = await openBestSmb2SessionWithRetries({
     hostname: params.host,
     resolvedIp: dnsRes.ip,
-    port: params.port || 445,
+    port: sanitizeSmbPort(params.port),
     username: params.username,
     password: params.password,
     domainOrWorkgroup: params.domainOrWorkgroup,
@@ -1808,7 +1842,7 @@ export async function writeSmbFile(params: {
   const sessRes = await openBestSmb2SessionWithRetries({
     hostname: params.host,
     resolvedIp: dnsRes.ip,
-    port: params.port || 445,
+    port: sanitizeSmbPort(params.port),
     username: params.username,
     password: params.password,
     domainOrWorkgroup: params.domainOrWorkgroup,
@@ -1880,7 +1914,7 @@ export async function readSmbFile(params: {
   const sessRes = await openBestSmb2SessionWithRetries({
     hostname: params.host,
     resolvedIp: dnsRes.ip,
-    port: params.port || 445,
+    port: sanitizeSmbPort(params.port),
     username: params.username,
     password: params.password,
     domainOrWorkgroup: params.domainOrWorkgroup,
@@ -1972,7 +2006,7 @@ export async function scanSmbMediaFolders(params: {
   const sessRes = await openBestSmb2SessionWithRetries({
     hostname: params.host,
     resolvedIp: dnsRes.ip,
-    port: params.port || 445,
+    port: sanitizeSmbPort(params.port),
     username: params.username,
     password: params.password,
     domainOrWorkgroup: params.domainOrWorkgroup,
@@ -3032,7 +3066,7 @@ export async function runUniversalNasProbe(
 
   // Parallele Prüfung in strikter Priorität (ohne Port 3000 als Pflicht!)
   const smbPort =
-    options.protocol === 'smb' && explicitPort ? explicitPort : 445;
+    options.protocol === 'smb' && explicitPort ? sanitizeSmbPort(explicitPort) : 445;
   const webdavPort =
     options.protocol === 'webdav' && explicitPort
       ? explicitPort
@@ -3271,7 +3305,7 @@ export async function testSingleUniversalProtocol(
     const res = await probeSmb23Protocol({
       hostname,
       resolvedIp,
-      port: explicitPort || 445,
+      port: sanitizeSmbPort(explicitPort),
       isLan,
       scope,
       username: options.username,

@@ -35,6 +35,77 @@ const NAS_AUTO_PORT_FALLBACK_KEY = 'entencenter_auto_port_fallback';
 export const DEFAULT_LOCAL_NAS_URL = '';
 export const DEFAULT_ALTERNATIVE_PORTS = [3001, 3002, 3005, 3010, 8000, 8080, 8081, 8443, 8888, 9000, 9090] as const;
 
+const NON_SMB_PORTS = new Set([
+  20, 21, 22, 23, 25, 80, 110, 143, 443, 465, 587, 990, 993, 995,
+  3000, 3001, 3002, 3005, 5000, 5001, 5005, 5006, 8000, 8080, 8081,
+  8443, 8888, 9000, 49000, 49443,
+]);
+
+export function sanitizeSmbPort(rawPort?: string | number | null): number {
+  const num = typeof rawPort === 'number' ? rawPort : Number(String(rawPort ?? '').trim());
+  if (!Number.isInteger(num) || num <= 0 || num > 65535 || NON_SMB_PORTS.has(num)) {
+    return 445;
+  }
+  return num;
+}
+
+export function sanitizeNasPortForProtocol(
+  protocol?: NasProtocolId | string | null,
+  rawPort?: string | number | null,
+  useTls?: boolean
+): number {
+  const proto = String(protocol || 'fritz_upnp').trim().toLowerCase();
+  const num = typeof rawPort === 'number' ? rawPort : Number(String(rawPort ?? '').trim());
+  const validNum = Number.isInteger(num) && num > 0 && num <= 65535 ? num : null;
+
+  if (proto === 'smb' || proto === 'cifs') {
+    return sanitizeSmbPort(validNum);
+  }
+  if (proto === 'fritz_upnp') {
+    if (validNum === 49443) return 443;
+    if (
+      !validNum ||
+      validNum === 49000 ||
+      validNum === 445 ||
+      validNum === 139 ||
+      validNum === 21 ||
+      validNum === 22 ||
+      validNum === 5005 ||
+      validNum === 5006 ||
+      validNum === 3000 ||
+      validNum === 3001
+    ) {
+      return useTls ? 443 : 80;
+    }
+    return validNum;
+  }
+  if (proto === 'webdav') {
+    if (!validNum || validNum === 445 || validNum === 139 || validNum === 21 || validNum === 22) {
+      return useTls ? 5006 : 5005;
+    }
+    return validNum;
+  }
+  if (proto === 'sftp') {
+    if (!validNum || validNum === 80 || validNum === 443 || validNum === 445 || validNum === 3000) {
+      return 22;
+    }
+    return validNum;
+  }
+  if (proto === 'ftps') {
+    if (!validNum || validNum === 80 || validNum === 443 || validNum === 445 || validNum === 3000) {
+      return 21;
+    }
+    return validNum;
+  }
+  if (proto === 'nfs') {
+    if (!validNum || validNum === 80 || validNum === 443 || validNum === 445 || validNum === 3000) {
+      return 2049;
+    }
+    return validNum;
+  }
+  return validNum ?? (useTls ? 443 : 3000);
+}
+
 export const LOCAL_NAS_PRESETS: Array<{ label: string; url: string; hint: string }> = [];
 
 export const FRITZBOX_UPNP_DEFAULT_PORT = '49000';
@@ -2671,17 +2742,12 @@ export async function browseNasDirectoryTree(request: {
   // 1. In der Android-APK für alle NAS-Protokolle (FRITZ!NAS + SMB2 + WebDAV) direkt nativ im lokalen WLAN abfragen
   if (isNativeAndroidShell()) {
     try {
+      const safePort = sanitizeNasPortForProtocol(request.protocol, request.port, request.useTls);
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
       const bridgePayload = JSON.stringify({
         protocol: request.protocol,
         host,
-        port: request.port
-          ? Number(request.port)
-          : request.protocol === 'smb'
-            ? 445
-            : request.useTls
-              ? 443
-              : 80,
+        port: safePort,
         path: currentPath,
         shareOrPath: request.shareOrPath ?? (request.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
         username: effectiveUser,
@@ -2770,7 +2836,7 @@ export async function browseNasDirectoryTree(request: {
         body: JSON.stringify({
           protocol: request.protocol,
           host,
-          port: request.port ?? '',
+          port: String(sanitizeNasPortForProtocol(request.protocol, request.port, request.useTls)),
           path: currentPath,
           shareOrPath: request.shareOrPath ?? '',
           username: effectiveUser,
@@ -2860,6 +2926,7 @@ export async function provisionNasBackend(request: {
 
   if (isNativeAndroidShell()) {
     try {
+      const safePort = sanitizeNasPortForProtocol(request.protocol, request.port, request.useTls);
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
       const bridgePayload = JSON.stringify({
         mode: request.mode,
@@ -2868,13 +2935,7 @@ export async function provisionNasBackend(request: {
         shareOrPath: request.shareOrPath ?? (request.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
         protocol: request.protocol,
         host,
-        port: request.port
-          ? Number(request.port)
-          : request.protocol === 'smb'
-            ? 445
-            : request.useTls
-              ? 443
-              : 80,
+        port: safePort,
         username: effectiveUser,
         fritzUsername: (request.fritzUsername ?? effectiveUser).trim(),
         password: request.protocol === 'smb' ? effectiveSmbPass : effectiveFritzPass,
@@ -2920,7 +2981,7 @@ export async function provisionNasBackend(request: {
           shareOrPath: request.shareOrPath ?? '',
           protocol: request.protocol,
           host,
-          port: request.port ?? '',
+          port: String(sanitizeNasPortForProtocol(request.protocol, request.port, request.useTls)),
           username: effectiveUser,
           secret: password,
           fritzUsername: (request.fritzUsername ?? effectiveUser).trim(),
@@ -3035,6 +3096,11 @@ export async function probeUniversalNas(
   }
 
   // 1. Auf Android direkt nativ im lokalen Socket/TLS/SMB-Stack prüfen (kein Port 3000 nötig!)
+  const sanitizedProbePort = request.protocol
+    ? sanitizeNasPortForProtocol(request.protocol, request.port, request.useTls)
+    : request.port
+      ? Number(request.port)
+      : undefined;
   if (isNativeAndroidShell()) {
     try {
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
@@ -3042,7 +3108,7 @@ export async function probeUniversalNas(
         const raw = bridge.probeUniversalNas(
           JSON.stringify({
             host: cleanHost,
-            port: request.port ? Number(request.port) : undefined,
+            port: sanitizedProbePort,
             protocol: request.protocol,
             shareOrPath: request.shareOrPath ?? '/',
             username: request.username?.trim() ?? '',
@@ -3075,7 +3141,7 @@ export async function probeUniversalNas(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             host: cleanHost,
-            port: request.port,
+            port: sanitizedProbePort,
             protocol: request.protocol,
             shareOrPath: request.shareOrPath ?? '/',
             username: request.username?.trim() ?? '',
@@ -3164,6 +3230,8 @@ export async function testUniversalNasConnection(
   const isLan = isLocalOrLanHost(cleanHost);
   const effectiveScope: NasConnectionScope = request.scope ?? (isLan ? 'lan' : 'internet');
 
+  const safePort = sanitizeNasPortForProtocol(request.protocol, request.port, request.useTls);
+
   if (request.protocol === 'smb' && !isLan && effectiveScope !== 'vpn') {
     const vpnMsg =
       'SMB (Port 445) darf aus Sicherheitsgründen nicht ungeschützt über das öffentliche Internet verwendet werden. Bitte aktiviere zuerst VPN (WireGuard/IPSec) oder wechsle auf WebDAV über HTTPS / SFTP.';
@@ -3171,7 +3239,7 @@ export async function testUniversalNasConnection(
       ok: false,
       verification: {
         protocol: 'smb',
-        port: Number(request.port) || 445,
+        port: safePort,
         priority: 1,
         label: 'SMB 2/3',
         role: 'file_access',
@@ -3196,7 +3264,7 @@ export async function testUniversalNasConnection(
         const raw = bridge.testNasProtocolConnection(
           JSON.stringify({
             host: cleanHost,
-            port: request.port ? Number(request.port) : undefined,
+            port: safePort,
             protocol: request.protocol,
             shareOrPath: request.shareOrPath ?? '/',
             username: request.username?.trim() ?? '',
@@ -3252,7 +3320,7 @@ export async function testUniversalNasConnection(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             host: cleanHost,
-            port: request.port,
+            port: safePort,
             protocol: request.protocol,
             shareOrPath: request.shareOrPath ?? '/',
             username: request.username?.trim() ?? '',
@@ -3856,11 +3924,13 @@ export async function writeFileToNasBridge(
   const cleanHost = cleanHostOnly(target.host);
   const effectivePass = target.password ?? target.secret ?? target.fritzPassword ?? '';
   const cleanTargetPath = `/${target.targetPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  const targetProto = target.protocol ?? 'fritz_upnp';
+  const safePort = sanitizeNasPortForProtocol(targetProto, target.port, target.useTls);
   const payload = {
-    protocol: target.protocol ?? 'fritz_upnp',
+    protocol: targetProto,
     host: cleanHost,
-    port: target.port ? Number(target.port) : target.protocol === 'smb' ? 445 : target.useTls ? 443 : 80,
-    shareOrPath: target.shareOrPath ?? ((target.protocol ?? 'fritz_upnp') === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    port: safePort,
+    shareOrPath: target.shareOrPath ?? (targetProto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
     username: target.username?.trim() ?? '',
     password: effectivePass,
     secret: effectivePass,
@@ -3931,11 +4001,13 @@ export async function readFileFromNasBridge(
   const cleanHost = cleanHostOnly(target.host);
   const effectivePass = target.password ?? target.secret ?? target.fritzPassword ?? '';
   const cleanTargetPath = `/${target.targetPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  const targetProto = target.protocol ?? 'fritz_upnp';
+  const safePort = sanitizeNasPortForProtocol(targetProto, target.port, target.useTls);
   const payload = {
-    protocol: target.protocol ?? 'fritz_upnp',
+    protocol: targetProto,
     host: cleanHost,
-    port: target.port ? Number(target.port) : target.protocol === 'smb' ? 445 : 80,
-    shareOrPath: target.shareOrPath ?? ((target.protocol ?? 'fritz_upnp') === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    port: safePort,
+    shareOrPath: target.shareOrPath ?? (targetProto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
     username: target.username?.trim() ?? '',
     password: effectivePass,
     secret: effectivePass,
@@ -4064,12 +4136,15 @@ export async function syncEntenCenterDataToNasBridge(options: {
   const now = new Date().toISOString();
   const safeUser = options.username.trim().replace(/[^\w.-]/g, '_') || 'admin';
 
+  const targetProto = options.target.protocol ?? 'fritz_upnp';
+  const safePort = sanitizeNasPortForProtocol(targetProto, options.target.port, options.target.useTls);
+
   await provisionNasBackend({
     mode: 'manual',
     targetPath: backendRoot,
-    protocol: options.target.protocol ?? 'fritz_upnp',
+    protocol: targetProto,
     host: options.target.host,
-    port: options.target.port !== undefined ? String(options.target.port) : undefined,
+    port: String(safePort),
     shareOrPath: options.target.shareOrPath,
     username: options.target.username,
     password: options.target.password,
@@ -4087,7 +4162,7 @@ export async function syncEntenCenterDataToNasBridge(options: {
         app: 'EntenCenter NAS Storage-Bridge',
         version: '1.0.0',
         host: cleanHostOnly(options.target.host),
-        protocol: options.target.protocol ?? 'fritz_upnp',
+        protocol: targetProto,
         backendPath: backendRoot,
         syncedAt: now,
         ownerUsername: options.username,
@@ -4107,9 +4182,9 @@ export async function syncEntenCenterDataToNasBridge(options: {
     {
       rel: 'config/nas-connection.json',
       json: {
-        protocol: options.target.protocol ?? 'fritz_upnp',
+        protocol: targetProto,
         host: cleanHostOnly(options.target.host),
-        port: String(options.target.port ?? (options.target.protocol === 'smb' ? '445' : '80')),
+        port: String(safePort),
         shareOrPath: options.target.shareOrPath ?? backendRoot,
         backendPath: backendRoot,
         username: options.target.username ?? '',
@@ -4186,7 +4261,7 @@ export async function scanNasMediaFoldersBridge(options: {
           JSON.stringify({
             protocol: target.protocol ?? 'fritz_upnp',
             host: cleanHost,
-            port: target.port ? Number(target.port) : 445,
+            port: sanitizeSmbPort(target.port),
             shareOrPath: target.shareOrPath ?? ((target.protocol ?? 'fritz_upnp') === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
             username: target.username?.trim() ?? '',
             password: effectivePass,

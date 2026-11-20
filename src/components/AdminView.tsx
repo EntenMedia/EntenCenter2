@@ -93,6 +93,7 @@ import {
   readFileFromNasBridge,
   readLocalBridgeCatalog,
   readLocalBridgeScanSettings,
+  sanitizeNasPortForProtocol,
   saveLocalBridgeCatalog,
   saveLocalBridgeScanSettings,
   uploadBinaryFileToNasBridge,
@@ -1907,14 +1908,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
     const conn = buf?.nasConnection;
     const host = (conn?.host || scanBrowserHost || '').trim();
     const protocol: NasProtocolId = conn?.protocol ?? scanBrowserProto ?? 'fritz_upnp';
-    const port = conn?.port || scanBrowserPort || (protocol === 'smb' ? '445' : '80');
+    const useTls = protocol === 'smb' ? false : Boolean(conn?.useTls ?? scanBrowserUseTls);
+    const port = String(
+      sanitizeNasPortForProtocol(
+        protocol,
+        conn?.port || scanBrowserPort || (protocol === 'smb' ? '445' : useTls ? '443' : '80'),
+        useTls
+      )
+    );
     const shareOrPath =
       protocol === 'fritz_upnp'
         ? 'FRITZ.NAS'
         : conn?.shareOrPath || scanBrowserShare || '/';
     const username = (conn?.username || scanBrowserUser || '').trim();
     const password = (scanBrowserPass || conn?.fritzPassword || conn?.secret || '').trim();
-    const useTls = Boolean(conn?.useTls ?? scanBrowserUseTls);
     const backendRoot = normalizeScanFolderPath(conn?.backendPath || '/FRITZ/EntenCenter-Backend');
     return {
       host,
@@ -2350,14 +2357,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
       const result = await browseNasDirectoryTree({
         protocol: scanBrowserProto,
         host: scanBrowserHost.trim() || 'fritz.box',
-        port: scanBrowserPort.trim() || undefined,
+        port: String(
+          sanitizeNasPortForProtocol(
+            scanBrowserProto,
+            scanBrowserPort.trim() || undefined,
+            scanBrowserProto === 'smb' ? false : scanBrowserUseTls
+          )
+        ),
         path: cleanPath,
         shareOrPath: scanBrowserShare.trim() || (scanBrowserProto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
         username: scanBrowserUser.trim(),
         password: scanBrowserPass,
         fritzUsername: scanBrowserUser.trim(),
         fritzPassword: scanBrowserPass,
-        useTls: scanBrowserUseTls,
+        useTls: scanBrowserProto === 'smb' ? false : scanBrowserUseTls,
         token: isLocalFallbackToken(token) ? undefined : token,
       });
       setScanBrowserResult(result);

@@ -21,6 +21,7 @@ import {
   readLocalBridgeScanSettings,
   readLocalProvisionedBackendForHost,
   resolveNasUrl,
+  sanitizeNasPortForProtocol,
   setNasBaseUrl,
   syncEntenCenterDataToNasBridge,
   wakeNasFromSleep,
@@ -148,6 +149,17 @@ async function clearBufferFromIndexedDb(): Promise<void> {
   });
 }
 
+function sanitizeBufferNasConnection(
+  nasConn: NasRegistrationConnectionPayload | null | undefined
+): NasRegistrationConnectionPayload | null {
+  if (!nasConn) return null;
+  const safePort = sanitizeNasPortForProtocol(nasConn.protocol, nasConn.port, nasConn.useTls);
+  return {
+    ...nasConn,
+    port: String(safePort),
+  };
+}
+
 function parseBufferJson(raw: string | null | undefined): LocalOnboardingBuffer | null {
   if (!raw || typeof raw !== 'string') return null;
   try {
@@ -161,7 +173,10 @@ function parseBufferJson(raw: string | null | undefined): LocalOnboardingBuffer 
       typeof parsed.user.username === 'string' &&
       typeof parsed.user.password === 'string'
     ) {
-      return parsed as LocalOnboardingBuffer;
+      return {
+        ...(parsed as LocalOnboardingBuffer),
+        nasConnection: sanitizeBufferNasConnection(parsed.nasConnection),
+      };
     }
   } catch {
     // Ungültiger Puffer
@@ -276,13 +291,15 @@ async function writeEncryptedWebIdbBuffer(buffer: LocalOnboardingBuffer): Promis
 
 export function writeLocalOnboardingBuffer(buffer: LocalOnboardingBuffer): void {
   if (typeof window === 'undefined') return;
+  const sanitizedNasConn = sanitizeBufferNasConnection(buffer.nasConnection);
   const sanitizedBuffer: LocalOnboardingBuffer = {
     ...buffer,
+    nasConnection: sanitizedNasConn,
     lastTestError: buffer.lastTestError
       ? redactSensitiveText(buffer.lastTestError, [
           buffer.user.password,
-          buffer.nasConnection?.secret,
-          buffer.nasConnection?.fritzPassword,
+          sanitizedNasConn?.secret,
+          sanitizedNasConn?.fritzPassword,
         ])
       : null,
     updatedAt: new Date().toISOString(),
@@ -553,11 +570,19 @@ export async function testAndTransferLocalBufferToNas(options: {
 
     // Ohne :3000-Backend direkt über Storage-Bridge (FRITZ!NAS / SMB / WebDAV / SFTP) prüfen + ggf. aufwecken + Daten übertragen
     if (directHost) {
-      const bridgeEffectiveUser =
-        options.overrideFritzCreds?.username?.trim() ||
-        effectiveNasConnForDirect?.fritzUsername?.trim() ||
-        effectiveNasConnForDirect?.username?.trim() ||
-        options.buffer.user.username;
+      const isFritzTarget =
+        inferredProtocol === 'fritz_upnp' ||
+        directHost.toLowerCase().includes('fritz') ||
+        Boolean(diag?.detectedFritzBox);
+      const bridgeEffectiveUser = isFritzTarget
+        ? options.overrideFritzCreds?.username?.trim() ||
+          effectiveNasConnForDirect?.fritzUsername?.trim() ||
+          effectiveNasConnForDirect?.username?.trim() ||
+          ''
+        : options.overrideFritzCreds?.username?.trim() ||
+          effectiveNasConnForDirect?.fritzUsername?.trim() ||
+          effectiveNasConnForDirect?.username?.trim() ||
+          options.buffer.user.username;
       const bridgeEffectivePass =
         options.overrideFritzCreds?.password ||
         effectiveNasConnForDirect?.fritzPassword ||
@@ -601,10 +626,18 @@ export async function testAndTransferLocalBufferToNas(options: {
             ? 'smb'
             : undefined);
 
+      const safeTestPort = effectiveProtoForTest
+        ? sanitizeNasPortForProtocol(
+            effectiveProtoForTest,
+            effectiveNasConnForDirect?.port,
+            effectiveNasConnForDirect?.useTls
+          )
+        : undefined;
+
       const directRes = effectiveProtoForTest
         ? await loginUniversalNas({
             host: directHost,
-            port: effectiveNasConnForDirect?.port,
+            port: safeTestPort,
             protocol: effectiveProtoForTest,
             shareOrPath:
               effectiveNasConnForDirect?.backendPath ||
@@ -649,6 +682,18 @@ export async function testAndTransferLocalBufferToNas(options: {
             ? '/FRITZ/EntenCenter-Backend'
             : '/EntenCenter-Backend');
         const nextProtocol = effectiveProtoForTest || (bridgeHealth?.smbOpen ? 'smb' : 'fritz_upnp');
+        const sanitizedNextPort = String(
+          sanitizeNasPortForProtocol(
+            nextProtocol,
+            effectiveNasConnForDirect?.port ||
+              (nextProtocol === 'smb'
+                ? '445'
+                : bridgeHealth?.fritzHttpAvailable
+                  ? '80'
+                  : '443'),
+            effectiveNasConnForDirect?.useTls ?? (nextProtocol === 'fritz_upnp' && !bridgeHealth?.fritzHttpAvailable)
+          )
+        );
 
         let remoteWriteVerified = false;
         let transferredFilesCount = 0;
@@ -659,9 +704,7 @@ export async function testAndTransferLocalBufferToNas(options: {
             target: {
               protocol: nextProtocol,
               host: directHost,
-              port:
-                effectiveNasConnForDirect?.port ||
-                (bridgeHealth?.smbOpen ? '445' : bridgeHealth?.fritzHttpAvailable ? '80' : '443'),
+              port: sanitizedNextPort,
               shareOrPath: nextProtocol === 'fritz_upnp' ? 'FRITZ.NAS' : effectiveNasConnForDirect?.shareOrPath || '/',
               username: bridgeEffectiveUser,
               password: bridgeEffectivePass,
@@ -704,9 +747,7 @@ export async function testAndTransferLocalBufferToNas(options: {
           nasConnection: {
             protocol: nextProtocol,
             host: directHost,
-            port:
-              effectiveNasConnForDirect?.port ||
-              (bridgeHealth?.smbOpen ? '445' : bridgeHealth?.fritzHttpAvailable ? '80' : '443'),
+            port: sanitizedNextPort,
             shareOrPath: effectiveNasConnForDirect?.shareOrPath || resolvedBackendPath,
             username: bridgeEffectiveUser,
             secret: bridgeEffectivePass,

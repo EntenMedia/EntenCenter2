@@ -76,6 +76,21 @@ object NasProtocolProbeHelper {
         return cleaned.substringBefore('/').trim()
     }
 
+    /**
+     * Stellt sicher, dass SMB 2/3 niemals HTTP/HTTPS/WebUI/TR-064/WebDAV/App-Ports
+     * (wie 80, 443, 3000, 8080, 49000, 49443) fälschlich als SMB-Socket nutzt.
+     */
+    fun sanitizeSmbPort(rawPort: Int?): Int {
+        val p = rawPort ?: 445
+        if (p <= 0 || p > 65535) return 445
+        return when (p) {
+            20, 21, 22, 23, 25, 80, 110, 143, 443, 465, 587, 990, 993, 995,
+            3000, 3001, 3002, 3005, 5000, 5001, 5005, 5006, 8000, 8080, 8081,
+            8443, 8888, 9000, 49000, 49443 -> 445
+            else -> p
+        }
+    }
+
     private fun isoNowUtc(): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
         fmt.timeZone = TimeZone.getTimeZone("UTC")
@@ -411,11 +426,13 @@ object NasProtocolProbeHelper {
         val hex = "0x${status.toString(16).uppercase(Locale.US).padStart(8, '0')}"
         return when (status) {
             0xC000006DL, 0xC000006AL -> "SMB-Anmeldung abgelehnt ($hex): Benutzername oder Passwort falsch."
-            0xC0000022L -> "SMB-Zugriff verweigert ($hex): Fehlendes NAS-Recht („Zugang zu NAS-Inhalten“ Lesen & Schreiben prüfen)."
+            0xC0000022L -> "SMB-Zugriff verweigert ($hex): Fehlendes NAS-Recht — in der FRITZ!Box unter System -> FRITZ!Box-Benutzer -> „Zugang zu NAS-Inhalten“ Lesen & Schreiben aktivieren und Schreibschutz/Zielordner (z. B. USB-Speicher) prüfen."
             0xC000000DL -> "SMB-Parameter vom Server abgelehnt ($hex) auf Freigabe „${shareName.ifBlank { "FRITZ.NAS" }}“."
             0xC00000CCL -> "SMB-Freigabe „$shareName“ nicht gefunden ($hex)."
             0xC0000034L -> "Pfad oder Ordner auf Freigabe „$shareName“ nicht gefunden ($hex)."
             0xC0000035L -> "Ordner existiert bereits ($hex)."
+            0xC000007FL -> "Speicherplatz auf Freigabe „${shareName.ifBlank { "FRITZ.NAS" }}“ voll ($hex): Interner FRITZ!Box-Speicher ist stark begrenzt — bitte USB-Stick/Festplatte als Zielordner wählen."
+            0xC00000A2L -> "Datenträger auf Freigabe „${shareName.ifBlank { "FRITZ.NAS" }}“ schreibgeschützt ($hex)."
             0xC0000072L, 0xC000006EL -> "SMB-Konto deaktiviert oder eingeschränkt ($hex)."
             0xC0000234L -> "SMB-Konto wegen Fehlversuchen vorübergehend gesperrt ($hex)."
             else -> "SMB-Fehler $hex bei Anmeldung oder Dateizugriff."
@@ -430,34 +447,49 @@ object NasProtocolProbeHelper {
         configureTrust: ((HttpURLConnection) -> Unit)?
     ): Pair<List<String>, Boolean> {
         val trimmed = explicitUsername.trim()
-        if (trimmed.isNotEmpty()) {
-            return listOf(trimmed) to false
-        }
         if (password.isEmpty()) {
-            return emptyList<String>() to false
+            return if (trimmed.isNotEmpty()) (listOf(trimmed) to false) else (emptyList<String>() to false)
         }
-        // Auf FRITZ!Box mit leerem Benutzernamen automatisch <User last="1"> aus login_sid.lua ermitteln
+        // Auf FRITZ!Box (auch bei leerem oder ggf. von App-Profil übernommenem Namen) <User last="1"> aus login_sid.lua ermitteln
         val probe = try {
             FritzBoxSessionHelper.probeLoginSid(resolvedIp, allowLocalSelfSignedTls, configureTrust)
         } catch (_: Exception) {
             null
         }
-        if (probe != null && probe.optBoolean("detected", false)) {
-            val out = LinkedHashSet<String>()
+        val fritzDetected = probe?.optBoolean("detected", false) == true
+        val fritzUsers = LinkedHashSet<String>()
+        if (fritzDetected && probe != null) {
             val lastUser = probe.optString("lastUser", "").trim()
-            if (lastUser.isNotEmpty()) out.add(lastUser)
+            if (lastUser.isNotEmpty()) fritzUsers.add(lastUser)
             val arr = probe.optJSONArray("users")
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val u = arr.optString(i, "").trim()
-                    if (u.isNotEmpty()) out.add(u)
+                    if (u.isNotEmpty()) fritzUsers.add(u)
                 }
             }
-            if (out.isNotEmpty()) {
-                return out.take(3) to true
-            }
         }
-        return emptyList<String>() to (probe?.optBoolean("detected", false) == true)
+
+        if (trimmed.isNotEmpty()) {
+            val ordered = LinkedHashSet<String>()
+            val exactFritzMatch = fritzUsers.firstOrNull { it.equals(trimmed, ignoreCase = true) }
+            if (exactFritzMatch != null) {
+                ordered.add(exactFritzMatch)
+            } else {
+                ordered.add(trimmed)
+                // Falls der explizite Name nicht in der FRITZ!Box-Benutzerliste steht (z. B. App-Profilname), FRITZ!Box-Benutzer als Fallback prüfen
+                if (fritzDetected) {
+                    fritzUsers.forEach { ordered.add(it) }
+                }
+            }
+            return ordered.take(4) to fritzDetected
+        }
+
+        if (fritzDetected) {
+            if (!fritzUsers.contains("ftpuser")) fritzUsers.add("ftpuser")
+            return fritzUsers.take(4) to true
+        }
+        return (if (isStrictPrivateOrLanIp(resolvedIp)) listOf("ftpuser") else emptyList()) to false
     }
 
     private data class SmbSessionConn(
@@ -486,11 +518,12 @@ object NasProtocolProbeHelper {
         timeoutMs: Int,
         forceEmptyDomain: Boolean = false
     ): Triple<SmbSessionConn?, Long, String?> {
+        val smbPort = sanitizeSmbPort(port)
         var sock: Socket? = null
         return try {
             sock = Socket().apply {
                 soTimeout = timeoutMs
-                connect(InetSocketAddress(resolvedIp, port), timeoutMs)
+                connect(InetSocketAddress(resolvedIp, smbPort), timeoutMs)
             }
             val output = sock.getOutputStream()
             val input = BufferedInputStream(sock.getInputStream())
@@ -836,6 +869,20 @@ object NasProtocolProbeHelper {
             fid = fb.first
             cst = fb.second
         }
+        if (fid == null && (cst == 0xC000000DL || cst == 0xC0000022L)) {
+            val fb2 = smb2Create(
+                sess = sess,
+                treeId = treeId,
+                relWinPath = fileWinPath,
+                desiredAccess = 0x40120080L, // GENERIC_WRITE | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+                fileAttributes = 0x00000080L,
+                shareAccess = 0x00000007L,
+                createDisposition = disposition,
+                createOptions = 0x00000040L
+            )
+            fid = fb2.first
+            cst = fb2.second
+        }
         if (fid == null || cst != 0L) {
             return if (cst != 0L) cst else 0xC0000001L
         }
@@ -978,13 +1025,18 @@ object NasProtocolProbeHelper {
         val hintShare = extractShareName(explicitShareHint)
         val firstSeg = cleanRemote.trimStart('/').substringBefore('/').trim()
         val candidateShares = LinkedHashSet<String>()
-        if (isFritzHost || firstSeg.equals("FRITZ.NAS", ignoreCase = true) || hintShare.equals("FRITZ.NAS", ignoreCase = true)) {
+        val fritzLike = isFritzHost ||
+            firstSeg.equals("FRITZ", ignoreCase = true) ||
+            firstSeg.equals("FRITZ.NAS", ignoreCase = true) ||
+            hintShare.equals("FRITZ", ignoreCase = true) ||
+            hintShare.equals("FRITZ.NAS", ignoreCase = true)
+        if (fritzLike) {
             candidateShares.add("FRITZ.NAS")
         }
-        if (hintShare.isNotEmpty() && !hintShare.equals("EntenCenter-Backend", ignoreCase = true)) {
+        if (hintShare.isNotEmpty() && !hintShare.equals("EntenCenter-Backend", ignoreCase = true) && !hintShare.equals("FRITZ", ignoreCase = true)) {
             candidateShares.add(hintShare)
         }
-        if (firstSeg.isNotEmpty() && !firstSeg.equals("EntenCenter-Backend", ignoreCase = true)) {
+        if (firstSeg.isNotEmpty() && !firstSeg.equals("EntenCenter-Backend", ignoreCase = true) && !firstSeg.equals("FRITZ", ignoreCase = true)) {
             candidateShares.add(firstSeg)
         }
         listOf("FRITZ.NAS", "Medien", "Public", "NAS", "video", "data", "files", "share").forEach {
@@ -1025,7 +1077,7 @@ object NasProtocolProbeHelper {
         val remotePath = rawPath.trim().replace('\\', '/').replace(Regex("/+"), "/").let {
             if (it == "/") "/" else (if (it.startsWith("/")) it else "/$it").trimEnd('/')
         }
-        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val port = sanitizeSmbPort(req.optInt("port", 445))
         val username = req.optString("username", "").trim()
         val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
         val domain = req.optString("domainOrWorkgroup", "")
@@ -1206,7 +1258,7 @@ object NasProtocolProbeHelper {
         val mode = if (req.optString("mode", "auto") == "manual") "manual" else "auto"
         val createSingleFolder = req.optBoolean("createSingleFolder", false)
         val hostname = cleanHost(req.optString("host", "fritz.box"))
-        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val port = sanitizeSmbPort(req.optInt("port", 445))
         val username = req.optString("username", "").trim()
         val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
         val domain = req.optString("domainOrWorkgroup", "")
@@ -1477,10 +1529,11 @@ object NasProtocolProbeHelper {
         allowLocalSelfSignedTls: Boolean = true,
         configureTrust: ((HttpURLConnection) -> Unit)? = null
     ): JSONObject {
+        val smbPort = sanitizeSmbPort(port)
         val t0 = System.currentTimeMillis()
         val out = JSONObject()
             .put("protocol", "smb")
-            .put("port", port)
+            .put("port", smbPort)
             .put("priority", 1)
             .put("label", "SMB 2/3")
             .put("role", "file_access")
@@ -1580,8 +1633,8 @@ object NasProtocolProbeHelper {
             }
 
             val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
-                hostname, resolvedIp, port, effectiveUsers.first(), password, domain, timeoutMs,
-                allowLocalSelfSignedTls, configureTrust
+                hostname, resolvedIp, smbPort, explicitUsername = username, password = password, domain = domain,
+                timeoutMs = timeoutMs, allowLocalSelfSignedTls = allowLocalSelfSignedTls, configureTrust = configureTrust
             )
             val shareName = extractShareName(shareOrPath)
             if (sess == null) {
@@ -1895,7 +1948,7 @@ object NasProtocolProbeHelper {
         val scope = requestedScope.ifBlank { if (isLan) "lan" else "internet" }
 
         val pool = Executors.newFixedThreadPool(6)
-        val smbPort = if (requestedProto == "smb" && explicitPort > 0) explicitPort else 445
+        val smbPort = if (requestedProto == "smb" && explicitPort > 0) sanitizeSmbPort(explicitPort) else 445
         val davPort = if (requestedProto == "webdav" && explicitPort > 0) explicitPort else if (useTls) 5006 else 5005
         val sftpPort = if (requestedProto == "sftp" && explicitPort > 0) explicitPort else 22
         val ftpPort = if (requestedProto == "ftps" && explicitPort > 0) explicitPort else 21
@@ -2084,7 +2137,7 @@ object NasProtocolProbeHelper {
         val scope = scopeOverride.ifBlank { if (isLan) "lan" else "internet" }
 
         val res = when (protocol) {
-            "smb" -> probeSmb23(hostname, resolvedIp, if (port > 0) port else 445, isLan, scope, username, password, domain, shareOrPath, 3500, allowLocalSelfSignedTls, configureTrust)
+            "smb" -> probeSmb23(hostname, resolvedIp, sanitizeSmbPort(port), isLan, scope, username, password, domain, shareOrPath, 3500, allowLocalSelfSignedTls, configureTrust)
             "webdav" -> probeWebDav(hostname, if (port > 0) port else if (useTls) 5006 else 5005, useTls, shareOrPath, username, password, configureTrust)
             "sftp" -> probeSftp(hostname, resolvedIp, if (port > 0) port else 22)
             "ftps" -> probeFtps(hostname, resolvedIp, if (port > 0) port else 21, isLan, scope, username, password)
@@ -2568,7 +2621,7 @@ object NasProtocolProbeHelper {
     ): String {
         val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
         val hostname = cleanHost(req.optString("host", "fritz.box"))
-        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val port = sanitizeSmbPort(req.optInt("port", 445))
         val username = req.optString("username", "").trim()
         val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
         val domain = req.optString("domainOrWorkgroup", "")
@@ -2679,7 +2732,7 @@ object NasProtocolProbeHelper {
     ): String {
         val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
         val hostname = cleanHost(req.optString("host", "fritz.box"))
-        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val port = sanitizeSmbPort(req.optInt("port", 445))
         val username = req.optString("username", "").trim()
         val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
         val domain = req.optString("domainOrWorkgroup", "")
@@ -2748,7 +2801,7 @@ object NasProtocolProbeHelper {
     ): String {
         val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
         val hostname = cleanHost(req.optString("host", "fritz.box"))
-        val port = req.optInt("port", 445).let { if (it in 1..65535) it else 445 }
+        val port = sanitizeSmbPort(req.optInt("port", 445))
         val username = req.optString("username", "").trim()
         val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
         val domain = req.optString("domainOrWorkgroup", "")

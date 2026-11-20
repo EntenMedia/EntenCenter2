@@ -92,6 +92,7 @@ import {
   discoverLocalNasDevices,
   fritzBoxDirectLoginWithSession,
   isNativeAndroidShell,
+  sanitizeNasPortForProtocol,
   writeFileToNasBridge,
 } from '../lib/nasClient';
 import {
@@ -819,10 +820,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         const nextSecret = clearSecret ? '' : nasConnSecret;
         const nextFritzExtra = clearSecret ? '' : nasFritzExtraSecret;
         const backendRoot = (nasConn.backendPath || currentBuf.nasConnection?.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
+        const safePort = String(
+          sanitizeNasPortForProtocol(
+            nasConn.protocol,
+            nasConn.port.trim() || (isFritzUpnp ? (nasConn.useTls ? '443' : '80') : '445'),
+            Boolean(nasConn.useTls)
+          )
+        );
         const nextConnPayload = {
           protocol: nasConn.protocol,
           host: effectiveHost,
-          port: nasConn.port.trim() || (isFritzUpnp ? (nasConn.useTls ? '443' : '80') : '445'),
+          port: safePort,
           shareOrPath: nasConn.shareOrPath.trim() || (isFritzUpnp ? '/FRITZ' : '/Medien'),
           username: nasConn.username.trim(),
           secret: nextSecret,
@@ -833,7 +841,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           sftpAuthMode: nasConn.sftpAuthMode,
           ftpsTlsMode: nasConn.ftpsTlsMode,
           apiVendor: nasConn.apiVendor,
-          useTls: Boolean(nasConn.useTls),
+          useTls: nasConn.protocol === 'smb' ? false : Boolean(nasConn.useTls),
           backendPath: backendRoot,
           backendProvisioned: nasConn.backendProvisioned ?? true,
           storageBridgeMode: true,
@@ -971,7 +979,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ) {
         const directRes = await fritzBoxDirectLoginWithSession({
           host: effectiveHost,
-          port: nasConn.port.trim() || (nasConn.useTls ? '443' : '80'),
+          port: String(
+            sanitizeNasPortForProtocol(
+              'fritz_upnp',
+              nasConn.port.trim() || (nasConn.useTls ? '443' : '80'),
+              Boolean(nasConn.useTls)
+            )
+          ),
           useTls: Boolean(nasConn.useTls),
           username: nasConn.username.trim(),
           password: isFritzUpnp ? nasConnSecret : nasFritzExtraSecret || nasConnSecret,
@@ -1008,7 +1022,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         body: JSON.stringify({
           protocol: nasConn.protocol,
           host: effectiveHost,
-          port: nasConn.port.trim() || (isFritzUpnp ? '49000' : ''),
+          port: String(
+            sanitizeNasPortForProtocol(
+              nasConn.protocol,
+              nasConn.port.trim() || (isFritzUpnp ? '49000' : ''),
+              Boolean(nasConn.useTls)
+            )
+          ),
           username: nasConn.username.trim(),
           secret: nasConnSecret,
           fritzPassword: !isFritzUpnp && nasFritzExtraSecret ? nasFritzExtraSecret : undefined,

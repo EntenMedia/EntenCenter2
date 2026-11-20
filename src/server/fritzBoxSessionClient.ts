@@ -171,17 +171,21 @@ export function normalizeFritzHostAndScheme(
     }
   }
 
+  const NON_HTTP_PORTS = new Set([20, 21, 22, 139, 445, 990, 5005, 5006, 49000, 49443]);
+  if (parsedPort === 443 || parsedPort === 49443) {
+    inferredTls = true;
+  }
   const effectivePort =
-    Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535
+    Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 && !NON_HTTP_PORTS.has(parsedPort)
       ? parsedPort
       : inferredTls
         ? 443
         : 80;
   const webScheme = inferredTls ? 'https' : 'http';
   const defaultWebPort = inferredTls ? 443 : 80;
-  const webPortSuffix = effectivePort === defaultWebPort || effectivePort === 49000 || effectivePort === 49443 ? '' : `:${effectivePort}`;
+  const webPortSuffix = effectivePort === defaultWebPort ? '' : `:${effectivePort}`;
 
-  const tr064UseTls = inferredTls || effectivePort === 49443;
+  const tr064UseTls = inferredTls || parsedPort === 49443;
   const tr064Port = tr064UseTls ? 49443 : 49000;
 
   return {
@@ -326,6 +330,16 @@ export class FritzBoxSessionClient {
     this.effectiveUseTls = false;
     this.effectivePort = 80;
     this.effectiveWebBaseUrl = `http://${this.host}`;
+    return true;
+  }
+
+  private tryActivateLanHttpsFallback(): boolean {
+    if (this.effectiveUseTls || !isLocalLanHostnameOrIp(this.host)) {
+      return false;
+    }
+    this.effectiveUseTls = true;
+    this.effectivePort = 443;
+    this.effectiveWebBaseUrl = `https://${this.host}`;
     return true;
   }
 
@@ -489,7 +503,7 @@ export class FritzBoxSessionClient {
         tlsBypassedForLocalSelfSigned: res.tlsBypassedForLocalSelfSigned,
       };
     } catch (primaryErr) {
-      const errMsg = primaryErr instanceof Error ? primaryErr.message : 'HTTPS-Verbindungsfehler';
+      const errMsg = primaryErr instanceof Error ? primaryErr.message : 'Verbindungsfehler';
       if (this.tryActivateLanHttpFallback(errMsg)) {
         const fallbackRes = await requestWithLocalTlsPolicy(
           `${this.effectiveWebBaseUrl}/login_sid.lua${query}`,
@@ -507,6 +521,23 @@ export class FritzBoxSessionClient {
           info: FritzBoxSessionClient.parseSessionInfoXml(fallbackRes.body),
           tlsBypassedForLocalSelfSigned: false,
         };
+      }
+      if (this.tryActivateLanHttpsFallback()) {
+        const httpsRes = await requestWithLocalTlsPolicy(
+          `${this.effectiveWebBaseUrl}/login_sid.lua${query}`,
+          {
+            method: 'GET',
+            timeoutMs: 4000,
+            allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+            customCaPem: this.customCaPem,
+          }
+        );
+        if (httpsRes.ok) {
+          return {
+            info: FritzBoxSessionClient.parseSessionInfoXml(httpsRes.body),
+            tlsBypassedForLocalSelfSigned: httpsRes.tlsBypassedForLocalSelfSigned,
+          };
+        }
       }
       throw primaryErr;
     }
@@ -696,12 +727,22 @@ export class FritzBoxSessionClient {
     const candidateUsers: string[] = [];
     if (this.username) {
       candidateUsers.push(this.username);
-    } else {
-      if (challengeInfo.lastUser) candidateUsers.push(challengeInfo.lastUser);
-      for (const u of challengeInfo.users) {
-        if (!candidateUsers.includes(u)) candidateUsers.push(u);
+    }
+    const matchesFritzUser =
+      this.username &&
+      challengeInfo.users.some((u) => u.toLowerCase() === this.username.toLowerCase());
+    if (!this.username || !matchesFritzUser) {
+      if (challengeInfo.lastUser && !candidateUsers.some((c) => c.toLowerCase() === challengeInfo.lastUser!.toLowerCase())) {
+        candidateUsers.push(challengeInfo.lastUser);
       }
-      if (!candidateUsers.includes('')) candidateUsers.push('');
+      for (const u of challengeInfo.users) {
+        if (!candidateUsers.some((c) => c.toLowerCase() === u.toLowerCase())) {
+          candidateUsers.push(u);
+        }
+      }
+      if (!this.username && !candidateUsers.includes('')) {
+        candidateUsers.push('');
+      }
     }
 
     let currentChallenge = challengeInfo.challenge;
@@ -717,7 +758,7 @@ export class FritzBoxSessionClient {
     };
     let effectiveUser = candidateUsers[0] ?? '';
 
-    for (let i = 0; i < Math.min(candidateUsers.length, 4); i += 1) {
+    for (let i = 0; i < Math.min(candidateUsers.length, 5); i += 1) {
       const cand = candidateUsers[i];
       if (i > 0) {
         const fresh = await this.fetchChallenge();
@@ -1141,8 +1182,15 @@ export class FritzBoxSessionClient {
             method: attempt.method,
             headers:
               attempt.method === 'POST'
-                ? { 'Content-Type': 'application/x-www-form-urlencoded' }
-                : undefined,
+                ? {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    Origin: this.effectiveWebBaseUrl,
+                    Referer: `${this.effectiveWebBaseUrl}/nas/`,
+                  }
+                : {
+                    Origin: this.effectiveWebBaseUrl,
+                    Referer: `${this.effectiveWebBaseUrl}/nas/`,
+                  },
             body: attempt.body,
             timeoutMs: 4500,
             allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
@@ -1223,6 +1271,14 @@ export class FritzBoxSessionClient {
           path: cleanDir,
         },
       },
+      {
+        url: `${this.effectiveWebBaseUrl}/cgi-bin/luacgi_notimeout`,
+        fields: {
+          sid: auth.sid,
+          dir: cleanDir,
+          path: cleanDir,
+        },
+      },
     ];
 
     let lastError = 'Upload fehlgeschlagen';
@@ -1246,6 +1302,8 @@ export class FritzBoxSessionClient {
           method: 'POST',
           headers: {
             'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            Origin: this.effectiveWebBaseUrl,
+            Referer: `${this.effectiveWebBaseUrl}/nas/`,
           },
           body: multipartBuf,
           timeoutMs: 8000,

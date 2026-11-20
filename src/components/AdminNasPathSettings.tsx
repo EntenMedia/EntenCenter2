@@ -21,6 +21,7 @@ import {
   readLocalOnboardingBuffer,
 } from '../lib/localBufferStore';
 import {
+  sanitizeNasPortForProtocol,
   saveLocalBridgePathSettings,
   writeFileToNasBridge,
 } from '../lib/nasClient';
@@ -173,12 +174,12 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
           const wr = await writeFileToNasBridge({
             protocol: conn.protocol,
             host: conn.host,
-            port: conn.port,
+            port: String(sanitizeNasPortForProtocol(conn.protocol, conn.port, conn.useTls)),
             shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
             username: conn.username,
             password: pass,
             fritzPassword: pass,
-            useTls: conn.useTls,
+            useTls: conn.protocol === 'smb' ? false : conn.useTls,
             targetPath: `${backendRoot}/config/path-settings.json`,
             content: JSON.stringify(nextLocal, null, 2),
             contentType: 'application/json; charset=utf-8',

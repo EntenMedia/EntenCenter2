@@ -478,16 +478,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun sanitizeSmbRequestJson(requestJson: String): String {
+        val obj = JSONObject(requestJson)
+        val rawPort = if (obj.has("port") && !obj.isNull("port")) obj.optInt("port", 445) else 445
+        obj.put("port", NasProtocolProbeHelper.sanitizeSmbPort(rawPort))
+        return obj.toString()
+    }
+
     private fun performGenericNasBrowse(requestJson: String): String {
         return try {
             val req = JSONObject(requestJson)
             val proto = req.optString("protocol", "fritz_upnp").trim().lowercase()
             when (proto) {
-                "smb", "cifs" -> NasProtocolProbeHelper.browseSmbDirectoriesJson(
-                    requestJson = requestJson,
-                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
-                    configureTrust = { applySharedNasTrustIfHttps(it) }
-                )
+                "smb", "cifs" -> {
+                    val smbJson = sanitizeSmbRequestJson(requestJson)
+                    val smbRaw = NasProtocolProbeHelper.browseSmbDirectoriesJson(
+                        requestJson = smbJson,
+                        allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                        configureTrust = { applySharedNasTrustIfHttps(it) }
+                    )
+                    val smbObj = JSONObject(smbRaw)
+                    val host = req.optString("host", "").lowercase()
+                    if (smbObj.optString("source") != "smb_live" &&
+                        (host.contains("fritz") || req.optBoolean("isFritzBox", false) || req.optString("fritzPassword").isNotEmpty())
+                    ) {
+                        val fritzRaw = FritzBoxSessionHelper.browseFritzNasDirectories(
+                            requestJson = requestJson,
+                            allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                            configureTrust = { applySharedNasTrustIfHttps(it) }
+                        )
+                        val fritzObj = JSONObject(fritzRaw)
+                        if (fritzObj.optString("source") != "nas_template") {
+                            return fritzRaw
+                        }
+                    }
+                    smbRaw
+                }
                 else -> FritzBoxSessionHelper.browseFritzNasDirectories(
                     requestJson = requestJson,
                     allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
@@ -511,11 +537,29 @@ class MainActivity : AppCompatActivity() {
             val req = JSONObject(requestJson)
             val proto = req.optString("protocol", "fritz_upnp").trim().lowercase()
             when (proto) {
-                "smb", "cifs" -> NasProtocolProbeHelper.provisionSmbBackendJson(
-                    requestJson = requestJson,
-                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
-                    configureTrust = { applySharedNasTrustIfHttps(it) }
-                )
+                "smb", "cifs" -> {
+                    val smbRaw = NasProtocolProbeHelper.provisionSmbBackendJson(
+                        requestJson = sanitizeSmbRequestJson(requestJson),
+                        allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                        configureTrust = { applySharedNasTrustIfHttps(it) }
+                    )
+                    val smbObj = JSONObject(smbRaw)
+                    val host = req.optString("host", "").lowercase()
+                    if (!smbObj.optBoolean("remoteWriteOk", false) &&
+                        (host.contains("fritz") || req.optBoolean("isFritzBox", false) || req.optString("fritzPassword").isNotEmpty())
+                    ) {
+                        val fritzRaw = FritzBoxSessionHelper.provisionFritzNasBackend(
+                            requestJson = requestJson,
+                            allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                            configureTrust = { applySharedNasTrustIfHttps(it) }
+                        )
+                        val fritzObj = JSONObject(fritzRaw)
+                        if (fritzObj.optBoolean("remoteWriteOk", false)) {
+                            return fritzRaw
+                        }
+                    }
+                    smbRaw
+                }
                 else -> FritzBoxSessionHelper.provisionFritzNasBackend(
                     requestJson = requestJson,
                     allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
@@ -657,11 +701,30 @@ class MainActivity : AppCompatActivity() {
             val req = JSONObject(requestJson)
             val proto = req.optString("protocol", "fritz_upnp").trim().lowercase()
             when (proto) {
-                "smb", "cifs" -> NasProtocolProbeHelper.writeSmbFileJson(
-                    requestJson = requestJson,
-                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
-                    configureTrust = { applySharedNasTrustIfHttps(it) }
-                )
+                "smb", "cifs" -> {
+                    val smbRaw = NasProtocolProbeHelper.writeSmbFileJson(
+                        requestJson = sanitizeSmbRequestJson(requestJson),
+                        allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                        configureTrust = { applySharedNasTrustIfHttps(it) }
+                    )
+                    val smbObj = JSONObject(smbRaw)
+                    if (smbObj.optBoolean("ok", false)) return smbRaw
+                    val host = req.optString("host", "").trim()
+                    val looksLikeFritz = host.contains("fritz", true) ||
+                        req.optBoolean("isFritzBox", false) ||
+                        req.optString("fritzPassword").isNotEmpty() ||
+                        FritzBoxSessionHelper.isLocalLanHost(host)
+                    if (looksLikeFritz) {
+                        val fritzRaw = FritzBoxSessionHelper.writeFritzNasFileJson(
+                            requestJson = requestJson,
+                            allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                            configureTrust = { applySharedNasTrustIfHttps(it) }
+                        )
+                        val fritzObj = JSONObject(fritzRaw)
+                        if (fritzObj.optBoolean("ok", false)) return fritzRaw
+                    }
+                    smbRaw
+                }
                 "webdav_http", "webdav_https", "webdav" -> performWebDavWriteFile(req)
                 else -> FritzBoxSessionHelper.writeFritzNasFileJson(
                     requestJson = requestJson,
@@ -683,7 +746,7 @@ class MainActivity : AppCompatActivity() {
             val proto = req.optString("protocol", "fritz_upnp").trim().lowercase()
             when (proto) {
                 "smb", "cifs" -> NasProtocolProbeHelper.readSmbFileJson(
-                    requestJson = requestJson,
+                    requestJson = sanitizeSmbRequestJson(requestJson),
                     allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
                     configureTrust = { applySharedNasTrustIfHttps(it) }
                 )
@@ -706,9 +769,10 @@ class MainActivity : AppCompatActivity() {
         return try {
             val req = JSONObject(requestJson)
             val smbReq = JSONObject(requestJson)
-            if (!smbReq.has("port") || smbReq.optInt("port", 0) in listOf(0, 80, 443)) {
-                smbReq.put("port", 445)
-            }
+            val sanitizedPort = NasProtocolProbeHelper.sanitizeSmbPort(
+                if (smbReq.has("port") && !smbReq.isNull("port")) smbReq.optInt("port", 445) else 445
+            )
+            smbReq.put("port", sanitizedPort)
             if (!smbReq.has("shareOrPath") || smbReq.optString("shareOrPath").isBlank()) {
                 val host = req.optString("host", "")
                 if (host.contains("fritz", true) || req.optString("protocol", "").contains("fritz", true)) {
@@ -1753,8 +1817,8 @@ class MainActivity : AppCompatActivity() {
                             val conn = (URL("$probeScheme://$resolvedIp:${spec.port}/api/nas/auth/bootstrap").openConnection() as HttpURLConnection).apply {
                                 applySharedNasTrustIfHttps(this)
                                 requestMethod = "GET"
-                                connectTimeout = 1600
-                                readTimeout = 1600
+                                connectTimeout = 2400
+                                readTimeout = 2400
                                 instanceFollowRedirects = false
                                 setRequestProperty("Accept", "application/json")
                                 setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
@@ -1787,7 +1851,7 @@ class MainActivity : AppCompatActivity() {
             }
             for (f in futures) {
                 try {
-                    f.get(3500, TimeUnit.MILLISECONDS)
+                    f.get(4800, TimeUnit.MILLISECONDS)
                 } catch (_: Exception) {
                 }
             }

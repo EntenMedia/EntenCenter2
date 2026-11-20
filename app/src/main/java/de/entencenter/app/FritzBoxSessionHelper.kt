@@ -210,13 +210,26 @@ object FritzBoxSessionHelper {
         }
     }
 
+    private fun sanitizeHttpPort(rawPort: Int, requestedTls: Boolean): Int {
+        return when {
+            rawPort == 49000 -> 80
+            rawPort == 49443 -> 443
+            rawPort in listOf(20, 21, 22, 23, 25, 110, 139, 143, 445, 5005, 5006, 8000, 8080, 9000) ->
+                if (requestedTls) 443 else 80
+            rawPort in 1..65535 -> rawPort
+            requestedTls -> 443
+            else -> 80
+        }
+    }
+
     private fun httpRequest(
         urlStr: String,
         method: String = "GET",
         bodyForm: String? = null,
         allowLocalSelfSignedTls: Boolean = true,
         configureTrust: ((HttpURLConnection) -> Unit)? = null,
-        timeoutMs: Int = 3500
+        timeoutMs: Int = 3500,
+        extraHeaders: Map<String, String> = emptyMap()
     ): Pair<Int, String> {
         var currentUrl = urlStr
         var currentMethod = method
@@ -234,6 +247,9 @@ object FritzBoxSessionHelper {
                 setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
                 setRequestProperty("Accept", "application/xml, text/xml, application/json, */*")
                 setRequestProperty("Connection", "close")
+                for ((hk, hv) in extraHeaders) {
+                    setRequestProperty(hk, hv)
+                }
                 if (currentBody != null) {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
@@ -360,24 +376,24 @@ object FritzBoxSessionHelper {
         var tr064Info: JSONObject? = null
         try {
             val fHttp = pool.submit<SchemeProbeOutcome> {
-                probeLoginSidSingleScheme("http", cleanHost, allowLocalSelfSignedTls, configureTrust, 2800)
+                probeLoginSidSingleScheme("http", cleanHost, allowLocalSelfSignedTls, configureTrust, 3400)
             }
             val fHttps = pool.submit<SchemeProbeOutcome> {
-                probeLoginSidSingleScheme("https", cleanHost, allowLocalSelfSignedTls, configureTrust, 2800)
+                probeLoginSidSingleScheme("https", cleanHost, allowLocalSelfSignedTls, configureTrust, 3400)
             }
             val fTr064 = pool.submit<JSONObject?> {
                 probeTr064DeviceInfo(cleanHost, allowLocalSelfSignedTls, configureTrust)
             }
             try {
-                httpOutcome = fHttp.get(3600, TimeUnit.MILLISECONDS)
+                httpOutcome = fHttp.get(4400, TimeUnit.MILLISECONDS)
             } catch (_: Exception) {
             }
             try {
-                httpsOutcome = fHttps.get(3600, TimeUnit.MILLISECONDS)
+                httpsOutcome = fHttps.get(4400, TimeUnit.MILLISECONDS)
             } catch (_: Exception) {
             }
             try {
-                tr064Info = fTr064.get(2800, TimeUnit.MILLISECONDS)
+                tr064Info = fTr064.get(3200, TimeUnit.MILLISECONDS)
             } catch (_: Exception) {
             }
         } finally {
@@ -442,13 +458,7 @@ object FritzBoxSessionHelper {
                 rawPort == 49000 || rawPort == 80 -> false
                 else -> req.optBoolean("useTls", false)
             }
-            val requestedPort = when {
-                rawPort == 49000 -> 80
-                rawPort == 49443 -> 443
-                rawPort in 1..65535 -> rawPort
-                requestedTls -> 443
-                else -> 80
-            }
+            val requestedPort = sanitizeHttpPort(rawPort, requestedTls)
             val username = req.optString("username", "").trim()
             val password = req.optString("password", "")
             val forceRefresh = req.optBoolean("forceRefresh", false)
@@ -790,7 +800,16 @@ object FritzBoxSessionHelper {
             if (lastUser != null && !list.contains(lastUser) && explicitUser.equals(lastUser, ignoreCase = true)) {
                 list.add(lastUser)
             }
-            return list
+            // Falls ein versehentlich übernommener App-Profilname (z. B. "marc") nicht in den FRITZ!Box-Benutzern steht,
+            // FRITZ!Box <Users> als Fallback anhängen, damit das korrekte FRITZ!Box-Passwort nicht blockiert wird.
+            val matchesFritzUser = xmlUsers.any { it.equals(explicitUser, ignoreCase = true) }
+            if (xmlUsers.isNotEmpty() && !matchesFritzUser) {
+                if (!lastUser.isNullOrBlank() && !list.contains(lastUser)) list.add(lastUser)
+                for (u in xmlUsers) {
+                    if (!list.contains(u)) list.add(u)
+                }
+            }
+            return list.take(5)
         }
         if (!lastUser.isNullOrBlank()) list.add(lastUser)
         for (u in xmlUsers) {
@@ -798,7 +817,7 @@ object FritzBoxSessionHelper {
         }
         // Fallback für klassische Nur-Passwort-FRITZ!Box-Konfiguration (oder wenn keine Users zurückgegeben)
         if (!list.contains("")) list.add("")
-        return list.take(4)
+        return list.take(5)
     }
 
     private fun extractHostClean(rawHost: String): String {
@@ -922,6 +941,8 @@ object FritzBoxSessionHelper {
         val encSid = URLEncoder.encode(sid, "UTF-8")
         val encPath = URLEncoder.encode(remotePath, "UTF-8")
 
+        val fritzHeaders = mapOf("Origin" to baseUrl, "Referer" to "$baseUrl/nas/")
+
         // 1. POST mit a=browse (FRITZ!OS 7.2x / 7.5x / 8.0 FRITZ!NAS Standard-Aufruf)
         try {
             val browseForm = "xhr=1&lang=de&sid=$encSid&c=files&a=browse&path=$encPath&dir=$encPath&type=all&index=1&limit=100&sorting=%2Bfilename"
@@ -931,7 +952,8 @@ object FritzBoxSessionHelper {
                 bodyForm = browseForm,
                 allowLocalSelfSignedTls = allowLocalSelfSignedTls,
                 configureTrust = configureTrust,
-                timeoutMs = 4500
+                timeoutMs = 4500,
+                extraHeaders = fritzHeaders
             )
             if (browseCode in 200..299 && parseFritzNasBrowseJson(browseBody, remotePath, entries)) {
                 return true to entries
@@ -947,7 +969,8 @@ object FritzBoxSessionHelper {
                 method = "GET",
                 allowLocalSelfSignedTls = allowLocalSelfSignedTls,
                 configureTrust = configureTrust,
-                timeoutMs = 4500
+                timeoutMs = 4500,
+                extraHeaders = fritzHeaders
             )
             if (code in 200..299 && parseFritzNasBrowseJson(body, remotePath, entries)) {
                 return true to entries
@@ -964,7 +987,8 @@ object FritzBoxSessionHelper {
                 bodyForm = postForm,
                 allowLocalSelfSignedTls = allowLocalSelfSignedTls,
                 configureTrust = configureTrust,
-                timeoutMs = 4500
+                timeoutMs = 4500,
+                extraHeaders = fritzHeaders
             )
             if (postCode in 200..299 && parseFritzNasBrowseJson(postBody, remotePath, entries)) {
                 return true to entries
@@ -986,7 +1010,7 @@ object FritzBoxSessionHelper {
             val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
             val username = req.optString("username", "").trim()
             val requestedTls = req.optBoolean("useTls", false)
-            val requestedPort = req.optInt("port", if (requestedTls) 443 else 80)
+            val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
 
             var entries = JSONArray()
             var source = "nas_template"
@@ -1174,6 +1198,7 @@ object FritzBoxSessionHelper {
             )
             var segCreated = false
             var lastErr: String? = null
+            val fritzHeaders = mapOf("Origin" to baseUrl, "Referer" to "$baseUrl/nas/")
             for ((urlStr, method, formBody) in attempts) {
                 try {
                     val (code, body) = httpRequest(
@@ -1182,7 +1207,8 @@ object FritzBoxSessionHelper {
                         bodyForm = formBody,
                         allowLocalSelfSignedTls = allowLocalSelfSignedTls,
                         configureTrust = configureTrust,
-                        timeoutMs = 4500
+                        timeoutMs = 4500,
+                        extraHeaders = fritzHeaders
                     )
                     if (code in 200..299 && body.trim().startsWith("{")) {
                         val json = JSONObject(body.trim())
@@ -1245,6 +1271,11 @@ object FritzBoxSessionHelper {
                 "sid" to sid,
                 "dir" to normDir,
                 "path" to normDir
+            ),
+            "$baseUrl/cgi-bin/luacgi_notimeout" to mapOf(
+                "sid" to sid,
+                "dir" to normDir,
+                "path" to normDir
             )
         )
 
@@ -1252,6 +1283,7 @@ object FritzBoxSessionHelper {
         for ((urlStr, fields) in endpoints) {
             try {
                 val parsedUrl = URL(urlStr)
+                val originHdr = "${parsedUrl.protocol}://${parsedUrl.authority}"
                 val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
                     applyLocalTlsIfAllowed(this, allowLocalSelfSignedTls, configureTrust)
                     requestMethod = "POST"
@@ -1261,6 +1293,8 @@ object FritzBoxSessionHelper {
                     useCaches = false
                     setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
                     setRequestProperty("Accept", "application/json, text/plain, */*")
+                    setRequestProperty("Origin", originHdr)
+                    setRequestProperty("Referer", "$originHdr/nas/")
                     setRequestProperty("Connection", "close")
                     setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                 }
@@ -1333,7 +1367,7 @@ object FritzBoxSessionHelper {
             val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
             val username = req.optString("username", "").trim()
             val requestedTls = req.optBoolean("useTls", false)
-            val requestedPort = req.optInt("port", if (requestedTls) 443 else 80)
+            val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
             val targetPath = normalizeRemotePath(req.optString("targetPath", ""))
             val appendChunk = req.optBoolean("append", false)
             val offset = req.optLong("offset", 0L).coerceAtLeast(0L)
@@ -1502,7 +1536,7 @@ object FritzBoxSessionHelper {
             val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
             val username = req.optString("username", "").trim()
             val requestedTls = req.optBoolean("useTls", false)
-            val requestedPort = req.optInt("port", if (requestedTls) 443 else 80)
+            val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
 
             var chosenPath = normalizeRemotePath(
                 req.optString("targetPath", "/FRITZ/EntenCenter-Backend").ifBlank { "/FRITZ/EntenCenter-Backend" }

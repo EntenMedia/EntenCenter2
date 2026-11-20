@@ -22,6 +22,7 @@ import {
   browseNasDirectoryTree,
   fritzBoxDirectLoginWithSession,
   provisionNasBackend,
+  sanitizeNasPortForProtocol,
   saveLocalProvisionedBackendFolder,
 } from '../lib/nasClient';
 import {
@@ -118,15 +119,16 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
       setLoadingTree(true);
       setLocalError(null);
       try {
+        const effTls = overrideTls ?? useTls;
         const res = await browseNasDirectoryTree({
           protocol: target.protocol,
           host: target.host,
-          port: target.port,
+          port: String(sanitizeNasPortForProtocol(target.protocol, target.port, effTls)),
           path: pathToLoad,
           username: overrideUser ?? nasUser,
           secret: overrideSecret ?? nasSecret,
           fritzPassword: overrideFritzPass ?? fritzExtraPassword,
-          useTls: overrideTls ?? useTls,
+          useTls: target.protocol === 'smb' ? false : effTls,
           serverBaseUrl: target.serverBaseUrl,
           token: target.token,
         });
@@ -184,12 +186,12 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
     void browseNasDirectoryTree({
       protocol: target.protocol,
       host: target.host,
-      port: target.port,
+      port: String(sanitizeNasPortForProtocol(target.protocol, target.port, initTls)),
       path: '/',
       username: initUser,
       secret: initSecret,
       fritzPassword: initFritzExtra,
-      useTls: initTls,
+      useTls: target.protocol === 'smb' ? false : initTls,
       serverBaseUrl: target.serverBaseUrl,
       token: target.token,
     }).then((res) => {
@@ -252,11 +254,11 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
         targetPath: createdPath,
         protocol: target.protocol,
         host: target.host,
-        port: target.port,
+        port: String(sanitizeNasPortForProtocol(target.protocol, target.port, useTls)),
         username: nasUser.trim(),
         secret: nasSecret,
         fritzPassword: fritzExtraPassword || undefined,
-        useTls,
+        useTls: target.protocol === 'smb' ? false : useTls,
         ownerUsername: target.ownerUsername,
         serverBaseUrl: target.serverBaseUrl,
         token: target.token,
@@ -299,7 +301,7 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
     try {
       const loginRes = await fritzBoxDirectLoginWithSession({
         host: target.host,
-        port: target.port,
+        port: String(sanitizeNasPortForProtocol('fritz_upnp', target.port, useTls)),
         useTls,
         username: nasUser.trim(),
         password: effectivePass,
@@ -344,11 +346,11 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
         targetPath: chosenTarget,
         protocol: target.protocol,
         host: target.host,
-        port: target.port,
+        port: String(sanitizeNasPortForProtocol(target.protocol, target.port, useTls)),
         username: nasUser.trim(),
         secret: nasSecret,
         fritzPassword: fritzExtraPassword || undefined,
-        useTls,
+        useTls: target.protocol === 'smb' ? false : useTls,
         ownerUsername: target.ownerUsername,
         serverBaseUrl: target.serverBaseUrl,
         token: target.token,
