@@ -846,12 +846,13 @@ object FritzBoxSessionHelper {
             if (hasFritzJsonError(dataRoot)) return false
             val dataObj = dataRoot.optJSONObject("browse") ?: dataRoot
 
-            val hasStruct = dataObj.has("directories") || dataObj.has("folders") ||
+            val hasStruct = dataObj.has("directories") || dataObj.has("dirs") || dataObj.has("folders") ||
                 dataObj.has("files") || dataObj.has("entries") ||
                 json.has("data") || json.has("browse")
             if (!hasStruct) return false
 
             val dirs = dataObj.optJSONArray("directories")
+                ?: dataObj.optJSONArray("dirs")
                 ?: dataObj.optJSONArray("folders")
                 ?: JSONArray()
             val files = dataObj.optJSONArray("files") ?: JSONArray()
@@ -921,7 +922,24 @@ object FritzBoxSessionHelper {
         val encSid = URLEncoder.encode(sid, "UTF-8")
         val encPath = URLEncoder.encode(remotePath, "UTF-8")
 
-        // 1. GET mit dir=<path> (klassisches FRITZ!OS)
+        // 1. POST mit a=browse (FRITZ!OS 7.2x / 7.5x / 8.0 FRITZ!NAS Standard-Aufruf)
+        try {
+            val browseForm = "xhr=1&lang=de&sid=$encSid&c=files&a=browse&path=$encPath&dir=$encPath&type=all&index=1&limit=100&sorting=%2Bfilename"
+            val (browseCode, browseBody) = httpRequest(
+                urlStr = "$baseUrl/nas/api/data.lua",
+                method = "POST",
+                bodyForm = browseForm,
+                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                configureTrust = configureTrust,
+                timeoutMs = 4500
+            )
+            if (browseCode in 200..299 && parseFritzNasBrowseJson(browseBody, remotePath, entries)) {
+                return true to entries
+            }
+        } catch (_: Exception) {
+        }
+
+        // 2. GET mit dir=<path> (klassisches FRITZ!OS)
         try {
             val getQuery = "sid=$encSid&c=files&a=get&dir=$encPath&start=1&count=100"
             val (code, body) = httpRequest(
@@ -937,7 +955,7 @@ object FritzBoxSessionHelper {
         } catch (_: Exception) {
         }
 
-        // 2. POST mit path=<path> (FRITZ!OS 7.5x / 8.0)
+        // 3. POST mit a=get & path=<path>
         try {
             val postForm = "xhr=1&lang=de&sid=$encSid&c=files&a=get&path=$encPath&start=1&count=100"
             val (postCode, postBody) = httpRequest(
@@ -1149,44 +1167,51 @@ object FritzBoxSessionHelper {
         for (seg in segments) {
             val encParent = URLEncoder.encode(parentAcc, "UTF-8")
             val encName = URLEncoder.encode(seg, "UTF-8")
-            val form = "xhr=1&lang=de&sid=$encSid&c=files&a=create_dir&path=$encParent&dir=$encParent&name=$encName"
-            try {
-                val (code, body) = httpRequest(
-                    urlStr = "$baseUrl/nas/api/data.lua",
-                    method = "POST",
-                    bodyForm = form,
-                    allowLocalSelfSignedTls = allowLocalSelfSignedTls,
-                    configureTrust = configureTrust,
-                    timeoutMs = 4500
-                )
-                if (code !in 200..299) {
-                    return false to "FRITZ!NAS Web-API lieferte HTTP $code beim Anlegen von „$seg“."
-                }
-                val trimmed = body.trim()
-                if (trimmed.startsWith("{")) {
-                    val json = JSONObject(trimmed)
-                    if (hasFritzJsonError(json)) {
-                        val errVal = json.optString("error", "Schreibfehler")
-                        // Fehlercode "already exists" (z.B. EEXIST) über Listing prüfen
-                        val (browseOk, children) = tryFritzNasWebBrowse(baseUrl, sid, parentAcc, allowLocalSelfSignedTls, configureTrust)
-                        var alreadyExists = false
-                        if (browseOk) {
-                            for (i in 0 until children.length()) {
-                                if (children.optJSONObject(i)?.optString("name").equals(seg, ignoreCase = true)) {
-                                    alreadyExists = true
-                                    break
-                                }
-                            }
+            val attempts = listOf(
+                Triple("$baseUrl/nas/api/data.lua", "POST", "xhr=1&lang=de&sid=$encSid&c=files&a=create_dir&path=$encParent&dir=$encParent&name=$encName"),
+                Triple("$baseUrl/nas/api/data.lua", "POST", "xhr=1&lang=de&sid=$encSid&c=files&a=mkdir&path=$encParent&dir=$encParent&name=$encName"),
+                Triple("$baseUrl/nas/api/data.lua?sid=$encSid&c=files&a=mkdir&dir=$encParent&name=$encName", "GET", null)
+            )
+            var segCreated = false
+            var lastErr: String? = null
+            for ((urlStr, method, formBody) in attempts) {
+                try {
+                    val (code, body) = httpRequest(
+                        urlStr = urlStr,
+                        method = method,
+                        bodyForm = formBody,
+                        allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                        configureTrust = configureTrust,
+                        timeoutMs = 4500
+                    )
+                    if (code in 200..299 && body.trim().startsWith("{")) {
+                        val json = JSONObject(body.trim())
+                        if (!hasFritzJsonError(json)) {
+                            segCreated = true
+                            break
                         }
-                        if (!alreadyExists) {
-                            return false to "FRITZ!NAS lehnte Ordneranlage „$seg“ ab ($errVal)."
+                        lastErr = "FRITZ!NAS lehnte Ordneranlage „$seg“ ab (${json.optString("error", "Schreibfehler")})."
+                    } else {
+                        lastErr = "FRITZ!NAS Web-API lieferte HTTP $code beim Anlegen von „$seg“."
+                    }
+                } catch (e: Exception) {
+                    lastErr = e.message ?: "FRITZ!NAS Web-API Fehler"
+                }
+            }
+            if (!segCreated) {
+                val (browseOk, children) = tryFritzNasWebBrowse(baseUrl, sid, parentAcc, allowLocalSelfSignedTls, configureTrust)
+                var alreadyExists = false
+                if (browseOk) {
+                    for (i in 0 until children.length()) {
+                        if (children.optJSONObject(i)?.optString("name").equals(seg, ignoreCase = true)) {
+                            alreadyExists = true
+                            break
                         }
                     }
-                } else {
-                    return false to "Unerwartete Antwort von FRITZ!NAS Web-API (kein JSON)."
                 }
-            } catch (e: Exception) {
-                return false to (e.message ?: "FRITZ!NAS Web-API Fehler")
+                if (!alreadyExists) {
+                    return false to (lastErr ?: "FRITZ!NAS Web-API konnte Ordner „$seg“ nicht anlegen.")
+                }
             }
             parentAcc = if (parentAcc == "/") "/$seg" else "$parentAcc/$seg"
         }

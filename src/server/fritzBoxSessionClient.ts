@@ -950,6 +950,40 @@ export class FritzBoxSessionClient {
     };
 
     try {
+      const browseForm = new URLSearchParams({
+        xhr: '1',
+        lang: 'de',
+        sid: auth.sid,
+        c: 'files',
+        a: 'browse',
+        path: cleanDir,
+        dir: cleanDir,
+        type: 'all',
+        index: '1',
+        limit: '100',
+        sorting: '+filename',
+      });
+      const browseRes = await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/nas/api/data.lua`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: browseForm.toString(),
+        timeoutMs: 5000,
+        allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+        customCaPem: this.customCaPem,
+      });
+      if (browseRes.ok) {
+        const items = parseBrowseBody(browseRes.body);
+        if (items !== null) {
+          return {
+            ok: true,
+            sidPreview: auth.sidPreview,
+            path: cleanDir,
+            items,
+            source: 'fritz_nas_api',
+          };
+        }
+      }
+
       const apiParams = new URLSearchParams({
         sid: auth.sid,
         c: 'files',
@@ -1075,6 +1109,20 @@ export class FritzBoxSessionClient {
           }).toString(),
         },
         {
+          url: `${this.effectiveWebBaseUrl}/nas/api/data.lua`,
+          method: 'POST',
+          body: new URLSearchParams({
+            xhr: '1',
+            lang: 'de',
+            sid: auth.sid,
+            c: 'files',
+            a: 'mkdir',
+            path: parentCursor,
+            dir: parentCursor,
+            name: seg,
+          }).toString(),
+        },
+        {
           url: `${this.effectiveWebBaseUrl}/nas/api/data.lua?${new URLSearchParams({
             sid: auth.sid,
             c: 'files',
@@ -1116,11 +1164,19 @@ export class FritzBoxSessionClient {
         }
       }
       if (!segOk) {
-        return {
-          ok: false,
-          createdPath: targetPath,
-          error: `FRITZ!NAS lehnte Ordneranlage „${seg}“ über Web-API ab.`,
-        };
+        const existingCheck = await this.browseFritzNasFiles(parentCursor).catch(() => null);
+        const alreadyExists = Boolean(
+          existingCheck?.ok &&
+            existingCheck.source === 'fritz_nas_api' &&
+            existingCheck.items.some((item) => item.name.toLowerCase() === seg.toLowerCase())
+        );
+        if (!alreadyExists) {
+          return {
+            ok: false,
+            createdPath: targetPath,
+            error: `FRITZ!NAS lehnte Ordneranlage „${seg}“ über Web-API ab.`,
+          };
+        }
       }
       parentCursor = parentCursor === '/' ? `/${seg}` : `${parentCursor}/${seg}`;
     }

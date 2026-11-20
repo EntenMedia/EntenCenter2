@@ -2612,6 +2612,13 @@ export async function browseNasDirectoryTree(request: {
       if (raw) {
         const parsed = JSON.parse(raw) as NasBrowseTreeResult;
         if (parsed && Array.isArray(parsed.entries)) {
+          const dedupedMap = new Map<string, NasDirectoryTreeEntry>();
+          for (const entry of parsed.entries) {
+            if (entry?.path && !dedupedMap.has(entry.path)) {
+              dedupedMap.set(entry.path, entry);
+            }
+          }
+          parsed.entries = Array.from(dedupedMap.values());
           if (parsed.source === 'nas_template') {
             const extraCustom = readLocalProvisionedFoldersForHost(host);
             if (extraCustom.length > 0 && currentPath === '/') {
@@ -2619,6 +2626,7 @@ export async function browseNasDirectoryTree(request: {
               for (const cp of extraCustom) {
                 const top = normalizeClientNasPath(cp).split('/').filter(Boolean)[0];
                 if (top && !seen.has(`/${top}`)) {
+                  seen.add(`/${top}`);
                   parsed.entries.push({
                     name: top,
                     path: `/${top}`,

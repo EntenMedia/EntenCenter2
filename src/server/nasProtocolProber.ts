@@ -398,12 +398,12 @@ function buildNtlmType3Message(params: {
   // DomainName
   out.writeUInt16LE(domainBuf.length, 28);
   out.writeUInt16LE(domainBuf.length, 30);
-  out.writeUInt32LE(offsets[0], 32);
+  out.writeUInt32LE(domainBuf.length > 0 ? offsets[0] : 0, 32);
 
   // UserName
   out.writeUInt16LE(userBuf.length, 36);
   out.writeUInt16LE(userBuf.length, 38);
-  out.writeUInt32LE(offsets[1], 40);
+  out.writeUInt32LE(userBuf.length > 0 ? offsets[1] : 0, 40);
 
   // Workstation
   out.writeUInt16LE(wsBuf.length, 44);
@@ -413,7 +413,7 @@ function buildNtlmType3Message(params: {
   // EncryptedRandomSessionKey (empty)
   out.writeUInt16LE(0, 52);
   out.writeUInt16LE(0, 54);
-  out.writeUInt32LE(cursor, 56);
+  out.writeUInt32LE(0, 56);
 
   // NegotiateFlags (Unicode | NTLM | AlwaysSign | ExtendedSessionSecurity | NegotiateVersion)
   const type3Flags = 0x00000001 | 0x00000200 | 0x00008000 | 0x00080000 | 0x02000000;
@@ -485,11 +485,12 @@ function buildSmb2Header(params: {
   sessionId?: bigint;
   treeId?: number;
   creditsRequested?: number;
+  creditCharge?: number;
 }): Buffer {
   const hdr = Buffer.alloc(64);
   hdr.write('\xfeSMB', 0, 'latin1'); // SMB2 magic 0xFE 'S' 'M' 'B'
   hdr.writeUInt16LE(64, 4); // StructureSize
-  hdr.writeUInt16LE(1, 6); // CreditCharge
+  hdr.writeUInt16LE(params.creditCharge ?? 1, 6); // CreditCharge
   hdr.writeUInt32LE(0, 8); // Status
   hdr.writeUInt16LE(params.command, 12);
   hdr.writeUInt16LE(params.creditsRequested ?? 1, 14); // CreditRequest
@@ -504,13 +505,14 @@ function buildSmb2Header(params: {
 }
 
 function buildSmb2NegotiatePacket(messageId: bigint): Buffer {
-  const dialects = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311]; // ONLY SMB 2/3 dialects!
+  // SMB 2.0.2 - 3.0.2 ohne 0x0311-Preauth-Contexts (0x0311 ohne Contexts erzeugt 0xC000000D)
+  const dialects = [0x0202, 0x0210, 0x0300, 0x0302];
   const body = Buffer.alloc(36 + dialects.length * 2);
   body.writeUInt16LE(36, 0); // StructureSize
   body.writeUInt16LE(dialects.length, 2);
   body.writeUInt16LE(0x0001, 4); // SecurityMode: Signing enabled
   body.writeUInt16LE(0, 6); // Reserved
-  body.writeUInt32LE(0x00000001, 8); // Capabilities (DFS)
+  body.writeUInt32LE(0, 8); // Capabilities = 0 per MS-SMB2 2.2.3
   crypto.randomBytes(16).copy(body, 12); // ClientGuid
   body.writeUInt32LE(0, 28); // NegotiateContextOffset
   body.writeUInt16LE(0, 32); // NegotiateContextCount
@@ -519,7 +521,7 @@ function buildSmb2NegotiatePacket(messageId: bigint): Buffer {
 
   return wrapNetBiosFrame(
     Buffer.concat([
-      buildSmb2Header({ command: 0x0000, messageId, creditsRequested: 1 }),
+      buildSmb2Header({ command: 0x0000, messageId, creditsRequested: 1, creditCharge: 0 }),
       body,
     ])
   );
@@ -528,7 +530,8 @@ function buildSmb2NegotiatePacket(messageId: bigint): Buffer {
 function buildSmb2SessionSetupPacket(
   messageId: bigint,
   sessionId: bigint,
-  securityBuffer: Buffer
+  securityBuffer: Buffer,
+  creditCharge = 1
 ): Buffer {
   const bodyFixed = Buffer.alloc(24);
   bodyFixed.writeUInt16LE(25, 0); // StructureSize
@@ -542,7 +545,7 @@ function buildSmb2SessionSetupPacket(
 
   return wrapNetBiosFrame(
     Buffer.concat([
-      buildSmb2Header({ command: 0x0001, messageId, sessionId, creditsRequested: 31 }),
+      buildSmb2Header({ command: 0x0001, messageId, sessionId, creditsRequested: 31, creditCharge }),
       bodyFixed,
       securityBuffer,
     ])
@@ -552,7 +555,8 @@ function buildSmb2SessionSetupPacket(
 function buildSmb2TreeConnectPacket(
   messageId: bigint,
   sessionId: bigint,
-  uncPath: string
+  uncPath: string,
+  creditCharge = 1
 ): Buffer {
   const pathBuf = Buffer.from(uncPath, 'utf16le');
   const bodyFixed = Buffer.alloc(8);
@@ -563,7 +567,7 @@ function buildSmb2TreeConnectPacket(
 
   return wrapNetBiosFrame(
     Buffer.concat([
-      buildSmb2Header({ command: 0x0003, messageId, sessionId, creditsRequested: 1 }),
+      buildSmb2Header({ command: 0x0003, messageId, sessionId, creditsRequested: 1, creditCharge }),
       bodyFixed,
       pathBuf,
     ])
@@ -597,6 +601,8 @@ function explainNtStatusGerman(ntStatus: number, shareName: string): string {
       return `SMB-Anmeldung abgelehnt (${hex}): Benutzername oder Passwort falsch.`;
     case 0xc0000022:
       return `SMB-Zugriff verweigert (${hex}): Benutzer hat keine Leserechte / NAS-Berechtigung (z. B. fehlendes „Zugang zu NAS-Inhalten“).`;
+    case 0xc000000d:
+      return `SMB-Parameter vom Server abgelehnt (${hex}) auf Freigabe „${shareName || 'FRITZ.NAS'}“.`;
     case 0xc00000cc:
       return `SMB-Freigabe „${shareName}“ nicht gefunden (${hex}): Freigabenamen prüfen (z. B. FRITZ.NAS, Medien, video).`;
     case 0xc0000072:
@@ -845,6 +851,7 @@ export async function probeSmb23Protocol(params: {
     }
 
     const dialectRev = negResp.readUInt16LE(68);
+    const creditCharge = dialectRev === 0x0202 ? 0 : 1;
     const dialectLabel = formatSmbDialectName(dialectRev);
     const shareName = extractShareName(params.shareOrPath);
 
@@ -884,7 +891,7 @@ export async function probeSmb23Protocol(params: {
     // 2. SMB2 SESSION_SETUP Type 1 (SPNEGO wrapped NTLMSSP Negotiate)
     const type1 = buildNtlmType1Message(params.domainOrWorkgroup || '');
     const spnego1 = wrapSpnegoNegTokenInit(type1);
-    socket.write(buildSmb2SessionSetupPacket(1n, 0n, spnego1));
+    socket.write(buildSmb2SessionSetupPacket(1n, 0n, spnego1, creditCharge));
     const setupResp1 = await readNextNetBiosFrame(socket, frameState, timeoutMs);
 
     if (setupResp1.length < 72 || setupResp1.readUInt32LE(0) !== 0x424d53fe) {
@@ -969,7 +976,7 @@ export async function probeSmb23Protocol(params: {
       type2,
     });
     const spnego3 = wrapSpnegoNegTokenResp(type3);
-    socket.write(buildSmb2SessionSetupPacket(2n, sessionId, spnego3));
+    socket.write(buildSmb2SessionSetupPacket(2n, sessionId, spnego3, creditCharge));
     const setupResp2 = await readNextNetBiosFrame(socket, frameState, timeoutMs);
 
     if (setupResp2.length < 64) {
@@ -1007,8 +1014,8 @@ export async function probeSmb23Protocol(params: {
           forceEmptyDomain: true,
           timeoutMs,
         }).catch(() => null);
-        if (retrySession) {
-          retrySession.socket.destroy();
+        if (retrySession?.session) {
+          retrySession.session.socket.destroy();
           return {
             protocol: 'smb',
             port: params.port,
@@ -1051,7 +1058,7 @@ export async function probeSmb23Protocol(params: {
     let shareWarning: string | null = null;
     if (shareName && shareName !== '/' && shareName !== 'EntenCenter-Backend') {
       const unc = `\\\\${params.hostname}\\${shareName}`;
-      socket.write(buildSmb2TreeConnectPacket(3n, sessionId, unc));
+      socket.write(buildSmb2TreeConnectPacket(3n, sessionId, unc, creditCharge));
       const treeResp = await readNextNetBiosFrame(socket, frameState, timeoutMs).catch(() => null);
       if (treeResp && treeResp.length >= 64) {
         const treeStatus = treeResp.readUInt32LE(8) >>> 0;
@@ -1066,7 +1073,7 @@ export async function probeSmb23Protocol(params: {
       const uncTry = params.hostname.toLowerCase().includes('fritz')
         ? `\\\\${params.hostname}\\FRITZ.NAS`
         : `\\\\${params.hostname}\\IPC$`;
-      socket.write(buildSmb2TreeConnectPacket(3n, sessionId, uncTry));
+      socket.write(buildSmb2TreeConnectPacket(3n, sessionId, uncTry, creditCharge));
       const ipcResp = await readNextNetBiosFrame(socket, frameState, timeoutMs).catch(() => null);
       if (ipcResp && ipcResp.length >= 64 && (ipcResp.readUInt32LE(8) >>> 0) === 0) {
         shareVerified = true;
@@ -1123,6 +1130,9 @@ interface OpenSmb2Session {
   sessionId: bigint;
   nextMsgId: bigint;
   timeoutMs: number;
+  dialectCode: number;
+  creditCharge: number;
+  maxTransactSize: number;
   effectiveUser: string;
 }
 
@@ -1135,7 +1145,7 @@ async function openAuthenticatedSmb2Session(params: {
   domainOrWorkgroup?: string;
   forceEmptyDomain?: boolean;
   timeoutMs?: number;
-}): Promise<OpenSmb2Session | null> {
+}): Promise<{ session: OpenSmb2Session | null; status?: number; error?: string }> {
   const timeoutMs = params.timeoutMs ?? 4000;
   const socket = new net.Socket();
   const state = { buf: Buffer.alloc(0) };
@@ -1159,32 +1169,53 @@ async function openAuthenticatedSmb2Session(params: {
   });
   if (!connected) {
     socket.destroy();
-    return null;
+    return { session: null, error: 'SMB-Port nicht erreichbar.' };
   }
 
   try {
     socket.write(buildSmb2NegotiatePacket(0n));
     const negResp = await readNextNetBiosFrame(socket, state, timeoutMs);
-    if (negResp.length < 68 || negResp.readUInt32LE(0) !== 0x424d53fe || negResp.readUInt32LE(8) !== 0) {
+    if (negResp.length < 68 || negResp.readUInt32LE(0) !== 0x424d53fe) {
       socket.destroy();
-      return null;
+      return { session: null, error: 'Keine gültige SMB 2/3 Negotiate-Antwort.' };
     }
+    const negStatus = negResp.readUInt32LE(8) >>> 0;
+    if (negStatus !== 0) {
+      socket.destroy();
+      return { session: null, status: negStatus, error: explainNtStatusGerman(negStatus, '') };
+    }
+    const dialectCode = negResp.readUInt16LE(68);
+    const creditCharge = dialectCode === 0x0202 ? 0 : 1;
+    const rawMaxTransact = negResp.length >= 96 ? negResp.readUInt32LE(92) : 32768;
+    const maxTransactSize = Math.max(8192, Math.min(65536, rawMaxTransact || 32768));
 
     const spnego1 = wrapSpnegoNegTokenInit(buildNtlmType1Message(params.domainOrWorkgroup || ''));
-    socket.write(buildSmb2SessionSetupPacket(1n, 0n, spnego1));
+    socket.write(buildSmb2SessionSetupPacket(1n, 0n, spnego1, creditCharge));
     const setupResp1 = await readNextNetBiosFrame(socket, state, timeoutMs);
     if (setupResp1.length < 72) {
       socket.destroy();
-      return null;
+      return { session: null, error: 'Keine SMB SessionSetup-Antwort.' };
     }
     const status1 = setupResp1.readUInt32LE(8) >>> 0;
     const sessionId = setupResp1.readBigUInt64LE(40);
     if (status1 !== 0xc0000016) {
       if (status1 === 0) {
-        return { socket, state, sessionId, nextMsgId: 2n, timeoutMs, effectiveUser: params.username };
+        return {
+          session: {
+            socket,
+            state,
+            sessionId,
+            nextMsgId: 2n,
+            timeoutMs,
+            dialectCode,
+            creditCharge,
+            maxTransactSize,
+            effectiveUser: params.username,
+          },
+        };
       }
       socket.destroy();
-      return null;
+      return { session: null, status: status1, error: explainNtStatusGerman(status1, '') };
     }
     const secOff = setupResp1.readUInt16LE(68);
     const secLen = setupResp1.readUInt16LE(70);
@@ -1194,7 +1225,7 @@ async function openAuthenticatedSmb2Session(params: {
     const type2 = parseNtlmType2Challenge(serverSec);
     if (!type2) {
       socket.destroy();
-      return null;
+      return { session: null, error: 'NTLM-Challenge fehlt.' };
     }
     const type3 = buildNtlmType3Message({
       username: params.username,
@@ -1204,16 +1235,33 @@ async function openAuthenticatedSmb2Session(params: {
       forceEmptyDomain: params.forceEmptyDomain,
       type2,
     });
-    socket.write(buildSmb2SessionSetupPacket(2n, sessionId, wrapSpnegoNegTokenResp(type3)));
+    socket.write(buildSmb2SessionSetupPacket(2n, sessionId, wrapSpnegoNegTokenResp(type3), creditCharge));
     const setupResp2 = await readNextNetBiosFrame(socket, state, timeoutMs);
-    if (setupResp2.length < 64 || (setupResp2.readUInt32LE(8) >>> 0) !== 0) {
+    if (setupResp2.length < 64) {
       socket.destroy();
-      return null;
+      return { session: null, error: 'Keine SMB Auth-Antwort.' };
     }
-    return { socket, state, sessionId, nextMsgId: 3n, timeoutMs, effectiveUser: params.username };
-  } catch {
+    const status2 = setupResp2.readUInt32LE(8) >>> 0;
+    if (status2 !== 0) {
+      socket.destroy();
+      return { session: null, status: status2, error: explainNtStatusGerman(status2, '') };
+    }
+    return {
+      session: {
+        socket,
+        state,
+        sessionId,
+        nextMsgId: 3n,
+        timeoutMs,
+        dialectCode,
+        creditCharge,
+        maxTransactSize,
+        effectiveUser: params.username,
+      },
+    };
+  } catch (err) {
     socket.destroy();
-    return null;
+    return { session: null, error: err instanceof Error ? err.message : 'SMB-Verbindungsfehler' };
   }
 }
 
@@ -1225,7 +1273,7 @@ async function openBestSmb2SessionWithRetries(params: {
   password: string;
   domainOrWorkgroup?: string;
   timeoutMs?: number;
-}): Promise<OpenSmb2Session | null> {
+}): Promise<{ session: OpenSmb2Session | null; error?: string }> {
   const candidates: string[] = [];
   if (params.username?.trim()) {
     candidates.push(params.username.trim());
@@ -1237,6 +1285,7 @@ async function openBestSmb2SessionWithRetries(params: {
     }
     if (!candidates.includes('ftpuser')) candidates.push('ftpuser');
   }
+  let lastError: string | undefined;
   for (const user of candidates.slice(0, 4)) {
     const s1 = await openAuthenticatedSmb2Session({
       hostname: params.hostname,
@@ -1248,7 +1297,8 @@ async function openBestSmb2SessionWithRetries(params: {
       forceEmptyDomain: false,
       timeoutMs: params.timeoutMs,
     });
-    if (s1) return s1;
+    if (s1.session) return { session: s1.session };
+    lastError = s1.error;
     const s2 = await openAuthenticatedSmb2Session({
       hostname: params.hostname,
       resolvedIp: params.resolvedIp,
@@ -1259,14 +1309,15 @@ async function openBestSmb2SessionWithRetries(params: {
       forceEmptyDomain: true,
       timeoutMs: params.timeoutMs,
     });
-    if (s2) return s2;
+    if (s2.session) return { session: s2.session };
+    lastError = s2.error ?? lastError;
   }
-  return null;
+  return { session: null, error: lastError };
 }
 
 async function smb2TreeConnect(sess: OpenSmb2Session, unc: string): Promise<number | null> {
   const msgId = sess.nextMsgId++;
-  sess.socket.write(buildSmb2TreeConnectPacket(msgId, sess.sessionId, unc));
+  sess.socket.write(buildSmb2TreeConnectPacket(msgId, sess.sessionId, unc, sess.creditCharge));
   const resp = await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs);
   if (resp.length < 64 || (resp.readUInt32LE(8) >>> 0) !== 0) return null;
   return resp.readUInt32LE(36);
@@ -1283,7 +1334,7 @@ async function smb2Create(
 ): Promise<{ fileId: Buffer | null; status: number }> {
   const msgId = sess.nextMsgId++;
   const nameBuf = Buffer.from(relWinPath, 'utf16le');
-  const body = Buffer.alloc(56 + Math.max(1, nameBuf.length));
+  const body = Buffer.alloc(56 + Math.max(2, nameBuf.length));
   body.writeUInt16LE(57, 0); // StructureSize
   body.writeUInt8(0, 2); // SecurityFlags
   body.writeUInt8(0, 3); // RequestedOplockLevel
@@ -1294,12 +1345,18 @@ async function smb2Create(
   body.writeUInt32LE(0x00000007, 32); // ShareAccess: R|W|D
   body.writeUInt32LE(createDisposition >>> 0, 36);
   body.writeUInt32LE(createOptions >>> 0, 40);
-  body.writeUInt16LE(nameBuf.length > 0 ? 64 + 56 : 0, 44);
+  body.writeUInt16LE(64 + 56, 44); // NameOffset MUST ALWAYS be 120, even when NameLength == 0
   body.writeUInt16LE(nameBuf.length, 46);
   // CreateContextsOffset/Len = 0
   if (nameBuf.length > 0) nameBuf.copy(body, 56);
 
-  const hdr = buildSmb2Header({ command: 0x0005, messageId: msgId, sessionId: sess.sessionId, treeId });
+  const hdr = buildSmb2Header({
+    command: 0x0005,
+    messageId: msgId,
+    sessionId: sess.sessionId,
+    treeId,
+    creditCharge: sess.creditCharge,
+  });
   sess.socket.write(wrapNetBiosFrame(Buffer.concat([hdr, body])));
   const resp = await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs);
   if (resp.length < 64) return { fileId: null, status: 0xc0000001 };
@@ -1313,7 +1370,13 @@ async function smb2Close(sess: OpenSmb2Session, treeId: number, fileId: Buffer):
   const body = Buffer.alloc(24);
   body.writeUInt16LE(24, 0);
   fileId.copy(body, 8, 0, 16);
-  const hdr = buildSmb2Header({ command: 0x0006, messageId: msgId, sessionId: sess.sessionId, treeId });
+  const hdr = buildSmb2Header({
+    command: 0x0006,
+    messageId: msgId,
+    sessionId: sess.sessionId,
+    treeId,
+    creditCharge: sess.creditCharge,
+  });
   sess.socket.write(wrapNetBiosFrame(Buffer.concat([hdr, body])));
   await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs).catch(() => null);
 }
@@ -1325,7 +1388,13 @@ async function smb2WriteFile(sess: OpenSmb2Session, treeId: number, fileId: Buff
   bodyFixed.writeUInt16LE(64 + 48, 2); // DataOffset
   bodyFixed.writeUInt32LE(data.length, 4); // Length
   fileId.copy(bodyFixed, 16, 0, 16);
-  const hdr = buildSmb2Header({ command: 0x0009, messageId: msgId, sessionId: sess.sessionId, treeId });
+  const hdr = buildSmb2Header({
+    command: 0x0009,
+    messageId: msgId,
+    sessionId: sess.sessionId,
+    treeId,
+    creditCharge: sess.creditCharge,
+  });
   sess.socket.write(wrapNetBiosFrame(Buffer.concat([hdr, bodyFixed, data])));
   const resp = await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs);
   return resp.length >= 64 ? (resp.readUInt32LE(8) >>> 0) : 0xc0000001;
@@ -1339,6 +1408,7 @@ async function smb2QueryDirectory(
   const results: Array<{ name: string; isDir: boolean; sizeBytes: number }> = [];
   const pat = Buffer.from('*', 'utf16le');
   let restart = true;
+  const maxBuf = Math.min(sess.maxTransactSize || 32768, 32768);
 
   for (let loop = 0; loop < 16; loop += 1) {
     const msgId = sess.nextMsgId++;
@@ -1350,11 +1420,17 @@ async function smb2QueryDirectory(
     fileId.copy(body, 8, 0, 16);
     body.writeUInt16LE(64 + 32, 24);
     body.writeUInt16LE(pat.length, 26);
-    body.writeUInt32LE(65536, 28);
+    body.writeUInt32LE(maxBuf, 28);
     pat.copy(body, 32);
     restart = false;
 
-    const hdr = buildSmb2Header({ command: 0x000e, messageId: msgId, sessionId: sess.sessionId, treeId });
+    const hdr = buildSmb2Header({
+      command: 0x000e,
+      messageId: msgId,
+      sessionId: sess.sessionId,
+      treeId,
+      creditCharge: sess.creditCharge,
+    });
     sess.socket.write(wrapNetBiosFrame(Buffer.concat([hdr, body])));
     const resp = await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs);
     if (resp.length < 72) break;
@@ -1453,7 +1529,7 @@ export async function browseSmbDirectories(params: {
   if (!dnsRes.ok || !dnsRes.ip) {
     return { ok: false, writable: false, entries: [], warning: dnsRes.error || 'DNS fehlgeschlagen.' };
   }
-  const sess = await openBestSmb2SessionWithRetries({
+  const sessRes = await openBestSmb2SessionWithRetries({
     hostname: params.host,
     resolvedIp: dnsRes.ip,
     port: params.port || 445,
@@ -1462,14 +1538,15 @@ export async function browseSmbDirectories(params: {
     domainOrWorkgroup: params.domainOrWorkgroup,
     timeoutMs: 4200,
   });
-  if (!sess) {
+  if (!sessRes.session) {
     return {
       ok: false,
       writable: false,
       entries: [],
-      warning: 'SMB-Anmeldung abgelehnt (Benutzername/Passwort oder FRITZ!Box NAS-Zugriff prüfen).',
+      warning: sessRes.error || 'SMB-Anmeldung abgelehnt (Benutzername/Passwort oder FRITZ!Box NAS-Zugriff prüfen).',
     };
   }
+  const sess = sessRes.session;
   try {
     const cleanPath = (params.path || '/').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '') || '/';
     const resolved = await resolveSmbTreeAndRel(sess, params.host, dnsRes.ip, cleanPath, params.shareOrPath);
@@ -1488,7 +1565,7 @@ export async function browseSmbDirectories(params: {
     const raw = await smb2QueryDirectory(sess, resolved.treeId, openDir.fileId);
     await smb2Close(sess, resolved.treeId, openDir.fileId);
 
-    const writeProbe = await smb2Create(sess, resolved.treeId, resolved.relWinPath, 0x00000006, 0x10, 1, 0x01);
+    const writeProbe = await smb2Create(sess, resolved.treeId, resolved.relWinPath, 0x00100086, 0x10, 1, 0x21);
     const writable = Boolean(writeProbe.fileId && writeProbe.status === 0);
     if (writeProbe.fileId) await smb2Close(sess, resolved.treeId, writeProbe.fileId);
 
@@ -1531,7 +1608,7 @@ export async function provisionSmbBackend(params: {
   if (!dnsRes.ok || !dnsRes.ip) {
     return { ok: false, warning: dnsRes.error || 'DNS fehlgeschlagen.' };
   }
-  const sess = await openBestSmb2SessionWithRetries({
+  const sessRes = await openBestSmb2SessionWithRetries({
     hostname: params.host,
     resolvedIp: dnsRes.ip,
     port: params.port || 445,
@@ -1540,9 +1617,10 @@ export async function provisionSmbBackend(params: {
     domainOrWorkgroup: params.domainOrWorkgroup,
     timeoutMs: 4500,
   });
-  if (!sess) {
-    return { ok: false, warning: 'SMB-Anmeldung für Dateischreiben abgelehnt.' };
+  if (!sessRes.session) {
+    return { ok: false, warning: sessRes.error || 'SMB-Anmeldung für Dateischreiben abgelehnt.' };
   }
+  const sess = sessRes.session;
   try {
     const resolved = await resolveSmbTreeAndRel(sess, params.host, dnsRes.ip, params.targetPath, params.shareOrPath);
     if (!resolved) {
@@ -1553,9 +1631,17 @@ export async function provisionSmbBackend(params: {
       let acc = '';
       for (const seg of segs) {
         acc = acc ? `${acc}\\${seg}` : seg;
-        const r = await smb2Create(sess, resolved.treeId, acc, 0x00120116, 0x10, 3, 0x01);
+        const exist = await smb2Create(sess, resolved.treeId, acc, 0x00100081, 0x10, 1, 0x21);
+        if (exist.fileId) {
+          await smb2Close(sess, resolved.treeId, exist.fileId);
+          if (exist.status === 0) continue;
+        }
+        const r = await smb2Create(sess, resolved.treeId, acc, 0x00100001, 0x10, 3, 0x21);
         if (r.fileId) await smb2Close(sess, resolved.treeId, r.fileId);
-        if (r.status !== 0) return r.status;
+        if (r.status === 0) continue;
+        const fb = await smb2Create(sess, resolved.treeId, acc, 0x00120116, 0x10, 2, 0x01);
+        if (fb.fileId) await smb2Close(sess, resolved.treeId, fb.fileId);
+        if (fb.status !== 0 && fb.status !== 0xc0000035) return fb.status;
       }
       return 0;
     };

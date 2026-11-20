@@ -324,10 +324,10 @@ object NasProtocolProbeHelper {
         writeUInt32LE(out, 8, 3L)
         writeUInt16LE(out, 12, lmResp.size); writeUInt16LE(out, 14, lmResp.size); writeUInt32LE(out, 16, oLm.toLong())
         writeUInt16LE(out, 20, ntResp.size); writeUInt16LE(out, 22, ntResp.size); writeUInt32LE(out, 24, oNt.toLong())
-        writeUInt16LE(out, 28, domBytes.size); writeUInt16LE(out, 30, domBytes.size); writeUInt32LE(out, 32, oDom.toLong())
-        writeUInt16LE(out, 36, userBytes.size); writeUInt16LE(out, 38, userBytes.size); writeUInt32LE(out, 40, oUser.toLong())
+        writeUInt16LE(out, 28, domBytes.size); writeUInt16LE(out, 30, domBytes.size); writeUInt32LE(out, 32, if (domBytes.isNotEmpty()) oDom.toLong() else 0L)
+        writeUInt16LE(out, 36, userBytes.size); writeUInt16LE(out, 38, userBytes.size); writeUInt32LE(out, 40, if (userBytes.isNotEmpty()) oUser.toLong() else 0L)
         writeUInt16LE(out, 44, wsBytes.size); writeUInt16LE(out, 46, wsBytes.size); writeUInt32LE(out, 48, oWs.toLong())
-        writeUInt32LE(out, 56, total.toLong())
+        writeUInt32LE(out, 56, 0L)
         // Unicode | NTLM | AlwaysSign | ExtendedSessionSecurity | NegotiateVersion
         writeUInt32LE(out, 60, 0x02088201L)
         out[64] = 6; out[65] = 1
@@ -376,12 +376,13 @@ object NasProtocolProbeHelper {
         msgId: Long,
         sessionId: Long = 0L,
         treeId: Long = 0L,
-        creditsRequested: Int = 32
+        creditsRequested: Int = 32,
+        creditCharge: Int = 1
     ): ByteArray {
         val h = ByteArray(64)
         h[0] = 0xFE.toByte(); h[1] = 'S'.code.toByte(); h[2] = 'M'.code.toByte(); h[3] = 'B'.code.toByte()
         writeUInt16LE(h, 4, 64)
-        writeUInt16LE(h, 6, 1)
+        writeUInt16LE(h, 6, creditCharge)
         writeUInt16LE(h, 12, command)
         writeUInt16LE(h, 14, creditsRequested)
         writeUInt64LE(h, 24, msgId)
@@ -405,6 +406,7 @@ object NasProtocolProbeHelper {
         return when (status) {
             0xC000006DL, 0xC000006AL -> "SMB-Anmeldung abgelehnt ($hex): Benutzername oder Passwort falsch."
             0xC0000022L -> "SMB-Zugriff verweigert ($hex): Fehlendes NAS-Recht („Zugang zu NAS-Inhalten“ Lesen & Schreiben prüfen)."
+            0xC000000DL -> "SMB-Parameter vom Server abgelehnt ($hex) auf Freigabe „${shareName.ifBlank { "FRITZ.NAS" }}“."
             0xC00000CCL -> "SMB-Freigabe „$shareName“ nicht gefunden ($hex)."
             0xC0000034L -> "Pfad oder Ordner auf Freigabe „$shareName“ nicht gefunden ($hex)."
             0xC0000035L -> "Ordner existiert bereits ($hex)."
@@ -458,9 +460,12 @@ object NasProtocolProbeHelper {
         val input: BufferedInputStream,
         val sessionId: Long,
         val dialect: String,
+        val dialectCode: Int,
+        val maxTransactSize: Int,
         val effectiveUser: String,
         var nextMsgId: Long
     ) : java.io.Closeable {
+        val cmdCreditCharge: Int get() = if (dialectCode == 0x0202) 0 else 1
         override fun close() {
             try { socket.close() } catch (_: Exception) {}
         }
@@ -484,16 +489,17 @@ object NasProtocolProbeHelper {
             val output = sock.getOutputStream()
             val input = BufferedInputStream(sock.getInputStream())
 
-            val dialects = intArrayOf(0x0202, 0x0210, 0x0300, 0x0302, 0x0311)
+            // SMB 2.0.2 - 3.0.2 ohne SMB 3.1.1-Preauth-Contexts (0x0311 ohne Contexts erzeugt 0xC000000D)
+            val dialects = intArrayOf(0x0202, 0x0210, 0x0300, 0x0302)
             val body = ByteArray(36 + dialects.size * 2)
             writeUInt16LE(body, 0, 36)
             writeUInt16LE(body, 2, dialects.size)
             writeUInt16LE(body, 4, 1)
-            writeUInt32LE(body, 8, 1L)
+            writeUInt32LE(body, 8, 0L)
             ByteArray(16).apply { SecureRandom().nextBytes(this) }.copyInto(body, 12)
             dialects.forEachIndexed { idx, d -> writeUInt16LE(body, 36 + idx * 2, d) }
 
-            output.write(wrapNetBios(buildSmb2Header(0, 0L) + body))
+            output.write(wrapNetBios(buildSmb2Header(0, 0L, creditsRequested = 1, creditCharge = 0) + body))
             output.flush()
 
             val resp = readNetBiosFrame(input) ?: run {
@@ -513,7 +519,12 @@ object NasProtocolProbeHelper {
                 sock.close()
                 return Triple(null, negStatus, explainNtStatus(negStatus, ""))
             }
-            val dialect = formatDialect(readUInt16LE(resp, 68))
+            val dialectCode = readUInt16LE(resp, 68)
+            val dialect = formatDialect(dialectCode)
+            val maxTransact = if (resp.size >= 96) {
+                readUInt32LE(resp, 92).toInt().coerceIn(8192, 65536)
+            } else 32768
+            val charge = if (dialectCode == 0x0202) 0 else 1
 
             val spnego1 = derWrap(
                 0x60,
@@ -530,7 +541,7 @@ object NasProtocolProbeHelper {
             val ss1 = ByteArray(24)
             writeUInt16LE(ss1, 0, 25); ss1[3] = 1
             writeUInt16LE(ss1, 12, 88); writeUInt16LE(ss1, 14, spnego1.size)
-            output.write(wrapNetBios(buildSmb2Header(1, 1L) + ss1 + spnego1))
+            output.write(wrapNetBios(buildSmb2Header(1, 1L, creditCharge = charge) + ss1 + spnego1))
             output.flush()
 
             val resp1 = readNetBiosFrame(input) ?: run {
@@ -540,7 +551,7 @@ object NasProtocolProbeHelper {
             val status1 = readUInt32LE(resp1, 8)
             val sessionId = readUInt64LE(resp1, 40)
             if (status1 == 0L) {
-                return Triple(SmbSessionConn(sock, output, input, sessionId, dialect, username, 2L), 0L, null)
+                return Triple(SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, username, 2L), 0L, null)
             }
             if (status1 != 0xC0000016L) {
                 sock.close()
@@ -568,7 +579,7 @@ object NasProtocolProbeHelper {
             val ss3 = ByteArray(24)
             writeUInt16LE(ss3, 0, 25); ss3[3] = 1
             writeUInt16LE(ss3, 12, 88); writeUInt16LE(ss3, 14, spnego3.size)
-            output.write(wrapNetBios(buildSmb2Header(1, 2L, sessionId) + ss3 + spnego3))
+            output.write(wrapNetBios(buildSmb2Header(1, 2L, sessionId, creditCharge = charge) + ss3 + spnego3))
             output.flush()
 
             val resp2 = readNetBiosFrame(input) ?: run {
@@ -580,7 +591,7 @@ object NasProtocolProbeHelper {
                 sock.close()
                 return Triple(null, status2, explainNtStatus(status2, ""))
             }
-            Triple(SmbSessionConn(sock, output, input, sessionId, dialect, username.trim(), 3L), 0L, null)
+            Triple(SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, username.trim(), 3L), 0L, null)
         } catch (e: Exception) {
             try { sock?.close() } catch (_: Exception) {}
             Triple(null, 0xC0000001L, e.message ?: "SMB-Verbindungsfehler")
@@ -594,7 +605,7 @@ object NasProtocolProbeHelper {
         writeUInt16LE(tc, 4, 72)
         writeUInt16LE(tc, 6, uncBytes.size)
         val msgId = sess.nextMsgId++
-        sess.output.write(wrapNetBios(buildSmb2Header(3, msgId, sess.sessionId) + tc + uncBytes))
+        sess.output.write(wrapNetBios(buildSmb2Header(3, msgId, sess.sessionId, creditCharge = sess.cmdCreditCharge) + tc + uncBytes))
         sess.output.flush()
         val resp = readNetBiosFrame(sess.input) ?: return null to 0xC0000001L
         if (resp.size < 64) return null to 0xC0000001L
@@ -629,11 +640,11 @@ object NasProtocolProbeHelper {
         writeUInt32LE(body, 32, shareAccess)
         writeUInt32LE(body, 36, createDisposition)
         writeUInt32LE(body, 40, createOptions)
-        writeUInt16LE(body, 44, if (nameBytes.isNotEmpty()) 120 else 0) // NameOffset
+        writeUInt16LE(body, 44, 120) // NameOffset MUST ALWAYS be 120 (64 + 56), even when NameLength == 0
         writeUInt16LE(body, 46, nameBytes.size) // NameLength
 
         val msgId = sess.nextMsgId++
-        sess.output.write(wrapNetBios(buildSmb2Header(5, msgId, sess.sessionId, treeId) + body + bufBytes))
+        sess.output.write(wrapNetBios(buildSmb2Header(5, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body + bufBytes))
         sess.output.flush()
         val resp = readNetBiosFrame(sess.input) ?: return Triple(null, 0xC0000001L, 0L)
         if (resp.size < 64) return Triple(null, 0xC0000001L, 0L)
@@ -650,7 +661,7 @@ object NasProtocolProbeHelper {
             writeUInt16LE(body, 0, 24) // StructureSize
             fileId.copyInto(body, 8, 0, 16)
             val msgId = sess.nextMsgId++
-            sess.output.write(wrapNetBios(buildSmb2Header(6, msgId, sess.sessionId, treeId) + body))
+            sess.output.write(wrapNetBios(buildSmb2Header(6, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body))
             sess.output.flush()
             readNetBiosFrame(sess.input)
         } catch (_: Exception) {
@@ -666,7 +677,7 @@ object NasProtocolProbeHelper {
         writeUInt64LE(body, 8, 0L) // Offset
         fileId.copyInto(body, 16, 0, 16)
         val msgId = sess.nextMsgId++
-        sess.output.write(wrapNetBios(buildSmb2Header(9, msgId, sess.sessionId, treeId) + body + data))
+        sess.output.write(wrapNetBios(buildSmb2Header(9, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body + data))
         sess.output.flush()
         val resp = readNetBiosFrame(sess.input) ?: return 0xC0000001L
         if (resp.size < 64) return 0xC0000001L
@@ -681,6 +692,7 @@ object NasProtocolProbeHelper {
         val pattern = "*".toByteArray(Charsets.UTF_16LE)
         val entries = mutableListOf<Triple<String, Boolean, Long>>()
         var first = true
+        val maxBuf = minOf(sess.maxTransactSize, 32768).toLong()
         while (true) {
             // SMB2 QUERY_DIRECTORY fixed body = 32 bytes (StructureSize 33, FileNameOffset = 64 + 32 = 96)
             val body = ByteArray(32)
@@ -691,10 +703,10 @@ object NasProtocolProbeHelper {
             dirFileId.copyInto(body, 8, 0, 16)
             writeUInt16LE(body, 24, 96)
             writeUInt16LE(body, 26, pattern.size)
-            writeUInt32LE(body, 28, 65536L)
+            writeUInt32LE(body, 28, maxBuf)
 
             val msgId = sess.nextMsgId++
-            sess.output.write(wrapNetBios(buildSmb2Header(14, msgId, sess.sessionId, treeId) + body + pattern))
+            sess.output.write(wrapNetBios(buildSmb2Header(14, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body + pattern))
             sess.output.flush()
             val resp = readNetBiosFrame(sess.input) ?: return entries to 0xC0000001L
             if (resp.size < 64) return entries to 0xC0000001L
@@ -929,16 +941,16 @@ object NasProtocolProbeHelper {
             val (rawEntries, qStatus) = smb2QueryDirectory(s, treeId, dirFid)
             smb2Close(s, treeId, dirFid)
 
-            // Schreibrechte per FILE_WRITE_DATA / FILE_ADD_SUBDIRECTORY-Check testen
+            // Schreibrechte per FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE testen
             val (writeProbeFid, writeProbeSt, _) = smb2Create(
                 sess = s,
                 treeId = treeId,
                 relWinPath = relWinPath,
-                desiredAccess = 0x00000006L, // FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
+                desiredAccess = 0x00100086L,
                 fileAttributes = 0x00000010L,
                 shareAccess = 0x00000007L,
                 createDisposition = 1L,
-                createOptions = 0x00000001L
+                createOptions = 0x00000021L
             )
             val writableConfirmed = writeProbeFid != null && writeProbeSt == 0L
             if (writeProbeFid != null) smb2Close(s, treeId, writeProbeFid)
@@ -1108,18 +1120,44 @@ object NasProtocolProbeHelper {
                 var acc = ""
                 for (seg in segments) {
                     acc = if (acc.isEmpty()) seg else "$acc\\$seg"
+                    val (existingFid, existSt, _) = smb2Create(
+                        sess = s,
+                        treeId = treeId,
+                        relWinPath = acc,
+                        desiredAccess = 0x00100081L, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+                        fileAttributes = 0x00000010L,
+                        shareAccess = 0x00000007L,
+                        createDisposition = 1L, // FILE_OPEN
+                        createOptions = 0x00000021L // FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+                    )
+                    if (existingFid != null) {
+                        smb2Close(s, treeId, existingFid)
+                        if (existSt == 0L) continue
+                    }
                     val (fid, st, _) = smb2Create(
                         sess = s,
                         treeId = treeId,
                         relWinPath = acc,
-                        desiredAccess = 0x00120116L, // GENERIC/READ/WRITE_ATTRIBUTES + CREATE
+                        desiredAccess = 0x00100001L, // FILE_LIST_DIRECTORY | SYNCHRONIZE (standard smbclient mkdir)
                         fileAttributes = 0x00000010L,
                         shareAccess = 0x00000007L,
                         createDisposition = 3L, // FILE_OPEN_IF
-                        createOptions = 0x00000001L // FILE_DIRECTORY_FILE
+                        createOptions = 0x00000021L // FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
                     )
                     if (fid != null) smb2Close(s, treeId, fid)
-                    if (st != 0L) return st
+                    if (st == 0L) continue
+                    val (fidFallback, stFallback, _) = smb2Create(
+                        sess = s,
+                        treeId = treeId,
+                        relWinPath = acc,
+                        desiredAccess = 0x00120116L,
+                        fileAttributes = 0x00000010L,
+                        shareAccess = 0x00000007L,
+                        createDisposition = 2L, // FILE_CREATE
+                        createOptions = 0x00000001L
+                    )
+                    if (fidFallback != null) smb2Close(s, treeId, fidFallback)
+                    if (stFallback != 0L && stFallback != 0xC0000035L) return stFallback
                 }
                 return 0L
             }
@@ -1285,16 +1323,16 @@ object NasProtocolProbeHelper {
                 val output = socket.getOutputStream()
                 val input = BufferedInputStream(socket.getInputStream())
 
-                val dialects = intArrayOf(0x0202, 0x0210, 0x0300, 0x0302, 0x0311)
+                val dialects = intArrayOf(0x0202, 0x0210, 0x0300, 0x0302)
                 val body = ByteArray(36 + dialects.size * 2)
                 writeUInt16LE(body, 0, 36)
                 writeUInt16LE(body, 2, dialects.size)
                 writeUInt16LE(body, 4, 1)
-                writeUInt32LE(body, 8, 1L)
+                writeUInt32LE(body, 8, 0L)
                 ByteArray(16).apply { SecureRandom().nextBytes(this) }.copyInto(body, 12)
                 dialects.forEachIndexed { idx, d -> writeUInt16LE(body, 36 + idx * 2, d) }
 
-                output.write(wrapNetBios(buildSmb2Header(0, 0L) + body))
+                output.write(wrapNetBios(buildSmb2Header(0, 0L, creditsRequested = 1, creditCharge = 0) + body))
                 output.flush()
 
                 val resp = readNetBiosFrame(input) ?: return out
