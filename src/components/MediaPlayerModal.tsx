@@ -27,6 +27,8 @@ import {
   Gauge,
   Music,
   VolumeX,
+  RefreshCw,
+  Loader2,
 } from 'lucide-react';
 import {
   NasMediaItem,
@@ -36,7 +38,10 @@ import {
 } from '../types/marcente';
 import {
   CastStateSnapshot,
+  DiscoveredCastDevice,
+  connectChromecastDevice,
   disconnectChromecast,
+  discoverChromecastDevices,
   loadItemOnChromecast,
   readCastSnapshot,
   requestChromecastSession,
@@ -315,7 +320,25 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, []);
 
   const isCastConnected = castSnapshot.castState === 'CONNECTED';
+  const shouldMuteLocalForCast =
+    isCastConnected && castSnapshot.mode !== 'remote_playback';
   const lastSmartHomeSeqRef = useRef<number>(smartHomeState?.commandSeq ?? 0);
+
+  useEffect(() => {
+    if (
+      activeSheet === 'cast' &&
+      castSnapshot.mode === 'native_android' &&
+      !castSnapshot.scanningDevices &&
+      castSnapshot.devices.length === 0
+    ) {
+      void discoverChromecastDevices();
+    }
+  }, [
+    activeSheet,
+    castSnapshot.mode,
+    castSnapshot.scanningDevices,
+    castSnapshot.devices.length,
+  ]);
 
   // Auto-Hide Timer für die Enten Player-Steuerung anhand Profil-Einstellung
   const wakeControls = useCallback(() => {
@@ -406,9 +429,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     const mediaEl = isUploadedVideo ? videoElRef.current : isUploadedAudio ? audioElRef.current : null;
     if (!mediaEl) return;
     mediaEl.playbackRate = smartPlaybackRate;
-    mediaEl.muted = smartMuted;
+    mediaEl.muted = smartMuted || shouldMuteLocalForCast;
     mediaEl.volume = Math.max(0, Math.min(1, smartVolume / 100));
-  }, [smartPlaybackRate, smartMuted, smartVolume, isUploadedVideo, isUploadedAudio, item.mediaUrl]);
+  }, [
+    smartPlaybackRate,
+    smartMuted,
+    shouldMuteLocalForCast,
+    smartVolume,
+    isUploadedVideo,
+    isUploadedAudio,
+    item.mediaUrl,
+  ]);
 
   // Play/Pause mit echtem HTML5 Video/Audio synchronisieren
   useEffect(() => {
@@ -571,12 +602,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
         setRealMediaSec(nextSec);
         setCurrentMin(Math.floor(nextSec / 60));
+        if (isCastConnected) {
+          syncChromecastPlayback('seek', nextSec, true);
+        }
         void handleSaveProgress(Math.floor(nextSec / 60));
       } else {
         const nextSec = Math.max(0, Math.min(totalSimulatedSec, simulatedSec + deltaSeconds));
         setSimulatedSec(nextSec);
         const nextMin = Math.floor(nextSec / 60);
         setCurrentMin(nextMin);
+        if (isCastConnected) {
+          syncChromecastPlayback('seek', nextSec, true);
+        }
         void handleSaveProgress(nextMin);
       }
       wakeControls();
@@ -792,11 +829,51 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     handleTakeScreenshot,
   ]);
 
+  const getActiveMediaElement = (): HTMLMediaElement | null =>
+    isUploadedVideo ? videoElRef.current : isUploadedAudio ? audioElRef.current : null;
+
+  const getCurrentCastPositionMinutes = (): number =>
+    hasRealTimeMedia ? realMediaSec / 60 : simulatedSec / 60;
+
+  const handleDiscoverChromecast = async () => {
+    setCastBusy(true);
+    setCastMessage(null);
+    try {
+      const devices = await discoverChromecastDevices();
+      setCastSnapshot(readCastSnapshot());
+      if (devices.length === 0) {
+        setCastMessage(
+          'Kein Chromecast- oder Google-TV-Gerät im WLAN gefunden. Prüfe, ob TV/Stick eingeschaltet und im selben WLAN ist.'
+        );
+      }
+    } finally {
+      setCastBusy(false);
+    }
+  };
+
+  const handleSelectCastDevice = async (device: DiscoveredCastDevice) => {
+    setCastBusy(true);
+    setCastMessage(null);
+    try {
+      const result = await connectChromecastDevice(
+        device,
+        item,
+        getCurrentCastPositionMinutes()
+      );
+      setCastMessage(result.message);
+      setCastSnapshot(readCastSnapshot());
+    } finally {
+      setCastBusy(false);
+    }
+  };
+
   const handleConnectChromecast = async () => {
     setCastBusy(true);
     setCastMessage(null);
     try {
-      const result = await requestChromecastSession(item, currentMin);
+      const result = await requestChromecastSession(item, getCurrentCastPositionMinutes(), {
+        mediaElement: getActiveMediaElement(),
+      });
       setCastMessage(result.message);
       setCastSnapshot(readCastSnapshot());
     } finally {
@@ -807,7 +884,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const handleResendToChromecast = async () => {
     setCastBusy(true);
     try {
-      const loaded = await loadItemOnChromecast(item, currentMin);
+      const loaded = await loadItemOnChromecast(item, getCurrentCastPositionMinutes());
       setCastMessage(
         loaded
           ? `Titel erneut an ${castSnapshot.deviceName ?? 'Chromecast'} gesendet.`
@@ -953,7 +1030,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 setRealMediaDurationSec(Math.round(dur));
               }
               e.currentTarget.playbackRate = smartPlaybackRate;
-              e.currentTarget.muted = smartMuted;
+              e.currentTarget.muted = smartMuted || shouldMuteLocalForCast;
               e.currentTarget.volume = Math.max(0, Math.min(1, smartVolume / 100));
             }}
             onTimeUpdate={(e) => {
@@ -1116,7 +1193,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 setRealMediaDurationSec(Math.round(dur));
               }
               e.currentTarget.playbackRate = smartPlaybackRate;
-              e.currentTarget.muted = smartMuted;
+              e.currentTarget.muted = smartMuted || shouldMuteLocalForCast;
               e.currentTarget.volume = Math.max(0, Math.min(1, smartVolume / 100));
             }}
             onTimeUpdate={(e) => {
@@ -1291,11 +1368,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (activeSheet !== 'cast' && castSnapshot.castState === 'NOT_CONNECTED') {
-                    setActiveSheet('cast');
-                    void handleConnectChromecast();
-                  } else {
-                    setActiveSheet((prev) => (prev === 'cast' ? 'none' : 'cast'));
+                  const nextOpen = activeSheet !== 'cast';
+                  setActiveSheet(nextOpen ? 'cast' : 'none');
+                  if (nextOpen && !isCastConnected) {
+                    if (castSnapshot.mode === 'native_android') {
+                      void handleDiscoverChromecast();
+                    } else if (castSnapshot.castState === 'NOT_CONNECTED') {
+                      void handleConnectChromecast();
+                    }
                   }
                 }}
                 aria-expanded={activeSheet === 'cast'}
@@ -1433,8 +1513,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     if (mediaEl) mediaEl.currentTime = nextSec;
                     wakeControls();
                   }}
-                  onMouseUp={() => void handleSaveProgress(Math.floor(realMediaSec / 60))}
-                  onTouchEnd={() => void handleSaveProgress(Math.floor(realMediaSec / 60))}
+                  onMouseUp={() => {
+                    if (isCastConnected) syncChromecastPlayback('seek', realMediaSec, true);
+                    void handleSaveProgress(Math.floor(realMediaSec / 60));
+                  }}
+                  onTouchEnd={() => {
+                    if (isCastConnected) syncChromecastPlayback('seek', realMediaSec, true);
+                    void handleSaveProgress(Math.floor(realMediaSec / 60));
+                  }}
                   className={`w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
                   aria-label="Wiedergabeposition"
                 />
@@ -1472,8 +1558,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     setCurrentMin(Math.floor(nextSec / 60));
                     wakeControls();
                   }}
-                  onMouseUp={() => void handleSaveProgress(Math.floor(simulatedSec / 60))}
-                  onTouchEnd={() => void handleSaveProgress(Math.floor(simulatedSec / 60))}
+                  onMouseUp={() => {
+                    if (isCastConnected) syncChromecastPlayback('seek', simulatedSec, true);
+                    void handleSaveProgress(Math.floor(simulatedSec / 60));
+                  }}
+                  onTouchEnd={() => {
+                    if (isCastConnected) syncChromecastPlayback('seek', simulatedSec, true);
+                    void handleSaveProgress(Math.floor(simulatedSec / 60));
+                  }}
                   className={`w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
                   aria-label="Wiedergabeposition"
                 />
@@ -1724,34 +1816,123 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               {/* Chromecast Sheet */}
               {activeSheet === 'cast' && (
                 <div className="space-y-3">
-                  <p className="text-xs text-slate-300">
-                    {isCastConnected
-                      ? `Verbunden mit ${castSnapshot.deviceName ?? 'Chromecast-Empfänger'}`
-                      : castSnapshot.castState === 'NOT_CONNECTED'
-                        ? 'Google Cast bereit · Empfänger im WLAN auswählen'
-                        : castSnapshot.castState === 'NO_DEVICES_AVAILABLE'
-                          ? 'Aktuell kein Chromecast-Gerät im WLAN gefunden'
-                          : castSnapshot.isEmbeddedFrame
-                            ? 'Im Vorschau-Frame eingeschränkt · Chrome/Edge im eigenen Tab unterstützt Cast'
-                            : 'Google Cast SDK wird initialisiert oder nicht vom Browser unterstützt'}
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-slate-300">
+                      {isCastConnected
+                        ? `Verbunden mit ${castSnapshot.deviceName ?? 'Chromecast-Empfänger'}`
+                        : castSnapshot.mode === 'native_android'
+                          ? castSnapshot.scanningDevices
+                            ? 'Suche Chromecast- und Google-TV-Geräte im WLAN…'
+                            : castSnapshot.devices.length > 0
+                              ? `${castSnapshot.devices.length} Cast-Gerät${castSnapshot.devices.length === 1 ? '' : 'e'} im WLAN gefunden · Gerät antippen zum Abspielen`
+                              : 'WLAN-Suche bereit · Chromecast oder Google TV auswählen'
+                          : castSnapshot.mode === 'remote_playback'
+                            ? 'Browser-Cast (Remote Playback) bereit · Empfänger im WLAN auswählen'
+                            : castSnapshot.castState === 'NOT_CONNECTED'
+                              ? 'Google Cast bereit · Empfänger im WLAN auswählen'
+                              : castSnapshot.castState === 'NO_DEVICES_AVAILABLE'
+                                ? 'Aktuell kein Chromecast-Gerät im WLAN gefunden'
+                                : castSnapshot.isEmbeddedFrame
+                                  ? 'Im Vorschau-Frame eingeschränkt · Chrome/Edge im eigenen Tab unterstützt Cast'
+                                  : 'Google Cast SDK wird initialisiert oder über Remote Playback genutzt'}
+                    </p>
+
+                    {castSnapshot.mode === 'native_android' && (
+                      <button
+                        type="button"
+                        disabled={castBusy || castSnapshot.scanningDevices}
+                        onClick={() => void handleDiscoverChromecast()}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-50 border border-slate-700 text-xs font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            castSnapshot.scanningDevices ? 'animate-spin' : ''
+                          }`}
+                        />
+                        <span>
+                          {castSnapshot.scanningDevices ? 'Suche läuft…' : 'Geräte suchen'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {castSnapshot.mode === 'native_android' && (
+                    <div className="space-y-2">
+                      {castSnapshot.scanningDevices && castSnapshot.devices.length === 0 ? (
+                        <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 text-xs text-slate-300 flex items-center gap-2">
+                          <Loader2 className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
+                          <span>Scanne lokales WLAN nach Chromecast / Google TV (mDNS &amp; SSDP)…</span>
+                        </div>
+                      ) : castSnapshot.devices.length > 0 ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {castSnapshot.devices.map((dev) => {
+                            const isActiveDev =
+                              isCastConnected && castSnapshot.activeHost === dev.host;
+                            return (
+                              <button
+                                key={dev.id || dev.host}
+                                type="button"
+                                disabled={castBusy}
+                                onClick={() => void handleSelectCastDevice(dev)}
+                                className={`min-h-[52px] px-3.5 py-2.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors ${
+                                  isActiveDev
+                                    ? 'bg-amber-400/15 border-amber-400 text-white'
+                                    : 'bg-[#121722] hover:bg-slate-800/90 border-slate-700/80 text-slate-100'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <Tv
+                                    className={`w-4 h-4 shrink-0 ${
+                                      isActiveDev ? 'text-amber-400' : 'text-slate-400'
+                                    }`}
+                                  />
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-semibold truncate">{dev.name}</p>
+                                    <p className="text-[11px] text-slate-400 font-mono truncate">
+                                      {dev.model ? `${dev.model} · ` : ''}
+                                      {dev.host}:{dev.port}
+                                    </p>
+                                  </div>
+                                </div>
+                                <span
+                                  className={`text-[11px] font-semibold px-2 py-0.5 rounded-md shrink-0 ${
+                                    isActiveDev
+                                      ? 'bg-amber-400 text-slate-950'
+                                      : 'bg-slate-800 text-amber-300'
+                                  }`}
+                                >
+                                  {castBusy && castSnapshot.activeHost === dev.host
+                                    ? 'Verbindet…'
+                                    : isActiveDev
+                                      ? 'Aktiv'
+                                      : 'Abspielen'}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={castBusy}
-                      onClick={() => void handleConnectChromecast()}
-                      className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                    >
-                      <Cast className="w-4 h-4" />
-                      <span>
-                        {castBusy
-                          ? 'Suche Gerät...'
-                          : isCastConnected
-                            ? 'Gerät wechseln'
-                            : 'Mit Chromecast verbinden'}
-                      </span>
-                    </button>
+                    {castSnapshot.mode !== 'native_android' && (
+                      <button
+                        type="button"
+                        disabled={castBusy}
+                        onClick={() => void handleConnectChromecast()}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <Cast className="w-4 h-4" />
+                        <span>
+                          {castBusy
+                            ? 'Suche Gerät...'
+                            : isCastConnected
+                              ? 'Gerät wechseln'
+                              : 'Mit Chromecast verbinden'}
+                        </span>
+                      </button>
+                    )}
 
                     {isCastConnected && (
                       <>
@@ -1773,17 +1954,19 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                       </>
                     )}
 
-                    {castSnapshot.isEmbeddedFrame && !isCastConnected && (
-                      <a
-                        href={window.location.href}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                      >
-                        <ExternalLink className="w-4 h-4" />
-                        <span>Tab für Cast öffnen</span>
-                      </a>
-                    )}
+                    {castSnapshot.isEmbeddedFrame &&
+                      castSnapshot.mode !== 'native_android' &&
+                      !isCastConnected && (
+                        <a
+                          href={window.location.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <ExternalLink className="w-4 h-4" />
+                          <span>Tab für Cast öffnen</span>
+                        </a>
+                      )}
                   </div>
 
                   {castMessage && (

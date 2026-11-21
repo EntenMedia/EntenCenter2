@@ -49,7 +49,11 @@ import {
   Folder,
   ArrowUp,
 } from 'lucide-react';
-import { DEFAULT_ASSISTANT_AVATAR_URL, MARCENTE_ASSETS } from '../data/coverAssets';
+import {
+  DEFAULT_ASSISTANT_AVATAR_URL,
+  MARCENTE_ASSETS,
+  resolveAssistantAvatarSrc,
+} from '../data/coverAssets';
 import {
   ADMIN_NOTIFICATION_TYPE_OPTIONS,
   ALL_NAS_PROTOCOLS,
@@ -561,13 +565,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
     avatarUrl: string;
     defaultAvatarUrl: string;
     isCustom: boolean;
-  }>(() => ({
-    avatarUrl: assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL,
-    defaultAvatarUrl: DEFAULT_ASSISTANT_AVATAR_URL,
-    isCustom: Boolean(
-      assistantAvatarUrl && assistantAvatarUrl !== DEFAULT_ASSISTANT_AVATAR_URL
-    ),
-  }));
+  }>(() => {
+    const resolved = resolveAssistantAvatarSrc(assistantAvatarUrl);
+    return {
+      avatarUrl: resolved,
+      defaultAvatarUrl: DEFAULT_ASSISTANT_AVATAR_URL,
+      isCustom: resolved !== DEFAULT_ASSISTANT_AVATAR_URL,
+    };
+  });
   const [loadingAssistantAvatar, setLoadingAssistantAvatar] = useState(true);
   const [savingAssistantAvatar, setSavingAssistantAvatar] = useState(false);
   const [assistantAvatarDragActive, setAssistantAvatarDragActive] = useState(false);
@@ -577,10 +582,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   useEffect(() => {
     if (!assistantAvatarUrl) return;
+    const resolved = resolveAssistantAvatarSrc(assistantAvatarUrl);
     setAssistantAvatarState((prev) => ({
       ...prev,
-      avatarUrl: assistantAvatarUrl,
-      isCustom: assistantAvatarUrl !== prev.defaultAvatarUrl,
+      avatarUrl: resolved,
+      isCustom: resolved !== prev.defaultAvatarUrl,
     }));
   }, [assistantAvatarUrl]);
 
@@ -1170,11 +1176,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
           }).catch(() => null);
           if (res?.ok && res.content) {
             const parsed = JSON.parse(res.content) as { avatarUrl?: string | null };
-            const activeUrl = parsed.avatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
+            const activeUrl = resolveAssistantAvatarSrc(parsed.avatarUrl);
             setAssistantAvatarState({
               avatarUrl: activeUrl,
               defaultAvatarUrl: DEFAULT_ASSISTANT_AVATAR_URL,
-              isCustom: Boolean(parsed.avatarUrl && activeUrl !== DEFAULT_ASSISTANT_AVATAR_URL),
+              isCustom: activeUrl !== DEFAULT_ASSISTANT_AVATAR_URL,
             });
           }
         }
@@ -1197,8 +1203,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
           defaultAvatarUrl?: string;
           isCustom?: boolean;
         };
-        const defaultUrl = data.defaultAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
-        const activeUrl = data.avatarUrl || defaultUrl;
+        const defaultUrl = resolveAssistantAvatarSrc(data.defaultAvatarUrl);
+        const activeUrl = resolveAssistantAvatarSrc(data.avatarUrl);
         setAssistantAvatarState({
           avatarUrl: activeUrl,
           defaultAvatarUrl: defaultUrl,
@@ -1411,8 +1417,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
         );
         return;
       }
-      const nextUrl = data.avatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
-      const defaultUrl = data.defaultAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
+      const nextUrl = resolveAssistantAvatarSrc(data.avatarUrl);
+      const defaultUrl = resolveAssistantAvatarSrc(data.defaultAvatarUrl);
       setAssistantAvatarState({
         avatarUrl: nextUrl,
         defaultAvatarUrl: defaultUrl,
@@ -1456,8 +1462,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
         );
         return;
       }
-      const defaultUrl = data.defaultAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
-      const nextUrl = data.avatarUrl || defaultUrl;
+      const defaultUrl = resolveAssistantAvatarSrc(data.defaultAvatarUrl);
+      const nextUrl = resolveAssistantAvatarSrc(data.avatarUrl);
       setAssistantAvatarState({
         avatarUrl: nextUrl,
         defaultAvatarUrl: defaultUrl,
@@ -3649,13 +3655,19 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     </div>
                   ) : (
                     <img
-                      src={assistantAvatarState.avatarUrl}
+                      src={resolveAssistantAvatarSrc(assistantAvatarState.avatarUrl)}
                       alt="Aktiver Enten-Assistent Avatar"
-                      loading="lazy"
                       decoding="async"
                       className="w-full h-full object-cover"
                       onError={(e) => {
-                        e.currentTarget.src = DEFAULT_ASSISTANT_AVATAR_URL;
+                        const target = e.currentTarget;
+                        if (target.dataset.fallbackStep !== 'default') {
+                          target.dataset.fallbackStep = 'default';
+                          target.src = DEFAULT_ASSISTANT_AVATAR_URL;
+                        } else if (target.dataset.fallbackStep !== 'mascot') {
+                          target.dataset.fallbackStep = 'mascot';
+                          target.src = MARCENTE_ASSETS.duckMascot;
+                        }
                       }}
                     />
                   )}
@@ -3674,10 +3686,16 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 <div className="w-full pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2 text-left">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <img
-                      src={assistantAvatarState.defaultAvatarUrl}
+                      src={resolveAssistantAvatarSrc(assistantAvatarState.defaultAvatarUrl)}
                       alt="Standard-Avatar Vorschau"
-                      loading="lazy"
                       decoding="async"
+                      onError={(e) => {
+                        const target = e.currentTarget;
+                        if (target.dataset.fallbackStep !== 'mascot') {
+                          target.dataset.fallbackStep = 'mascot';
+                          target.src = MARCENTE_ASSETS.duckMascot;
+                        }
+                      }}
                       className="w-9 h-9 rounded-full object-cover border border-slate-700 shrink-0"
                     />
                     <div className="min-w-0">

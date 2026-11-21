@@ -47,7 +47,11 @@ import {
   Globe,
   Images,
 } from 'lucide-react';
-import { DEFAULT_ASSISTANT_AVATAR_URL, MARCENTE_ASSETS } from '../data/coverAssets';
+import {
+  DEFAULT_ASSISTANT_AVATAR_URL,
+  MARCENTE_ASSETS,
+  resolveAssistantAvatarSrc,
+} from '../data/coverAssets';
 import {
   AskDuckCollectionType,
   AskDuckMode,
@@ -1550,15 +1554,17 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
             <img
-              src={assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL}
+              src={resolveAssistantAvatarSrc(assistantAvatarUrl)}
               alt="Frag die Ente"
-              referrerPolicy="no-referrer"
-              loading="lazy"
               decoding="async"
               onError={(e) => {
                 const target = e.currentTarget;
-                if (target.src !== window.location.origin + DEFAULT_ASSISTANT_AVATAR_URL) {
+                if (target.dataset.fallbackStep !== 'default') {
+                  target.dataset.fallbackStep = 'default';
                   target.src = DEFAULT_ASSISTANT_AVATAR_URL;
+                } else if (target.dataset.fallbackStep !== 'mascot') {
+                  target.dataset.fallbackStep = 'mascot';
+                  target.src = MARCENTE_ASSETS.duckMascot;
                 }
               }}
               className="w-12 h-12 rounded-xl object-cover border border-amber-400/40 shrink-0"
@@ -2110,15 +2116,17 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
             <img
-              src={assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL}
+              src={resolveAssistantAvatarSrc(assistantAvatarUrl)}
               alt="EntenCenter Enten-Assistent"
-              referrerPolicy="no-referrer"
-              loading="lazy"
               decoding="async"
               onError={(e) => {
                 const target = e.currentTarget;
-                if (target.src !== window.location.origin + DEFAULT_ASSISTANT_AVATAR_URL) {
+                if (target.dataset.fallbackStep !== 'default') {
+                  target.dataset.fallbackStep = 'default';
                   target.src = DEFAULT_ASSISTANT_AVATAR_URL;
+                } else if (target.dataset.fallbackStep !== 'mascot') {
+                  target.dataset.fallbackStep = 'mascot';
+                  target.src = MARCENTE_ASSETS.duckMascot;
                 }
               }}
               className="w-12 h-12 rounded-xl object-cover border border-amber-400/40 shrink-0"

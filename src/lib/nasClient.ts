@@ -211,6 +211,13 @@ interface AndroidBridgeWindow extends Window {
     getLocalNasStreamUrl?: (requestJson: string) => string;
     getNasStorageStats?: (requestJson: string) => string;
     openExternalMediaPlayer?: (url: string, mimeType: string, title?: string) => boolean;
+    startChromecastDiscovery?: () => boolean;
+    getChromecastDiscoveryResult?: () => string;
+    connectAndCastMedia?: (requestJson: string) => string;
+    startConnectAndCastMedia?: (requestJson: string) => boolean;
+    getChromecastConnectResult?: () => string;
+    controlChromecastMedia?: (requestJson: string) => string;
+    getChromecastSessionState?: () => string;
   };
 }
 

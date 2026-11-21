@@ -9,7 +9,11 @@ import {
   Mic,
   MicOff,
 } from 'lucide-react';
-import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
+import {
+  DEFAULT_ASSISTANT_AVATAR_URL,
+  MARCENTE_ASSETS,
+  resolveAssistantAvatarSrc,
+} from '../data/coverAssets';
 import { ChatMessage, GeminiModelId } from '../types/marcente';
 
 interface GeminiAssistantViewProps {
@@ -371,13 +375,16 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
           <div className="px-5 py-3.5 bg-[#0F141E] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <img
-                src={assistantAvatarUrl || DEFAULT_ASSISTANT_AVATAR_URL}
+                src={resolveAssistantAvatarSrc(assistantAvatarUrl)}
                 alt="EntenCenter Enten-Assistent"
-                referrerPolicy="no-referrer"
                 onError={(e) => {
                   const target = e.currentTarget;
-                  if (target.src !== window.location.origin + DEFAULT_ASSISTANT_AVATAR_URL) {
+                  if (target.dataset.fallbackStep !== 'default') {
+                    target.dataset.fallbackStep = 'default';
                     target.src = DEFAULT_ASSISTANT_AVATAR_URL;
+                  } else if (target.dataset.fallbackStep !== 'mascot') {
+                    target.dataset.fallbackStep = 'mascot';
+                    target.src = MARCENTE_ASSETS.duckMascot;
                   }
                 }}
                 className="w-9 h-9 rounded-lg object-cover border border-slate-700"

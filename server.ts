@@ -8481,7 +8481,7 @@ interface EncryptedCloudVaultEnvelope {
 }
 
 // NAS Sync Settings & Scan Manager (settings.json)
-const DEFAULT_ASSISTANT_AVATAR_URL = '/assets/aistudio/1794819246328_b3d504db.jpg';
+const DEFAULT_ASSISTANT_AVATAR_URL = '/assets/assistant_duck_avatar.jpg';
 
 interface StoredAppUpdateConfig {
   repository: string;

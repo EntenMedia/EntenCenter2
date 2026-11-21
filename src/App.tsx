@@ -54,6 +54,7 @@ import {
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
   MARCENTE_ASSETS,
+  resolveAssistantAvatarSrc,
 } from './data/coverAssets';
 import {
   AlternativePortScanResult,
@@ -1454,7 +1455,7 @@ export default function App() {
           setSyncMode(syncData.syncMode);
           setLastScanTs(syncData.lastScanTimestamp);
           if (syncData.assistantAvatarUrl) {
-            setAssistantAvatarUrl(syncData.assistantAvatarUrl);
+            setAssistantAvatarUrl(resolveAssistantAvatarSrc(syncData.assistantAvatarUrl));
           }
 
           // Automatisches Scannen beim Start ausführen, falls aktiviert
@@ -1688,7 +1689,7 @@ export default function App() {
       if (data.mountPath) setNasMountPath(data.mountPath);
       if (typeof data.catalogCount === 'number') setNasCatalogCount(data.catalogCount);
       if (data.lastScanTimestamp) setLastScanTs(data.lastScanTimestamp);
-      if (data.assistantAvatarUrl) setAssistantAvatarUrl(data.assistantAvatarUrl);
+      if (data.assistantAvatarUrl) setAssistantAvatarUrl(resolveAssistantAvatarSrc(data.assistantAvatarUrl));
       if (data.smartHomeState) setSmartHomeState(data.smartHomeState);
       setNasLastHeartbeat(data.serverTime ?? new Date().toISOString());
       return true;
@@ -1969,7 +1970,7 @@ export default function App() {
           if (msg.mountPath) setNasMountPath(msg.mountPath);
           if (typeof msg.catalogCount === 'number') setNasCatalogCount(msg.catalogCount);
           if (msg.lastScanTimestamp) setLastScanTs(msg.lastScanTimestamp);
-          if (msg.assistantAvatarUrl) setAssistantAvatarUrl(msg.assistantAvatarUrl);
+          if (msg.assistantAvatarUrl) setAssistantAvatarUrl(resolveAssistantAvatarSrc(msg.assistantAvatarUrl));
           setNasLastHeartbeat(msg.serverTime ?? new Date().toISOString());
 
           if (

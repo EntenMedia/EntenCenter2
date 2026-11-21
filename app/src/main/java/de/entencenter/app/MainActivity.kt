@@ -102,6 +102,8 @@ class MainActivity : AppCompatActivity() {
     private var lastDeepDiagResultJson: String = "{\"running\":false,\"result\":null}"
     private val deepDiagExecutor = Executors.newSingleThreadExecutor()
 
+    private val chromecastHelper by lazy { ChromecastBridgeHelper(applicationContext) }
+
     private val localProxyToken: String = run {
         val bytes = ByteArray(16)
         SecureRandom().nextBytes(bytes)
@@ -549,6 +551,104 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                     false
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun startChromecastDiscovery(): Boolean {
+            return chromecastHelper.startDiscovery()
+        }
+
+        @JavascriptInterface
+        fun getChromecastDiscoveryResult(): String {
+            return chromecastHelper.getDiscoveryResultJson()
+        }
+
+        @JavascriptInterface
+        fun connectAndCastMedia(requestJson: String?): String {
+            return handleConnectAndCastMedia(requestJson ?: "{}", async = false)
+        }
+
+        @JavascriptInterface
+        fun startConnectAndCastMedia(requestJson: String?): Boolean {
+            return handleConnectAndCastMedia(requestJson ?: "{}", async = true) == "true"
+        }
+
+        @JavascriptInterface
+        fun getChromecastConnectResult(): String {
+            return chromecastHelper.getCastConnectResultJson()
+        }
+
+        @JavascriptInterface
+        fun controlChromecastMedia(requestJson: String?): String {
+            return chromecastHelper.controlMedia(requestJson ?: "{}")
+        }
+
+        @JavascriptInterface
+        fun getChromecastSessionState(): String {
+            return chromecastHelper.getSessionStateJson()
+        }
+    }
+
+    private fun pickLanIpForTarget(targetHost: String): String? {
+        val ifaces = getLocalLanIpv4Interfaces()
+        if (ifaces.isEmpty()) return null
+        val targetParts = targetHost.trim().split('.')
+        if (targetParts.size == 4) {
+            val prefix3 = "${targetParts[0]}.${targetParts[1]}.${targetParts[2]}."
+            ifaces.firstOrNull { it.first.startsWith(prefix3) }?.let { return it.first }
+            val prefix2 = "${targetParts[0]}.${targetParts[1]}."
+            ifaces.firstOrNull { it.first.startsWith(prefix2) }?.let { return it.first }
+        }
+        return ifaces.firstOrNull()?.first
+    }
+
+    private fun rewriteLoopbackUrlForLan(rawUrl: String, castTargetHost: String): String {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("http://", true) && !trimmed.startsWith("https://", true)) {
+            return trimmed
+        }
+        return try {
+            val parsed = URL(trimmed)
+            val urlHost = parsed.host?.lowercase(Locale.US) ?: ""
+            if (urlHost == "127.0.0.1" || urlHost == "localhost") {
+                val lanIp = pickLanIpForTarget(castTargetHost) ?: return trimmed
+                val portPart = if (parsed.port > 0) ":${parsed.port}" else ""
+                val filePart = parsed.file.ifEmpty { "/" }
+                "${parsed.protocol}://$lanIp$portPart$filePart"
+            } else {
+                trimmed
+            }
+        } catch (_: Exception) {
+            trimmed
+        }
+    }
+
+    private fun handleConnectAndCastMedia(requestJson: String, async: Boolean = false): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val targetHost = req.optString("host", "").trim()
+            val rawContentUrl = req.optString("contentUrl", "").trim()
+            if (rawContentUrl.isNotEmpty()) {
+                req.put("contentUrl", rewriteLoopbackUrlForLan(rawContentUrl, targetHost))
+            }
+            val rawPosterUrl = req.optString("posterUrl", "").trim()
+            if (rawPosterUrl.isNotEmpty()) {
+                req.put("posterUrl", rewriteLoopbackUrlForLan(rawPosterUrl, targetHost))
+            }
+            if (async) {
+                if (chromecastHelper.startConnectAndCastMedia(req.toString())) "true" else "false"
+            } else {
+                chromecastHelper.connectAndCastMedia(req.toString())
+            }
+        } catch (e: Exception) {
+            if (async) {
+                "false"
+            } else {
+                JSONObject()
+                    .put("ok", false)
+                    .put("message", e.message ?: "Chromecast-Start fehlgeschlagen.")
+                    .toString()
             }
         }
     }
@@ -1025,7 +1125,7 @@ class MainActivity : AppCompatActivity() {
                 return localProxyPort
             }
             try {
-                val ss = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+                val ss = ServerSocket(0, 32, InetAddress.getByName("0.0.0.0"))
                 localProxySocket = ss
                 localProxyPort = ss.localPort
                 localProxyRunning.set(true)
@@ -1257,6 +1357,7 @@ class MainActivity : AppCompatActivity() {
                         .append("Content-Type: $mimeType\r\n")
                         .append("Accept-Ranges: bytes\r\n")
                         .append("Access-Control-Allow-Origin: *\r\n")
+                        .append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n")
                         .append("Connection: close\r\n")
                     if (!lenHdr.isNullOrBlank()) hdrSb.append("Content-Length: $lenHdr\r\n")
                     if (!crHdr.isNullOrBlank()) hdrSb.append("Content-Range: $crHdr\r\n")
@@ -1321,6 +1422,7 @@ class MainActivity : AppCompatActivity() {
                     hdrSb.append("Accept-Ranges: bytes\r\n")
                     hdrSb.append("Content-Length: $contentLen\r\n")
                     hdrSb.append("Access-Control-Allow-Origin: *\r\n")
+                    hdrSb.append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n")
                     hdrSb.append("Cache-Control: private, max-age=60\r\n")
                     if (isDownload) {
                         hdrSb.append("Content-Disposition: attachment; filename=\"${URLEncoder.encode(fileName, "UTF-8")}\"\r\n")
@@ -1366,6 +1468,7 @@ class MainActivity : AppCompatActivity() {
                                 .append("Content-Type: $mimeType\r\n")
                                 .append("Accept-Ranges: bytes\r\n")
                                 .append("Access-Control-Allow-Origin: *\r\n")
+                                .append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n")
                                 .append("Connection: close\r\n")
                             if (!lenHdr.isNullOrBlank()) hdrSb.append("Content-Length: $lenHdr\r\n")
                             if (!crHdr.isNullOrBlank()) hdrSb.append("Content-Range: $crHdr\r\n")
@@ -3901,6 +4004,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        chromecastHelper.destroy()
         stopLocalMediaProxy()
         scanExecutor.shutdownNow()
         deepDiagExecutor.shutdownNow()
