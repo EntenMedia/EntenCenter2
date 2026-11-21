@@ -78,11 +78,17 @@ class MainViewModel(
     private val _enrichingCatalog = MutableStateFlow(false)
     val enrichingCatalog: StateFlow<Boolean> = _enrichingCatalog.asStateFlow()
 
+    private val _scanningNas = MutableStateFlow(false)
+    val scanningNas: StateFlow<Boolean> = _scanningNas.asStateFlow()
+
     private val _collections = MutableStateFlow<List<NasSavedCollection>>(emptyList())
     val collections: StateFlow<List<NasSavedCollection>> = _collections.asStateFlow()
 
     private val _calendarReleases = MutableStateFlow<List<CalendarRelease>>(emptyList())
     val calendarReleases: StateFlow<List<CalendarRelease>> = _calendarReleases.asStateFlow()
+
+    private val _calendarRefreshing = MutableStateFlow(false)
+    val calendarRefreshing: StateFlow<Boolean> = _calendarRefreshing.asStateFlow()
 
     private val _filmStarts = MutableStateFlow(FilmStartsResponse())
     val filmStarts: StateFlow<FilmStartsResponse> = _filmStarts.asStateFlow()
@@ -625,11 +631,18 @@ class MainViewModel(
     // ==================== CALENDAR, FILMSTARTS & NOTIFICATIONS ====================
 
     fun refreshCalendarOnline() {
+        if (_calendarRefreshing.value) return
         viewModelScope.launch {
-            val (rel, alerts) = repo.refreshSeriesCalendarOnline(_catalog.value, _preferences.value.calendarNotificationMode)
-            _calendarReleases.value = rel
-            _notifications.value = alerts
-            showMessage("Serienkalender aktualisiert (${rel.size} Einträge).")
+            _calendarRefreshing.value = true
+            try {
+                val (rel, alerts) = repo.refreshSeriesCalendarOnline(_catalog.value, _preferences.value.calendarNotificationMode)
+                _calendarReleases.value = rel
+                _notifications.value = alerts
+                val providerCount = rel.map { it.provider }.distinct().size
+                showMessage("Serienkalender aktualisiert (${rel.size} Einträge von $providerCount Anbietern).")
+            } finally {
+                _calendarRefreshing.value = false
+            }
         }
     }
 
@@ -830,12 +843,22 @@ class MainViewModel(
     }
 
     fun scanNasFoldersIntoCatalog(selectedFolders: List<String>? = null) {
+        if (_scanningNas.value) return
         viewModelScope.launch {
-            val (nextCat, addedCount) = repo.scanNasMediaAndMergeCatalog(selectedFolders)
-            _catalog.value = nextCat
-            _storageStats.value = repo.computeStorageStats(nextCat)
-            _notifications.value = repo.loadNotifications()
-            showMessage(if (addedCount > 0) "$addedCount neue NAS-Dateien importiert." else "Keine neuen Mediendateien gefunden.")
+            _scanningNas.value = true
+            try {
+                val (nextCat, addedCount, errMsg) = repo.scanNasMediaAndMergeCatalog(selectedFolders)
+                _catalog.value = nextCat
+                _storageStats.value = repo.computeStorageStats(nextCat)
+                _notifications.value = repo.loadNotifications()
+                when {
+                    !errMsg.isNullOrBlank() -> showMessage(errMsg)
+                    addedCount > 0 -> showMessage("$addedCount neue NAS-Dateien importiert.")
+                    else -> showMessage("NAS gescannt — keine neuen Mediendateien gefunden.")
+                }
+            } finally {
+                _scanningNas.value = false
+            }
         }
     }
 

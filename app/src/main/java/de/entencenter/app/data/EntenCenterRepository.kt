@@ -609,41 +609,55 @@ class EntenCenterRepository(
     private fun writeUserFavPrefs(prefs: UserFavoritesPrefs) =
         writeVaultJson("favorites.json", prefs)
 
+    private fun loadSeedCalendarReleases(): List<CalendarRelease> {
+        val seedText = runCatching {
+            context.assets.open("seed/calendar.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.getOrNull()
+        val wrapper = if (!seedText.isNullOrBlank()) {
+            runCatching { json.decodeFromString<CalendarSeedWrapper>(seedText) }.getOrNull()
+        } else null
+        return wrapper?.releases?.map { s ->
+            CalendarRelease(
+                id = s.id,
+                tmdbId = s.tmdbId,
+                seriesTitle = s.title,
+                seasonNumber = s.season,
+                episodeNumber = s.episode,
+                episodeTitle = s.episodeTitle,
+                releaseDate = s.releaseDate,
+                provider = s.provider,
+                genre = s.genre,
+                isSeasonPremiere = s.isSeasonPremiere,
+                coverKey = s.coverKey ?: "posterDarkMatter",
+                coverUrl = s.coverUrl,
+                synopsis = s.synopsis,
+                cast = s.cast,
+                fsk = s.fsk,
+                seriesStatus = s.seriesStatus,
+                seriesStatusDetail = s.seriesStatusDetail
+            )
+        }.orEmpty()
+    }
+
     suspend fun loadSeriesCalendar(
         library: List<NasMediaItem>,
         mode: CalendarNotificationMode
     ): Pair<List<CalendarRelease>, List<NasNotification>> = withContext(Dispatchers.IO) {
         val cached = readVaultJson<List<CalendarRelease>>("calendar.json", emptyList())
+        val v2Marker = File(context.filesDir, "calendar_seed_v2.done")
         val base = if (cached.isNotEmpty()) {
-            cached
+            if (!v2Marker.exists()) {
+                val seedItems = loadSeedCalendarReleases()
+                val existingIds = cached.map { it.id }.toHashSet()
+                val missing = seedItems.filter { !existingIds.contains(it.id) }
+                runCatching { v2Marker.writeText("1") }
+                cached + missing
+            } else {
+                cached
+            }
         } else {
-            val seedText = runCatching {
-                context.assets.open("seed/calendar.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
-            }.getOrNull()
-            val wrapper = if (!seedText.isNullOrBlank()) {
-                runCatching { json.decodeFromString<CalendarSeedWrapper>(seedText) }.getOrNull()
-            } else null
-            wrapper?.releases?.map { s ->
-                CalendarRelease(
-                    id = s.id,
-                    tmdbId = s.tmdbId,
-                    seriesTitle = s.title,
-                    seasonNumber = s.season,
-                    episodeNumber = s.episode,
-                    episodeTitle = s.episodeTitle,
-                    releaseDate = s.releaseDate,
-                    provider = s.provider,
-                    genre = s.genre,
-                    isSeasonPremiere = s.isSeasonPremiere,
-                    coverKey = s.coverKey ?: "posterDarkMatter",
-                    coverUrl = s.coverUrl,
-                    synopsis = s.synopsis,
-                    cast = s.cast,
-                    fsk = s.fsk,
-                    seriesStatus = s.seriesStatus,
-                    seriesStatusDetail = s.seriesStatusDetail
-                )
-            }.orEmpty()
+            runCatching { v2Marker.writeText("1") }
+            loadSeedCalendarReleases()
         }
         val favs = readUserFavPrefs()
         val (applied, alerts) = internetMedia.applySeriesPrefsAndAlerts(
@@ -1055,8 +1069,14 @@ class EntenCenterRepository(
         )
     }
 
-    suspend fun scanNasMediaAndMergeCatalog(selectedFolders: List<String>? = null): Pair<List<NasMediaItem>, Int> = withContext(Dispatchers.IO) {
+    suspend fun scanNasMediaAndMergeCatalog(selectedFolders: List<String>? = null): Triple<List<NasMediaItem>, Int, String?> = withContext(Dispatchers.IO) {
         val conn = getNasConnection()
+        val savedScanCfg = getScanFolderSettings()
+        val effectiveFolders = when {
+            !selectedFolders.isNullOrEmpty() -> selectedFolders
+            savedScanCfg.scanMode == "selected" && savedScanCfg.selectedFolders.isNotEmpty() -> savedScanCfg.selectedFolders
+            else -> null
+        }
         val req = JSONObject()
             .put("protocol", conn.protocol.wire)
             .put("host", conn.host)
@@ -1065,16 +1085,22 @@ class EntenCenterRepository(
             .put("username", conn.username)
             .put("password", getDecryptedNasSecret())
             .put("shareOrPath", conn.shareOrPath)
-        if (!selectedFolders.isNullOrEmpty()) {
+        if (!effectiveFolders.isNullOrEmpty()) {
             req.put("scanMode", "selected")
-            req.put("folders", JSONArray(selectedFolders))
+            req.put("folders", JSONArray(effectiveFolders))
         } else {
             req.put("scanMode", "all")
         }
         val raw = networkTools.performGenericNasScanMediaFolders(req.toString())
         val obj = runCatching { JSONObject(raw) }.getOrNull()
+        val scanOk = obj?.optBoolean("ok", false) == true
         val filesArr = obj?.optJSONArray("files") ?: JSONArray()
         val current = loadCatalog()
+        if (!scanOk && filesArr.length() == 0) {
+            val err = obj?.optString("error")?.takeIf { it.isNotBlank() }
+                ?: "NAS-Scan fehlgeschlagen (${conn.host}). Bitte NAS-Verbindung im Admin-Bereich prüfen."
+            return@withContext Triple(current, 0, err)
+        }
         val existingPaths = current.map { it.nasPath.lowercase(Locale.ROOT) }.toMutableSet()
         val addedItems = mutableListOf<NasMediaItem>()
 
@@ -1111,7 +1137,7 @@ class EntenCenterRepository(
                 )
             )
         }
-        if (addedItems.isEmpty()) return@withContext current to 0
+        if (addedItems.isEmpty()) return@withContext Triple(current, 0, null)
 
         val merged = saveCatalog(addedItems + current)
         val groups = addedItems.groupBy { it.kind }.map { (kind, list) ->
@@ -1145,7 +1171,7 @@ class EntenCenterRepository(
                 )
             )
         )
-        merged to addedItems.size
+        Triple(merged, addedItems.size, null)
     }
 
     fun getNasPathSettings(): AdminNasPathSettings =

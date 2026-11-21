@@ -30,6 +30,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
@@ -149,18 +150,11 @@ class InternetMediaRepository {
         return seen.toList()
     }
 
-    private fun mapNetworkToProviderDe(networkName: String?): String {
-        val n = networkName.orEmpty().lowercase(Locale.ROOT)
-        return when {
-            n.contains("netflix") -> "Netflix"
-            n.contains("amazon") || n.contains("prime") -> "Prime Video"
-            n.contains("disney") -> "Disney+"
-            n.contains("sky") || n.contains("wow") || n.contains("hbo") -> "WOW"
-            n.contains("rtl") || n.contains("vox") -> "RTL+"
-            n.contains("apple") -> "Apple TV+"
-            else -> "ARD Mediathek"
-        }
-    }
+    private fun mapNetworkToProviderDe(
+        networkName: String?,
+        isWebChannel: Boolean = false,
+        countryCode: String? = null
+    ): String = GermanMediaProviders.mapNetworkToProviderDe(networkName, isWebChannel, countryCode)
 
     private fun mapTvMazeStatus(status: String?): SeriesProductionStatus {
         val s = status.orEmpty().lowercase(Locale.ROOT)
@@ -577,27 +571,54 @@ class InternetMediaRepository {
         mutedKeys: Set<String>,
         mode: CalendarNotificationMode
     ): Pair<List<CalendarRelease>, List<NasNotification>> = coroutineScope {
-        val today = todayIso()
-        val tvJob = async { fetchExternalText("https://api.tvmaze.com/schedule?country=DE&date=$today", 8000, "application/json") }
-        val webJob = async { fetchExternalText("https://api.tvmaze.com/schedule/web?country=DE&date=$today", 8000, "application/json") }
+        val berlinTz = TimeZone.getTimeZone("Europe/Berlin")
+        val isoFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = berlinTz }
+        val today = isoFmt.format(Date())
 
-        val (tvOk, tvJson) = tvJob.await()
-        val (webOk, webJson) = webJob.await()
+        val deDays = (-1..3).map { offset ->
+            Calendar.getInstance(berlinTz).apply { add(Calendar.DAY_OF_YEAR, offset) }.let { isoFmt.format(it.time) }
+        }
+        val webDays = (0..2).map { offset ->
+            Calendar.getInstance(berlinTz).apply { add(Calendar.DAY_OF_YEAR, offset) }.let { isoFmt.format(it.time) }
+        }
+
+        val deTvJobs = deDays.map { day ->
+            async { fetchExternalText("https://api.tvmaze.com/schedule?country=DE&date=$day", 8500, "application/json") }
+        }
+        val deWebJobs = webDays.map { day ->
+            async { fetchExternalText("https://api.tvmaze.com/schedule/web?country=DE&date=$day", 8500, "application/json") }
+        }
+        val globalWebJobs = webDays.map { day ->
+            async { fetchExternalText("https://api.tvmaze.com/schedule/web?date=$day", 9000, "application/json") }
+        }
+
+        val deTvResults = deTvJobs.awaitAll()
+        val deWebResults = deWebJobs.awaitAll()
+        val globalWebResults = globalWebJobs.awaitAll()
 
         val byId = LinkedHashMap<String, CalendarRelease>()
+        val perProviderCounts = HashMap<String, Int>()
         existingReleases.filter { it.id.startsWith("manual-") || it.id.startsWith("de-manual") }
-            .forEach { byId[it.id] = it }
+            .forEach {
+                byId[it.id] = it
+                perProviderCounts[it.provider] = (perProviderCounts[it.provider] ?: 0) + 1
+            }
 
-        fun parseScheduleArray(jsonText: String) {
+        var liveCount = 0
+
+        fun parseScheduleArray(jsonText: String, filterToGermanStreaming: Boolean) {
             if (jsonText.isBlank()) return
             try {
                 val arr = JSONArray(jsonText)
                 for (i in 0 until arr.length()) {
-                    if (byId.size >= 45) break
+                    if (byId.size >= 260) break
                     val ep = arr.optJSONObject(i) ?: continue
                     val show = ep.optJSONObject("show")
                         ?: ep.optJSONObject("_embedded")?.optJSONObject("show")
                         ?: continue
+                    val showType = show.optString("type").trim()
+                    if (showType.equals("News", ignoreCase = true)) continue
+
                     val title = show.optString("name").trim()
                     if (title.isEmpty()) continue
                     val seasonNum = ep.optInt("season", 1).coerceAtLeast(1)
@@ -607,9 +628,30 @@ class InternetMediaRepository {
                     val id = "tvmaze-${if (showId > 0) showId else normalizeTitleKey(title)}-s${seasonNum}e${epNum}"
                     if (byId.containsKey(id)) continue
 
-                    val netName = show.optJSONObject("webChannel")?.optString("name")?.takeIf { it.isNotBlank() }
-                        ?: show.optJSONObject("network")?.optString("name")?.takeIf { it.isNotBlank() }
-                        ?: "TV / Mediathek"
+                    val webChanObj = show.optJSONObject("webChannel") ?: ep.optJSONObject("webChannel")
+                    val netObj = show.optJSONObject("network") ?: ep.optJSONObject("network")
+                    val isWeb = webChanObj != null && webChanObj.optString("name").isNotBlank()
+                    val activeNetObj = if (isWeb) webChanObj else netObj
+                    val rawNetName = activeNetObj?.optString("name")?.trim().orEmpty()
+                    val countryCode = activeNetObj?.optJSONObject("country")?.optString("code")?.trim()
+
+                    if (filterToGermanStreaming) {
+                        val isDeChannel = countryCode.equals("DE", ignoreCase = true)
+                        if (!isDeChannel && !GermanMediaProviders.isKnownGermanMarketWebChannel(rawNetName)) {
+                            continue
+                        }
+                    }
+
+                    val mappedProvider = mapNetworkToProviderDe(
+                        networkName = rawNetName.ifBlank { if (isWeb) "Streaming DE" else "TV Deutschland" },
+                        isWebChannel = isWeb,
+                        countryCode = countryCode
+                    )
+                    val currentProviderCount = perProviderCounts[mappedProvider] ?: 0
+                    val isPremiere = epNum == 1
+                    // Keep space for all German providers & stations rather than letting one channel dominate
+                    if (currentProviderCount >= (if (isPremiere) 16 else 10)) continue
+
                     val genresArr = show.optJSONArray("genres")
                     val genreList = (0 until (genresArr?.length() ?: 0)).mapNotNull { genresArr?.optString(it) }
                     val imgObj = show.optJSONObject("image")
@@ -619,7 +661,7 @@ class InternetMediaRepository {
                     )
                     val synopsis = stripHtmlTags(ep.optString("summary"))
                         .ifBlank { stripHtmlTags(show.optString("summary")) }
-                        .ifBlank { "$title — Staffel $seasonNum, Folge $epNum." }
+                        .ifBlank { "$title — Staffel $seasonNum, Folge $epNum ($mappedProvider)." }
 
                     byId[id] = CalendarRelease(
                         id = id,
@@ -630,24 +672,34 @@ class InternetMediaRepository {
                         episodeTitle = ep.optString("name").trim().ifEmpty { "Folge $epNum" },
                         releaseDate = airdate,
                         region = "DE",
-                        provider = mapNetworkToProviderDe(netName),
+                        provider = mappedProvider,
                         genre = genreList.take(2).joinToString(", ").ifEmpty { "Serie" },
                         coverKey = "posterCyberBerlin",
                         coverUrl = coverUrl,
                         synopsis = synopsis,
-                        isSeasonPremiere = epNum == 1,
+                        isSeasonPremiere = isPremiere,
                         isAvailableNow = airdate <= today,
                         fsk = 12,
                         seriesStatus = mapTvMazeStatus(show.optString("status")),
                         seriesStatusDetail = show.optString("status").takeIf { it.isNotBlank() }
                     )
+                    perProviderCounts[mappedProvider] = currentProviderCount + 1
+                    liveCount++
                 }
             } catch (_: Exception) {
             }
         }
 
-        if (tvOk) parseScheduleArray(tvJson)
-        if (webOk) parseScheduleArray(webJson)
+        // First prioritize DE web channels and German-market streaming services, then DE linear TV stations
+        for ((ok, jsonText) in deWebResults) {
+            if (ok) parseScheduleArray(jsonText, filterToGermanStreaming = false)
+        }
+        for ((ok, jsonText) in globalWebResults) {
+            if (ok) parseScheduleArray(jsonText, filterToGermanStreaming = true)
+        }
+        for ((ok, jsonText) in deTvResults) {
+            if (ok) parseScheduleArray(jsonText, filterToGermanStreaming = false)
+        }
 
         val nasSeriesTitles = library
             .filter { it.kind == MediaKind.SERIES }
@@ -666,8 +718,12 @@ class InternetMediaRepository {
                     val hitName = hit.optString("name").trim()
                     if (hitName.isEmpty()) return@async null
                     val hitId = hit.optInt("id", 0)
-                    val netName = hit.optJSONObject("webChannel")?.optString("name")?.takeIf { it.isNotBlank() }
-                        ?: hit.optJSONObject("network")?.optString("name").orEmpty()
+                    val webObj = hit.optJSONObject("webChannel")
+                    val netObj = hit.optJSONObject("network")
+                    val isWeb = webObj != null && webObj.optString("name").isNotBlank()
+                    val activeNet = if (isWeb) webObj else netObj
+                    val netName = activeNet?.optString("name").orEmpty()
+                    val cc = activeNet?.optJSONObject("country")?.optString("code")?.trim()
                     val genresArr = hit.optJSONArray("genres")
                     val genreList = (0 until (genresArr?.length() ?: 0)).mapNotNull { genresArr?.optString(it) }
                     val imgObj = hit.optJSONObject("image")
@@ -684,7 +740,7 @@ class InternetMediaRepository {
                         episodeTitle = "NAS-Serie (Serien-Info)",
                         releaseDate = hit.optString("premiered").take(10).ifEmpty { today },
                         region = "DE",
-                        provider = mapNetworkToProviderDe(netName),
+                        provider = mapNetworkToProviderDe(netName, isWebChannel = isWeb, countryCode = cc),
                         genre = genreList.take(2).joinToString(", ").ifEmpty { "Serie" },
                         coverKey = "posterCyberBerlin",
                         coverUrl = cover,
@@ -702,7 +758,25 @@ class InternetMediaRepository {
             byId.putIfAbsent(rel.id, rel)
         }
 
-        val combined = byId.values.toList().ifEmpty { existingReleases }
+        // Keep curated non-tvmaze entries for providers that didn't happen to air in the 5-day live snapshot
+        if (liveCount > 0) {
+            val presentProviders = byId.values.map { it.provider.lowercase(Locale.ROOT) }.toHashSet()
+            existingReleases
+                .filter { !it.id.startsWith("tvmaze-") }
+                .forEach { rel ->
+                    if (!presentProviders.contains(rel.provider.lowercase(Locale.ROOT))) {
+                        byId.putIfAbsent(rel.id, rel)
+                        presentProviders.add(rel.provider.lowercase(Locale.ROOT))
+                    }
+                }
+        }
+
+        val combined = (if (byId.isNotEmpty()) byId.values.toList() else existingReleases)
+            .sortedWith(
+                compareByDescending<CalendarRelease> { it.releaseDate }
+                    .thenByDescending { it.seasonNumber == 1 && it.episodeNumber == 1 }
+                    .thenByDescending { it.isSeasonPremiere }
+            )
         applySeriesPrefsAndAlerts(combined, library, pinnedKeys, mutedKeys, mode)
     }
 
@@ -795,9 +869,12 @@ class InternetMediaRepository {
                     if (name.isEmpty()) continue
                     val k = normalizeTitleKey(name)
                     if (!seen.add(k)) continue
-                    val net = show.optJSONObject("webChannel")?.optString("name")?.takeIf { it.isNotBlank() }
-                        ?: show.optJSONObject("network")?.optString("name")?.takeIf { it.isNotBlank() }
-                        ?: "Streaming / TV"
+                    val webObj = show.optJSONObject("webChannel")
+                    val netObj = show.optJSONObject("network")
+                    val isWeb = webObj != null && webObj.optString("name").isNotBlank()
+                    val activeNet = if (isWeb) webObj else netObj
+                    val net = activeNet?.optString("name")?.takeIf { it.isNotBlank() } ?: "Streaming / TV"
+                    val cc = activeNet?.optJSONObject("country")?.optString("code")?.trim()
                     val premiered = show.optString("premiered").take(10).ifEmpty { today }
                     val genresArr = show.optJSONArray("genres")
                     val genres = (0 until (genresArr?.length() ?: 0)).mapNotNull { genresArr?.optString(it) }
@@ -809,7 +886,7 @@ class InternetMediaRepository {
                             year = premiered.take(4).toIntOrNull(),
                             releaseDate = premiered,
                             episodeTitle = "Neue Folge / Serienstart",
-                            provider = mapNetworkToProviderDe(net),
+                            provider = mapNetworkToProviderDe(net, isWebChannel = isWeb, countryCode = cc),
                             networkLabel = net,
                             genre = genres.take(2).joinToString(", ").ifEmpty { "Serie" },
                             synopsis = stripHtmlTags(show.optString("summary")).ifBlank { "$name ($net)." },

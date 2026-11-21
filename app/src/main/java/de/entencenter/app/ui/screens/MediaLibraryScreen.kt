@@ -36,6 +36,7 @@ fun MediaLibraryScreen(
     val catalog by mainViewModel.catalog.collectAsStateWithLifecycle()
     val catalogLoading by mainViewModel.catalogLoading.collectAsStateWithLifecycle()
     val enriching by mainViewModel.enrichingCatalog.collectAsStateWithLifecycle()
+    val scanningNas by mainViewModel.scanningNas.collectAsStateWithLifecycle()
     val collections by mainViewModel.collections.collectAsStateWithLifecycle()
     val calendarReleases by mainViewModel.calendarReleases.collectAsStateWithLifecycle()
     val filmStarts by mainViewModel.filmStarts.collectAsStateWithLifecycle()
@@ -91,39 +92,73 @@ fun MediaLibraryScreen(
         // Top Search & Category Filter Header
         item(key = "library_controls") {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("EntenTheke durchsuchen…") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(Icons.Rounded.Clear, contentDescription = "Suche leeren")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("library_search_input")
+                )
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text("EntenTheke durchsuchen…") },
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(Icons.Rounded.Clear, contentDescription = "Suche leeren")
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("library_search_input")
-                    )
                     FilledTonalButton(
                         onClick = { mainViewModel.enrichCatalogFromInternet() },
-                        enabled = !enriching,
+                        enabled = !enriching && !scanningNas,
                         modifier = Modifier
-                            .height(54.dp)
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
                             .testTag("enrich_catalog_button")
                     ) {
                         if (enriching) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                         } else {
-                            Icon(Icons.Rounded.AutoFixHigh, contentDescription = "Cover online laden")
+                            Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
                         }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (enriching) "Lade Infos…" else "Info & Cover",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Button(
+                        onClick = { mainViewModel.scanNasFoldersIntoCatalog() },
+                        enabled = !scanningNas && !enriching,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("manual_nas_scan_button")
+                    ) {
+                        if (scanningNas) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                        } else {
+                            Icon(Icons.Rounded.Dns, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (scanningNas) "Scanne NAS…" else "NAS-Scan jetzt",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
 
