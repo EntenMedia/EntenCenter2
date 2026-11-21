@@ -103,6 +103,7 @@ import {
   getEffectiveNasOrigin,
   getPreferredAlternativePort,
   getStoredSharedNasCertificate,
+  hydrateLocalBridgeCatalogFromIndexedDb,
   inferMimeTypeFromPath,
   isLocalOrLanHost,
   isNativeAndroidShell,
@@ -138,6 +139,10 @@ import {
   wakeNasFromSleep,
   writeFileToNasBridge,
 } from './lib/nasClient';
+import {
+  classifyMediaKind,
+  groupAndNormalizeNasCatalog,
+} from './lib/mediaGrouping';
 import {
   addManualSeriesBridge,
   deleteAllBridgeNotifications,
@@ -1101,7 +1106,13 @@ export default function App() {
             };
           });
 
-        const initialBridgeItems = decorateBridgeItems(readLocalBridgeCatalog());
+        const rawLocalCatalog = readLocalBridgeCatalog();
+        const { items: normalizedLocalCatalog, changed: localCatalogChanged } =
+          groupAndNormalizeNasCatalog(rawLocalCatalog);
+        if (localCatalogChanged) {
+          saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(normalizedLocalCatalog));
+        }
+        const initialBridgeItems = decorateBridgeItems(normalizedLocalCatalog);
         const initialMountPath =
           buf?.syncedBackendPath ||
           conn?.backendPath ||
@@ -1161,28 +1172,55 @@ export default function App() {
           );
           if (!hasUnenriched) return;
           bridgeEnrichInFlightRef.current = true;
-          void enrichNasCatalogFromInternet(sourceItems, 20)
-            .then((res) => {
-              if (res.enrichedCount > 0) {
-                const cleanEnriched = stripEphemeralMediaUrlForCatalog(res.items);
-                saveLocalBridgeCatalog(cleanEnriched);
-                const decorated = decorateBridgeItems(cleanEnriched);
-                setLibraryItems(decorated);
-                if (bridgeTargetForLoad) {
-                  void writeFileToNasBridge({
-                    ...bridgeTargetForLoad,
-                    targetPath: `${backendRootPath.replace(/\/+$/, '')}/config/catalog.json`,
-                    content: JSON.stringify(cleanEnriched, null, 2),
-                    contentType: 'application/json; charset=utf-8',
-                  }).catch(() => null);
+          void (async () => {
+            try {
+              let workingCatalog = sourceItems;
+              for (let batchIdx = 0; batchIdx < 12; batchIdx++) {
+                const res = await enrichNasCatalogFromInternet(workingCatalog, 24);
+                if (res.enrichedCount > 0) {
+                  workingCatalog = groupAndNormalizeNasCatalog(res.items).items;
+                  const cleanEnriched = stripEphemeralMediaUrlForCatalog(workingCatalog);
+                  saveLocalBridgeCatalog(cleanEnriched);
+                  const decorated = decorateBridgeItems(cleanEnriched);
+                  setLibraryItems(decorated);
+                  setNasCatalogCount(decorated.length);
+                  if (bridgeTargetForLoad && (res.remainingCount === 0 || batchIdx % 2 === 1)) {
+                    void writeFileToNasBridge({
+                      ...bridgeTargetForLoad,
+                      targetPath: `${backendRootPath.replace(/\/+$/, '')}/config/catalog.json`,
+                      content: JSON.stringify(cleanEnriched, null, 2),
+                      contentType: 'application/json; charset=utf-8',
+                    }).catch(() => null);
+                  }
                 }
+                if (res.enrichedCount === 0 || res.remainingCount === 0) {
+                  break;
+                }
+                await new Promise((resolve) => window.setTimeout(resolve, 250));
               }
-            })
-            .catch(() => null)
-            .finally(() => {
+            } catch {
+              // Fehler still tolerieren
+            } finally {
               bridgeEnrichInFlightRef.current = false;
-            });
+            }
+          })();
         };
+
+        // IndexedDB-Katalog nachladen, falls localStorage (5 MB Limit) bei großen NAS-Beständen beschnitten wurde
+        void hydrateLocalBridgeCatalogFromIndexedDb()
+          .then((idbItems) => {
+            if (!idbItems || idbItems.length === 0) return;
+            const groupedIdb = groupAndNormalizeNasCatalog(idbItems).items;
+            if (groupedIdb.length > initialBridgeItems.length) {
+              const decoratedIdb = decorateBridgeItems(groupedIdb);
+              setLibraryItems(decoratedIdb);
+              setNasCatalogCount(decoratedIdb.length);
+              setNasStorage(buildBridgeStorageStats(decoratedIdb, initialMountPath));
+              setStatistics(buildBridgeStatistics(decoratedIdb));
+              triggerBridgeCatalogEnrichment(decoratedIdb, initialMountPath);
+            }
+          })
+          .catch(() => null);
 
         if (bridgeTargetForLoad) {
           // Echte Volume-Kapazität (z. B. 2 TB FRITZ!NAS) direkt per SMB2 / FRITZ!NAS abfragen
@@ -1471,7 +1509,7 @@ export default function App() {
     }
   }, [token, authHeaders]);
 
-  const handleRefreshRecommendations = async () => {
+  const handleRefreshRecommendations = useCallback(async () => {
     if (!token || recommendationsLoading) return;
     setRecommendationsLoading(true);
     try {
@@ -1485,77 +1523,83 @@ export default function App() {
     } finally {
       setRecommendationsLoading(false);
     }
-  };
+  }, [token, recommendationsLoading, authHeaders]);
 
-  const handleAskDuck = async (
-    query: string,
-    mode: AskDuckMode = 'auto'
-  ): Promise<AskDuckResponse> => {
-    if (!token) {
-      throw new Error('Bitte melde dich zuerst auf dem NAS an.');
-    }
-    const res = await fetch('/api/nas/ask-duck', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeaders,
-      },
-      body: JSON.stringify({ query, mode }),
-    });
-    const data = (await res.json()) as AskDuckResponse & { error?: string };
-    if (!res.ok) {
-      throw new Error(data.error || 'Die NAS-Suche konnte nicht ausgeführt werden.');
-    }
-    void refreshRecommendationsSilently();
-    return data;
-  };
+  const handleAskDuck = useCallback(
+    async (query: string, mode: AskDuckMode = 'auto'): Promise<AskDuckResponse> => {
+      if (!token) {
+        throw new Error('Bitte melde dich zuerst auf dem NAS an.');
+      }
+      const res = await fetch('/api/nas/ask-duck', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({ query, mode }),
+      });
+      const data = (await res.json()) as AskDuckResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Die NAS-Suche konnte nicht ausgeführt werden.');
+      }
+      void refreshRecommendationsSilently();
+      return data;
+    },
+    [token, authHeaders, refreshRecommendationsSilently]
+  );
 
-  const handleSaveCollection = async (payload: {
-    collectionType: AskDuckCollectionType;
-    title: string;
-    criteriaSummary: string;
-    createdByPrompt: string;
-    mediaIds: string[];
-  }): Promise<NasSavedCollection> => {
-    if (!token) {
-      throw new Error('Bitte melde dich zuerst auf dem NAS an.');
-    }
-    const res = await fetch('/api/nas/collections', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeaders,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = (await res.json()) as {
-      collection?: NasSavedCollection;
-      collections?: NasSavedCollection[];
-      error?: string;
-    };
-    if (!res.ok || !data.collection) {
-      throw new Error(data.error || 'Sammlung konnte nicht gespeichert werden.');
-    }
-    if (Array.isArray(data.collections)) {
-      setSavedCollections(data.collections);
-    }
-    void refreshRecommendationsSilently();
-    return data.collection;
-  };
-
-  const handleDeleteCollection = async (collectionId: string) => {
-    if (!token) return;
-    const res = await fetch(`/api/nas/collections/${encodeURIComponent(collectionId)}`, {
-      method: 'DELETE',
-      headers: authHeaders,
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { collections?: NasSavedCollection[] };
+  const handleSaveCollection = useCallback(
+    async (payload: {
+      collectionType: AskDuckCollectionType;
+      title: string;
+      criteriaSummary: string;
+      createdByPrompt: string;
+      mediaIds: string[];
+    }): Promise<NasSavedCollection> => {
+      if (!token) {
+        throw new Error('Bitte melde dich zuerst auf dem NAS an.');
+      }
+      const res = await fetch('/api/nas/collections', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json()) as {
+        collection?: NasSavedCollection;
+        collections?: NasSavedCollection[];
+        error?: string;
+      };
+      if (!res.ok || !data.collection) {
+        throw new Error(data.error || 'Sammlung konnte nicht gespeichert werden.');
+      }
       if (Array.isArray(data.collections)) {
         setSavedCollections(data.collections);
       }
-    }
-  };
+      void refreshRecommendationsSilently();
+      return data.collection;
+    },
+    [token, authHeaders, refreshRecommendationsSilently]
+  );
+
+  const handleDeleteCollection = useCallback(
+    async (collectionId: string) => {
+      if (!token) return;
+      const res = await fetch(`/api/nas/collections/${encodeURIComponent(collectionId)}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { collections?: NasSavedCollection[] };
+        if (Array.isArray(data.collections)) {
+          setSavedCollections(data.collections);
+        }
+      }
+    },
+    [token, authHeaders]
+  );
 
   const handleRefreshStorage = async () => {
     if (!token || storageLoading) return;
@@ -2959,82 +3003,106 @@ export default function App() {
     }
   };
 
-  const handleMarkWatchedState = async (
-    mediaId: string,
-    scope: 'item' | 'episode',
-    watched: boolean,
-    episode?: { season: number; episode: number }
-  ) => {
-    if (!token) return;
-    if (isLocalFallbackToken(token)) {
-      const nowIso = new Date().toISOString();
-      const updatedCatalog = readLocalBridgeCatalog().map((item) => {
-        if (item.id !== mediaId) return item;
-        const nextMinutes = watched ? Math.max(1, item.totalDurationMinutes || 60) : 0;
-        return {
-          ...item,
-          watchedMinutes: nextMinutes,
-          lastWatchedAt: watched ? nowIso : null,
-          episodesWatchedCount:
-            item.kind === 'series'
-              ? watched
-                ? item.totalEpisodes ?? item.episodes?.length ?? 1
-                : 0
-              : item.episodesWatchedCount,
-        };
-      });
-      const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
-      saveLocalBridgeCatalog(cleanCatalog);
-      setLibraryItems((prev) =>
-        prev.map((item) => {
+  const handleMarkWatchedState = useCallback(
+    async (
+      mediaId: string,
+      scope: 'item' | 'episode',
+      watched: boolean,
+      episode?: { season: number; episode: number }
+    ) => {
+      if (!token) return;
+      if (isLocalFallbackToken(token)) {
+        const nowIso = new Date().toISOString();
+        const applyWatchedUpdate = (item: NasMediaItem): NasMediaItem => {
           if (item.id !== mediaId) return item;
+          if (scope === 'episode' && episode && item.episodes && item.episodes.length > 0) {
+            const nextEpisodes = item.episodes.map((ep) =>
+              ep.season === episode.season && ep.episode === episode.episode
+                ? { ...ep, watched }
+                : ep
+            );
+            const watchedCount = nextEpisodes.filter((ep) => Boolean(ep.watched)).length;
+            const nextUnwatched = nextEpisodes.find((ep) => !ep.watched) ?? nextEpisodes[0];
+            const totalMin = Math.max(1, item.totalDurationMinutes || nextEpisodes.length * 42);
+            const nextMinutes =
+              watchedCount > 0
+                ? Math.max(1, Math.round((watchedCount / nextEpisodes.length) * totalMin))
+                : 0;
+            return {
+              ...item,
+              episodes: nextEpisodes,
+              episodesWatchedCount: watchedCount,
+              totalEpisodes: nextEpisodes.length,
+              watchedMinutes: nextMinutes,
+              lastWatchedAt: watched ? nowIso : watchedCount > 0 ? item.lastWatchedAt : null,
+              currentEpisode: nextUnwatched
+                ? {
+                    season: nextUnwatched.season,
+                    episode: nextUnwatched.episode,
+                    title: nextUnwatched.title,
+                    durationMinutes: nextUnwatched.durationMinutes,
+                  }
+                : item.currentEpisode,
+            };
+          }
           const nextMinutes = watched ? Math.max(1, item.totalDurationMinutes || 60) : 0;
+          const nextEpisodes =
+            item.episodes && item.episodes.length > 0
+              ? item.episodes.map((ep) => ({ ...ep, watched }))
+              : item.episodes;
           return {
             ...item,
             watchedMinutes: nextMinutes,
             lastWatchedAt: watched ? nowIso : null,
+            episodes: nextEpisodes,
             episodesWatchedCount:
               item.kind === 'series'
                 ? watched
-                  ? item.totalEpisodes ?? item.episodes?.length ?? 1
+                  ? item.totalEpisodes ?? nextEpisodes?.length ?? 1
                   : 0
                 : item.episodesWatchedCount,
           };
-        })
-      );
-      setStatistics(buildBridgeStatistics(updatedCatalog));
-      if (activeBridgeTarget) {
-        const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
-          /\/+$/,
-          ''
-        );
-        void writeFileToNasBridge({
-          ...activeBridgeTarget,
-          targetPath: `${backendRoot}/config/catalog.json`,
-          content: JSON.stringify(cleanCatalog, null, 2),
-          contentType: 'application/json; charset=utf-8',
-        }).catch(() => null);
+        };
+
+        const updatedCatalog = readLocalBridgeCatalog().map(applyWatchedUpdate);
+        const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+        saveLocalBridgeCatalog(cleanCatalog);
+        setLibraryItems((prev) => prev.map(applyWatchedUpdate));
+        setStatistics(buildBridgeStatistics(updatedCatalog));
+        if (activeBridgeTarget) {
+          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+            /\/+$/,
+            ''
+          );
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: JSON.stringify(cleanCatalog, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return;
       }
-      return;
-    }
-    const res = await fetch('/api/nas/watch-state/mark', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeaders,
-      },
-      body: JSON.stringify({
-        mediaId,
-        scope,
-        watched,
-        season: episode?.season,
-        episode: episode?.episode,
-      }),
-    });
-    if (res.ok) {
-      await loadAllNasData(token);
-    }
-  };
+      const res = await fetch('/api/nas/watch-state/mark', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          mediaId,
+          scope,
+          watched,
+          season: episode?.season,
+          episode: episode?.episode,
+        }),
+      });
+      if (res.ok) {
+        await loadAllNasData(token);
+      }
+    },
+    [token, activeBridgeTarget, effectiveSyncedBackendPath, authHeaders, loadAllNasData]
+  );
 
   const buildPlayableMediaItem = (
     item: NasMediaItem,
@@ -3100,16 +3168,19 @@ export default function App() {
     [activeBridgeTarget, token]
   );
 
-  const handlePlayItem = (item: NasMediaItem, episode?: NasSeriesEpisode) => {
-    const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(item, episode));
-    if (playable.kind === 'music' && preferences.audioPlayerMode === 'external') {
-      setCopiedAudioPath(false);
-      setExternalAudioItem(playable);
-      return;
-    }
-    setActivePlayerItem(playable);
-    void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
-  };
+  const handlePlayItem = useCallback(
+    (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+      const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(item, episode));
+      if (playable.kind === 'music' && preferences.audioPlayerMode === 'external') {
+        setCopiedAudioPath(false);
+        setExternalAudioItem(playable);
+        return;
+      }
+      setActivePlayerItem(playable);
+      void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
+    },
+    [enrichPlayableItemWithStreamUrl, preferences.audioPlayerMode, syncActiveMediaToSmartHome]
+  );
 
   const handleLaunchExternalM3u = (item: NasMediaItem) => {
     if (isNativeAndroidShell() && item.mediaUrl) {
@@ -3147,14 +3218,14 @@ export default function App() {
     }
   };
 
-  const handleAddToQueue = (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+  const handleAddToQueue = useCallback((item: NasMediaItem, episode?: NasSeriesEpisode) => {
     const playable = buildPlayableMediaItem(item, episode);
     const queueEntry: PlaybackQueueItem = {
       queueId: `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       media: playable,
     };
     setPlaybackQueue((prev) => [...prev, queueEntry]);
-  };
+  }, []);
 
   const handleRemoveFromQueue = (queueId: string) => {
     setPlaybackQueue((prev) => prev.filter((q) => q.queueId !== queueId));
@@ -3206,150 +3277,172 @@ export default function App() {
     });
   };
 
-  const handleStartPlaylist = (playlistItems: NasMediaItem[]) => {
-    const playable = playlistItems
-      .filter(
-        (it) =>
-          it.kind === 'movie' ||
-          it.kind === 'series' ||
-          it.kind === 'music' ||
-          it.kind === 'video' ||
-          it.kind === 'image'
-      )
-      .map((it) => {
-        if (it.kind === 'series' && it.episodes?.length) {
-          const nextUnwatched = it.episodes.find((ep) => !ep.watched) ?? it.episodes[0];
-          return enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(it, nextUnwatched));
-        }
-        return enrichPlayableItemWithStreamUrl(it);
-      });
-    if (playable.length === 0) return;
+  const handleStartPlaylist = useCallback(
+    (playlistItems: NasMediaItem[]) => {
+      const playable = playlistItems
+        .filter(
+          (it) =>
+            it.kind === 'movie' ||
+            it.kind === 'series' ||
+            it.kind === 'music' ||
+            it.kind === 'video' ||
+            it.kind === 'image'
+        )
+        .map((it) => {
+          if (it.kind === 'series' && it.episodes?.length) {
+            const nextUnwatched = it.episodes.find((ep) => !ep.watched) ?? it.episodes[0];
+            return enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(it, nextUnwatched));
+          }
+          return enrichPlayableItemWithStreamUrl(it);
+        });
+      if (playable.length === 0) return;
 
-    if (
-      playable.length === 1 &&
-      playable[0].kind === 'music' &&
-      preferences.audioPlayerMode === 'external'
-    ) {
-      setCopiedAudioPath(false);
-      setExternalAudioItem(playable[0]);
-      return;
-    }
+      if (
+        playable.length === 1 &&
+        playable[0].kind === 'music' &&
+        preferences.audioPlayerMode === 'external'
+      ) {
+        setCopiedAudioPath(false);
+        setExternalAudioItem(playable[0]);
+        return;
+      }
 
-    const [first, ...rest] = playable;
-    const timestamp = Date.now();
-    setPlaybackQueue(
-      rest.map((media, idx) => ({
-        queueId: `q-pl-${timestamp}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-        media,
-      }))
-    );
-    setActivePlayerItem(first);
-  };
-
-  const handleToggleWatchlist = async (mediaId: string) => {
-    if (!token) return;
-    if (isLocalFallbackToken(token)) {
-      const updatedCatalog = readLocalBridgeCatalog().map((item) =>
-        item.id === mediaId ? { ...item, inWatchlist: !item.inWatchlist } : item
+      const [first, ...rest] = playable;
+      const timestamp = Date.now();
+      setPlaybackQueue(
+        rest.map((media, idx) => ({
+          queueId: `q-pl-${timestamp}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          media,
+        }))
       );
-      const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
-      saveLocalBridgeCatalog(cleanCatalog);
+      setActivePlayerItem(first);
+    },
+    [enrichPlayableItemWithStreamUrl, preferences.audioPlayerMode]
+  );
+
+  const handleToggleWatchlist = useCallback(
+    async (mediaId: string) => {
+      if (!token) return;
+      if (isLocalFallbackToken(token)) {
+        const updatedCatalog = readLocalBridgeCatalog().map((item) =>
+          item.id === mediaId ? { ...item, inWatchlist: !item.inWatchlist } : item
+        );
+        const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+        saveLocalBridgeCatalog(cleanCatalog);
+        setLibraryItems((prev) =>
+          prev.map((item) =>
+            item.id === mediaId ? { ...item, inWatchlist: !item.inWatchlist } : item
+          )
+        );
+        if (activeBridgeTarget) {
+          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+            /\/+$/,
+            ''
+          );
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: JSON.stringify(cleanCatalog, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return;
+      }
       setLibraryItems((prev) =>
         prev.map((item) =>
           item.id === mediaId ? { ...item, inWatchlist: !item.inWatchlist } : item
         )
       );
-      if (activeBridgeTarget) {
-        const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
-          /\/+$/,
-          ''
-        );
-        void writeFileToNasBridge({
-          ...activeBridgeTarget,
-          targetPath: `${backendRoot}/config/catalog.json`,
-          content: JSON.stringify(cleanCatalog, null, 2),
-          contentType: 'application/json; charset=utf-8',
-        }).catch(() => null);
+      try {
+        const res = await fetch('/api/nas/watchlist', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders,
+          },
+          body: JSON.stringify({ mediaId }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { watchlistIds: string[] };
+          const idSet = new Set(data.watchlistIds);
+          setLibraryItems((prev) =>
+            prev.map((item) => ({ ...item, inWatchlist: idSet.has(item.id) }))
+          );
+          void refreshRecommendationsSilently();
+        } else {
+          await loadAllNasData(token);
+        }
+      } catch {
+        await loadAllNasData(token);
       }
-      return;
-    }
-    setLibraryItems((prev) =>
-      prev.map((item) =>
-        item.id === mediaId ? { ...item, inWatchlist: !item.inWatchlist } : item
-      )
-    );
-    try {
-      const res = await fetch('/api/nas/watchlist', {
+    },
+    [
+      token,
+      activeBridgeTarget,
+      effectiveSyncedBackendPath,
+      authHeaders,
+      refreshRecommendationsSilently,
+      loadAllNasData,
+    ]
+  );
+
+  const handleBatchAddWatchlist = useCallback(
+    async (mediaIds: string[]): Promise<number> => {
+      if (!token || mediaIds.length === 0) return 0;
+      if (isLocalFallbackToken(token)) {
+        const idSet = new Set(mediaIds);
+        let addedCount = 0;
+        const updatedCatalog = readLocalBridgeCatalog().map((item) => {
+          if (!idSet.has(item.id) || item.inWatchlist) return item;
+          addedCount += 1;
+          return { ...item, inWatchlist: true };
+        });
+        const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+        saveLocalBridgeCatalog(cleanCatalog);
+        setLibraryItems((prev) =>
+          prev.map((item) => (idSet.has(item.id) ? { ...item, inWatchlist: true } : item))
+        );
+        if (activeBridgeTarget) {
+          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+            /\/+$/,
+            ''
+          );
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: JSON.stringify(cleanCatalog, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return addedCount;
+      }
+      const res = await fetch('/api/nas/watchlist/batch', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...authHeaders,
         },
-        body: JSON.stringify({ mediaId }),
+        body: JSON.stringify({ mediaIds }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as { watchlistIds: string[] };
-        const idSet = new Set(data.watchlistIds);
-        setLibraryItems((prev) =>
-          prev.map((item) => ({ ...item, inWatchlist: idSet.has(item.id) }))
-        );
-        void refreshRecommendationsSilently();
-      } else {
-        await loadAllNasData(token);
+      if (!res.ok) {
+        throw new Error('Watchlist-Einträge konnten nicht übernommen werden.');
       }
-    } catch {
-      await loadAllNasData(token);
-    }
-  };
-
-  const handleBatchAddWatchlist = async (mediaIds: string[]): Promise<number> => {
-    if (!token || mediaIds.length === 0) return 0;
-    if (isLocalFallbackToken(token)) {
-      const idSet = new Set(mediaIds);
-      let addedCount = 0;
-      const updatedCatalog = readLocalBridgeCatalog().map((item) => {
-        if (!idSet.has(item.id) || item.inWatchlist) return item;
-        addedCount += 1;
-        return { ...item, inWatchlist: true };
-      });
-      const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
-      saveLocalBridgeCatalog(cleanCatalog);
+      const data = (await res.json()) as { addedCount: number; watchlistIds: string[] };
+      const idSet = new Set(data.watchlistIds);
       setLibraryItems((prev) =>
-        prev.map((item) => (idSet.has(item.id) ? { ...item, inWatchlist: true } : item))
+        prev.map((item) => ({ ...item, inWatchlist: idSet.has(item.id) }))
       );
-      if (activeBridgeTarget) {
-        const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
-          /\/+$/,
-          ''
-        );
-        void writeFileToNasBridge({
-          ...activeBridgeTarget,
-          targetPath: `${backendRoot}/config/catalog.json`,
-          content: JSON.stringify(cleanCatalog, null, 2),
-          contentType: 'application/json; charset=utf-8',
-        }).catch(() => null);
-      }
-      return addedCount;
-    }
-    const res = await fetch('/api/nas/watchlist/batch', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeaders,
-      },
-      body: JSON.stringify({ mediaIds }),
-    });
-    if (!res.ok) {
-      throw new Error('Watchlist-Einträge konnten nicht übernommen werden.');
-    }
-    const data = (await res.json()) as { addedCount: number; watchlistIds: string[] };
-    const idSet = new Set(data.watchlistIds);
-    setLibraryItems((prev) =>
-      prev.map((item) => ({ ...item, inWatchlist: idSet.has(item.id) }))
-    );
-    void refreshRecommendationsSilently();
-    return data.addedCount;
-  };
+      void refreshRecommendationsSilently();
+      return data.addedCount;
+    },
+    [
+      token,
+      activeBridgeTarget,
+      effectiveSyncedBackendPath,
+      authHeaders,
+      refreshRecommendationsSilently,
+    ]
+  );
 
   const mapCalendarReleases = (list: CalendarRelease[]): CalendarRelease[] =>
     list.map((rel) => ({
@@ -3793,20 +3886,29 @@ export default function App() {
               uploadedMimeType: inferredMime,
             };
           });
-          const knownPaths = new Set(existing.map((i) => i.nasPath.toLowerCase()));
+          const knownPaths = new Set<string>();
+          for (const it of existing) {
+            if (it.nasPath) knownPaths.add(it.nasPath.toLowerCase());
+            if (Array.isArray(it.episodes)) {
+              for (const ep of it.episodes) {
+                if (ep.nasPath) knownPaths.add(ep.nasPath.toLowerCase());
+              }
+            }
+          }
           const discoveredItems: NasMediaItem[] = [];
           for (const f of scanRes.files) {
             if (knownPaths.has(f.path.toLowerCase())) continue;
+            const resolvedKind = classifyMediaKind(f.name, f.dirPath, f.inferredKind);
             const coverKey: keyof typeof MARCENTE_ASSETS =
-              f.inferredKind === 'series'
+              resolvedKind === 'series'
                 ? 'posterCyberBerlin'
-                : f.inferredKind === 'image'
+                : resolvedKind === 'image'
                   ? 'coverNasBilder'
-                  : f.inferredKind === 'music'
+                  : resolvedKind === 'music'
                     ? 'coverNasMusik'
-                    : f.inferredKind === 'video'
+                    : resolvedKind === 'video'
                       ? 'coverNasVideo'
-                      : f.inferredKind === 'other'
+                      : resolvedKind === 'other'
                         ? 'coverNasSonstiges'
                         : 'posterDarkMatter';
             const mimeType = inferMimeTypeFromPath(f.name);
@@ -3814,22 +3916,32 @@ export default function App() {
               id: `nas-scan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
               tmdbId: Math.floor(100000 + Math.random() * 800000),
               title: f.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || f.name,
-              kind: f.inferredKind,
-              genre: f.inferredKind === 'series' ? 'Serie' : f.inferredKind === 'movie' ? 'Film' : 'Medien',
+              kind: resolvedKind,
+              genre:
+                resolvedKind === 'series'
+                  ? 'Serie'
+                  : resolvedKind === 'movie'
+                    ? 'Film'
+                    : resolvedKind === 'video'
+                      ? 'Video'
+                      : 'Medien',
               year: new Date().getFullYear(),
               coverUrl: MARCENTE_ASSETS[coverKey],
               synopsis: `Beim NAS-Ordnerscan in „${f.dirPath}“ entdeckt (${f.name}).`,
-              codec: f.inferredKind === 'image' ? 'Bild' : f.inferredKind === 'music' ? 'Audio' : 'Video-Stream',
-              audioTracks: f.inferredKind === 'image' || f.inferredKind === 'other' ? [] : ['Deutsch'],
+              codec: resolvedKind === 'image' ? 'Bild' : resolvedKind === 'music' ? 'Audio' : 'Video-Stream',
+              audioTracks: resolvedKind === 'image' || resolvedKind === 'other' ? [] : ['Deutsch'],
               subtitles: [],
-              totalDurationMinutes: f.inferredKind === 'movie' ? 105 : 42,
+              totalDurationMinutes: resolvedKind === 'movie' ? 105 : 42,
               watchedMinutes: 0,
               episodesWatchedCount: 0,
               lastWatchedAt: null,
               addedAt: new Date().toISOString(),
               nasPath: f.path,
               fileFormat: f.name.split('.').pop()?.toUpperCase() || 'FILE',
-              fileSize: f.sizeBytes > 1024 * 1024 ? `${(f.sizeBytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(f.sizeBytes / 1024))} KB`,
+              fileSize:
+                f.sizeBytes > 1024 * 1024
+                  ? `${(f.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                  : `${Math.max(1, Math.round(f.sizeBytes / 1024))} KB`,
               inWatchlist: false,
               fsk: 0,
               uploadedFileName: f.name,
@@ -3838,16 +3950,21 @@ export default function App() {
             };
             discoveredItems.push(baseItem);
           }
-          const rawMerged = stripEphemeralMediaUrlForCatalog(
-            discoveredItems.length > 0
-              ? upsertLocalBridgeCatalogItems([...existing, ...discoveredItems])
-              : existing
-          );
-          const enrichedScan = await enrichNasCatalogFromInternet(rawMerged, 24).catch(() => ({
-            items: rawMerged,
+          const groupedMerged = groupAndNormalizeNasCatalog(
+            stripEphemeralMediaUrlForCatalog(
+              discoveredItems.length > 0
+                ? upsertLocalBridgeCatalogItems([...existing, ...discoveredItems])
+                : existing
+            )
+          ).items;
+          const enrichedScan = await enrichNasCatalogFromInternet(groupedMerged, 36).catch(() => ({
+            items: groupedMerged,
             enrichedCount: 0,
+            remainingCount: 0,
           }));
-          const cleanMerged = stripEphemeralMediaUrlForCatalog(enrichedScan.items);
+          const cleanMerged = groupAndNormalizeNasCatalog(
+            stripEphemeralMediaUrlForCatalog(enrichedScan.items)
+          ).items;
           saveLocalBridgeCatalog(cleanMerged);
           const playableList = cleanMerged.map((it) => ({
             ...it,
@@ -3922,9 +4039,46 @@ export default function App() {
           setFallbackSyncError(null);
           setFallbackSyncNotice(
             discoveredItems.length > 0
-              ? `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${discoveredItems.length} neue Dateien gefunden${totalScannedBytesLabel}${enrichedScan.enrichedCount > 0 ? ` · ${enrichedScan.enrichedCount} Cover/Infos geladen` : ''}.`
-              : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${cleanMerged.length} Medien abgeglichen${totalScannedBytesLabel}.`
+              ? `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${discoveredItems.length} neue Dateien erfasst (${cleanMerged.length} gruppierte Titel)${totalScannedBytesLabel}${enrichedScan.enrichedCount > 0 ? ` · ${enrichedScan.enrichedCount} Cover/Infos geladen` : ''}.`
+              : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${cleanMerged.length} Titel abgeglichen${totalScannedBytesLabel}.`
           );
+
+          // Restliche Titel im Hintergrund weiter mit Covern & Serieninfos anreichern
+          if (enrichedScan.remainingCount > 0 && !bridgeEnrichInFlightRef.current) {
+            bridgeEnrichInFlightRef.current = true;
+            void (async () => {
+              try {
+                let working = cleanMerged;
+                for (let b = 0; b < 10; b++) {
+                  const nextBatch = await enrichNasCatalogFromInternet(working, 24);
+                  if (nextBatch.enrichedCount > 0) {
+                    working = groupAndNormalizeNasCatalog(
+                      stripEphemeralMediaUrlForCatalog(nextBatch.items)
+                    ).items;
+                    saveLocalBridgeCatalog(working);
+                    setLibraryItems(
+                      working.map((it) => ({
+                        ...it,
+                        mediaUrl: resolvePlayableNasMediaUrl(it, scanTarget, token) ?? it.mediaUrl,
+                      }))
+                    );
+                    if (nextBatch.remainingCount === 0 || b % 2 === 1) {
+                      void writeFileToNasBridge({
+                        ...scanTarget,
+                        targetPath: `${backendRoot}/config/catalog.json`,
+                        content: JSON.stringify(working, null, 2),
+                        contentType: 'application/json; charset=utf-8',
+                      }).catch(() => null);
+                    }
+                  }
+                  if (nextBatch.enrichedCount === 0 || nextBatch.remainingCount === 0) break;
+                  await new Promise((r) => window.setTimeout(r, 250));
+                }
+              } finally {
+                bridgeEnrichInFlightRef.current = false;
+              }
+            })();
+          }
         } else if (scanRes.error) {
           setFallbackSyncError(scanRes.error);
         }
@@ -3951,15 +4105,17 @@ export default function App() {
     }
   };
 
-  const handleEnrichLibraryMetadata = async () => {
+  const handleEnrichLibraryMetadata = useCallback(async () => {
     if (!token || enrichingMetadata) return;
     setEnrichingMetadata(true);
     try {
       if (isLocalFallbackToken(token)) {
-        const currentCatalog = readLocalBridgeCatalog();
-        const result = await enrichNasCatalogFromInternet(currentCatalog, 30);
+        const currentCatalog = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
+        const result = await enrichNasCatalogFromInternet(currentCatalog, 36);
         if (result.enrichedCount > 0) {
-          const cleanEnriched = stripEphemeralMediaUrlForCatalog(result.items);
+          const cleanEnriched = groupAndNormalizeNasCatalog(
+            stripEphemeralMediaUrlForCatalog(result.items)
+          ).items;
           saveLocalBridgeCatalog(cleanEnriched);
           setLibraryItems(
             cleanEnriched.map((it) => ({
@@ -3967,6 +4123,7 @@ export default function App() {
               mediaUrl: resolvePlayableNasMediaUrl(it, activeBridgeTarget, token) ?? it.mediaUrl,
             }))
           );
+          setNasCatalogCount(cleanEnriched.length);
           if (activeBridgeTarget) {
             const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
               /\/+$/,
@@ -3990,14 +4147,93 @@ export default function App() {
         return;
       }
 
-      const result = await enrichNasCatalogFromInternet(libraryItems, 30);
+      const result = await enrichNasCatalogFromInternet(libraryItems, 36);
       if (result.enrichedCount > 0) {
         setLibraryItems(result.items);
       }
     } finally {
       setEnrichingMetadata(false);
     }
-  };
+  }, [
+    token,
+    enrichingMetadata,
+    activeBridgeTarget,
+    effectiveSyncedBackendPath,
+    libraryItems,
+  ]);
+
+  const handleUpdateMediaMetadata = useCallback(
+    async (mediaId: string, patch: Partial<NasMediaItem>) => {
+      if (!token) return;
+      const mergePatchSafely = (item: NasMediaItem): NasMediaItem => {
+        if (item.id !== mediaId) return item;
+        const {
+          episodes: _ignoreEps,
+          nasPath: _ignoreNasPath,
+          watchedMinutes: _ignoreWatchedMin,
+          episodesWatchedCount: _ignoreEpWatched,
+          uploadedByteSize: _ignoreBytes,
+          inWatchlist: _ignoreWatchlist,
+          ...safePatch
+        } = patch;
+        return {
+          ...item,
+          ...safePatch,
+        };
+      };
+
+      if (isLocalFallbackToken(token)) {
+        const updatedCatalog = readLocalBridgeCatalog().map(mergePatchSafely);
+        const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+        saveLocalBridgeCatalog(cleanCatalog);
+        setLibraryItems((prev) => prev.map(mergePatchSafely));
+        const activeMount =
+          effectiveSyncedBackendPath ||
+          fallbackBuffer?.nasConnection?.backendPath ||
+          matchedProvisionedEntry?.backendPath ||
+          nasMountPath ||
+          '/EntenCenter-Backend';
+        setNasStorage(buildBridgeStorageStats(cleanCatalog, activeMount));
+        setStatistics(buildBridgeStatistics(cleanCatalog));
+        if (activeBridgeTarget) {
+          const backendRoot = activeMount.replace(/\/+$/, '');
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: JSON.stringify(cleanCatalog, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return;
+      }
+
+      setLibraryItems((prev) => prev.map(mergePatchSafely));
+      if (patch.customCoverUrl) {
+        void fetch(`/api/nas/library/items/${encodeURIComponent(mediaId)}/cover`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders,
+          },
+          body: JSON.stringify({ coverUrl: patch.customCoverUrl }),
+        }).catch(() => null);
+      }
+    },
+    [
+      token,
+      effectiveSyncedBackendPath,
+      fallbackBuffer?.nasConnection?.backendPath,
+      matchedProvisionedEntry?.backendPath,
+      nasMountPath,
+      activeBridgeTarget,
+      authHeaders,
+    ]
+  );
+
+  const handleOpenCalendarSection = useCallback(() => setSection('calendar'), []);
+  const handleOpenFilmStartsSection = useCallback(() => setSection('filmstarts'), []);
+  const handleOpenAssistantSection = useCallback(() => setSection('chat'), []);
+  const handleOpenProfileSection = useCallback(() => setSection('profile'), []);
 
   if (!token || !user) {
     return <LoginScreen onAuthenticated={handleAuthenticated} />;
@@ -4508,661 +4744,6 @@ export default function App() {
                     </span>
                   )}
                 </button>
-
-                {nasStatusMenuOpen && (
-                  <div
-                    className={`absolute right-0 top-12 bg-[#121722] border border-slate-700/90 rounded-xl shadow-2xl p-3.5 space-y-2.5 z-50 max-h-[calc(100dvh-7.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] overflow-y-auto transition-all ${
-                      nasDeepDiagResult || nasDeepDiagLoading || nasDeepDiagError
-                        ? 'w-[min(94vw,42rem)]'
-                        : 'w-80'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-                      <span className="text-xs font-semibold text-white">
-                        NAS-Verbindung in Echtzeit
-                      </span>
-                      <span
-                        className={`text-[11px] font-medium ${
-                          nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
-                            ? 'text-emerald-400'
-                            : nasWakeBusy || bridgeHealthStatus === 'waking' || bridgeHealthStatus === 'sleeping'
-                              ? 'text-amber-300'
-                              : nasConnStatus === 'offline'
-                                ? 'text-rose-400'
-                                : 'text-amber-300'
-                        }`}
-                      >
-                        {nasWakeBusy || bridgeHealthStatus === 'waking'
-                          ? 'Wecke NAS aus Ruhemodus…'
-                          : isFallbackMode
-                            ? nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
-                              ? isSetupCompleted
-                                ? 'FRITZ!NAS Verbunden'
-                                : 'FRITZ!NAS / Bridge Online'
-                              : bridgeHealthStatus === 'sleeping'
-                                ? 'Ruhemodus / Standby'
-                                : isNasStorageSynced || isBridgeActive
-                                  ? isSetupCompleted
-                                    ? 'NAS Direkt aktiv'
-                                    : 'Storage-Bridge aktiv'
-                                  : 'On-Device-Puffer bereit'
-                            : nasConnStatus === 'connected'
-                              ? 'Verbunden'
-                              : nasConnStatus === 'offline'
-                                ? 'Offline'
-                                : 'Wiederverbinden'}
-                      </span>
-                    </div>
-
-                    <div className="space-y-1.5 text-xs">
-                      <div className="flex items-center justify-between text-slate-400">
-                        <span>Kanal</span>
-                        <span className="text-slate-200 font-medium text-right max-w-[205px] truncate">
-                          {isFallbackMode
-                            ? isSetupCompleted
-                              ? 'FRITZ!NAS Direkt (SMB :445 + Web)'
-                              : bridgeTransportLabel ||
-                                (nasConnStatus === 'connected' || isBridgeActive
-                                  ? 'FRITZ!NAS / Storage-Bridge (Direkt)'
-                                  : 'On-Device-Puffer')
-                            : nasTransport === 'websocket'
-                              ? 'WebSocket (/ws/nas-status)'
-                              : 'HTTP-Polling (Fallback)'}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-slate-400">
-                        <span>Antwortzeit</span>
-                        <span className="font-mono text-slate-200 tabular-nums">
-                          {nasLatencyMs !== null ? `${nasLatencyMs} ms` : '—'}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-slate-400">
-                        <span>Heim-NAS</span>
-                        <span
-                          title={effectiveBridgeHost || getEffectiveNasOrigin()}
-                          className="font-mono text-[11px] text-amber-300 truncate max-w-[185px]"
-                        >
-                          {(
-                            effectiveBridgeHost ||
-                            fallbackServerInput.trim() ||
-                            getEffectiveNasOrigin()
-                          ).replace(/^https?:\/\//, '')}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-slate-400">
-                        <span>Mount-Pfad</span>
-                        <span className="font-mono text-[11px] text-slate-300 truncate max-w-[175px]">
-                          {fallbackBuffer?.nasConnection?.backendPath ||
-                            matchedProvisionedEntry?.backendPath ||
-                            nasMountPath}
-                        </span>
-                      </div>
-                      {nasCatalogCount !== null && (
-                        <div className="flex items-center justify-between text-slate-400">
-                          <span>NAS-Katalog</span>
-                          <span className="font-mono text-slate-200 tabular-nums">
-                            {nasCatalogCount} Titel
-                          </span>
-                        </div>
-                      )}
-                      {nasLastHeartbeat && (
-                        <div className="flex items-center justify-between text-slate-400">
-                          <span>Letzter Check</span>
-                          <span className="font-mono text-slate-200 tabular-nums">
-                            {new Date(nasLastHeartbeat).toLocaleTimeString('de-DE')}
-                          </span>
-                        </div>
-                      )}
-                      {sharedNasCert && (
-                        <div className="flex items-center justify-between gap-2 text-slate-400">
-                          <span className="flex items-center gap-1">
-                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>Zertifikat</span>
-                          </span>
-                          <span className="flex items-center gap-1.5 min-w-0">
-                            <span
-                              title={`${sharedNasCert.subject} (${sharedNasCert.fingerprint256})`}
-                              className="font-mono text-[11px] text-emerald-300 truncate max-w-[130px]"
-                            >
-                              {sharedNasCert.label || sharedNasCert.subject || 'NAS-Zertifikat'}
-                            </span>
-                            <a
-                              href={resolveNasUrl('/api/nas/network/certificate/download')}
-                              download={sharedNasCert.fileName || 'entencenter-nas-cert.pem'}
-                              className="text-[10px] text-amber-300 hover:text-amber-200 underline shrink-0"
-                            >
-                              .pem
-                            </a>
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void handleManualStatusCheck()}
-                        className="w-full py-2 px-3 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Verbindung jetzt prüfen</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={nasWakeBusy}
-                        onClick={() => void handleWakeNasDevice(false)}
-                        className="w-full py-2 px-3 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 border border-emerald-500/45 text-xs font-semibold text-emerald-200 flex items-center justify-center gap-1.5 transition-colors"
-                      >
-                        <Power className={`w-3.5 h-3.5 ${nasWakeBusy ? 'animate-spin' : ''}`} />
-                        <span>
-                          {nasWakeBusy
-                            ? 'Wecke FRITZ!NAS / Speicher…'
-                            : 'FRITZ!NAS aufwecken (Ruhemodus)'}
-                        </span>
-                      </button>
-
-                      {isFallbackMode && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!isSetupCompleted) {
-                              setNasStatusMenuOpen(false);
-                              void handleCompleteSetupAndExit(false);
-                            } else {
-                              setManualSetupReopen(true);
-                              setFallbackCardExpanded(true);
-                              setNasStatusMenuOpen(false);
-                            }
-                          }}
-                          className={`w-full py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
-                            !isSetupCompleted
-                              ? 'bg-emerald-400 hover:bg-emerald-300 border-emerald-400 text-slate-950'
-                              : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>
-                            {!isSetupCompleted
-                              ? 'Profileinrichtung abschließen & beenden'
-                              : 'NAS-Einrichtung & Backend-Optionen öffnen'}
-                          </span>
-                        </button>
-                      )}
-
-                      <div className="flex items-center justify-between text-[11px] text-slate-400 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setShowWakeMacInput((v) => !v)}
-                          className="hover:text-slate-200 underline"
-                        >
-                          {showWakeMacInput
-                            ? 'MAC-Feld ausblenden'
-                            : nasMacInput
-                              ? `WoL-MAC: ${nasMacInput}`
-                              : 'Optionale WoL-MAC hinterlegen'}
-                        </button>
-                      </div>
-
-                      {showWakeMacInput && (
-                        <input
-                          type="text"
-                          value={nasMacInput}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setNasMacInput(val);
-                            if (effectiveBridgeHost) {
-                              saveNasMacAddress(effectiveBridgeHost, val);
-                            }
-                          }}
-                          placeholder="MAC-Adresse (z. B. AA:BB:CC:DD:EE:FF)"
-                          aria-label="Optionale NAS MAC-Adresse für Wake-on-LAN"
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-700 text-[11px] font-mono text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
-                        />
-                      )}
-
-                      {nasWakeFeedback && (
-                        <p className="text-[11px] rounded-lg bg-[#0B0E14] border border-slate-800 px-2.5 py-1.5 text-slate-200">
-                          {nasWakeFeedback}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="pt-2 border-t border-slate-800/90 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="nas-deep-diag-target"
-                          className="text-[11px] font-medium text-slate-400"
-                        >
-                          Ziel-Adresse für Analyse (optional)
-                        </label>
-                        {nasDeepDiagResult && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setNasDeepDiagResult(null);
-                              setNasDeepDiagError(null);
-                            }}
-                            className="text-[11px] text-slate-400 hover:text-white flex items-center gap-1"
-                            title="Analyseergebnis ausblenden"
-                          >
-                            <X className="w-3 h-3" />
-                            <span>Ausblenden</span>
-                          </button>
-                        )}
-                      </div>
-                      <input
-                        id="nas-deep-diag-target"
-                        type="text"
-                        value={nasDeepDiagTarget}
-                        onChange={(e) => setNasDeepDiagTarget(e.target.value)}
-                        placeholder={
-                          (fallbackServerInput.trim() || getEffectiveNasOrigin()).replace(
-                            /^https?:\/\//,
-                            ''
-                          ) || 'z. B. http://192.168.178.69'
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-700/90 focus:border-amber-400/70 focus:outline-none text-xs font-mono text-slate-200 placeholder:text-slate-500"
-                      />
-                      <button
-                        type="button"
-                        disabled={nasDeepDiagLoading}
-                        onClick={() => void handleRunDeepNetworkDiagnostics()}
-                        className="w-full py-2 px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 border border-amber-400/45 text-xs font-semibold text-amber-200 flex items-center justify-center gap-1.5 transition-colors"
-                      >
-                        {nasDeepDiagLoading ? (
-                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-300" />
-                        ) : (
-                          <Radar className="w-3.5 h-3.5 text-amber-300" />
-                        )}
-                        <span>
-                          {nasDeepDiagLoading
-                            ? 'Analysiere ICMP-Ping, Route & Ports...'
-                            : 'Tiefergehende Netzwerkanalyse'}
-                        </span>
-                      </button>
-
-                      {/* Alternative zu Port 3000 & Automatischer Port-Scan */}
-                      <div className="rounded-lg bg-[#0B0E14] border border-slate-800 p-2 space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <label
-                            htmlFor="app-popover-alt-port"
-                            className="text-[10px] font-medium text-slate-400"
-                          >
-                            Alt. Port zu :3000
-                          </label>
-                          <select
-                            id="app-popover-alt-port"
-                            value={appPreferredAltPort}
-                            onChange={(e) => {
-                              const next = Number(e.target.value) || 3001;
-                              setAppPreferredAltPort(next);
-                              setPreferredAlternativePort(next);
-                            }}
-                            className="px-1.5 py-0.5 rounded bg-[#121722] border border-slate-700 text-[10px] font-mono text-amber-300"
-                          >
-                            {DEFAULT_ALTERNATIVE_PORTS.map((portNum) => (
-                              <option key={portNum} value={portNum}>
-                                :{portNum}
-                              </option>
-                            ))}
-                          </select>
-                          <label className="inline-flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={appAutoPortFallback}
-                              onChange={(e) => {
-                                const next = e.target.checked;
-                                setAppAutoPortFallback(next);
-                                setAutoPortFallbackEnabled(next);
-                              }}
-                              className="accent-amber-400 rounded"
-                            />
-                            <span>Auto-Fallback</span>
-                          </label>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={appPortScanBusy}
-                          onClick={() => void handleRunAppPortScan()}
-                          className="w-full py-1.5 px-2.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-60 border border-slate-700 text-[11px] font-medium text-amber-200 flex items-center justify-center gap-1.5 transition-colors"
-                        >
-                          <Radar className={`w-3.5 h-3.5 ${appPortScanBusy ? 'animate-spin' : ''}`} />
-                          <span>
-                            {appPortScanBusy ? 'Scanne Ausweichports…' : 'Port-Scan (Alt. zu :3000)'}
-                          </span>
-                        </button>
-                        {appPortScanResult && (
-                          <div className="space-y-1.5 pt-1 border-t border-slate-800/80 text-[10px]">
-                            <p className="text-slate-300 leading-snug">{appPortScanResult.summary}</p>
-                            <div className="flex flex-wrap gap-1">
-                              {appPortScanResult.recommendedBaseUrl && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleAdoptAppScannedUrl(
-                                      appPortScanResult.recommendedBaseUrl!,
-                                      appPortScanResult.recommendedPort ?? undefined
-                                    )
-                                  }
-                                  className="px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/50 text-emerald-200 font-mono font-semibold"
-                                >
-                                  Übernehmen: {appPortScanResult.recommendedBaseUrl}
-                                </button>
-                              )}
-                              {appPortScanResult.ports
-                                .filter((p) => p.isEntenCenter || p.tcpOpen)
-                                .map((p) => {
-                                  const entryUrl = `${p.scheme === 'https' ? 'https' : 'http'}://${appPortScanResult.hostname}:${p.port}`;
-                                  return (
-                                    <button
-                                      key={`pop-scan-${p.scheme}-${p.port}`}
-                                      type="button"
-                                      onClick={() => handleAdoptAppScannedUrl(entryUrl, p.port)}
-                                      className={`px-1.5 py-0.5 rounded border font-mono ${
-                                        p.isEntenCenter
-                                          ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
-                                          : 'bg-[#121722] border-slate-700 text-amber-200'
-                                      }`}
-                                      title={p.label}
-                                    >
-                                      {p.scheme}:{p.port}{' '}
-                                      {p.isEntenCenter
-                                        ? '✓'
-                                        : p.httpStatus
-                                          ? `HTTP ${p.httpStatus}`
-                                          : 'offen'}
-                                    </button>
-                                  );
-                                })}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {nasDeepDiagError && (
-                        <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/40 text-xs text-rose-200 flex items-start gap-2">
-                          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                          <span>{nasDeepDiagError}</span>
-                        </div>
-                      )}
-
-                      {nasDeepDiagResult && (
-                        <div className="space-y-2.5 pt-1 text-xs">
-                          <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-[11px]">
-                            <span className="font-mono text-slate-200 truncate">
-                              {nasDeepDiagResult.hostname}
-                              {nasDeepDiagResult.resolvedIp &&
-                              nasDeepDiagResult.resolvedIp !== nasDeepDiagResult.hostname
-                                ? ` (${nasDeepDiagResult.resolvedIp})`
-                                : ''}
-                              :{nasDeepDiagResult.targetPort}
-                            </span>
-                            <span className="font-mono text-slate-400 tabular-nums">
-                              {nasDeepDiagResult.scope === 'lan' ? 'LAN' : 'Remote'} ·{' '}
-                              {nasDeepDiagResult.executedOn === 'android_native'
-                                ? 'Android-Nativ'
-                                : nasDeepDiagResult.executedOn === 'server'
-                                  ? 'Server'
-                                  : 'Browser'}{' '}
-                              · {nasDeepDiagResult.durationMs} ms
-                            </span>
-                          </div>
-
-                          {nasDeepDiagResult.fritzBoxInfo?.detected && (
-                            <div className="p-2.5 rounded-lg bg-sky-500/10 border border-sky-500/45 space-y-1.5">
-                              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                <div className="flex items-center gap-1.5 font-semibold text-sky-200">
-                                  <Wifi className="w-4 h-4 text-sky-400 shrink-0" />
-                                  <span>{nasDeepDiagResult.fritzBoxInfo.friendlyName}</span>
-                                </div>
-                                <span className="px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-500/35 font-mono text-[10px] text-sky-200">
-                                  /login_sid.lua aktiv
-                                  {nasDeepDiagResult.fritzBoxInfo.requiresAuth ? ' · Login nötig' : ''}
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-slate-200 leading-relaxed">
-                                {nasDeepDiagResult.fritzBoxInfo.httpAvailable
-                                  ? 'HTTP (Port 80) erreichbar'
-                                  : 'HTTP (Port 80) nicht aktiv'}
-                                {' · '}
-                                {nasDeepDiagResult.fritzBoxInfo.httpsAvailable
-                                  ? 'HTTPS (Port 443) erreichbar'
-                                  : nasDeepDiagResult.fritzBoxInfo.httpsError
-                                    ? `HTTPS-Hinweis: ${nasDeepDiagResult.fritzBoxInfo.httpsError} (automatischer HTTP-Fallback im LAN aktiv)`
-                                    : 'HTTPS nicht aktiv (HTTP :80 wird automatisch genutzt)'}
-                              </p>
-                              {nasDeepDiagResult.fritzBoxInfo.requiresAuth && (
-                                <p className="text-[11px] text-amber-200">
-                                  Vor dem Zugriff auf FRITZ!NAS werden die FRITZ!Box-Zugangsdaten
-                                  (Benutzername optional + Kennwort) benötigt.
-                                </p>
-                              )}
-                            </div>
-                          )}
-
-                          {/* Hervorgehobene HTTP-400-Fehler-Analyse (Firewall / Port-Konflikt / Proxy) */}
-                          {nasDeepDiagResult.http400Analysis?.detected && (() => {
-                            const isFritzHttp400 =
-                              Boolean(nasDeepDiagResult.fritzBoxInfo?.detected) &&
-                              (nasDeepDiagResult.http400Analysis.port === 80 ||
-                                nasDeepDiagResult.http400Analysis.port === 443);
-                            return (
-                              <div
-                                className={`p-2.5 rounded-lg border space-y-1.5 ${
-                                  isFritzHttp400
-                                    ? 'bg-amber-500/10 border-amber-500/45'
-                                    : 'bg-rose-500/10 border-rose-500/50'
-                                }`}
-                              >
-                                <div className="flex items-start gap-2">
-                                  <ShieldAlert
-                                    className={`w-4 h-4 shrink-0 mt-0.5 ${
-                                      isFritzHttp400 ? 'text-amber-400' : 'text-rose-400'
-                                    }`}
-                                  />
-                                  <div className="min-w-0 flex-1 space-y-1">
-                                    <div className="flex flex-wrap items-center justify-between gap-1">
-                                      <span
-                                        className={`font-semibold ${
-                                          isFritzHttp400 ? 'text-amber-200' : 'text-rose-200'
-                                        }`}
-                                      >
-                                        {isFritzHttp400
-                                          ? `FRITZ!Box Web/NAS auf Port ${nasDeepDiagResult.http400Analysis.port} (HTTP ${nasDeepDiagResult.http400Analysis.statusCode})`
-                                          : `HTTP ${nasDeepDiagResult.http400Analysis.statusCode} auf Port ${nasDeepDiagResult.http400Analysis.port}`}
-                                      </span>
-                                      {nasDeepDiagResult.http400Analysis.serverHeader && (
-                                        <span className="px-1.5 py-0.5 rounded bg-[#0B0E14] border border-slate-700 font-mono text-[10px] text-slate-200">
-                                          Server: {nasDeepDiagResult.http400Analysis.serverHeader}
-                                        </span>
-                                      )}
-                                    </div>
-                                    <p
-                                      className={`text-[11px] leading-relaxed ${
-                                        isFritzHttp400 ? 'text-amber-100/90' : 'text-rose-100/90'
-                                      }`}
-                                    >
-                                      {nasDeepDiagResult.http400Analysis.summary}
-                                    </p>
-                                    <ul className="space-y-1 pt-0.5 text-[11px] text-slate-200">
-                                      {nasDeepDiagResult.http400Analysis.hints.map((hint, idx) => (
-                                        <li key={idx} className="flex items-start gap-1.5">
-                                          <span className="text-amber-300 font-mono shrink-0">
-                                            {idx + 1}.
-                                          </span>
-                                          <span className="leading-relaxed">{hint}</span>
-                                        </li>
-                                      ))}
-                                    </ul>
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })()}
-
-                          {/* Findings / Erkannte Ursachen */}
-                          {(() => {
-                            const visibleFindings = nasDeepDiagResult.http400Analysis?.detected
-                              ? nasDeepDiagResult.findings.filter(
-                                  (f) => !/^HTTP_\d+_CONFLICT$/i.test(f.code)
-                                )
-                              : nasDeepDiagResult.findings;
-                            return (
-                              visibleFindings.length > 0 && (
-                                <div className="space-y-1.5">
-                                  {visibleFindings.map((finding, idx) => {
-                                    const tone =
-                                      finding.severity === 'ok'
-                                        ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
-                                        : finding.severity === 'error'
-                                          ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
-                                          : finding.severity === 'warn'
-                                            ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
-                                            : 'bg-slate-800/70 border-slate-700 text-slate-200';
-                                    return (
-                                      <div
-                                        key={`${finding.code}-${idx}`}
-                                        className={`p-2 rounded-lg border text-[11px] space-y-0.5 ${tone}`}
-                                      >
-                                        <div className="font-semibold flex items-center gap-1.5">
-                                          {finding.severity === 'ok' ? (
-                                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                          ) : finding.severity === 'info' ? (
-                                            <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                                          ) : (
-                                            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                                          )}
-                                          <span>{finding.title}</span>
-                                        </div>
-                                        <p className="text-slate-300 leading-snug">{finding.detail}</p>
-                                        <p className="text-amber-200/95 leading-snug">
-                                          Tipp: {finding.recommendation}
-                                        </p>
-                                      </div>
-                                    );
-                                  })}
-                                </div>
-                              )
-                            );
-                          })()}
-
-                          {/* ICMP-Ping & DNS Metriken */}
-                          <div className="grid grid-cols-2 gap-2">
-                            <div className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1">
-                              <div className="flex items-center justify-between text-[11px] text-slate-400">
-                                <span>
-                                  {nasDeepDiagResult.ping.method === 'icmp'
-                                    ? 'ICMP-Ping'
-                                    : 'TCP-SYN Ping'}
-                                </span>
-                                <span
-                                  className={
-                                    nasDeepDiagResult.ping.reachable
-                                      ? 'text-emerald-400 font-medium'
-                                      : 'text-rose-400 font-medium'
-                                  }
-                                >
-                                  {nasDeepDiagResult.ping.reachable ? 'Erreichbar' : 'Verlust'}
-                                </span>
-                              </div>
-                              <div className="font-mono text-[11px] text-slate-200 tabular-nums">
-                                {nasDeepDiagResult.ping.received}/{nasDeepDiagResult.ping.sent} Pakete (
-                                {nasDeepDiagResult.ping.packetLossPercent}% Verlust)
-                              </div>
-                              <div className="font-mono text-[11px] text-slate-400 tabular-nums">
-                                {nasDeepDiagResult.ping.avgMs !== null
-                                  ? `${nasDeepDiagResult.ping.minMs ?? nasDeepDiagResult.ping.avgMs} / ${nasDeepDiagResult.ping.avgMs} / ${nasDeepDiagResult.ping.maxMs ?? nasDeepDiagResult.ping.avgMs} ms`
-                                  : 'Keine RTT-Werte'}
-                              </div>
-                            </div>
-
-                            <div className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1">
-                              <div className="flex items-center justify-between text-[11px] text-slate-400">
-                                <span>DNS & Gateway</span>
-                                <span
-                                  className={
-                                    nasDeepDiagResult.dns.ok
-                                      ? 'text-emerald-400 font-medium'
-                                      : 'text-rose-400 font-medium'
-                                  }
-                                >
-                                  {nasDeepDiagResult.dns.ok ? 'OK' : 'Fehler'}
-                                </span>
-                              </div>
-                              <div className="font-mono text-[11px] text-slate-200 truncate">
-                                IP: {nasDeepDiagResult.dns.resolvedIp || '—'}
-                              </div>
-                              <div className="font-mono text-[11px] text-slate-400 truncate">
-                                GW: {nasDeepDiagResult.traceroute.gatewayIp || 'Direkt/Lokal'}
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Traceroute / Hop-Pfad-Äquivalent */}
-                          <div className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1.5">
-                            <div className="flex items-center justify-between text-[11px]">
-                              <span className="font-medium text-slate-300 flex items-center gap-1.5">
-                                <Terminal className="w-3.5 h-3.5 text-amber-400" />
-                                <span>
-                                  Routen-Analyse ({nasDeepDiagResult.traceroute.method})
-                                </span>
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-slate-400">
-                              {nasDeepDiagResult.traceroute.summary}
-                            </p>
-                            {nasDeepDiagResult.traceroute.hops.length > 0 && (
-                              <div className="space-y-1">
-                                {nasDeepDiagResult.traceroute.hops.map((hop) => (
-                                  <div
-                                    key={hop.hop}
-                                    className="flex items-center justify-between gap-2 text-[11px] font-mono bg-[#121722]/90 px-2 py-1 rounded border border-slate-800/80"
-                                  >
-                                    <div className="flex items-center gap-1.5 min-w-0">
-                                      <span className="text-slate-500 w-5 shrink-0">
-                                        #{hop.hop}
-                                      </span>
-                                      <span
-                                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                          hop.status === 'timeout'
-                                            ? 'bg-rose-400'
-                                            : hop.status === 'gateway'
-                                              ? 'bg-amber-400'
-                                              : 'bg-emerald-400'
-                                        }`}
-                                      />
-                                      <span className="text-slate-200 truncate" title={hop.host}>
-                                        {hop.host}
-                                      </span>
-                                    </div>
-                                    <div className="flex items-center gap-2 shrink-0 text-[10px]">
-                                      {hop.note && (
-                                        <span className="text-slate-400 hidden sm:inline">
-                                          {hop.note}
-                                        </span>
-                                      )}
-                                      <span className="text-amber-300 tabular-nums">
-                                        {hop.rttMs !== null ? `${hop.rttMs} ms` : '*'}
-                                      </span>
-                                    </div>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-
-                          {/* Detaillierte Standardport-Vergleichstabelle (3000, 3001, 8080, 80, 443, 8443) + NAS-Speicherports */}
-                          <NetworkPortComparisonTable
-                            result={nasDeepDiagResult}
-                            storageBridgeActive={isNasStorageSynced || isBridgeActive}
-                            backendPath={effectiveSyncedBackendPath}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
               </div>
             </div>
 
@@ -5969,14 +5550,15 @@ export default function App() {
               onDeleteCollection={handleDeleteCollection}
               onBatchAddWatchlist={handleBatchAddWatchlist}
               onStartPlaylist={handleStartPlaylist}
-              onOpenCalendar={() => setSection('calendar')}
-              onOpenFilmStarts={() => setSection('filmstarts')}
-              onOpenAssistant={() => setSection('chat')}
-              onOpenProfile={() => setSection('profile')}
+              onOpenCalendar={handleOpenCalendarSection}
+              onOpenFilmStarts={handleOpenFilmStartsSection}
+              onOpenAssistant={handleOpenAssistantSection}
+              onOpenProfile={handleOpenProfileSection}
               onToggleWatchlist={handleToggleWatchlist}
               onAddToQueue={handleAddToQueue}
               onPlayItem={handlePlayItem}
               onMarkWatchedState={handleMarkWatchedState}
+              onUpdateMediaMetadata={handleUpdateMediaMetadata}
               onEnrichMetadata={handleEnrichLibraryMetadata}
               enrichingMetadata={enrichingMetadata}
             />
@@ -6169,17 +5751,686 @@ export default function App() {
         </Suspense>
       )}
 
+      {/* Echtzeit-NAS-Verbindungsstatus & Netzwerkanalyse (Viewport-gesichertes Modal außerhalb des sticky Headers) */}
+      {nasStatusMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 flex items-start sm:items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="NAS-Verbindung in Echtzeit"
+          onClick={() => setNasStatusMenuOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full ${
+              nasDeepDiagResult || nasDeepDiagLoading || nasDeepDiagError
+                ? 'max-w-[min(44rem,calc(100vw-1rem))]'
+                : 'max-w-[min(24rem,calc(100vw-1rem))]'
+            } max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/90 rounded-2xl shadow-2xl overflow-hidden flex flex-col`}
+          >
+            <div className="px-4 py-3 border-b border-slate-800 bg-[#0F141E] flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-xs sm:text-sm font-semibold text-white truncate">
+                  NAS-Verbindung in Echtzeit
+                </span>
+                <span
+                  className={`text-[11px] font-medium shrink-0 ${
+                    nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
+                      ? 'text-emerald-400'
+                      : nasWakeBusy || bridgeHealthStatus === 'waking' || bridgeHealthStatus === 'sleeping'
+                        ? 'text-amber-300'
+                        : nasConnStatus === 'offline'
+                          ? 'text-rose-400'
+                          : 'text-amber-300'
+                  }`}
+                >
+                  {nasWakeBusy || bridgeHealthStatus === 'waking'
+                    ? 'Wecke NAS…'
+                    : isFallbackMode
+                      ? nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
+                        ? isSetupCompleted
+                          ? 'FRITZ!NAS Online'
+                          : 'Bridge Online'
+                        : bridgeHealthStatus === 'sleeping'
+                          ? 'Ruhemodus'
+                          : isNasStorageSynced || isBridgeActive
+                            ? 'NAS Direkt'
+                            : 'On-Device-Puffer'
+                      : nasConnStatus === 'connected'
+                        ? 'Verbunden'
+                        : nasConnStatus === 'offline'
+                          ? 'Offline'
+                          : 'Wiederverbinden'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNasStatusMenuOpen(false)}
+                aria-label="NAS-Statusfenster schließen"
+                className="p-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3.5 sm:p-4 space-y-2.5">
+              <div className="space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2 text-slate-400">
+                  <span>Kanal</span>
+                  <span className="text-slate-200 font-medium text-right truncate">
+                    {isFallbackMode
+                      ? isSetupCompleted
+                        ? 'FRITZ!NAS Direkt (SMB :445 + Web)'
+                        : bridgeTransportLabel ||
+                          (nasConnStatus === 'connected' || isBridgeActive
+                            ? 'FRITZ!NAS / Storage-Bridge (Direkt)'
+                            : 'On-Device-Puffer')
+                      : nasTransport === 'websocket'
+                        ? 'WebSocket (/ws/nas-status)'
+                        : 'HTTP-Polling (Fallback)'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-slate-400">
+                  <span>Antwortzeit</span>
+                  <span className="font-mono text-slate-200 tabular-nums">
+                    {nasLatencyMs !== null ? `${nasLatencyMs} ms` : '—'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-slate-400">
+                  <span>Heim-NAS</span>
+                  <span
+                    title={effectiveBridgeHost || getEffectiveNasOrigin()}
+                    className="font-mono text-[11px] text-amber-300 truncate max-w-[185px]"
+                  >
+                    {(
+                      effectiveBridgeHost ||
+                      fallbackServerInput.trim() ||
+                      getEffectiveNasOrigin()
+                    ).replace(/^https?:\/\//, '')}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-slate-400">
+                  <span>Mount-Pfad</span>
+                  <span className="font-mono text-[11px] text-slate-300 truncate max-w-[175px]">
+                    {fallbackBuffer?.nasConnection?.backendPath ||
+                      matchedProvisionedEntry?.backendPath ||
+                      nasMountPath}
+                  </span>
+                </div>
+                {nasCatalogCount !== null && (
+                  <div className="flex items-center justify-between text-slate-400">
+                    <span>NAS-Katalog</span>
+                    <span className="font-mono text-slate-200 tabular-nums">
+                      {nasCatalogCount} Titel
+                    </span>
+                  </div>
+                )}
+                {nasLastHeartbeat && (
+                  <div className="flex items-center justify-between text-slate-400">
+                    <span>Letzter Check</span>
+                    <span className="font-mono text-slate-200 tabular-nums">
+                      {new Date(nasLastHeartbeat).toLocaleTimeString('de-DE')}
+                    </span>
+                  </div>
+                )}
+                {sharedNasCert && (
+                  <div className="flex items-center justify-between gap-2 text-slate-400">
+                    <span className="flex items-center gap-1">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Zertifikat</span>
+                    </span>
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        title={`${sharedNasCert.subject} (${sharedNasCert.fingerprint256})`}
+                        className="font-mono text-[11px] text-emerald-300 truncate max-w-[130px]"
+                      >
+                        {sharedNasCert.label || sharedNasCert.subject || 'NAS-Zertifikat'}
+                      </span>
+                      <a
+                        href={resolveNasUrl('/api/nas/network/certificate/download')}
+                        download={sharedNasCert.fileName || 'entencenter-nas-cert.pem'}
+                        className="text-[10px] text-amber-300 hover:text-amber-200 underline shrink-0"
+                      >
+                        .pem
+                      </a>
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleManualStatusCheck()}
+                  className="w-full py-2 px-3 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Verbindung jetzt prüfen</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={nasWakeBusy}
+                  onClick={() => void handleWakeNasDevice(false)}
+                  className="w-full py-2 px-3 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-60 border border-emerald-500/45 text-xs font-semibold text-emerald-200 flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Power className={`w-3.5 h-3.5 ${nasWakeBusy ? 'animate-spin' : ''}`} />
+                  <span>
+                    {nasWakeBusy
+                      ? 'Wecke FRITZ!NAS / Speicher…'
+                      : 'FRITZ!NAS aufwecken (Ruhemodus)'}
+                  </span>
+                </button>
+
+                {isFallbackMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!isSetupCompleted) {
+                        setNasStatusMenuOpen(false);
+                        void handleCompleteSetupAndExit(false);
+                      } else {
+                        setManualSetupReopen(true);
+                        setFallbackCardExpanded(true);
+                        setNasStatusMenuOpen(false);
+                      }
+                    }}
+                    className={`w-full py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                      !isSetupCompleted
+                        ? 'bg-emerald-400 hover:bg-emerald-300 border-emerald-400 text-slate-950'
+                        : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>
+                      {!isSetupCompleted
+                        ? 'Profileinrichtung abschließen & beenden'
+                        : 'NAS-Einrichtung & Backend-Optionen öffnen'}
+                    </span>
+                  </button>
+                )}
+
+                <div className="flex items-center justify-between text-[11px] text-slate-400 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowWakeMacInput((v) => !v)}
+                    className="hover:text-slate-200 underline"
+                  >
+                    {showWakeMacInput
+                      ? 'MAC-Feld ausblenden'
+                      : nasMacInput
+                        ? `WoL-MAC: ${nasMacInput}`
+                        : 'Optionale WoL-MAC hinterlegen'}
+                  </button>
+                </div>
+
+                {showWakeMacInput && (
+                  <input
+                    type="text"
+                    value={nasMacInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setNasMacInput(val);
+                      if (effectiveBridgeHost) {
+                        saveNasMacAddress(effectiveBridgeHost, val);
+                      }
+                    }}
+                    placeholder="MAC-Adresse (z. B. AA:BB:CC:DD:EE:FF)"
+                    aria-label="Optionale NAS MAC-Adresse für Wake-on-LAN"
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-700 text-[11px] font-mono text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400"
+                  />
+                )}
+
+                {nasWakeFeedback && (
+                  <p className="text-[11px] rounded-lg bg-[#0B0E14] border border-slate-800 px-2.5 py-1.5 text-slate-200">
+                    {nasWakeFeedback}
+                  </p>
+                )}
+              </div>
+
+              <div className="pt-2 border-t border-slate-800/90 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="nas-deep-diag-target"
+                    className="text-[11px] font-medium text-slate-400"
+                  >
+                    Ziel-Adresse für Analyse (optional)
+                  </label>
+                  {nasDeepDiagResult && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNasDeepDiagResult(null);
+                        setNasDeepDiagError(null);
+                      }}
+                      className="text-[11px] text-slate-400 hover:text-white flex items-center gap-1"
+                      title="Analyseergebnis ausblenden"
+                    >
+                      <X className="w-3 h-3" />
+                      <span>Ausblenden</span>
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="nas-deep-diag-target"
+                  type="text"
+                  value={nasDeepDiagTarget}
+                  onChange={(e) => setNasDeepDiagTarget(e.target.value)}
+                  placeholder={
+                    (fallbackServerInput.trim() || getEffectiveNasOrigin()).replace(
+                      /^https?:\/\//,
+                      ''
+                    ) || 'z. B. http://192.168.178.69'
+                  }
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-700/90 focus:border-amber-400/70 focus:outline-none text-xs font-mono text-slate-200 placeholder:text-slate-500"
+                />
+                <button
+                  type="button"
+                  disabled={nasDeepDiagLoading}
+                  onClick={() => void handleRunDeepNetworkDiagnostics()}
+                  className="w-full py-2 px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 border border-amber-400/45 text-xs font-semibold text-amber-200 flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  {nasDeepDiagLoading ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                  ) : (
+                    <Radar className="w-3.5 h-3.5 text-amber-300" />
+                  )}
+                  <span>
+                    {nasDeepDiagLoading
+                      ? 'Analysiere ICMP-Ping, Route & Ports...'
+                      : 'Tiefergehende Netzwerkanalyse'}
+                  </span>
+                </button>
+
+                <div className="rounded-lg bg-[#0B0E14] border border-slate-800 p-2 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <label
+                      htmlFor="app-popover-alt-port"
+                      className="text-[10px] font-medium text-slate-400"
+                    >
+                      Alt. Port zu :3000
+                    </label>
+                    <select
+                      id="app-popover-alt-port"
+                      value={appPreferredAltPort}
+                      onChange={(e) => {
+                        const next = Number(e.target.value) || 3001;
+                        setAppPreferredAltPort(next);
+                        setPreferredAlternativePort(next);
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-[#121722] border border-slate-700 text-[10px] font-mono text-amber-300"
+                    >
+                      {DEFAULT_ALTERNATIVE_PORTS.map((portNum) => (
+                        <option key={portNum} value={portNum}>
+                          :{portNum}
+                        </option>
+                      ))}
+                    </select>
+                    <label className="inline-flex items-center gap-1 text-[10px] text-slate-400 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={appAutoPortFallback}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setAppAutoPortFallback(next);
+                          setAutoPortFallbackEnabled(next);
+                        }}
+                        className="accent-amber-400 rounded"
+                      />
+                      <span>Auto-Fallback</span>
+                    </label>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={appPortScanBusy}
+                    onClick={() => void handleRunAppPortScan()}
+                    className="w-full py-1.5 px-2.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-60 border border-slate-700 text-[11px] font-medium text-amber-200 flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Radar className={`w-3.5 h-3.5 ${appPortScanBusy ? 'animate-spin' : ''}`} />
+                    <span>
+                      {appPortScanBusy ? 'Scanne Ausweichports…' : 'Port-Scan (Alt. zu :3000)'}
+                    </span>
+                  </button>
+                  {appPortScanResult && (
+                    <div className="space-y-1.5 pt-1 border-t border-slate-800/80 text-[10px]">
+                      <p className="text-slate-300 leading-snug">{appPortScanResult.summary}</p>
+                      <div className="flex flex-wrap gap-1">
+                        {appPortScanResult.recommendedBaseUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleAdoptAppScannedUrl(
+                                appPortScanResult.recommendedBaseUrl!,
+                                appPortScanResult.recommendedPort ?? undefined
+                              )
+                            }
+                            className="px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/50 text-emerald-200 font-mono font-semibold"
+                          >
+                            Übernehmen: {appPortScanResult.recommendedBaseUrl}
+                          </button>
+                        )}
+                        {appPortScanResult.ports
+                          .filter((p) => p.isEntenCenter || p.tcpOpen)
+                          .map((p) => {
+                            const entryUrl = `${p.scheme === 'https' ? 'https' : 'http'}://${appPortScanResult.hostname}:${p.port}`;
+                            return (
+                              <button
+                                key={`pop-scan-${p.scheme}-${p.port}`}
+                                type="button"
+                                onClick={() => handleAdoptAppScannedUrl(entryUrl, p.port)}
+                                className={`px-1.5 py-0.5 rounded border font-mono ${
+                                  p.isEntenCenter
+                                    ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-200'
+                                    : 'bg-[#121722] border-slate-700 text-amber-200'
+                                }`}
+                                title={p.label}
+                              >
+                                {p.scheme}:{p.port}{' '}
+                                {p.isEntenCenter
+                                  ? '✓'
+                                  : p.httpStatus
+                                    ? `HTTP ${p.httpStatus}`
+                                    : 'offen'}
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {nasDeepDiagError && (
+                  <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/40 text-xs text-rose-200 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    <span>{nasDeepDiagError}</span>
+                  </div>
+                )}
+
+                {nasDeepDiagResult && (
+                  <div className="space-y-2.5 pt-1 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-[11px]">
+                      <span className="font-mono text-slate-200 truncate">
+                        {nasDeepDiagResult.hostname}
+                        {nasDeepDiagResult.resolvedIp &&
+                        nasDeepDiagResult.resolvedIp !== nasDeepDiagResult.hostname
+                          ? ` (${nasDeepDiagResult.resolvedIp})`
+                          : ''}
+                        :{nasDeepDiagResult.targetPort}
+                      </span>
+                      <span className="font-mono text-slate-400 tabular-nums">
+                        {nasDeepDiagResult.scope === 'lan' ? 'LAN' : 'Remote'} ·{' '}
+                        {nasDeepDiagResult.executedOn === 'android_native'
+                          ? 'Android-Nativ'
+                          : nasDeepDiagResult.executedOn === 'server'
+                            ? 'Server'
+                            : 'Browser'}{' '}
+                        · {nasDeepDiagResult.durationMs} ms
+                      </span>
+                    </div>
+
+                    {nasDeepDiagResult.fritzBoxInfo?.detected && (
+                      <div className="p-2.5 rounded-lg bg-sky-500/10 border border-sky-500/45 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 font-semibold text-sky-200">
+                            <Wifi className="w-4 h-4 text-sky-400 shrink-0" />
+                            <span>{nasDeepDiagResult.fritzBoxInfo.friendlyName}</span>
+                          </div>
+                          <span className="px-1.5 py-0.5 rounded bg-sky-950/80 border border-sky-500/35 font-mono text-[10px] text-sky-200">
+                            /login_sid.lua aktiv
+                            {nasDeepDiagResult.fritzBoxInfo.requiresAuth ? ' · Login nötig' : ''}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-200 leading-relaxed">
+                          {nasDeepDiagResult.fritzBoxInfo.httpAvailable
+                            ? 'HTTP (Port 80) erreichbar'
+                            : 'HTTP (Port 80) nicht aktiv'}
+                          {' · '}
+                          {nasDeepDiagResult.fritzBoxInfo.httpsAvailable
+                            ? 'HTTPS (Port 443) erreichbar'
+                            : nasDeepDiagResult.fritzBoxInfo.httpsError
+                              ? `HTTPS-Hinweis: ${nasDeepDiagResult.fritzBoxInfo.httpsError} (automatischer HTTP-Fallback im LAN aktiv)`
+                              : 'HTTPS nicht aktiv (HTTP :80 wird automatisch genutzt)'}
+                        </p>
+                        {nasDeepDiagResult.fritzBoxInfo.requiresAuth && (
+                          <p className="text-[11px] text-amber-200">
+                            Vor dem Zugriff auf FRITZ!NAS werden die FRITZ!Box-Zugangsdaten
+                            (Benutzername optional + Kennwort) benötigt.
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {nasDeepDiagResult.http400Analysis?.detected && (() => {
+                      const isFritzHttp400 =
+                        Boolean(nasDeepDiagResult.fritzBoxInfo?.detected) &&
+                        (nasDeepDiagResult.http400Analysis.port === 80 ||
+                          nasDeepDiagResult.http400Analysis.port === 443);
+                      return (
+                        <div
+                          className={`p-2.5 rounded-lg border space-y-1.5 ${
+                            isFritzHttp400
+                              ? 'bg-amber-500/10 border-amber-500/45'
+                              : 'bg-rose-500/10 border-rose-500/50'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2">
+                            <ShieldAlert
+                              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                isFritzHttp400 ? 'text-amber-400' : 'text-rose-400'
+                              }`}
+                            />
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <span
+                                  className={`font-semibold ${
+                                    isFritzHttp400 ? 'text-amber-200' : 'text-rose-200'
+                                  }`}
+                                >
+                                  {isFritzHttp400
+                                    ? `FRITZ!Box Web/NAS auf Port ${nasDeepDiagResult.http400Analysis.port} (HTTP ${nasDeepDiagResult.http400Analysis.statusCode})`
+                                    : `HTTP ${nasDeepDiagResult.http400Analysis.statusCode} auf Port ${nasDeepDiagResult.http400Analysis.port}`}
+                                </span>
+                                {nasDeepDiagResult.http400Analysis.serverHeader && (
+                                  <span className="px-1.5 py-0.5 rounded bg-[#0B0E14] border border-slate-700 font-mono text-[10px] text-slate-200">
+                                    Server: {nasDeepDiagResult.http400Analysis.serverHeader}
+                                  </span>
+                                )}
+                              </div>
+                              <p
+                                className={`text-[11px] leading-relaxed ${
+                                  isFritzHttp400 ? 'text-amber-100/90' : 'text-rose-100/90'
+                                }`}
+                              >
+                                {nasDeepDiagResult.http400Analysis.summary}
+                              </p>
+                              <ul className="space-y-1 pt-0.5 text-[11px] text-slate-200">
+                                {nasDeepDiagResult.http400Analysis.hints.map((hint, idx) => (
+                                  <li key={idx} className="flex items-start gap-1.5">
+                                    <span className="text-amber-300 font-mono shrink-0">
+                                      {idx + 1}.
+                                    </span>
+                                    <span className="leading-relaxed">{hint}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {(() => {
+                      const visibleFindings = nasDeepDiagResult.http400Analysis?.detected
+                        ? nasDeepDiagResult.findings.filter(
+                            (f) => !/^HTTP_\d+_CONFLICT$/i.test(f.code)
+                          )
+                        : nasDeepDiagResult.findings;
+                      return (
+                        visibleFindings.length > 0 && (
+                          <div className="space-y-1.5">
+                            {visibleFindings.map((finding, idx) => {
+                              const tone =
+                                finding.severity === 'ok'
+                                  ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+                                  : finding.severity === 'error'
+                                    ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+                                    : finding.severity === 'warn'
+                                      ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                                      : 'bg-slate-800/70 border-slate-700 text-slate-200';
+                              return (
+                                <div
+                                  key={`${finding.code}-${idx}`}
+                                  className={`p-2 rounded-lg border text-[11px] space-y-0.5 ${tone}`}
+                                >
+                                  <div className="font-semibold flex items-center gap-1.5">
+                                    {finding.severity === 'ok' ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                    ) : finding.severity === 'info' ? (
+                                      <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                                    ) : (
+                                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                    )}
+                                    <span>{finding.title}</span>
+                                  </div>
+                                  <p className="text-slate-300 leading-snug">{finding.detail}</p>
+                                  <p className="text-amber-200/95 leading-snug">
+                                    Tipp: {finding.recommendation}
+                                  </p>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )
+                      );
+                    })()}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-400">
+                          <span>
+                            {nasDeepDiagResult.ping.method === 'icmp'
+                              ? 'ICMP-Ping'
+                              : 'TCP-SYN Ping'}
+                          </span>
+                          <span
+                            className={
+                              nasDeepDiagResult.ping.reachable
+                                ? 'text-emerald-400 font-medium'
+                                : 'text-rose-400 font-medium'
+                            }
+                          >
+                            {nasDeepDiagResult.ping.reachable ? 'Erreichbar' : 'Verlust'}
+                          </span>
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-200 tabular-nums">
+                          {nasDeepDiagResult.ping.received}/{nasDeepDiagResult.ping.sent} Pakete (
+                          {nasDeepDiagResult.ping.packetLossPercent}% Verlust)
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-400 tabular-nums">
+                          {nasDeepDiagResult.ping.avgMs !== null
+                            ? `${nasDeepDiagResult.ping.minMs ?? nasDeepDiagResult.ping.avgMs} / ${nasDeepDiagResult.ping.avgMs} / ${nasDeepDiagResult.ping.maxMs ?? nasDeepDiagResult.ping.avgMs} ms`
+                            : 'Keine RTT-Werte'}
+                        </div>
+                      </div>
+
+                      <div className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-400">
+                          <span>DNS & Gateway</span>
+                          <span
+                            className={
+                              nasDeepDiagResult.dns.ok
+                                ? 'text-emerald-400 font-medium'
+                                : 'text-rose-400 font-medium'
+                            }
+                          >
+                            {nasDeepDiagResult.dns.ok ? 'OK' : 'Fehler'}
+                          </span>
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-200 truncate">
+                          IP: {nasDeepDiagResult.dns.resolvedIp || '—'}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-400 truncate">
+                          GW: {nasDeepDiagResult.traceroute.gatewayIp || 'Direkt/Lokal'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-medium text-slate-300 flex items-center gap-1.5">
+                          <Terminal className="w-3.5 h-3.5 text-amber-400" />
+                          <span>
+                            Routen-Analyse ({nasDeepDiagResult.traceroute.method})
+                          </span>
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        {nasDeepDiagResult.traceroute.summary}
+                      </p>
+                      {nasDeepDiagResult.traceroute.hops.length > 0 && (
+                        <div className="space-y-1">
+                          {nasDeepDiagResult.traceroute.hops.map((hop) => (
+                            <div
+                              key={hop.hop}
+                              className="flex items-center justify-between gap-2 text-[11px] font-mono bg-[#121722]/90 px-2 py-1 rounded border border-slate-800/80"
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-slate-500 w-5 shrink-0">
+                                  #{hop.hop}
+                                </span>
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    hop.status === 'timeout'
+                                      ? 'bg-rose-400'
+                                      : hop.status === 'gateway'
+                                        ? 'bg-amber-400'
+                                        : 'bg-emerald-400'
+                                  }`}
+                                />
+                                <span className="text-slate-200 truncate" title={hop.host}>
+                                  {hop.host}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0 text-[10px]">
+                                {hop.note && (
+                                  <span className="text-slate-400 hidden sm:inline">
+                                    {hop.note}
+                                  </span>
+                                )}
+                                <span className="text-amber-300 tabular-nums">
+                                  {hop.rttMs !== null ? `${hop.rttMs} ms` : '*'}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <NetworkPortComparisonTable
+                      result={nasDeepDiagResult}
+                      storageBridgeActive={isNasStorageSynced || isBridgeActive}
+                      backendPath={effectiveSyncedBackendPath}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Externer Audio-Player Dialog (wenn in Profil → Audio „Externer Player“ gewählt ist) */}
       {externalAudioItem && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="external-audio-title"
           onClick={() => setExternalAudioItem(null)}
         >
           <div
-            className="w-full max-w-lg bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl"
+            className="w-full max-w-[min(32rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-y-auto overscroll-contain shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">

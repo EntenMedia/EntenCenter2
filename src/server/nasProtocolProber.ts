@@ -2233,14 +2233,19 @@ export async function getSmbVolumeStats(params: {
   }
 }
 
-function inferScanMediaKind(name: string): 'movie' | 'series' | 'image' | 'music' | 'video' | 'other' {
+function inferScanMediaKind(name: string, dirPath = ''): 'movie' | 'series' | 'image' | 'music' | 'video' | 'other' {
   const lower = name.toLowerCase();
+  const normDir = `/${dirPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}/`.toLowerCase();
   if (/\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|tiff|tif|svg)$/.test(lower)) return 'image';
   if (/\.(mp3|flac|wav|ogg|oga|m4a|aac|opus|wma|m4b|aiff|aif|alac|ape|wv|mka|amr|mid|midi|ac3|dts)$/.test(lower)) return 'music';
-  if (/\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mts|mpg|mpeg|wmv|flv|f4v|3gp|3g2|ogv|vob|asf|divx|rmvb|m3u8|m3u)$/.test(lower)) {
-    if (/s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(lower)) return 'series';
-    if (/\.(mkv|m4v|avi|iso)$/.test(lower)) return 'movie';
-    return 'video';
+  if (/\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mts|mpg|mpeg|wmv|flv|f4v|3gp|3g2|ogv|vob|asf|divx|rmvb|m3u8|m3u|iso)$/.test(lower)) {
+    const isSeriesFile = /(?:^|[\s._(-])(?:s\d{1,2}\s*[._-]?\s*e\d{1,3}|\d{1,2}x\d{1,3})(?:$|[\s._)-])|\b(?:staffel|season)\s*\d+\b|\b(?:episode|folge)\s*\d+\b/i.test(lower);
+    const isSeriesDir = /\/(?:serien|series|tv[\s._-]?shows?|tv[\s._-]?serien|anime|doku[\s._-]?serien|staffel[\s._-]*\d*|season[\s._-]*\d*|s\d{1,2})(?:\/|$)/i.test(normDir);
+    const isShortClipDir = /\/(?:clips?|shorts?|reels?|camera|kamera|dcim|whatsapp(?:\s+video)?|handy|privat|homevideo|sample|trailer|musikvideos?|music[\s._-]?videos?)(?:\/|$)/i.test(normDir);
+    const isShortClipFile = /(?:^|[\s._-])(?:sample|trailer|teaser|whatsapp|vid[-_]\d{8}|pxl[-_]\d{8}|img[-_]\d{4}|mov[-_]\d{4}|dsc[-_]\d{4})(?:$|[\s._-])/i.test(lower);
+    if (isSeriesFile || isSeriesDir) return 'series';
+    if (isShortClipDir || isShortClipFile) return 'video';
+    return 'movie';
   }
   return 'other';
 }
@@ -2319,8 +2324,8 @@ export async function scanSmbMediaFolders(params: {
     if (!rootResolved) {
       return { ok: false, scannedFolders: [], files: [], error: 'SMB-Freigabe nicht gefunden.' };
     }
-    const maxFiles = Math.min(Math.max(params.maxFiles ?? 5000, 20), 12000);
-    const maxDepth = Math.min(Math.max(params.maxDepth ?? 10, 1), 14);
+    const maxFiles = Math.min(Math.max(params.maxFiles ?? 25000, 20), 50000);
+    const maxDepth = Math.min(Math.max(params.maxDepth ?? 12, 1), 16);
     const scannedFolders: string[] = [];
     const files: Array<{ name: string; path: string; dirPath: string; sizeBytes: number; inferredKind: 'movie' | 'series' | 'image' | 'music' | 'video' | 'other' }> = [];
     const visited = new Set<string>();
@@ -2344,7 +2349,7 @@ export async function scanSmbMediaFolders(params: {
       otherBytes: 0,
     };
 
-    while (queue.length > 0 && visited.size < 3000) {
+    while (queue.length > 0 && visited.size < 8000) {
       const next = queue.shift()!;
       const normDir = next.dirPath || '/';
       if (visited.has(normDir.toLowerCase())) continue;
@@ -2389,7 +2394,7 @@ export async function scanSmbMediaFolders(params: {
           const safeSize = Math.max(0, entry.sizeBytes || 0);
           scannedFilesCount += 1;
           scannedTotalBytes += safeSize;
-          const kind = inferScanMediaKind(entry.name);
+          const kind = inferScanMediaKind(entry.name, normDir);
           if (kind === 'movie') {
             mediaBreakdown.moviesCount += 1;
             mediaBreakdown.moviesBytes += safeSize;

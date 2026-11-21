@@ -1153,18 +1153,58 @@ object NasProtocolProbeHelper {
         for ((name, isDir, _) in topEntries) {
             if (!isDir) continue
             val lower = name.lowercase(Locale.US)
-            if (lower.startsWith(".") || lower == "fritz") continue
-            val childStats = smb2QueryFileSystemSize(sess, treeId, name) ?: continue
-            if (childStats.totalBytes <= 0L) continue
-            if (bestChild == null || childStats.totalBytes > bestChild.totalBytes) {
-                bestChild = childStats
+            if (lower.startsWith(".")) continue
+            val childStats = smb2QueryFileSystemSize(sess, treeId, name)
+            if (childStats != null && childStats.totalBytes > 0L) {
+                if (bestChild == null || childStats.totalBytes > bestChild.totalBytes) {
+                    bestChild = childStats
+                }
+                if (childStats.totalBytes >= 512L * 1024L * 1024L) {
+                    val key = "${childStats.totalBytes}:${childStats.freeBytes}"
+                    if (seenSizes.add(key)) {
+                        sumTotal += childStats.totalBytes
+                        sumFree += childStats.freeBytes
+                        largeUsbCount++
+                    }
+                }
             }
-            if (childStats.totalBytes >= 512L * 1024L * 1024L) {
-                val key = "${childStats.totalBytes}:${childStats.freeBytes}"
-                if (seenSizes.add(key)) {
-                    sumTotal += childStats.totalBytes
-                    sumFree += childStats.freeBytes
-                    largeUsbCount++
+        }
+
+        // Falls auf Ebene 1 nur interner Speicher (< 512 MB) lag (z. B. USB unter Unterordner /FRITZ oder /USB), Ebene 2 prüfen
+        if (largeUsbCount == 0 && topEntries.isNotEmpty()) {
+            var checkedSubdirs = 0
+            for ((name, isDir, _) in topEntries) {
+                if (!isDir || name.startsWith(".") || checkedSubdirs >= 24) continue
+                val (subFid, subOpen, _) = smb2Create(
+                    sess = sess,
+                    treeId = treeId,
+                    relWinPath = name,
+                    desiredAccess = 0x00100081L,
+                    fileAttributes = 0x00000010L,
+                    shareAccess = 0x00000007L,
+                    createDisposition = 1L,
+                    createOptions = 0x00000001L
+                )
+                if (subFid == null || subOpen != 0L) continue
+                val (subEntries, _) = smb2QueryDirectory(sess, treeId, subFid)
+                smb2Close(sess, treeId, subFid)
+                for ((subName, subIsDir, _) in subEntries) {
+                    if (!subIsDir || subName.startsWith(".") || checkedSubdirs >= 24) continue
+                    checkedSubdirs++
+                    val subPath = "$name\\$subName"
+                    val subStats = smb2QueryFileSystemSize(sess, treeId, subPath) ?: continue
+                    if (subStats.totalBytes <= 0L) continue
+                    if (bestChild == null || subStats.totalBytes > bestChild.totalBytes) {
+                        bestChild = subStats
+                    }
+                    if (subStats.totalBytes >= 512L * 1024L * 1024L) {
+                        val key = "${subStats.totalBytes}:${subStats.freeBytes}"
+                        if (seenSizes.add(key)) {
+                            sumTotal += subStats.totalBytes
+                            sumFree += subStats.freeBytes
+                            largeUsbCount++
+                        }
+                    }
                 }
             }
         }
@@ -2864,8 +2904,9 @@ object NasProtocolProbeHelper {
             .toString()
     }
 
-    private fun inferMediaKindForFilename(fileName: String): String {
+    private fun inferMediaKindForFilename(fileName: String, dirPath: String = ""): String {
         val lower = fileName.lowercase(Locale.US)
+        val normDir = "/${dirPath.trim().replace('\\', '/').trim('/')}/".lowercase(Locale.US)
         return when {
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
                 lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp") ||
@@ -2885,13 +2926,15 @@ object NasProtocolProbeHelper {
                 lower.endsWith(".flv") || lower.endsWith(".f4v") || lower.endsWith(".3gp") ||
                 lower.endsWith(".3g2") || lower.endsWith(".ogv") || lower.endsWith(".vob") ||
                 lower.endsWith(".asf") || lower.endsWith(".divx") || lower.endsWith(".rmvb") ||
-                lower.endsWith(".m3u8") || lower.endsWith(".m3u") -> {
-                if (Regex("s\\d{1,2}e\\d{1,2}|staffel|episode|folge", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-                    "series"
-                } else if (lower.endsWith(".mkv") || lower.endsWith(".m4v") || lower.endsWith(".avi") || lower.endsWith(".iso")) {
-                    "movie"
-                } else {
-                    "video"
+                lower.endsWith(".m3u8") || lower.endsWith(".m3u") || lower.endsWith(".iso") -> {
+                val isSeriesFile = Regex("(?:^|[\\s._(-])(?:s\\d{1,2}\\s*[._-]?\\s*e\\d{1,3}|\\d{1,2}x\\d{1,3})(?:$|[\\s._)-])|\\b(?:staffel|season)\\s*\\d+\\b|\\b(?:episode|folge)\\s*\\d+\\b", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+                val isSeriesDir = Regex("/(?:serien|series|tv[\\s._-]?shows?|tv[\\s._-]?serien|anime|doku[\\s._-]?serien|staffel[\\s._-]*\\d*|season[\\s._-]*\\d*|s\\d{1,2})(?:/|$)", RegexOption.IGNORE_CASE).containsMatchIn(normDir)
+                val isShortClipDir = Regex("/(?:clips?|shorts?|reels?|camera|kamera|dcim|whatsapp(?:\\s+video)?|handy|privat|homevideo|sample|trailer|musikvideos?|music[\\s._-]?videos?)(?:/|$)", RegexOption.IGNORE_CASE).containsMatchIn(normDir)
+                val isShortClipFile = Regex("(?:^|[\\s._-])(?:sample|trailer|teaser|whatsapp|vid[-_]\\d{8}|pxl[-_]\\d{8}|img[-_]\\d{4}|mov[-_]\\d{4}|dsc[-_]\\d{4})(?:$|[\\s._-])", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+                when {
+                    isSeriesFile || isSeriesDir -> "series"
+                    isShortClipDir || isShortClipFile -> "video"
+                    else -> "movie"
                 }
             }
             else -> "other"
@@ -3099,8 +3142,8 @@ object NasProtocolProbeHelper {
         val domain = req.optString("domainOrWorkgroup", "")
         val shareHint = req.optString("shareOrPath", "FRITZ.NAS")
         val scanMode = if (req.optString("scanMode", "all") == "selected") "selected" else "all"
-        val maxFiles = req.optInt("maxFiles", 5000).coerceIn(50, 12000)
-        val maxDepth = req.optInt("maxDepth", 10).coerceIn(1, 14)
+        val maxFiles = req.optInt("maxFiles", 25000).coerceIn(50, 50000)
+        val maxDepth = req.optInt("maxDepth", 12).coerceIn(1, 16)
         val rawFoldersArr = req.optJSONArray("folders")
         val requestedFolders = mutableListOf<String>()
         if (rawFoldersArr != null) {
@@ -3165,7 +3208,7 @@ object NasProtocolProbeHelper {
             var imagesCount = 0; var imagesBytes = 0L
             var otherCount = 0; var otherBytes = 0L
 
-            while (queue.isNotEmpty() && visitedDirs.size < 3000) {
+            while (queue.isNotEmpty() && visitedDirs.size < 8000) {
                 val (dirPath, depth) = queue.removeFirst()
                 val normDir = dirPath.ifBlank { "/" }
                 if (!visitedDirs.add(normDir.lowercase(Locale.US))) continue
@@ -3224,7 +3267,7 @@ object NasProtocolProbeHelper {
                         val size = rawSize.coerceAtLeast(0L)
                         scannedFilesCount++
                         scannedTotalBytes += size
-                        val kind = inferMediaKindForFilename(name)
+                        val kind = inferMediaKindForFilename(name, normDir)
                         when (kind) {
                             "movie" -> { moviesCount++; moviesBytes += size }
                             "series" -> { seriesCount++; seriesBytes += size }

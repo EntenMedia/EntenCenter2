@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Search,
@@ -44,6 +44,8 @@ import {
   ListVideo,
   Info,
   Clapperboard,
+  Globe,
+  Images,
 } from 'lucide-react';
 import { DEFAULT_ASSISTANT_AVATAR_URL, MARCENTE_ASSETS } from '../data/coverAssets';
 import {
@@ -61,10 +63,18 @@ import {
   HomeRowKey,
   HomeToggleKey,
   MediaKind,
+  MediaOnlineSearchCandidate,
   NasMediaItem,
   NasSavedCollection,
   NasSeriesEpisode,
 } from '../types/marcente';
+import { useDeviceDisplay } from '../lib/deviceDisplay';
+import { parseSeriesEpisodeInfo } from '../lib/mediaGrouping';
+import {
+  cleanMediaTitleForLookup,
+  fetchExtraCoverCandidatesForMedia,
+  searchMediaMetadataOnline,
+} from '../lib/internetMediaService';
 
 interface MediaLibraryViewProps {
   items: NasMediaItem[];
@@ -110,6 +120,7 @@ interface MediaLibraryViewProps {
     watched: boolean,
     episode?: { season: number; episode: number }
   ) => void;
+  onUpdateMediaMetadata?: (mediaId: string, patch: Partial<NasMediaItem>) => Promise<void> | void;
   onEnrichMetadata?: () => void;
   enrichingMetadata?: boolean;
 }
@@ -134,6 +145,292 @@ const SORT_LABELS: Record<SortOption, string> = {
   added_desc: 'Zuletzt hinzugefügt',
   duration_desc: 'Laufzeit (Längste zuerst)',
 };
+
+const getCardKindLabel = (kind: MediaKind): string => {
+  switch (kind) {
+    case 'movie':
+      return 'Film';
+    case 'series':
+      return 'Serie';
+    case 'image':
+      return 'Bild';
+    case 'music':
+      return 'Musik';
+    case 'video':
+      return 'Video';
+    case 'other':
+      return 'Sonstiges';
+  }
+};
+
+interface MediaPosterCardProps {
+  item: NasMediaItem;
+  compactWidth: boolean;
+  mode: 'default' | 'continue';
+  nextUnwatched?: NasSeriesEpisode;
+  isRecentlyQueued: boolean;
+  audioPlayerMode: AudioPlayerMode;
+  onOpenDetail: (mediaId: string) => void;
+  onPlayItem: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onToggleWatchlist: (mediaId: string) => void;
+  onQueueAdd: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onMarkWatchedState: (
+    mediaId: string,
+    scope: 'item' | 'episode',
+    watched: boolean
+  ) => void;
+}
+
+const MediaPosterCard = React.memo<MediaPosterCardProps>(
+  ({
+    item,
+    compactWidth,
+    mode,
+    nextUnwatched,
+    isRecentlyQueued,
+    audioPlayerMode,
+    onOpenDetail,
+    onPlayItem,
+    onToggleWatchlist,
+    onQueueAdd,
+    onMarkWatchedState,
+  }) => {
+    const isStreamable =
+      item.kind === 'movie' ||
+      item.kind === 'series' ||
+      item.kind === 'music' ||
+      item.kind === 'video';
+    const pct = Math.min(
+      100,
+      Math.round((item.watchedMinutes / Math.max(1, item.totalDurationMinutes)) * 100)
+    );
+    const seasonCount = item.episodes
+      ? new Set(item.episodes.map((e) => e.season)).size
+      : 1;
+    const episodeCount = item.episodes?.length ?? item.totalEpisodes ?? 0;
+
+    const handleCardOpen = () => {
+      if (mode === 'continue' && nextUnwatched) {
+        onPlayItem(item, nextUnwatched);
+      } else {
+        onOpenDetail(item.id);
+      }
+    };
+
+    return (
+      <article
+        className={`mc-card-perf group bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden flex flex-col justify-between hover:border-amber-400/60 transition-colors ${
+          compactWidth ? 'w-48 sm:w-56 shrink-0 snap-start' : 'w-full'
+        }`}
+      >
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={handleCardOpen}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              handleCardOpen();
+            }
+          }}
+          className="cursor-pointer focus:outline-none"
+        >
+          <div
+            data-preserve-dark="true"
+            className="relative aspect-[3/4] overflow-hidden bg-slate-900"
+          >
+            <img
+              src={item.customCoverUrl || item.coverUrl}
+              alt={item.title}
+              referrerPolicy="no-referrer"
+              loading="lazy"
+              decoding="async"
+              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+            />
+            <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
+
+            {isStreamable && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onQueueAdd(item, nextUnwatched);
+                }}
+                aria-label={`${item.title} zur Warteschlange hinzufügen`}
+                title="Zur Warteschlange hinzufügen"
+                className={`absolute top-3 left-3 w-9 h-9 rounded-full flex items-center justify-center border transition-colors shadow-md ${
+                  isRecentlyQueued
+                    ? 'bg-emerald-500 border-emerald-400 text-slate-950'
+                    : 'bg-black/75 border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60'
+                }`}
+              >
+                {isRecentlyQueued ? (
+                  <Check className="w-4 h-4" />
+                ) : (
+                  <ListPlus className="w-4 h-4" />
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleWatchlist(item.id);
+              }}
+              aria-pressed={Boolean(item.inWatchlist)}
+              aria-label={
+                item.inWatchlist
+                  ? `${item.title} von der Watchlist entfernen`
+                  : `${item.title} zur Watchlist hinzufügen`
+              }
+              title={
+                item.inWatchlist
+                  ? 'Von Watchlist entfernen'
+                  : 'Auf Watchlist setzen (später ansehen)'
+              }
+              className={`absolute top-3 right-3 w-9 h-9 rounded-full flex items-center justify-center border transition-colors shadow-md ${
+                item.inWatchlist
+                  ? 'bg-amber-400 border-amber-300 text-slate-950 hover:bg-amber-300'
+                  : 'bg-black/75 border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60'
+              }`}
+            >
+              <Bookmark className={`w-4 h-4 ${item.inWatchlist ? 'fill-current' : ''}`} />
+            </button>
+
+            {isStreamable &&
+              (Boolean(item.lastWatchedAt) ||
+                item.watchedMinutes > 0 ||
+                item.episodesWatchedCount > 0) && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onMarkWatchedState(item.id, 'item', false);
+                  }}
+                  aria-label={`${item.title} als ungesehen markieren`}
+                  title={
+                    item.kind === 'series'
+                      ? 'Ganze Serie als ungesehen markieren'
+                      : 'Als ungesehen markieren'
+                  }
+                  className="absolute bottom-3.5 left-3 w-9 h-9 rounded-full bg-black/75 border border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60 flex items-center justify-center shadow-md transition-colors"
+                >
+                  <EyeOff className="w-4 h-4" />
+                </button>
+              )}
+
+            {isStreamable ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPlayItem(item, nextUnwatched);
+                }}
+                aria-label={
+                  nextUnwatched
+                    ? `${item.title} S${String(nextUnwatched.season).padStart(2, '0')}E${String(
+                        nextUnwatched.episode
+                      ).padStart(2, '0')} abspielen`
+                    : item.kind === 'music' && audioPlayerMode === 'external'
+                      ? `${item.title} im externen Player öffnen`
+                      : `${item.title} abspielen`
+                }
+                title={
+                  item.kind === 'music' && audioPlayerMode === 'external'
+                    ? 'Im externen Audio-Player öffnen'
+                    : 'Abspielen'
+                }
+                className="absolute bottom-3.5 right-3.5 w-10 h-10 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shadow-lg transition-transform duration-200 group-hover:scale-105"
+              >
+                <Play className="w-4 h-4 fill-current ml-0.5" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenDetail(item.id);
+                }}
+                aria-label={`${item.title} öffnen`}
+                title="Datei auf dem NAS ansehen"
+                className="absolute bottom-3.5 right-3.5 w-10 h-10 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shadow-lg transition-transform duration-200 group-hover:scale-105"
+              >
+                <Eye className="w-4 h-4" />
+              </button>
+            )}
+
+            {isStreamable && item.watchedMinutes > 0 && (
+              <div className="absolute bottom-0 inset-x-0 h-1 bg-slate-800">
+                <div className="h-full bg-amber-400" style={{ width: `${pct}%` }} />
+              </div>
+            )}
+          </div>
+
+          <div className="p-3.5">
+            <h3 className="font-display text-sm font-semibold text-white group-hover:text-amber-300 transition-colors truncate">
+              {item.title}
+            </h3>
+            <div className="flex items-center gap-1.5 text-xs text-slate-400 mt-1">
+              <span>{getCardKindLabel(item.kind)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">{item.year}</span>
+              {(item.kind === 'movie' || item.kind === 'series') && item.fsk !== undefined && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums text-slate-300">FSK {item.fsk}</span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span className="truncate">{item.genre}</span>
+            </div>
+
+            {mode === 'continue' && nextUnwatched ? (
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <p className="text-xs text-amber-300 font-medium truncate tabular-nums">
+                  Folge S{String(nextUnwatched.season).padStart(2, '0')}E
+                  {String(nextUnwatched.episode).padStart(2, '0')} · {nextUnwatched.title}
+                </p>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenDetail(item.id);
+                  }}
+                  className="text-[11px] text-slate-400 hover:text-white underline shrink-0"
+                >
+                  Details
+                </button>
+              </div>
+            ) : item.kind === 'series' ? (
+              <p className="text-xs text-amber-300 mt-2 font-medium truncate tabular-nums">
+                {seasonCount} {seasonCount === 1 ? 'Staffel' : 'Staffeln'} · {episodeCount}{' '}
+                Folgen auf NAS
+                {item.seriesStatus === 'canceled' && (
+                  <span className="text-rose-400 font-semibold"> · Eingestellt</span>
+                )}
+                {item.seriesStatus === 'ended' && (
+                  <span className="text-sky-300 font-semibold"> · Beendet</span>
+                )}
+              </p>
+            ) : item.kind === 'image' || item.kind === 'other' ? (
+              <p className="text-xs text-slate-400 mt-2 truncate tabular-nums">
+                {item.fileFormat ?? (item.kind === 'image' ? 'Bilddatei' : 'Datei')}
+                {item.fileSize ? ` · ${item.fileSize}` : ''}
+              </p>
+            ) : (
+              <p className="text-xs text-slate-400 mt-2 truncate tabular-nums">
+                {item.totalDurationMinutes} Min.
+                {item.fileFormat ? ` · ${item.fileFormat}` : ''}
+              </p>
+            )}
+          </div>
+        </div>
+      </article>
+    );
+  }
+);
+MediaPosterCard.displayName = 'MediaPosterCard';
 
 export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   items,
@@ -168,9 +465,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onToggleWatchlist,
   onAddToQueue,
   onMarkWatchedState,
+  onUpdateMediaMetadata,
   onEnrichMetadata,
   enrichingMetadata = false,
 }) => {
+  const displayInfo = useDeviceDisplay();
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
   const [duckRadarIndex, setDuckRadarIndex] = useState(0);
   const [selectedCategory, setSelectedCategory] = useState<CategoryKey>('all');
@@ -194,10 +493,24 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [batchAddingWatchlist, setBatchAddingWatchlist] = useState(false);
   const [isVoiceListening, setIsVoiceListening] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [gridVisibleLimit, setGridVisibleLimit] = useState(48);
+  const [coverPickerOpen, setCoverPickerOpen] = useState(false);
+  const [coverLoadingMore, setCoverLoadingMore] = useState(false);
+  const [customCoverUrlInput, setCustomCoverUrlInput] = useState('');
+  const [manualSearchOpen, setManualSearchOpen] = useState(false);
+  const [manualSearchQuery, setManualSearchQuery] = useState('');
+  const [manualSearchKind, setManualSearchKind] = useState<'movie' | 'series'>('movie');
+  const [manualSearchLoading, setManualSearchLoading] = useState(false);
+  const [manualSearchResults, setManualSearchResults] = useState<MediaOnlineSearchCandidate[]>([]);
+  const [manualSearchFeedback, setManualSearchFeedback] = useState<string | null>(null);
   const speechRecRef = React.useRef<{
     stop: () => void;
     abort?: () => void;
   } | null>(null);
+
+  useEffect(() => {
+    setGridVisibleLimit(48);
+  }, [selectedCategory, selectedGenre, searchQuery, sortOption]);
 
   useEffect(() => {
     if (homeResetSignal > 0) {
@@ -339,19 +652,22 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     }
   };
 
-  const getNextUnwatchedEpisode = (item: NasMediaItem): NasSeriesEpisode | undefined => {
+  const getNextUnwatchedEpisode = useCallback((item: NasMediaItem): NasSeriesEpisode | undefined => {
     if (item.kind !== 'series' || !item.episodes?.length) return undefined;
     return item.episodes.find((ep) => !ep.watched);
-  };
+  }, []);
 
-  const triggerQueueAdd = (item: NasMediaItem, episode?: NasSeriesEpisode) => {
-    onAddToQueue(item, episode);
-    const key = episode ? `${item.id}-S${episode.season}E${episode.episode}` : item.id;
-    setRecentlyQueuedKey(key);
-    window.setTimeout(() => {
-      setRecentlyQueuedKey((prev) => (prev === key ? null : prev));
-    }, 1500);
-  };
+  const triggerQueueAdd = useCallback(
+    (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+      onAddToQueue(item, episode);
+      const key = episode ? `${item.id}-S${episode.season}E${episode.episode}` : item.id;
+      setRecentlyQueuedKey(key);
+      window.setTimeout(() => {
+        setRecentlyQueuedKey((prev) => (prev === key ? null : prev));
+      }, 1500);
+    },
+    [onAddToQueue]
+  );
 
   const selectedMedia = useMemo(
     () => items.find((i) => i.id === selectedMediaId) ?? null,
@@ -365,6 +681,25 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     );
   }, [selectedMedia]);
 
+  const availableCoverOptions = useMemo(() => {
+    if (!selectedMedia) return [] as string[];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const pushUrl = (raw?: string | null) => {
+      if (!raw || !raw.trim()) return;
+      const u = raw.trim();
+      if (seen.has(u)) return;
+      seen.add(u);
+      out.push(u);
+    };
+    pushUrl(selectedMedia.customCoverUrl);
+    pushUrl(selectedMedia.coverUrl);
+    for (const c of selectedMedia.coverCandidates ?? []) {
+      pushUrl(c);
+    }
+    return out;
+  }, [selectedMedia]);
+
   useEffect(() => {
     if (!selectedMedia) return;
     if (selectedMedia.currentEpisode) {
@@ -373,6 +708,30 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       setActiveSeason(availableSeasons[0]);
     }
   }, [selectedMedia, availableSeasons]);
+
+  useEffect(() => {
+    if (!selectedMediaId) {
+      setCoverPickerOpen(false);
+      setManualSearchOpen(false);
+      setManualSearchResults([]);
+      setManualSearchFeedback(null);
+      return;
+    }
+    if (!selectedMedia) return;
+    setCoverPickerOpen(false);
+    setManualSearchOpen(false);
+    setManualSearchResults([]);
+    setManualSearchFeedback(null);
+    setCustomCoverUrlInput(selectedMedia.customCoverUrl ?? '');
+    const defaultKind: 'movie' | 'series' = selectedMedia.kind === 'series' ? 'series' : 'movie';
+    setManualSearchKind(defaultKind);
+    const defaultQuery =
+      selectedMedia.kind === 'series'
+        ? parseSeriesEpisodeInfo(selectedMedia.title, selectedMedia.nasPath).seriesTitle || selectedMedia.title
+        : cleanMediaTitleForLookup(selectedMedia.title).query || selectedMedia.title;
+    setManualSearchQuery(defaultQuery);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedMediaId]);
 
   useEffect(() => {
     if (!selectedMedia) return;
@@ -387,6 +746,116 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [selectedMedia]);
+
+  const handleLoadMoreCoversForSelected = async () => {
+    if (!selectedMedia || coverLoadingMore) return;
+    setCoverLoadingMore(true);
+    try {
+      const titleForLookup =
+        selectedMedia.kind === 'series'
+          ? parseSeriesEpisodeInfo(selectedMedia.title, selectedMedia.nasPath).seriesTitle || selectedMedia.title
+          : selectedMedia.title;
+      const fetched = await fetchExtraCoverCandidatesForMedia(titleForLookup, selectedMedia.kind);
+      const merged = Array.from(new Set([...availableCoverOptions, ...fetched]));
+      if (merged.length > 0 && onUpdateMediaMetadata) {
+        await onUpdateMediaMetadata(selectedMedia.id, {
+          coverCandidates: merged,
+        });
+      }
+    } finally {
+      setCoverLoadingMore(false);
+    }
+  };
+
+  const handleSelectCoverForSelected = async (coverUrl: string) => {
+    if (!selectedMedia || !onUpdateMediaMetadata) return;
+    const mergedCandidates = Array.from(new Set([coverUrl, ...availableCoverOptions]));
+    await onUpdateMediaMetadata(selectedMedia.id, {
+      coverUrl,
+      customCoverUrl: coverUrl,
+      coverCandidates: mergedCandidates,
+    });
+    setCustomCoverUrlInput(coverUrl);
+  };
+
+  const handleChangeKindForSelected = async (nextKind: MediaKind) => {
+    if (!selectedMedia || !onUpdateMediaMetadata || selectedMedia.kind === nextKind) return;
+    await onUpdateMediaMetadata(selectedMedia.id, {
+      kind: nextKind,
+      manualKindLock: true,
+      genre:
+        selectedMedia.genre === 'Medien' || selectedMedia.genre === 'Video' || selectedMedia.genre === 'Film' || selectedMedia.genre === 'Serie'
+          ? nextKind === 'series'
+            ? 'Serie'
+            : nextKind === 'movie'
+              ? 'Film'
+              : 'Video'
+          : selectedMedia.genre,
+    });
+    if (nextKind === 'series' || nextKind === 'movie') {
+      setManualSearchKind(nextKind);
+    }
+  };
+
+  const handleRunManualOnlineSearch = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!selectedMedia || manualSearchLoading) return;
+    const raw = manualSearchQuery.trim();
+    if (raw.length < 2) {
+      setManualSearchFeedback('Bitte mindestens 2 Zeichen für die Suche eingeben.');
+      return;
+    }
+    const cleanQuery =
+      manualSearchKind === 'series'
+        ? parseSeriesEpisodeInfo(raw).seriesTitle || cleanMediaTitleForLookup(raw).query || raw
+        : cleanMediaTitleForLookup(raw).query || raw;
+
+    setManualSearchLoading(true);
+    setManualSearchFeedback(null);
+    try {
+      const hits = await searchMediaMetadataOnline(cleanQuery, manualSearchKind);
+      setManualSearchResults(hits);
+      if (hits.length === 0) {
+        setManualSearchFeedback(`Keine passenden Online-Treffer für „${cleanQuery}“ gefunden.`);
+      }
+    } finally {
+      setManualSearchLoading(false);
+    }
+  };
+
+  const handleApplyManualOnlineCandidate = async (cand: MediaOnlineSearchCandidate) => {
+    if (!selectedMedia || !onUpdateMediaMetadata) return;
+    const nextCover = cand.coverUrl || cand.coverCandidates[0] || selectedMedia.coverUrl;
+    const mergedCovers = Array.from(
+      new Set([
+        ...(nextCover ? [nextCover] : []),
+        ...cand.coverCandidates,
+        ...availableCoverOptions,
+      ])
+    );
+    await onUpdateMediaMetadata(selectedMedia.id, {
+      title: cand.title,
+      kind: cand.kind,
+      manualKindLock: true,
+      year: cand.year ?? selectedMedia.year,
+      genre: cand.genre || selectedMedia.genre,
+      synopsis: cand.synopsis || selectedMedia.synopsis,
+      coverUrl: nextCover,
+      customCoverUrl: nextCover,
+      coverCandidates: mergedCovers,
+      director: cand.director ?? selectedMedia.director,
+      studio: cand.studio ?? selectedMedia.studio,
+      cast: cand.cast && cand.cast.length > 0 ? cand.cast : selectedMedia.cast,
+      seriesStatus: cand.kind === 'series' ? cand.seriesStatus ?? selectedMedia.seriesStatus : selectedMedia.seriesStatus,
+      fsk: cand.fsk ?? selectedMedia.fsk,
+      totalDurationMinutes:
+        cand.kind === 'movie' && cand.durationMinutes
+          ? cand.durationMinutes
+          : selectedMedia.totalDurationMinutes,
+    });
+    setManualSearchOpen(false);
+    setManualSearchFeedback(null);
+  };
 
   const recommendedEntries = useMemo(() => {
     if (!recommendations?.items?.length) {
@@ -831,246 +1300,25 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     compactWidth = false,
     mode: 'default' | 'continue' = 'default'
   ) => {
-    const isStreamable =
-      item.kind === 'movie' ||
-      item.kind === 'series' ||
-      item.kind === 'music' ||
-      item.kind === 'video';
-    const pct = Math.min(
-      100,
-      Math.round((item.watchedMinutes / Math.max(1, item.totalDurationMinutes)) * 100)
-    );
-    const seasonCount = item.episodes
-      ? new Set(item.episodes.map((e) => e.season)).size
-      : 1;
-    const episodeCount = item.episodes?.length ?? item.totalEpisodes ?? 0;
     const nextUnwatched = mode === 'continue' ? getNextUnwatchedEpisode(item) : undefined;
-
-    const handleCardOpen = () => {
-      if (mode === 'continue' && nextUnwatched) {
-        onPlayItem(item, nextUnwatched);
-      } else {
-        setSelectedMediaId(item.id);
-      }
-    };
-
+    const queuedKey = nextUnwatched
+      ? `${item.id}-S${nextUnwatched.season}E${nextUnwatched.episode}`
+      : item.id;
     return (
-      <article
+      <MediaPosterCard
         key={`${mode}-${item.id}`}
-        className={`group bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden flex flex-col justify-between hover:border-amber-400/60 transition-colors ${
-          compactWidth ? 'w-52 sm:w-56 shrink-0 snap-start' : 'w-full'
-        }`}
-      >
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={handleCardOpen}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              handleCardOpen();
-            }
-          }}
-          className="cursor-pointer focus:outline-none"
-        >
-          <div
-            data-preserve-dark="true"
-            className="relative aspect-[3/4] overflow-hidden bg-slate-900"
-          >
-            <img
-              src={item.coverUrl}
-              alt={item.title}
-              referrerPolicy="no-referrer"
-              loading="lazy"
-              decoding="async"
-              className="w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-300"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
-
-            {isStreamable && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  triggerQueueAdd(item, nextUnwatched);
-                }}
-                aria-label={`${item.title} zur Warteschlange hinzufügen`}
-                title="Zur Warteschlange hinzufügen"
-                className={`absolute top-3 left-3 w-9 h-9 rounded-full flex items-center justify-center border transition-colors shadow-md ${
-                  recentlyQueuedKey ===
-                  (nextUnwatched
-                    ? `${item.id}-S${nextUnwatched.season}E${nextUnwatched.episode}`
-                    : item.id)
-                    ? 'bg-emerald-500 border-emerald-400 text-slate-950'
-                    : 'bg-black/65 backdrop-blur-sm border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60'
-                }`}
-              >
-                {recentlyQueuedKey ===
-                (nextUnwatched
-                  ? `${item.id}-S${nextUnwatched.season}E${nextUnwatched.episode}`
-                  : item.id) ? (
-                  <Check className="w-4 h-4" />
-                ) : (
-                  <ListPlus className="w-4 h-4" />
-                )}
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleWatchlist(item.id);
-              }}
-              aria-pressed={Boolean(item.inWatchlist)}
-              aria-label={
-                item.inWatchlist
-                  ? `${item.title} von der Watchlist entfernen`
-                  : `${item.title} zur Watchlist hinzufügen`
-              }
-              title={
-                item.inWatchlist
-                  ? 'Von Watchlist entfernen'
-                  : 'Auf Watchlist setzen (später ansehen)'
-              }
-              className={`absolute top-3 right-3 w-9 h-9 rounded-full flex items-center justify-center border transition-colors shadow-md ${
-                item.inWatchlist
-                  ? 'bg-amber-400 border-amber-300 text-slate-950 hover:bg-amber-300'
-                  : 'bg-black/65 backdrop-blur-sm border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60'
-              }`}
-            >
-              <Bookmark className={`w-4 h-4 ${item.inWatchlist ? 'fill-current' : ''}`} />
-            </button>
-
-            {isStreamable &&
-              (Boolean(item.lastWatchedAt) ||
-                item.watchedMinutes > 0 ||
-                item.episodesWatchedCount > 0) && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onMarkWatchedState(item.id, 'item', false);
-                  }}
-                  aria-label={`${item.title} als ungesehen markieren`}
-                  title={
-                    item.kind === 'series'
-                      ? 'Ganze Serie als ungesehen markieren'
-                      : 'Als ungesehen markieren'
-                  }
-                  className="absolute bottom-3.5 left-3 w-9 h-9 rounded-full bg-black/65 backdrop-blur-sm border border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60 flex items-center justify-center shadow-md transition-colors"
-                >
-                  <EyeOff className="w-4 h-4" />
-                </button>
-              )}
-
-            {isStreamable ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onPlayItem(item, nextUnwatched);
-                }}
-                aria-label={
-                  nextUnwatched
-                    ? `${item.title} S${String(nextUnwatched.season).padStart(2, '0')}E${String(
-                        nextUnwatched.episode
-                      ).padStart(2, '0')} abspielen`
-                    : item.kind === 'music' && audioPlayerMode === 'external'
-                      ? `${item.title} im externen Player öffnen`
-                      : `${item.title} abspielen`
-                }
-                title={
-                  item.kind === 'music' && audioPlayerMode === 'external'
-                    ? 'Im externen Audio-Player öffnen'
-                    : 'Abspielen'
-                }
-                className="absolute bottom-3.5 right-3.5 w-10 h-10 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shadow-lg transition-transform duration-200 group-hover:scale-105"
-              >
-                <Play className="w-4 h-4 fill-current ml-0.5" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedMediaId(item.id);
-                }}
-                aria-label={`${item.title} öffnen`}
-                title="Datei auf dem NAS ansehen"
-                className="absolute bottom-3.5 right-3.5 w-10 h-10 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shadow-lg transition-transform duration-200 group-hover:scale-105"
-              >
-                <Eye className="w-4 h-4" />
-              </button>
-            )}
-
-            {isStreamable && item.watchedMinutes > 0 && (
-              <div className="absolute bottom-0 inset-x-0 h-1 bg-slate-800">
-                <div className="h-full bg-amber-400" style={{ width: `${pct}%` }} />
-              </div>
-            )}
-          </div>
-
-          <div className="p-3.5">
-            <h3 className="font-display text-sm font-semibold text-white group-hover:text-amber-300 transition-colors truncate">
-              {item.title}
-            </h3>
-            <div className="flex items-center gap-1.5 text-xs text-slate-400 mt-1">
-              <span>{getMediaKindLabel(item.kind)}</span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">{item.year}</span>
-              {(item.kind === 'movie' || item.kind === 'series') && item.fsk !== undefined && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums text-slate-300">FSK {item.fsk}</span>
-                </>
-              )}
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{item.genre}</span>
-            </div>
-
-            {mode === 'continue' && nextUnwatched ? (
-              <div className="mt-2 flex items-center justify-between gap-2">
-                <p className="text-xs text-amber-300 font-medium truncate tabular-nums">
-                  Folge S{String(nextUnwatched.season).padStart(2, '0')}E
-                  {String(nextUnwatched.episode).padStart(2, '0')} · {nextUnwatched.title}
-                </p>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setSelectedMediaId(item.id);
-                  }}
-                  className="text-[11px] text-slate-400 hover:text-white underline shrink-0"
-                >
-                  Details
-                </button>
-              </div>
-            ) : item.kind === 'series' ? (
-              <p className="text-xs text-amber-300 mt-2 font-medium truncate tabular-nums">
-                {seasonCount} {seasonCount === 1 ? 'Staffel' : 'Staffeln'} · {episodeCount}{' '}
-                Folgen auf NAS
-                {item.seriesStatus === 'canceled' && (
-                  <span className="text-rose-400 font-semibold"> · Eingestellt</span>
-                )}
-                {item.seriesStatus === 'ended' && (
-                  <span className="text-sky-300 font-semibold"> · Beendet</span>
-                )}
-              </p>
-            ) : item.kind === 'image' || item.kind === 'other' ? (
-              <p className="text-xs text-slate-400 mt-2 truncate tabular-nums">
-                {item.fileFormat ?? (item.kind === 'image' ? 'Bilddatei' : 'Datei')}
-                {item.fileSize ? ` · ${item.fileSize}` : ''}
-              </p>
-            ) : (
-              <p className="text-xs text-slate-400 mt-2 truncate tabular-nums">
-                {item.totalDurationMinutes} Min.
-                {item.fileFormat ? ` · ${item.fileFormat}` : ''}
-              </p>
-            )}
-          </div>
-        </div>
-      </article>
+        item={item}
+        compactWidth={compactWidth}
+        mode={mode}
+        nextUnwatched={nextUnwatched}
+        isRecentlyQueued={recentlyQueuedKey === queuedKey}
+        audioPlayerMode={audioPlayerMode}
+        onOpenDetail={setSelectedMediaId}
+        onPlayItem={onPlayItem}
+        onToggleWatchlist={onToggleWatchlist}
+        onQueueAdd={triggerQueueAdd}
+        onMarkWatchedState={onMarkWatchedState}
+      />
     );
   };
 
@@ -2710,12 +2958,31 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       </div>
                     ) : (
                       <div className="flex gap-4 overflow-x-auto pb-3 snap-x">
-                        {row.rowItems.map((item) =>
-                          renderPosterCard(
-                            item,
-                            true,
-                            row.key === 'continue' ? 'continue' : 'default'
-                          )
+                        {row.rowItems
+                          .slice(0, 24)
+                          .map((item) =>
+                            renderPosterCard(
+                              item,
+                              true,
+                              row.key === 'continue' ? 'continue' : 'default'
+                            )
+                          )}
+                        {row.rowItems.length > 24 && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedCategory(row.key)}
+                            className="w-40 shrink-0 snap-start rounded-xl bg-[#121722] border border-slate-800/80 hover:border-amber-400/70 p-4 flex flex-col items-center justify-center gap-2 text-center transition-colors group"
+                          >
+                            <span className="w-11 h-11 rounded-full bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center group-hover:bg-amber-400 group-hover:text-slate-950 transition-colors">
+                              <ChevronRight className="w-5 h-5" />
+                            </span>
+                            <span className="text-xs font-semibold text-white">
+                              Alle {row.rowItems.length} Titel
+                            </span>
+                            <span className="text-[11px] text-amber-400">
+                              Kategorie öffnen
+                            </span>
+                          </button>
                         )}
                       </div>
                     )}
@@ -2793,13 +3060,36 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-5">
-                {focusedItems.map((item) =>
-                  renderPosterCard(
-                    item,
-                    false,
-                    selectedCategory === 'continue' ? 'continue' : 'default'
-                  )
+              <div className="space-y-5">
+                <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-5">
+                  {focusedItems
+                    .slice(0, gridVisibleLimit)
+                    .map((item) =>
+                      renderPosterCard(
+                        item,
+                        false,
+                        selectedCategory === 'continue' ? 'continue' : 'default'
+                      )
+                    )}
+                </div>
+                {focusedItems.length > gridVisibleLimit && (
+                  <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setGridVisibleLimit((prev) => prev + 48)}
+                      className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors tabular-nums"
+                    >
+                      Weitere {Math.min(48, focusedItems.length - gridVisibleLimit)} Titel laden (
+                      {gridVisibleLimit} / {focusedItems.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGridVisibleLimit(focusedItems.length)}
+                      className="px-4 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors tabular-nums"
+                    >
+                      Alle {focusedItems.length} anzeigen
+                    </button>
+                  </div>
                 )}
               </div>
             )}
@@ -2807,21 +3097,21 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         </div>
       )}
 
-      {/* Serien- / Medien-Menü: Informationen & alle auf dem NAS vorhandenen Folgen */}
+      {/* Serien- / Medien-Menü: Informationen, Cover-Wahl, manuelle Suche & alle Folgen */}
       {selectedMedia && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))]"
           onClick={() => setSelectedMediaId(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="library-detail-title"
-            className="w-full max-w-4xl max-h-[90vh] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+            className="w-full max-w-[min(56rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Feste Kopfzeile des Detailfensters (bleibt beim Scrollen erreichbar) */}
-            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
+            <div className="shrink-0 px-4 sm:px-6 py-3 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-[11px] font-medium text-amber-400 truncate tabular-nums">
                   {getMediaDetailBadge(selectedMedia.kind)} · {selectedMedia.year} ·{' '}
@@ -2852,7 +3142,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 </p>
                 <h3
                   id="library-detail-title"
-                  className="font-display text-lg sm:text-xl font-bold text-white truncate"
+                  className="font-display text-base sm:text-xl font-bold text-white truncate"
                 >
                   {selectedMedia.title}
                 </h3>
@@ -2867,13 +3157,25 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </button>
             </div>
 
-            {/* Einheitlich scrollbarer Modal-Inhalt (Info-Bereich + alle Folgen) */}
+            {/* Einheitlich scrollbarer Modal-Inhalt (Info-Bereich + Cover-Wahl + Manuelle Suche + alle Folgen) */}
             <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-              {/* Oberer Info-Bereich mit Cover & Serieninfos */}
-              <div className="flex flex-col sm:flex-row border-b border-slate-800/80">
-                <div className="w-36 sm:w-44 aspect-[3/4] sm:aspect-auto sm:min-h-[230px] mx-auto sm:mx-0 mt-5 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0">
+              {/* Oberer Info-Bereich mit Cover & Serien-/Filminfos */}
+              <div
+                className={`flex ${
+                  displayInfo.isCompactHeight
+                    ? 'flex-row'
+                    : 'flex-col sm:flex-row'
+                } border-b border-slate-800/80`}
+              >
+                <div
+                  className={`${
+                    displayInfo.isCompactHeight
+                      ? 'w-28 sm:w-36 aspect-[3/4] m-3 rounded-xl'
+                      : 'w-32 sm:w-44 aspect-[3/4] sm:aspect-auto sm:min-h-[230px] mx-auto sm:mx-0 mt-4 sm:mt-0 rounded-xl sm:rounded-none'
+                  } overflow-hidden bg-slate-900 shrink-0`}
+                >
                   <img
-                    src={selectedMedia.coverUrl}
+                    src={selectedMedia.customCoverUrl || selectedMedia.coverUrl}
                     alt={selectedMedia.title}
                     referrerPolicy="no-referrer"
                     decoding="async"
@@ -2881,7 +3183,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   />
                 </div>
 
-                <div className="flex-1 p-5 sm:p-6 flex flex-col justify-between gap-4 min-w-0">
+                <div className="flex-1 p-4 sm:p-6 flex flex-col justify-between gap-4 min-w-0">
                   <div className="space-y-3">
                     {selectedMedia.kind === 'series' && selectedMedia.seriesStatus && (
                       <div
@@ -2926,6 +3228,267 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                   : 'Weitere Staffeln oder Folgen sind angekündigt.')}
                           </p>
                         </div>
+                      </div>
+                    )}
+
+                    {/* Cover-Wahl & Manuelle Online-Suche für Filme/Serien */}
+                    {onUpdateMediaMetadata &&
+                      (selectedMedia.kind === 'movie' ||
+                        selectedMedia.kind === 'series' ||
+                        selectedMedia.kind === 'video' ||
+                        selectedMedia.kind === 'music') && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCoverPickerOpen((v) => !v);
+                              setManualSearchOpen(false);
+                            }}
+                            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                              coverPickerOpen
+                                ? 'bg-amber-400 border-amber-400 text-slate-950 font-semibold'
+                                : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:border-amber-400/60 hover:text-amber-300'
+                            }`}
+                          >
+                            <Images className="w-3.5 h-3.5" />
+                            <span>
+                              Cover wählen
+                              {availableCoverOptions.length > 1
+                                ? ` (${availableCoverOptions.length})`
+                                : ''}
+                            </span>
+                          </button>
+
+                          {selectedMedia.kind !== 'music' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setManualSearchOpen((v) => !v);
+                                setCoverPickerOpen(false);
+                              }}
+                              className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                                manualSearchOpen
+                                  ? 'bg-amber-400 border-amber-400 text-slate-950 font-semibold'
+                                  : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:border-amber-400/60 hover:text-amber-300'
+                              }`}
+                            >
+                              <Globe className="w-3.5 h-3.5" />
+                              <span>
+                                {selectedMedia.kind === 'series'
+                                  ? 'Serien-Infos manuell suchen'
+                                  : 'Infos manuell suchen'}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                    {/* Inline Cover-Wahl Panel */}
+                    {coverPickerOpen && onUpdateMediaMetadata && (
+                      <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-xs font-semibold text-white">
+                            Cover-Auswahl ({availableCoverOptions.length} verfügbar)
+                          </p>
+                          <button
+                            type="button"
+                            disabled={coverLoadingMore}
+                            onClick={() => void handleLoadMoreCoversForSelected()}
+                            className="px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-amber-300 flex items-center gap-1.5 disabled:opacity-60"
+                          >
+                            {coverLoadingMore ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3 h-3" />
+                            )}
+                            <span>Weitere Cover laden</span>
+                          </button>
+                        </div>
+
+                        {availableCoverOptions.length > 0 ? (
+                          <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5">
+                            {availableCoverOptions.map((url, idx) => {
+                              const isActive =
+                                (selectedMedia.customCoverUrl || selectedMedia.coverUrl) === url;
+                              return (
+                                <button
+                                  key={`${url}-${idx}`}
+                                  type="button"
+                                  onClick={() => void handleSelectCoverForSelected(url)}
+                                  className={`relative aspect-[3/4] rounded-lg overflow-hidden border-2 transition-all ${
+                                    isActive
+                                      ? 'border-amber-400 ring-2 ring-amber-400/40'
+                                      : 'border-slate-800 hover:border-slate-600'
+                                  }`}
+                                >
+                                  <img
+                                    src={url}
+                                    alt={`Cover-Option ${idx + 1}`}
+                                    referrerPolicy="no-referrer"
+                                    loading="lazy"
+                                    decoding="async"
+                                    className="w-full h-full object-cover"
+                                  />
+                                  {isActive && (
+                                    <span className="absolute top-1 right-1 w-5 h-5 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow">
+                                      <Check className="w-3 h-3" />
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-slate-400">
+                            Noch keine alternativen Cover geladen. Klicke auf „Weitere Cover laden“ oder nutze eine eigene Bild-URL.
+                          </p>
+                        )}
+
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="url"
+                            value={customCoverUrlInput}
+                            onChange={(e) => setCustomCoverUrlInput(e.target.value)}
+                            placeholder="Eigene Cover-URL (https://...)"
+                            aria-label="Eigene Cover-URL"
+                            className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const trimmed = customCoverUrlInput.trim();
+                              if (trimmed) {
+                                void handleSelectCoverForSelected(trimmed);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold whitespace-nowrap shrink-0"
+                          >
+                            Cover übernehmen
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Inline Manuelle Online-Suche für Filme & komplette Serientitel */}
+                    {manualSearchOpen && onUpdateMediaMetadata && (
+                      <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="space-y-0.5">
+                            <p className="text-xs font-semibold text-white">
+                              Informationen &amp; Cover manuell online suchen
+                            </p>
+                            {selectedMedia.kind === 'series' && (
+                              <p className="text-[11px] text-amber-300">
+                                Bei Serien wird ausschließlich nach dem kompletten Serientitel gesucht — alle Folgen bleiben gruppiert erhalten.
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1 bg-[#121722] border border-slate-800 rounded-lg p-0.5">
+                            {(['movie', 'series', 'video'] as const).map((k) => (
+                              <button
+                                key={k}
+                                type="button"
+                                onClick={() => void handleChangeKindForSelected(k)}
+                                className={`px-2 py-1 rounded text-[11px] font-medium transition-colors ${
+                                  selectedMedia.kind === k
+                                    ? 'bg-amber-400 text-slate-950 font-semibold'
+                                    : 'text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {k === 'movie' ? 'Film' : k === 'series' ? 'Serie' : 'Video'}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <form
+                          onSubmit={(e) => void handleRunManualOnlineSearch(e)}
+                          className="flex flex-col sm:flex-row gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={manualSearchQuery}
+                            onChange={(e) => setManualSearchQuery(e.target.value)}
+                            placeholder={
+                              manualSearchKind === 'series'
+                                ? 'Kompletter Serientitel (z. B. Dark)'
+                                : 'Filmtitel (optional mit Jahr, z. B. Dune 2021)'
+                            }
+                            aria-label="Titel für manuelle Online-Suche"
+                            className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                          />
+                          <button
+                            type="submit"
+                            disabled={manualSearchLoading}
+                            className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                          >
+                            {manualSearchLoading ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Search className="w-3.5 h-3.5" />
+                            )}
+                            <span>Online suchen</span>
+                          </button>
+                        </form>
+
+                        {manualSearchFeedback && (
+                          <p className="text-xs text-amber-300">{manualSearchFeedback}</p>
+                        )}
+
+                        {manualSearchResults.length > 0 && (
+                          <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                            {manualSearchResults.map((cand) => (
+                              <div
+                                key={cand.id}
+                                className="p-2.5 rounded-lg bg-[#121722] border border-slate-800 flex items-start gap-3"
+                              >
+                                <div className="w-12 h-16 rounded bg-slate-900 overflow-hidden shrink-0">
+                                  {cand.coverUrl ? (
+                                    <img
+                                      src={cand.coverUrl}
+                                      alt={cand.title}
+                                      referrerPolicy="no-referrer"
+                                      loading="lazy"
+                                      decoding="async"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="w-full h-full flex items-center justify-center text-slate-600">
+                                      <Film className="w-4 h-4" />
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="flex-1 min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <p className="text-xs font-semibold text-white truncate">
+                                      {cand.title}
+                                      {cand.year ? ` (${cand.year})` : ''}
+                                    </p>
+                                    <span className="text-[10px] font-mono text-slate-400">
+                                      {cand.sourceLabel}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-amber-300 truncate">
+                                    {cand.genre}
+                                    {cand.director ? ` · ${cand.director}` : ''}
+                                    {cand.studio ? ` · ${cand.studio}` : ''}
+                                  </p>
+                                  <p className="text-[11px] text-slate-300 line-clamp-2">
+                                    {cand.synopsis}
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleApplyManualOnlineCandidate(cand)}
+                                    className="mt-1 px-2.5 py-1 rounded bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold inline-flex items-center gap-1"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    <span>Infos &amp; Cover übernehmen</span>
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
 

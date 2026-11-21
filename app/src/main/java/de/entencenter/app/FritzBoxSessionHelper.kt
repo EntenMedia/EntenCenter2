@@ -899,12 +899,17 @@ object FritzBoxSessionHelper {
                 val p = f.optString("path").ifBlank {
                     if (remotePath == "/") "/$name" else "$remotePath/$name"
                 }
+                val fileBytes = when {
+                    f.has("size") -> f.optLong("size", 0L).let { if (it > 0L) it else f.optString("size", "0").toLongOrNull() ?: 0L }
+                    f.has("fileSize") -> f.optLong("fileSize", 0L)
+                    else -> 0L
+                }.coerceAtLeast(0L)
                 entries.put(
                     JSONObject()
                         .put("name", name)
                         .put("path", normalizeRemotePath(p))
                         .put("type", "file")
-                        .put("sizeBytes", f.optLong("size", 0L))
+                        .put("sizeBytes", fileBytes)
                 )
             }
             for (i in 0 until mixedEntries.length()) {
@@ -912,15 +917,21 @@ object FritzBoxSessionHelper {
                 val name = m.optString("filename").ifBlank { m.optString("name") }.trim()
                 if (name.isEmpty() || name == "." || name == "..") continue
                 val typeStr = m.optString("type", "").lowercase()
-                val isDir = typeStr == "directory" || typeStr == "dir" || m.optBoolean("isDir", false)
+                val isDir = typeStr == "directory" || typeStr == "dir" || typeStr == "folder" || m.optBoolean("isDir", false)
                 val p = m.optString("path").ifBlank {
                     if (remotePath == "/") "/$name" else "$remotePath/$name"
                 }
+                val entryBytes = if (isDir) 0L else when {
+                    m.has("size") -> m.optLong("size", 0L).let { if (it > 0L) it else m.optString("size", "0").toLongOrNull() ?: 0L }
+                    m.has("fileSize") -> m.optLong("fileSize", 0L)
+                    else -> 0L
+                }.coerceAtLeast(0L)
                 entries.put(
                     JSONObject()
                         .put("name", name)
                         .put("path", normalizeRemotePath(p))
                         .put("type", if (isDir) "directory" else "file")
+                        .put("sizeBytes", entryBytes)
                         .put("writable", isDir)
                 )
             }
@@ -996,13 +1007,15 @@ object FritzBoxSessionHelper {
         val encPath = URLEncoder.encode(remotePath, "UTF-8")
         val fritzHeaders = mapOf("Origin" to baseUrl, "Referer" to "$baseUrl/nas/")
 
-        // 1. POST mit a=browse (paginiert in 200er Seiten bis max. 5000 Einträge pro Verzeichnis)
+        // 1. POST mit a=browse (paginiert sauber bis alle Einträge des Verzeichnisses erfasst sind, auch bei 50er/100er Seitengröße von FRITZ!OS)
         try {
             var index = 1
             var anyOk = false
             val pageSize = 200
-            for (page in 0 until 25) {
-                val beforeCount = entries.length()
+            val seenPaths = HashSet<String>()
+            val dedupedEntries = JSONArray()
+            for (page in 0 until 100) {
+                val pageBatch = JSONArray()
                 val browseForm = "xhr=1&lang=de&sid=$encSid&c=files&a=browse&path=$encPath&dir=$encPath&type=all&index=$index&limit=$pageSize&sorting=%2Bfilename"
                 val (browseCode, browseBody) = httpRequest(
                     urlStr = "$baseUrl/nas/api/data.lua",
@@ -1013,17 +1026,32 @@ object FritzBoxSessionHelper {
                     timeoutMs = 5500,
                     extraHeaders = fritzHeaders
                 )
-                if (browseCode in 200..299 && parseFritzNasBrowseJson(browseBody, remotePath, entries)) {
+                if (browseCode in 200..299 && parseFritzNasBrowseJson(browseBody, remotePath, pageBatch)) {
                     anyOk = true
-                    val added = entries.length() - beforeCount
-                    if (added < pageSize) break
-                    index += added
+                    var addedUnique = 0
+                    for (j in 0 until pageBatch.length()) {
+                        val obj = pageBatch.optJSONObject(j) ?: continue
+                        val pKey = obj.optString("path", obj.optString("name", "")).lowercase()
+                        if (pKey.isNotEmpty() && seenPaths.add(pKey)) {
+                            dedupedEntries.put(obj)
+                            addedUnique++
+                        }
+                    }
+                    if (addedUnique == 0) break
+                    val totalHint = try {
+                        val jo = JSONObject(browseBody)
+                        val d = jo.optJSONObject("data") ?: jo
+                        val b = d.optJSONObject("browse") ?: d
+                        b.optInt("total", b.optInt("totalCount", -1))
+                    } catch (_: Exception) { -1 }
+                    if (totalHint in 0..dedupedEntries.length()) break
+                    index += addedUnique
                 } else {
                     break
                 }
             }
             if (anyOk) {
-                return true to entries
+                return true to dedupedEntries
             }
         } catch (_: Exception) {
         }
@@ -1676,8 +1704,9 @@ object FritzBoxSessionHelper {
         }
     }
 
-    private fun inferFritzMediaKind(fileName: String): String {
+    private fun inferFritzMediaKind(fileName: String, dirPath: String = ""): String {
         val lower = fileName.lowercase()
+        val normDir = "/${dirPath.trim().replace('\\', '/').trim('/')}/".lowercase()
         return when {
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
                 lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp") ||
@@ -1697,13 +1726,15 @@ object FritzBoxSessionHelper {
                 lower.endsWith(".flv") || lower.endsWith(".f4v") || lower.endsWith(".3gp") ||
                 lower.endsWith(".3g2") || lower.endsWith(".ogv") || lower.endsWith(".vob") ||
                 lower.endsWith(".asf") || lower.endsWith(".divx") || lower.endsWith(".rmvb") ||
-                lower.endsWith(".m3u8") || lower.endsWith(".m3u") -> {
-                if (Regex("s\\d{1,2}e\\d{1,2}|staffel|episode|folge", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
-                    "series"
-                } else if (lower.endsWith(".mkv") || lower.endsWith(".m4v") || lower.endsWith(".avi") || lower.endsWith(".iso")) {
-                    "movie"
-                } else {
-                    "video"
+                lower.endsWith(".m3u8") || lower.endsWith(".m3u") || lower.endsWith(".iso") -> {
+                val isSeriesFile = Regex("(?:^|[\\s._(-])(?:s\\d{1,2}\\s*[._-]?\\s*e\\d{1,3}|\\d{1,2}x\\d{1,3})(?:$|[\\s._)-])|\\b(?:staffel|season)\\s*\\d+\\b|\\b(?:episode|folge)\\s*\\d+\\b", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+                val isSeriesDir = Regex("/(?:serien|series|tv[\\s._-]?shows?|tv[\\s._-]?serien|anime|doku[\\s._-]?serien|staffel[\\s._-]*\\d*|season[\\s._-]*\\d*|s\\d{1,2})(?:/|$)", RegexOption.IGNORE_CASE).containsMatchIn(normDir)
+                val isShortClipDir = Regex("/(?:clips?|shorts?|reels?|camera|kamera|dcim|whatsapp(?:\\s+video)?|handy|privat|homevideo|sample|trailer|musikvideos?|music[\\s._-]?videos?)(?:/|$)", RegexOption.IGNORE_CASE).containsMatchIn(normDir)
+                val isShortClipFile = Regex("(?:^|[\\s._-])(?:sample|trailer|teaser|whatsapp|vid[-_]\\d{8}|pxl[-_]\\d{8}|img[-_]\\d{4}|mov[-_]\\d{4}|dsc[-_]\\d{4})(?:$|[\\s._-])", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+                when {
+                    isSeriesFile || isSeriesDir -> "series"
+                    isShortClipDir || isShortClipFile -> "video"
+                    else -> "movie"
                 }
             }
             else -> "other"
@@ -1840,8 +1871,8 @@ object FritzBoxSessionHelper {
             val requestedTls = req.optBoolean("useTls", false)
             val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
             val scanMode = if (req.optString("scanMode", "all") == "selected") "selected" else "all"
-            val maxFiles = req.optInt("maxFiles", 5000).coerceIn(20, 12000)
-            val maxDepth = req.optInt("maxDepth", 10).coerceIn(1, 14)
+            val maxFiles = req.optInt("maxFiles", 25000).coerceIn(20, 50000)
+            val maxDepth = req.optInt("maxDepth", 12).coerceIn(1, 16)
             val rawFoldersArr = req.optJSONArray("folders")
             val requestedFolders = mutableListOf<String>()
             if (rawFoldersArr != null) {
@@ -1899,7 +1930,7 @@ object FritzBoxSessionHelper {
             var imagesCount = 0; var imagesBytes = 0L
             var otherCount = 0; var otherBytes = 0L
 
-            while (queue.isNotEmpty() && visited.size < 2500) {
+            while (queue.isNotEmpty() && visited.size < 8000) {
                 val (dirPath, depth) = queue.removeFirst()
                 val normDir = normalizeRemotePath(dirPath)
                 if (!visited.add(normDir.lowercase())) continue
@@ -1934,7 +1965,7 @@ object FritzBoxSessionHelper {
                         val sizeBytes = entry.optLong("sizeBytes", 0L).coerceAtLeast(0L)
                         scannedFilesCount += 1
                         scannedTotalBytes += sizeBytes
-                        val kind = inferFritzMediaKind(name)
+                        val kind = inferFritzMediaKind(name, normDir)
                         when (kind) {
                             "movie" -> { moviesCount += 1; moviesBytes += sizeBytes }
                             "series" -> { seriesCount += 1; seriesBytes += sizeBytes }

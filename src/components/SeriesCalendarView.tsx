@@ -908,19 +908,19 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       {/* Serien-Detail Pop-up (Cover, Inhalt & Schauspieler) */}
       {selectedRelease && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
           onClick={() => setSelectedReleaseId(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="series-popup-title"
-            className="w-full max-w-2xl bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl"
+            className="w-full max-w-[min(42rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex flex-col sm:flex-row">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col sm:flex-row">
               {/* Großes Cover links im Pop-up */}
-              <div className="sm:w-52 aspect-[3/4] sm:aspect-auto sm:min-h-[300px] bg-slate-900 shrink-0 relative">
+              <div className="w-28 sm:w-52 aspect-[3/4] sm:aspect-auto sm:min-h-[300px] mx-auto sm:mx-0 mt-4 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0 relative">
                 {selectedRelease.coverUrl ? (
                   <img
                     src={selectedRelease.coverUrl}
@@ -937,7 +937,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
               </div>
 
               {/* Infos: Inhalt & Schauspieler */}
-              <div className="flex-1 p-6 flex flex-col justify-between gap-5 min-w-0">
+              <div className="flex-1 p-4 sm:p-6 flex flex-col justify-between gap-4 sm:gap-5 min-w-0">
                 <div className="space-y-4">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
@@ -1212,14 +1212,14 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       {/* Auswahlfenster bei mehreren Online-Serientreffern */}
       {showLookupModal && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="series-lookup-modal-title"
           onClick={() => setShowLookupModal(false)}
         >
           <div
-            className="w-full max-w-3xl bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl max-h-[88vh] flex flex-col"
+            className="w-full max-w-[min(48rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-6 py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-4">

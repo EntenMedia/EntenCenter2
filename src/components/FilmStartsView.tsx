@@ -702,22 +702,22 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
       {/* Detail-Modal */}
       {selectedFilm && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="filmstart-detail-title"
           onClick={() => setSelectedFilmId(null)}
         >
           <div
-            className="w-full max-w-2xl bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl max-h-[90vh] flex flex-col"
+            className="w-full max-w-[min(42rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-6 py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-4">
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-4 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 <Film className="w-4 h-4 text-amber-400 shrink-0" />
                 <h3
                   id="filmstart-detail-title"
-                  className="font-display text-lg font-semibold text-white truncate"
+                  className="font-display text-base sm:text-lg font-semibold text-white truncate"
                 >
                   {selectedFilm.title}
                 </h3>
@@ -732,7 +732,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
               </button>
             </div>
 
-            <div className="p-6 overflow-y-auto space-y-5">
+            <div className="p-4 sm:p-6 flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-5">
               <div className="flex flex-col sm:flex-row gap-5">
                 <img
                   src={selectedFilm.posterUrl || getFallbackCover(selectedFilm)}

@@ -75,6 +75,26 @@ export interface NasMediaItem {
   uploadedMimeType?: string;
   uploadedByteSize?: number;
   customCoverUrl?: string;
+  coverCandidates?: string[];
+  manualKindLock?: boolean;
+}
+
+export interface MediaOnlineSearchCandidate {
+  id: string;
+  title: string;
+  kind: 'movie' | 'series';
+  year?: number;
+  genre: string;
+  synopsis: string;
+  coverUrl?: string;
+  coverCandidates: string[];
+  director?: string;
+  studio?: string;
+  cast?: string[];
+  durationMinutes?: number;
+  seriesStatus?: SeriesProductionStatus;
+  fsk?: FskLevel;
+  sourceLabel: string;
 }
 
 export interface AdminNasCatalogItem {

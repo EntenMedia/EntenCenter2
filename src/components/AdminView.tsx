@@ -6670,14 +6670,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
       {/* Klickbarer NAS-Ordner-Browser für manuelle Scan-Ordnerauswahl */}
       {scanBrowserOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="nas-scan-browser-title"
           onClick={() => setScanBrowserOpen(false)}
         >
           <div
-            className="w-full max-w-3xl max-h-[86vh] flex flex-col bg-[#121722] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden"
+            className="w-full max-w-[min(48rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] flex flex-col bg-[#121722] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Modal-Header */}

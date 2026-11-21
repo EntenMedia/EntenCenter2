@@ -379,11 +379,11 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
       role="dialog"
       aria-modal="true"
       aria-label="NAS-Dateistruktur & EntenCenter-Backend anlegen"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm px-3 sm:px-5 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
     >
-      <div className="w-full max-w-3xl rounded-2xl bg-[#121722] border border-slate-700/80 shadow-2xl overflow-hidden my-auto">
+      <div className="w-full max-w-[min(48rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] rounded-2xl bg-[#121722] border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col">
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 px-5 py-4 bg-[#0F141E] border-b border-slate-800">
+        <div className="flex items-start justify-between gap-3 px-4 sm:px-5 py-3.5 sm:py-4 bg-[#0F141E] border-b border-slate-800 shrink-0">
           <div className="space-y-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <HardDrive className="w-4 h-4 text-amber-400 shrink-0" />
@@ -406,13 +406,13 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
             type="button"
             onClick={onClose}
             aria-label="Dialog schließen (Verbindung bleibt bestehen)"
-            className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition-colors"
+            className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white transition-colors shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-4 sm:p-5 space-y-4 max-h-[82vh] overflow-y-auto">
+        <div className="p-4 sm:p-5 space-y-4 flex-1 min-h-0 overflow-y-auto overscroll-contain">
           {/* Erklärungsbanner: Warum kein Verbindungsabbruch */}
           <div className="rounded-xl bg-sky-500/10 border border-sky-500/35 px-3.5 py-2.5 text-xs text-sky-100 flex items-start gap-2.5">
             <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />

@@ -6512,12 +6512,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       {/* Bestätigungsdialog vor Überschreiben einer bestehenden Google-Drive-Sicherung */}
       {pendingOverwrite && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="drive-overwrite-title"
         >
-          <div className="w-full max-w-md bg-[#121722] border border-slate-700 rounded-2xl p-6 space-y-4 shadow-2xl">
+          <div className="w-full max-w-[min(28rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] overflow-y-auto overscroll-contain bg-[#121722] border border-slate-700 rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl">
             <div className="flex items-start gap-3">
               <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
                 <CloudUpload className="w-4 h-4" />

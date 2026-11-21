@@ -552,3 +552,8 @@ html[data-custom-theme='design2'] .border-slate-700\/90 {
   font-variant-numeric: tabular-nums;
 }
 
+.mc-card-perf {
+  content-visibility: auto;
+  contain-intrinsic-size: 210px 350px;
+}
+

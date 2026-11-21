@@ -1,7 +1,15 @@
+import { useEffect, useState } from 'react';
+
 export type DeviceFormFactor = 'tablet' | 'phone' | 'desktop';
+export type DisplayOrientation = 'portrait' | 'landscape';
 
 export interface DisplayInsetsSnapshot {
   deviceForm: DeviceFormFactor;
+  orientation: DisplayOrientation;
+  viewportWidth: number;
+  viewportHeight: number;
+  isCompactHeight: boolean;
+  isNarrowWidth: boolean;
   isNativeAndroid: boolean;
   isTouch: boolean;
   nativeContainerPadded: boolean;
@@ -53,6 +61,11 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
   if (typeof window === 'undefined') {
     return {
       deviceForm: 'desktop',
+      orientation: 'landscape',
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      isCompactHeight: false,
+      isNarrowWidth: false,
       isNativeAndroid: false,
       isTouch: false,
       nativeContainerPadded: false,
@@ -62,6 +75,12 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
       rightInsetDp: 0,
     };
   }
+
+  const vw = Math.max(0, Math.round(window.innerWidth || document.documentElement?.clientWidth || 0));
+  const vh = Math.max(0, Math.round(window.innerHeight || document.documentElement?.clientHeight || 0));
+  const orientation: DisplayOrientation = vw >= vh ? 'landscape' : 'portrait';
+  const isCompactHeight = vh > 0 && vh < 620;
+  const isNarrowWidth = vw > 0 && vw < 640;
 
   const isNativeAndroid = Boolean((window as NativeBridgeWindow).EntenCenterAndroid?.isNativeApp?.());
   const nativePayload = readNativeInsetsPayload();
@@ -77,7 +96,7 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
     maxTouchPoints > 0 ||
     /android|iphone|ipad|ipod|tablet|mobile/i.test(ua);
 
-  const shortSide = Math.min(window.innerWidth || 0, window.innerHeight || 0);
+  const shortSide = Math.min(vw, vh);
   const isTabletHint =
     Boolean(nativePayload?.isTablet) ||
     /ipad|tablet|sm-t|xiaomi\s*pad|redmi\s*pad|mi\s*pad/i.test(ua) ||
@@ -86,12 +105,17 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
   let deviceForm: DeviceFormFactor = 'desktop';
   if (isTabletHint || (isTouch && shortSide >= 600)) {
     deviceForm = 'tablet';
-  } else if (isTouch || isNativeAndroid || (window.innerWidth > 0 && window.innerWidth < 768)) {
+  } else if (isTouch || isNativeAndroid || (vw > 0 && vw < 768)) {
     deviceForm = 'phone';
   }
 
   return {
     deviceForm,
+    orientation,
+    viewportWidth: vw,
+    viewportHeight: vh,
+    isCompactHeight,
+    isNarrowWidth,
     isNativeAndroid,
     isTouch,
     nativeContainerPadded,
@@ -108,11 +132,15 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
 
   const root = document.documentElement;
   root.dataset.deviceForm = snapshot.deviceForm;
+  root.dataset.orientation = snapshot.orientation;
+  root.dataset.compactHeight = snapshot.isCompactHeight ? 'true' : 'false';
   root.dataset.nativeShell = snapshot.isNativeAndroid ? 'android' : 'web';
 
   const isHandheldOrTablet = snapshot.deviceForm === 'tablet' || snapshot.deviceForm === 'phone';
   const safeEnvActive = isHandheldOrTablet && !snapshot.nativeContainerPadded;
 
+  root.style.setProperty('--app-vw', `${snapshot.viewportWidth}px`);
+  root.style.setProperty('--app-vh', `${snapshot.viewportHeight}px`);
   root.style.setProperty(
     '--app-safe-top',
     safeEnvActive ? 'env(safe-area-inset-top, 0px)' : '0px'
@@ -130,19 +158,27 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
     safeEnvActive ? 'env(safe-area-inset-right, 0px)' : '0px'
   );
 
-  // Zusätzlicher Abstand oben & unten für Tablet & Smartphone, damit Header & untere Bedienelemente
-  // nie von Statusleisten, Notches, 3-Button-Navigationsleisten oder schwebenden Fensterleisten verdeckt werden.
+  // Zusätzlicher Abstand oben & unten für Tablet & Smartphone, damit Header & Modals
+  // in Hoch- und Querformat nie von Statusleisten oder Navigationsleisten verdeckt werden.
   const headerOffset =
     snapshot.deviceForm === 'tablet'
-      ? '16px'
+      ? snapshot.isCompactHeight
+        ? '10px'
+        : '16px'
       : snapshot.deviceForm === 'phone'
-        ? '12px'
+        ? snapshot.isCompactHeight
+          ? '8px'
+          : '12px'
         : '0px';
   const bottomClearance =
     snapshot.deviceForm === 'tablet'
-      ? '24px'
+      ? snapshot.isCompactHeight
+        ? '14px'
+        : '24px'
       : snapshot.deviceForm === 'phone'
-        ? '18px'
+        ? snapshot.isCompactHeight
+          ? '12px'
+          : '18px'
         : '0px';
   root.style.setProperty('--app-header-offset', headerOffset);
   root.style.setProperty('--app-bottom-clearance', bottomClearance);
@@ -153,16 +189,22 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
 export function initDeviceDisplayListener(
   onUpdate?: (snapshot: DisplayInsetsSnapshot) => void
 ): () => void {
+  let rafId = 0;
   const sync = () => {
-    const snap = applyDeviceDisplayCssVars();
-    onUpdate?.(snap);
+    if (rafId) window.cancelAnimationFrame(rafId);
+    rafId = window.requestAnimationFrame(() => {
+      rafId = 0;
+      const snap = applyDeviceDisplayCssVars();
+      onUpdate?.(snap);
+    });
   };
 
-  sync();
+  const initial = applyDeviceDisplayCssVars();
+  onUpdate?.(initial);
 
   const onNativeInsets = () => sync();
-  window.addEventListener('resize', sync);
-  window.addEventListener('orientationchange', sync);
+  window.addEventListener('resize', sync, { passive: true });
+  window.addEventListener('orientationchange', sync, { passive: true });
   window.addEventListener('entencenter-native-insets', onNativeInsets);
 
   const mq = window.matchMedia?.('(pointer: coarse)');
@@ -171,6 +213,7 @@ export function initDeviceDisplayListener(
   }
 
   return () => {
+    if (rafId) window.cancelAnimationFrame(rafId);
     window.removeEventListener('resize', sync);
     window.removeEventListener('orientationchange', sync);
     window.removeEventListener('entencenter-native-insets', onNativeInsets);
@@ -178,4 +221,31 @@ export function initDeviceDisplayListener(
       mq.removeEventListener('change', sync);
     }
   };
+}
+
+export function useDeviceDisplay(): DisplayInsetsSnapshot {
+  const [snapshot, setSnapshot] = useState<DisplayInsetsSnapshot>(() =>
+    detectDisplayInsetsSnapshot()
+  );
+
+  useEffect(() => {
+    return initDeviceDisplayListener((next) => {
+      setSnapshot((prev) => {
+        if (
+          prev.deviceForm === next.deviceForm &&
+          prev.orientation === next.orientation &&
+          prev.viewportWidth === next.viewportWidth &&
+          prev.viewportHeight === next.viewportHeight &&
+          prev.isCompactHeight === next.isCompactHeight &&
+          prev.isNarrowWidth === next.isNarrowWidth &&
+          prev.isNativeAndroid === next.isNativeAndroid
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    });
+  }, []);
+
+  return snapshot;
 }

@@ -28,6 +28,7 @@ import type {
   NetworkPortProbeEntry,
   UniversalNasProbeResponse,
 } from '../types/marcente';
+import { classifyMediaKind, groupAndNormalizeNasCatalog } from './mediaGrouping';
 
 const NAS_BASE_URL_STORAGE_KEY = 'entencenter_nas_base_url';
 const NAS_SHARED_CERT_STORAGE_KEY = 'entencenter_nas_shared_cert';
@@ -3971,7 +3972,6 @@ export function saveLocalBridgeVolumeStats(
       measuredAt: patch.measuredAt ?? new Date().toISOString(),
     };
     window.localStorage.setItem(LOCAL_BRIDGE_VOLUME_STATS_KEY, JSON.stringify(next));
-    notifyLocalBufferUpdated();
     return next;
   } catch {
     return null;
@@ -4075,6 +4075,70 @@ export function openNativeExternalPlayer(
   return false;
 }
 
+const CATALOG_IDB_NAME = 'entencenter_catalog_db';
+const CATALOG_IDB_STORE = 'catalog';
+const CATALOG_IDB_KEY = 'bridge_items_v1';
+
+function openCatalogDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(CATALOG_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(CATALOG_IDB_STORE)) {
+          db.createObjectStore(CATALOG_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function saveCatalogToIndexedDb(items: NasMediaItem[]): Promise<void> {
+  const db = await openCatalogDb();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(CATALOG_IDB_STORE, 'readwrite');
+      tx.objectStore(CATALOG_IDB_STORE).put(items, CATALOG_IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {
+    // IndexedDB optional
+  } finally {
+    db.close();
+  }
+}
+
+export async function hydrateLocalBridgeCatalogFromIndexedDb(): Promise<NasMediaItem[]> {
+  const localNow = readLocalBridgeCatalog();
+  if (localNow.length > 0) return localNow;
+  const db = await openCatalogDb();
+  if (!db) return [];
+  try {
+    const raw = await new Promise<NasMediaItem[] | null>((resolve) => {
+      const tx = db.transaction(CATALOG_IDB_STORE, 'readonly');
+      const req = tx.objectStore(CATALOG_IDB_STORE).get(CATALOG_IDB_KEY);
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as NasMediaItem[]) : null);
+      req.onerror = () => resolve(null);
+    });
+    if (raw && raw.length > 0) {
+      return groupAndNormalizeNasCatalog(raw).items;
+    }
+  } catch {
+    // ignore
+  } finally {
+    db.close();
+  }
+  return [];
+}
+
 export function readLocalBridgeCatalog(): NasMediaItem[] {
   if (typeof window === 'undefined') return [];
   try {
@@ -4089,11 +4153,23 @@ export function readLocalBridgeCatalog(): NasMediaItem[] {
 
 export function saveLocalBridgeCatalog(items: NasMediaItem[]): void {
   if (typeof window === 'undefined') return;
+  // Vollen Katalog immer zusätzlich in IndexedDB ablegen (umgeht 5-MB-Limit bei 2-TB-Mediatheken)
+  void saveCatalogToIndexedDb(items);
   try {
     window.localStorage.setItem(LOCAL_BRIDGE_CATALOG_KEY, JSON.stringify(items));
-    notifyLocalBufferUpdated();
   } catch {
-    // localStorage optional
+    // Falls localStorage > 5 MB voll ist, zumindest gekürzte Fassung ablegen, damit Startseite sofort Daten hat (Vollbestand kommt aus IndexedDB)
+    try {
+      const compact = items.slice(0, 1200).map((it) => {
+        if (it.kind === 'series' && it.episodes && it.episodes.length > 80) {
+          return { ...it, episodes: it.episodes.slice(0, 80) };
+        }
+        return it;
+      });
+      window.localStorage.setItem(LOCAL_BRIDGE_CATALOG_KEY, JSON.stringify(compact));
+    } catch {
+      // IndexedDB hält den Vollbestand bereit
+    }
   }
 }
 
@@ -4109,7 +4185,7 @@ export function upsertLocalBridgeCatalogItems(newItems: NasMediaItem[]): NasMedi
       byIdOrPath.set(key, item);
     }
   }
-  const merged = Array.from(byIdOrPath.values());
+  const merged = groupAndNormalizeNasCatalog(Array.from(byIdOrPath.values())).items;
   saveLocalBridgeCatalog(merged);
   return merged;
 }
@@ -4871,6 +4947,8 @@ export async function scanNasMediaFoldersBridge(options: {
             domainOrWorkgroup: target.domainOrWorkgroup ?? '',
             scanMode,
             folders,
+            maxFiles: 25000,
+            maxDepth: 12,
           })
         );
         if (raw) {
@@ -4926,9 +5004,7 @@ export async function scanNasMediaFoldersBridge(options: {
   let truncated = false;
 
   const isMediaRegex =
-    /\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mts|mpg|mpeg|wmv|asf|flv|f4v|3gp|3g2|ogv|vob|divx|rmvb|m3u8|mp3|flac|wav|ogg|oga|opus|m4a|aac|wma|m4b|alac|aiff|aif|mka|amr|mid|midi|ac3|dts|ape|wv|jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|svg|tiff|tif|pdf|epub)$/i;
-  const isImageRegex = /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|svg|tiff|tif)$/i;
-  const isAudioRegex = /\.(mp3|flac|wav|ogg|oga|opus|m4a|aac|wma|m4b|alac|aiff|aif|mka|amr|mid|midi|ac3|dts|ape|wv)$/i;
+    /\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mts|mpg|mpeg|wmv|asf|flv|f4v|3gp|3g2|ogv|vob|divx|rmvb|m3u8|m3u|iso|mp3|flac|wav|ogg|oga|opus|m4a|aac|wma|m4b|alac|aiff|aif|mka|amr|mid|midi|ac3|dts|ape|wv|jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|svg|tiff|tif|pdf|epub)$/i;
   const skipDirs = new Set([
     'wal',
     'backups',
@@ -4942,7 +5018,7 @@ export async function scanNasMediaFoldersBridge(options: {
     '@eadir',
   ]);
 
-  while (queue.length > 0 && files.length < 5000 && visited.size < 2500) {
+  while (queue.length > 0 && files.length < 25000 && visited.size < 8000) {
     const cur = queue.shift()!;
     const norm = normalizeClientNasPath(cur.path);
     if (visited.has(norm.toLowerCase())) continue;
@@ -4964,7 +5040,7 @@ export async function scanNasMediaFoldersBridge(options: {
     for (const entry of tree.entries) {
       if (entry.type === 'directory') {
         const lower = entry.name.toLowerCase();
-        if (cur.depth < 10 && !lower.startsWith('.') && !skipDirs.has(lower)) {
+        if (cur.depth < 12 && !lower.startsWith('.') && !skipDirs.has(lower)) {
           queue.push({ path: entry.path, depth: cur.depth + 1 });
         }
       } else {
@@ -4977,17 +5053,7 @@ export async function scanNasMediaFoldersBridge(options: {
           breakdown.otherBytes += sizeBytes;
           continue;
         }
-        const inferredKind = isImageRegex.test(lower)
-          ? 'image'
-          : isAudioRegex.test(lower)
-            ? 'music'
-            : /s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(lower)
-              ? 'series'
-              : /\.(mkv|m4v|vob)$/i.test(lower)
-                ? 'movie'
-                : /\.(pdf|epub)$/i.test(lower)
-                  ? 'other'
-                  : 'video';
+        const inferredKind = classifyMediaKind(entry.name, norm);
         if (inferredKind === 'movie') {
           breakdown.moviesCount += 1;
           breakdown.moviesBytes += sizeBytes;
