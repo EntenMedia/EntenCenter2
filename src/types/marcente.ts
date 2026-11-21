@@ -604,6 +604,18 @@ export interface NasStorageStats {
   seriesCount: number;
   episodesCount: number;
   seriesBytes: number;
+  musicCount?: number;
+  musicBytes?: number;
+  videosCount?: number;
+  videosBytes?: number;
+  imagesCount?: number;
+  imagesBytes?: number;
+  otherFilesCount?: number;
+  otherFilesBytes?: number;
+  scannedTotalBytes?: number;
+  scannedFilesCount?: number;
+  volumeSource?: string;
+  isPhysicalVolumeReported?: boolean;
   vaultBytes: number;
   measuredAt: string;
 }
@@ -1560,6 +1572,21 @@ export interface NasScannedMediaFile {
   inferredKind: MediaKind;
 }
 
+export interface NasMediaFolderScanBreakdown {
+  moviesCount: number;
+  moviesBytes: number;
+  seriesCount: number;
+  seriesBytes: number;
+  musicCount: number;
+  musicBytes: number;
+  videosCount: number;
+  videosBytes: number;
+  imagesCount: number;
+  imagesBytes: number;
+  otherCount: number;
+  otherBytes: number;
+}
+
 export interface NasMediaFolderScanResult {
   ok: boolean;
   host?: string;
@@ -1567,5 +1594,13 @@ export interface NasMediaFolderScanResult {
   scanMode?: NasScanFolderMode;
   scannedFolders: string[];
   files: NasScannedMediaFile[];
+  volumeTotalBytes?: number;
+  volumeFreeBytes?: number;
+  volumeUsedBytes?: number;
+  volumeSource?: string;
+  scannedTotalBytes?: number;
+  scannedFilesCount?: number;
+  truncated?: boolean;
+  mediaBreakdown?: NasMediaFolderScanBreakdown;
   error?: string;
 }

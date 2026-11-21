@@ -96,6 +96,7 @@ import {
   LOCAL_BUFFER_UPDATED_EVENT,
   cleanHostOnly,
   discoverAndHydrateBackendFromNasBridge,
+  fetchNasStorageStatsBridge,
   fritzBoxChallengeLoginNative,
   fritzBoxDirectLoginWithSession,
   getAutoPortFallbackEnabled,
@@ -107,10 +108,12 @@ import {
   isNativeAndroidShell,
   type NativeServerDiagnosis,
   normalizeNasBaseUrl,
+  openNativeExternalPlayer,
   probeBridgeNasHealth,
   readAllLocalProvisionedBackends,
   readLocalBridgeCatalog,
   readLocalBridgeScanSettings,
+  readLocalBridgeVolumeStats,
   readLocalProvisionedBackendForHost,
   readSavedNasMacAddress,
   refreshSharedNasCertificateFromNas,
@@ -121,6 +124,7 @@ import {
   saveLocalBridgeCatalog,
   saveLocalBridgePathSettings,
   saveLocalBridgeScanSettings,
+  saveLocalBridgeVolumeStats,
   saveLocalProvisionedBackendFolder,
   saveNasMacAddress,
   sanitizeNasPortForProtocol,
@@ -134,6 +138,26 @@ import {
   wakeNasFromSleep,
   writeFileToNasBridge,
 } from './lib/nasClient';
+import {
+  addManualSeriesBridge,
+  deleteAllBridgeNotifications,
+  deleteBridgeNotification,
+  deleteBridgeNotificationsBatch,
+  deleteManualSeriesBridge,
+  enrichNasCatalogFromInternet,
+  fetchLiveFilmstartsBridge,
+  fetchLiveSeriesCalendarBridge,
+  isPlaceholderCoverUrl,
+  markBridgeNotificationsRead,
+  readBridgeNotifications,
+  readCachedFilmstartsBridge,
+  readCachedSeriesCalendarBridge,
+  searchSeriesOnlineBridge,
+  simulateFilmReleaseBridge,
+  simulateSeriesReleaseBridge,
+  toggleFilmFavoriteBridge,
+  toggleSeriesFavoriteBridge,
+} from './lib/internetMediaService';
 import { initDeviceDisplayListener } from './lib/deviceDisplay';
 import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
 import {
@@ -360,41 +384,109 @@ function readStoredBridgeSyncMode(): SyncMode {
 }
 
 function buildBridgeStorageStats(items: NasMediaItem[], mountPath: string): NasStorageStats {
+  const cachedVol = readLocalBridgeVolumeStats();
   let moviesCount = 0;
   let moviesBytes = 0;
   let seriesCount = 0;
   let episodesCount = 0;
   let seriesBytes = 0;
-  let otherBytes = 0;
+  let musicCount = 0;
+  let musicBytes = 0;
+  let videosCount = 0;
+  let videosBytes = 0;
+  let imagesCount = 0;
+  let imagesBytes = 0;
+  let otherFilesCount = 0;
+  let otherFilesBytes = 0;
+
   for (const item of items) {
-    const itemBytes = item.uploadedByteSize ?? 0;
+    const itemBytes = Math.max(0, item.uploadedByteSize ?? 0);
     if (item.kind === 'series') {
       seriesCount += 1;
       episodesCount += item.episodes?.length ?? Math.max(1, item.totalEpisodes ?? 1);
       seriesBytes += itemBytes;
-    } else if (item.kind === 'movie' || item.kind === 'video') {
+    } else if (item.kind === 'movie') {
       moviesCount += 1;
       moviesBytes += itemBytes;
+    } else if (item.kind === 'video') {
+      videosCount += 1;
+      videosBytes += itemBytes;
+    } else if (item.kind === 'music') {
+      musicCount += 1;
+      musicBytes += itemBytes;
+    } else if (item.kind === 'image') {
+      imagesCount += 1;
+      imagesBytes += itemBytes;
     } else {
-      otherBytes += itemBytes;
+      otherFilesCount += 1;
+      otherFilesBytes += itemBytes;
     }
   }
-  const vaultBytes = 64 * 1024 + otherBytes;
-  const usedBytes = moviesBytes + seriesBytes + vaultBytes;
+
+  const bd = cachedVol?.mediaBreakdown;
+  if (bd) {
+    moviesCount = Math.max(moviesCount, bd.moviesCount);
+    moviesBytes = Math.max(moviesBytes, bd.moviesBytes);
+    seriesCount = Math.max(seriesCount, bd.seriesCount);
+    seriesBytes = Math.max(seriesBytes, bd.seriesBytes);
+    musicCount = Math.max(musicCount, bd.musicCount);
+    musicBytes = Math.max(musicBytes, bd.musicBytes);
+    videosCount = Math.max(videosCount, bd.videosCount);
+    videosBytes = Math.max(videosBytes, bd.videosBytes);
+    imagesCount = Math.max(imagesCount, bd.imagesCount);
+    imagesBytes = Math.max(imagesBytes, bd.imagesBytes);
+    otherFilesCount = Math.max(otherFilesCount, bd.otherCount);
+    otherFilesBytes = Math.max(otherFilesBytes, bd.otherBytes);
+  }
+
+  const vaultBytes = 64 * 1024;
+  const summedCatalogBytes =
+    moviesBytes + seriesBytes + musicBytes + videosBytes + imagesBytes + otherFilesBytes + vaultBytes;
+  const scannedTotalBytes = Math.max(cachedVol?.scannedTotalBytes ?? 0, summedCatalogBytes);
+  const scannedFilesCount = Math.max(cachedVol?.scannedFilesCount ?? 0, items.length);
+
+  const hasPhysicalVol = Boolean(cachedVol && cachedVol.volumeTotalBytes > 0);
+  const totalBytes = hasPhysicalVol ? cachedVol!.volumeTotalBytes : 0;
+  const freeBytes = hasPhysicalVol
+    ? Math.min(totalBytes, Math.max(0, cachedVol!.volumeFreeBytes))
+    : 0;
+  const usedBytes = hasPhysicalVol
+    ? cachedVol!.volumeUsedBytes > 0
+      ? cachedVol!.volumeUsedBytes
+      : Math.max(0, totalBytes - freeBytes)
+    : scannedTotalBytes;
+
+  const usedPercent =
+    totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 1000) / 10) : 0;
+  const freePercent =
+    totalBytes > 0 ? Math.max(0, Math.round((freeBytes / totalBytes) * 1000) / 10) : 0;
+
   return {
     mountPath: mountPath || '/EntenCenter-Backend',
-    totalBytes: 0,
+    totalBytes,
     usedBytes,
-    freeBytes: 0,
-    usedPercent: 0,
-    freePercent: 0,
-    moviesCount,
-    moviesBytes,
+    freeBytes,
+    usedPercent,
+    freePercent,
+    moviesCount: moviesCount + videosCount,
+    moviesBytes: moviesBytes + videosBytes,
     seriesCount,
     episodesCount,
     seriesBytes,
+    musicCount,
+    musicBytes,
+    videosCount,
+    videosBytes,
+    imagesCount,
+    imagesBytes,
+    otherFilesCount,
+    otherFilesBytes,
     vaultBytes,
-    measuredAt: new Date().toISOString(),
+    scannedTotalBytes,
+    scannedFilesCount,
+    volumeSource: cachedVol?.volumeSource || (hasPhysicalVol ? 'SMB2 / FRITZ!NAS' : undefined),
+    isPhysicalVolumeReported: hasPhysicalVol,
+    measuredAt: cachedVol?.measuredAt || new Date().toISOString(),
   };
 }
 
@@ -748,7 +840,9 @@ export default function App() {
   const [syncMode, setSyncMode] = useState<SyncMode>('manual');
   const [lastScanTs, setLastScanTs] = useState<string | null>(null);
   const [scanningNas, setScanningNas] = useState(false);
+  const [enrichingMetadata, setEnrichingMetadata] = useState(false);
   const autoScannedSessionRef = useRef(false);
+  const bridgeEnrichInFlightRef = useRef(false);
 
   const [activePlayerItem, setActivePlayerItem] = useState<NasMediaItem | null>(null);
   const [homeResetSignal, setHomeResetSignal] = useState(0);
@@ -1019,9 +1113,87 @@ export default function App() {
         setNasStorage(buildBridgeStorageStats(initialBridgeItems, initialMountPath));
         setStatistics(buildBridgeStatistics(initialBridgeItems));
         setSyncMode(readStoredBridgeSyncMode());
+        setNotifications(readBridgeNotifications());
+
+        const prefsNow = readStoredPreferences();
+        const calMode = prefsNow.calendarNotificationMode ?? 'favorites_all';
+        const filmMode = prefsNow.filmNotificationMode ?? 'favorites';
+        const cachedCal = readCachedSeriesCalendarBridge(initialBridgeItems, calMode);
+        if (cachedCal.releases.length > 0) {
+          setCalendarReleases(cachedCal.releases);
+          setNotifications(cachedCal.alerts);
+        }
+        const cachedFilms = readCachedFilmstartsBridge(initialBridgeItems, filmMode);
+        if (cachedFilms) {
+          applyFilmStartsPayload(cachedFilms);
+        }
         setLoadingData(false);
 
+        // Live-Internet-Daten (Filmstarts, Serienkalender & Inhaltsanreicherung) im Hintergrund laden
+        void fetchLiveSeriesCalendarBridge(initialBridgeItems, calMode)
+          .then((liveCal) => {
+            if (liveCal.releases.length > 0) {
+              setCalendarReleases(liveCal.releases);
+              setNotifications(liveCal.alerts);
+            }
+          })
+          .catch(() => null);
+        setFilmStartsLoading(true);
+        void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
+          .then((liveFilms) => {
+            applyFilmStartsPayload(liveFilms);
+          })
+          .catch(() => null)
+          .finally(() => setFilmStartsLoading(false));
+
+        const triggerBridgeCatalogEnrichment = (
+          sourceItems: NasMediaItem[],
+          backendRootPath: string
+        ) => {
+          if (bridgeEnrichInFlightRef.current) return;
+          const hasUnenriched = sourceItems.some(
+            (it) =>
+              it.kind !== 'image' &&
+              it.kind !== 'other' &&
+              ((!it.customCoverUrl && isPlaceholderCoverUrl(it.coverUrl)) ||
+                !it.synopsis ||
+                it.synopsis.startsWith('Beim NAS-Ordnerscan'))
+          );
+          if (!hasUnenriched) return;
+          bridgeEnrichInFlightRef.current = true;
+          void enrichNasCatalogFromInternet(sourceItems, 20)
+            .then((res) => {
+              if (res.enrichedCount > 0) {
+                const cleanEnriched = stripEphemeralMediaUrlForCatalog(res.items);
+                saveLocalBridgeCatalog(cleanEnriched);
+                const decorated = decorateBridgeItems(cleanEnriched);
+                setLibraryItems(decorated);
+                if (bridgeTargetForLoad) {
+                  void writeFileToNasBridge({
+                    ...bridgeTargetForLoad,
+                    targetPath: `${backendRootPath.replace(/\/+$/, '')}/config/catalog.json`,
+                    content: JSON.stringify(cleanEnriched, null, 2),
+                    contentType: 'application/json; charset=utf-8',
+                  }).catch(() => null);
+                }
+              }
+            })
+            .catch(() => null)
+            .finally(() => {
+              bridgeEnrichInFlightRef.current = false;
+            });
+        };
+
         if (bridgeTargetForLoad) {
+          // Echte Volume-Kapazität (z. B. 2 TB FRITZ!NAS) direkt per SMB2 / FRITZ!NAS abfragen
+          void fetchNasStorageStatsBridge(bridgeTargetForLoad)
+            .then((volStats) => {
+              if (volStats) {
+                setNasStorage(buildBridgeStorageStats(readLocalBridgeCatalog(), initialMountPath));
+              }
+            })
+            .catch(() => null);
+
           const preferredBackend =
             buf?.syncedBackendPath ||
             conn?.backendPath ||
@@ -1034,7 +1206,10 @@ export default function App() {
             preferredBackendPath: preferredBackend,
           })
             .then((discovered) => {
-              if (!discovered.found) return;
+              if (!discovered.found) {
+                triggerBridgeCatalogEnrichment(initialBridgeItems, initialMountPath);
+                return;
+              }
               setHydratedBackendPath(discovered.backendPath);
               setNasMountPath(discovered.backendPath);
               setBridgeHealthStatus('online');
@@ -1060,6 +1235,7 @@ export default function App() {
               setNasCatalogCount(latestItems.length);
               setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
               setStatistics(buildBridgeStatistics(latestItems));
+              triggerBridgeCatalogEnrichment(latestItems, discovered.backendPath);
 
               const latestBuf = readLocalOnboardingBuffer();
               if (
@@ -1127,6 +1303,8 @@ export default function App() {
               }
             })
             .catch(() => null);
+        } else {
+          triggerBridgeCatalogEnrichment(initialBridgeItems, initialMountPath);
         }
         return;
       }
@@ -1392,6 +1570,7 @@ export default function App() {
           nasMountPath ||
           '/EntenCenter-Backend';
         if (activeBridgeTarget) {
+          await fetchNasStorageStatsBridge(activeBridgeTarget).catch(() => null);
           const discovered = await discoverAndHydrateBackendFromNasBridge({
             target: activeBridgeTarget,
             username: fallbackBuffer?.user?.username || user?.username || 'admin',
@@ -2933,8 +3112,16 @@ export default function App() {
   };
 
   const handleLaunchExternalM3u = (item: NasMediaItem) => {
+    if (isNativeAndroidShell() && item.mediaUrl) {
+      const mime =
+        item.uploadedMimeType || inferMimeTypeFromPath(item.nasPath || item.title) || 'audio/*';
+      if (openNativeExternalPlayer(item.mediaUrl, mime, item.title)) {
+        return;
+      }
+    }
     const durationSec = Math.max(60, (item.totalDurationMinutes || 3) * 60);
-    const playlist = `#EXTM3U\n#EXTINF:${durationSec},${item.title}\n${item.nasPath}\n`;
+    const streamOrPath = item.mediaUrl || item.nasPath;
+    const playlist = `#EXTM3U\n#EXTINF:${durationSec},${item.title}\n${streamOrPath}\n`;
     const blob = new Blob([playlist], { type: 'audio/x-mpegurl;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -3178,6 +3365,17 @@ export default function App() {
     action: 'pin' | 'mute' | 'auto'
   ) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const next = toggleSeriesFavoriteBridge(
+        seriesTitle,
+        action,
+        libraryItems,
+        preferences.calendarNotificationMode ?? 'favorites_all'
+      );
+      setCalendarReleases(mapCalendarReleases(next.releases));
+      setNotifications(next.alerts);
+      return;
+    }
     const res = await fetch('/api/nas/calendar/favorite', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3195,6 +3393,17 @@ export default function App() {
 
   const handleSimulateReleaseNow = async (releaseId: string) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const next = simulateSeriesReleaseBridge(
+        releaseId,
+        libraryItems,
+        preferences.calendarNotificationMode ?? 'favorites_all'
+      );
+      setCalendarReleases(mapCalendarReleases(next.releases));
+      setNotifications(next.alerts);
+      setNotificationsOpen(true);
+      return;
+    }
     const res = await fetch('/api/nas/calendar/release-now', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3213,6 +3422,9 @@ export default function App() {
 
   const handleSearchSeriesOnline = async (query: string): Promise<SeriesLookupCandidate[]> => {
     if (!token) return [];
+    if (isLocalFallbackToken(token)) {
+      return searchSeriesOnlineBridge(query);
+    }
     const res = await fetch('/api/nas/calendar/search-series', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3228,6 +3440,16 @@ export default function App() {
 
   const handleAddManualSeries = async (input: ManualSeriesInput) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const next = addManualSeriesBridge(
+        input,
+        libraryItems,
+        preferences.calendarNotificationMode ?? 'favorites_all'
+      );
+      setCalendarReleases(mapCalendarReleases(next.releases));
+      setNotifications(next.alerts);
+      return;
+    }
     const res = await fetch('/api/nas/calendar/manual-series', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3245,6 +3467,16 @@ export default function App() {
 
   const handleDeleteManualSeries = async (releaseId: string) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const next = deleteManualSeriesBridge(
+        releaseId,
+        libraryItems,
+        preferences.calendarNotificationMode ?? 'favorites_all'
+      );
+      setCalendarReleases(mapCalendarReleases(next.releases));
+      setNotifications(next.alerts);
+      return;
+    }
     const res = await fetch(`/api/nas/calendar/manual-series/${encodeURIComponent(releaseId)}`, {
       method: 'DELETE',
       headers: authHeaders,
@@ -3261,6 +3493,15 @@ export default function App() {
 
   const handleUpdateCalendarNotificationMode = async (mode: CalendarNotificationMode) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const updatedPrefs = { ...preferences, calendarNotificationMode: mode };
+      persistStoredPreferences(updatedPrefs);
+      setPreferences(updatedPrefs);
+      const next = readCachedSeriesCalendarBridge(libraryItems, mode);
+      setCalendarReleases(mapCalendarReleases(next.releases));
+      setNotifications(next.alerts);
+      return;
+    }
     const res = await fetch('/api/nas/preferences', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3284,6 +3525,16 @@ export default function App() {
 
   const handleUpdateFilmNotificationMode = async (mode: FilmNotificationMode) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const updatedPrefs = { ...preferences, filmNotificationMode: mode };
+      persistStoredPreferences(updatedPrefs);
+      setPreferences(updatedPrefs);
+      const next = readCachedFilmstartsBridge(libraryItems, mode);
+      if (next) {
+        applyFilmStartsPayload(next);
+      }
+      return;
+    }
     const res = await fetch('/api/nas/preferences', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3306,6 +3557,14 @@ export default function App() {
     setFilmStartsRefreshing(true);
     setFilmStartsWarning(null);
     try {
+      if (isLocalFallbackToken(token)) {
+        const data = await fetchLiveFilmstartsBridge(
+          libraryItems,
+          preferences.filmNotificationMode ?? 'favorites'
+        );
+        applyFilmStartsPayload(data);
+        return;
+      }
       const res = await fetch('/api/nas/filmstarts/refresh', {
         method: 'POST',
         headers: authHeaders,
@@ -3331,6 +3590,16 @@ export default function App() {
     action: 'pin' | 'unpin' | 'mute'
   ) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const data = toggleFilmFavoriteBridge(
+        filmTitle,
+        action,
+        libraryItems,
+        preferences.filmNotificationMode ?? 'favorites'
+      );
+      applyFilmStartsPayload(data);
+      return;
+    }
     const res = await fetch('/api/nas/filmstarts/favorite', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3344,6 +3613,18 @@ export default function App() {
 
   const handleSimulateFilmReleaseNow = async (filmId: string) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const data = simulateFilmReleaseBridge(
+        filmId,
+        libraryItems,
+        preferences.filmNotificationMode ?? 'favorites'
+      );
+      if (data) {
+        applyFilmStartsPayload(data);
+        setNotificationsOpen(true);
+      }
+      return;
+    }
     const res = await fetch('/api/nas/filmstarts/release-now', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3358,6 +3639,10 @@ export default function App() {
 
   const handleMarkNotificationsRead = async (notificationId?: string) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      setNotifications(markBridgeNotificationsRead(notificationId));
+      return;
+    }
     const res = await fetch('/api/nas/notifications/read', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3371,6 +3656,10 @@ export default function App() {
 
   const handleDeleteNotification = async (notificationId: string) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      setNotifications(deleteBridgeNotification(notificationId));
+      return;
+    }
     const res = await fetch(
       `/api/nas/notifications/${encodeURIComponent(notificationId)}`,
       {
@@ -3386,6 +3675,10 @@ export default function App() {
 
   const handleDeleteAllNotifications = async () => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      setNotifications(deleteAllBridgeNotifications());
+      return;
+    }
     const res = await fetch('/api/nas/notifications', {
       method: 'DELETE',
       headers: authHeaders,
@@ -3398,6 +3691,10 @@ export default function App() {
 
   const handleDeleteNotificationsBatch = async (notificationIds: string[]) => {
     if (!token || notificationIds.length === 0) return;
+    if (isLocalFallbackToken(token)) {
+      setNotifications(deleteBridgeNotificationsBatch(notificationIds));
+      return;
+    }
     const res = await fetch('/api/nas/notifications/delete-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -3541,11 +3838,16 @@ export default function App() {
             };
             discoveredItems.push(baseItem);
           }
-          const cleanMerged = stripEphemeralMediaUrlForCatalog(
+          const rawMerged = stripEphemeralMediaUrlForCatalog(
             discoveredItems.length > 0
               ? upsertLocalBridgeCatalogItems([...existing, ...discoveredItems])
               : existing
           );
+          const enrichedScan = await enrichNasCatalogFromInternet(rawMerged, 24).catch(() => ({
+            items: rawMerged,
+            enrichedCount: 0,
+          }));
+          const cleanMerged = stripEphemeralMediaUrlForCatalog(enrichedScan.items);
           saveLocalBridgeCatalog(cleanMerged);
           const playableList = cleanMerged.map((it) => ({
             ...it,
@@ -3560,6 +3862,17 @@ export default function App() {
             conn?.backendPath ||
             '/EntenCenter-Backend'
           ).replace(/\/+$/, '');
+          saveLocalBridgeVolumeStats({
+            host: scanHost,
+            volumeTotalBytes: scanRes.volumeTotalBytes ?? 0,
+            volumeFreeBytes: scanRes.volumeFreeBytes ?? 0,
+            volumeUsedBytes: scanRes.volumeUsedBytes ?? 0,
+            volumeSource: scanRes.volumeSource,
+            scannedTotalBytes: scanRes.scannedTotalBytes ?? 0,
+            scannedFilesCount: scanRes.scannedFilesCount ?? scanRes.files.length,
+            mediaBreakdown: scanRes.mediaBreakdown,
+            measuredAt: new Date().toISOString(),
+          });
           await writeFileToNasBridge({
             ...scanTarget,
             targetPath: `${backendRoot}/config/catalog.json`,
@@ -3576,6 +3889,8 @@ export default function App() {
                 scannedFolders: scanRes.scannedFolders,
                 discoveredCount: discoveredItems.length,
                 totalCatalogCount: cleanMerged.length,
+                scannedTotalBytes: scanRes.scannedTotalBytes ?? 0,
+                volumeTotalBytes: scanRes.volumeTotalBytes ?? 0,
               },
               null,
               2
@@ -3587,11 +3902,28 @@ export default function App() {
           setNasCatalogCount(cleanMerged.length);
           setNasStorage(buildBridgeStorageStats(cleanMerged, `/${backendRoot.replace(/^\/+/, '')}`));
           setStatistics(buildBridgeStatistics(cleanMerged));
+
+          // Kalender & Filmstarts NAS-Abgleich aktualisieren
+          const nextCal = readCachedSeriesCalendarBridge(
+            playableList,
+            preferences.calendarNotificationMode ?? 'favorites_all'
+          );
+          if (nextCal.releases.length > 0) setCalendarReleases(mapCalendarReleases(nextCal.releases));
+          const nextFilms = readCachedFilmstartsBridge(
+            playableList,
+            preferences.filmNotificationMode ?? 'favorites'
+          );
+          if (nextFilms) applyFilmStartsPayload(nextFilms);
+
+          const totalScannedBytesLabel =
+            (scanRes.scannedTotalBytes ?? 0) > 1024 * 1024 * 1024
+              ? ` (${((scanRes.scannedTotalBytes ?? 0) / (1024 * 1024 * 1024)).toFixed(1)} GB gesamt erfasst)`
+              : '';
           setFallbackSyncError(null);
           setFallbackSyncNotice(
             discoveredItems.length > 0
-              ? `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${discoveredItems.length} neue Dateien gefunden & direkt abspielbar.`
-              : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${cleanMerged.length} Medien abgeglichen.`
+              ? `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${discoveredItems.length} neue Dateien gefunden${totalScannedBytesLabel}${enrichedScan.enrichedCount > 0 ? ` · ${enrichedScan.enrichedCount} Cover/Infos geladen` : ''}.`
+              : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${cleanMerged.length} Medien abgeglichen${totalScannedBytesLabel}.`
           );
         } else if (scanRes.error) {
           setFallbackSyncError(scanRes.error);
@@ -3616,6 +3948,54 @@ export default function App() {
       }
     } finally {
       setScanningNas(false);
+    }
+  };
+
+  const handleEnrichLibraryMetadata = async () => {
+    if (!token || enrichingMetadata) return;
+    setEnrichingMetadata(true);
+    try {
+      if (isLocalFallbackToken(token)) {
+        const currentCatalog = readLocalBridgeCatalog();
+        const result = await enrichNasCatalogFromInternet(currentCatalog, 30);
+        if (result.enrichedCount > 0) {
+          const cleanEnriched = stripEphemeralMediaUrlForCatalog(result.items);
+          saveLocalBridgeCatalog(cleanEnriched);
+          setLibraryItems(
+            cleanEnriched.map((it) => ({
+              ...it,
+              mediaUrl: resolvePlayableNasMediaUrl(it, activeBridgeTarget, token) ?? it.mediaUrl,
+            }))
+          );
+          if (activeBridgeTarget) {
+            const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+              /\/+$/,
+              ''
+            );
+            void writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/config/catalog.json`,
+              content: JSON.stringify(cleanEnriched, null, 2),
+              contentType: 'application/json; charset=utf-8',
+            }).catch(() => null);
+          }
+          setFallbackSyncNotice(
+            `${result.enrichedCount} Titel erfolgreich mit Online-Covern und Inhaltsinfos ergänzt.`
+          );
+        } else {
+          setFallbackSyncNotice(
+            'Alle erkannten Filme, Serien und Musiktitel besitzen bereits Cover & Inhaltsinfos.'
+          );
+        }
+        return;
+      }
+
+      const result = await enrichNasCatalogFromInternet(libraryItems, 30);
+      if (result.enrichedCount > 0) {
+        setLibraryItems(result.items);
+      }
+    } finally {
+      setEnrichingMetadata(false);
     }
   };
 
@@ -5597,6 +5977,8 @@ export default function App() {
               onAddToQueue={handleAddToQueue}
               onPlayItem={handlePlayItem}
               onMarkWatchedState={handleMarkWatchedState}
+              onEnrichMetadata={handleEnrichLibraryMetadata}
+              enrichingMetadata={enrichingMetadata}
             />
           )}
 

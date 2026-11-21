@@ -2,16 +2,20 @@ package de.entencenter.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.DownloadManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.Uri
 import android.net.http.SslCertificate
 import android.net.http.SslError
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Bundle
+import android.os.Environment
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -56,6 +60,7 @@ import java.net.URLEncoder
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.nio.channels.SocketChannel
+import java.nio.charset.Charset
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -499,6 +504,53 @@ class MainActivity : AppCompatActivity() {
         fun getLocalNasStreamUrl(requestJson: String?): String {
             return registerLocalNasStreamSource(requestJson ?: "{}")
         }
+
+        @JavascriptInterface
+        fun getNasStorageStats(requestJson: String?): String {
+            return performGenericNasStorageStats(requestJson ?: "{}")
+        }
+
+        @JavascriptInterface
+        fun openExternalMediaPlayer(url: String?, mimeType: String?, title: String?): Boolean {
+            val cleanUrl = (url ?: "").trim()
+            if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
+                !cleanUrl.startsWith("https://", ignoreCase = true)
+            ) {
+                return false
+            }
+            val cleanMime = (mimeType ?: "").split(';').firstOrNull()?.trim()
+                ?.takeIf { it.isNotEmpty() && it != "application/octet-stream" }
+                ?: inferStreamMimeType(cleanUrl.substringBefore('?')).takeIf { it != "application/octet-stream" }
+                ?: "video/*"
+            return try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(cleanUrl), cleanMime)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (!title.isNullOrBlank()) {
+                        putExtra("title", title.trim())
+                    }
+                }
+                val chooser = Intent.createChooser(
+                    intent,
+                    title?.takeIf { it.isNotBlank() }?.let { "Abspielen mit… ($it)" } ?: "Medienplayer wählen"
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(chooser)
+                true
+            } catch (_: Exception) {
+                try {
+                    val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(cleanUrl)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(fallback)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
     }
 
     private fun sanitizeSmbRequestJson(requestJson: String): String {
@@ -788,6 +840,125 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun performWebDavStorageStats(req: JSONObject): String? {
+        val rawHost = req.optString("host", "").trim()
+            .removePrefix("http://").removePrefix("https://").substringBefore("/").substringBefore(":")
+        if (rawHost.isEmpty()) return null
+        val useTls = req.optBoolean("useTls", false) || req.optString("protocol", "").contains("https", true)
+        val port = req.optInt("port", if (useTls) 443 else 80)
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val basePath = req.optString("shareOrPath", "/").trim().let { if (it.startsWith("/")) it else "/$it" }
+        val scheme = if (useTls) "https" else "http"
+        val portSuffix = if ((useTls && port == 443) || (!useTls && port == 80)) "" else ":$port"
+        val url = "$scheme://$rawHost$portSuffix$basePath"
+        return try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                applySharedNasTrustIfHttps(this)
+                requestMethod = "PROPFIND"
+                connectTimeout = 4500
+                readTimeout = 4500
+                doOutput = true
+                setRequestProperty("Depth", "0")
+                setRequestProperty("Content-Type", "application/xml; charset=utf-8")
+                if (username.isNotEmpty() || password.isNotEmpty()) {
+                    val auth = android.util.Base64.encodeToString("$username:$password".toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                    setRequestProperty("Authorization", "Basic $auth")
+                }
+            }
+            conn.outputStream.use {
+                it.write(
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:propfind xmlns:D=\"DAV:\"><D:prop><D:quota-available-bytes/><D:quota-used-bytes/></D:prop></D:propfind>"
+                        .toByteArray(Charsets.UTF_8)
+                )
+            }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            conn.disconnect()
+            val availMatch = Regex("<(?:[a-zA-Z0-9_-]+:)?quota-available-bytes[^>]*>(\\d+)<", RegexOption.IGNORE_CASE).find(body)
+            val usedMatch = Regex("<(?:[a-zA-Z0-9_-]+:)?quota-used-bytes[^>]*>(\\d+)<", RegexOption.IGNORE_CASE).find(body)
+            val avail = availMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+            val used = usedMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+            if (avail > 0L || used > 0L) {
+                val safeAvail = avail.coerceAtLeast(0L)
+                val safeUsed = used.coerceAtLeast(0L)
+                val total = safeAvail + safeUsed
+                if (total > 0L) {
+                    val usedPct = ((safeUsed.toDouble() / total.toDouble()) * 1000.0).toLong() / 10.0
+                    val freePct = (100.0 - usedPct).coerceAtLeast(0.0)
+                    return JSONObject()
+                        .put("ok", true)
+                        .put("host", rawHost)
+                        .put("shareName", basePath)
+                        .put("source", "webdav_quota")
+                        .put("totalBytes", total)
+                        .put("freeBytes", safeAvail)
+                        .put("usedBytes", safeUsed)
+                        .put("usedPercent", usedPct)
+                        .put("freePercent", freePct)
+                        .toString()
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun performGenericNasStorageStats(requestJson: String): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val proto = req.optString("protocol", "fritz_upnp").trim().lowercase()
+            val host = req.optString("host", "").trim()
+            val isFritzLike = proto.contains("fritz") ||
+                host.contains("fritz", true) ||
+                req.optBoolean("isFritzBox", false) ||
+                FritzBoxSessionHelper.isLocalLanHost(host)
+            when (proto) {
+                "smb", "cifs" -> {
+                    val smbRaw = NasProtocolProbeHelper.getSmbStorageVolumeStatsJson(
+                        requestJson = sanitizeSmbRequestJson(requestJson),
+                        allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                        configureTrust = { applySharedNasTrustIfHttps(it) }
+                    )
+                    val smbObj = try { JSONObject(smbRaw) } catch (_: Exception) { null }
+                    if (smbObj?.optBoolean("ok", false) == true && smbObj.optLong("totalBytes", 0L) >= 512L * 1024L * 1024L) {
+                        return smbRaw
+                    }
+                    if (isFritzLike) {
+                        val fritzRaw = FritzBoxSessionHelper.getFritzNasStorageStatsJson(
+                            requestJson = requestJson,
+                            allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                            configureTrust = { applySharedNasTrustIfHttps(it) }
+                        )
+                        val fritzObj = try { JSONObject(fritzRaw) } catch (_: Exception) { null }
+                        if (fritzObj?.optBoolean("ok", false) == true &&
+                            fritzObj.optLong("totalBytes", 0L) > (smbObj?.optLong("totalBytes", 0L) ?: 0L)
+                        ) {
+                            return fritzRaw
+                        }
+                    }
+                    smbRaw
+                }
+                "webdav", "webdav_http", "webdav_https" -> {
+                    performWebDavStorageStats(req)
+                        ?: JSONObject().put("ok", false).put("error", "WebDAV-Speicherquota nicht verfügbar.").toString()
+                }
+                else -> FritzBoxSessionHelper.getFritzNasStorageStatsJson(
+                    requestJson = requestJson,
+                    allowLocalSelfSignedTls = isAllowLocalSelfSignedTlsEnabled(),
+                    configureTrust = { applySharedNasTrustIfHttps(it) }
+                )
+            }
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", e.message ?: "NAS-Speicherabfrage fehlgeschlagen")
+                .toString()
+        }
+    }
+
     private fun performGenericNasScanMediaFolders(requestJson: String): String {
         return try {
             val req = JSONObject(requestJson)
@@ -815,6 +986,8 @@ class MainActivity : AppCompatActivity() {
             val smbObj = try { JSONObject(smbRaw) } catch (_: Exception) { null }
             val smbOk = smbObj?.optBoolean("ok", false) == true
             val smbFiles = smbObj?.optJSONArray("files")?.length() ?: 0
+            val smbTotalBytes = smbObj?.optLong("scannedTotalBytes", 0L) ?: 0L
+            val smbVolBytes = smbObj?.optLong("volumeTotalBytes", 0L) ?: 0L
             if (smbOk && smbFiles > 0) {
                 return smbRaw
             }
@@ -827,7 +1000,9 @@ class MainActivity : AppCompatActivity() {
                 val fritzObj = try { JSONObject(fritzRaw) } catch (_: Exception) { null }
                 val fritzOk = fritzObj?.optBoolean("ok", false) == true
                 val fritzFiles = fritzObj?.optJSONArray("files")?.length() ?: 0
-                if (fritzOk && (fritzFiles > smbFiles || !smbOk)) {
+                val fritzTotalBytes = fritzObj?.optLong("scannedTotalBytes", 0L) ?: 0L
+                val fritzVolBytes = fritzObj?.optLong("volumeTotalBytes", 0L) ?: 0L
+                if (fritzOk && (!smbOk || fritzFiles > smbFiles || fritzTotalBytes > smbTotalBytes || fritzVolBytes > smbVolBytes)) {
                     return fritzRaw
                 }
             }
@@ -917,24 +1092,42 @@ class MainActivity : AppCompatActivity() {
             lower.endsWith(".mov") -> "video/quicktime"
             lower.endsWith(".mkv") -> "video/x-matroska"
             lower.endsWith(".avi") -> "video/x-msvideo"
-            lower.endsWith(".ts") || lower.endsWith(".m2ts") -> "video/mp2t"
+            lower.endsWith(".ts") || lower.endsWith(".m2ts") || lower.endsWith(".mts") -> "video/mp2t"
             lower.endsWith(".mpg") || lower.endsWith(".mpeg") -> "video/mpeg"
-            lower.endsWith(".wmv") -> "video/x-ms-wmv"
-            lower.endsWith(".3gp") -> "video/3gpp"
+            lower.endsWith(".wmv") || lower.endsWith(".asf") -> "video/x-ms-wmv"
+            lower.endsWith(".flv") || lower.endsWith(".f4v") -> "video/x-flv"
+            lower.endsWith(".3gp") || lower.endsWith(".3g2") -> "video/3gpp"
+            lower.endsWith(".ogv") -> "video/ogg"
+            lower.endsWith(".vob") -> "video/dvd"
+            lower.endsWith(".divx") || lower.endsWith(".rmvb") -> "video/x-msvideo"
+            lower.endsWith(".m3u8") || lower.endsWith(".m3u") -> "application/vnd.apple.mpegurl"
             lower.endsWith(".mp3") -> "audio/mpeg"
-            lower.endsWith(".m4a") || lower.endsWith(".m4b") -> "audio/mp4"
+            lower.endsWith(".m4a") || lower.endsWith(".m4b") || lower.endsWith(".alac") -> "audio/mp4"
             lower.endsWith(".aac") -> "audio/aac"
             lower.endsWith(".flac") -> "audio/flac"
             lower.endsWith(".wav") -> "audio/wav"
-            lower.endsWith(".ogg") || lower.endsWith(".opus") -> "audio/ogg"
+            lower.endsWith(".ogg") || lower.endsWith(".oga") || lower.endsWith(".opus") -> "audio/ogg"
             lower.endsWith(".wma") -> "audio/x-ms-wma"
+            lower.endsWith(".aiff") || lower.endsWith(".aif") -> "audio/aiff"
+            lower.endsWith(".mka") -> "audio/x-matroska"
+            lower.endsWith(".amr") -> "audio/amr"
+            lower.endsWith(".mid") || lower.endsWith(".midi") -> "audio/midi"
+            lower.endsWith(".ac3") -> "audio/ac3"
+            lower.endsWith(".dts") -> "audio/vnd.dts"
+            lower.endsWith(".ape") || lower.endsWith(".wv") -> "audio/x-ape"
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
             lower.endsWith(".png") -> "image/png"
             lower.endsWith(".webp") -> "image/webp"
             lower.endsWith(".gif") -> "image/gif"
             lower.endsWith(".bmp") -> "image/bmp"
-            lower.endsWith(".heic") -> "image/heic"
+            lower.endsWith(".heic") || lower.endsWith(".heif") -> "image/heic"
+            lower.endsWith(".avif") -> "image/avif"
+            lower.endsWith(".svg") -> "image/svg+xml"
+            lower.endsWith(".tiff") || lower.endsWith(".tif") -> "image/tiff"
             lower.endsWith(".pdf") -> "application/pdf"
+            lower.endsWith(".epub") -> "application/epub+zip"
+            lower.endsWith(".srt") || lower.endsWith(".txt") -> "text/plain; charset=utf-8"
+            lower.endsWith(".vtt") -> "text/vtt; charset=utf-8"
             else -> "application/octet-stream"
         }
     }
@@ -1351,7 +1544,8 @@ class MainActivity : AppCompatActivity() {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 instanceFollowRedirects = true
-                setRequestProperty("Accept", "application/json, text/plain, */*")
+                setRequestProperty("Accept", "application/json, text/html, text/plain, */*")
+                setRequestProperty("Accept-Language", "de-DE,de;q=0.9,en;q=0.8")
                 setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
                 setRequestProperty("Connection", "close")
             }
@@ -1383,11 +1577,19 @@ class MainActivity : AppCompatActivity() {
                 val code = conn.responseCode
                 val statusText = conn.responseMessage ?: ""
                 val stream = if (code in 200..399) conn.inputStream else conn.errorStream
-                val respBody = stream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                val cType = conn.contentType ?: ""
+                val charsetMatch = Regex("charset=([^;\\s]+)", RegexOption.IGNORE_CASE).find(cType)
+                val charsetName = charsetMatch?.groupValues?.getOrNull(1)?.trim('"', '\'', ' ')
+                val respCharset: Charset = try {
+                    if (!charsetName.isNullOrBlank()) Charset.forName(charsetName) else Charsets.UTF_8
+                } catch (_: Exception) {
+                    Charsets.UTF_8
+                }
+                val respBody = stream?.bufferedReader(respCharset)?.use { reader ->
                     val sb = StringBuilder()
                     val buf = CharArray(8192)
                     var total = 0
-                    while (total < 4 * 1024 * 1024) {
+                    while (total < 6 * 1024 * 1024) {
                         val read = reader.read(buf)
                         if (read <= 0) break
                         sb.append(buf, 0, read)
@@ -3558,6 +3760,38 @@ class MainActivity : AppCompatActivity() {
                             )
                         )
                     }
+                }
+            }
+
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                if (url.isNullOrBlank()) return@setDownloadListener
+                try {
+                    if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                        val fileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
+                        val dmReq = DownloadManager.Request(Uri.parse(url)).apply {
+                            if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
+                            if (!mimetype.isNullOrBlank()) setMimeType(mimetype)
+                            setTitle(fileName)
+                            setDescription("EntenCenter Download")
+                            setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                            setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                            setAllowedOverMetered(true)
+                            setAllowedOverRoaming(true)
+                        }
+                        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+                        if (dm != null) {
+                            dm.enqueue(dmReq)
+                            return@setDownloadListener
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                try {
+                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(viewIntent)
+                } catch (_: Exception) {
                 }
             }
         }

@@ -2024,13 +2024,222 @@ export async function readSmbFile(params: {
   }
 }
 
+export interface SmbVolumeStatsResult {
+  ok: boolean;
+  shareName?: string;
+  source?: string;
+  totalBytes: number;
+  freeBytes: number;
+  usedBytes: number;
+  usedPercent?: number;
+  freePercent?: number;
+  error?: string;
+}
+
+export function parseSmb2FileSystemSizeBuffer(
+  buf: Buffer,
+  infoClass: number
+): { ok: boolean; totalBytes: number; freeBytes: number; usedBytes: number } | null {
+  if (infoClass === 7 && buf.length >= 32) {
+    const totalUnits = buf.readBigUInt64LE(0);
+    const callerAvail = buf.readBigUInt64LE(8);
+    const actualAvail = buf.readBigUInt64LE(16);
+    const sectorsPerUnit = BigInt(buf.readUInt32LE(24));
+    const bytesPerSector = BigInt(buf.readUInt32LE(28));
+    const unitBytes = sectorsPerUnit * bytesPerSector;
+    if (totalUnits > 0n && unitBytes > 0n) {
+      const availUnits = actualAvail > 0n ? actualAvail : callerAvail;
+      const totalBig = totalUnits * unitBytes;
+      const freeBigRaw = availUnits * unitBytes;
+      const freeBig = freeBigRaw > totalBig ? totalBig : freeBigRaw < 0n ? 0n : freeBigRaw;
+      const usedBig = totalBig > freeBig ? totalBig - freeBig : 0n;
+      const totalBytes = totalBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(totalBig);
+      const freeBytes = freeBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(freeBig);
+      const usedBytes = usedBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(usedBig);
+      return { ok: true, totalBytes, freeBytes, usedBytes };
+    }
+  } else if (infoClass === 3 && buf.length >= 24) {
+    const totalUnits = buf.readBigUInt64LE(0);
+    const availUnits = buf.readBigUInt64LE(8);
+    const sectorsPerUnit = BigInt(buf.readUInt32LE(16));
+    const bytesPerSector = BigInt(buf.readUInt32LE(20));
+    const unitBytes = sectorsPerUnit * bytesPerSector;
+    if (totalUnits > 0n && unitBytes > 0n) {
+      const totalBig = totalUnits * unitBytes;
+      const freeBigRaw = availUnits * unitBytes;
+      const freeBig = freeBigRaw > totalBig ? totalBig : freeBigRaw < 0n ? 0n : freeBigRaw;
+      const usedBig = totalBig > freeBig ? totalBig - freeBig : 0n;
+      const totalBytes = totalBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(totalBig);
+      const freeBytes = freeBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(freeBig);
+      const usedBytes = usedBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(usedBig);
+      return { ok: true, totalBytes, freeBytes, usedBytes };
+    }
+  }
+  return null;
+}
+
+async function smb2QueryFileSystemSize(
+  sess: OpenSmb2Session,
+  treeId: number,
+  relWinPath = ''
+): Promise<{ ok: boolean; totalBytes: number; freeBytes: number; usedBytes: number } | null> {
+  const dirOpen = await smb2Create(sess, treeId, relWinPath, 0x00000080, 0x10, 1, 0x01);
+  if (!dirOpen.fileId || dirOpen.status !== 0) return null;
+  try {
+    for (const infoClass of [7, 3]) {
+      const msgId = sess.nextMsgId++;
+      const body = Buffer.alloc(41);
+      body.writeUInt16LE(41, 0); // StructureSize
+      body.writeUInt8(0x02, 2); // SMB2_0_INFO_FILESYSTEM
+      body.writeUInt8(infoClass, 3);
+      body.writeUInt32LE(64, 4); // OutputBufferLength
+      dirOpen.fileId.copy(body, 24, 0, 16);
+      const hdr = buildSmb2Header({
+        command: 0x0010, // SMB2 QUERY_INFO
+        messageId: msgId,
+        sessionId: sess.sessionId,
+        treeId,
+        creditCharge: sess.creditCharge,
+      });
+      sess.socket.write(wrapNetBiosFrame(Buffer.concat([hdr, body])));
+      const resp = await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs);
+      if (resp.length < 72) continue;
+      const status = resp.readUInt32LE(8) >>> 0;
+      if (status !== 0) continue;
+      const outOff = resp.readUInt16LE(66);
+      const outLen = resp.readUInt32LE(68);
+      if (outOff < 64 || outLen <= 0 || outOff + outLen > resp.length) continue;
+      const parsed = parseSmb2FileSystemSizeBuffer(resp.subarray(outOff, outOff + outLen), infoClass);
+      if (parsed && parsed.totalBytes > 0) {
+        return parsed;
+      }
+    }
+    return null;
+  } finally {
+    await smb2Close(sess, treeId, dirOpen.fileId);
+  }
+}
+
+async function queryBestSmbVolumeSize(
+  sess: OpenSmb2Session,
+  treeId: number,
+  isFritz: boolean
+): Promise<{ ok: boolean; totalBytes: number; freeBytes: number; usedBytes: number } | null> {
+  const rootStats = await smb2QueryFileSystemSize(sess, treeId, '');
+  if (rootStats && (!isFritz || rootStats.totalBytes >= 512 * 1024 * 1024)) {
+    return rootStats;
+  }
+
+  const openDir = await smb2Create(sess, treeId, '', 0x00100081, 0x10, 1, 0x01);
+  if (!openDir.fileId || openDir.status !== 0) return rootStats;
+  const topEntries = await smb2QueryDirectory(sess, treeId, openDir.fileId);
+  await smb2Close(sess, treeId, openDir.fileId);
+
+  let bestChild: { ok: boolean; totalBytes: number; freeBytes: number; usedBytes: number } | null = null;
+  const seenSizes = new Set<string>();
+  let sumTotal = 0;
+  let sumFree = 0;
+  let largeUsbCount = 0;
+
+  for (const entry of topEntries) {
+    if (!entry.isDir) continue;
+    const lower = entry.name.toLowerCase();
+    if (lower.startsWith('.') || lower === 'fritz') continue;
+    const childStats = await smb2QueryFileSystemSize(sess, treeId, entry.name);
+    if (!childStats || childStats.totalBytes <= 0) continue;
+    if (!bestChild || childStats.totalBytes > bestChild.totalBytes) {
+      bestChild = childStats;
+    }
+    if (childStats.totalBytes >= 512 * 1024 * 1024) {
+      const key = `${childStats.totalBytes}:${childStats.freeBytes}`;
+      if (!seenSizes.has(key)) {
+        seenSizes.add(key);
+        sumTotal += childStats.totalBytes;
+        sumFree += childStats.freeBytes;
+        largeUsbCount += 1;
+      }
+    }
+  }
+
+  if (largeUsbCount > 1 && sumTotal > 0) {
+    const clampedFree = Math.min(Math.max(0, sumFree), sumTotal);
+    return { ok: true, totalBytes: sumTotal, freeBytes: clampedFree, usedBytes: Math.max(0, sumTotal - clampedFree) };
+  }
+  if (bestChild && (!rootStats || bestChild.totalBytes > rootStats.totalBytes)) {
+    return bestChild;
+  }
+  return rootStats;
+}
+
+export async function getSmbVolumeStats(params: {
+  host: string;
+  port?: number;
+  shareOrPath?: string;
+  username?: string;
+  password: string;
+  domainOrWorkgroup?: string;
+}): Promise<SmbVolumeStatsResult> {
+  if (!params.password) {
+    return { ok: false, totalBytes: 0, freeBytes: 0, usedBytes: 0, error: 'SMB-Passwort erforderlich.' };
+  }
+  const dnsRes = await resolveHostIp(params.host);
+  if (!dnsRes.ok || !dnsRes.ip) {
+    return { ok: false, totalBytes: 0, freeBytes: 0, usedBytes: 0, error: dnsRes.error || 'DNS fehlgeschlagen.' };
+  }
+  const sessRes = await openBestSmb2SessionWithRetries({
+    hostname: params.host,
+    resolvedIp: dnsRes.ip,
+    port: sanitizeSmbPort(params.port),
+    username: params.username,
+    password: params.password,
+    domainOrWorkgroup: params.domainOrWorkgroup,
+    timeoutMs: 4500,
+  });
+  if (!sessRes.session) {
+    return { ok: false, totalBytes: 0, freeBytes: 0, usedBytes: 0, error: sessRes.error || 'SMB-Anmeldung abgelehnt.' };
+  }
+  const sess = sessRes.session;
+  try {
+    const isFritz = params.host.toLowerCase().includes('fritz') || (params.shareOrPath || '').toUpperCase().includes('FRITZ');
+    const resolved = await resolveSmbTreeAndRel(sess, params.host, dnsRes.ip, '/', params.shareOrPath);
+    if (!resolved) {
+      return { ok: false, totalBytes: 0, freeBytes: 0, usedBytes: 0, error: 'SMB-Freigabe nicht gefunden.' };
+    }
+    const stats = await queryBestSmbVolumeSize(sess, resolved.treeId, isFritz);
+    if (!stats || !stats.ok || stats.totalBytes <= 0) {
+      return {
+        ok: false,
+        shareName: resolved.shareName,
+        totalBytes: 0,
+        freeBytes: 0,
+        usedBytes: 0,
+        error: 'Volume-Größe über SMB2 QUERY_INFO nicht gemeldet.',
+      };
+    }
+    const usedPercent = Number(((stats.usedBytes / stats.totalBytes) * 100).toFixed(1));
+    const freePercent = Math.max(0, Number((100 - usedPercent).toFixed(1)));
+    return {
+      ok: true,
+      shareName: resolved.shareName,
+      source: 'smb2_query_info',
+      totalBytes: stats.totalBytes,
+      freeBytes: stats.freeBytes,
+      usedBytes: stats.usedBytes,
+      usedPercent,
+      freePercent,
+    };
+  } finally {
+    sess.socket.destroy();
+  }
+}
+
 function inferScanMediaKind(name: string): 'movie' | 'series' | 'image' | 'music' | 'video' | 'other' {
   const lower = name.toLowerCase();
-  if (/\.(jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif)$/.test(lower)) return 'image';
-  if (/\.(mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b)$/.test(lower)) return 'music';
-  if (/\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp)$/.test(lower)) {
+  if (/\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|tiff|tif|svg)$/.test(lower)) return 'image';
+  if (/\.(mp3|flac|wav|ogg|oga|m4a|aac|opus|wma|m4b|aiff|aif|alac|ape|wv|mka|amr|mid|midi|ac3|dts)$/.test(lower)) return 'music';
+  if (/\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mts|mpg|mpeg|wmv|flv|f4v|3gp|3g2|ogv|vob|asf|divx|rmvb|m3u8|m3u)$/.test(lower)) {
     if (/s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(lower)) return 'series';
-    if (/\.(mkv|m4v)$/.test(lower)) return 'movie';
+    if (/\.(mkv|m4v|avi|iso)$/.test(lower)) return 'movie';
     return 'video';
   }
   return 'other';
@@ -2039,7 +2248,7 @@ function inferScanMediaKind(name: string): 'movie' | 'series' | 'image' | 'music
 function isMediaScanFilename(name: string): boolean {
   const lower = name.toLowerCase();
   if (lower.startsWith('.') || lower === 'thumbs.db' || lower === 'desktop.ini') return false;
-  return /\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp|mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b|jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif|pdf)$/.test(lower);
+  return /\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mts|mpg|mpeg|wmv|flv|f4v|3gp|3g2|ogv|vob|asf|divx|rmvb|m3u8|m3u|mp3|flac|wav|ogg|oga|m4a|aac|opus|wma|m4b|aiff|aif|alac|ape|wv|mka|amr|mid|midi|ac3|dts|jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|tiff|tif|svg|pdf|epub|txt|srt|vtt)$/.test(lower);
 }
 
 export async function scanSmbMediaFolders(params: {
@@ -2058,6 +2267,27 @@ export async function scanSmbMediaFolders(params: {
   shareName?: string;
   scannedFolders: string[];
   files: Array<{ name: string; path: string; dirPath: string; sizeBytes: number; inferredKind: 'movie' | 'series' | 'image' | 'music' | 'video' | 'other' }>;
+  scannedFilesCount?: number;
+  scannedTotalBytes?: number;
+  truncated?: boolean;
+  volumeTotalBytes?: number;
+  volumeFreeBytes?: number;
+  volumeUsedBytes?: number;
+  volumeSource?: string;
+  mediaBreakdown?: {
+    moviesCount: number;
+    moviesBytes: number;
+    seriesCount: number;
+    seriesBytes: number;
+    musicCount: number;
+    musicBytes: number;
+    videosCount: number;
+    videosBytes: number;
+    imagesCount: number;
+    imagesBytes: number;
+    otherCount: number;
+    otherBytes: number;
+  };
   error?: string;
 }> {
   if (!params.password) {
@@ -2089,14 +2319,32 @@ export async function scanSmbMediaFolders(params: {
     if (!rootResolved) {
       return { ok: false, scannedFolders: [], files: [], error: 'SMB-Freigabe nicht gefunden.' };
     }
-    const maxFiles = Math.min(Math.max(params.maxFiles ?? 600, 20), 2000);
-    const maxDepth = Math.min(Math.max(params.maxDepth ?? 5, 1), 8);
+    const maxFiles = Math.min(Math.max(params.maxFiles ?? 5000, 20), 12000);
+    const maxDepth = Math.min(Math.max(params.maxDepth ?? 10, 1), 14);
     const scannedFolders: string[] = [];
     const files: Array<{ name: string; path: string; dirPath: string; sizeBytes: number; inferredKind: 'movie' | 'series' | 'image' | 'music' | 'video' | 'other' }> = [];
     const visited = new Set<string>();
     const queue: Array<{ dirPath: string; depth: number }> = roots.map((dirPath) => ({ dirPath, depth: 0 }));
 
-    while (queue.length > 0 && files.length < maxFiles && visited.size < 250) {
+    let scannedFilesCount = 0;
+    let scannedTotalBytes = 0;
+    let truncated = false;
+    const mediaBreakdown = {
+      moviesCount: 0,
+      moviesBytes: 0,
+      seriesCount: 0,
+      seriesBytes: 0,
+      musicCount: 0,
+      musicBytes: 0,
+      videosCount: 0,
+      videosBytes: 0,
+      imagesCount: 0,
+      imagesBytes: 0,
+      otherCount: 0,
+      otherBytes: 0,
+    };
+
+    while (queue.length > 0 && visited.size < 3000) {
       const next = queue.shift()!;
       const normDir = next.dirPath || '/';
       if (visited.has(normDir.toLowerCase())) continue;
@@ -2120,26 +2368,84 @@ export async function scanSmbMediaFolders(params: {
         const childPath = normDir === '/' ? `/${entry.name}` : `${normDir}/${entry.name}`;
         const lower = entry.name.toLowerCase();
         if (entry.isDir) {
-          if (next.depth < maxDepth && !lower.startsWith('.') && !['wal', 'backups', 'profiles', 'config'].includes(lower)) {
+          if (
+            next.depth < maxDepth &&
+            !lower.startsWith('.') &&
+            ![
+              'wal',
+              'backups',
+              'profiles',
+              'config',
+              'entencenter-backend',
+              '@eadir',
+              '#recycle',
+              '$recycle.bin',
+              'system volume information',
+            ].includes(lower)
+          ) {
             queue.push({ dirPath: childPath, depth: next.depth + 1 });
           }
-        } else if (isMediaScanFilename(entry.name) && files.length < maxFiles) {
-          files.push({
-            name: entry.name,
-            path: childPath,
-            dirPath: normDir,
-            sizeBytes: entry.sizeBytes,
-            inferredKind: inferScanMediaKind(entry.name),
-          });
+        } else {
+          const safeSize = Math.max(0, entry.sizeBytes || 0);
+          scannedFilesCount += 1;
+          scannedTotalBytes += safeSize;
+          const kind = inferScanMediaKind(entry.name);
+          if (kind === 'movie') {
+            mediaBreakdown.moviesCount += 1;
+            mediaBreakdown.moviesBytes += safeSize;
+          } else if (kind === 'series') {
+            mediaBreakdown.seriesCount += 1;
+            mediaBreakdown.seriesBytes += safeSize;
+          } else if (kind === 'music') {
+            mediaBreakdown.musicCount += 1;
+            mediaBreakdown.musicBytes += safeSize;
+          } else if (kind === 'video') {
+            mediaBreakdown.videosCount += 1;
+            mediaBreakdown.videosBytes += safeSize;
+          } else if (kind === 'image') {
+            mediaBreakdown.imagesCount += 1;
+            mediaBreakdown.imagesBytes += safeSize;
+          } else {
+            mediaBreakdown.otherCount += 1;
+            mediaBreakdown.otherBytes += safeSize;
+          }
+          if (isMediaScanFilename(entry.name)) {
+            if (files.length < maxFiles) {
+              files.push({
+                name: entry.name,
+                path: childPath,
+                dirPath: normDir,
+                sizeBytes: safeSize,
+                inferredKind: kind,
+              });
+            } else {
+              truncated = true;
+            }
+          }
         }
       }
     }
+
+    const isFritz = params.host.toLowerCase().includes('fritz') || rootResolved.shareName.toUpperCase() === 'FRITZ.NAS';
+    const vol = await queryBestSmbVolumeSize(sess, rootResolved.treeId, isFritz).catch(() => null);
 
     return {
       ok: true,
       shareName: rootResolved.shareName,
       scannedFolders,
       files,
+      scannedFilesCount,
+      scannedTotalBytes,
+      truncated,
+      ...(vol && vol.ok && vol.totalBytes > 0
+        ? {
+            volumeTotalBytes: vol.totalBytes,
+            volumeFreeBytes: vol.freeBytes,
+            volumeUsedBytes: vol.usedBytes,
+            volumeSource: 'smb2_query_info',
+          }
+        : {}),
+      mediaBreakdown,
     };
   } finally {
     sess.socket.destroy();

@@ -11,6 +11,7 @@ import type {
   NasBrowseTreeResult,
   NasConnectionScope,
   NasDirectoryTreeEntry,
+  NasMediaFolderScanBreakdown,
   NasMediaFolderScanResult,
   NasMediaItem,
   NasProtocolId,
@@ -207,6 +208,8 @@ interface AndroidBridgeWindow extends Window {
     readNasFile?: (requestJson: string) => string;
     scanNasMediaFolders?: (requestJson: string) => string;
     getLocalNasStreamUrl?: (requestJson: string) => string;
+    getNasStorageStats?: (requestJson: string) => string;
+    openExternalMediaPlayer?: (url: string, mimeType: string, title?: string) => boolean;
   };
 }
 
@@ -3898,6 +3901,179 @@ export async function wakeNasFromSleep(request: {
 const LOCAL_BRIDGE_CATALOG_KEY = 'entencenter_bridge_catalog_v1';
 const LOCAL_BRIDGE_SCAN_SETTINGS_KEY = 'entencenter_bridge_scan_folders_v1';
 const LOCAL_BRIDGE_PATH_SETTINGS_KEY = 'entencenter_bridge_path_settings_v1';
+export const LOCAL_BRIDGE_VOLUME_STATS_KEY = 'entencenter_bridge_volume_stats_v1';
+
+export interface LocalBridgeVolumeStatsCache {
+  host?: string;
+  volumeTotalBytes: number;
+  volumeFreeBytes: number;
+  volumeUsedBytes: number;
+  volumeSource?: string;
+  scannedTotalBytes: number;
+  scannedFilesCount: number;
+  mediaBreakdown?: NasMediaFolderScanBreakdown;
+  measuredAt: string;
+}
+
+export function readLocalBridgeVolumeStats(): LocalBridgeVolumeStatsCache | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_BRIDGE_VOLUME_STATS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalBridgeVolumeStatsCache>;
+    if (typeof parsed !== 'object' || !parsed) return null;
+    return {
+      host: parsed.host,
+      volumeTotalBytes: Number(parsed.volumeTotalBytes) || 0,
+      volumeFreeBytes: Number(parsed.volumeFreeBytes) || 0,
+      volumeUsedBytes: Number(parsed.volumeUsedBytes) || 0,
+      volumeSource: parsed.volumeSource,
+      scannedTotalBytes: Number(parsed.scannedTotalBytes) || 0,
+      scannedFilesCount: Number(parsed.scannedFilesCount) || 0,
+      mediaBreakdown: parsed.mediaBreakdown,
+      measuredAt: parsed.measuredAt || new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalBridgeVolumeStats(
+  patch: Partial<LocalBridgeVolumeStatsCache>
+): LocalBridgeVolumeStatsCache | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const prev = readLocalBridgeVolumeStats();
+    const next: LocalBridgeVolumeStatsCache = {
+      host: patch.host ?? prev?.host,
+      volumeTotalBytes:
+        patch.volumeTotalBytes && patch.volumeTotalBytes > 0
+          ? patch.volumeTotalBytes
+          : prev?.volumeTotalBytes ?? 0,
+      volumeFreeBytes:
+        patch.volumeFreeBytes !== undefined && (patch.volumeTotalBytes ?? 0) > 0
+          ? Math.max(0, patch.volumeFreeBytes)
+          : prev?.volumeFreeBytes ?? 0,
+      volumeUsedBytes:
+        patch.volumeUsedBytes !== undefined && (patch.volumeTotalBytes ?? 0) > 0
+          ? Math.max(0, patch.volumeUsedBytes)
+          : prev?.volumeUsedBytes ?? 0,
+      volumeSource: patch.volumeSource ?? prev?.volumeSource,
+      scannedTotalBytes:
+        patch.scannedTotalBytes && patch.scannedTotalBytes > 0
+          ? patch.scannedTotalBytes
+          : prev?.scannedTotalBytes ?? 0,
+      scannedFilesCount:
+        patch.scannedFilesCount && patch.scannedFilesCount > 0
+          ? patch.scannedFilesCount
+          : prev?.scannedFilesCount ?? 0,
+      mediaBreakdown: patch.mediaBreakdown ?? prev?.mediaBreakdown,
+      measuredAt: patch.measuredAt ?? new Date().toISOString(),
+    };
+    window.localStorage.setItem(LOCAL_BRIDGE_VOLUME_STATS_KEY, JSON.stringify(next));
+    notifyLocalBufferUpdated();
+    return next;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchNasStorageStatsBridge(
+  target: NasFileBridgeTarget
+): Promise<LocalBridgeVolumeStatsCache | null> {
+  const cleanHost = cleanHostOnly(target.host);
+  const effectivePass = target.password ?? target.secret ?? target.fritzPassword ?? '';
+  const targetProto = target.protocol ?? 'fritz_upnp';
+  const safePort = sanitizeNasPortForProtocol(targetProto, target.port, target.useTls);
+
+  if (isNativeAndroidShell() && cleanHost) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.getNasStorageStats) {
+        const raw = bridge.getNasStorageStats(
+          JSON.stringify({
+            protocol: targetProto,
+            host: cleanHost,
+            port: safePort,
+            shareOrPath: target.shareOrPath ?? (targetProto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+            username: target.username?.trim() ?? '',
+            password: effectivePass,
+            secret: effectivePass,
+            fritzPassword: effectivePass,
+            domainOrWorkgroup: target.domainOrWorkgroup ?? '',
+            useTls: Boolean(target.useTls),
+          })
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            ok?: boolean;
+            totalBytes?: number;
+            freeBytes?: number;
+            usedBytes?: number;
+            volumeTotalBytes?: number;
+            volumeFreeBytes?: number;
+            volumeUsedBytes?: number;
+            volumeSource?: string;
+            source?: string;
+          };
+          const totalBytes = Number(parsed.totalBytes ?? parsed.volumeTotalBytes ?? 0);
+          const freeBytes = Number(parsed.freeBytes ?? parsed.volumeFreeBytes ?? 0);
+          const usedBytes =
+            Number(parsed.usedBytes ?? parsed.volumeUsedBytes ?? 0) ||
+            Math.max(0, totalBytes - freeBytes);
+          if (parsed.ok && totalBytes > 0) {
+            return saveLocalBridgeVolumeStats({
+              host: cleanHost,
+              volumeTotalBytes: totalBytes,
+              volumeFreeBytes: freeBytes,
+              volumeUsedBytes: usedBytes,
+              volumeSource: parsed.volumeSource || parsed.source || 'SMB2 / FRITZ!NAS Volume',
+              measuredAt: new Date().toISOString(),
+            });
+          }
+        }
+      }
+    } catch {
+      // Fallback unten
+    }
+  }
+
+  return readLocalBridgeVolumeStats();
+}
+
+export function openNativeExternalPlayer(
+  url: string,
+  mimeType = 'video/*',
+  title?: string
+): boolean {
+  const cleanUrl = (url || '').trim();
+  if (!cleanUrl) return false;
+  if (isNativeAndroidShell()) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.openExternalMediaPlayer) {
+        return Boolean(bridge.openExternalMediaPlayer(cleanUrl, mimeType || '*/*', title || ''));
+      }
+    } catch {
+      // Fallback unten
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = cleanUrl;
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 export function readLocalBridgeCatalog(): NasMediaItem[] {
   if (typeof window === 'undefined') return [];
@@ -4221,29 +4397,52 @@ export async function uploadBinaryFileToNasBridge(options: {
 
 export function inferMimeTypeFromPath(filePath: string): string {
   const lower = (filePath || '').trim().toLowerCase();
+  // Video
   if (/\.(mp4|m4v)(\?|$)/.test(lower)) return 'video/mp4';
   if (/\.webm(\?|$)/.test(lower)) return 'video/webm';
   if (/\.mov(\?|$)/.test(lower)) return 'video/quicktime';
   if (/\.mkv(\?|$)/.test(lower)) return 'video/x-matroska';
-  if (/\.avi(\?|$)/.test(lower)) return 'video/x-msvideo';
-  if (/\.(ts|m2ts)(\?|$)/.test(lower)) return 'video/mp2t';
-  if (/\.(mpg|mpeg)(\?|$)/.test(lower)) return 'video/mpeg';
-  if (/\.wmv(\?|$)/.test(lower)) return 'video/x-ms-wmv';
-  if (/\.3gp(\?|$)/.test(lower)) return 'video/3gpp';
+  if (/\.(avi|divx)(\?|$)/.test(lower)) return 'video/x-msvideo';
+  if (/\.(ts|m2ts|mts)(\?|$)/.test(lower)) return 'video/mp2t';
+  if (/\.(mpg|mpeg|vob)(\?|$)/.test(lower)) return 'video/mpeg';
+  if (/\.(wmv|asf)(\?|$)/.test(lower)) return 'video/x-ms-wmv';
+  if (/\.(flv|f4v)(\?|$)/.test(lower)) return 'video/x-flv';
+  if (/\.(3gp|3g2)(\?|$)/.test(lower)) return 'video/3gpp';
+  if (/\.ogv(\?|$)/.test(lower)) return 'video/ogg';
+  if (/\.rmvb(\?|$)/.test(lower)) return 'application/vnd.rn-realmedia-vbr';
+  if (/\.m3u8(\?|$)/.test(lower)) return 'application/vnd.apple.mpegurl';
+  if (/\.m3u(\?|$)/.test(lower)) return 'audio/x-mpegurl';
+  // Audio
   if (/\.mp3(\?|$)/.test(lower)) return 'audio/mpeg';
-  if (/\.(m4a|m4b)(\?|$)/.test(lower)) return 'audio/mp4';
+  if (/\.(m4a|m4b|alac)(\?|$)/.test(lower)) return 'audio/mp4';
   if (/\.aac(\?|$)/.test(lower)) return 'audio/aac';
   if (/\.flac(\?|$)/.test(lower)) return 'audio/flac';
   if (/\.wav(\?|$)/.test(lower)) return 'audio/wav';
-  if (/\.(ogg|opus)(\?|$)/.test(lower)) return 'audio/ogg';
+  if (/\.(ogg|oga|opus)(\?|$)/.test(lower)) return 'audio/ogg';
   if (/\.wma(\?|$)/.test(lower)) return 'audio/x-ms-wma';
+  if (/\.(aiff|aif)(\?|$)/.test(lower)) return 'audio/aiff';
+  if (/\.mka(\?|$)/.test(lower)) return 'audio/x-matroska';
+  if (/\.amr(\?|$)/.test(lower)) return 'audio/amr';
+  if (/\.(mid|midi)(\?|$)/.test(lower)) return 'audio/midi';
+  if (/\.ac3(\?|$)/.test(lower)) return 'audio/ac3';
+  if (/\.dts(\?|$)/.test(lower)) return 'audio/vnd.dts';
+  if (/\.(ape|wv)(\?|$)/.test(lower)) return 'audio/x-ape';
+  // Bilder
   if (/\.(jpg|jpeg)(\?|$)/.test(lower)) return 'image/jpeg';
   if (/\.png(\?|$)/.test(lower)) return 'image/png';
   if (/\.webp(\?|$)/.test(lower)) return 'image/webp';
   if (/\.gif(\?|$)/.test(lower)) return 'image/gif';
   if (/\.bmp(\?|$)/.test(lower)) return 'image/bmp';
-  if (/\.heic(\?|$)/.test(lower)) return 'image/heic';
+  if (/\.(heic|heif)(\?|$)/.test(lower)) return 'image/heic';
+  if (/\.avif(\?|$)/.test(lower)) return 'image/avif';
+  if (/\.svg(\?|$)/.test(lower)) return 'image/svg+xml';
+  if (/\.(tiff|tif)(\?|$)/.test(lower)) return 'image/tiff';
+  // Dokumente / Untertitel
   if (/\.pdf(\?|$)/.test(lower)) return 'application/pdf';
+  if (/\.epub(\?|$)/.test(lower)) return 'application/epub+zip';
+  if (/\.srt(\?|$)/.test(lower)) return 'application/x-subrip';
+  if (/\.vtt(\?|$)/.test(lower)) return 'text/vtt';
+  if (/\.txt(\?|$)/.test(lower)) return 'text/plain';
   return 'application/octet-stream';
 }
 
@@ -4676,7 +4875,26 @@ export async function scanNasMediaFoldersBridge(options: {
         );
         if (raw) {
           const parsed = JSON.parse(raw) as NasMediaFolderScanResult;
-          if (parsed && typeof parsed.ok === 'boolean') return parsed;
+          if (parsed && typeof parsed.ok === 'boolean') {
+            if (
+              (parsed.volumeTotalBytes && parsed.volumeTotalBytes > 0) ||
+              (parsed.scannedTotalBytes && parsed.scannedTotalBytes > 0) ||
+              parsed.mediaBreakdown
+            ) {
+              saveLocalBridgeVolumeStats({
+                host: cleanHost,
+                volumeTotalBytes: parsed.volumeTotalBytes ?? 0,
+                volumeFreeBytes: parsed.volumeFreeBytes ?? 0,
+                volumeUsedBytes: parsed.volumeUsedBytes ?? 0,
+                volumeSource: parsed.volumeSource,
+                scannedTotalBytes: parsed.scannedTotalBytes ?? 0,
+                scannedFilesCount: parsed.scannedFilesCount ?? parsed.files?.length ?? 0,
+                mediaBreakdown: parsed.mediaBreakdown,
+                measuredAt: new Date().toISOString(),
+              });
+            }
+            return parsed;
+          }
         }
       }
     } catch {
@@ -4689,8 +4907,42 @@ export async function scanNasMediaFoldersBridge(options: {
   const files: NasMediaFolderScanResult['files'] = [];
   const visited = new Set<string>();
   const queue: Array<{ path: string; depth: number }> = roots.map((p) => ({ path: p, depth: 0 }));
+  const breakdown: NasMediaFolderScanBreakdown = {
+    moviesCount: 0,
+    moviesBytes: 0,
+    seriesCount: 0,
+    seriesBytes: 0,
+    musicCount: 0,
+    musicBytes: 0,
+    videosCount: 0,
+    videosBytes: 0,
+    imagesCount: 0,
+    imagesBytes: 0,
+    otherCount: 0,
+    otherBytes: 0,
+  };
+  let scannedTotalBytes = 0;
+  let scannedFilesCount = 0;
+  let truncated = false;
 
-  while (queue.length > 0 && files.length < 600 && visited.size < 250) {
+  const isMediaRegex =
+    /\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mts|mpg|mpeg|wmv|asf|flv|f4v|3gp|3g2|ogv|vob|divx|rmvb|m3u8|mp3|flac|wav|ogg|oga|opus|m4a|aac|wma|m4b|alac|aiff|aif|mka|amr|mid|midi|ac3|dts|ape|wv|jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|svg|tiff|tif|pdf|epub)$/i;
+  const isImageRegex = /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|svg|tiff|tif)$/i;
+  const isAudioRegex = /\.(mp3|flac|wav|ogg|oga|opus|m4a|aac|wma|m4b|alac|aiff|aif|mka|amr|mid|midi|ac3|dts|ape|wv)$/i;
+  const skipDirs = new Set([
+    'wal',
+    'backups',
+    'profiles',
+    'config',
+    'entencenter-backend',
+    '$recycle.bin',
+    'system volume information',
+    '.trash',
+    '.thumbnails',
+    '@eadir',
+  ]);
+
+  while (queue.length > 0 && files.length < 5000 && visited.size < 2500) {
     const cur = queue.shift()!;
     const norm = normalizeClientNasPath(cur.path);
     if (visited.has(norm.toLowerCase())) continue;
@@ -4712,35 +4964,75 @@ export async function scanNasMediaFoldersBridge(options: {
     for (const entry of tree.entries) {
       if (entry.type === 'directory') {
         const lower = entry.name.toLowerCase();
-        if (cur.depth < 6 && !lower.startsWith('.') && !['wal', 'backups', 'profiles', 'config'].includes(lower)) {
+        if (cur.depth < 10 && !lower.startsWith('.') && !skipDirs.has(lower)) {
           queue.push({ path: entry.path, depth: cur.depth + 1 });
         }
       } else {
+        const sizeBytes = Math.max(0, Number(entry.sizeBytes) || 0);
+        scannedTotalBytes += sizeBytes;
+        scannedFilesCount += 1;
         const lower = entry.name.toLowerCase();
-        if (!/\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp|mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b|jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif|pdf)$/.test(lower)) {
+        if (!isMediaRegex.test(lower)) {
+          breakdown.otherCount += 1;
+          breakdown.otherBytes += sizeBytes;
           continue;
         }
-        const inferredKind = /\.(jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif)$/.test(lower)
+        const inferredKind = isImageRegex.test(lower)
           ? 'image'
-          : /\.(mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b)$/.test(lower)
+          : isAudioRegex.test(lower)
             ? 'music'
             : /s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(lower)
               ? 'series'
-              : /\.(mkv|m4v)$/.test(lower)
+              : /\.(mkv|m4v|vob)$/i.test(lower)
                 ? 'movie'
-                : /\.(pdf)$/.test(lower)
+                : /\.(pdf|epub)$/i.test(lower)
                   ? 'other'
                   : 'video';
+        if (inferredKind === 'movie') {
+          breakdown.moviesCount += 1;
+          breakdown.moviesBytes += sizeBytes;
+        } else if (inferredKind === 'series') {
+          breakdown.seriesCount += 1;
+          breakdown.seriesBytes += sizeBytes;
+        } else if (inferredKind === 'music') {
+          breakdown.musicCount += 1;
+          breakdown.musicBytes += sizeBytes;
+        } else if (inferredKind === 'image') {
+          breakdown.imagesCount += 1;
+          breakdown.imagesBytes += sizeBytes;
+        } else if (inferredKind === 'video') {
+          breakdown.videosCount += 1;
+          breakdown.videosBytes += sizeBytes;
+        } else {
+          breakdown.otherCount += 1;
+          breakdown.otherBytes += sizeBytes;
+        }
         files.push({
           name: entry.name,
           path: entry.path,
           dirPath: norm,
-          sizeBytes: entry.sizeBytes ?? 0,
+          sizeBytes,
           inferredKind,
         });
       }
     }
   }
+  if (queue.length > 0) {
+    truncated = true;
+  }
+
+  const volStats = await fetchNasStorageStatsBridge(target).catch(() => null);
+  saveLocalBridgeVolumeStats({
+    host: cleanHost,
+    volumeTotalBytes: volStats?.volumeTotalBytes ?? 0,
+    volumeFreeBytes: volStats?.volumeFreeBytes ?? 0,
+    volumeUsedBytes: volStats?.volumeUsedBytes ?? 0,
+    volumeSource: volStats?.volumeSource,
+    scannedTotalBytes,
+    scannedFilesCount,
+    mediaBreakdown: breakdown,
+    measuredAt: new Date().toISOString(),
+  });
 
   return {
     ok: scannedFolders.length > 0,
@@ -4748,6 +5040,14 @@ export async function scanNasMediaFoldersBridge(options: {
     scanMode,
     scannedFolders,
     files,
+    volumeTotalBytes: volStats?.volumeTotalBytes,
+    volumeFreeBytes: volStats?.volumeFreeBytes,
+    volumeUsedBytes: volStats?.volumeUsedBytes,
+    volumeSource: volStats?.volumeSource,
+    scannedTotalBytes,
+    scannedFilesCount,
+    truncated,
+    mediaBreakdown: breakdown,
     error: scannedFolders.length === 0 ? 'Kein Live-Ordnerzugriff auf das NAS möglich (Zugangsdaten prüfen).' : undefined,
   };
 }

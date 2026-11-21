@@ -22,6 +22,7 @@ import {
   browseSmbDirectories,
   cleanHostInput,
   evaluateFritzSeparatedTracks,
+  getSmbVolumeStats,
   isLocalLanTargetStrict,
   probeBridgeNasHealthServer,
   provisionSmbBackend,
@@ -2503,19 +2504,60 @@ const MIME_BY_EXT: Record<string, string> = {
   '.mov': 'video/quicktime',
   '.mkv': 'video/x-matroska',
   '.avi': 'video/x-msvideo',
+  '.ts': 'video/mp2t',
+  '.m2ts': 'video/mp2t',
+  '.mts': 'video/mp2t',
+  '.mpg': 'video/mpeg',
+  '.mpeg': 'video/mpeg',
+  '.wmv': 'video/x-ms-wmv',
+  '.asf': 'video/x-ms-wmv',
+  '.flv': 'video/x-flv',
+  '.f4v': 'video/x-flv',
+  '.3gp': 'video/3gpp',
+  '.3g2': 'video/3gpp',
+  '.ogv': 'video/ogg',
+  '.vob': 'video/dvd',
+  '.divx': 'video/x-msvideo',
+  '.rmvb': 'video/x-msvideo',
+  '.m3u8': 'application/vnd.apple.mpegurl',
+  '.m3u': 'application/vnd.apple.mpegurl',
   '.mp3': 'audio/mpeg',
   '.flac': 'audio/flac',
   '.wav': 'audio/wav',
   '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.opus': 'audio/ogg',
   '.m4a': 'audio/mp4',
+  '.m4b': 'audio/mp4',
+  '.alac': 'audio/mp4',
   '.aac': 'audio/aac',
+  '.wma': 'audio/x-ms-wma',
+  '.aiff': 'audio/aiff',
+  '.aif': 'audio/aiff',
+  '.mka': 'audio/x-matroska',
+  '.amr': 'audio/amr',
+  '.mid': 'audio/midi',
+  '.midi': 'audio/midi',
+  '.ac3': 'audio/ac3',
+  '.dts': 'audio/vnd.dts',
+  '.ape': 'audio/x-ape',
+  '.wv': 'audio/x-ape',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.heic': 'image/heic',
+  '.heif': 'image/heic',
+  '.avif': 'image/avif',
+  '.tiff': 'image/tiff',
+  '.tif': 'image/tiff',
   '.svg': 'image/svg+xml',
   '.pdf': 'application/pdf',
+  '.epub': 'application/epub+zip',
+  '.srt': 'text/plain; charset=utf-8',
+  '.vtt': 'text/vtt; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.zip': 'application/zip',
@@ -2533,15 +2575,15 @@ function inferMimeType(fileName: string, providedMime?: string): string {
 function inferMediaKindFromFile(fileName: string, mimeType: string): MediaKind {
   const ext = path.extname(fileName).toLowerCase();
   const mime = mimeType.toLowerCase();
-  if (mime.startsWith('image/') || ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic'].includes(ext)) {
+  if (mime.startsWith('image/') || ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic', '.heif', '.avif', '.tiff', '.tif', '.svg'].includes(ext)) {
     return 'image';
   }
-  if (mime.startsWith('audio/') || ['.mp3', '.flac', '.wav', '.ogg', '.m4a', '.aac', '.opus'].includes(ext)) {
+  if (mime.startsWith('audio/') || ['.mp3', '.flac', '.wav', '.ogg', '.oga', '.m4a', '.m4b', '.aac', '.opus', '.wma', '.aiff', '.aif', '.alac', '.ape', '.wv', '.mka', '.amr', '.mid', '.midi', '.ac3', '.dts'].includes(ext)) {
     return 'music';
   }
-  if (mime.startsWith('video/') || ['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.ts'].includes(ext)) {
+  if (mime.startsWith('video/') || ['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.ts', '.m2ts', '.mts', '.mpg', '.mpeg', '.wmv', '.asf', '.flv', '.f4v', '.3gp', '.3g2', '.ogv', '.vob', '.divx', '.rmvb', '.m3u8', '.m3u'].includes(ext)) {
     if (/s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(fileName)) return 'series';
-    if (['.mkv', '.m4v'].includes(ext)) return 'movie';
+    if (['.mkv', '.m4v', '.avi', '.iso'].includes(ext)) return 'movie';
     return 'video';
   }
   return 'other';
@@ -10360,20 +10402,102 @@ function findCatalogMediaForVoice(
   return genreOrKind ?? null;
 }
 
-function buildNasStorageStats() {
+interface RemoteVolumeTelemetry {
+  totalBytes?: number;
+  freeBytes?: number;
+  usedBytes?: number;
+  volumeSource?: string;
+  scannedTotalBytes?: number;
+  scannedFilesCount?: number;
+  shareName?: string;
+  mediaBreakdown?: {
+    moviesCount: number;
+    moviesBytes: number;
+    seriesCount: number;
+    seriesBytes: number;
+    musicCount: number;
+    musicBytes: number;
+    videosCount: number;
+    videosBytes: number;
+    imagesCount: number;
+    imagesBytes: number;
+    otherCount: number;
+    otherBytes: number;
+  };
+  measuredAt?: string;
+}
+
+let cachedRemoteVolumeAt = 0;
+let cachedRemoteVolumeStats: RemoteVolumeTelemetry | null = null;
+
+async function resolveRemoteNasVolumeTelemetry(username?: string): Promise<RemoteVolumeTelemetry | null> {
+  const saved = readJsonFile<RemoteVolumeTelemetry>('nas_volume_telemetry.json', {});
+  const now = Date.now();
+  if (cachedRemoteVolumeStats && now - cachedRemoteVolumeAt < 30_000) {
+    return { ...saved, ...cachedRemoteVolumeStats };
+  }
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const activeConn =
+    (username ? connStore.users[username] : undefined) ??
+    Object.values(connStore.users).find((c) => Boolean(c?.host && (c.encryptedSecret || c.encryptedFritzSecret)));
+  if (activeConn?.host && (activeConn.encryptedSecret || activeConn.encryptedFritzSecret)) {
+    const connHost = cleanHostInput(activeConn.host).hostname;
+    const connSecret = decryptNasSecret(activeConn.encryptedSecret || activeConn.encryptedFritzSecret);
+    if (connHost && connSecret) {
+      const vol = await getSmbVolumeStats({
+        host: connHost,
+        port: activeConn.protocol === 'smb' ? sanitizeSmbPort(activeConn.port) : 445,
+        shareOrPath: activeConn.shareOrPath || (activeConn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+        username: activeConn.username || activeConn.fritzUsername || '',
+        password: connSecret,
+        domainOrWorkgroup: activeConn.domainOrWorkgroup,
+      }).catch(() => null);
+      if (vol?.ok && vol.totalBytes > 0) {
+        const merged: RemoteVolumeTelemetry = {
+          ...saved,
+          totalBytes: vol.totalBytes,
+          freeBytes: vol.freeBytes,
+          usedBytes: vol.usedBytes,
+          volumeSource: vol.source || 'smb2_query_info',
+          shareName: vol.shareName,
+          measuredAt: new Date().toISOString(),
+        };
+        cachedRemoteVolumeStats = merged;
+        cachedRemoteVolumeAt = now;
+        writeJsonAtomic('nas_volume_telemetry.json', merged);
+        return merged;
+      }
+    }
+  }
+  return saved.totalBytes || saved.scannedTotalBytes ? saved : null;
+}
+
+function buildNasStorageStats(remoteTelemetry?: RemoteVolumeTelemetry | null) {
   let totalBytes = 0;
   let freeBytes = 0;
   let usedBytes = 0;
-  try {
-    const stat = fs.statfsSync(NAS_DATA_DIR);
-    const bsize = Number(stat.bsize) || 4096;
-    totalBytes = Number(stat.blocks) * bsize;
-    freeBytes = Number(stat.bavail) * bsize;
-    usedBytes = Math.max(0, totalBytes - freeBytes);
-  } catch {
-    totalBytes = 0;
-    freeBytes = 0;
-    usedBytes = 0;
+  let volumeSource = 'local_statfs';
+  let isPhysicalVolumeReported = false;
+
+  if (remoteTelemetry?.totalBytes && remoteTelemetry.totalBytes > 0) {
+    totalBytes = remoteTelemetry.totalBytes;
+    freeBytes = Math.max(0, Math.min(totalBytes, remoteTelemetry.freeBytes ?? 0));
+    usedBytes = Math.max(0, remoteTelemetry.usedBytes ?? totalBytes - freeBytes);
+    volumeSource = remoteTelemetry.volumeSource || 'smb2_query_info';
+    isPhysicalVolumeReported = true;
+  } else {
+    try {
+      const stat = fs.statfsSync(NAS_DATA_DIR);
+      const bsize = Number(stat.bsize) || 4096;
+      totalBytes = Number(stat.blocks) * bsize;
+      freeBytes = Number(stat.bavail) * bsize;
+      usedBytes = Math.max(0, totalBytes - freeBytes);
+      isPhysicalVolumeReported = totalBytes > 0;
+    } catch {
+      totalBytes = 0;
+      freeBytes = 0;
+      usedBytes = 0;
+    }
   }
 
   const pathSettings = readCurrentNasPathSettings();
@@ -10419,29 +10543,83 @@ function buildNasStorageStats() {
   let seriesCount = 0;
   let episodesCount = 0;
   let seriesBytes = 0;
+  let musicCount = 0;
+  let musicBytes = 0;
+  let videosCount = 0;
+  let videosBytes = 0;
+  let imagesCount = 0;
+  let imagesBytes = 0;
+  let otherFilesCount = 0;
+  let otherFilesBytes = 0;
 
   for (const item of catalog) {
+    const exactBytes = typeof item.uploadedByteSize === 'number' && item.uploadedByteSize > 0 ? item.uploadedByteSize : 0;
     if (item.kind === 'series') {
       seriesCount += 1;
       const episodes = buildNasEpisodesForSeries(item) ?? [];
       episodesCount += episodes.length;
-      for (const ep of episodes) {
-        const gb = parseFloat(ep.fileSize);
-        seriesBytes += (Number.isFinite(gb) ? gb : 3.2) * 1024 * 1024 * 1024;
+      if (exactBytes > 0) {
+        seriesBytes += exactBytes;
+      } else {
+        for (const ep of episodes) {
+          const gb = parseFloat(ep.fileSize);
+          seriesBytes += (Number.isFinite(gb) ? gb : 3.2) * 1024 * 1024 * 1024;
+        }
       }
     } else if (item.kind === 'movie') {
       moviesCount += 1;
-      const is4k = item.codec.includes('4K');
-      const mbPerMin = is4k ? 112 : 48;
-      moviesBytes += item.totalDurationMinutes * mbPerMin * 1024 * 1024;
+      if (exactBytes > 0) {
+        moviesBytes += exactBytes;
+      } else {
+        const is4k = item.codec.includes('4K');
+        const mbPerMin = is4k ? 112 : 48;
+        moviesBytes += item.totalDurationMinutes * mbPerMin * 1024 * 1024;
+      }
+    } else if (item.kind === 'music') {
+      musicCount += 1;
+      musicBytes += exactBytes || 8 * 1024 * 1024;
+    } else if (item.kind === 'video') {
+      videosCount += 1;
+      videosBytes += exactBytes || 64 * 1024 * 1024;
+    } else if (item.kind === 'image') {
+      imagesCount += 1;
+      imagesBytes += exactBytes || 4 * 1024 * 1024;
+    } else {
+      otherFilesCount += 1;
+      otherFilesBytes += exactBytes;
     }
   }
+
+  const bd = remoteTelemetry?.mediaBreakdown;
+  if (bd) {
+    if (bd.moviesCount > moviesCount) moviesCount = bd.moviesCount;
+    if (bd.moviesBytes > moviesBytes) moviesBytes = bd.moviesBytes;
+    if (bd.seriesCount > seriesCount) seriesCount = bd.seriesCount;
+    if (bd.seriesBytes > seriesBytes) seriesBytes = bd.seriesBytes;
+    if (bd.musicCount > musicCount) musicCount = bd.musicCount;
+    if (bd.musicBytes > musicBytes) musicBytes = bd.musicBytes;
+    if (bd.videosCount > videosCount) videosCount = bd.videosCount;
+    if (bd.videosBytes > videosBytes) videosBytes = bd.videosBytes;
+    if (bd.imagesCount > imagesCount) imagesCount = bd.imagesCount;
+    if (bd.imagesBytes > imagesBytes) imagesBytes = bd.imagesBytes;
+    if (bd.otherCount > otherFilesCount) otherFilesCount = bd.otherCount;
+    if (bd.otherBytes > otherFilesBytes) otherFilesBytes = bd.otherBytes;
+  }
+
+  const scannedTotalBytes = Math.max(
+    remoteTelemetry?.scannedTotalBytes ?? 0,
+    Math.round(moviesBytes + seriesBytes + musicBytes + videosBytes + imagesBytes + otherFilesBytes)
+  );
+  const scannedFilesCount = Math.max(
+    remoteTelemetry?.scannedFilesCount ?? 0,
+    catalog.length
+  );
 
   const usedPercent = totalBytes > 0 ? Number(((usedBytes / totalBytes) * 100).toFixed(1)) : 0;
   const freePercent = totalBytes > 0 ? Number((100 - usedPercent).toFixed(1)) : 0;
 
   return {
-    mountPath: pathSettings.vaultBasePath,
+    mountPath: remoteTelemetry?.shareName || pathSettings.vaultBasePath,
     totalBytes,
     usedBytes,
     freeBytes,
@@ -10452,8 +10630,20 @@ function buildNasStorageStats() {
     seriesCount,
     episodesCount,
     seriesBytes: Math.round(seriesBytes),
+    musicCount,
+    musicBytes: Math.round(musicBytes),
+    videosCount,
+    videosBytes: Math.round(videosBytes),
+    imagesCount,
+    imagesBytes: Math.round(imagesBytes),
+    otherFilesCount,
+    otherFilesBytes: Math.round(otherFilesBytes),
+    scannedTotalBytes,
+    scannedFilesCount,
+    volumeSource,
+    isPhysicalVolumeReported,
     vaultBytes,
-    measuredAt: new Date().toISOString(),
+    measuredAt: remoteTelemetry?.measuredAt || new Date().toISOString(),
   };
 }
 
@@ -11388,8 +11578,9 @@ app.post('/api/nas/network/port-scan', async (req: Request, res: Response) => {
   res.json(result);
 });
 
-app.get('/api/nas/storage', requireNasAuth, (_req: AuthedRequest, res: Response) => {
-  res.json(buildNasStorageStats());
+app.get('/api/nas/storage', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const remoteTelemetry = await resolveRemoteNasVolumeTelemetry(req.nasUsername).catch(() => null);
+  res.json(buildNasStorageStats(remoteTelemetry));
 });
 
 app.get('/api/nas/sync/settings', requireNasAuth, (_req: AuthedRequest, res: Response) => {
@@ -11624,6 +11815,7 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
             totalDurationMinutes: kind === 'movie' ? 102 : kind === 'series' ? 44 : 10,
             nasPath: remoteRef,
             uploadedMimeType: inferMimeType(f.name),
+            uploadedByteSize: f.sizeBytes > 0 ? f.sizeBytes : undefined,
             addedAt: new Date().toISOString(),
             fileFormat: path.extname(f.name).replace(/^\./, '').toUpperCase() || 'FILE',
             fileSize: formatBytesHuman(f.sizeBytes),
@@ -11633,6 +11825,25 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
           existingPaths.add(remoteRef.toLowerCase());
           discoveredCount += 1;
         }
+
+        const nextTelemetry: RemoteVolumeTelemetry = {
+          ...(remoteScan.volumeTotalBytes
+            ? {
+                totalBytes: remoteScan.volumeTotalBytes,
+                freeBytes: remoteScan.volumeFreeBytes ?? 0,
+                usedBytes: remoteScan.volumeUsedBytes ?? 0,
+                volumeSource: remoteScan.volumeSource || 'smb2_query_info',
+              }
+            : {}),
+          shareName: remoteScan.shareName,
+          scannedTotalBytes: remoteScan.scannedTotalBytes,
+          scannedFilesCount: remoteScan.scannedFilesCount,
+          mediaBreakdown: remoteScan.mediaBreakdown,
+          measuredAt: new Date().toISOString(),
+        };
+        cachedRemoteVolumeStats = nextTelemetry;
+        cachedRemoteVolumeAt = Date.now();
+        writeJsonAtomic('nas_volume_telemetry.json', nextTelemetry);
       }
     }
   }

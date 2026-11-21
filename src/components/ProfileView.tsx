@@ -5081,7 +5081,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 NAS-Einstellungen
               </h3>
               <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
-                {storage ? `${formatStorageBytes(storage.freeBytes)} frei` : 'Speicherbelegung'} ·{' '}
+                {storage
+                  ? storage.totalBytes > 0
+                    ? `${formatStorageBytes(storage.freeBytes)} frei (${formatStorageBytes(storage.totalBytes)} gesamt)`
+                    : `${formatStorageBytes(storage.scannedTotalBytes || storage.usedBytes)} erfasst`
+                  : 'Speicherbelegung'}{' '}
+                ·{' '}
                 {syncMode === 'manual'
                   ? 'Scan: Manuell'
                   : syncMode === 'every_start'
@@ -5123,7 +5128,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                             ? `${formatStorageBytes(storage.freeBytes)} frei · ${formatStorageBytes(
                                 storage.usedBytes
                               )} / ${formatStorageBytes(storage.totalBytes)} belegt`
-                            : `${formatStorageBytes(storage.usedBytes)} Mediathek-Index & Vault auf NAS (${storage.moviesCount} Filme · ${storage.seriesCount} Serien)`
+                            : `${formatStorageBytes(storage.scannedTotalBytes || storage.usedBytes)} auf NAS erfasst (${storage.moviesCount} Filme · ${storage.seriesCount} Serien)`
                           : 'Freier vs. belegter Speicher & Mediathek-Index'}
                       </p>
                     </div>
@@ -5144,6 +5149,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     resolveProfileBridgeContext().backendRoot ??
                     '/EntenCenter-Backend'}
                 </span>
+                {storage?.volumeSource && (
+                  <>
+                    <span className="mx-1.5 text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="text-emerald-300">{storage.volumeSource}</span>
+                  </>
+                )}
                 {storage?.measuredAt && (
                   <>
                     <span className="mx-1.5 text-slate-600" aria-hidden="true">
@@ -5177,7 +5190,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <>
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
                         <div>
-                          <p className="text-xs text-slate-400">Physisches NAS-Volume</p>
+                          <p className="text-xs text-slate-400">
+                            Physisches NAS-Volume
+                            {storage.volumeSource ? ` (${storage.volumeSource})` : ''}
+                          </p>
                           <p className="font-display text-xl sm:text-2xl font-bold text-white tabular-nums mt-0.5">
                             {formatStorageBytes(storage.freeBytes)}{' '}
                             <span className="text-sm font-normal text-emerald-400">
@@ -5244,7 +5260,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           <p className="font-mono text-sm font-semibold text-slate-200 tabular-nums mt-1">
                             {formatStorageBytes(storage.totalBytes)}
                           </p>
-                          <p className="text-[11px] text-slate-500">NAS-Dateisystem</p>
+                          <p className="text-[11px] text-slate-500">
+                            {storage.scannedFilesCount
+                              ? `${storage.scannedFilesCount} Dateien erfasst`
+                              : 'NAS-Dateisystem'}
+                          </p>
                         </div>
                       </div>
                     </>
@@ -5254,9 +5274,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         <div>
                           <p className="text-xs text-slate-400">NAS Storage-Bridge Volume</p>
                           <p className="font-display text-lg sm:text-xl font-bold text-white tabular-nums mt-0.5">
-                            {formatStorageBytes(storage.usedBytes)}{' '}
+                            {formatStorageBytes(storage.scannedTotalBytes || storage.usedBytes)}{' '}
                             <span className="text-xs font-normal text-emerald-400">
-                              Mediathek-Index aktiv
+                              erfasst &amp; synchronisiert
                             </span>
                           </p>
                         </div>
@@ -5265,16 +5285,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-slate-300 leading-relaxed">
-                        Speichergröße des Volumes wird per SMB / FRITZ!NAS nicht direkt
-                        übermittelt — der EntenCenter-Mediathek-Index unter{' '}
+                        Klicke auf <span className="text-amber-300 font-semibold">Aktualisieren</span> oder{' '}
+                        <span className="text-amber-300 font-semibold">NAS jetzt scannen</span>, um die
+                        vollständige TB/GB-Kapazität deines FRITZ!NAS-Datenträgers unter{' '}
                         <span className="font-mono text-emerald-300">{storage.mountPath}</span>{' '}
-                        ist aktiv und synchronisiert.
+                        abzurufen.
                       </p>
                       <div className="grid grid-cols-3 gap-4 pt-1 text-xs">
                         <div>
-                          <p className="text-slate-400">Indizierte Medien</p>
+                          <p className="text-slate-400">Erfasste Daten</p>
                           <p className="font-mono text-sm font-semibold text-white tabular-nums mt-1">
-                            {formatStorageBytes(storage.usedBytes)}
+                            {formatStorageBytes(storage.scannedTotalBytes || storage.usedBytes)}
                           </p>
                         </div>
                         <div>
@@ -5294,28 +5315,46 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   )}
                 </div>
 
-                {/* Rechts: Aufschlüsselung nach NAS-Medienkatalog & Vault */}
+                {/* Rechts: Aufschlüsselung nach NAS-Medienkatalog, Musik/Bildern & Vault */}
                 <div className="lg:col-span-5 p-6 bg-[#0F141E] space-y-4">
                   {(() => {
+                    const musicBytes = storage.musicBytes ?? 0;
+                    const imagesBytes = storage.imagesBytes ?? 0;
+                    const otherFilesBytes = storage.otherFilesBytes ?? 0;
                     const catalogTotal = Math.max(
                       1,
-                      storage.moviesBytes + storage.seriesBytes + storage.vaultBytes
+                      storage.moviesBytes +
+                        storage.seriesBytes +
+                        musicBytes +
+                        imagesBytes +
+                        otherFilesBytes +
+                        storage.vaultBytes
                     );
                     const moviePct = (storage.moviesBytes / catalogTotal) * 100;
                     const seriesPct = (storage.seriesBytes / catalogTotal) * 100;
-                    const vaultPct = (storage.vaultBytes / catalogTotal) * 100;
+                    const musicPct = (musicBytes / catalogTotal) * 100;
+                    const imagesPct = (imagesBytes / catalogTotal) * 100;
+                    const otherPct = ((otherFilesBytes + storage.vaultBytes) / catalogTotal) * 100;
 
                     return (
                       <>
                         <div className="flex items-baseline justify-between gap-2">
                           <p className="text-xs font-semibold text-white">
-                            Mediathek-Index &amp; Vault
+                            NAS-Inhalte &amp; Mediathek
                           </p>
                           <span className="text-xs font-mono text-amber-300 tabular-nums">
                             {formatStorageBytes(
-                              storage.moviesBytes + storage.seriesBytes + storage.vaultBytes
+                              Math.max(
+                                storage.scannedTotalBytes ?? 0,
+                                storage.moviesBytes +
+                                  storage.seriesBytes +
+                                  musicBytes +
+                                  imagesBytes +
+                                  otherFilesBytes +
+                                  storage.vaultBytes
+                              )
                             )}{' '}
-                            indiziert
+                            erfasst
                           </span>
                         </div>
 
@@ -5323,17 +5362,31 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           <div
                             className="h-full bg-amber-400"
                             style={{ width: `${moviePct}%` }}
-                            title={`Filme: ${formatStorageBytes(storage.moviesBytes)}`}
+                            title={`Filme & Videos: ${formatStorageBytes(storage.moviesBytes)}`}
                           />
                           <div
                             className="h-full bg-sky-400"
                             style={{ width: `${seriesPct}%` }}
                             title={`Serien: ${formatStorageBytes(storage.seriesBytes)}`}
                           />
+                          {musicBytes > 0 && (
+                            <div
+                              className="h-full bg-fuchsia-400"
+                              style={{ width: `${musicPct}%` }}
+                              title={`Musik: ${formatStorageBytes(musicBytes)}`}
+                            />
+                          )}
+                          {imagesBytes > 0 && (
+                            <div
+                              className="h-full bg-teal-400"
+                              style={{ width: `${imagesPct}%` }}
+                              title={`Bilder: ${formatStorageBytes(imagesBytes)}`}
+                            />
+                          )}
                           <div
                             className="h-full bg-emerald-400"
-                            style={{ width: `${Math.max(1, vaultPct)}%` }}
-                            title={`NAS-Vault: ${formatStorageBytes(storage.vaultBytes)}`}
+                            style={{ width: `${Math.max(1, otherPct)}%` }}
+                            title={`Sonstiges & Vault: ${formatStorageBytes(otherFilesBytes + storage.vaultBytes)}`}
                           />
                         </div>
 
@@ -5342,7 +5395,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                             <span className="text-slate-300 flex items-center gap-2 min-w-0 truncate">
                               <span className="w-2 h-2 rounded-sm bg-amber-400 shrink-0" />
                               <span className="truncate">
-                                Filme ({storage.moviesCount} Titel)
+                                Filme &amp; Videos ({storage.moviesCount} Titel)
                               </span>
                             </span>
                             <span className="font-mono text-white tabular-nums shrink-0">
@@ -5362,13 +5415,45 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                             </span>
                           </div>
 
+                          {(storage.musicCount ?? 0) > 0 && (
+                            <div className="py-2 flex items-center justify-between gap-3">
+                              <span className="text-slate-300 flex items-center gap-2 min-w-0 truncate">
+                                <span className="w-2 h-2 rounded-sm bg-fuchsia-400 shrink-0" />
+                                <span className="truncate">
+                                  Musik / Audio ({storage.musicCount} Titel)
+                                </span>
+                              </span>
+                              <span className="font-mono text-white tabular-nums shrink-0">
+                                {formatStorageBytes(musicBytes)}
+                              </span>
+                            </div>
+                          )}
+
+                          {(storage.imagesCount ?? 0) > 0 && (
+                            <div className="py-2 flex items-center justify-between gap-3">
+                              <span className="text-slate-300 flex items-center gap-2 min-w-0 truncate">
+                                <span className="w-2 h-2 rounded-sm bg-teal-400 shrink-0" />
+                                <span className="truncate">
+                                  Fotos / Bilder ({storage.imagesCount} Dateien)
+                                </span>
+                              </span>
+                              <span className="font-mono text-white tabular-nums shrink-0">
+                                {formatStorageBytes(imagesBytes)}
+                              </span>
+                            </div>
+                          )}
+
                           <div className="pt-2 flex items-center justify-between gap-3">
                             <span className="text-slate-300 flex items-center gap-2 min-w-0 truncate">
                               <span className="w-2 h-2 rounded-sm bg-emerald-400 shrink-0" />
-                              <span className="truncate">NAS-Vault (JSON &amp; WAL)</span>
+                              <span className="truncate">
+                                {(storage.otherFilesCount ?? 0) > 0
+                                  ? `Sonstige (${storage.otherFilesCount}) & NAS-Vault`
+                                  : 'NAS-Vault (JSON & WAL)'}
+                              </span>
                             </span>
                             <span className="font-mono text-emerald-300 tabular-nums shrink-0">
-                              {formatStorageBytes(storage.vaultBytes)}
+                              {formatStorageBytes(otherFilesBytes + storage.vaultBytes)}
                             </span>
                           </div>
                         </div>

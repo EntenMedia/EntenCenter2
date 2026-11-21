@@ -930,6 +930,60 @@ object FritzBoxSessionHelper {
         }
     }
 
+    private fun parseFritzStorageQuotaFromJson(
+        body: String
+    ): Triple<Long, Long, Long>? {
+        val trimmed = body.trim()
+        if (!trimmed.startsWith("{")) return null
+        return try {
+            val json = JSONObject(trimmed)
+            val dataRoot = json.optJSONObject("data") ?: json
+            val dataObj = dataRoot.optJSONObject("browse") ?: dataRoot
+            val candidates = listOfNotNull(
+                json.optJSONObject("disk"),
+                json.optJSONObject("storage"),
+                dataRoot.optJSONObject("disk"),
+                dataRoot.optJSONObject("storage"),
+                dataObj.optJSONObject("disk"),
+                dataObj.optJSONObject("storage"),
+                dataRoot,
+                dataObj
+            )
+            for (c in candidates) {
+                val freeRaw = when {
+                    c.has("free") -> c.optLong("free", -1L)
+                    c.has("freeSpace") -> c.optLong("freeSpace", -1L)
+                    c.has("freeBytes") -> c.optLong("freeBytes", -1L)
+                    c.has("avail") -> c.optLong("avail", -1L)
+                    else -> -1L
+                }
+                val totalRaw = when {
+                    c.has("total") -> c.optLong("total", -1L)
+                    c.has("totalSpace") -> c.optLong("totalSpace", -1L)
+                    c.has("totalBytes") -> c.optLong("totalBytes", -1L)
+                    c.has("capacity") -> c.optLong("capacity", -1L)
+                    else -> -1L
+                }
+                val usedRaw = when {
+                    c.has("used") -> c.optLong("used", -1L)
+                    c.has("usedSpace") -> c.optLong("usedSpace", -1L)
+                    c.has("usedBytes") -> c.optLong("usedBytes", -1L)
+                    else -> -1L
+                }
+                if (totalRaw > 1024L * 1024L) {
+                    val free = if (freeRaw >= 0L) freeRaw.coerceIn(0L, totalRaw)
+                    else if (usedRaw >= 0L) (totalRaw - usedRaw).coerceAtLeast(0L) else 0L
+                    val used = if (usedRaw >= 0L) usedRaw.coerceIn(0L, totalRaw)
+                    else (totalRaw - free).coerceAtLeast(0L)
+                    return Triple(totalRaw, free, used)
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun tryFritzNasWebBrowse(
         baseUrl: String,
         sid: String,
@@ -940,22 +994,35 @@ object FritzBoxSessionHelper {
         val entries = JSONArray()
         val encSid = URLEncoder.encode(sid, "UTF-8")
         val encPath = URLEncoder.encode(remotePath, "UTF-8")
-
         val fritzHeaders = mapOf("Origin" to baseUrl, "Referer" to "$baseUrl/nas/")
 
-        // 1. POST mit a=browse (FRITZ!OS 7.2x / 7.5x / 8.0 FRITZ!NAS Standard-Aufruf)
+        // 1. POST mit a=browse (paginiert in 200er Seiten bis max. 5000 Einträge pro Verzeichnis)
         try {
-            val browseForm = "xhr=1&lang=de&sid=$encSid&c=files&a=browse&path=$encPath&dir=$encPath&type=all&index=1&limit=100&sorting=%2Bfilename"
-            val (browseCode, browseBody) = httpRequest(
-                urlStr = "$baseUrl/nas/api/data.lua",
-                method = "POST",
-                bodyForm = browseForm,
-                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
-                configureTrust = configureTrust,
-                timeoutMs = 4500,
-                extraHeaders = fritzHeaders
-            )
-            if (browseCode in 200..299 && parseFritzNasBrowseJson(browseBody, remotePath, entries)) {
+            var index = 1
+            var anyOk = false
+            val pageSize = 200
+            for (page in 0 until 25) {
+                val beforeCount = entries.length()
+                val browseForm = "xhr=1&lang=de&sid=$encSid&c=files&a=browse&path=$encPath&dir=$encPath&type=all&index=$index&limit=$pageSize&sorting=%2Bfilename"
+                val (browseCode, browseBody) = httpRequest(
+                    urlStr = "$baseUrl/nas/api/data.lua",
+                    method = "POST",
+                    bodyForm = browseForm,
+                    allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                    configureTrust = configureTrust,
+                    timeoutMs = 5500,
+                    extraHeaders = fritzHeaders
+                )
+                if (browseCode in 200..299 && parseFritzNasBrowseJson(browseBody, remotePath, entries)) {
+                    anyOk = true
+                    val added = entries.length() - beforeCount
+                    if (added < pageSize) break
+                    index += added
+                } else {
+                    break
+                }
+            }
+            if (anyOk) {
                 return true to entries
             }
         } catch (_: Exception) {
@@ -963,13 +1030,13 @@ object FritzBoxSessionHelper {
 
         // 2. GET mit dir=<path> (klassisches FRITZ!OS)
         try {
-            val getQuery = "sid=$encSid&c=files&a=get&dir=$encPath&start=1&count=100"
+            val getQuery = "sid=$encSid&c=files&a=get&dir=$encPath&start=1&count=500"
             val (code, body) = httpRequest(
                 urlStr = "$baseUrl/nas/api/data.lua?$getQuery",
                 method = "GET",
                 allowLocalSelfSignedTls = allowLocalSelfSignedTls,
                 configureTrust = configureTrust,
-                timeoutMs = 4500,
+                timeoutMs = 5000,
                 extraHeaders = fritzHeaders
             )
             if (code in 200..299 && parseFritzNasBrowseJson(body, remotePath, entries)) {
@@ -980,14 +1047,14 @@ object FritzBoxSessionHelper {
 
         // 3. POST mit a=get & path=<path>
         try {
-            val postForm = "xhr=1&lang=de&sid=$encSid&c=files&a=get&path=$encPath&start=1&count=100"
+            val postForm = "xhr=1&lang=de&sid=$encSid&c=files&a=get&path=$encPath&start=1&count=500"
             val (postCode, postBody) = httpRequest(
                 urlStr = "$baseUrl/nas/api/data.lua",
                 method = "POST",
                 bodyForm = postForm,
                 allowLocalSelfSignedTls = allowLocalSelfSignedTls,
                 configureTrust = configureTrust,
-                timeoutMs = 4500,
+                timeoutMs = 5000,
                 extraHeaders = fritzHeaders
             )
             if (postCode in 200..299 && parseFritzNasBrowseJson(postBody, remotePath, entries)) {
@@ -996,6 +1063,116 @@ object FritzBoxSessionHelper {
         } catch (_: Exception) {
         }
         return false to entries
+    }
+
+    fun getFritzNasStorageStatsJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean = true,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val hostClean = extractHostClean(req.optString("host", "fritz.box"))
+            val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+            val username = req.optString("username", "").trim()
+            val requestedTls = req.optBoolean("useTls", false)
+            val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
+
+            if (password.isNotEmpty()) {
+                // 1. Primär SMB2 QUERY_INFO (meldet die exakte physische USB-/HDD-Größe, z. B. 2 TB)
+                val smbReq = JSONObject(requestJson)
+                    .put("host", hostClean)
+                    .put("port", 445)
+                    .put("shareOrPath", req.optString("shareOrPath", "FRITZ.NAS").ifBlank { "FRITZ.NAS" })
+                    .put("isFritzBox", true)
+                    .toString()
+                val smbStr = NasProtocolProbeHelper.getSmbStorageVolumeStatsJson(
+                    requestJson = smbReq,
+                    allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                    configureTrust = configureTrust
+                )
+                val smbObj = try { JSONObject(smbStr) } catch (_: Exception) { null }
+                if (smbObj?.optBoolean("ok", false) == true && smbObj.optLong("totalBytes", 0L) >= 512L * 1024L * 1024L) {
+                    return smbStr
+                }
+
+                // 2. FRITZ!NAS Web-API Quota-Abfrage
+                val authObj = JSONObject(
+                    authenticateAndReuseSid(
+                        JSONObject()
+                            .put("host", hostClean)
+                            .put("port", requestedPort)
+                            .put("useTls", requestedTls)
+                            .put("username", username)
+                            .put("password", password)
+                            .toString(),
+                        allowLocalSelfSignedTls,
+                        configureTrust
+                    )
+                )
+                val sid = authObj.optString("sid", "")
+                if (authObj.optBoolean("ok", false) && sid.isNotBlank() && sid != EMPTY_SID) {
+                    val scheme = authObj.optString("effectiveScheme", "http")
+                    val effPort = authObj.optInt("effectivePort", 80)
+                    val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
+                    val baseUrl = "$scheme://$hostClean$portSuffix"
+                    val encSid = URLEncoder.encode(sid, "UTF-8")
+                    val fritzHeaders = mapOf("Origin" to baseUrl, "Referer" to "$baseUrl/nas/")
+                    val queries = listOf(
+                        "xhr=1&lang=de&sid=$encSid&c=files&a=browse&path=%2F&dir=%2F&type=all&index=1&limit=25",
+                        "xhr=1&lang=de&sid=$encSid&c=storage&a=get"
+                    )
+                    for (form in queries) {
+                        try {
+                            val (code, body) = httpRequest(
+                                urlStr = "$baseUrl/nas/api/data.lua",
+                                method = "POST",
+                                bodyForm = form,
+                                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                                configureTrust = configureTrust,
+                                timeoutMs = 4500,
+                                extraHeaders = fritzHeaders
+                            )
+                            if (code in 200..299) {
+                                val quota = parseFritzStorageQuotaFromJson(body)
+                                if (quota != null) {
+                                    val (total, free, used) = quota
+                                    val usedPct = ((used.toDouble() / total.toDouble()) * 1000.0).toLong() / 10.0
+                                    val freePct = (100.0 - usedPct).coerceAtLeast(0.0)
+                                    return JSONObject()
+                                        .put("ok", true)
+                                        .put("host", hostClean)
+                                        .put("shareName", "FRITZ.NAS")
+                                        .put("source", "fritz_nas_web_quota")
+                                        .put("totalBytes", total)
+                                        .put("freeBytes", free)
+                                        .put("usedBytes", used)
+                                        .put("usedPercent", usedPct)
+                                        .put("freePercent", freePct)
+                                        .toString()
+                                }
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+
+                // Falls SMB2 einen kleineren Wert geliefert hat, diesen zumindest als Fallback nutzen
+                if (smbObj?.optBoolean("ok", false) == true && smbObj.optLong("totalBytes", 0L) > 0L) {
+                    return smbStr
+                }
+            }
+
+            JSONObject()
+                .put("ok", false)
+                .put("error", "Speichergröße konnte von $hostClean nicht abgefragt werden.")
+                .toString()
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", e.message ?: "Speicherabfrage fehlgeschlagen")
+                .toString()
+        }
     }
 
     fun browseFritzNasDirectories(
@@ -1504,17 +1681,26 @@ object FritzBoxSessionHelper {
         return when {
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
                 lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp") ||
-                lower.endsWith(".heic") || lower.endsWith(".tiff") || lower.endsWith(".tif") -> "image"
+                lower.endsWith(".heic") || lower.endsWith(".heif") || lower.endsWith(".avif") ||
+                lower.endsWith(".tiff") || lower.endsWith(".tif") || lower.endsWith(".svg") -> "image"
             lower.endsWith(".mp3") || lower.endsWith(".flac") || lower.endsWith(".wav") ||
-                lower.endsWith(".ogg") || lower.endsWith(".m4a") || lower.endsWith(".aac") ||
-                lower.endsWith(".opus") || lower.endsWith(".wma") || lower.endsWith(".m4b") -> "music"
+                lower.endsWith(".ogg") || lower.endsWith(".oga") || lower.endsWith(".m4a") ||
+                lower.endsWith(".aac") || lower.endsWith(".opus") || lower.endsWith(".wma") ||
+                lower.endsWith(".m4b") || lower.endsWith(".aiff") || lower.endsWith(".aif") ||
+                lower.endsWith(".alac") || lower.endsWith(".ape") || lower.endsWith(".wv") ||
+                lower.endsWith(".mka") || lower.endsWith(".amr") || lower.endsWith(".mid") ||
+                lower.endsWith(".midi") || lower.endsWith(".ac3") || lower.endsWith(".dts") -> "music"
             lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
                 lower.endsWith(".mov") || lower.endsWith(".avi") || lower.endsWith(".m4v") ||
-                lower.endsWith(".ts") || lower.endsWith(".m2ts") || lower.endsWith(".mpg") ||
-                lower.endsWith(".mpeg") || lower.endsWith(".wmv") || lower.endsWith(".3gp") -> {
+                lower.endsWith(".ts") || lower.endsWith(".m2ts") || lower.endsWith(".mts") ||
+                lower.endsWith(".mpg") || lower.endsWith(".mpeg") || lower.endsWith(".wmv") ||
+                lower.endsWith(".flv") || lower.endsWith(".f4v") || lower.endsWith(".3gp") ||
+                lower.endsWith(".3g2") || lower.endsWith(".ogv") || lower.endsWith(".vob") ||
+                lower.endsWith(".asf") || lower.endsWith(".divx") || lower.endsWith(".rmvb") ||
+                lower.endsWith(".m3u8") || lower.endsWith(".m3u") -> {
                 if (Regex("s\\d{1,2}e\\d{1,2}|staffel|episode|folge", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
                     "series"
-                } else if (lower.endsWith(".mkv") || lower.endsWith(".m4v")) {
+                } else if (lower.endsWith(".mkv") || lower.endsWith(".m4v") || lower.endsWith(".avi") || lower.endsWith(".iso")) {
                     "movie"
                 } else {
                     "video"
@@ -1528,7 +1714,7 @@ object FritzBoxSessionHelper {
         val lower = fileName.lowercase()
         if (lower.startsWith(".") || lower == "thumbs.db" || lower == "desktop.ini") return false
         return Regex(
-            "\\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp|mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b|jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif|pdf)$"
+            "\\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mts|mpg|mpeg|wmv|flv|f4v|3gp|3g2|ogv|vob|asf|divx|rmvb|m3u8|m3u|mp3|flac|wav|ogg|oga|m4a|aac|opus|wma|m4b|aiff|aif|alac|ape|wv|mka|amr|mid|midi|ac3|dts|jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|tiff|tif|svg|pdf|epub|txt|srt|vtt)$"
         ).containsMatchIn(lower)
     }
 
@@ -1654,8 +1840,8 @@ object FritzBoxSessionHelper {
             val requestedTls = req.optBoolean("useTls", false)
             val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
             val scanMode = if (req.optString("scanMode", "all") == "selected") "selected" else "all"
-            val maxFiles = req.optInt("maxFiles", 600).coerceIn(20, 2000)
-            val maxDepth = req.optInt("maxDepth", 6).coerceIn(1, 8)
+            val maxFiles = req.optInt("maxFiles", 5000).coerceIn(20, 12000)
+            val maxDepth = req.optInt("maxDepth", 10).coerceIn(1, 14)
             val rawFoldersArr = req.optJSONArray("folders")
             val requestedFolders = mutableListOf<String>()
             if (rawFoldersArr != null) {
@@ -1703,7 +1889,17 @@ object FritzBoxSessionHelper {
             val queue = ArrayDeque<Pair<String, Int>>()
             for (r in roots) queue.add(r to 0)
 
-            while (queue.isNotEmpty() && discoveredFiles.length() < maxFiles && visited.size < 250) {
+            var scannedTotalBytes = 0L
+            var scannedFilesCount = 0
+            var truncated = false
+            var moviesCount = 0; var moviesBytes = 0L
+            var seriesCount = 0; var seriesBytes = 0L
+            var musicCount = 0; var musicBytes = 0L
+            var videosCount = 0; var videosBytes = 0L
+            var imagesCount = 0; var imagesBytes = 0L
+            var otherCount = 0; var otherBytes = 0L
+
+            while (queue.isNotEmpty() && visited.size < 2500) {
                 val (dirPath, depth) = queue.removeFirst()
                 val normDir = normalizeRemotePath(dirPath)
                 if (!visited.add(normDir.lowercase())) continue
@@ -1725,32 +1921,75 @@ object FritzBoxSessionHelper {
                             lower != "wal" &&
                             lower != "backups" &&
                             lower != "profiles" &&
-                            lower != "config"
+                            lower != "config" &&
+                            lower != "entencenter-backend" &&
+                            lower != "@eadir" &&
+                            lower != "#recycle" &&
+                            lower != "\$recycle.bin" &&
+                            lower != "system volume information"
                         ) {
                             queue.add(entryPath to (depth + 1))
                         }
-                    } else if (isFritzScanMediaFilename(name) && discoveredFiles.length() < maxFiles) {
-                        discoveredFiles.put(
-                            JSONObject()
-                                .put("name", name)
-                                .put("path", entryPath)
-                                .put("dirPath", normDir)
-                                .put("sizeBytes", entry.optLong("sizeBytes", 0L))
-                                .put("inferredKind", inferFritzMediaKind(name))
-                        )
+                    } else {
+                        val sizeBytes = entry.optLong("sizeBytes", 0L).coerceAtLeast(0L)
+                        scannedFilesCount += 1
+                        scannedTotalBytes += sizeBytes
+                        val kind = inferFritzMediaKind(name)
+                        when (kind) {
+                            "movie" -> { moviesCount += 1; moviesBytes += sizeBytes }
+                            "series" -> { seriesCount += 1; seriesBytes += sizeBytes }
+                            "music" -> { musicCount += 1; musicBytes += sizeBytes }
+                            "video" -> { videosCount += 1; videosBytes += sizeBytes }
+                            "image" -> { imagesCount += 1; imagesBytes += sizeBytes }
+                            else -> { otherCount += 1; otherBytes += sizeBytes }
+                        }
+                        if (isFritzScanMediaFilename(name)) {
+                            if (discoveredFiles.length() < maxFiles) {
+                                discoveredFiles.put(
+                                    JSONObject()
+                                        .put("name", name)
+                                        .put("path", entryPath)
+                                        .put("dirPath", normDir)
+                                        .put("sizeBytes", sizeBytes)
+                                        .put("inferredKind", kind)
+                                )
+                            } else {
+                                truncated = true
+                            }
+                        }
                     }
                 }
             }
 
-            JSONObject()
+            val breakdownObj = JSONObject()
+                .put("moviesCount", moviesCount).put("moviesBytes", moviesBytes)
+                .put("seriesCount", seriesCount).put("seriesBytes", seriesBytes)
+                .put("musicCount", musicCount).put("musicBytes", musicBytes)
+                .put("videosCount", videosCount).put("videosBytes", videosBytes)
+                .put("imagesCount", imagesCount).put("imagesBytes", imagesBytes)
+                .put("otherCount", otherCount).put("otherBytes", otherBytes)
+
+            val out = JSONObject()
                 .put("ok", scannedFoldersArr.length() > 0)
                 .put("host", hostClean)
                 .put("shareName", "FRITZ.NAS (Web-API)")
                 .put("scanMode", scanMode)
                 .put("scannedFolders", scannedFoldersArr)
                 .put("files", discoveredFiles)
+                .put("scannedFilesCount", scannedFilesCount)
+                .put("scannedTotalBytes", scannedTotalBytes)
+                .put("truncated", truncated)
+                .put("mediaBreakdown", breakdownObj)
                 .put("error", if (scannedFoldersArr.length() == 0) "Keine FRITZ!NAS-Ordner über Web-API lesbar." else JSONObject.NULL)
-                .toString()
+
+            val volObj = try { JSONObject(getFritzNasStorageStatsJson(requestJson, allowLocalSelfSignedTls, configureTrust)) } catch (_: Exception) { null }
+            if (volObj?.optBoolean("ok", false) == true && volObj.optLong("totalBytes", 0L) > 0L) {
+                out.put("volumeTotalBytes", volObj.optLong("totalBytes"))
+                out.put("volumeFreeBytes", volObj.optLong("freeBytes"))
+                out.put("volumeUsedBytes", volObj.optLong("usedBytes"))
+                out.put("volumeSource", volObj.optString("source", "fritz_nas_web_quota"))
+            }
+            out.toString()
         } catch (e: Exception) {
             JSONObject().put("ok", false).put("files", JSONArray())
                 .put("error", e.message ?: "FRITZ!NAS Web-API Scan fehlgeschlagen").toString()

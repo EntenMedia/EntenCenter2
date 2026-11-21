@@ -43,6 +43,7 @@ import {
   subscribeCastState,
   syncChromecastPlayback,
 } from '../lib/chromecast';
+import { inferMimeTypeFromPath, openNativeExternalPlayer } from '../lib/nasClient';
 import { LiveClockBadge } from './LiveClockBadge';
 
 export type PlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
@@ -220,16 +221,24 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const mediaHintText = `${item.mediaUrl || ''} ${item.nasPath || ''} ${item.uploadedFileName || ''}`;
   const isImageByExtOrMime = Boolean(
     item.uploadedMimeType?.startsWith('image/') ||
-      /\.(jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif)(\?|$)/i.test(mediaHintText)
+      /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|svg|tiff|tif)(\?|$)/i.test(mediaHintText)
   );
   const isAudioByExtOrMime = Boolean(
     item.uploadedMimeType?.startsWith('audio/') ||
-      /\.(mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b)(\?|$)/i.test(mediaHintText)
+      /\.(mp3|flac|wav|ogg|oga|opus|m4a|aac|wma|m4b|alac|aiff|aif|mka|amr|mid|midi|ac3|dts|ape|wv)(\?|$)/i.test(
+        mediaHintText
+      )
   );
   const isVideoByExtOrMime = Boolean(
     item.uploadedMimeType?.startsWith('video/') ||
-      /\.(mp4|webm|mov|m4v|mkv|avi|ts|m2ts|mpg|mpeg|wmv|3gp)(\?|$)/i.test(mediaHintText)
+      /\.(mp4|webm|mov|m4v|mkv|avi|ts|m2ts|mts|mpg|mpeg|wmv|asf|flv|f4v|3gp|3g2|ogv|vob|divx|rmvb|m3u8)(\?|$)/i.test(
+        mediaHintText
+      )
   );
+  const mimeHint =
+    item.uploadedMimeType && item.uploadedMimeType !== 'application/octet-stream'
+      ? item.uploadedMimeType
+      : inferMimeTypeFromPath(item.nasPath || item.uploadedFileName || item.mediaUrl || '');
 
   const isUploadedVideo = Boolean(
     item.mediaUrl &&
@@ -928,8 +937,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       >
         {isUploadedVideo && item.mediaUrl ? (
           <video
+            key={item.mediaUrl}
             ref={videoElRef}
-            src={item.mediaUrl}
             poster={item.coverUrl}
             playsInline
             preload="metadata"
@@ -968,7 +977,74 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               setRealMediaFallback(true);
             }}
             className="w-full h-full object-contain"
-          />
+          >
+            {mimeHint && mimeHint !== 'application/octet-stream' && (
+              <source src={item.mediaUrl} type={mimeHint} />
+            )}
+            <source
+              src={item.mediaUrl}
+              onError={() => {
+                setMediaBuffering(false);
+                setRealMediaFallback(true);
+              }}
+            />
+          </video>
+        ) : isUploadedAudio && item.mediaUrl ? (
+          <div className="relative w-full h-full flex items-center justify-center p-6">
+            <img
+              ref={mediaImgRef}
+              src={activeFrameUrl}
+              alt={item.title}
+              referrerPolicy="no-referrer"
+              className="absolute inset-0 w-full h-full object-cover opacity-25 blur-2xl scale-110 pointer-events-none"
+            />
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="relative z-10 w-full max-w-md rounded-2xl bg-[#121722]/90 backdrop-blur-md border border-slate-700/80 p-6 shadow-2xl flex flex-col items-center text-center gap-4"
+            >
+              <div className="w-40 h-40 sm:w-48 sm:h-48 rounded-2xl overflow-hidden border border-slate-700/80 shadow-xl bg-slate-900">
+                <img
+                  src={activeFrameUrl}
+                  alt={item.title}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <div className="space-y-1 max-w-full">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-amber-400/15 border border-amber-400/35 text-[11px] font-mono text-amber-300">
+                  <Music className="w-3.5 h-3.5" />
+                  <span>{item.fileFormat || mimeHint.replace('audio/', '').toUpperCase()} · NAS-Audio</span>
+                </div>
+                <h4 className="font-display text-lg font-bold text-white truncate px-2">
+                  {item.title}
+                </h4>
+                <p className="text-xs text-slate-300 truncate">
+                  {item.director || item.genre}
+                  {item.studio ? ` · ${item.studio}` : ''}
+                  {item.fileSize ? ` · ${item.fileSize}` : ''}
+                </p>
+              </div>
+              <div className="flex items-end justify-center gap-1 h-5" aria-hidden="true">
+                {[0.55, 0.9, 0.45, 1, 0.7, 0.85, 0.4, 0.75].map((bar, idx) => (
+                  <span
+                    key={idx}
+                    style={{ height: isPlaying ? `${Math.round(bar * 100)}%` : '22%' }}
+                    className={`w-1.5 rounded-full bg-amber-400 transition-all duration-300 ${
+                      isPlaying ? 'animate-pulse' : 'opacity-45'
+                    }`}
+                  />
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                <span>In externem Player (z. B. VLC) öffnen</span>
+              </button>
+            </div>
+          </div>
         ) : (
           <img
             ref={mediaImgRef}
@@ -995,74 +1071,91 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         {item.mediaUrl && realMediaFallback && !isUploadedOtherFile && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="absolute bottom-32 inset-x-4 max-w-md mx-auto z-20 p-4 rounded-2xl bg-[#121722]/95 border border-amber-400/50 shadow-2xl text-center space-y-2.5"
+            className="absolute bottom-32 inset-x-4 max-w-lg mx-auto z-20 p-4 rounded-2xl bg-[#121722]/95 border border-amber-400/50 shadow-2xl text-center space-y-3"
           >
             <p className="text-xs text-slate-200 leading-relaxed">
-              Dieses Dateiformat ({item.fileFormat || 'NAS-Medium'}) wird vom integrierten WebView-Decoder
-              nicht direkt unterstützt. Du kannst die Datei direkt vom NAS herunterladen oder extern öffnen.
+              Dieses Dateiformat ({item.fileFormat || mimeHint || 'NAS-Medium'}) nutzt einen Codec
+              oder Container (z. B. MKV/AVI/DTS/AC3/FLAC/OGG), den der integrierte Browser-Decoder
+              nicht direkt abspielt. Starte den Stream direkt in einem nativen Player (z. B. VLC /
+              MX Player) oder lade die Datei herunter.
             </p>
-            <a
-              href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
-              download={item.uploadedFileName || undefined}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
-            >
-              <Download className="w-4 h-4" />
-              <span>Datei vom NAS öffnen / herunterladen</span>
-            </a>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
+              >
+                <ExternalLink className="w-4 h-4" />
+                <span>In externem Player (z. B. VLC / MX) öffnen</span>
+              </button>
+              <a
+                href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
+                download={item.uploadedFileName || undefined}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
+              >
+                <Download className="w-4 h-4 text-amber-400" />
+                <span>Herunterladen</span>
+              </a>
+            </div>
           </div>
         )}
 
         {isUploadedAudio && item.mediaUrl && (
-          <>
-            <audio
-              ref={audioElRef}
+          <audio
+            key={item.mediaUrl}
+            ref={audioElRef}
+            preload="metadata"
+            onLoadStart={() => setMediaBuffering(true)}
+            onWaiting={() => setMediaBuffering(true)}
+            onCanPlay={() => setMediaBuffering(false)}
+            onPlaying={() => setMediaBuffering(false)}
+            onLoadedMetadata={(e) => {
+              setMediaBuffering(false);
+              const dur = e.currentTarget.duration;
+              if (Number.isFinite(dur) && dur > 0) {
+                setRealMediaDurationSec(Math.round(dur));
+              }
+              e.currentTarget.playbackRate = smartPlaybackRate;
+              e.currentTarget.muted = smartMuted;
+              e.currentTarget.volume = Math.max(0, Math.min(1, smartVolume / 100));
+            }}
+            onTimeUpdate={(e) => {
+              const t = e.currentTarget.currentTime;
+              if (Number.isFinite(t)) {
+                setRealMediaSec(Math.floor(t));
+                setCurrentMin(Math.floor(t / 60));
+              }
+            }}
+            onEnded={() => {
+              setIsPlaying(false);
+              if (autoPlayNext && queue.length > 0) {
+                onPlayNext();
+              } else {
+                onPlaybackEnded();
+              }
+            }}
+            onError={() => {
+              setMediaBuffering(false);
+              setRealMediaFallback(true);
+            }}
+          >
+            {mimeHint && mimeHint !== 'application/octet-stream' && (
+              <source src={item.mediaUrl} type={mimeHint} />
+            )}
+            <source
               src={item.mediaUrl}
-              preload="metadata"
-              onLoadStart={() => setMediaBuffering(true)}
-              onWaiting={() => setMediaBuffering(true)}
-              onCanPlay={() => setMediaBuffering(false)}
-              onPlaying={() => setMediaBuffering(false)}
-              onLoadedMetadata={(e) => {
-                setMediaBuffering(false);
-                const dur = e.currentTarget.duration;
-                if (Number.isFinite(dur) && dur > 0) {
-                  setRealMediaDurationSec(Math.round(dur));
-                }
-                e.currentTarget.playbackRate = smartPlaybackRate;
-                e.currentTarget.muted = smartMuted;
-                e.currentTarget.volume = Math.max(0, Math.min(1, smartVolume / 100));
-              }}
-              onTimeUpdate={(e) => {
-                const t = e.currentTarget.currentTime;
-                if (Number.isFinite(t)) {
-                  setRealMediaSec(Math.floor(t));
-                  setCurrentMin(Math.floor(t / 60));
-                }
-              }}
-              onEnded={() => {
-                setIsPlaying(false);
-                if (autoPlayNext && queue.length > 0) {
-                  onPlayNext();
-                } else {
-                  onPlaybackEnded();
-                }
-              }}
               onError={() => {
                 setMediaBuffering(false);
                 setRealMediaFallback(true);
               }}
             />
-            <div className="absolute bottom-32 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl bg-black/80 border border-amber-400/40 text-xs text-amber-200 flex items-center gap-2 pointer-events-none">
-              <Music className="w-4 h-4 text-amber-400" />
-              <span>Direkte NAS-Audiowiedergabe · {item.fileFormat || 'Audio'}</span>
-            </div>
-          </>
+          </audio>
         )}
 
         {isUploadedOtherFile && item.mediaUrl && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="absolute inset-x-4 max-w-md mx-auto p-6 rounded-2xl bg-[#121722]/95 border border-slate-700/90 shadow-2xl text-center space-y-4 z-10"
+            className="absolute inset-x-4 max-w-lg mx-auto p-6 rounded-2xl bg-[#121722]/95 border border-slate-700/90 shadow-2xl text-center space-y-4 z-10"
           >
             <div className="w-12 h-12 rounded-2xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center mx-auto">
               <FileText className="w-6 h-6" />
@@ -1073,14 +1166,24 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 {item.nasPath} {item.fileSize ? `· ${item.fileSize}` : ''}
               </p>
             </div>
-            <a
-              href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
-              download={item.uploadedFileName || undefined}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
-            >
-              <Download className="w-4 h-4" />
-              <span>Datei vom NAS herunterladen / öffnen</span>
-            </a>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
+              >
+                <ExternalLink className="w-4 h-4" />
+                <span>In externer App öffnen</span>
+              </button>
+              <a
+                href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
+                download={item.uploadedFileName || undefined}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
+              >
+                <Download className="w-4 h-4 text-amber-400" />
+                <span>Datei herunterladen</span>
+              </a>
+            </div>
           </div>
         )}
 

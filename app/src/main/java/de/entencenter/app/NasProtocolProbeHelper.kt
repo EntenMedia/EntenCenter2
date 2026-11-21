@@ -1035,6 +1035,224 @@ object NasProtocolProbeHelper {
         return entries to 0L
     }
 
+    private data class SmbFsVolumeStats(
+        val ok: Boolean,
+        val totalBytes: Long,
+        val freeBytes: Long,
+        val usedBytes: Long
+    )
+
+    private fun smb2QueryFileSystemSize(
+        sess: SmbSessionConn,
+        treeId: Long,
+        relWinPath: String = ""
+    ): SmbFsVolumeStats? {
+        val (dirFid, openSt, _) = smb2Create(
+            sess = sess,
+            treeId = treeId,
+            relWinPath = relWinPath,
+            desiredAccess = 0x00000080L, // FILE_READ_ATTRIBUTES
+            fileAttributes = 0x00000010L, // FILE_ATTRIBUTE_DIRECTORY
+            shareAccess = 0x00000007L,
+            createDisposition = 1L, // FILE_OPEN
+            createOptions = 0x00000001L // FILE_DIRECTORY_FILE
+        )
+        if (dirFid == null || openSt != 0L) return null
+        try {
+            // 7 = FileFsFullSizeInformation (32B), 3 = FileFsSizeInformation (24B)
+            for (infoClass in intArrayOf(7, 3)) {
+                val body = ByteArray(41) // 40 bytes fixed (StructureSize=41) + 1 byte empty InputBuffer
+                writeUInt16LE(body, 0, 41)
+                body[2] = 0x02 // SMB2_0_INFO_FILESYSTEM
+                body[3] = infoClass.toByte()
+                writeUInt32LE(body, 4, 64L) // OutputBufferLength
+                dirFid.copyInto(body, 24, 0, 16)
+
+                val msgId = sess.nextMsgId++
+                sess.output.write(
+                    wrapNetBios(
+                        buildSmb2Header(16, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body
+                    )
+                )
+                sess.output.flush()
+                val resp = readNetBiosFrame(sess.input) ?: continue
+                if (resp.size < 72) continue
+                val status = readUInt32LE(resp, 8)
+                if (status != 0L) continue
+                val outOff = readUInt16LE(resp, 64 + 2)
+                val outLen = readUInt32LE(resp, 64 + 4).toInt()
+                if (outOff < 64 || outOff + outLen > resp.size) continue
+
+                if (infoClass == 7 && outLen >= 32) {
+                    val totalUnits = readUInt64LE(resp, outOff)
+                    val callerAvail = readUInt64LE(resp, outOff + 8)
+                    val actualAvail = readUInt64LE(resp, outOff + 16)
+                    val sectorsPerUnit = readUInt32LE(resp, outOff + 24)
+                    val bytesPerSector = readUInt32LE(resp, outOff + 28)
+                    val unitBytes = sectorsPerUnit * bytesPerSector
+                    if (totalUnits > 0L && unitBytes > 0L) {
+                        val availUnits = if (actualAvail > 0L) actualAvail else callerAvail
+                        val totalBytes = totalUnits * unitBytes
+                        val freeBytes = (availUnits * unitBytes).coerceIn(0L, totalBytes)
+                        val usedBytes = (totalBytes - freeBytes).coerceAtLeast(0L)
+                        return SmbFsVolumeStats(true, totalBytes, freeBytes, usedBytes)
+                    }
+                } else if (infoClass == 3 && outLen >= 24) {
+                    val totalUnits = readUInt64LE(resp, outOff)
+                    val availUnits = readUInt64LE(resp, outOff + 8)
+                    val sectorsPerUnit = readUInt32LE(resp, outOff + 16)
+                    val bytesPerSector = readUInt32LE(resp, outOff + 20)
+                    val unitBytes = sectorsPerUnit * bytesPerSector
+                    if (totalUnits > 0L && unitBytes > 0L) {
+                        val totalBytes = totalUnits * unitBytes
+                        val freeBytes = (availUnits * unitBytes).coerceIn(0L, totalBytes)
+                        val usedBytes = (totalBytes - freeBytes).coerceAtLeast(0L)
+                        return SmbFsVolumeStats(true, totalBytes, freeBytes, usedBytes)
+                    }
+                }
+            }
+            return null
+        } finally {
+            smb2Close(sess, treeId, dirFid)
+        }
+    }
+
+    private fun queryBestSmbVolumeSize(
+        sess: SmbSessionConn,
+        treeId: Long,
+        shareName: String,
+        isFritz: Boolean
+    ): SmbFsVolumeStats? {
+        val rootStats = smb2QueryFileSystemSize(sess, treeId, "")
+        // FRITZ!NAS liefert beim Root "/" mitunter nur den kleinen internen Flash-Speicher (< 256 MB)
+        // statt des eingesteckten USB-Laufwerks -> in diesem Fall Top-Level-Unterordner abfragen!
+        if (rootStats != null && (!isFritz || rootStats.totalBytes >= 512L * 1024L * 1024L)) {
+            return rootStats
+        }
+
+        val (dirFid, openSt, _) = smb2Create(
+            sess = sess,
+            treeId = treeId,
+            relWinPath = "",
+            desiredAccess = 0x00100081L,
+            fileAttributes = 0x00000010L,
+            shareAccess = 0x00000007L,
+            createDisposition = 1L,
+            createOptions = 0x00000001L
+        )
+        if (dirFid == null || openSt != 0L) return rootStats
+        val (topEntries, _) = smb2QueryDirectory(sess, treeId, dirFid)
+        smb2Close(sess, treeId, dirFid)
+
+        var bestChild: SmbFsVolumeStats? = null
+        val seenSizes = HashSet<String>()
+        var sumTotal = 0L
+        var sumFree = 0L
+        var largeUsbCount = 0
+
+        for ((name, isDir, _) in topEntries) {
+            if (!isDir) continue
+            val lower = name.lowercase(Locale.US)
+            if (lower.startsWith(".") || lower == "fritz") continue
+            val childStats = smb2QueryFileSystemSize(sess, treeId, name) ?: continue
+            if (childStats.totalBytes <= 0L) continue
+            if (bestChild == null || childStats.totalBytes > bestChild.totalBytes) {
+                bestChild = childStats
+            }
+            if (childStats.totalBytes >= 512L * 1024L * 1024L) {
+                val key = "${childStats.totalBytes}:${childStats.freeBytes}"
+                if (seenSizes.add(key)) {
+                    sumTotal += childStats.totalBytes
+                    sumFree += childStats.freeBytes
+                    largeUsbCount++
+                }
+            }
+        }
+
+        if (largeUsbCount > 1 && sumTotal > 0L) {
+            val clampedFree = sumFree.coerceIn(0L, sumTotal)
+            return SmbFsVolumeStats(true, sumTotal, clampedFree, (sumTotal - clampedFree).coerceAtLeast(0L))
+        }
+        return if (bestChild != null && (rootStats == null || bestChild.totalBytes > rootStats.totalBytes)) {
+            bestChild
+        } else {
+            rootStats
+        }
+    }
+
+    fun getSmbStorageVolumeStatsJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val hostname = cleanHost(req.optString("host", "fritz.box"))
+        val port = sanitizeSmbPort(req.optInt("port", 445))
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val domain = req.optString("domainOrWorkgroup", "")
+        val shareHint = req.optString("shareOrPath", "FRITZ.NAS")
+
+        if (hostname.isEmpty() || password.isEmpty()) {
+            return JSONObject().put("ok", false)
+                .put("error", "NAS-Host und Passwort für Speicherabfrage erforderlich.").toString()
+        }
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false)
+                .put("error", "DNS fehlgeschlagen: ${e.message}").toString()
+        }
+        val isLan = isLocalLanTargetStrict(hostname, resolvedIp)
+        if (!isLan && req.optString("scope", "") != "vpn") {
+            return JSONObject().put("ok", false)
+                .put("error", "SMB-Speicherabfrage außerhalb des Heimnetzes erfordert VPN.").toString()
+        }
+
+        var (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+            hostname, resolvedIp, port, username, password, domain, 4500, allowLocalSelfSignedTls, configureTrust
+        )
+        if (sess == null && (authStatus == 0xC0000001L || (authErr?.contains("Timeout", true) == true))) {
+            nudgeNasWakeChannels(resolvedIp, hostname, allowLocalSelfSignedTls, configureTrust)
+            val retry = openBestSmbSessionWithRetries(
+                hostname, resolvedIp, port, username, password, domain, 7500, allowLocalSelfSignedTls, configureTrust
+            )
+            sess = retry.first; authStatus = retry.second; authErr = retry.third
+        }
+        if (sess == null) {
+            return JSONObject().put("ok", false)
+                .put("error", authErr ?: explainNtStatus(authStatus, shareHint)).toString()
+        }
+
+        return sess.use { s ->
+            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false) ||
+                FritzBoxSessionHelper.isLocalLanHost(hostname)
+            val resolved = resolveSmbShareAndRelPath(s, hostname, resolvedIp, "/", shareHint, isFritz)
+                ?: return@use JSONObject().put("ok", false)
+                    .put("error", "SMB-Freigabe für Speicherabfrage nicht gefunden.").toString()
+            val (shareName, tidRel) = resolved
+            val stats = queryBestSmbVolumeSize(s, tidRel.first, shareName, isFritz)
+            if (stats == null || !stats.ok || stats.totalBytes <= 0L) {
+                return@use JSONObject().put("ok", false)
+                    .put("shareName", shareName)
+                    .put("error", "Dateisystemgröße wurde über SMB2 QUERY_INFO nicht gemeldet.").toString()
+            }
+            val usedPct = ((stats.usedBytes.toDouble() / stats.totalBytes.toDouble()) * 1000.0).toLong() / 10.0
+            val freePct = (100.0 - usedPct).coerceAtLeast(0.0)
+            JSONObject()
+                .put("ok", true)
+                .put("host", hostname)
+                .put("shareName", shareName)
+                .put("source", "smb2_query_info")
+                .put("totalBytes", stats.totalBytes)
+                .put("freeBytes", stats.freeBytes)
+                .put("usedBytes", stats.usedBytes)
+                .put("usedPercent", usedPct)
+                .put("freePercent", freePct)
+                .toString()
+        }
+    }
+
     private fun openBestSmbSessionWithRetries(
         hostname: String,
         resolvedIp: String,
@@ -2651,17 +2869,26 @@ object NasProtocolProbeHelper {
         return when {
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
                 lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".bmp") ||
-                lower.endsWith(".heic") || lower.endsWith(".tiff") || lower.endsWith(".tif") -> "image"
+                lower.endsWith(".heic") || lower.endsWith(".heif") || lower.endsWith(".avif") ||
+                lower.endsWith(".tiff") || lower.endsWith(".tif") || lower.endsWith(".svg") -> "image"
             lower.endsWith(".mp3") || lower.endsWith(".flac") || lower.endsWith(".wav") ||
-                lower.endsWith(".ogg") || lower.endsWith(".m4a") || lower.endsWith(".aac") ||
-                lower.endsWith(".opus") || lower.endsWith(".wma") || lower.endsWith(".m4b") -> "music"
+                lower.endsWith(".ogg") || lower.endsWith(".oga") || lower.endsWith(".m4a") ||
+                lower.endsWith(".aac") || lower.endsWith(".opus") || lower.endsWith(".wma") ||
+                lower.endsWith(".m4b") || lower.endsWith(".aiff") || lower.endsWith(".aif") ||
+                lower.endsWith(".alac") || lower.endsWith(".ape") || lower.endsWith(".wv") ||
+                lower.endsWith(".mka") || lower.endsWith(".amr") || lower.endsWith(".mid") ||
+                lower.endsWith(".midi") || lower.endsWith(".ac3") || lower.endsWith(".dts") -> "music"
             lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
                 lower.endsWith(".mov") || lower.endsWith(".avi") || lower.endsWith(".m4v") ||
-                lower.endsWith(".ts") || lower.endsWith(".m2ts") || lower.endsWith(".mpg") ||
-                lower.endsWith(".mpeg") || lower.endsWith(".wmv") || lower.endsWith(".3gp") -> {
+                lower.endsWith(".ts") || lower.endsWith(".m2ts") || lower.endsWith(".mts") ||
+                lower.endsWith(".mpg") || lower.endsWith(".mpeg") || lower.endsWith(".wmv") ||
+                lower.endsWith(".flv") || lower.endsWith(".f4v") || lower.endsWith(".3gp") ||
+                lower.endsWith(".3g2") || lower.endsWith(".ogv") || lower.endsWith(".vob") ||
+                lower.endsWith(".asf") || lower.endsWith(".divx") || lower.endsWith(".rmvb") ||
+                lower.endsWith(".m3u8") || lower.endsWith(".m3u") -> {
                 if (Regex("s\\d{1,2}e\\d{1,2}|staffel|episode|folge", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
                     "series"
-                } else if (lower.endsWith(".mkv") || lower.endsWith(".m4v")) {
+                } else if (lower.endsWith(".mkv") || lower.endsWith(".m4v") || lower.endsWith(".avi") || lower.endsWith(".iso")) {
                     "movie"
                 } else {
                     "video"
@@ -2675,7 +2902,7 @@ object NasProtocolProbeHelper {
         val lower = fileName.lowercase(Locale.US)
         if (lower.startsWith(".") || lower == "thumbs.db" || lower == "desktop.ini") return false
         return Regex(
-            "\\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp|mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b|jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif|pdf)$"
+            "\\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mts|mpg|mpeg|wmv|flv|f4v|3gp|3g2|ogv|vob|asf|divx|rmvb|m3u8|m3u|mp3|flac|wav|ogg|oga|m4a|aac|opus|wma|m4b|aiff|aif|alac|ape|wv|mka|amr|mid|midi|ac3|dts|jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|tiff|tif|svg|pdf|epub|txt|srt|vtt)$"
         ).containsMatchIn(lower)
     }
 
@@ -2872,8 +3099,8 @@ object NasProtocolProbeHelper {
         val domain = req.optString("domainOrWorkgroup", "")
         val shareHint = req.optString("shareOrPath", "FRITZ.NAS")
         val scanMode = if (req.optString("scanMode", "all") == "selected") "selected" else "all"
-        val maxFiles = req.optInt("maxFiles", 600).coerceIn(20, 2000)
-        val maxDepth = req.optInt("maxDepth", 5).coerceIn(1, 8)
+        val maxFiles = req.optInt("maxFiles", 5000).coerceIn(50, 12000)
+        val maxDepth = req.optInt("maxDepth", 10).coerceIn(1, 14)
         val rawFoldersArr = req.optJSONArray("folders")
         val requestedFolders = mutableListOf<String>()
         if (rawFoldersArr != null) {
@@ -2904,7 +3131,7 @@ object NasProtocolProbeHelper {
                 .put("error", "SMB-Ordnerscan außerhalb des Heimnetzes erfordert VPN.").toString()
         }
         val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
-            hostname, resolvedIp, port, username, password, domain, 5000, allowLocalSelfSignedTls, configureTrust
+            hostname, resolvedIp, port, username, password, domain, 6000, allowLocalSelfSignedTls, configureTrust
         )
         if (sess == null) {
             return JSONObject().put("ok", false).put("files", JSONArray())
@@ -2912,12 +3139,15 @@ object NasProtocolProbeHelper {
         }
 
         return sess.use { s ->
-            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false)
+            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false) ||
+                FritzBoxSessionHelper.isLocalLanHost(hostname)
             val rootResolved = resolveSmbShareAndRelPath(s, hostname, resolvedIp, "/", shareHint, isFritz)
                 ?: return@use JSONObject().put("ok", false).put("files", JSONArray())
                     .put("error", "SMB-Freigabe nicht gefunden.").toString()
             val (shareName, rootTidRel) = rootResolved
             val treeId = rootTidRel.first
+
+            val volumeStats = queryBestSmbVolumeSize(s, treeId, shareName, isFritz)
 
             val discoveredFiles = JSONArray()
             val scannedFoldersArr = JSONArray()
@@ -2925,12 +3155,22 @@ object NasProtocolProbeHelper {
             val queue = ArrayDeque<Pair<String, Int>>()
             for (r in rootsToScan) queue.add(r to 0)
 
-            while (queue.isNotEmpty() && discoveredFiles.length() < maxFiles && visitedDirs.size < 250) {
+            var scannedTotalBytes = 0L
+            var scannedFilesCount = 0
+            var truncated = false
+            var moviesCount = 0; var moviesBytes = 0L
+            var seriesCount = 0; var seriesBytes = 0L
+            var musicCount = 0; var musicBytes = 0L
+            var videosCount = 0; var videosBytes = 0L
+            var imagesCount = 0; var imagesBytes = 0L
+            var otherCount = 0; var otherBytes = 0L
+
+            while (queue.isNotEmpty() && visitedDirs.size < 3000) {
                 val (dirPath, depth) = queue.removeFirst()
                 val normDir = dirPath.ifBlank { "/" }
                 if (!visitedDirs.add(normDir.lowercase(Locale.US))) continue
 
-                var relWin = smbRelWinPathForShare(normDir, shareName)
+                val relWin = smbRelWinPathForShare(normDir, shareName)
                 var createRes = smb2Create(
                     sess = s,
                     treeId = treeId,
@@ -2966,40 +3206,78 @@ object NasProtocolProbeHelper {
                 smb2Close(s, treeId, dirFid)
                 scannedFoldersArr.put(normDir)
 
-                for ((name, isDir, size) in entries) {
+                for ((name, isDir, rawSize) in entries) {
                     val childPath = if (normDir == "/") "/$name" else "$normDir/$name"
                     val lowerName = name.lowercase(Locale.US)
                     if (isDir) {
                         if (depth < maxDepth &&
                             !lowerName.startsWith(".") &&
-                            lowerName != "wal" &&
-                            lowerName != "backups" &&
-                            lowerName != "profiles" &&
-                            lowerName != "config"
+                            lowerName != "entencenter-backend" &&
+                            lowerName != "@eadir" &&
+                            lowerName != "#recycle" &&
+                            lowerName != "${'$'}recycle.bin" &&
+                            lowerName != "system volume information"
                         ) {
                             queue.add(childPath to (depth + 1))
                         }
-                    } else if (isScanMediaFilename(name) && discoveredFiles.length() < maxFiles) {
-                        discoveredFiles.put(
-                            JSONObject()
-                                .put("name", name)
-                                .put("path", childPath)
-                                .put("dirPath", normDir)
-                                .put("sizeBytes", size)
-                                .put("inferredKind", inferMediaKindForFilename(name))
-                        )
+                    } else {
+                        val size = rawSize.coerceAtLeast(0L)
+                        scannedFilesCount++
+                        scannedTotalBytes += size
+                        val kind = inferMediaKindForFilename(name)
+                        when (kind) {
+                            "movie" -> { moviesCount++; moviesBytes += size }
+                            "series" -> { seriesCount++; seriesBytes += size }
+                            "music" -> { musicCount++; musicBytes += size }
+                            "video" -> { videosCount++; videosBytes += size }
+                            "image" -> { imagesCount++; imagesBytes += size }
+                            else -> { otherCount++; otherBytes += size }
+                        }
+                        if (isScanMediaFilename(name)) {
+                            if (discoveredFiles.length() < maxFiles) {
+                                discoveredFiles.put(
+                                    JSONObject()
+                                        .put("name", name)
+                                        .put("path", childPath)
+                                        .put("dirPath", normDir)
+                                        .put("sizeBytes", size)
+                                        .put("inferredKind", kind)
+                                )
+                            } else {
+                                truncated = true
+                            }
+                        }
                     }
                 }
             }
 
-            JSONObject()
+            val breakdownObj = JSONObject()
+                .put("moviesCount", moviesCount).put("moviesBytes", moviesBytes)
+                .put("seriesCount", seriesCount).put("seriesBytes", seriesBytes)
+                .put("musicCount", musicCount).put("musicBytes", musicBytes)
+                .put("videosCount", videosCount).put("videosBytes", videosBytes)
+                .put("imagesCount", imagesCount).put("imagesBytes", imagesBytes)
+                .put("otherCount", otherCount).put("otherBytes", otherBytes)
+
+            val res = JSONObject()
                 .put("ok", true)
                 .put("host", hostname)
                 .put("shareName", shareName)
                 .put("scanMode", scanMode)
                 .put("scannedFolders", scannedFoldersArr)
                 .put("files", discoveredFiles)
-                .toString()
+                .put("scannedFilesCount", scannedFilesCount)
+                .put("scannedTotalBytes", scannedTotalBytes)
+                .put("truncated", truncated || queue.isNotEmpty())
+                .put("mediaBreakdown", breakdownObj)
+
+            if (volumeStats != null && volumeStats.ok && volumeStats.totalBytes > 0L) {
+                res.put("volumeTotalBytes", volumeStats.totalBytes)
+                res.put("volumeFreeBytes", volumeStats.freeBytes)
+                res.put("volumeUsedBytes", volumeStats.usedBytes)
+                res.put("volumeSource", "smb2_query_info")
+            }
+            res.toString()
         }
     }
 

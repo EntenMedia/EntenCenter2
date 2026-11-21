@@ -110,6 +110,8 @@ interface MediaLibraryViewProps {
     watched: boolean,
     episode?: { season: number; episode: number }
   ) => void;
+  onEnrichMetadata?: () => void;
+  enrichingMetadata?: boolean;
 }
 
 type MediaRowKey = Exclude<HomeRowKey, 'ask_duck' | 'recommendations' | 'duck_radar'>;
@@ -166,6 +168,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onToggleWatchlist,
   onAddToQueue,
   onMarkWatchedState,
+  onEnrichMetadata,
+  enrichingMetadata = false,
 }) => {
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
   const [duckRadarIndex, setDuckRadarIndex] = useState(0);
@@ -2526,8 +2530,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         </div>
       )}
 
-      {/* Steuerleiste: Rubrikenauswahl sowie Suche, Genre-Filter & Sortierung (über Profil → Reihenfolge ein-/ausblendbar, Standard: Aus) */}
-      {(showHomeCategoryTabs || showHomeFilterSearch) && (
+      {/* Steuerleiste: Rubrikenauswahl sowie Suche, Genre-Filter & Sortierung + Cover/Info-Abruf */}
+      {(showHomeCategoryTabs || showHomeFilterSearch || (onEnrichMetadata && items.length > 0)) && (
         <div
           className={`flex flex-col md:flex-row md:items-center gap-4 pb-2 border-b border-slate-800/80 ${
             showHomeCategoryTabs ? 'justify-between' : 'md:justify-end'
@@ -2563,54 +2567,70 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             </div>
           )}
 
-          {showHomeFilterSearch && (
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="flex items-center gap-2 text-xs text-slate-400">
-                <Filter className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>Genre:</span>
-                <select
-                  aria-label="Nach Genre filtern"
-                  value={selectedGenre}
-                  onChange={(e) => setSelectedGenre(e.target.value)}
-                  className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
-                >
-                  <option value="all">Alle Genres</option>
-                  {availableGenres.map((genre) => (
-                    <option key={genre} value={genre}>
-                      {genre}
-                    </option>
-                  ))}
-                </select>
-              </label>
+          <div className="flex flex-wrap items-center gap-3">
+            {showHomeFilterSearch && (
+              <>
+                <label className="flex items-center gap-2 text-xs text-slate-400">
+                  <Filter className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Genre:</span>
+                  <select
+                    aria-label="Nach Genre filtern"
+                    value={selectedGenre}
+                    onChange={(e) => setSelectedGenre(e.target.value)}
+                    className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
+                  >
+                    <option value="all">Alle Genres</option>
+                    {availableGenres.map((genre) => (
+                      <option key={genre} value={genre}>
+                        {genre}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-              <label className="flex items-center gap-2 text-xs text-slate-400">
-                <ArrowUpDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>Sortierung:</span>
-                <select
-                  value={sortOption}
-                  onChange={(e) => setSortOption(e.target.value as SortOption)}
-                  className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
-                >
-                  {(Object.keys(SORT_LABELS) as SortOption[]).map((key) => (
-                    <option key={key} value={key}>
-                      {SORT_LABELS[key]}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                <label className="flex items-center gap-2 text-xs text-slate-400">
+                  <ArrowUpDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Sortierung:</span>
+                  <select
+                    value={sortOption}
+                    onChange={(e) => setSortOption(e.target.value as SortOption)}
+                    className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
+                  >
+                    {(Object.keys(SORT_LABELS) as SortOption[]).map((key) => (
+                      <option key={key} value={key}>
+                        {SORT_LABELS[key]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
-              <div className="relative w-full sm:w-64">
-                <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Titel oder Genre suchen..."
-                  className="w-full pl-9 pr-4 py-2 bg-[#121722] border border-slate-800/80 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
+                <div className="relative w-full sm:w-64">
+                  <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Titel oder Genre suchen..."
+                    className="w-full pl-9 pr-4 py-2 bg-[#121722] border border-slate-800/80 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
+                  />
+                </div>
+              </>
+            )}
+
+            {onEnrichMetadata && items.length > 0 && (
+              <button
+                type="button"
+                onClick={onEnrichMetadata}
+                disabled={enrichingMetadata}
+                className="px-3 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800/80 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-amber-400 ${enrichingMetadata ? 'animate-spin' : ''}`}
                 />
-              </div>
-            </div>
-          )}
+                <span>{enrichingMetadata ? 'Lade Infos & Cover…' : 'Infos & Cover laden'}</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
