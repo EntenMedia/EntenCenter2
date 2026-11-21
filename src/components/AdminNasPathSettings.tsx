@@ -21,6 +21,10 @@ import {
   readLocalOnboardingBuffer,
 } from '../lib/localBufferStore';
 import {
+  cleanHostOnly,
+  readAllLocalProvisionedBackends,
+  readFileFromNasBridge,
+  readLocalProvisionedBackendForHost,
   sanitizeNasPortForProtocol,
   saveLocalBridgePathSettings,
   writeFileToNasBridge,
@@ -36,17 +40,17 @@ interface AdminNasPathSettingsProps {
 }
 
 const DEFAULT_PATH_SETTINGS: AdminNasPathSettingsType = {
-  vaultBasePath: '/mnt/nas/.entencenter',
+  vaultBasePath: '/EntenCenter-Backend',
   vaultFileName: 'entencenter-vault.json',
-  uploadsSubdir: 'uploads',
+  uploadsSubdir: 'media',
   hostStorageOverrideDir: '',
   mediaFolders: {
-    movie: '/mnt/nas/Filme',
-    series: '/mnt/nas/Serien',
-    image: '/mnt/nas/Bilder',
-    music: '/mnt/nas/Musik',
-    video: '/mnt/nas/Videos',
-    other: '/mnt/nas/Dokumente',
+    movie: '/FRITZ/Filme',
+    series: '/FRITZ/Serien',
+    image: '/FRITZ/Bilder',
+    music: '/FRITZ/Musik',
+    video: '/FRITZ/Videos',
+    other: '/FRITZ/Dokumente',
   },
   updatedAt: null,
   updatedBy: null,
@@ -89,20 +93,74 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const resolveBridgeForPaths = useCallback(() => {
+    const buf = readLocalOnboardingBuffer();
+    const conn = buf?.nasConnection;
+    const provisioned =
+      readLocalProvisionedBackendForHost(conn?.host || buf?.serverUrl || '') ??
+      readAllLocalProvisionedBackends()[0] ??
+      null;
+    const host =
+      cleanHostOnly(conn?.host) ||
+      cleanHostOnly(buf?.serverUrl) ||
+      cleanHostOnly(provisioned?.host) ||
+      '';
+    const pass = conn?.fritzPassword || conn?.secret || '';
+    const protocol = conn?.protocol ?? provisioned?.protocol ?? 'fritz_upnp';
+    const useTls = protocol === 'smb' ? false : Boolean(conn?.useTls);
+    const port = String(
+      sanitizeNasPortForProtocol(
+        protocol,
+        conn?.port || (protocol === 'smb' ? '445' : useTls ? '443' : '80'),
+        useTls
+      )
+    );
+    const backendRoot = (
+      buf?.syncedBackendPath ||
+      conn?.backendPath ||
+      provisioned?.backendPath ||
+      '/EntenCenter-Backend'
+    ).replace(/\/+$/, '');
+    return { conn, host, pass, protocol, useTls, port, backendRoot };
+  }, []);
+
   const loadPathSettings = useCallback(async () => {
     setLoading(true);
     setError(null);
     if (isLocalFallbackToken(token)) {
       try {
+        const { conn, host, pass, protocol, useTls, port, backendRoot } = resolveBridgeForPaths();
+        const bridgeDefaults: AdminNasPathSettingsType = {
+          ...DEFAULT_PATH_SETTINGS,
+          vaultBasePath: backendRoot,
+        };
+        let remoteParsed: AdminNasPathSettingsType | null = null;
+        if (host && pass) {
+          const remoteRes = await readFileFromNasBridge({
+            protocol,
+            host,
+            port,
+            shareOrPath: protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+            username: conn?.username || '',
+            password: pass,
+            fritzPassword: pass,
+            useTls,
+            targetPath: `${backendRoot}/config/path-settings.json`,
+          }).catch(() => null);
+          if (remoteRes?.ok && remoteRes.content) {
+            remoteParsed = JSON.parse(remoteRes.content) as AdminNasPathSettingsType;
+          }
+        }
         const raw = window.localStorage.getItem(LOCAL_PATH_SETTINGS_KEY);
-        const parsed = raw ? (JSON.parse(raw) as AdminNasPathSettingsType) : null;
-        const effective = parsed ? { ...DEFAULT_PATH_SETTINGS, ...parsed } : DEFAULT_PATH_SETTINGS;
+        const localParsed = raw ? (JSON.parse(raw) as AdminNasPathSettingsType) : null;
+        const picked = remoteParsed ?? localParsed;
+        const effective = picked ? { ...bridgeDefaults, ...picked } : bridgeDefaults;
         setSaved(effective);
         setDraft(effective);
         setMeta({
           effectiveServerDataDir: effective.vaultBasePath,
-          effectiveUploadsDir: `${effective.vaultBasePath}/${effective.uploadsSubdir}`,
-          resolvedVaultFilePath: `${effective.vaultBasePath}/${effective.vaultFileName}`,
+          effectiveUploadsDir: `${effective.vaultBasePath.replace(/\/+$/, '')}/${effective.uploadsSubdir}`,
+          resolvedVaultFilePath: `${effective.vaultBasePath.replace(/\/+$/, '')}/${effective.vaultFileName}`,
           writable: true,
         });
       } catch {
@@ -135,7 +193,7 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, [resolveBridgeForPaths, token]);
 
   useEffect(() => {
     void loadPathSettings();
@@ -151,7 +209,7 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
         const nextLocal: AdminNasPathSettingsType = {
           ...payload,
           updatedAt: new Date().toISOString(),
-          updatedBy: 'local-buffer',
+          updatedBy: 'storage-bridge',
         };
         window.localStorage.setItem(LOCAL_PATH_SETTINGS_KEY, JSON.stringify(nextLocal));
         saveLocalBridgePathSettings(nextLocal);
@@ -166,27 +224,24 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
         });
         onPathsSaved?.(nextLocal);
 
-        const buf = readLocalOnboardingBuffer();
-        const conn = buf?.nasConnection;
-        const pass = conn?.fritzPassword || conn?.secret || '';
-        const backendRoot = (conn?.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
-        if (conn?.host && pass) {
+        const { conn, host, pass, protocol, useTls, port, backendRoot } = resolveBridgeForPaths();
+        if (host && pass) {
           const wr = await writeFileToNasBridge({
-            protocol: conn.protocol,
-            host: conn.host,
-            port: String(sanitizeNasPortForProtocol(conn.protocol, conn.port, conn.useTls)),
-            shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
-            username: conn.username,
+            protocol,
+            host,
+            port,
+            shareOrPath: protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+            username: conn?.username || '',
             password: pass,
             fritzPassword: pass,
-            useTls: conn.protocol === 'smb' ? false : conn.useTls,
+            useTls,
             targetPath: `${backendRoot}/config/path-settings.json`,
             content: JSON.stringify(nextLocal, null, 2),
             contentType: 'application/json; charset=utf-8',
           });
           if (wr.ok) {
             setNotice(
-              `Pfad-Einstellungen direkt auf ${conn.host} (${wr.filePath}) und in der Storage-Bridge gespeichert.`
+              `Pfad-Einstellungen direkt auf ${host} (${wr.filePath}) und in der Storage-Bridge gespeichert.`
             );
           } else {
             setNotice(`Pfad-Einstellungen lokal gespeichert (${resolvedFile}).`);
@@ -194,11 +249,11 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
           }
         } else {
           setNotice(
-            `Pfad-Einstellungen im On-Device-Puffer gespeichert (${resolvedFile}).`
+            `Pfad-Einstellungen in Storage-Bridge gespeichert (${resolvedFile}).`
           );
         }
       } catch {
-        setError('Pfad-Einstellungen konnten lokal nicht gespeichert werden.');
+        setError('Pfad-Einstellungen konnten nicht gespeichert werden.');
       } finally {
         setSaving(false);
       }

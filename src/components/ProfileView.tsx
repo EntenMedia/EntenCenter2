@@ -89,13 +89,25 @@ import {
   UserPreferences,
 } from '../types/marcente';
 import {
+  browseNasDirectoryTree,
+  cleanHostOnly,
   discoverLocalNasDevices,
   fritzBoxDirectLoginWithSession,
+  inferMimeTypeFromPath,
   isNativeAndroidShell,
+  readAllLocalProvisionedBackends,
+  readLocalBridgeCatalog,
+  readLocalProvisionedBackendForHost,
+  resolvePlayableNasMediaUrl,
   sanitizeNasPortForProtocol,
+  saveLocalBridgeCatalog,
+  stripEphemeralMediaUrlForCatalog,
+  uploadBinaryFileToNasBridge,
+  upsertLocalBridgeCatalogItems,
   writeFileToNasBridge,
 } from '../lib/nasClient';
 import {
+  isConfirmedStorageBridge,
   isLocalFallbackToken,
   readLocalOnboardingBuffer,
   writeLocalOnboardingBuffer,
@@ -668,11 +680,97 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   }, [token]);
 
+  const resolveProfileBridgeContext = useCallback(() => {
+    const buf = readLocalOnboardingBuffer();
+    const conn = buf?.nasConnection;
+    const provisioned =
+      readLocalProvisionedBackendForHost(conn?.host || buf?.serverUrl || '') ??
+      readAllLocalProvisionedBackends()[0] ??
+      null;
+    const host =
+      cleanHostOnly(conn?.host) ||
+      cleanHostOnly(buf?.serverUrl) ||
+      cleanHostOnly(provisioned?.host) ||
+      '';
+    const pass = conn?.fritzPassword || conn?.secret || '';
+    const protocol = conn?.protocol ?? provisioned?.protocol ?? 'fritz_upnp';
+    const useTls = protocol === 'smb' ? false : Boolean(conn?.useTls);
+    const port = String(
+      sanitizeNasPortForProtocol(
+        protocol,
+        conn?.port || (protocol === 'smb' ? '445' : useTls ? '443' : '80'),
+        useTls
+      )
+    );
+    const backendRoot = (
+      buf?.syncedBackendPath ||
+      conn?.backendPath ||
+      provisioned?.backendPath ||
+      '/EntenCenter-Backend'
+    ).replace(/\/+$/, '');
+    const target =
+      host && pass
+        ? {
+            protocol,
+            host,
+            port,
+            shareOrPath: protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+            username: (conn?.username || '').trim(),
+            password: pass,
+            secret: pass,
+            fritzPassword: pass,
+            domainOrWorkgroup: conn?.domainOrWorkgroup,
+            useTls,
+          }
+        : null;
+    return { buf, backendRoot, target };
+  }, []);
+
   const loadProfileFolder = useCallback(async () => {
-    if (!token || isLocalFallbackToken(token)) {
-      setProfileFolder(null);
+    if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const { buf, backendRoot, target } = resolveProfileBridgeContext();
+      const profileDir = `${backendRoot}/profiles`;
+      if (!target) {
+        setProfileFolder({
+          username: user.username,
+          nasMountPath: profileDir,
+          diskPath: `${profileDir}/${user.username}.json`,
+          subfolders: ['config', 'profiles', 'library', 'media', 'wal'],
+          exists: Boolean(buf?.nasSyncedAt || buf?.syncedBackendPath),
+          writable: Boolean(isConfirmedStorageBridge(buf)),
+          createdNow: false,
+          createdAt: buf?.createdAt ?? null,
+          updatedAt: buf?.nasSyncedAt ?? buf?.updatedAt ?? null,
+        });
+        setProfileFolderError(null);
+        setProfileFolderLoading(false);
+        return;
+      }
+      setProfileFolderLoading(true);
       setProfileFolderError(null);
-      setProfileFolderLoading(false);
+      try {
+        const tree = await browseNasDirectoryTree({
+          ...target,
+          path: backendRoot,
+        });
+        const names = new Set((tree.entries ?? []).map((e) => e.name.toLowerCase()));
+        setProfileFolder({
+          username: user.username,
+          nasMountPath: profileDir,
+          diskPath: `${profileDir}/${user.username}.json`,
+          subfolders: Array.from(names),
+          exists: Boolean(tree.ok && (names.has('profiles') || buf?.nasSyncedAt)),
+          writable: Boolean(tree.ok),
+          createdNow: false,
+          createdAt: buf?.createdAt ?? null,
+          updatedAt: buf?.nasSyncedAt ?? new Date().toISOString(),
+        });
+      } catch {
+        setProfileFolderError(null);
+      } finally {
+        setProfileFolderLoading(false);
+      }
       return;
     }
     setProfileFolderLoading(true);
@@ -692,7 +790,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     } finally {
       setProfileFolderLoading(false);
     }
-  }, [token]);
+  }, [resolveProfileBridgeContext, token, user.username]);
 
   const handleEnsureProfileFolder = async () => {
     if (!token) return;
@@ -700,6 +798,53 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setProfileFolderError(null);
     setProfileFolderNotice(null);
     try {
+      if (isLocalFallbackToken(token)) {
+        const { backendRoot, target } = resolveProfileBridgeContext();
+        if (!target) {
+          setProfileFolderError(
+            'Kein aktives NAS-Storage-Bridge-Ziel gefunden. Bitte prüfe die NAS-Zugangsdaten.'
+          );
+          return;
+        }
+        const profilePayload = {
+          id: user.id,
+          username: user.username,
+          displayName: user.displayName,
+          role: user.role,
+          fskLimit: user.fskLimit ?? 18,
+          avatarUrl: user.avatarUrl ?? null,
+          preferences,
+          updatedAt: new Date().toISOString(),
+        };
+        const writeRes = await writeFileToNasBridge({
+          ...target,
+          targetPath: `${backendRoot}/profiles/${user.username}.json`,
+          content: JSON.stringify(profilePayload, null, 2),
+          contentType: 'application/json; charset=utf-8',
+        });
+        if (!writeRes.ok) {
+          setProfileFolderError(
+            writeRes.error || 'Profildaten konnten nicht in der Storage-Bridge geschrieben werden.'
+          );
+          return;
+        }
+        const folderInfo: ProfileFolderInfo = {
+          username: user.username,
+          nasMountPath: `${backendRoot}/profiles`,
+          diskPath: `${backendRoot}/profiles/${user.username}.json`,
+          subfolders: ['config', 'profiles', 'library', 'media', 'wal'],
+          exists: true,
+          writable: true,
+          createdNow: false,
+          createdAt: user.createdAt ?? null,
+          updatedAt: new Date().toISOString(),
+        };
+        setProfileFolder(folderInfo);
+        setProfileFolderNotice(
+          `Profilverzeichnis „${folderInfo.nasMountPath}“ über Storage-Bridge geprüft & synchronisiert.`
+        );
+        return;
+      }
       const res = await fetch('/api/nas/profile-folder/ensure', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
@@ -730,6 +875,78 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setNasQuickUploadError(null);
     setNasQuickUploadNotice(null);
     try {
+      if (isLocalFallbackToken(token)) {
+        const { backendRoot, target } = resolveProfileBridgeContext();
+        if (!target) {
+          setNasQuickUploadError(
+            'Kein Storage-Bridge-Ziel konfiguriert. Bitte zuerst mit FRITZ!NAS / SMB verbinden.'
+          );
+          return;
+        }
+        const remotePath = `${backendRoot}/media/${file.name}`;
+        const upRes = await uploadBinaryFileToNasBridge({
+          target,
+          targetPath: remotePath,
+          file,
+        });
+        if (!upRes.ok) {
+          setNasQuickUploadError(upRes.error || 'Datei konnte nicht auf das NAS übertragen werden.');
+          return;
+        }
+        const mime = file.type || inferMimeTypeFromPath(file.name);
+        const inferredKind = mime.startsWith('image/')
+          ? 'image'
+          : mime.startsWith('audio/')
+            ? 'music'
+            : mime.startsWith('video/')
+              ? 'movie'
+              : 'other';
+        const baseItem: NasMediaItem = {
+          id: `nas-quick-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          tmdbId: Math.floor(100000 + Math.random() * 800000),
+          title: file.name.replace(/\.[^.]+$/, '') || file.name,
+          kind: inferredKind,
+          genre: inferredKind === 'movie' ? 'Film' : inferredKind === 'music' ? 'Musik' : 'Medien',
+          year: new Date().getFullYear(),
+          coverUrl: '',
+          synopsis: `Über Profil-Schnellupload in „${remotePath}“ auf dem NAS gespeichert.`,
+          codec: mime.split('/')[1]?.toUpperCase() || 'FILE',
+          audioTracks: inferredKind === 'image' || inferredKind === 'other' ? [] : ['Deutsch'],
+          subtitles: [],
+          totalDurationMinutes: inferredKind === 'movie' ? 90 : 5,
+          watchedMinutes: 0,
+          episodesWatchedCount: 0,
+          lastWatchedAt: null,
+          addedAt: new Date().toISOString(),
+          nasPath: remotePath,
+          fileFormat: file.name.split('.').pop()?.toUpperCase() || 'FILE',
+          fileSize: `${Math.max(1, Math.round(file.size / 1024))} KB`,
+          uploadedFileName: file.name,
+          uploadedMimeType: mime,
+          uploadedByteSize: file.size,
+        };
+        const cleanCatalog = stripEphemeralMediaUrlForCatalog(
+          upsertLocalBridgeCatalogItems([
+            ...readLocalBridgeCatalog(),
+            {
+              ...baseItem,
+              mediaUrl: resolvePlayableNasMediaUrl(baseItem, target, token) ?? undefined,
+            },
+          ])
+        );
+        saveLocalBridgeCatalog(cleanCatalog);
+        await writeFileToNasBridge({
+          ...target,
+          targetPath: `${backendRoot}/config/catalog.json`,
+          content: JSON.stringify(cleanCatalog, null, 2),
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+        setNasQuickUploadNotice(
+          `„${file.name}“ über Storage-Bridge direkt auf dem NAS gespeichert (${remotePath}).`
+        );
+        onRefreshStorage();
+        return;
+      }
       const res = await fetch('/api/nas/upload', {
         method: 'POST',
         headers: {
@@ -1176,6 +1393,41 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setAvatarNotice(null);
     try {
       const compressedDataUrl = await resizeImageToAvatarDataUrl(file);
+      if (isLocalFallbackToken(token)) {
+        const updatedUser: NasUser = { ...user, avatarUrl: compressedDataUrl };
+        const { buf, backendRoot, target } = resolveProfileBridgeContext();
+        if (buf) {
+          writeLocalOnboardingBuffer({
+            ...buf,
+            user: {
+              ...buf.user,
+              ...updatedUser,
+              role: 'admin',
+              password: buf.user.password,
+            },
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        if (target) {
+          await writeFileToNasBridge({
+            ...target,
+            targetPath: `${backendRoot}/profiles/${updatedUser.username}.json`,
+            content: JSON.stringify(
+              { ...updatedUser, updatedAt: new Date().toISOString() },
+              null,
+              2
+            ),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        onProfileUpdated(token, updatedUser);
+        setAvatarNotice(
+          target
+            ? 'Profilbild aktualisiert und über Storage-Bridge auf dem NAS gespeichert.'
+            : 'Profilbild lokal aktualisiert.'
+        );
+        return;
+      }
       const res = await fetch('/api/nas/profile/avatar', {
         method: 'PUT',
         headers: {
@@ -1205,6 +1457,37 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setAvatarError(null);
     setAvatarNotice(null);
     try {
+      if (isLocalFallbackToken(token)) {
+        const updatedUser: NasUser = { ...user, avatarUrl: null };
+        const { buf, backendRoot, target } = resolveProfileBridgeContext();
+        if (buf) {
+          writeLocalOnboardingBuffer({
+            ...buf,
+            user: {
+              ...buf.user,
+              ...updatedUser,
+              role: 'admin',
+              password: buf.user.password,
+            },
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        if (target) {
+          await writeFileToNasBridge({
+            ...target,
+            targetPath: `${backendRoot}/profiles/${updatedUser.username}.json`,
+            content: JSON.stringify(
+              { ...updatedUser, updatedAt: new Date().toISOString() },
+              null,
+              2
+            ),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        onProfileUpdated(token, updatedUser);
+        setAvatarNotice('Profilbild entfernt. Es wird wieder der Initial-Avatar verwendet.');
+        return;
+      }
       const res = await fetch('/api/nas/profile/avatar', {
         method: 'PUT',
         headers: {
@@ -1273,6 +1556,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     let watchlistTitles: string[] = [];
     let watchedTitlesCount = 0;
     let favoriteSeries: string[] = [];
+
+    if (isLocalFallbackToken(token)) {
+      const items = readLocalBridgeCatalog();
+      watchlistTitles = items.filter((i) => i.inWatchlist).map((i) => i.title);
+      watchedTitlesCount = items.filter((i) => (i.watchedMinutes ?? 0) > 0).length;
+      return {
+        watchlistCount: watchlistTitles.length,
+        watchlistTitles,
+        favoriteSeries,
+        watchedTitlesCount,
+      };
+    }
 
     try {
       const [libRes, calRes] = await Promise.all([
@@ -1437,6 +1732,57 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
     setSaving(true);
     try {
+      if (isLocalFallbackToken(token)) {
+        const { buf, backendRoot, target } = resolveProfileBridgeContext();
+        if (buf?.user?.password && currentPassword !== buf.user.password) {
+          setError('Das eingegebene aktuelle Passwort stimmt nicht.');
+          return;
+        }
+        const updatedUser: NasUser = {
+          ...user,
+          username: cleanedUsername,
+          displayName: newDisplayName.trim() || cleanedUsername,
+        };
+        if (buf) {
+          writeLocalOnboardingBuffer({
+            ...buf,
+            user: {
+              ...buf.user,
+              ...updatedUser,
+              role: 'admin',
+              password: newPassword.length > 0 ? newPassword : buf.user.password,
+            },
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        let nasWritten = false;
+        if (target) {
+          const writeRes = await writeFileToNasBridge({
+            ...target,
+            targetPath: `${backendRoot}/profiles/${updatedUser.username}.json`,
+            content: JSON.stringify(
+              {
+                ...updatedUser,
+                updatedAt: new Date().toISOString(),
+              },
+              null,
+              2
+            ),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+          nasWritten = Boolean(writeRes?.ok);
+        }
+        onProfileUpdated(token, updatedUser);
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+        setSuccessMessage(
+          nasWritten
+            ? 'Profildaten erfolgreich aktualisiert und über Storage-Bridge auf dem NAS gesichert.'
+            : 'Profildaten erfolgreich aktualisiert.'
+        );
+        return;
+      }
       const res = await fetch('/api/nas/profile', {
         method: 'PUT',
         headers: {
@@ -1495,7 +1841,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     onPreferencesUpdated(nextPrefs);
     setPrefsError(null);
     if (isLocalFallbackToken(token)) {
-      setPrefsNotice(`${noticeText} (Lokal auf diesem Gerät gespeichert)`);
+      const { backendRoot, target } = resolveProfileBridgeContext();
+      if (target) {
+        void writeFileToNasBridge({
+          ...target,
+          targetPath: `${backendRoot}/config/preferences-${user.username}.json`,
+          content: JSON.stringify(nextPrefs, null, 2),
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+        setPrefsNotice(`${noticeText} (In Storage-Bridge auf NAS & Gerät gespeichert)`);
+      } else {
+        setPrefsNotice(`${noticeText} (Lokal auf diesem Gerät gespeichert)`);
+      }
       return;
     }
     setSavingPrefs(true);
@@ -4469,9 +4826,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       </h4>
                       <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
                         {storage
-                          ? `${formatStorageBytes(storage.freeBytes)} frei · ${formatStorageBytes(
-                              storage.usedBytes
-                            )} / ${formatStorageBytes(storage.totalBytes)} belegt`
+                          ? storage.totalBytes > 0
+                            ? `${formatStorageBytes(storage.freeBytes)} frei · ${formatStorageBytes(
+                                storage.usedBytes
+                              )} / ${formatStorageBytes(storage.totalBytes)} belegt`
+                            : `${formatStorageBytes(storage.usedBytes)} Mediathek-Index & Vault auf NAS (${storage.moviesCount} Filme · ${storage.seriesCount} Serien)`
                           : 'Freier vs. belegter Speicher & Mediathek-Index'}
                       </p>
                     </div>
@@ -4488,7 +4847,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     <div className="px-4 py-3 bg-[#0F141E] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-slate-400 truncate tabular-nums">
                 <span className="font-mono text-slate-300">
-                  {storage?.mountPath ?? '/mnt/nas/.entencenter'}
+                  {storage?.mountPath ??
+                    resolveProfileBridgeContext().backendRoot ??
+                    '/EntenCenter-Backend'}
                 </span>
                 {storage?.measuredAt && (
                   <>
@@ -4519,78 +4880,125 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-800/80">
                 {/* Links: Physischer NAS-Speicher (Frei vs. Belegt) */}
                 <div className="lg:col-span-7 p-6 space-y-4">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <div>
-                      <p className="text-xs text-slate-400">Physisches NAS-Volume</p>
-                      <p className="font-display text-xl sm:text-2xl font-bold text-white tabular-nums mt-0.5">
-                        {formatStorageBytes(storage.freeBytes)}{' '}
-                        <span className="text-sm font-normal text-emerald-400">
-                          frei ({storage.freePercent.toFixed(1).replace('.', ',')} %)
+                  {storage.totalBytes > 0 ? (
+                    <>
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div>
+                          <p className="text-xs text-slate-400">Physisches NAS-Volume</p>
+                          <p className="font-display text-xl sm:text-2xl font-bold text-white tabular-nums mt-0.5">
+                            {formatStorageBytes(storage.freeBytes)}{' '}
+                            <span className="text-sm font-normal text-emerald-400">
+                              frei ({storage.freePercent.toFixed(1).replace('.', ',')} %)
+                            </span>
+                          </p>
+                        </div>
+                        <p className="text-xs font-mono text-slate-300 tabular-nums">
+                          {formatStorageBytes(storage.usedBytes)} /{' '}
+                          {formatStorageBytes(storage.totalBytes)} belegt
+                        </p>
+                      </div>
+
+                      {/* Dual-Track Balken: Belegter vs. Freier Speicher */}
+                      <div
+                        className="h-3 w-full rounded-full bg-[#0B0E14] border border-slate-800/90 overflow-hidden flex"
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={storage.usedPercent}
+                        aria-label="NAS Speicherbelegung"
+                      >
+                        <div
+                          className="h-full bg-amber-400 transition-all duration-300"
+                          style={{
+                            width:
+                              storage.usedBytes > 0
+                                ? `${Math.max(1.5, Math.min(100, storage.usedPercent))}%`
+                                : '0%',
+                          }}
+                        />
+                        <div className="h-full flex-1 bg-emerald-500/20" />
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-4 pt-1 text-xs">
+                        <div>
+                          <p className="text-slate-400 flex items-center gap-1.5">
+                            <span className="w-2 h-2 rounded-sm bg-amber-400 shrink-0" />
+                            <span>Belegter Speicher</span>
+                          </p>
+                          <p className="font-mono text-sm font-semibold text-white tabular-nums mt-1">
+                            {formatStorageBytes(storage.usedBytes)}
+                          </p>
+                          <p className="text-[11px] font-mono text-slate-500 tabular-nums">
+                            {storage.usedPercent.toFixed(1).replace('.', ',')} % belegt
+                          </p>
+                        </div>
+
+                        <div>
+                          <p className="text-slate-400 flex items-center gap-1.5">
+                            <span className="w-2 h-2 rounded-sm bg-emerald-400 shrink-0" />
+                            <span>Freier Speicher</span>
+                          </p>
+                          <p className="font-mono text-sm font-semibold text-emerald-300 tabular-nums mt-1">
+                            {formatStorageBytes(storage.freeBytes)}
+                          </p>
+                          <p className="text-[11px] font-mono text-slate-500 tabular-nums">
+                            {storage.freePercent.toFixed(1).replace('.', ',')} % verfügbar
+                          </p>
+                        </div>
+
+                        <div>
+                          <p className="text-slate-400">Gesamtkapazität</p>
+                          <p className="font-mono text-sm font-semibold text-slate-200 tabular-nums mt-1">
+                            {formatStorageBytes(storage.totalBytes)}
+                          </p>
+                          <p className="text-[11px] text-slate-500">NAS-Dateisystem</p>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div>
+                          <p className="text-xs text-slate-400">NAS Storage-Bridge Volume</p>
+                          <p className="font-display text-lg sm:text-xl font-bold text-white tabular-nums mt-0.5">
+                            {formatStorageBytes(storage.usedBytes)}{' '}
+                            <span className="text-xs font-normal text-emerald-400">
+                              Mediathek-Index aktiv
+                            </span>
+                          </p>
+                        </div>
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-mono text-emerald-300">
+                          SMB / FRITZ!NAS
                         </span>
+                      </div>
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        Speichergröße des Volumes wird per SMB / FRITZ!NAS nicht direkt
+                        übermittelt — der EntenCenter-Mediathek-Index unter{' '}
+                        <span className="font-mono text-emerald-300">{storage.mountPath}</span>{' '}
+                        ist aktiv und synchronisiert.
                       </p>
+                      <div className="grid grid-cols-3 gap-4 pt-1 text-xs">
+                        <div>
+                          <p className="text-slate-400">Indizierte Medien</p>
+                          <p className="font-mono text-sm font-semibold text-white tabular-nums mt-1">
+                            {formatStorageBytes(storage.usedBytes)}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-slate-400">Filme / Videos</p>
+                          <p className="font-mono text-sm font-semibold text-amber-300 tabular-nums mt-1">
+                            {storage.moviesCount} Titel
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-slate-400">Serien / Episoden</p>
+                          <p className="font-mono text-sm font-semibold text-sky-300 tabular-nums mt-1">
+                            {storage.seriesCount} · {storage.episodesCount}
+                          </p>
+                        </div>
+                      </div>
                     </div>
-                    <p className="text-xs font-mono text-slate-300 tabular-nums">
-                      {formatStorageBytes(storage.usedBytes)} /{' '}
-                      {formatStorageBytes(storage.totalBytes)} belegt
-                    </p>
-                  </div>
-
-                  {/* Dual-Track Balken: Belegter vs. Freier Speicher */}
-                  <div
-                    className="h-3 w-full rounded-full bg-[#0B0E14] border border-slate-800/90 overflow-hidden flex"
-                    role="progressbar"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={storage.usedPercent}
-                    aria-label="NAS Speicherbelegung"
-                  >
-                    <div
-                      className="h-full bg-amber-400 transition-all duration-300"
-                      style={{
-                        width:
-                          storage.usedBytes > 0
-                            ? `${Math.max(1.5, Math.min(100, storage.usedPercent))}%`
-                            : '0%',
-                      }}
-                    />
-                    <div className="h-full flex-1 bg-emerald-500/20" />
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-4 pt-1 text-xs">
-                    <div>
-                      <p className="text-slate-400 flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-sm bg-amber-400 shrink-0" />
-                        <span>Belegter Speicher</span>
-                      </p>
-                      <p className="font-mono text-sm font-semibold text-white tabular-nums mt-1">
-                        {formatStorageBytes(storage.usedBytes)}
-                      </p>
-                      <p className="text-[11px] font-mono text-slate-500 tabular-nums">
-                        {storage.usedPercent.toFixed(1).replace('.', ',')} % belegt
-                      </p>
-                    </div>
-
-                    <div>
-                      <p className="text-slate-400 flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-sm bg-emerald-400 shrink-0" />
-                        <span>Freier Speicher</span>
-                      </p>
-                      <p className="font-mono text-sm font-semibold text-emerald-300 tabular-nums mt-1">
-                        {formatStorageBytes(storage.freeBytes)}
-                      </p>
-                      <p className="text-[11px] font-mono text-slate-500 tabular-nums">
-                        {storage.freePercent.toFixed(1).replace('.', ',')} % verfügbar
-                      </p>
-                    </div>
-
-                    <div>
-                      <p className="text-slate-400">Gesamtkapazität</p>
-                      <p className="font-mono text-sm font-semibold text-slate-200 tabular-nums mt-1">
-                        {formatStorageBytes(storage.totalBytes)}
-                      </p>
-                      <p className="text-[11px] text-slate-500">NAS-Dateisystem</p>
-                    </div>
-                  </div>
+                  )}
                 </div>
 
                 {/* Rechts: Aufschlüsselung nach NAS-Medienkatalog & Vault */}

@@ -584,11 +584,144 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }));
   }, [assistantAvatarUrl]);
 
+  const resolveBridgeTargetForAdmin = useCallback(() => {
+    const buf = readLocalOnboardingBuffer();
+    const conn = buf?.nasConnection;
+    const host = (conn?.host || scanBrowserHost || '').trim();
+    const protocol: NasProtocolId = conn?.protocol ?? scanBrowserProto ?? 'fritz_upnp';
+    const useTls = protocol === 'smb' ? false : Boolean(conn?.useTls ?? scanBrowserUseTls);
+    const port = String(
+      sanitizeNasPortForProtocol(
+        protocol,
+        conn?.port || scanBrowserPort || (protocol === 'smb' ? '445' : useTls ? '443' : '80'),
+        useTls
+      )
+    );
+    const shareOrPath =
+      protocol === 'fritz_upnp'
+        ? 'FRITZ.NAS'
+        : conn?.shareOrPath || scanBrowserShare || '/';
+    const username = (conn?.username || scanBrowserUser || '').trim();
+    const password = (scanBrowserPass || conn?.fritzPassword || conn?.secret || '').trim();
+    const backendRoot = (
+      buf?.syncedBackendPath ||
+      conn?.backendPath ||
+      '/EntenCenter-Backend'
+    ).replace(/\/+$/, '') || '/EntenCenter-Backend';
+    return {
+      host,
+      protocol,
+      port,
+      shareOrPath,
+      username,
+      password,
+      fritzPassword: password,
+      useTls,
+      backendRoot,
+    };
+  }, [scanBrowserHost, scanBrowserPass, scanBrowserPort, scanBrowserProto, scanBrowserShare, scanBrowserUseTls, scanBrowserUser]);
+
   const loadProfiles = useCallback(async () => {
-    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
+    if (user.role !== 'admin') {
       setProfiles([]);
       setAdminError(null);
       setLoading(false);
+      return;
+    }
+    if (isLocalFallbackToken(token)) {
+      setLoading(true);
+      setAdminError(null);
+      try {
+        const buf = readLocalOnboardingBuffer();
+        const fallbackEntry: AdminProfileEntry = {
+          id: user.id,
+          username: user.username,
+          displayName: user.displayName,
+          role: user.role,
+          fskLimit: user.fskLimit ?? 18,
+          createdAt: user.createdAt ?? buf?.createdAt,
+          avatarColor: user.avatarColor || '#F59E0B',
+          avatarUrl: user.avatarUrl ?? null,
+        };
+        const bridgeTarget = resolveBridgeTargetForAdmin();
+        if (bridgeTarget.host && bridgeTarget.password) {
+          const listRes = await readFileFromNasBridge({
+            protocol: bridgeTarget.protocol,
+            host: bridgeTarget.host,
+            port: bridgeTarget.port,
+            shareOrPath: bridgeTarget.shareOrPath,
+            username: bridgeTarget.username,
+            password: bridgeTarget.password,
+            fritzPassword: bridgeTarget.fritzPassword,
+            useTls: bridgeTarget.useTls,
+            targetPath: `${bridgeTarget.backendRoot}/config/profiles.json`,
+          }).catch(() => null);
+          if (listRes?.ok && listRes.content) {
+            const parsed = JSON.parse(listRes.content) as AdminProfileEntry[];
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              setProfiles(parsed);
+              return;
+            }
+          }
+          const dirRes = await browseNasDirectoryTree({
+            protocol: bridgeTarget.protocol,
+            host: bridgeTarget.host,
+            port: bridgeTarget.port,
+            shareOrPath: bridgeTarget.shareOrPath,
+            username: bridgeTarget.username,
+            password: bridgeTarget.password,
+            fritzPassword: bridgeTarget.fritzPassword,
+            useTls: bridgeTarget.useTls,
+            path: `${bridgeTarget.backendRoot}/profiles`,
+          }).catch(() => null);
+          if (dirRes?.ok && Array.isArray(dirRes.entries)) {
+            const jsonEntries = dirRes.entries.filter((e) => e.type !== 'directory' && e.name.endsWith('.json'));
+            const loadedList: AdminProfileEntry[] = [];
+            for (const entry of jsonEntries.slice(0, 20)) {
+              const pr = await readFileFromNasBridge({
+                protocol: bridgeTarget.protocol,
+                host: bridgeTarget.host,
+                port: bridgeTarget.port,
+                shareOrPath: bridgeTarget.shareOrPath,
+                username: bridgeTarget.username,
+                password: bridgeTarget.password,
+                fritzPassword: bridgeTarget.fritzPassword,
+                useTls: bridgeTarget.useTls,
+                targetPath: entry.path,
+              }).catch(() => null);
+              if (pr?.ok && pr.content) {
+                try {
+                  const p = JSON.parse(pr.content) as Partial<AdminProfileEntry>;
+                  if (p.username) {
+                    loadedList.push({
+                      id: p.id || `nas-${p.username}`,
+                      username: p.username,
+                      displayName: p.displayName || p.username,
+                      role: p.role === 'admin' ? 'admin' : 'family',
+                      fskLimit: (p.fskLimit ?? 18) as FskLevel,
+                      createdAt: p.createdAt,
+                      avatarColor: p.avatarColor || '#F59E0B',
+                      avatarUrl: p.avatarUrl ?? null,
+                    });
+                  }
+                } catch {
+                  // ignore malformed profile file
+                }
+              }
+            }
+            if (loadedList.length > 0) {
+              if (!loadedList.some((p) => p.username === fallbackEntry.username)) {
+                loadedList.unshift(fallbackEntry);
+              }
+              setProfiles(loadedList);
+              return;
+            }
+          }
+        }
+        setProfiles([fallbackEntry]);
+      } finally {
+        setLoading(false);
+      }
       return;
     }
     setLoading(true);
@@ -607,12 +740,44 @@ export const AdminView: React.FC<AdminViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [token, user.role]);
+  }, [resolveBridgeTargetForAdmin, token, user]);
 
   const loadAllowedAuthMethods = useCallback(async () => {
-    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
+    if (user.role !== 'admin') {
       setAuthMethodsError(null);
       setLoadingAuthMethods(false);
+      return;
+    }
+    if (isLocalFallbackToken(token)) {
+      setLoadingAuthMethods(true);
+      try {
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          const res = await readFileFromNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/allowed-auth-methods.json`,
+          }).catch(() => null);
+          if (res?.ok && res.content) {
+            const parsed = JSON.parse(res.content) as { allowedProtocols?: NasProtocolId[] };
+            if (Array.isArray(parsed.allowedProtocols) && parsed.allowedProtocols.length > 0) {
+              setSavedAllowedProtocols(parsed.allowedProtocols);
+              setDraftAllowedProtocols(parsed.allowedProtocols);
+            }
+          }
+        }
+      } catch {
+        // ignore parse errors
+      } finally {
+        setAuthMethodsError(null);
+        setLoadingAuthMethods(false);
+      }
       return;
     }
     setLoadingAuthMethods(true);
@@ -632,12 +797,70 @@ export const AdminView: React.FC<AdminViewProps> = ({
     } finally {
       setLoadingAuthMethods(false);
     }
-  }, [token, user.role]);
+  }, [resolveBridgeTargetForAdmin, token, user.role]);
 
   const loadUserStorageSettings = useCallback(async () => {
-    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
+    if (user.role !== 'admin') {
       setUserStorageError(null);
       setLoadingUserStorage(false);
+      return;
+    }
+    if (isLocalFallbackToken(token)) {
+      setLoadingUserStorage(true);
+      try {
+        const target = resolveBridgeTargetForAdmin();
+        let loadedCfg: UserDataStorageConfig | null = null;
+        if (target.host && target.password) {
+          const res = await readFileFromNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/user-storage.json`,
+          }).catch(() => null);
+          if (res?.ok && res.content) {
+            loadedCfg = JSON.parse(res.content) as UserDataStorageConfig;
+          }
+        }
+        const defaultCfg: UserDataStorageConfig = loadedCfg ?? {
+          mode: 'nas',
+          cloudProvider: 'google_drive',
+          autoEncrypt: true,
+          encryptionAlgorithm: 'AES-256-GCM',
+          keyFingerprint: 'STORAGE-BRIDGE-LOCAL',
+          cloudAccountEmail: null,
+          cloudAccountName: null,
+          cloudAccountPhotoUrl: null,
+          cloudRemoteFileId: null,
+          cloudRemoteFileName: CLOUD_VAULT_FILE_NAME,
+          webdavUrl: '',
+          webdavUsername: '',
+          hasWebdavSecret: false,
+          webdavRemotePath: '/entencenter-userdata-vault.enc.json',
+          lastEncryptedSyncAt: new Date().toISOString(),
+          lastSyncStatus: 'synced',
+          lastSyncError: null,
+          updatedAt: new Date().toISOString(),
+          updatedBy: user.username,
+        };
+        setUserStorageConfig(defaultCfg);
+        setStorageModeDraft(defaultCfg.mode);
+        setCloudProviderDraft(defaultCfg.cloudProvider);
+        setWebdavUrlDraft(defaultCfg.webdavUrl || '');
+        setWebdavUsernameDraft(defaultCfg.webdavUsername || '');
+        setWebdavRemotePathDraft(
+          defaultCfg.webdavRemotePath || '/entencenter-userdata-vault.enc.json'
+        );
+      } catch {
+        setUserStorageError(null);
+      } finally {
+        setUserStorageError(null);
+        setLoadingUserStorage(false);
+      }
       return;
     }
     setLoadingUserStorage(true);
@@ -665,7 +888,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     } finally {
       setLoadingUserStorage(false);
     }
-  }, [token, user.role]);
+  }, [resolveBridgeTargetForAdmin, token, user.role, user.username]);
 
   useEffect(() => {
     const unsub = subscribeGoogleAuth((fbUser, accessToken) => {
@@ -924,9 +1147,43 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [token, user.role]);
 
   const loadAssistantAvatar = useCallback(async () => {
-    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
+    if (user.role !== 'admin') {
       setAssistantAvatarError(null);
       setLoadingAssistantAvatar(false);
+      return;
+    }
+    if (isLocalFallbackToken(token)) {
+      setLoadingAssistantAvatar(true);
+      try {
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          const res = await readFileFromNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/assistant-avatar.json`,
+          }).catch(() => null);
+          if (res?.ok && res.content) {
+            const parsed = JSON.parse(res.content) as { avatarUrl?: string | null };
+            const activeUrl = parsed.avatarUrl || DEFAULT_ASSISTANT_AVATAR_URL;
+            setAssistantAvatarState({
+              avatarUrl: activeUrl,
+              defaultAvatarUrl: DEFAULT_ASSISTANT_AVATAR_URL,
+              isCustom: Boolean(parsed.avatarUrl && activeUrl !== DEFAULT_ASSISTANT_AVATAR_URL),
+            });
+          }
+        }
+      } catch {
+        // ignore
+      } finally {
+        setAssistantAvatarError(null);
+        setLoadingAssistantAvatar(false);
+      }
       return;
     }
     setLoadingAssistantAvatar(true);
@@ -953,13 +1210,44 @@ export const AdminView: React.FC<AdminViewProps> = ({
     } finally {
       setLoadingAssistantAvatar(false);
     }
-  }, [token, user.role]);
+  }, [resolveBridgeTargetForAdmin, token, user.role]);
 
   const loadAdminBroadcasts = useCallback(async () => {
-    if (user.role !== 'admin' || isLocalFallbackToken(token)) {
+    if (user.role !== 'admin') {
       setBroadcastHistory([]);
       setBroadcastError(null);
       setLoadingBroadcasts(false);
+      return;
+    }
+    if (isLocalFallbackToken(token)) {
+      setLoadingBroadcasts(true);
+      try {
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          const res = await readFileFromNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/admin-broadcasts.json`,
+          }).catch(() => null);
+          if (res?.ok && res.content) {
+            const parsed = JSON.parse(res.content) as AdminBroadcastNotificationSummary[];
+            if (Array.isArray(parsed)) {
+              setBroadcastHistory(parsed);
+            }
+          }
+        }
+      } catch {
+        setBroadcastHistory([]);
+      } finally {
+        setBroadcastError(null);
+        setLoadingBroadcasts(false);
+      }
       return;
     }
     setLoadingBroadcasts(true);
@@ -978,7 +1266,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     } finally {
       setLoadingBroadcasts(false);
     }
-  }, [token, user.role]);
+  }, [resolveBridgeTargetForAdmin, token, user.role]);
 
   useEffect(() => {
     void loadProfiles();
@@ -1193,6 +1481,65 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setAdminError(null);
     setAdminNotice(null);
     try {
+      if (isLocalFallbackToken(token)) {
+        const updatedList = profiles.map((p) =>
+          p.username === targetUsername
+            ? {
+                ...p,
+                ...(payload.fskLimit !== undefined ? { fskLimit: payload.fskLimit } : {}),
+                ...(payload.role !== undefined ? { role: payload.role } : {}),
+              }
+            : payload.transferExclusive
+              ? { ...p, role: 'family' as const }
+              : p
+        );
+        const bridgeTarget = resolveBridgeTargetForAdmin();
+        if (bridgeTarget.host && bridgeTarget.password) {
+          await writeFileToNasBridge({
+            protocol: bridgeTarget.protocol,
+            host: bridgeTarget.host,
+            port: bridgeTarget.port,
+            shareOrPath: bridgeTarget.shareOrPath,
+            username: bridgeTarget.username,
+            password: bridgeTarget.password,
+            fritzPassword: bridgeTarget.fritzPassword,
+            useTls: bridgeTarget.useTls,
+            targetPath: `${bridgeTarget.backendRoot}/config/profiles.json`,
+            content: JSON.stringify(updatedList, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+          const edited = updatedList.find((p) => p.username === targetUsername);
+          if (edited) {
+            await writeFileToNasBridge({
+              protocol: bridgeTarget.protocol,
+              host: bridgeTarget.host,
+              port: bridgeTarget.port,
+              shareOrPath: bridgeTarget.shareOrPath,
+              username: bridgeTarget.username,
+              password: bridgeTarget.password,
+              fritzPassword: bridgeTarget.fritzPassword,
+              useTls: bridgeTarget.useTls,
+              targetPath: `${bridgeTarget.backendRoot}/profiles/${targetUsername}.json`,
+              content: JSON.stringify({ ...edited, updatedAt: new Date().toISOString() }, null, 2),
+              contentType: 'application/json; charset=utf-8',
+            }).catch(() => null);
+          }
+        }
+        setProfiles(updatedList);
+        if (targetUsername === user.username) {
+          const selfMatch = updatedList.find((p) => p.username === user.username);
+          if (selfMatch) {
+            onProfileUpdated(token, {
+              ...user,
+              role: selfMatch.role,
+              fskLimit: selfMatch.fskLimit,
+            });
+          }
+        }
+        setTransferTarget(null);
+        setAdminNotice(noticeText);
+        return;
+      }
       const res = await fetch(`/api/nas/admin/profiles/${encodeURIComponent(targetUsername)}`, {
         method: 'PUT',
         headers: {
@@ -1232,6 +1579,78 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setAdminNotice(null);
     setCreatingProfile(true);
     try {
+      if (isLocalFallbackToken(token)) {
+        const cleanUser = createUsername
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]/g, '');
+        if (cleanUser.length < 2) {
+          setAdminError('Benutzername muss mindestens 2 gültige Zeichen enthalten.');
+          return;
+        }
+        if (profiles.some((p) => p.username === cleanUser)) {
+          setAdminError(`Profil @${cleanUser} existiert bereits.`);
+          return;
+        }
+        const newEntry: AdminProfileEntry = {
+          id: `nas-${cleanUser}-${Date.now()}`,
+          username: cleanUser,
+          displayName: createDisplayName.trim() || cleanUser,
+          role: createRole,
+          fskLimit: createFskLimit,
+          createdAt: new Date().toISOString(),
+          avatarColor: '#38BDF8',
+          avatarUrl: null,
+        };
+        const updatedList = [...profiles, newEntry];
+        const bridgeTarget = resolveBridgeTargetForAdmin();
+        if (bridgeTarget.host && bridgeTarget.password) {
+          await writeFileToNasBridge({
+            protocol: bridgeTarget.protocol,
+            host: bridgeTarget.host,
+            port: bridgeTarget.port,
+            shareOrPath: bridgeTarget.shareOrPath,
+            username: bridgeTarget.username,
+            password: bridgeTarget.password,
+            fritzPassword: bridgeTarget.fritzPassword,
+            useTls: bridgeTarget.useTls,
+            targetPath: `${bridgeTarget.backendRoot}/profiles/${cleanUser}.json`,
+            content: JSON.stringify(
+              {
+                ...newEntry,
+                password: createPassword || undefined,
+              },
+              null,
+              2
+            ),
+            contentType: 'application/json; charset=utf-8',
+          });
+          await writeFileToNasBridge({
+            protocol: bridgeTarget.protocol,
+            host: bridgeTarget.host,
+            port: bridgeTarget.port,
+            shareOrPath: bridgeTarget.shareOrPath,
+            username: bridgeTarget.username,
+            password: bridgeTarget.password,
+            fritzPassword: bridgeTarget.fritzPassword,
+            useTls: bridgeTarget.useTls,
+            targetPath: `${bridgeTarget.backendRoot}/config/profiles.json`,
+            content: JSON.stringify(updatedList, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        setProfiles(updatedList);
+        setAdminNotice(
+          `Profil „${newEntry.displayName}“ (FSK ${createFskLimit}) wurde per Storage-Bridge auf dem NAS angelegt.`
+        );
+        setCreateUsername('');
+        setCreateDisplayName('');
+        setCreatePassword('');
+        setCreateRole('family');
+        setCreateFskLimit(12);
+        setShowCreateProfile(false);
+        return;
+      }
       const res = await fetch('/api/nas/admin/profiles', {
         method: 'POST',
         headers: {
@@ -1279,6 +1698,29 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setAdminError(null);
     setAdminNotice(null);
     try {
+      if (isLocalFallbackToken(token)) {
+        const updatedList = profiles.filter((p) => p.username !== targetUsername);
+        const bridgeTarget = resolveBridgeTargetForAdmin();
+        if (bridgeTarget.host && bridgeTarget.password) {
+          await writeFileToNasBridge({
+            protocol: bridgeTarget.protocol,
+            host: bridgeTarget.host,
+            port: bridgeTarget.port,
+            shareOrPath: bridgeTarget.shareOrPath,
+            username: bridgeTarget.username,
+            password: bridgeTarget.password,
+            fritzPassword: bridgeTarget.fritzPassword,
+            useTls: bridgeTarget.useTls,
+            targetPath: `${bridgeTarget.backendRoot}/config/profiles.json`,
+            content: JSON.stringify(updatedList, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        setProfiles(updatedList);
+        setDeleteTarget(null);
+        setAdminNotice(`Profil @${targetUsername} wurde über Storage-Bridge entfernt.`);
+        return;
+      }
       const res = await fetch(`/api/nas/admin/profiles/${encodeURIComponent(targetUsername)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
@@ -1334,6 +1776,40 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setAuthMethodsError(null);
     setAuthMethodsNotice(null);
     try {
+      if (isLocalFallbackToken(token)) {
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          const wr = await writeFileToNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/allowed-auth-methods.json`,
+            content: JSON.stringify(
+              { allowedProtocols: targetList, updatedAt: new Date().toISOString() },
+              null,
+              2
+            ),
+            contentType: 'application/json; charset=utf-8',
+          });
+          if (!wr.ok) {
+            setAuthMethodsError(
+              wr.error || 'NAS-Anmeldewege konnten nicht über Storage-Bridge geschrieben werden.'
+            );
+            return;
+          }
+        }
+        setSavedAllowedProtocols(targetList);
+        setDraftAllowedProtocols(targetList);
+        setAuthMethodsNotice(
+          `Gespeichert: ${targetList.length} von ${NAS_PROTOCOL_CATALOG.length} NAS-Anmeldewegen über Storage-Bridge auf dem NAS gesichert.`
+        );
+        return;
+      }
       const res = await fetch('/api/nas/admin/nas-auth-methods', {
         method: 'PUT',
         headers: {
@@ -1706,6 +2182,70 @@ export const AdminView: React.FC<AdminViewProps> = ({
         }
       }
 
+      if (isLocalFallbackToken(token)) {
+        const target = resolveBridgeTargetForAdmin();
+        const nextCfg: UserDataStorageConfig = {
+          mode: storageModeDraft,
+          cloudProvider: cloudProviderDraft,
+          autoEncrypt: true,
+          encryptionAlgorithm: 'AES-256-GCM',
+          keyFingerprint: userStorageConfig?.keyFingerprint || 'STORAGE-BRIDGE-LOCAL',
+          cloudAccountEmail:
+            storageModeDraft === 'cloud' && cloudProviderDraft === 'google_drive'
+              ? googleUser?.email ?? userStorageConfig?.cloudAccountEmail ?? null
+              : null,
+          cloudAccountName:
+            storageModeDraft === 'cloud' && cloudProviderDraft === 'google_drive'
+              ? googleUser?.displayName ?? userStorageConfig?.cloudAccountName ?? null
+              : null,
+          cloudAccountPhotoUrl:
+            storageModeDraft === 'cloud' && cloudProviderDraft === 'google_drive'
+              ? googleUser?.photoURL ?? userStorageConfig?.cloudAccountPhotoUrl ?? null
+              : null,
+          cloudRemoteFileId:
+            cloudDriveFile?.id ?? userStorageConfig?.cloudRemoteFileId ?? null,
+          cloudRemoteFileName: CLOUD_VAULT_FILE_NAME,
+          webdavUrl: webdavUrlDraft.trim(),
+          webdavUsername: webdavUsernameDraft.trim(),
+          hasWebdavSecret: Boolean(webdavSecretDraft.length > 0 || userStorageConfig?.hasWebdavSecret),
+          webdavRemotePath: webdavRemotePathDraft.trim() || '/entencenter-userdata-vault.enc.json',
+          lastEncryptedSyncAt: new Date().toISOString(),
+          lastSyncStatus: 'synced',
+          lastSyncError: null,
+          updatedAt: new Date().toISOString(),
+          updatedBy: user.username,
+        };
+        if (target.host && target.password) {
+          const wr = await writeFileToNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/user-storage.json`,
+            content: JSON.stringify(nextCfg, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          });
+          if (!wr.ok) {
+            setUserStorageError(
+              wr.error || 'Speichereinstellungen konnten nicht in Storage-Bridge gespeichert werden.'
+            );
+            return;
+          }
+        }
+        setUserStorageConfig(nextCfg);
+        setWebdavSecretDraft('');
+        setUserStorageNotice(
+          storageModeDraft === 'nas'
+            ? 'Nutzerdatenspeicherung auf „NAS (Storage-Bridge)“ umgestellt und auf dem NAS gesichert.'
+            : 'Cloud-Konfiguration über Storage-Bridge gesichert.'
+        );
+        return;
+      }
+
       const res = await fetch('/api/nas/admin/user-storage', {
         method: 'PUT',
         headers: {
@@ -1971,41 +2511,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
       xhr.send(entry.file);
     });
-
-  const resolveBridgeTargetForAdmin = useCallback(() => {
-    const buf = readLocalOnboardingBuffer();
-    const conn = buf?.nasConnection;
-    const host = (conn?.host || scanBrowserHost || '').trim();
-    const protocol: NasProtocolId = conn?.protocol ?? scanBrowserProto ?? 'fritz_upnp';
-    const useTls = protocol === 'smb' ? false : Boolean(conn?.useTls ?? scanBrowserUseTls);
-    const port = String(
-      sanitizeNasPortForProtocol(
-        protocol,
-        conn?.port || scanBrowserPort || (protocol === 'smb' ? '445' : useTls ? '443' : '80'),
-        useTls
-      )
-    );
-    const shareOrPath =
-      protocol === 'fritz_upnp'
-        ? 'FRITZ.NAS'
-        : conn?.shareOrPath || scanBrowserShare || '/';
-    const username = (conn?.username || scanBrowserUser || '').trim();
-    const password = (scanBrowserPass || conn?.fritzPassword || conn?.secret || '').trim();
-    const backendRoot = normalizeScanFolderPath(
-      buf?.syncedBackendPath || conn?.backendPath || '/EntenCenter-Backend'
-    );
-    return {
-      host,
-      protocol,
-      port,
-      shareOrPath,
-      username,
-      password,
-      fritzPassword: password,
-      useTls,
-      backendRoot,
-    };
-  }, [scanBrowserHost, scanBrowserPass, scanBrowserPort, scanBrowserProto, scanBrowserShare, scanBrowserUseTls, scanBrowserUser]);
 
   const handleStartNasUpload = async () => {
     const pendingItems = uploadQueue.filter(

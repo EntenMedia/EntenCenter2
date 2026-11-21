@@ -25,6 +25,7 @@ import {
   sanitizeNasPortForProtocol,
   saveLocalBridgePathSettings,
   saveLocalBridgeScanSettings,
+  saveLocalProvisionedBackendFolder,
   setNasBaseUrl,
   syncEntenCenterDataToNasBridge,
   upsertLocalBridgeCatalogItems,
@@ -52,6 +53,17 @@ interface AndroidBufferBridgeWindow extends Window {
 
 export function isLocalFallbackToken(token?: string | null): boolean {
   return typeof token === 'string' && token.startsWith(LOCAL_FALLBACK_TOKEN_PREFIX);
+}
+
+export function isConfirmedStorageBridge(buffer?: LocalOnboardingBuffer | null): boolean {
+  if (!buffer) return false;
+  if (buffer.mode === 'storage_bridge_active') return true;
+  return Boolean(
+    buffer.nasSyncedAt &&
+      (buffer.syncedBackendPath ||
+        buffer.nasConnection?.backendPath ||
+        buffer.nasConnection?.backendProvisioned)
+  );
 }
 
 function generateLocalId(prefix: string): string {
@@ -658,7 +670,13 @@ export async function testAndTransferLocalBufferToNas(options: {
           }).catch(() => null)
         : null;
 
-      if (directRes?.ok && directRes.verification?.protocolVerified && directRes.token && directRes.user) {
+      if (
+        directRes?.ok &&
+        directRes.verification?.protocolVerified &&
+        directRes.token &&
+        directRes.user &&
+        !isLocalFallbackToken(directRes.token)
+      ) {
         await clearLocalOnboardingBuffer();
         return {
           ok: true,
@@ -781,8 +799,16 @@ export async function testAndTransferLocalBufferToNas(options: {
         }
 
         const nowIso = new Date().toISOString();
+        if (remoteWriteVerified) {
+          saveLocalProvisionedBackendFolder(directHost, nextProtocol, resolvedBackendPath);
+        }
         const updatedBuffer: LocalOnboardingBuffer = {
           ...options.buffer,
+          mode: remoteWriteVerified
+            ? 'storage_bridge_active'
+            : options.buffer.mode === 'storage_bridge_active'
+              ? 'storage_bridge_active'
+              : 'pending_nas_sync',
           serverUrl: rawServerInput ? normalizeNasBaseUrl(rawServerInput) || directHost : options.buffer.serverUrl || directHost,
           nasConnection: {
             protocol: nextProtocol,

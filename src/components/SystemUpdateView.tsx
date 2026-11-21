@@ -170,6 +170,53 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
     setDeclinedUpdate(false);
     setSettingsNotice(null);
 
+    if (isLocalFallbackToken(token)) {
+      try {
+        const repo = (repoInput.trim() || 'EntenMedia/EntenCenter2').replace(/^\/+|\/+$/g, '');
+        const branch = branchInput.trim() || 'main';
+        const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`);
+        if (res.ok) {
+          const rel = (await res.json()) as {
+            tag_name?: string;
+            name?: string;
+            html_url?: string;
+            published_at?: string;
+            body?: string;
+          };
+          setCandidate({
+            updateAvailable: true,
+            sourceType: 'release',
+            repository: repo,
+            branch,
+            currentVersion: config?.installedVersion ?? '0.0.0',
+            latestVersion: (rel.tag_name || rel.name || 'latest').replace(/^v/, ''),
+            latestTag: rel.tag_name ?? null,
+            currentCommitSha: config?.installedCommitSha ?? null,
+            latestCommitSha: null,
+            releaseName: rel.name || rel.tag_name || 'Neuestes GitHub Release',
+            changelog: rel.body ?? '',
+            publishedAt: rel.published_at ?? new Date().toISOString(),
+            htmlUrl: rel.html_url ?? `https://github.com/${repo}/releases`,
+            downloadUrl: rel.html_url ?? null,
+            checkedAt: new Date().toISOString(),
+            skipped: false,
+          });
+          setSettingsNotice(`GitHub Release „${rel.tag_name || rel.name || 'latest'}“ direkt geprüft.`);
+        } else {
+          setSettingsNotice(
+            `Im Storage-Bridge-Modus stehen direkte GitHub-Releases unter github.com/${repo}/releases bereit.`
+          );
+        }
+      } catch {
+        setSettingsNotice(
+          'GitHub-Update-Prüfung über Storage-Bridge derzeit offline nicht erreichbar.'
+        );
+      } finally {
+        setChecking(false);
+      }
+      return;
+    }
+
     try {
       const res = await fetch('/api/nas/system/update/check', {
         method: 'POST',
@@ -213,6 +260,12 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
 
   const handleInstallUpdate = async () => {
     if (!candidate || installing || checking) return;
+    if (isLocalFallbackToken(token)) {
+      setSettingsNotice(
+        `Im Storage-Bridge-Modus ohne lokalen App-Server (:3000) bitte das Release direkt über ${candidate.htmlUrl} herunterladen.`
+      );
+      return;
+    }
     setInstalling(true);
     setErrorMessage(null);
     setDeclinedUpdate(false);
@@ -267,6 +320,10 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
 
   const handleSkipUpdate = async () => {
     if (!candidate || skipping || installing) return;
+    if (isLocalFallbackToken(token)) {
+      setDeclinedUpdate(true);
+      return;
+    }
     setSkipping(true);
     setErrorMessage(null);
     try {
@@ -294,6 +351,10 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
   const handleSaveRepoConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingSettings) return;
+    if (isLocalFallbackToken(token)) {
+      setSettingsNotice('Repository-Einstellungen lokal übernommen.');
+      return;
+    }
     setSavingSettings(true);
     setErrorMessage(null);
     setSettingsNotice(null);

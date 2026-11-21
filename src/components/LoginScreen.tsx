@@ -34,6 +34,8 @@ import {
   clearLocalOnboardingBuffer,
   createLocalOnboardingBuffer,
   hydrateLocalOnboardingBufferFromIndexedDb,
+  isConfirmedStorageBridge,
+  isLocalFallbackToken,
   readLocalOnboardingBuffer,
   testAndTransferLocalBufferToNas,
   toNasUserFromBuffer,
@@ -41,8 +43,10 @@ import {
 } from '../lib/localBufferStore';
 import {
   buildNasProbeCandidates,
+  cleanHostOnly,
   DEFAULT_ALTERNATIVE_PORTS,
   diagnoseNativeServerConnection,
+  discoverAndHydrateBackendFromNasBridge,
   discoverFritzboxNas,
   discoverLocalNasDevices,
   FritzboxNasDiscoveryResult,
@@ -60,13 +64,22 @@ import {
   nativeAndroidFetch,
   type NativeServerDiagnosis,
   normalizeNasBaseUrl,
+  readLocalBridgeCatalog,
+  readLocalBridgePathSettings,
+  readLocalBridgeScanSettings,
+  readLocalProvisionedBackendForHost,
   resolveNasUrl,
+  sanitizeNasPortForProtocol,
+  saveLocalBridgePathSettings,
+  saveLocalBridgeScanSettings,
   saveLocalProvisionedBackendFolder,
   scanAlternativeNasPorts,
   setAutoPortFallbackEnabled,
   setNasBaseUrl,
   setPreferredAlternativePort,
+  syncEntenCenterDataToNasBridge,
   syncSharedNasCertificate,
+  upsertLocalBridgeCatalogItems,
 } from '../lib/nasClient';
 import {
   ALL_NAS_PROTOCOLS,
@@ -491,7 +504,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           setError(null);
 
           const hostKey = (diagHost || '').toLowerCase();
-          if (hostKey && !autoOpenedProvisionHostsRef.current.has(hostKey)) {
+          const alreadyProvisioned = Boolean(
+            readLocalProvisionedBackendForHost(diagHost) ||
+              localBuffer?.nasConnection?.backendProvisioned ||
+              localBuffer?.syncedBackendPath
+          );
+          if (hostKey && !alreadyProvisioned && !autoOpenedProvisionHostsRef.current.has(hostKey)) {
             autoOpenedProvisionHostsRef.current.add(hostKey);
             setProvisionDialogTarget({
               host: diagHost,
@@ -519,6 +537,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       fritzPassword,
       fritzUsername,
       homeNasInput,
+      localBuffer?.nasConnection?.backendProvisioned,
+      localBuffer?.syncedBackendPath,
       localBuffer?.user.username,
       nasConn.secret,
       nasConn.username,
@@ -716,7 +736,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
   );
 
   const handleBackendProvisioned = useCallback(
-    (
+    async (
       result: NasProvisionBackendResult,
       updatedCredentials: {
         username: string;
@@ -728,22 +748,33 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       setLastProvisionResult(result);
       setNasStatus('online');
       setError(null);
+      const effectivePort = String(
+        sanitizeNasPortForProtocol(
+          result.protocol,
+          nasConn.port || (result.protocol === 'fritz_upnp' ? (updatedCredentials.useTls ? '443' : '80') : '445'),
+          updatedCredentials.useTls
+        )
+      );
       const nextConn: NasRegistrationConnectionPayload = {
         ...nasConn,
         protocol: result.protocol,
         host: result.host,
-        port: nasConn.port || (result.protocol === 'fritz_upnp' ? (updatedCredentials.useTls ? '443' : '80') : '445'),
-        shareOrPath: result.backendPath,
+        port: effectivePort,
+        shareOrPath: result.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : result.backendPath,
         username: updatedCredentials.username || nasConn.username,
         secret: updatedCredentials.secret || nasConn.secret,
-        fritzPassword: updatedCredentials.fritzPassword ?? nasConn.fritzPassword,
-        useTls: updatedCredentials.useTls,
+        fritzUsername: updatedCredentials.username || nasConn.username,
+        fritzPassword:
+          updatedCredentials.fritzPassword ??
+          (result.protocol === 'fritz_upnp' ? updatedCredentials.secret : nasConn.fritzPassword),
+        useTls: result.protocol === 'smb' ? false : updatedCredentials.useTls,
         backendPath: result.backendPath,
         backendProvisioned: true,
         storageBridgeMode: true,
       };
       setNasConn(nextConn);
       setShowOptionalNasSetup(true);
+      saveLocalProvisionedBackendFolder(result.host, result.protocol, result.backendPath);
 
       if (result.protocol === 'fritz_upnp') {
         setFritzUpnpHost(result.host);
@@ -755,31 +786,114 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       }
 
       const existingBuf = localBuffer ?? readLocalOnboardingBuffer();
-      if (existingBuf) {
-        const updatedBuf: LocalOnboardingBuffer = {
-          ...existingBuf,
-          serverUrl: existingBuf.serverUrl || (useCustomHomeNas ? normalizeNasBaseUrl(homeNasInput) || result.host : ''),
-          nasConnection: nextConn,
-          updatedAt: new Date().toISOString(),
+      const baseBuf: LocalOnboardingBuffer = existingBuf
+        ? {
+            ...existingBuf,
+            serverUrl:
+              existingBuf.serverUrl ||
+              (useCustomHomeNas ? normalizeNasBaseUrl(homeNasInput) || result.host : result.host),
+            nasConnection: nextConn,
+            updatedAt: new Date().toISOString(),
+          }
+        : createLocalOnboardingBuffer({
+            username: username.trim() || 'admin',
+            displayName: displayName.trim() || username.trim() || 'admin',
+            password: password.length >= 4 ? password : updatedCredentials.secret || 'entencenter-bridge',
+            serverUrl: normalizeNasBaseUrl(homeNasInput) || `http://${result.host}`,
+            connectionScope,
+            nasConnection: nextConn,
+            autoBackgroundCheck: wizardAutoCheck,
+          });
+
+      const bridgePass =
+        updatedCredentials.fritzPassword ||
+        updatedCredentials.secret ||
+        nextConn.fritzPassword ||
+        nextConn.secret ||
+        '';
+      let verifiedSync = Boolean(result.remoteWriteOk);
+      let finalBackendPath = result.backendPath;
+      let syncWarning: string | null = null;
+
+      if (bridgePass) {
+        const bridgeTarget = {
+          protocol: result.protocol,
+          host: result.host,
+          port: effectivePort,
+          shareOrPath: result.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : result.backendPath,
+          username: (updatedCredentials.username || nextConn.username || '').trim(),
+          password: bridgePass,
+          secret: bridgePass,
+          fritzPassword: bridgePass,
+          domainOrWorkgroup: nextConn.domainOrWorkgroup,
+          useTls: nextConn.useTls,
+          backendPath: result.backendPath,
         };
-        writeLocalOnboardingBuffer(updatedBuf);
-        setLocalBuffer(updatedBuf);
-      } else {
-        const autoUser = username.trim() || 'admin';
-        const autoPass = password.length >= 4 ? password : 'entencenter-bridge';
-        const createdBuf = createLocalOnboardingBuffer({
-          username: autoUser,
-          displayName: displayName.trim() || autoUser,
-          password: autoPass,
-          serverUrl: normalizeNasBaseUrl(homeNasInput) || `http://${result.host}`,
+        const discovered = await discoverAndHydrateBackendFromNasBridge({
+          target: bridgeTarget,
+          username: baseBuf.user.username,
+          preferredBackendPath: result.backendPath,
+        }).catch(() => null);
+        if (discovered?.found) {
+          finalBackendPath = discovered.backendPath;
+          if (discovered.catalog?.length) {
+            upsertLocalBridgeCatalogItems(discovered.catalog);
+          }
+          if (discovered.scanFolderSettings) {
+            saveLocalBridgeScanSettings(discovered.scanFolderSettings);
+          }
+          if (discovered.pathSettings) {
+            saveLocalBridgePathSettings(discovered.pathSettings);
+          }
+        }
+        const syncRes = await syncEntenCenterDataToNasBridge({
+          target: bridgeTarget,
+          backendPath: finalBackendPath,
+          username: baseBuf.user.username,
+          displayName: baseBuf.user.displayName,
+          role: baseBuf.user.role,
+          fskLimit: baseBuf.user.fskLimit,
           connectionScope,
-          nasConnection: nextConn,
-          autoBackgroundCheck: wizardAutoCheck,
-        });
-        setLocalBuffer(createdBuf);
+          catalog: readLocalBridgeCatalog(),
+          scanFolderSettings: readLocalBridgeScanSettings(),
+          pathSettings: readLocalBridgePathSettings(),
+        }).catch(() => null);
+        if (syncRes?.ok && syncRes.verified) {
+          verifiedSync = true;
+          finalBackendPath = syncRes.backendPath || finalBackendPath;
+        } else if (syncRes && !syncRes.ok) {
+          syncWarning = syncRes.error || null;
+        }
       }
 
-      setWizardStatusMsg(result.message);
+      const nowIso = new Date().toISOString();
+      const finalBuf: LocalOnboardingBuffer = {
+        ...baseBuf,
+        mode: verifiedSync ? 'storage_bridge_active' : 'pending_nas_sync',
+        nasConnection: {
+          ...nextConn,
+          backendPath: finalBackendPath,
+          backendProvisioned: true,
+          storageBridgeMode: true,
+        },
+        nasSyncedAt: verifiedSync ? baseBuf.nasSyncedAt || nowIso : baseBuf.nasSyncedAt ?? null,
+        syncedBackendPath: verifiedSync ? finalBackendPath : baseBuf.syncedBackendPath ?? null,
+        lastTestError: verifiedSync ? null : syncWarning,
+        lastTestedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      writeLocalOnboardingBuffer(finalBuf);
+      setLocalBuffer(finalBuf);
+
+      if (verifiedSync) {
+        setWizardStatusMsg(
+          `EntenCenter-Backend unter ${finalBackendPath} auf ${result.host} verifiziert & Registrierung abgeschlossen.`
+        );
+        setProvisionDialogOpen(false);
+        onAuthenticated(finalBuf.localToken, toNasUserFromBuffer(finalBuf));
+      } else {
+        setWizardStatusMsg(result.message);
+      }
     },
     [
       connectionScope,
@@ -787,6 +901,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       homeNasInput,
       localBuffer,
       nasConn,
+      onAuthenticated,
       password,
       useCustomHomeNas,
       username,
@@ -1150,23 +1265,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
       const effectiveScheme = directRes.effectiveScheme === 'https' ? 'https' : 'http';
       const effectivePort = String(directRes.effectivePort || (effectiveScheme === 'https' ? 443 : 80));
-      const backendPath = '/FRITZ/EntenCenter-Backend';
-      saveLocalProvisionedBackendFolder(effectiveHost, 'fritz_upnp', backendPath);
-
-      const bridgeConn: NasRegistrationConnectionPayload = {
-        protocol: 'fritz_upnp',
-        host: effectiveHost,
-        port: effectivePort,
-        shareOrPath: backendPath,
-        username: fritzUsername.trim(),
-        secret: fritzPassword,
-        fritzPassword: fritzPassword || undefined,
-        useTls: effectiveScheme === 'https',
-        backendPath,
-        backendProvisioned: true,
-        storageBridgeMode: true,
-        fritzSidVerifiedAt: new Date().toISOString(),
-      };
+      let backendPath =
+        readLocalProvisionedBackendForHost(effectiveHost)?.backendPath ||
+        localBuffer?.syncedBackendPath ||
+        '/EntenCenter-Backend';
 
       const existingBuf = localBuffer ?? readLocalOnboardingBuffer();
       const targetUser = username.trim() || existingBuf?.user.username || 'fritz-nas';
@@ -1175,30 +1277,107 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         existingBuf?.user.password ||
         (password.length >= 4 ? password : fritzPassword.length >= 4 ? fritzPassword : 'fritz-bridge');
 
+      const discoveryTarget = {
+        protocol: 'fritz_upnp' as const,
+        host: effectiveHost,
+        port: effectivePort,
+        shareOrPath: 'FRITZ.NAS',
+        username: fritzUsername.trim(),
+        password: fritzPassword,
+        secret: fritzPassword,
+        fritzPassword: fritzPassword || undefined,
+        useTls: effectiveScheme === 'https',
+        backendPath,
+      };
+      const discovered = await discoverAndHydrateBackendFromNasBridge({
+        target: discoveryTarget,
+        username: targetUser,
+        preferredBackendPath: backendPath,
+      }).catch(() => null);
+      if (discovered?.found) {
+        backendPath = discovered.backendPath;
+        if (discovered.catalog?.length) {
+          upsertLocalBridgeCatalogItems(discovered.catalog);
+        }
+        if (discovered.scanFolderSettings) {
+          saveLocalBridgeScanSettings(discovered.scanFolderSettings);
+        }
+        if (discovered.pathSettings) {
+          saveLocalBridgePathSettings(discovered.pathSettings);
+        }
+      }
+
+      const syncRes = await syncEntenCenterDataToNasBridge({
+        target: { ...discoveryTarget, backendPath },
+        backendPath,
+        username: targetUser,
+        displayName: targetDisplay,
+        role: 'admin',
+        fskLimit: existingBuf?.user.fskLimit ?? 18,
+        connectionScope: 'lan',
+        catalog: readLocalBridgeCatalog(),
+        scanFolderSettings: readLocalBridgeScanSettings(),
+        pathSettings: readLocalBridgePathSettings(),
+      }).catch(() => null);
+      if (syncRes?.backendPath) {
+        backendPath = syncRes.backendPath;
+      }
+      const isBridgeSyncedNow = Boolean(
+        (syncRes && syncRes.ok && syncRes.verified) ||
+          (discovered?.found && (discovered.hasProfile || discovered.hasManifest || discovered.hasConfig))
+      );
+
+      saveLocalProvisionedBackendFolder(effectiveHost, 'fritz_upnp', backendPath);
+
+      const bridgeConn: NasRegistrationConnectionPayload = {
+        protocol: 'fritz_upnp',
+        host: effectiveHost,
+        port: effectivePort,
+        shareOrPath: 'FRITZ.NAS',
+        username: fritzUsername.trim(),
+        secret: fritzPassword,
+        fritzUsername: fritzUsername.trim(),
+        fritzPassword: fritzPassword || undefined,
+        useTls: effectiveScheme === 'https',
+        backendPath,
+        backendProvisioned: true,
+        storageBridgeMode: true,
+        fritzSidVerifiedAt: new Date().toISOString(),
+      };
+
+      const nowIso = new Date().toISOString();
       const activeBuf: LocalOnboardingBuffer = existingBuf
         ? {
             ...existingBuf,
+            mode: isBridgeSyncedNow ? 'storage_bridge_active' : 'pending_nas_sync',
             serverUrl: normalizeNasBaseUrl(homeNasInput) || `${effectiveScheme}://${effectiveHost}`,
             connectionScope: 'lan',
             nasConnection: bridgeConn,
+            nasSyncedAt: isBridgeSyncedNow ? existingBuf.nasSyncedAt || nowIso : existingBuf.nasSyncedAt ?? null,
+            syncedBackendPath: isBridgeSyncedNow ? backendPath : existingBuf.syncedBackendPath ?? null,
             lastTestError: null,
-            lastTestedAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
+            lastTestedAt: nowIso,
+            updatedAt: nowIso,
           }
-        : createLocalOnboardingBuffer({
-            username: targetUser,
-            displayName: targetDisplay,
-            password: targetAccountPass,
-            serverUrl: normalizeNasBaseUrl(homeNasInput) || `${effectiveScheme}://${effectiveHost}`,
-            connectionScope: 'lan',
-            nasConnection: bridgeConn,
-            autoBackgroundCheck: wizardAutoCheck,
-          });
+        : {
+            ...createLocalOnboardingBuffer({
+              username: targetUser,
+              displayName: targetDisplay,
+              password: targetAccountPass,
+              serverUrl: normalizeNasBaseUrl(homeNasInput) || `${effectiveScheme}://${effectiveHost}`,
+              connectionScope: 'lan',
+              nasConnection: bridgeConn,
+              autoBackgroundCheck: wizardAutoCheck,
+            }),
+            mode: isBridgeSyncedNow ? 'storage_bridge_active' : 'pending_nas_sync',
+            nasSyncedAt: isBridgeSyncedNow ? nowIso : null,
+            syncedBackendPath: isBridgeSyncedNow ? backendPath : null,
+          };
       writeLocalOnboardingBuffer(activeBuf);
       setLocalBuffer(activeBuf);
       setNasStatus('online');
       setFritzChallengeTestMsg(
-        `FRITZ!NAS verbunden (SID ${directRes.sidPreview || 'aktiv'} · ${effectiveScheme.toUpperCase()}:${effectivePort}).`
+        `FRITZ!NAS Storage-Bridge verbunden (${backendPath} · ${effectiveScheme.toUpperCase()}:${effectivePort}).`
       );
       onAuthenticated(activeBuf.localToken, toNasUserFromBuffer(activeBuf));
     } catch {
@@ -1233,6 +1412,100 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     return applyHomeNasTarget();
   };
 
+  const tryStorageBridgeLoginFallback = useCallback(
+    async (rawUser: string, rawPass: string): Promise<boolean> => {
+      const cleanUser = rawUser.trim().toLowerCase();
+      const existingBuf = localBuffer ?? readLocalOnboardingBuffer();
+      if (existingBuf) {
+        const bufUser = existingBuf.user.username.trim().toLowerCase();
+        const matchesUser = bufUser === cleanUser;
+        const matchesPass = !existingBuf.user.password || existingBuf.user.password === rawPass;
+        if (matchesUser && matchesPass) {
+          const updatedBuf: LocalOnboardingBuffer = {
+            ...existingBuf,
+            mode: isConfirmedStorageBridge(existingBuf) ? 'storage_bridge_active' : existingBuf.mode,
+            updatedAt: new Date().toISOString(),
+          };
+          writeLocalOnboardingBuffer(updatedBuf);
+          setLocalBuffer(updatedBuf);
+          setNasStatus('online');
+          onAuthenticated(updatedBuf.localToken, toNasUserFromBuffer(updatedBuf));
+          return true;
+        }
+      }
+      const bridgeHost =
+        cleanHostOnly(nasConn.host) ||
+        cleanHostOnly(fritzUpnpHost) ||
+        cleanHostOnly(homeNasInput) ||
+        cleanHostOnly(existingBuf?.nasConnection?.host);
+      const bridgePass =
+        fritzPassword || nasConn.fritzPassword || nasConn.secret || existingBuf?.nasConnection?.secret || '';
+      if (bridgeHost && bridgePass) {
+        const discovered = await discoverAndHydrateBackendFromNasBridge({
+          target: {
+            protocol: nasConn.protocol || 'fritz_upnp',
+            host: bridgeHost,
+            port: String(sanitizeNasPortForProtocol(nasConn.protocol || 'fritz_upnp', nasConn.port || '80', Boolean(nasConn.useTls))),
+            shareOrPath: (nasConn.protocol || 'fritz_upnp') === 'fritz_upnp' ? 'FRITZ.NAS' : nasConn.shareOrPath || '/',
+            username: (fritzUsername || nasConn.username || '').trim(),
+            password: bridgePass,
+            secret: bridgePass,
+            fritzPassword: bridgePass,
+            useTls: Boolean(nasConn.useTls),
+          },
+          username: cleanUser,
+          preferredBackendPath: existingBuf?.syncedBackendPath || nasConn.backendPath || '/EntenCenter-Backend',
+        }).catch(() => null);
+        if (discovered?.found && discovered.hasProfile) {
+          if (discovered.catalog?.length) upsertLocalBridgeCatalogItems(discovered.catalog);
+          const nowIso = new Date().toISOString();
+          const newBuf: LocalOnboardingBuffer = {
+            ...(existingBuf ??
+              createLocalOnboardingBuffer({
+                username: cleanUser,
+                displayName: cleanUser,
+                password: rawPass,
+                serverUrl: homeNasInput.trim() || `http://${bridgeHost}`,
+                connectionScope,
+                nasConnection: {
+                  protocol: nasConn.protocol || 'fritz_upnp',
+                  host: bridgeHost,
+                  port: nasConn.port || '80',
+                  shareOrPath: 'FRITZ.NAS',
+                  username: (fritzUsername || nasConn.username || '').trim(),
+                  secret: bridgePass,
+                  fritzPassword: bridgePass,
+                  useTls: Boolean(nasConn.useTls),
+                  backendPath: discovered.backendPath,
+                  backendProvisioned: true,
+                  storageBridgeMode: true,
+                },
+              })),
+            mode: 'storage_bridge_active',
+            nasSyncedAt: nowIso,
+            syncedBackendPath: discovered.backendPath,
+          };
+          writeLocalOnboardingBuffer(newBuf);
+          setLocalBuffer(newBuf);
+          setNasStatus('online');
+          onAuthenticated(newBuf.localToken, toNasUserFromBuffer(newBuf));
+          return true;
+        }
+      }
+      return false;
+    },
+    [
+      connectionScope,
+      fritzPassword,
+      fritzUpnpHost,
+      fritzUsername,
+      homeNasInput,
+      localBuffer,
+      nasConn,
+      onAuthenticated,
+    ]
+  );
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password) return;
@@ -1243,6 +1516,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     try {
       const resolved = await resolveSubmissionTarget();
       if (resolved === null || (nativeShell && !resolved)) {
+        if (await tryStorageBridgeLoginFallback(username, password)) {
+          return;
+        }
         setNasStatus(homeNasInput.trim() ? 'unreachable' : 'idle');
         setError(formatUnreachableError(homeNasInput.trim()));
         return;
@@ -1262,15 +1538,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         data = null;
       }
       if (!res.ok) {
+        if ((res.status === 400 || res.status === 404) && (await tryStorageBridgeLoginFallback(username, password))) {
+          return;
+        }
         if (res.status === 400) {
           setError(
             data?.error ||
-              'HTTP 400: Der Endpunkt lehnt die Anfrage ab (kein kompatibles EntenCenter-Login-API). Nutze oben die universelle NAS-Anmeldung (SMB / WebDAV / SFTP / FRITZ!Box).'
+              'HTTP 400: Der Endpunkt lehnt die Anfrage ab (kein EntenCenter-:3000-Server). Nutze oben die universelle NAS-Anmeldung oder FRITZ!Box-Bridge.'
           );
         } else if (res.status === 404) {
           setError(
             data?.error ||
-              'HTTP 404: EntenCenter-Backend-Endpunkt (/api/nas/login) auf diesem Ziel nicht vorhanden. Port 3000 ist keine Pflicht — nutze oben die universelle NAS-Anmeldung.'
+              'HTTP 404: EntenCenter-Backend-Endpunkt (/api/nas/login) auf diesem Ziel nicht vorhanden. Nutze oben die universelle NAS-Anmeldung.'
           );
         } else {
           setError(data?.error || `Anmeldung am NAS fehlgeschlagen (HTTP ${res.status}).`);
@@ -1284,6 +1563,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       setNasStatus('online');
       onAuthenticated(data.token, data.user);
     } catch {
+      if (await tryStorageBridgeLoginFallback(username, password)) {
+        return;
+      }
       setNasStatus('unreachable');
       setError(formatUnreachableError(targetNas));
     } finally {
@@ -1386,15 +1668,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       persistWizardStep2ToBuffer('local_fallback') ??
       localBuffer;
     if (!updated) return;
-    const fallbackBuf: LocalOnboardingBuffer = {
+    const isBridgeSynced =
+      isConfirmedStorageBridge(updated) ||
+      Boolean(updated.nasConnection?.backendProvisioned && updated.nasSyncedAt);
+    const nextBuf: LocalOnboardingBuffer = {
       ...updated,
-      mode: 'local_fallback',
+      mode: isBridgeSynced ? 'storage_bridge_active' : 'local_fallback',
       autoBackgroundCheck: wizardAutoCheck,
       updatedAt: new Date().toISOString(),
     };
-    writeLocalOnboardingBuffer(fallbackBuf);
-    setLocalBuffer(fallbackBuf);
-    onAuthenticated(fallbackBuf.localToken, toNasUserFromBuffer(fallbackBuf));
+    writeLocalOnboardingBuffer(nextBuf);
+    setLocalBuffer(nextBuf);
+    onAuthenticated(nextBuf.localToken, toNasUserFromBuffer(nextBuf));
   };
 
   const handleWizardResetBuffer = async () => {
@@ -1449,7 +1734,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       if (!silent) {
         setError(null);
         setNativeDiagnosis(null);
-        setWizardStatusMsg('Prüfe NAS-Erreichbarkeit und übertrage gepufferte Daten…');
+        setWizardStatusMsg('Prüfe NAS-Erreichbarkeit und übertrage Daten direkt aufs NAS…');
       }
       setWizardSyncing(true);
       try {
@@ -1457,15 +1742,57 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
           buffer: current,
           overrideServerUrl: useCustomHomeNas ? homeNasInput.trim() : current.serverUrl,
           overrideNasConnection: buildCleanedNasConnPayload() ?? current.nasConnection,
+          overrideFritzCreds:
+            fritzPassword || nasConn.fritzPassword || nasConn.secret
+              ? {
+                  username: fritzUsername.trim() || nasConn.username.trim() || undefined,
+                  password: fritzPassword || nasConn.fritzPassword || nasConn.secret || undefined,
+                }
+              : undefined,
         });
         if (result.ok && result.token && result.user) {
-          setNasStatus('online');
-          setLocalBuffer(null);
-          setNativeDiagnosis(null);
-          setWizardStatusMsg(
-            'NAS erfolgreich verbunden! Daten übertragen & lokaler Puffer automatisch gelöscht.'
-          );
-          onAuthenticated(result.token, result.user);
+          const isFallback = isLocalFallbackToken(result.token);
+          if (!isFallback) {
+            setNasStatus('online');
+            setLocalBuffer(null);
+            setNativeDiagnosis(null);
+            setWizardStatusMsg(
+              'NAS erfolgreich verbunden! Daten übertragen & lokaler Puffer automatisch gelöscht.'
+            );
+            onAuthenticated(result.token, result.user);
+            return;
+          }
+          const refreshed = readLocalOnboardingBuffer();
+          if (refreshed) {
+            setLocalBuffer(refreshed);
+          }
+          if (result.remoteWriteVerified) {
+            setNasStatus('online');
+            setNativeDiagnosis(null);
+            setError(null);
+            setProvisionDialogOpen(false);
+            setWizardStatusMsg(
+              `Registrierung abgeschlossen! Daten unter ${
+                result.syncedBackendPath || refreshed?.syncedBackendPath || '/EntenCenter-Backend'
+              } auf dem NAS verifiziert.`
+            );
+            onAuthenticated(result.token, result.user);
+            return;
+          }
+          if (!silent) {
+            setNasStatus('online');
+            setWizardStatusMsg(null);
+            setError(
+              result.remoteWriteWarning ||
+                'NAS erreichbar, aber Schreibzugriff wurde noch nicht verifiziert. Öffne die NAS-Dateistruktur, um den Backend-Ordner und die Zugangsdaten zu prüfen.'
+            );
+            openProvisionDialogForNas({
+              host: current.nasConnection?.host || cleanHostOnly(homeNasInput) || 'fritz.box',
+              protocol: current.nasConnection?.protocol ?? 'fritz_upnp',
+              friendlyName: nativeDiagnosis?.fritzBoxInfo?.friendlyName,
+              requiresAuth: Boolean(nativeDiagnosis?.fritzBoxInfo?.requiresAuth),
+            });
+          }
           return;
         }
         if (result.mixedContentUrl) {
@@ -1500,7 +1827,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             setWizardStatusMsg(null);
             setError(
               result.error ||
-                'NAS derzeit noch nicht erreichbar. Du kannst jederzeit im lokalen Fallback-Modus starten.'
+                'NAS derzeit noch nicht erreichbar. Du kannst jederzeit lokal starten und das NAS später verbinden.'
             );
           }
         }
@@ -1510,8 +1837,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     },
     [
       buildCleanedNasConnPayload,
+      fritzPassword,
+      fritzUsername,
       homeNasInput,
       localBuffer,
+      nasConn.fritzPassword,
+      nasConn.secret,
+      nasConn.username,
+      nativeDiagnosis?.fritzBoxInfo?.friendlyName,
+      nativeDiagnosis?.fritzBoxInfo?.requiresAuth,
       onAuthenticated,
       openProvisionDialogForNas,
       useCustomHomeNas,
@@ -2168,38 +2502,62 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
             </button>
           </div>
 
-          {/* Onboarding Fallback & Puffer-Status wenn NAS noch offline ist oder Puffer vorliegt */}
+          {/* Status-Banner für aktives Storage-Bridge-Profil oder unsynchronisierten Puffer */}
           {localBuffer && mode === 'login' && (
-            <div className="p-3.5 rounded-xl bg-amber-400/10 border border-amber-400/40 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2.5">
-              <div className="space-y-0.5 min-w-0">
-                <p className="font-semibold text-amber-300 flex items-center gap-1.5">
-                  <HardDriveDownload className="w-3.5 h-3.5 shrink-0" />
-                  <span>Lokaler On-Device-Puffer für @{localBuffer.user.username} aktiv</span>
-                </p>
-                <p className="text-[11px] text-amber-100/80">
-                  Noch nicht aufs NAS übertragen. Assistent fortsetzen oder lokal starten.
-                </p>
+            isConfirmedStorageBridge(localBuffer) ? (
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/40 text-xs text-emerald-100 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="space-y-0.5 min-w-0">
+                  <p className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>NAS Storage-Bridge für @{localBuffer.user.username} eingerichtet</span>
+                  </p>
+                  <p className="text-[11px] text-emerald-100/80 font-mono truncate">
+                    {localBuffer.syncedBackendPath || localBuffer.nasConnection?.backendPath || '/EntenCenter-Backend'}
+                    {localBuffer.nasConnection?.host ? ` · ${localBuffer.nasConnection.host}` : ''}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleWizardEnterFallbackMode(localBuffer)}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[11px] font-semibold"
+                  >
+                    Mit NAS starten
+                  </button>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('register');
-                    setWizardStep(localBuffer.serverUrl ? 3 : 2);
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-amber-400/50 text-[11px] font-medium text-amber-200 hover:bg-slate-900"
-                >
-                  Setup fortsetzen
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleWizardEnterFallbackMode(localBuffer)}
-                  className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold"
-                >
-                  Im Fallback-Modus starten
-                </button>
+            ) : (
+              <div className="p-3.5 rounded-xl bg-amber-400/10 border border-amber-400/40 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="space-y-0.5 min-w-0">
+                  <p className="font-semibold text-amber-300 flex items-center gap-1.5">
+                    <HardDriveDownload className="w-3.5 h-3.5 shrink-0" />
+                    <span>Lokaler On-Device-Puffer für @{localBuffer.user.username} aktiv</span>
+                  </p>
+                  <p className="text-[11px] text-amber-100/80">
+                    Noch nicht aufs NAS übertragen. Assistent fortsetzen oder lokal starten.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('register');
+                      setWizardStep(localBuffer.serverUrl || localBuffer.nasConnection?.host ? 3 : 2);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-amber-400/50 text-[11px] font-medium text-amber-200 hover:bg-slate-900"
+                  >
+                    Setup fortsetzen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleWizardEnterFallbackMode(localBuffer)}
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold"
+                  >
+                    Lokal starten
+                  </button>
+                </div>
               </div>
-            </div>
+            )
           )}
 
           {!localBuffer && mode === 'login' && (nasStatus === 'unreachable' || (nativeShell && !homeNasInput.trim())) && (
@@ -3568,9 +3926,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                   <button
                     type="button"
                     onClick={() => handleWizardEnterFallbackMode(localBuffer)}
-                    className="w-full py-2.5 px-4 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-amber-300 transition-colors"
+                    className={`w-full py-2.5 px-4 rounded-lg border text-xs font-semibold transition-colors ${
+                      isConfirmedStorageBridge(localBuffer)
+                        ? 'bg-emerald-400 hover:bg-emerald-300 border-emerald-400 text-slate-950'
+                        : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-amber-300'
+                    }`}
                   >
-                    App jetzt im lokalen Fallback-Modus starten (Background-Sync bleibt aktiv)
+                    {isConfirmedStorageBridge(localBuffer)
+                      ? 'Registrierung abschließen & mit NAS Storage-Bridge starten'
+                      : 'Ohne Übertragung lokal starten (Background-Sync bleibt aktiv)'}
                   </button>
                 </div>
               )}

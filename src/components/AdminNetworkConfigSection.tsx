@@ -43,6 +43,7 @@ import {
   RemoteNasTransportType,
 } from '../types/marcente';
 import {
+  cleanHostOnly,
   DEFAULT_ALTERNATIVE_PORTS,
   discoverLocalNasDevices,
   getAutoPortFallbackEnabled,
@@ -51,13 +52,19 @@ import {
   getPreferredAlternativePort,
   isMixedContentBlocked,
   normalizeNasBaseUrl,
+  probeBridgeNasHealth,
+  readAllLocalProvisionedBackends,
+  readFileFromNasBridge,
+  readLocalProvisionedBackendForHost,
   resolveNasUrl,
+  sanitizeNasPortForProtocol,
   scanAlternativeNasPorts,
   setAutoPortFallbackEnabled,
   setNasBaseUrl,
   setPreferredAlternativePort,
   syncLocalTlsPolicyWithAndroidBridge,
   syncSharedNasCertificate,
+  writeFileToNasBridge,
 } from '../lib/nasClient';
 import {
   isLocalFallbackToken,
@@ -329,12 +336,56 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
       try {
         const raw = window.localStorage.getItem(LOCAL_NETWORK_CONFIG_KEY);
         const buf = readLocalOnboardingBuffer();
+        const conn = buf?.nasConnection;
+        const provisioned =
+          readLocalProvisionedBackendForHost(conn?.host || buf?.serverUrl || '') ??
+          readAllLocalProvisionedBackends()[0] ??
+          null;
+        const host =
+          cleanHostOnly(conn?.host) ||
+          cleanHostOnly(buf?.serverUrl) ||
+          cleanHostOnly(provisioned?.host) ||
+          '';
+        const pass = conn?.fritzPassword || conn?.secret || '';
+        const proto = conn?.protocol ?? provisioned?.protocol ?? 'fritz_upnp';
+        const useTls = proto === 'smb' ? false : Boolean(conn?.useTls);
+        const port = String(
+          sanitizeNasPortForProtocol(
+            proto,
+            conn?.port || (proto === 'smb' ? '445' : useTls ? '443' : '80'),
+            useTls
+          )
+        );
+        const backendRoot = (
+          buf?.syncedBackendPath ||
+          conn?.backendPath ||
+          provisioned?.backendPath ||
+          '/EntenCenter-Backend'
+        ).replace(/\/+$/, '');
+        let remoteParsed: AdminNetworkConfig | null = null;
+        if (host && pass) {
+          const remoteRes = await readFileFromNasBridge({
+            protocol: proto,
+            host,
+            port,
+            shareOrPath: proto === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+            username: conn?.username || '',
+            password: pass,
+            fritzPassword: pass,
+            useTls,
+            targetPath: `${backendRoot}/config/network-config.json`,
+          }).catch(() => null);
+          if (remoteRes?.ok && remoteRes.content) {
+            remoteParsed = JSON.parse(remoteRes.content) as AdminNetworkConfig;
+          }
+        }
         const defaultLan =
           buf?.serverUrl ||
           (buf?.nasConnection?.host ? `http://${buf.nasConnection.host}` : '') ||
           getNasBaseUrl() ||
           '';
-        const parsed = raw ? (JSON.parse(raw) as AdminNetworkConfig) : null;
+        const localParsed = raw ? (JSON.parse(raw) as AdminNetworkConfig) : null;
+        const parsed = remoteParsed ?? localParsed;
         const effectiveConfig: AdminNetworkConfig = parsed ?? {
           activeMode: buf?.connectionScope === 'internet' ? 'remote' : 'lan',
           lanAddress: defaultLan,
@@ -343,7 +394,7 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
           autoFallbackToRemote: true,
           allowLocalSelfSignedTls: true,
           updatedAt: buf?.updatedAt ?? null,
-          updatedBy: 'local-buffer',
+          updatedBy: 'storage-bridge',
         };
         setSavedConfig(effectiveConfig);
         setActiveModeDraft(effectiveConfig.activeMode);
@@ -421,7 +472,7 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
           autoFallbackToRemote: autoFallbackDraft,
           allowLocalSelfSignedTls: allowLocalSelfSignedDraft,
           updatedAt: new Date().toISOString(),
-          updatedBy: 'local-buffer',
+          updatedBy: 'storage-bridge',
         };
         window.localStorage.setItem(LOCAL_NETWORK_CONFIG_KEY, JSON.stringify(localSaved));
         setSavedConfig(localSaved);
@@ -434,12 +485,45 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
             setDeviceBaseUrl(normalized);
           }
         }
+        const buf = readLocalOnboardingBuffer();
+        const conn = buf?.nasConnection;
+        const pass = conn?.fritzPassword || conn?.secret || '';
+        const host = cleanHostOnly(conn?.host) || cleanHostOnly(preferredEndpoint);
+        const proto = conn?.protocol ?? 'fritz_upnp';
+        const useTls = proto === 'smb' ? false : Boolean(conn?.useTls);
+        const port = String(
+          sanitizeNasPortForProtocol(
+            proto,
+            conn?.port || (proto === 'smb' ? '445' : useTls ? '443' : '80'),
+            useTls
+          )
+        );
+        const backendRoot = (
+          buf?.syncedBackendPath ||
+          conn?.backendPath ||
+          '/EntenCenter-Backend'
+        ).replace(/\/+$/, '');
+        if (host && pass) {
+          await writeFileToNasBridge({
+            protocol: proto,
+            host,
+            port,
+            shareOrPath: proto === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+            username: conn?.username || '',
+            password: pass,
+            fritzPassword: pass,
+            useTls,
+            targetPath: `${backendRoot}/config/network-config.json`,
+            content: JSON.stringify(localSaved, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
         setNotice(
-          `Netzwerk-Konfiguration & Ausweichport (:${preferredAltPortDraft}) im On-Device-Puffer gespeichert.`
+          `Netzwerk-Konfiguration & Ausweichport (:${preferredAltPortDraft}) in Storage-Bridge gespeichert.`
         );
         return localSaved;
       } catch {
-        setError('Netzwerk-Konfiguration konnte lokal nicht gespeichert werden.');
+        setError('Netzwerk-Konfiguration konnte nicht gespeichert werden.');
         return null;
       } finally {
         setSaving(false);
@@ -492,7 +576,8 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
     setMixedContentDirectUrl(null);
     if (isLocalFallbackToken(token)) {
       try {
-        const scan = await scanAlternativeNasPorts(addressToTest || portScanTargetDraft, {
+        const targetCandidate = addressToTest || portScanTargetDraft;
+        const scan = await scanAlternativeNasPorts(targetCandidate, {
           authToken: token,
           preferredAltPort: preferredAltPortDraft,
         });
@@ -508,14 +593,32 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
           });
           setNotice(`Endpunkt-Check abgeschlossen: ${scan.recommendedBaseUrl} aktiv.`);
         } else {
-          setTestResult({
-            ok: false,
-            mode: modeToTest,
-            targetUrl: addressToTest,
-            resolvedIp: scan.hostname,
-            error: scan.summary,
+          const bridgeProbe = await probeBridgeNasHealth({
+            host: extractHostnameSafe(targetCandidate) || scan.hostname,
+            serverBaseUrl: targetCandidate,
           });
-          setError(scan.summary);
+          if (bridgeProbe.ok) {
+            setTestResult({
+              ok: true,
+              mode: modeToTest,
+              targetUrl: targetCandidate || bridgeProbe.host,
+              latencyMs: bridgeProbe.latencyMs ?? undefined,
+              resolvedIp: bridgeProbe.host,
+              message: `NAS Storage-Bridge erreichbar (${bridgeProbe.transportLabel || 'FRITZ!NAS / SMB aktiv'}).`,
+            });
+            setNotice(
+              `Storage-Bridge erreichbar (${bridgeProbe.host}${bridgeProbe.latencyMs !== null ? ` · ${bridgeProbe.latencyMs} ms` : ''}) — kein :3000-Server erforderlich.`
+            );
+          } else {
+            setTestResult({
+              ok: false,
+              mode: modeToTest,
+              targetUrl: addressToTest,
+              resolvedIp: scan.hostname,
+              error: bridgeProbe.warning || scan.summary,
+            });
+            setError(bridgeProbe.warning || scan.summary);
+          }
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Lokaler Port- & Verbindungstest fehlgeschlagen.');

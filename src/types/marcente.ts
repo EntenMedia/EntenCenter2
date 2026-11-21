@@ -944,7 +944,7 @@ export interface AdminNasPathSettingsResponse {
 
 export interface LocalOnboardingBuffer {
   version: 1;
-  mode: 'local_fallback' | 'pending_nas_sync';
+  mode: 'local_fallback' | 'pending_nas_sync' | 'storage_bridge_active';
   localToken: string;
   user: {
     id: string;

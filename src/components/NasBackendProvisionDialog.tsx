@@ -418,12 +418,13 @@ export const NasBackendProvisionDialog: React.FC<NasBackendProvisionDialogProps>
             <ShieldCheck className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
             <div className="space-y-0.5">
               <p className="font-semibold text-sky-200">
-                Auf diesem NAS wurde noch kein laufendes EntenCenter-Backend (:3000) gefunden.
+                NAS Storage-Bridge einrichten &amp; Backend-Pfad prüfen
               </p>
               <p className="text-[11px] text-sky-100/85">
-                Die Verbindung wird <strong>nicht getrennt oder abgebrochen</strong>. Wähle unten
-                in der Dateistruktur einen Ordner oder gib einen Zielpfad vor — die App legt dort
-                manuell oder automatisch die EntenCenter-Backend-Struktur an.
+                Die Verbindung zum NAS bleibt aktiv — ein separater EntenCenter-:3000-Server ist
+                nicht nötig. Wähle in der Dateistruktur den Backend-Ordner (z. B.{' '}
+                <code className="font-mono text-sky-200">/FRITZ/EntenCenter-Backend</code>), um alle
+                App-Daten direkt aufs NAS zu schreiben oder ein bestehendes Backend einzubinden.
               </p>
             </div>
           </div>

@@ -139,6 +139,7 @@ import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
 import {
   clearLocalOnboardingBuffer,
   hydrateLocalOnboardingBufferFromIndexedDb,
+  isConfirmedStorageBridge,
   isLocalFallbackToken,
   readLocalOnboardingBuffer,
   testAndTransferLocalBufferToNas,
@@ -341,6 +342,109 @@ function persistStoredPreferences(prefs: UserPreferences): void {
   }
 }
 
+const BRIDGE_SYNC_MODE_KEY = 'entencenter_bridge_sync_mode';
+
+function readStoredBridgeSyncMode(): SyncMode {
+  try {
+    const val = window.localStorage.getItem(BRIDGE_SYNC_MODE_KEY);
+    if (val === 'every_start' || val === 'daily_first' || val === 'manual') {
+      return val;
+    }
+  } catch {
+    // ignore
+  }
+  return 'manual';
+}
+
+function buildBridgeStorageStats(items: NasMediaItem[], mountPath: string): NasStorageStats {
+  let moviesCount = 0;
+  let moviesBytes = 0;
+  let seriesCount = 0;
+  let episodesCount = 0;
+  let seriesBytes = 0;
+  let otherBytes = 0;
+  for (const item of items) {
+    const itemBytes = item.uploadedByteSize ?? 0;
+    if (item.kind === 'series') {
+      seriesCount += 1;
+      episodesCount += item.episodes?.length ?? Math.max(1, item.totalEpisodes ?? 1);
+      seriesBytes += itemBytes;
+    } else if (item.kind === 'movie' || item.kind === 'video') {
+      moviesCount += 1;
+      moviesBytes += itemBytes;
+    } else {
+      otherBytes += itemBytes;
+    }
+  }
+  const vaultBytes = 64 * 1024 + otherBytes;
+  const usedBytes = moviesBytes + seriesBytes + vaultBytes;
+  return {
+    mountPath: mountPath || '/EntenCenter-Backend',
+    totalBytes: 0,
+    usedBytes,
+    freeBytes: 0,
+    usedPercent: 0,
+    freePercent: 0,
+    moviesCount,
+    moviesBytes,
+    seriesCount,
+    episodesCount,
+    seriesBytes,
+    vaultBytes,
+    measuredAt: new Date().toISOString(),
+  };
+}
+
+function buildBridgeStatistics(items: NasMediaItem[]): WatchStatistics {
+  const watchedItems = items.filter((i) => (i.watchedMinutes ?? 0) > 0);
+  const totalMinutes = watchedItems.reduce((sum, i) => sum + (i.watchedMinutes ?? 0), 0);
+  const totalHours = Math.round((totalMinutes / 60) * 10) / 10;
+  const completedTitles = items.filter(
+    (i) => i.totalDurationMinutes > 0 && (i.watchedMinutes ?? 0) >= i.totalDurationMinutes
+  ).length;
+  const activeSeriesCount = items.filter(
+    (i) => i.kind === 'series' && ((i.watchedMinutes ?? 0) > 0 || (i.episodesWatchedCount ?? 0) > 0)
+  ).length;
+
+  const genreMinutes = new Map<string, number>();
+  for (const i of watchedItems) {
+    const g = i.genre || 'Allgemein';
+    genreMinutes.set(g, (genreMinutes.get(g) ?? 0) + (i.watchedMinutes ?? 0));
+  }
+  const genreBreakdown = Array.from(genreMinutes.entries()).map(([genre, mins]) => ({
+    genre,
+    hours: Math.round((mins / 60) * 10) / 10,
+    percentage: totalMinutes > 0 ? Math.round((mins / totalMinutes) * 100) : 0,
+  }));
+
+  const historyItems = watchedItems.slice(0, 20).map((i) => ({
+    mediaId: i.id,
+    title: i.title,
+    mediaType: i.kind,
+    genre: i.genre || 'Allgemein',
+    year: i.year,
+    coverUrl: i.coverUrl,
+    watchedMinutes: i.watchedMinutes ?? 0,
+    episodesWatched: i.episodesWatchedCount ?? (i.kind === 'series' ? 1 : 0),
+    timestamp: i.lastWatchedAt ?? i.addedAt ?? new Date().toISOString(),
+  }));
+
+  return {
+    totals: {
+      weekHours: totalHours,
+      monthHours: totalHours,
+      yearHours: totalHours,
+      completedTitles,
+      activeSeriesCount,
+    },
+    weeklyTrend: [{ label: 'Aktuell', hours: totalHours, episodes: activeSeriesCount }],
+    monthlyTrend: [{ label: 'Aktuell', hours: totalHours }],
+    yearlyTrend: [{ label: String(new Date().getFullYear()), hours: totalHours }],
+    genreBreakdown,
+    historyItems,
+  };
+}
+
 interface StoredSession {
   token: string;
   user: NasUser;
@@ -511,7 +615,9 @@ export default function App() {
 
   const isNasStorageSynced = Boolean(
     isFallbackMode &&
-      (fallbackBuffer?.nasSyncedAt || hydratedBackendPath || fallbackBuffer?.syncedBackendPath) &&
+      (isConfirmedStorageBridge(fallbackBuffer) ||
+        hydratedBackendPath ||
+        fallbackBuffer?.syncedBackendPath) &&
       !fallbackSyncError
   );
 
@@ -875,7 +981,18 @@ export default function App() {
             };
           });
 
-        setLibraryItems(decorateBridgeItems(readLocalBridgeCatalog()));
+        const initialBridgeItems = decorateBridgeItems(readLocalBridgeCatalog());
+        const initialMountPath =
+          buf?.syncedBackendPath ||
+          conn?.backendPath ||
+          provisionedForHost?.backendPath ||
+          '/EntenCenter-Backend';
+        setLibraryItems(initialBridgeItems);
+        setNasCatalogCount(initialBridgeItems.length);
+        setNasMountPath(initialMountPath);
+        setNasStorage(buildBridgeStorageStats(initialBridgeItems, initialMountPath));
+        setStatistics(buildBridgeStatistics(initialBridgeItems));
+        setSyncMode(readStoredBridgeSyncMode());
         setLoadingData(false);
 
         if (bridgeTargetForLoad) {
@@ -908,18 +1025,27 @@ export default function App() {
               if (discovered.pathSettings) {
                 saveLocalBridgePathSettings(discovered.pathSettings);
               }
+              let latestItems = initialBridgeItems;
               if (Array.isArray(discovered.catalog) && discovered.catalog.length > 0) {
                 const merged = upsertLocalBridgeCatalogItems(discovered.catalog);
-                setLibraryItems(decorateBridgeItems(merged));
+                latestItems = decorateBridgeItems(merged);
+                setLibraryItems(latestItems);
               }
+              setNasCatalogCount(latestItems.length);
+              setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
+              setStatistics(buildBridgeStatistics(latestItems));
+
               const latestBuf = readLocalOnboardingBuffer();
               if (
                 latestBuf &&
                 (discovered.hasProfile || discovered.hasManifest || discovered.hasConfig) &&
-                (!latestBuf.nasSyncedAt || latestBuf.syncedBackendPath !== discovered.backendPath)
+                (latestBuf.mode !== 'storage_bridge_active' ||
+                  !latestBuf.nasSyncedAt ||
+                  latestBuf.syncedBackendPath !== discovered.backendPath)
               ) {
                 const updatedBuf: LocalOnboardingBuffer = {
                   ...latestBuf,
+                  mode: 'storage_bridge_active',
                   nasSyncedAt: latestBuf.nasSyncedAt || new Date().toISOString(),
                   syncedBackendPath: discovered.backendPath,
                   nasConnection: latestBuf.nasConnection
@@ -1193,6 +1319,38 @@ export default function App() {
     if (!token || storageLoading) return;
     setStorageLoading(true);
     try {
+      if (isLocalFallbackToken(token)) {
+        const items = readLocalBridgeCatalog();
+        const activeMount =
+          effectiveSyncedBackendPath ||
+          fallbackBuffer?.nasConnection?.backendPath ||
+          matchedProvisionedEntry?.backendPath ||
+          nasMountPath ||
+          '/EntenCenter-Backend';
+        if (activeBridgeTarget) {
+          const discovered = await discoverAndHydrateBackendFromNasBridge({
+            target: activeBridgeTarget,
+            username: fallbackBuffer?.user?.username || user?.username || 'admin',
+            preferredBackendPath: activeMount,
+          }).catch(() => null);
+          if (discovered?.found) {
+            const merged =
+              Array.isArray(discovered.catalog) && discovered.catalog.length > 0
+                ? upsertLocalBridgeCatalogItems(discovered.catalog)
+                : items;
+            setNasStorage(buildBridgeStorageStats(merged, discovered.backendPath));
+            setNasCatalogCount(merged.length);
+            setNasMountPath(discovered.backendPath);
+            setHydratedBackendPath(discovered.backendPath);
+            setStatistics(buildBridgeStatistics(merged));
+            return;
+          }
+        }
+        setNasStorage(buildBridgeStorageStats(items, activeMount));
+        setNasCatalogCount(items.length);
+        setStatistics(buildBridgeStatistics(items));
+        return;
+      }
       const res = await fetch('/api/nas/storage', {
         headers: authHeaders,
       });
@@ -1717,6 +1875,21 @@ export default function App() {
         const res = await runDeepNetworkDiagnostics({
           targetUrl: effectiveTarget,
           authToken: token,
+          bridgeContext:
+            isBridgeActive || isNasStorageSynced
+              ? {
+                  active: isNasStorageSynced || isBridgeActive,
+                  synced: isNasStorageSynced,
+                  backendPath: effectiveSyncedBackendPath,
+                  host: effectiveBridgeHost || undefined,
+                  transportLabel:
+                    fallbackBuffer?.nasConnection?.protocol === 'fritz_upnp'
+                      ? 'FRITZ!NAS / SMB2 (:445 + Web)'
+                      : fallbackBuffer?.nasConnection?.protocol
+                        ? `${fallbackBuffer.nasConnection.protocol.toUpperCase()} Storage-Bridge`
+                        : undefined,
+                }
+              : undefined,
         });
         setNasDeepDiagResult(res);
       } catch (err) {
@@ -1729,7 +1902,18 @@ export default function App() {
         setNasDeepDiagLoading(false);
       }
     },
-    [fallbackServerInput, nasDeepDiagLoading, nasDeepDiagTarget, token]
+    [
+      effectiveBridgeHost,
+      effectiveSyncedBackendPath,
+      fallbackBuffer?.nasConnection?.protocol,
+      fallbackServerInput,
+      isBridgeActive,
+      isNasStorageSynced,
+      matchedProvisionedEntry?.protocol,
+      nasDeepDiagLoading,
+      nasDeepDiagTarget,
+      token,
+    ]
   );
 
   const handleRunAppPortScan = useCallback(
@@ -2183,6 +2367,85 @@ export default function App() {
     const syncedItem = activePlayerItem?.id === mediaId ? activePlayerItem : undefined;
     const activeEp = syncedItem?.currentEpisode;
     const syncedNasPath = syncedItem?.nasPath;
+    if (isLocalFallbackToken(token)) {
+      const nowIso = new Date().toISOString();
+      const updatedCatalog = readLocalBridgeCatalog().map((item) => {
+        if (item.id !== mediaId) return item;
+        const nextEpCount = incrementEpisode
+          ? (item.episodesWatchedCount ?? 0) + 1
+          : item.episodesWatchedCount;
+        return {
+          ...item,
+          watchedMinutes,
+          episodesWatchedCount: nextEpCount,
+          lastWatchedAt: nowIso,
+          currentEpisode:
+            incrementEpisode && item.currentEpisode
+              ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
+              : item.currentEpisode,
+        };
+      });
+      const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+      saveLocalBridgeCatalog(cleanCatalog);
+      setLibraryItems((prev) =>
+        prev.map((item) =>
+          item.id === mediaId
+            ? {
+                ...item,
+                watchedMinutes,
+                episodesWatchedCount: incrementEpisode
+                  ? (item.episodesWatchedCount ?? 0) + 1
+                  : item.episodesWatchedCount,
+                lastWatchedAt: nowIso,
+              }
+            : item
+        )
+      );
+      setStatistics(buildBridgeStatistics(updatedCatalog));
+      setActivePlayerItem((prev) => {
+        if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          watchedMinutes,
+          currentEpisode:
+            incrementEpisode && prev.currentEpisode
+              ? { ...prev.currentEpisode, episode: prev.currentEpisode.episode + 1 }
+              : prev.currentEpisode,
+        };
+      });
+      if (activeBridgeTarget) {
+        const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+          /\/+$/,
+          ''
+        );
+        void writeFileToNasBridge({
+          ...activeBridgeTarget,
+          targetPath: `${backendRoot}/config/catalog.json`,
+          content: JSON.stringify(cleanCatalog, null, 2),
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+        void writeFileToNasBridge({
+          ...activeBridgeTarget,
+          targetPath: `${backendRoot}/wal/watch-state.json`,
+          content: JSON.stringify(
+            {
+              mediaId,
+              watchedMinutes,
+              incrementEpisode,
+              season: activeEp?.season,
+              episode: activeEp?.episode,
+              updatedAt: nowIso,
+            },
+            null,
+            2
+          ),
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+      }
+      return;
+    }
     const res = await fetch('/api/nas/watch-state', {
       method: 'POST',
       headers: {
@@ -2223,6 +2486,57 @@ export default function App() {
     episode?: { season: number; episode: number }
   ) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const nowIso = new Date().toISOString();
+      const updatedCatalog = readLocalBridgeCatalog().map((item) => {
+        if (item.id !== mediaId) return item;
+        const nextMinutes = watched ? Math.max(1, item.totalDurationMinutes || 60) : 0;
+        return {
+          ...item,
+          watchedMinutes: nextMinutes,
+          lastWatchedAt: watched ? nowIso : null,
+          episodesWatchedCount:
+            item.kind === 'series'
+              ? watched
+                ? item.totalEpisodes ?? item.episodes?.length ?? 1
+                : 0
+              : item.episodesWatchedCount,
+        };
+      });
+      const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+      saveLocalBridgeCatalog(cleanCatalog);
+      setLibraryItems((prev) =>
+        prev.map((item) => {
+          if (item.id !== mediaId) return item;
+          const nextMinutes = watched ? Math.max(1, item.totalDurationMinutes || 60) : 0;
+          return {
+            ...item,
+            watchedMinutes: nextMinutes,
+            lastWatchedAt: watched ? nowIso : null,
+            episodesWatchedCount:
+              item.kind === 'series'
+                ? watched
+                  ? item.totalEpisodes ?? item.episodes?.length ?? 1
+                  : 0
+                : item.episodesWatchedCount,
+          };
+        })
+      );
+      setStatistics(buildBridgeStatistics(updatedCatalog));
+      if (activeBridgeTarget) {
+        const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+          /\/+$/,
+          ''
+        );
+        void writeFileToNasBridge({
+          ...activeBridgeTarget,
+          targetPath: `${backendRoot}/config/catalog.json`,
+          content: JSON.stringify(cleanCatalog, null, 2),
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+      }
+      return;
+    }
     const res = await fetch('/api/nas/watch-state/mark', {
       method: 'POST',
       headers: {
@@ -2446,6 +2760,31 @@ export default function App() {
 
   const handleToggleWatchlist = async (mediaId: string) => {
     if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const updatedCatalog = readLocalBridgeCatalog().map((item) =>
+        item.id === mediaId ? { ...item, inWatchlist: !item.inWatchlist } : item
+      );
+      const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+      saveLocalBridgeCatalog(cleanCatalog);
+      setLibraryItems((prev) =>
+        prev.map((item) =>
+          item.id === mediaId ? { ...item, inWatchlist: !item.inWatchlist } : item
+        )
+      );
+      if (activeBridgeTarget) {
+        const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+          /\/+$/,
+          ''
+        );
+        void writeFileToNasBridge({
+          ...activeBridgeTarget,
+          targetPath: `${backendRoot}/config/catalog.json`,
+          content: JSON.stringify(cleanCatalog, null, 2),
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+      }
+      return;
+    }
     setLibraryItems((prev) =>
       prev.map((item) =>
         item.id === mediaId ? { ...item, inWatchlist: !item.inWatchlist } : item
@@ -2477,6 +2816,33 @@ export default function App() {
 
   const handleBatchAddWatchlist = async (mediaIds: string[]): Promise<number> => {
     if (!token || mediaIds.length === 0) return 0;
+    if (isLocalFallbackToken(token)) {
+      const idSet = new Set(mediaIds);
+      let addedCount = 0;
+      const updatedCatalog = readLocalBridgeCatalog().map((item) => {
+        if (!idSet.has(item.id) || item.inWatchlist) return item;
+        addedCount += 1;
+        return { ...item, inWatchlist: true };
+      });
+      const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+      saveLocalBridgeCatalog(cleanCatalog);
+      setLibraryItems((prev) =>
+        prev.map((item) => (idSet.has(item.id) ? { ...item, inWatchlist: true } : item))
+      );
+      if (activeBridgeTarget) {
+        const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+          /\/+$/,
+          ''
+        );
+        void writeFileToNasBridge({
+          ...activeBridgeTarget,
+          targetPath: `${backendRoot}/config/catalog.json`,
+          content: JSON.stringify(cleanCatalog, null, 2),
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+      }
+      return addedCount;
+    }
     const res = await fetch('/api/nas/watchlist/batch', {
       method: 'POST',
       headers: {
@@ -2745,6 +3111,30 @@ export default function App() {
   const handleUpdateSyncMode = async (nextMode: SyncMode) => {
     if (!token) return;
     setSyncMode(nextMode);
+    if (isLocalFallbackToken(token)) {
+      try {
+        window.localStorage.setItem(BRIDGE_SYNC_MODE_KEY, nextMode);
+      } catch {
+        // ignore
+      }
+      if (activeBridgeTarget) {
+        const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+          /\/+$/,
+          ''
+        );
+        void writeFileToNasBridge({
+          ...activeBridgeTarget,
+          targetPath: `${backendRoot}/config/sync-mode.json`,
+          content: JSON.stringify(
+            { syncMode: nextMode, updatedAt: new Date().toISOString() },
+            null,
+            2
+          ),
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+      }
+      return;
+    }
     await fetch('/api/nas/sync/mode', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
@@ -2893,6 +3283,9 @@ export default function App() {
           }).catch(() => null);
 
           setLastScanTs(new Date().toISOString());
+          setNasCatalogCount(cleanMerged.length);
+          setNasStorage(buildBridgeStorageStats(cleanMerged, `/${backendRoot.replace(/^\/+/, '')}`));
+          setStatistics(buildBridgeStatistics(cleanMerged));
           setFallbackSyncError(null);
           setFallbackSyncNotice(
             discoveredItems.length > 0
@@ -3457,9 +3850,9 @@ export default function App() {
                               ? 'FRITZ!NAS / Bridge Online'
                               : bridgeHealthStatus === 'sleeping'
                                 ? 'Ruhemodus / Standby'
-                                : isBridgeActive
-                                  ? 'Storage-Bridge bereit'
-                                  : 'Lokaler Fallback-Modus'
+                                : isNasStorageSynced || isBridgeActive
+                                  ? 'Storage-Bridge aktiv'
+                                  : 'On-Device-Puffer bereit'
                             : nasConnStatus === 'connected'
                               ? 'Verbunden'
                               : nasConnStatus === 'offline'
@@ -4037,7 +4430,11 @@ export default function App() {
                           </div>
 
                           {/* Detaillierte Standardport-Vergleichstabelle (3000, 3001, 8080, 80, 443, 8443) + NAS-Speicherports */}
-                          <NetworkPortComparisonTable result={nasDeepDiagResult} />
+                          <NetworkPortComparisonTable
+                            result={nasDeepDiagResult}
+                            storageBridgeActive={isNasStorageSynced || isBridgeActive}
+                            backendPath={effectiveSyncedBackendPath}
+                          />
                         </div>
                       )}
                     </div>
@@ -4353,6 +4750,10 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      if (isNasStorageSynced || isBridgeActive) {
+                        handleManualLogout();
+                        return;
+                      }
                       void clearLocalOnboardingBuffer().then(() => {
                         setFallbackBuffer(null);
                         handleManualLogout();
@@ -4360,7 +4761,9 @@ export default function App() {
                     }}
                     className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 shrink-0"
                   >
-                    Puffer verwerfen &amp; zurück
+                    {isNasStorageSynced || isBridgeActive
+                      ? 'Abmelden'
+                      : 'Puffer verwerfen & zurück'}
                   </button>
                 </div>
               </div>
@@ -5103,6 +5506,7 @@ export default function App() {
             );
             const updated: LocalOnboardingBuffer = {
               ...current,
+              mode: result.remoteWriteOk ? 'storage_bridge_active' : current.mode,
               ...(result.remoteWriteOk
                 ? {
                     nasSyncedAt: current.nasSyncedAt || new Date().toISOString(),
@@ -5130,6 +5534,8 @@ export default function App() {
           if (result.remoteWriteOk) {
             setHydratedBackendPath(result.backendPath);
             setNasMountPath(result.backendPath);
+            setBridgeHealthStatus('online');
+            setNasConnStatus('connected');
           }
           setFallbackSyncError(null);
           setFallbackSyncNotice(

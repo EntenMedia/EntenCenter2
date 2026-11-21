@@ -89,7 +89,9 @@ function evaluatePortRow(
   roleDescription: string,
   isTargetPort: boolean,
   probe: NetworkPortProbeEntry | undefined,
-  fritzBoxInfo?: DeepNetworkDiagnosticsResult['fritzBoxInfo']
+  fritzBoxInfo?: DeepNetworkDiagnosticsResult['fritzBoxInfo'],
+  storageBridgeActive?: boolean,
+  backendPath?: string | null
 ): StandardPortComparisonRow {
   if (!probe) {
     return {
@@ -138,9 +140,11 @@ function evaluatePortRow(
   }
 
   if (fritzBoxInfo?.detected && (port === 80 || port === 443) && (probe.tcpOpen || httpStatus !== null)) {
-    const authText = fritzBoxInfo.requiresAuth
-      ? 'FRITZ!NAS verlangt Login (Zugangsdaten eingeben).'
-      : 'FRITZ!Box /login_sid.lua erreichbar.';
+    const authText = storageBridgeActive
+      ? `Storage-Bridge aktiv (${backendPath || '/EntenCenter-Backend'}). HTTP 400 auf /api/nas/... ist bei FRITZ!OS WebUI normal.`
+      : fritzBoxInfo.requiresAuth
+        ? 'FRITZ!NAS verlangt Login (Zugangsdaten eingeben).'
+        : 'FRITZ!Box /login_sid.lua erreichbar.';
     const httpsNote =
       port === 443 && !fritzBoxInfo.httpsAvailable && fritzBoxInfo.httpAvailable
         ? ' HTTPS liefert Zertifikats-/Protokollfehler — App weicht im LAN automatisch auf HTTP (:80) aus.'
@@ -159,12 +163,35 @@ function evaluatePortRow(
       serverHeader: serverHeader || 'FRITZ!Box / AVM WebUI',
       isEntenCenter: false,
       errorCode,
-      blockadeState: 'other_service',
-      statusLabel:
-        port === 443 && !fritzBoxInfo.httpsAvailable
+      blockadeState: storageBridgeActive ? 'ready' : 'other_service',
+      statusLabel: storageBridgeActive
+        ? `FRITZ!NAS (Bridge aktiv)`
+        : port === 443 && !fritzBoxInfo.httpsAvailable
           ? 'FRITZ!NAS (HTTPS -> HTTP:80)'
           : `FRITZ!NAS Web (${port})`,
       diagnosis: `${authText}${httpsNote}`.trim(),
+    };
+  }
+
+  if (storageBridgeActive && port === 3000 && !probe.isEntenCenter) {
+    return {
+      port,
+      protocol,
+      roleTitle,
+      roleDescription,
+      isTargetPort,
+      isPrimaryEntenCenterPort: false,
+      tested: true,
+      tcpOpen: probe.tcpOpen,
+      latencyMs: probe.latencyMs,
+      httpStatus,
+      serverHeader,
+      isEntenCenter: false,
+      errorCode,
+      blockadeState: 'other_service',
+      statusLabel: 'Optional (Bridge aktiv)',
+      diagnosis:
+        'Node-:3000-Server wird im Storage-Bridge-Modus nicht benötigt — Daten liegen direkt auf dem NAS.',
     };
   }
 
@@ -315,7 +342,8 @@ function evaluatePortRow(
 }
 
 export function buildStandardPortComparisonRows(
-  result: DeepNetworkDiagnosticsResult
+  result: DeepNetworkDiagnosticsResult,
+  options?: { storageBridgeActive?: boolean; backendPath?: string | null }
 ): {
   standardRows: StandardPortComparisonRow[];
   storageRows: NetworkPortProbeEntry[];
@@ -340,7 +368,9 @@ export function buildStandardPortComparisonRows(
         'Aktuell gewählter Ziel-Endpunkt',
         true,
         customProbe,
-        result.fritzBoxInfo
+        result.fritzBoxInfo,
+        options?.storageBridgeActive,
+        options?.backendPath
       )
     );
   }
@@ -354,7 +384,9 @@ export function buildStandardPortComparisonRows(
         bp.roleDescription,
         bp.port === result.targetPort,
         byPort.get(bp.port),
-        result.fritzBoxInfo
+        result.fritzBoxInfo,
+        options?.storageBridgeActive,
+        options?.backendPath
       )
     );
   }
@@ -368,14 +400,18 @@ export function buildStandardPortComparisonRows(
 
 interface NetworkPortComparisonTableProps {
   result: DeepNetworkDiagnosticsResult;
+  storageBridgeActive?: boolean;
+  backendPath?: string | null;
 }
 
 export const NetworkPortComparisonTable: React.FC<NetworkPortComparisonTableProps> = ({
   result,
+  storageBridgeActive = false,
+  backendPath = null,
 }) => {
   const { standardRows, storageRows } = useMemo(
-    () => buildStandardPortComparisonRows(result),
-    [result]
+    () => buildStandardPortComparisonRows(result, { storageBridgeActive, backendPath }),
+    [result, storageBridgeActive, backendPath]
   );
 
   const openStandardCount = standardRows.filter((r) => r.tcpOpen).length;
@@ -395,6 +431,11 @@ export const NetworkPortComparisonTable: React.FC<NetworkPortComparisonTableProp
           <span className="text-slate-300">
             {openStandardCount}/{standardRows.length} TCP offen
           </span>
+          {storageBridgeActive && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+              Storage-Bridge aktiv
+            </span>
+          )}
           {blockedCount > 0 && (
             <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-rose-300">
               {blockedCount} Blockade{blockedCount === 1 ? '' : 'n'}/Konflikt
@@ -498,9 +539,11 @@ export const NetworkPortComparisonTable: React.FC<NetworkPortComparisonTableProp
                       <div>
                         <span
                           className={
-                            row.httpStatus >= 400
-                              ? 'text-rose-400 font-semibold'
-                              : 'text-amber-300 font-medium'
+                            row.blockadeState === 'ready'
+                              ? 'text-emerald-300 font-medium'
+                              : row.httpStatus >= 400
+                                ? 'text-rose-400 font-semibold'
+                                : 'text-amber-300 font-medium'
                           }
                         >
                           HTTP {row.httpStatus}

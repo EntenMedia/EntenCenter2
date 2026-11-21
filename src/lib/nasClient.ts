@@ -1689,10 +1689,111 @@ async function runAndroidBridgeDeepDiagnostics(
   return null;
 }
 
+function applyStorageBridgeContextToDiagnostics(
+  result: DeepNetworkDiagnosticsResult,
+  bridgeContext?: {
+    active?: boolean;
+    synced?: boolean;
+    backendPath?: string | null;
+    host?: string | null;
+    transportLabel?: string | null;
+  }
+): DeepNetworkDiagnosticsResult {
+  if (!bridgeContext?.active && !bridgeContext?.synced) {
+    return result;
+  }
+  const bridgeHostClean = bridgeContext.host ? cleanHostOnly(bridgeContext.host).toLowerCase() : '';
+  const diagHosts = [result.hostname, result.resolvedIp]
+    .filter((v): v is string => Boolean(v))
+    .map((v) => v.toLowerCase());
+  if (bridgeHostClean && diagHosts.length > 0 && !diagHosts.includes(bridgeHostClean)) {
+    return result;
+  }
+
+  const backendLabel = bridgeContext.backendPath || '/EntenCenter-Backend';
+  const transportText = bridgeContext.transportLabel || 'FRITZ!NAS / SMB2 (:445 + Web)';
+  const isSynced = Boolean(bridgeContext.synced);
+
+  const nextFindings: NetworkDiagnosticFinding[] = [
+    {
+      severity: 'ok',
+      code: 'STORAGE_BRIDGE_ACTIVE',
+      title: isSynced
+        ? `EntenCenter Storage-Bridge Backend aktiv (${backendLabel})`
+        : `NAS Storage-Bridge erkannt (${backendLabel})`,
+      detail: isSynced
+        ? `Direkter Lese-/Schreibzugriff über ${transportText} ist verbunden und abgeglichen. Ein separates Node-:3000-Backend wird für den Betrieb nicht benötigt.`
+        : `Verbindung über ${transportText} erkannt. Sobald Daten unter ${backendLabel} abgeglichen sind, arbeitet das NAS ohne Node-:3000-Server.`,
+      recommendation: isSynced
+        ? 'Alle Profile, Medienkataloge und Einstellungen werden direkt mit dem NAS synchronisiert.'
+        : 'Öffne die NAS-Dateistruktur oder klicke auf „Abgleichen“, um das Backend zu verifizieren.',
+    },
+  ];
+
+  for (const finding of result.findings) {
+    const codeUpper = (finding.code || '').toUpperCase();
+    const titleLower = (finding.title || '').toLowerCase();
+    // Veraltete Warnungen unterdrücken bzw. sauber in Storage-Bridge-Infos überführen, wenn die Bridge bereits aktiv ist
+    if (
+      isSynced &&
+      (/^HTTP_\d+_CONFLICT$/i.test(codeUpper) ||
+        codeUpper.includes('NEED_AUTH') ||
+        titleLower.includes('anmeldung mit zugangsdaten erforderlich'))
+    ) {
+      continue;
+    }
+    if (
+      codeUpper.includes('PURE_NAS') ||
+      codeUpper.includes('NO_ENTENCENTER') ||
+      titleLower.includes('kein entencenter-backend auf :3000')
+    ) {
+      nextFindings.push({
+        ...finding,
+        severity: 'info',
+        title: `Storage-Bridge aktiv (${transportText} · :3000 optional)`,
+        detail: `${finding.detail ? `${finding.detail} ` : ''}Port :3000 wird im Storage-Bridge-Modus nicht benötigt.`,
+        recommendation: isSynced
+          ? 'Verbindung zum NAS Storage-Bridge Backend steht bereits.'
+          : finding.recommendation,
+      });
+      continue;
+    }
+    nextFindings.push(finding);
+  }
+
+  const nextFritzBoxInfo = result.fritzBoxInfo
+    ? {
+        ...result.fritzBoxInfo,
+        requiresAuth: isSynced ? false : result.fritzBoxInfo.requiresAuth,
+      }
+    : null;
+
+  const suppressFritzHttp400 = Boolean(
+    isSynced &&
+      result.fritzBoxInfo?.detected &&
+      result.http400Analysis &&
+      (result.http400Analysis.port === 80 || result.http400Analysis.port === 443)
+  );
+
+  return {
+    ...result,
+    fritzBoxInfo: nextFritzBoxInfo,
+    http400Analysis: suppressFritzHttp400 ? null : result.http400Analysis,
+    findings: nextFindings,
+  };
+}
+
 export async function runDeepNetworkDiagnostics(options?: {
   targetUrl?: string;
   authToken?: string | null;
   preferNative?: boolean;
+  bridgeContext?: {
+    active?: boolean;
+    synced?: boolean;
+    backendPath?: string | null;
+    host?: string | null;
+    transportLabel?: string | null;
+  };
 }): Promise<DeepNetworkDiagnosticsResult> {
   const startedAt = Date.now();
   const targetInput = (options?.targetUrl?.trim() || getEffectiveNasOrigin() || 'http://127.0.0.1:3000').trim();
@@ -1704,7 +1805,7 @@ export async function runDeepNetworkDiagnostics(options?: {
   if (isNativeAndroidShell() && options?.preferNative !== false) {
     const nativeResult = await runAndroidBridgeDeepDiagnostics(targetInput);
     if (nativeResult) {
-      return nativeResult;
+      return applyStorageBridgeContextToDiagnostics(nativeResult, options?.bridgeContext);
     }
   }
 
@@ -1948,65 +2049,68 @@ export async function runDeepNetworkDiagnostics(options?: {
     });
   }
 
-  return {
-    targetInput,
-    hostname,
-    resolvedIp: hostname,
-    targetPort,
-    scheme,
-    scope: isLocalOrLanHost(hostname) ? 'lan' : 'remote',
-    dns: { ok: true, latencyMs: null, resolvedIp: hostname },
-    ping: {
-      method: 'tcp_syn_fallback',
-      reachable: latencies.length > 0,
-      sent: portMatrix.length,
-      received: latencies.length,
-      packetLossPercent:
-        portMatrix.length > 0
-          ? Math.round(((portMatrix.length - latencies.length) / portMatrix.length) * 100)
-          : 100,
-      minMs: latencies.length > 0 ? Math.min(...latencies) : null,
-      avgMs:
-        latencies.length > 0
-          ? Math.round((latencies.reduce((a, b) => a + b, 0) / latencies.length) * 10) / 10
-          : null,
-      maxMs: latencies.length > 0 ? Math.max(...latencies) : null,
-      error:
-        'Browser-Fallback: Reines ICMP-Ping ist im Browser eingeschränkt — HTTP-Handshake-Latenz gemessen.',
+  return applyStorageBridgeContextToDiagnostics(
+    {
+      targetInput,
+      hostname,
+      resolvedIp: hostname,
+      targetPort,
+      scheme,
+      scope: isLocalOrLanHost(hostname) ? 'lan' : 'remote',
+      dns: { ok: true, latencyMs: null, resolvedIp: hostname },
+      ping: {
+        method: 'tcp_syn_fallback',
+        reachable: latencies.length > 0,
+        sent: portMatrix.length,
+        received: latencies.length,
+        packetLossPercent:
+          portMatrix.length > 0
+            ? Math.round(((portMatrix.length - latencies.length) / portMatrix.length) * 100)
+            : 100,
+        minMs: latencies.length > 0 ? Math.min(...latencies) : null,
+        avgMs:
+          latencies.length > 0
+            ? Math.round((latencies.reduce((a, b) => a + b, 0) / latencies.length) * 10) / 10
+            : null,
+        maxMs: latencies.length > 0 ? Math.max(...latencies) : null,
+        error:
+          'Browser-Fallback: Reines ICMP-Ping ist im Browser eingeschränkt — HTTP-Handshake-Latenz gemessen.',
+      },
+      traceroute: {
+        method: 'route_equivalent',
+        gatewayIp: null,
+        hops: [
+          {
+            hop: 1,
+            host: typeof window !== 'undefined' ? window.location.hostname : 'Browser-Client',
+            ip: null,
+            rttMs: 0.5,
+            status: 'local',
+            note: 'Client-Endpunkt',
+          },
+          {
+            hop: 2,
+            host: `${hostname}:${targetPort}`,
+            ip: null,
+            rttMs: targetEntry?.latencyMs ?? null,
+            status: targetEntry?.tcpOpen ? 'reached' : 'timeout',
+            note: targetEntry?.tcpOpen
+              ? `HTTP ${targetEntry.httpStatus ?? 'OK'}`
+              : targetEntry?.errorCode || 'Nicht erreichbar',
+          },
+        ],
+        summary: `Direkte HTTP-Pfad-Prüfung zu ${hostname}:${targetPort} (Browser-Modus).`,
+      },
+      portMatrix,
+      http400Analysis,
+      fritzBoxInfo,
+      findings,
+      executedOn: 'browser_fallback',
+      measuredAt: new Date().toISOString(),
+      durationMs: Math.max(1, Date.now() - startedAt),
     },
-    traceroute: {
-      method: 'route_equivalent',
-      gatewayIp: null,
-      hops: [
-        {
-          hop: 1,
-          host: typeof window !== 'undefined' ? window.location.hostname : 'Browser-Client',
-          ip: null,
-          rttMs: 0.5,
-          status: 'local',
-          note: 'Client-Endpunkt',
-        },
-        {
-          hop: 2,
-          host: `${hostname}:${targetPort}`,
-          ip: null,
-          rttMs: targetEntry?.latencyMs ?? null,
-          status: targetEntry?.tcpOpen ? 'reached' : 'timeout',
-          note: targetEntry?.tcpOpen
-            ? `HTTP ${targetEntry.httpStatus ?? 'OK'}`
-            : targetEntry?.errorCode || 'Nicht erreichbar',
-        },
-      ],
-      summary: `Direkte HTTP-Pfad-Prüfung zu ${hostname}:${targetPort} (Browser-Modus).`,
-    },
-    portMatrix,
-    http400Analysis,
-    fritzBoxInfo,
-    findings,
-    executedOn: 'browser_fallback',
-    measuredAt: new Date().toISOString(),
-    durationMs: Math.max(1, Date.now() - startedAt),
-  };
+    options?.bridgeContext
+  );
 }
 
 export async function scanAlternativeNasPorts(

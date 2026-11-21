@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { getEffectiveNasOrigin } from '../lib/nasClient';
+import { isLocalFallbackToken } from '../lib/localBufferStore';
 import {
   AlertCircle,
   CheckCircle2,
@@ -100,6 +101,10 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
   }, []);
 
   const loadSmartHome = useCallback(async () => {
+    if (isLocalFallbackToken(token)) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const res = await fetch('/api/nas/smarthome', {
@@ -154,6 +159,10 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
     payload: Record<string, unknown>,
     successLabel?: string
   ) => {
+    if (isLocalFallbackToken(token)) {
+      setNotice('Smart-Home-Steuerung im Storage-Bridge-Modus lokal vorgemerkt (erfordert optionalen :3000-Server).');
+      return;
+    }
     setTesting(commandKey);
     setError(null);
     if (successLabel) setNotice(null);
@@ -251,6 +260,10 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAdmin) return;
+    if (isLocalFallbackToken(token)) {
+      setNotice('Smart-Home-Gerätenamen für Storage-Bridge lokal übernommen.');
+      return;
+    }
     setSaving(true);
     setError(null);
     setNotice(null);

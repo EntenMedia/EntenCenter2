@@ -15,7 +15,16 @@ import type {
   FritzUpnpDiscoveryConfig,
   FritzUpnpProbeResult,
 } from '../types/marcente';
-import { isLocalFallbackToken } from '../lib/localBufferStore';
+import { isLocalFallbackToken, readLocalOnboardingBuffer } from '../lib/localBufferStore';
+import {
+  cleanHostOnly,
+  discoverFritzboxNas,
+  readAllLocalProvisionedBackends,
+  readFileFromNasBridge,
+  readLocalProvisionedBackendForHost,
+  sanitizeNasPortForProtocol,
+  writeFileToNasBridge,
+} from '../lib/nasClient';
 
 const LOCAL_FRITZ_DISCOVERY_KEY = 'entencenter_local_admin_fritz_discovery_v1';
 
@@ -77,14 +86,65 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
     );
   }, []);
 
+  const resolveBridgeForDiscovery = useCallback(() => {
+    const buf = readLocalOnboardingBuffer();
+    const conn = buf?.nasConnection;
+    const provisioned =
+      readLocalProvisionedBackendForHost(conn?.host || buf?.serverUrl || '') ??
+      readAllLocalProvisionedBackends()[0] ??
+      null;
+    const host =
+      cleanHostOnly(conn?.host) ||
+      cleanHostOnly(buf?.serverUrl) ||
+      cleanHostOnly(provisioned?.host) ||
+      '';
+    const pass = conn?.fritzPassword || conn?.secret || '';
+    const protocol = conn?.protocol ?? provisioned?.protocol ?? 'fritz_upnp';
+    const useTls = protocol === 'smb' ? false : Boolean(conn?.useTls);
+    const port = String(
+      sanitizeNasPortForProtocol(
+        protocol,
+        conn?.port || (protocol === 'smb' ? '445' : useTls ? '443' : '80'),
+        useTls
+      )
+    );
+    const backendRoot = (
+      buf?.syncedBackendPath ||
+      conn?.backendPath ||
+      provisioned?.backendPath ||
+      '/EntenCenter-Backend'
+    ).replace(/\/+$/, '');
+    return { conn, host, pass, protocol, useTls, port, backendRoot };
+  }, []);
+
   const loadConfig = useCallback(async () => {
     if (!token) return;
     setLoading(true);
     setError(null);
     if (isLocalFallbackToken(token)) {
       try {
+        const { conn, host, pass, protocol, useTls, port, backendRoot } =
+          resolveBridgeForDiscovery();
+        let remoteParsed: FritzUpnpDiscoveryConfig | null = null;
+        if (host && pass) {
+          const remoteRes = await readFileFromNasBridge({
+            protocol,
+            host,
+            port,
+            shareOrPath: protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+            username: conn?.username || '',
+            password: pass,
+            fritzPassword: pass,
+            useTls,
+            targetPath: `${backendRoot}/config/fritz-discovery.json`,
+          }).catch(() => null);
+          if (remoteRes?.ok && remoteRes.content) {
+            remoteParsed = JSON.parse(remoteRes.content) as FritzUpnpDiscoveryConfig;
+          }
+        }
         const raw = window.localStorage.getItem(LOCAL_FRITZ_DISCOVERY_KEY);
-        const parsed = raw ? (JSON.parse(raw) as FritzUpnpDiscoveryConfig) : null;
+        const localParsed = raw ? (JSON.parse(raw) as FritzUpnpDiscoveryConfig) : null;
+        const parsed = remoteParsed ?? localParsed;
         applyServerConfig(parsed ? { ...DEFAULT_CONFIG, ...parsed } : DEFAULT_CONFIG);
       } catch {
         applyServerConfig(DEFAULT_CONFIG);
@@ -115,7 +175,7 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [applyServerConfig, token]);
+  }, [applyServerConfig, resolveBridgeForDiscovery, token]);
 
   useEffect(() => {
     void loadConfig();
@@ -149,17 +209,34 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
             parsedProbeHosts.length > 0 ? parsedProbeHosts : ['fritz.box', '192.168.178.1'],
           probePort: draftConfig.probePort.trim() || '49000',
           updatedAt: new Date().toISOString(),
-          updatedBy: 'local-buffer',
+          updatedBy: 'storage-bridge',
         };
         window.localStorage.setItem(LOCAL_FRITZ_DISCOVERY_KEY, JSON.stringify(localSaved));
+        const { conn, host, pass, protocol, useTls, port, backendRoot } =
+          resolveBridgeForDiscovery();
+        if (host && pass) {
+          await writeFileToNasBridge({
+            protocol,
+            host,
+            port,
+            shareOrPath: protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+            username: conn?.username || '',
+            password: pass,
+            fritzPassword: pass,
+            useTls,
+            targetPath: `${backendRoot}/config/fritz-discovery.json`,
+            content: JSON.stringify(localSaved, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
         applyServerConfig(localSaved);
         setNotice(
           localSaved.enabled
-            ? 'FRITZ!Box Discovery im On-Device-Puffer aktiviert.'
-            : 'FRITZ!Box Discovery im On-Device-Puffer gespeichert.'
+            ? 'FRITZ!Box Discovery aktiviert & in Storage-Bridge gespeichert.'
+            : 'FRITZ!Box Discovery in Storage-Bridge gespeichert.'
         );
       } catch {
-        setError('Discovery-Einstellungen konnten lokal nicht gespeichert werden.');
+        setError('Discovery-Einstellungen konnten nicht gespeichert werden.');
       } finally {
         setSaving(false);
       }
@@ -214,9 +291,50 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
     setError(null);
     setNotice(null);
     if (isLocalFallbackToken(token)) {
-      setNotice(
-        'Subnetz-Scan erfordert ein verbundenes EntenCenter-Backend. Im lokalen Modus kannst du über Netzwerk-Konfig -> mDNS suchen direkt vom Gerät scannen.'
-      );
+      setScanning(true);
+      try {
+        const discovery = await discoverFritzboxNas({
+          includeSubnetGatewayScan: true,
+        });
+        const discoveredList = discovery.devices ?? [];
+        const probeSummary: FritzUpnpProbeResult = {
+          enabled: draftConfig.enabled,
+          autoTokenlessLogin: draftConfig.autoTokenlessLogin,
+          subnetMatchRequired: draftConfig.subnetMatchRequired,
+          configuredSubnetCidr: draftConfig.subnetCidr,
+          localSubnets: discovery.probeResult?.localSubnets ?? [],
+          nasIps: discoveredList.map((d) => d.ip),
+          clientIp: discovery.probeResult?.clientIp ?? '',
+          clientInSameSubnet: Boolean(discovery.probeResult?.clientInSameSubnet),
+          discoveredDevices: discoveredList,
+          sameSubnetDeviceFound: discoveredList.some((d) => d.sameSubnet),
+          tokenlessEligible: Boolean(discovery.probeResult?.tokenlessEligible),
+          checkedAt: discovery.scannedAt,
+          reason:
+            discoveredList.length > 0
+              ? `${discoveredList.length} FRITZ!Box- / UPnP-Gerät(e) im Heimnetz gefunden.`
+              : 'Kein aktives UPnP-Gerät über Broadcast geantwortet (Direkt-Bridge weiterhin nutzbar).',
+        };
+        setLastProbe(probeSummary);
+        setLocalSubnets(probeSummary.localSubnets);
+        setNasIps(probeSummary.nasIps);
+        const updated: FritzUpnpDiscoveryConfig = {
+          ...draftConfig,
+          lastScanAt: discovery.scannedAt,
+          lastScanStatus: discoveredList.length > 0 ? 'found' : 'none_found',
+          lastScanMessage: probeSummary.reason,
+          discoveredDevices: discoveredList,
+        };
+        window.localStorage.setItem(LOCAL_FRITZ_DISCOVERY_KEY, JSON.stringify(updated));
+        applyServerConfig(updated);
+        setNotice(probeSummary.reason);
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : 'Lokaler FRITZ!Box-Scan fehlgeschlagen.'
+        );
+      } finally {
+        setScanning(false);
+      }
       return;
     }
     setScanning(true);
