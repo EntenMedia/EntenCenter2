@@ -943,7 +943,6 @@ class ChromecastBridgeHelper(private val appContext: Context) {
             closeConnectionLocked()
         }
         discoveryExecutor.shutdownNow()
-        connectExecutor.shutdownNow()
         heartbeatExecutor.shutdownNow()
     }
 
