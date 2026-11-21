@@ -866,10 +866,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         }
       }
 
+      const canAutoFinish = Boolean(
+        verifiedSync && result.host && bridgePass && baseBuf.user.username.trim()
+      );
       const nowIso = new Date().toISOString();
       const finalBuf: LocalOnboardingBuffer = {
         ...baseBuf,
         mode: verifiedSync ? 'storage_bridge_active' : 'pending_nas_sync',
+        setupCompleted: canAutoFinish ? true : baseBuf.setupCompleted,
+        setupCompletedAt: canAutoFinish ? (baseBuf.setupCompletedAt || nowIso) : baseBuf.setupCompletedAt,
+        autoBackgroundCheck: canAutoFinish ? false : baseBuf.autoBackgroundCheck,
         nasConnection: {
           ...nextConn,
           backendPath: finalBackendPath,
@@ -1345,11 +1351,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
         fritzSidVerifiedAt: new Date().toISOString(),
       };
 
+      const canAutoCompleteFritz = Boolean(isBridgeSyncedNow && effectiveHost && fritzPassword);
       const nowIso = new Date().toISOString();
       const activeBuf: LocalOnboardingBuffer = existingBuf
         ? {
             ...existingBuf,
             mode: isBridgeSyncedNow ? 'storage_bridge_active' : 'pending_nas_sync',
+            setupCompleted: canAutoCompleteFritz ? true : existingBuf.setupCompleted,
+            setupCompletedAt: canAutoCompleteFritz
+              ? (existingBuf.setupCompletedAt || nowIso)
+              : existingBuf.setupCompletedAt,
+            autoBackgroundCheck: canAutoCompleteFritz ? false : existingBuf.autoBackgroundCheck,
             serverUrl: normalizeNasBaseUrl(homeNasInput) || `${effectiveScheme}://${effectiveHost}`,
             connectionScope: 'lan',
             nasConnection: bridgeConn,
@@ -1367,9 +1379,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
               serverUrl: normalizeNasBaseUrl(homeNasInput) || `${effectiveScheme}://${effectiveHost}`,
               connectionScope: 'lan',
               nasConnection: bridgeConn,
-              autoBackgroundCheck: wizardAutoCheck,
+              autoBackgroundCheck: !canAutoCompleteFritz && wizardAutoCheck,
             }),
             mode: isBridgeSyncedNow ? 'storage_bridge_active' : 'pending_nas_sync',
+            setupCompleted: canAutoCompleteFritz,
+            setupCompletedAt: canAutoCompleteFritz ? nowIso : null,
             nasSyncedAt: isBridgeSyncedNow ? nowIso : null,
             syncedBackendPath: isBridgeSyncedNow ? backendPath : null,
           };
@@ -1482,6 +1496,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                 },
               })),
             mode: 'storage_bridge_active',
+            setupCompleted: true,
+            setupCompletedAt: nowIso,
+            autoBackgroundCheck: false,
             nasSyncedAt: nowIso,
             syncedBackendPath: discovered.backendPath,
           };
@@ -1674,7 +1691,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
     const nextBuf: LocalOnboardingBuffer = {
       ...updated,
       mode: isBridgeSynced ? 'storage_bridge_active' : 'local_fallback',
-      autoBackgroundCheck: wizardAutoCheck,
+      setupCompleted: isBridgeSynced ? true : updated.setupCompleted,
+      setupCompletedAt: isBridgeSynced
+        ? (updated.setupCompletedAt || new Date().toISOString())
+        : updated.setupCompletedAt,
+      autoBackgroundCheck: isBridgeSynced ? false : wizardAutoCheck,
       updatedAt: new Date().toISOString(),
     };
     writeLocalOnboardingBuffer(nextBuf);
@@ -3933,7 +3954,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                     }`}
                   >
                     {isConfirmedStorageBridge(localBuffer)
-                      ? 'Registrierung abschließen & mit NAS Storage-Bridge starten'
+                      ? 'Profileinrichtung abschließen & Setup beenden'
                       : 'Ohne Übertragung lokal starten (Background-Sync bleibt aktiv)'}
                   </button>
                 </div>

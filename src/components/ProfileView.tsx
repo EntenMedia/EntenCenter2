@@ -91,6 +91,7 @@ import {
 import {
   browseNasDirectoryTree,
   cleanHostOnly,
+  discoverAndHydrateBackendFromNasBridge,
   discoverLocalNasDevices,
   fritzBoxDirectLoginWithSession,
   inferMimeTypeFromPath,
@@ -107,9 +108,14 @@ import {
   writeFileToNasBridge,
 } from '../lib/nasClient';
 import {
+  evaluateNasSetupCompleteness,
   isConfirmedStorageBridge,
   isLocalFallbackToken,
+  markNasSetupCompleted,
+  type NasSetupMissingItem,
   readLocalOnboardingBuffer,
+  testAndTransferLocalBufferToNas,
+  toNasUserFromBuffer,
   writeLocalOnboardingBuffer,
 } from '../lib/localBufferStore';
 import {
@@ -539,6 +545,28 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [nasQuickUploadBusy, setNasQuickUploadBusy] = useState(false);
   const [nasQuickUploadError, setNasQuickUploadError] = useState<string | null>(null);
   const [nasQuickUploadNotice, setNasQuickUploadNotice] = useState<string | null>(null);
+  const [profileSetupDone, setProfileSetupDone] = useState<boolean>(() =>
+    Boolean(readLocalOnboardingBuffer()?.setupCompleted)
+  );
+  const [profileSetupBusy, setProfileSetupBusy] = useState(false);
+  const [profileSetupMissing, setProfileSetupMissing] = useState<NasSetupMissingItem[]>([]);
+  const [profileSetupNotice, setProfileSetupNotice] = useState<string | null>(null);
+  const [profileSetupError, setProfileSetupError] = useState<string | null>(null);
+  const [missingHostInput, setMissingHostInput] = useState<string>(
+    () => readLocalOnboardingBuffer()?.nasConnection?.host || ''
+  );
+  const [missingUserInput, setMissingUserInput] = useState<string>(
+    () => readLocalOnboardingBuffer()?.nasConnection?.username || ''
+  );
+  const [missingPassInput, setMissingPassInput] = useState<string>(
+    () =>
+      readLocalOnboardingBuffer()?.nasConnection?.fritzPassword ||
+      readLocalOnboardingBuffer()?.nasConnection?.secret ||
+      ''
+  );
+  const [missingDisplayInput, setMissingDisplayInput] = useState<string>(
+    () => user.displayName || user.username
+  );
 
   const [duckAssistantMenuOpen, setDuckAssistantMenuOpen] = useState(true);
   const [openCustomPicker, setOpenCustomPicker] = useState<{
@@ -864,6 +892,166 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setProfileFolderError('Profilordner auf dem NAS konnte nicht synchronisiert werden.');
     } finally {
       setProfileFolderLoading(false);
+    }
+  };
+
+  const handleFinishProfileSetupManually = async (forceIgnoreMissing = false) => {
+    if (!isLocalFallbackToken(token) || profileSetupBusy) return;
+    setProfileSetupBusy(true);
+    setProfileSetupError(null);
+    setProfileSetupNotice(null);
+    try {
+      const current = readLocalOnboardingBuffer();
+      const { backendRoot, target } = resolveProfileBridgeContext();
+      const effectiveHost =
+        cleanHostOnly(missingHostInput) ||
+        cleanHostOnly(target?.host) ||
+        cleanHostOnly(current?.nasConnection?.host) ||
+        cleanHostOnly(current?.serverUrl);
+      const effectiveUser = (
+        missingUserInput ||
+        target?.username ||
+        current?.nasConnection?.username ||
+        ''
+      ).trim();
+      const effectivePass =
+        missingPassInput ||
+        target?.fritzPassword ||
+        target?.password ||
+        current?.nasConnection?.fritzPassword ||
+        current?.nasConnection?.secret ||
+        '';
+      const effectiveDisplay = (missingDisplayInput || user.displayName || user.username).trim();
+
+      let connectionOnline = false;
+      let remoteBackendVerified = Boolean(
+        profileFolder?.exists ||
+          current?.nasSyncedAt ||
+          current?.syncedBackendPath ||
+          current?.nasConnection?.backendProvisioned
+      );
+      let resolvedBackend = backendRoot;
+
+      if (current && effectiveHost && effectivePass && !forceIgnoreMissing) {
+        const patched = {
+          ...current,
+          user: {
+            ...current.user,
+            displayName: effectiveDisplay || current.user.username,
+          },
+          nasConnection: current.nasConnection
+            ? {
+                ...current.nasConnection,
+                host: effectiveHost,
+                username: effectiveUser,
+                secret: effectivePass,
+                fritzUsername: effectiveUser,
+                fritzPassword: effectivePass,
+              }
+            : {
+                protocol: 'fritz_upnp' as const,
+                host: effectiveHost,
+                port: '80',
+                shareOrPath: 'FRITZ.NAS',
+                username: effectiveUser,
+                secret: effectivePass,
+                fritzUsername: effectiveUser,
+                fritzPassword: effectivePass,
+                useTls: false,
+                storageBridgeMode: true,
+              },
+        };
+        const discovered = await discoverAndHydrateBackendFromNasBridge({
+          target: {
+            protocol: patched.nasConnection.protocol,
+            host: effectiveHost,
+            port: String(
+              sanitizeNasPortForProtocol(
+                patched.nasConnection.protocol,
+                patched.nasConnection.port || '80',
+                Boolean(patched.nasConnection.useTls)
+              )
+            ),
+            shareOrPath:
+              patched.nasConnection.protocol === 'fritz_upnp'
+                ? 'FRITZ.NAS'
+                : patched.nasConnection.shareOrPath || '/',
+            username: effectiveUser,
+            password: effectivePass,
+            secret: effectivePass,
+            fritzPassword: effectivePass,
+            useTls: Boolean(patched.nasConnection.useTls),
+          },
+          username: user.username,
+          preferredBackendPath: backendRoot,
+        }).catch(() => null);
+
+        if (discovered?.found) {
+          connectionOnline = true;
+          remoteBackendVerified = Boolean(
+            discovered.hasProfile || discovered.hasManifest || discovered.hasConfig
+          );
+          resolvedBackend = discovered.backendPath || backendRoot;
+        }
+
+        if (!remoteBackendVerified) {
+          const transfer = await testAndTransferLocalBufferToNas({
+            buffer: patched,
+            overrideServerUrl: patched.serverUrl || effectiveHost,
+            overrideFritzCreds: {
+              username: effectiveUser || undefined,
+              password: effectivePass,
+            },
+          }).catch(() => null);
+          if (transfer?.ok) {
+            connectionOnline = true;
+            remoteBackendVerified = Boolean(transfer.remoteWriteVerified);
+            if (transfer.syncedBackendPath) {
+              resolvedBackend = transfer.syncedBackendPath;
+            }
+          }
+        }
+      }
+
+      const completeness = evaluateNasSetupCompleteness({
+        buffer: current,
+        overrideHost: effectiveHost,
+        overrideUsername: effectiveUser,
+        overridePassword: effectivePass,
+        overrideDisplayName: effectiveDisplay,
+        overrideBackendPath: resolvedBackend,
+        connectionOnline,
+        remoteBackendVerified,
+      });
+
+      if (!completeness.complete && !forceIgnoreMissing) {
+        setProfileSetupMissing(completeness.missing);
+        setProfileSetupError(
+          `Für den Abschluss fehlen noch ${completeness.missing.length} Angabe(n). Bitte unten ergänzen.`
+        );
+        return;
+      }
+
+      const done = await markNasSetupCompleted({
+        buffer: current,
+        backendPath: completeness.resolvedBackendPath || resolvedBackend,
+        host: completeness.resolvedHost || effectiveHost,
+        username: effectiveUser,
+        password: effectivePass,
+        displayName: effectiveDisplay,
+        autoCompleted: false,
+      });
+      setProfileSetupDone(true);
+      setProfileSetupMissing([]);
+      if (done.buffer) {
+        onProfileUpdated(done.buffer.localToken, toNasUserFromBuffer(done.buffer));
+      }
+      setProfileSetupNotice(
+        `Profileinrichtung abgeschlossen & Bridge-Modus beendet (${completeness.resolvedHost || effectiveHost} · ${completeness.resolvedBackendPath || resolvedBackend}).`
+      );
+      void loadProfileFolder();
+    } finally {
+      setProfileSetupBusy(false);
     }
   };
 
@@ -2570,6 +2758,111 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           >
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             <span>{avatarNotice}</span>
+          </div>
+        )}
+
+        {isLocalFallbackToken(token) && !profileSetupDone && (
+          <div className="rounded-xl bg-[#0B0E14] border border-emerald-500/40 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <p className="text-xs sm:text-sm font-semibold text-white">
+                  Profileinrichtung &amp; NAS-Abschluss prüfen
+                </p>
+                <p className="text-[11px] text-slate-300">
+                  Beende den Einrichtungs- &amp; Bridge-Modus automatisch nach Prüfung von FRITZ!NAS &amp; Backend — oder ergänze fehlende Angaben direkt hier.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={profileSetupBusy}
+                onClick={() => void handleFinishProfileSetupManually(false)}
+                className="px-3.5 py-2 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>
+                  {profileSetupBusy
+                    ? 'Prüfe Verbindung & Backend…'
+                    : 'Profileinrichtung manuell abschließen & beenden'}
+                </span>
+              </button>
+            </div>
+
+            {profileSetupError && (
+              <p className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-400/40 rounded-lg px-3 py-2">
+                {profileSetupError}
+              </p>
+            )}
+
+            {profileSetupMissing.length > 0 && (
+              <div className="rounded-lg bg-[#121722] border border-amber-400/40 p-3 space-y-2.5 text-xs">
+                <ul className="space-y-1 text-[11px] text-slate-200">
+                  {profileSetupMissing.map((item) => (
+                    <li key={item.key}>
+                      <span className="font-semibold text-amber-300">{item.label}: </span>
+                      <span>{item.detail}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={missingHostInput}
+                    onChange={(e) => setMissingHostInput(e.target.value)}
+                    placeholder="NAS / FRITZ!Box IP (z. B. 192.168.178.1)"
+                    className="px-2.5 py-1.5 rounded bg-[#0B0E14] border border-slate-700 text-xs text-white"
+                  />
+                  <input
+                    type="text"
+                    value={missingDisplayInput}
+                    onChange={(e) => setMissingDisplayInput(e.target.value)}
+                    placeholder="Profil-Anzeigename"
+                    className="px-2.5 py-1.5 rounded bg-[#0B0E14] border border-slate-700 text-xs text-white"
+                  />
+                  <input
+                    type="text"
+                    value={missingUserInput}
+                    onChange={(e) => setMissingUserInput(e.target.value)}
+                    placeholder="FRITZ!Box / NAS-Benutzername"
+                    className="px-2.5 py-1.5 rounded bg-[#0B0E14] border border-slate-700 text-xs text-white"
+                  />
+                  <input
+                    type="password"
+                    value={missingPassInput}
+                    onChange={(e) => setMissingPassInput(e.target.value)}
+                    placeholder="FRITZ!Box / NAS-Passwort"
+                    className="px-2.5 py-1.5 rounded bg-[#0B0E14] border border-slate-700 text-xs text-white"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={profileSetupBusy}
+                    onClick={() => void handleFinishProfileSetupManually(false)}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 text-[11px] font-semibold"
+                  >
+                    Angaben prüfen &amp; abschließen
+                  </button>
+                  <button
+                    type="button"
+                    disabled={profileSetupBusy}
+                    onClick={() => void handleFinishProfileSetupManually(true)}
+                    className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300"
+                  >
+                    Trotzdem manuell abschließen &amp; beenden
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {profileSetupNotice && (
+          <div
+            role="status"
+            className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+          >
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            <span>{profileSetupNotice}</span>
           </div>
         )}
       </section>
@@ -6056,6 +6349,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           />
                           <span>Profilordner prüfen &amp; synchronisieren</span>
                         </button>
+
+                        {isLocalFallbackToken(token) && !profileSetupDone && (
+                          <button
+                            type="button"
+                            onClick={() => void handleFinishProfileSetupManually(false)}
+                            disabled={profileSetupBusy}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-slate-950 text-[11px] font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Profileinrichtung abschließen &amp; beenden</span>
+                          </button>
+                        )}
 
                         {(user.hasNasWriteAccess || user.role === 'admin') && (
                           <>

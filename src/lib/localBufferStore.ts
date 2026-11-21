@@ -30,6 +30,7 @@ import {
   syncEntenCenterDataToNasBridge,
   upsertLocalBridgeCatalogItems,
   wakeNasFromSleep,
+  writeFileToNasBridge,
 } from './nasClient';
 import {
   decryptBrowserSecret,
@@ -57,6 +58,7 @@ export function isLocalFallbackToken(token?: string | null): boolean {
 
 export function isConfirmedStorageBridge(buffer?: LocalOnboardingBuffer | null): boolean {
   if (!buffer) return false;
+  if (buffer.setupCompleted) return true;
   if (buffer.mode === 'storage_bridge_active') return true;
   return Boolean(
     buffer.nasSyncedAt &&
@@ -64,6 +66,255 @@ export function isConfirmedStorageBridge(buffer?: LocalOnboardingBuffer | null):
         buffer.nasConnection?.backendPath ||
         buffer.nasConnection?.backendProvisioned)
   );
+}
+
+export interface NasSetupMissingItem {
+  key: 'host' | 'nas_credentials' | 'profile' | 'backend_path' | 'connection';
+  label: string;
+  detail: string;
+}
+
+export interface NasSetupCompletenessResult {
+  complete: boolean;
+  hostReady: boolean;
+  credentialsReady: boolean;
+  profileReady: boolean;
+  backendReady: boolean;
+  connectionOnline: boolean;
+  missing: NasSetupMissingItem[];
+  resolvedHost: string;
+  resolvedBackendPath: string;
+}
+
+export function evaluateNasSetupCompleteness(options: {
+  buffer?: LocalOnboardingBuffer | null;
+  overrideHost?: string;
+  overrideUsername?: string;
+  overridePassword?: string;
+  overrideDisplayName?: string;
+  overrideBackendPath?: string;
+  connectionOnline?: boolean;
+  remoteBackendVerified?: boolean;
+}): NasSetupCompletenessResult {
+  const buf = options.buffer ?? readLocalOnboardingBuffer();
+  const conn = buf?.nasConnection;
+  const resolvedHost =
+    cleanHostOnly(options.overrideHost) ||
+    cleanHostOnly(conn?.host) ||
+    cleanHostOnly(buf?.serverUrl) ||
+    '';
+  const provisioned = resolvedHost ? readLocalProvisionedBackendForHost(resolvedHost) : null;
+  const resolvedBackendPath = (
+    options.overrideBackendPath ||
+    buf?.syncedBackendPath ||
+    conn?.backendPath ||
+    provisioned?.backendPath ||
+    ''
+  ).trim();
+
+  const effectiveNasPass =
+    options.overridePassword ??
+    conn?.fritzPassword ??
+    conn?.secret ??
+    '';
+  const effectiveNasUser = (options.overrideUsername ?? conn?.username ?? '').trim();
+  const proto = conn?.protocol ?? provisioned?.protocol ?? 'fritz_upnp';
+
+  const hostReady = Boolean(resolvedHost);
+  const credentialsReady =
+    proto === 'smb'
+      ? Boolean(effectiveNasPass.length > 0 && effectiveNasUser.length > 0)
+      : Boolean(effectiveNasPass.length > 0);
+  const profileReady = Boolean(buf?.user?.username?.trim());
+  const backendReady = Boolean(
+    options.remoteBackendVerified ||
+      (resolvedBackendPath.length > 0 &&
+        (buf?.nasSyncedAt || conn?.backendProvisioned || provisioned?.backendPath))
+  );
+  const connectionOnline = Boolean(
+    options.connectionOnline ||
+      options.remoteBackendVerified ||
+      (buf?.mode === 'storage_bridge_active' && buf?.nasSyncedAt)
+  );
+
+  const missing: NasSetupMissingItem[] = [];
+  if (!hostReady) {
+    missing.push({
+      key: 'host',
+      label: 'NAS- / FRITZ!Box-Adresse',
+      detail: 'Bitte gib die IP-Adresse oder den Hostnamen deines NAS ein (z. B. 192.168.178.1 oder fritz.box).',
+    });
+  }
+  if (!credentialsReady) {
+    missing.push({
+      key: 'nas_credentials',
+      label: 'FRITZ!NAS / NAS-Zugangsdaten',
+      detail:
+        proto === 'smb'
+          ? 'Bitte gib Benutzername und Passwort für die SMB-Freigabe ein.'
+          : 'Bitte gib das Passwort für die FRITZ!Box / FRITZ!NAS (und ggf. den Benutzernamen) ein.',
+    });
+  }
+  if (!profileReady) {
+    missing.push({
+      key: 'profile',
+      label: 'Benutzerprofil',
+      detail: 'Bitte gib einen gültigen Benutzernamen / Anzeigenamen für dein EntenCenter-Profil ein.',
+    });
+  }
+  if (!backendReady) {
+    missing.push({
+      key: 'backend_path',
+      label: 'EntenCenter-Backend-Ordner auf dem NAS',
+      detail: 'Öffne die NAS-Dateistruktur oder prüfe den Ordner „/EntenCenter-Backend“, damit die Profildaten verifiziert werden.',
+    });
+  }
+  if (!connectionOnline) {
+    missing.push({
+      key: 'connection',
+      label: 'Aktive Verbindung zum NAS',
+      detail: 'Das NAS antwortet aktuell noch nicht — prüfe die Verbindung oder wecke das NAS kurz auf.',
+    });
+  }
+
+  return {
+    complete: hostReady && credentialsReady && profileReady && backendReady && connectionOnline,
+    hostReady,
+    credentialsReady,
+    profileReady,
+    backendReady,
+    connectionOnline,
+    missing,
+    resolvedHost,
+    resolvedBackendPath: resolvedBackendPath || '/EntenCenter-Backend',
+  };
+}
+
+export async function markNasSetupCompleted(options?: {
+  buffer?: LocalOnboardingBuffer | null;
+  backendPath?: string;
+  host?: string;
+  username?: string;
+  password?: string;
+  displayName?: string;
+  autoCompleted?: boolean;
+}): Promise<{ ok: boolean; buffer: LocalOnboardingBuffer | null; remoteSaved: boolean }> {
+  const current = options?.buffer ?? readLocalOnboardingBuffer();
+  if (!current) {
+    return { ok: false, buffer: null, remoteSaved: false };
+  }
+  const nowIso = new Date().toISOString();
+  const host =
+    cleanHostOnly(options?.host) ||
+    cleanHostOnly(current.nasConnection?.host) ||
+    cleanHostOnly(current.serverUrl);
+  const provisioned = host ? readLocalProvisionedBackendForHost(host) : null;
+  const backendPath = (
+    options?.backendPath ||
+    current.syncedBackendPath ||
+    current.nasConnection?.backendPath ||
+    provisioned?.backendPath ||
+    '/EntenCenter-Backend'
+  ).trim();
+  const effectivePass =
+    options?.password ??
+    current.nasConnection?.fritzPassword ??
+    current.nasConnection?.secret ??
+    '';
+  const effectiveNasUser = (options?.username ?? current.nasConnection?.username ?? '').trim();
+  const effectiveDisplayName = (options?.displayName ?? current.user.displayName ?? current.user.username).trim();
+  const proto = current.nasConnection?.protocol ?? provisioned?.protocol ?? 'fritz_upnp';
+  const useTls = proto === 'smb' ? false : Boolean(current.nasConnection?.useTls);
+  const safePort = String(
+    sanitizeNasPortForProtocol(
+      proto,
+      current.nasConnection?.port || (proto === 'smb' ? '445' : useTls ? '443' : '80'),
+      useTls
+    )
+  );
+
+  if (host) {
+    saveLocalProvisionedBackendFolder(host, proto, backendPath);
+  }
+
+  const nextBuf: LocalOnboardingBuffer = {
+    ...current,
+    mode: 'storage_bridge_active',
+    setupCompleted: true,
+    setupCompletedAt: current.setupCompletedAt || nowIso,
+    autoBackgroundCheck: false,
+    nasSyncedAt: current.nasSyncedAt || nowIso,
+    syncedBackendPath: backendPath,
+    lastTestError: null,
+    lastTestedAt: nowIso,
+    user: {
+      ...current.user,
+      displayName: effectiveDisplayName || current.user.username,
+    },
+    nasConnection: {
+      ...(current.nasConnection ?? {
+        protocol: proto,
+        host,
+        port: safePort,
+        shareOrPath: proto === 'fritz_upnp' ? 'FRITZ.NAS' : backendPath,
+        username: effectiveNasUser,
+        secret: effectivePass,
+        useTls,
+      }),
+      protocol: proto,
+      host: host || current.nasConnection?.host || '',
+      port: safePort,
+      username: effectiveNasUser,
+      secret: effectivePass || current.nasConnection?.secret || '',
+      fritzUsername: effectiveNasUser,
+      fritzPassword: effectivePass || current.nasConnection?.fritzPassword,
+      backendPath,
+      backendProvisioned: true,
+      storageBridgeMode: true,
+    },
+    updatedAt: nowIso,
+  };
+
+  let remoteSaved = false;
+  if (host && effectivePass) {
+    try {
+      const wr = await writeFileToNasBridge({
+        protocol: proto,
+        host,
+        port: safePort,
+        shareOrPath: proto === 'fritz_upnp' ? 'FRITZ.NAS' : nextBuf.nasConnection?.shareOrPath || '/',
+        username: effectiveNasUser,
+        password: effectivePass,
+        secret: effectivePass,
+        fritzPassword: effectivePass,
+        domainOrWorkgroup: nextBuf.nasConnection?.domainOrWorkgroup,
+        useTls,
+        targetPath: `${backendPath}/config/setup-state.json`,
+        content: JSON.stringify(
+          {
+            setupCompleted: true,
+            setupCompletedAt: nextBuf.setupCompletedAt,
+            completedMode: options?.autoCompleted ? 'auto' : 'manual',
+            host,
+            protocol: proto,
+            backendPath,
+            username: nextBuf.user.username,
+            displayName: nextBuf.user.displayName,
+            updatedAt: nowIso,
+          },
+          null,
+          2
+        ),
+        contentType: 'application/json; charset=utf-8',
+      });
+      remoteSaved = Boolean(wr.ok);
+    } catch {
+      remoteSaved = false;
+    }
+  }
+
+  writeLocalOnboardingBuffer(nextBuf);
+  return { ok: true, buffer: nextBuf, remoteSaved };
 }
 
 function generateLocalId(prefix: string): string {
@@ -802,6 +1053,12 @@ export async function testAndTransferLocalBufferToNas(options: {
         if (remoteWriteVerified) {
           saveLocalProvisionedBackendFolder(directHost, nextProtocol, resolvedBackendPath);
         }
+        const canAutoFinishSetup = Boolean(
+          remoteWriteVerified &&
+            directHost &&
+            bridgeEffectivePass &&
+            options.buffer.user.username.trim()
+        );
         const updatedBuffer: LocalOnboardingBuffer = {
           ...options.buffer,
           mode: remoteWriteVerified
@@ -809,6 +1066,11 @@ export async function testAndTransferLocalBufferToNas(options: {
             : options.buffer.mode === 'storage_bridge_active'
               ? 'storage_bridge_active'
               : 'pending_nas_sync',
+          setupCompleted: canAutoFinishSetup ? true : options.buffer.setupCompleted,
+          setupCompletedAt: canAutoFinishSetup
+            ? (options.buffer.setupCompletedAt || nowIso)
+            : options.buffer.setupCompletedAt ?? null,
+          autoBackgroundCheck: canAutoFinishSetup ? false : options.buffer.autoBackgroundCheck,
           serverUrl: rawServerInput ? normalizeNasBaseUrl(rawServerInput) || directHost : options.buffer.serverUrl || directHost,
           nasConnection: {
             protocol: nextProtocol,

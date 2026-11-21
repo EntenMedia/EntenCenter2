@@ -138,9 +138,12 @@ import { initDeviceDisplayListener } from './lib/deviceDisplay';
 import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
 import {
   clearLocalOnboardingBuffer,
+  evaluateNasSetupCompleteness,
   hydrateLocalOnboardingBufferFromIndexedDb,
   isConfirmedStorageBridge,
   isLocalFallbackToken,
+  markNasSetupCompleted,
+  type NasSetupMissingItem,
   readLocalOnboardingBuffer,
   testAndTransferLocalBufferToNas,
   toNasUserFromBuffer,
@@ -571,6 +574,14 @@ export default function App() {
   );
   const [hydratedBackendPath, setHydratedBackendPath] = useState<string | null>(null);
   const [fallbackCardExpanded, setFallbackCardExpanded] = useState(false);
+  const [manualSetupReopen, setManualSetupReopen] = useState(false);
+  const [setupFinishBusy, setSetupFinishBusy] = useState(false);
+  const [setupChecklistMissing, setSetupChecklistMissing] = useState<NasSetupMissingItem[]>([]);
+  const [setupPromptDisplayName, setSetupPromptDisplayName] = useState<string>(
+    () => readLocalOnboardingBuffer()?.user?.displayName ?? ''
+  );
+  const isSetupCompleted = Boolean(fallbackBuffer?.setupCompleted);
+  const showSetupBanner = isFallbackMode && (!isSetupCompleted || manualSetupReopen);
 
   const activeBridgeTarget = useMemo(() => {
     const conn = fallbackBuffer?.nasConnection;
@@ -631,6 +642,11 @@ export default function App() {
       const latest = readLocalOnboardingBuffer();
       setFallbackBuffer(latest);
       setProvisionedRevision((r) => r + 1);
+      if (latest?.setupCompleted) {
+        setManualSetupReopen(false);
+        setFallbackCardExpanded(false);
+        setSetupChecklistMissing([]);
+      }
       if (latest?.nasConnection?.host) {
         setFallbackServerInput((prev) => prev || latest.serverUrl || latest.nasConnection?.host || '');
         setFallbackFritzUser((prev) => prev || latest.nasConnection?.username || '');
@@ -647,6 +663,16 @@ export default function App() {
       window.removeEventListener('storage', syncFromStorage);
     };
   }, []);
+
+  useEffect(() => {
+    if (!fallbackSyncNotice || !isSetupCompleted) return;
+    const timer = window.setTimeout(() => {
+      setFallbackSyncNotice(null);
+    }, 8000);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [fallbackSyncNotice, isSetupCompleted]);
 
   useEffect(() => {
     if (!effectiveBridgeHost) return;
@@ -1038,28 +1064,66 @@ export default function App() {
               const latestBuf = readLocalOnboardingBuffer();
               if (
                 latestBuf &&
-                (discovered.hasProfile || discovered.hasManifest || discovered.hasConfig) &&
-                (latestBuf.mode !== 'storage_bridge_active' ||
-                  !latestBuf.nasSyncedAt ||
-                  latestBuf.syncedBackendPath !== discovered.backendPath)
+                (discovered.hasProfile || discovered.hasManifest || discovered.hasConfig)
               ) {
-                const updatedBuf: LocalOnboardingBuffer = {
-                  ...latestBuf,
-                  mode: 'storage_bridge_active',
-                  nasSyncedAt: latestBuf.nasSyncedAt || new Date().toISOString(),
-                  syncedBackendPath: discovered.backendPath,
-                  nasConnection: latestBuf.nasConnection
-                    ? {
-                        ...latestBuf.nasConnection,
-                        backendPath: discovered.backendPath,
-                        backendProvisioned: true,
-                        storageBridgeMode: true,
+                const completeness = evaluateNasSetupCompleteness({
+                  buffer: latestBuf,
+                  overrideHost: targetHost,
+                  overrideUsername: bridgeTargetForLoad.username,
+                  overridePassword: bridgeTargetForLoad.password,
+                  overrideBackendPath: discovered.backendPath,
+                  connectionOnline: true,
+                  remoteBackendVerified: true,
+                });
+                const wasAlreadyCompleted = Boolean(latestBuf.setupCompleted);
+                const shouldAutoComplete = completeness.complete;
+                if (
+                  latestBuf.mode !== 'storage_bridge_active' ||
+                  !latestBuf.nasSyncedAt ||
+                  latestBuf.syncedBackendPath !== discovered.backendPath ||
+                  (shouldAutoComplete && !latestBuf.setupCompleted)
+                ) {
+                  if (shouldAutoComplete) {
+                    void markNasSetupCompleted({
+                      buffer: latestBuf,
+                      backendPath: discovered.backendPath,
+                      host: targetHost,
+                      username: bridgeTargetForLoad.username,
+                      password: bridgeTargetForLoad.password,
+                      autoCompleted: true,
+                    }).then((done) => {
+                      if (done.buffer) {
+                        setFallbackBuffer(done.buffer);
+                        setFallbackCardExpanded(false);
+                        setManualSetupReopen(false);
+                        setSetupChecklistMissing([]);
+                        if (!wasAlreadyCompleted) {
+                          setFallbackSyncNotice(
+                            `Einrichtung automatisch abgeschlossen — ${targetHost} (${discovered.backendPath}) ist aktiv.`
+                          );
+                        }
                       }
-                    : latestBuf.nasConnection,
-                  updatedAt: new Date().toISOString(),
-                };
-                writeLocalOnboardingBuffer(updatedBuf);
-                setFallbackBuffer(updatedBuf);
+                    });
+                  } else {
+                    const updatedBuf: LocalOnboardingBuffer = {
+                      ...latestBuf,
+                      mode: 'storage_bridge_active',
+                      nasSyncedAt: latestBuf.nasSyncedAt || new Date().toISOString(),
+                      syncedBackendPath: discovered.backendPath,
+                      nasConnection: latestBuf.nasConnection
+                        ? {
+                            ...latestBuf.nasConnection,
+                            backendPath: discovered.backendPath,
+                            backendProvisioned: true,
+                            storageBridgeMode: true,
+                          }
+                        : latestBuf.nasConnection,
+                      updatedAt: new Date().toISOString(),
+                    };
+                    writeLocalOnboardingBuffer(updatedBuf);
+                    setFallbackBuffer(updatedBuf);
+                  }
+                }
               }
             })
             .catch(() => null);
@@ -2053,10 +2117,14 @@ export default function App() {
             if (res.remoteWriteVerified) {
               setFallbackSyncError(null);
               setFallbackCardExpanded(false);
+              setManualSetupReopen(false);
+              setSetupChecklistMissing([]);
               setFallbackSyncNotice(
-                res.alreadySyncedOnNas
-                  ? `NAS-Backend unter ${mount} erkannt & abgeglichen (${res.transferredFilesCount ?? 0} Dateien verifiziert · ${res.resolvedServerUrl ?? effectiveBridgeHost}).`
-                  : `${res.wokeUp ? 'NAS geweckt & ' : ''}Daten erfolgreich auf das NAS übertragen (${res.transferredFilesCount ?? 0} Dateien unter ${mount} verifiziert · ${res.resolvedServerUrl ?? effectiveBridgeHost}).`
+                refreshedBuf?.setupCompleted
+                  ? `Einrichtung abgeschlossen & abgeglichen (${mount} · ${res.resolvedServerUrl ?? effectiveBridgeHost}).`
+                  : res.alreadySyncedOnNas
+                    ? `NAS-Backend unter ${mount} erkannt & abgeglichen (${res.transferredFilesCount ?? 0} Dateien verifiziert · ${res.resolvedServerUrl ?? effectiveBridgeHost}).`
+                    : `${res.wokeUp ? 'NAS geweckt & ' : ''}Daten erfolgreich auf das NAS übertragen (${res.transferredFilesCount ?? 0} Dateien unter ${mount} verifiziert · ${res.resolvedServerUrl ?? effectiveBridgeHost}).`
               );
               if (refreshedBuf) {
                 void loadAllNasData(res.token);
@@ -2280,9 +2348,241 @@ export default function App() {
     [fallbackBuffer]
   );
 
+  const handleCompleteSetupAndExit = useCallback(
+    async (forceIgnoreMissing = false) => {
+      const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+      if (!current || setupFinishBusy) return;
+      setSetupFinishBusy(true);
+      setFallbackSyncError(null);
+      try {
+        const enteredHost =
+          cleanHostOnly(fallbackServerInput) ||
+          cleanHostOnly(current.nasConnection?.host) ||
+          cleanHostOnly(current.serverUrl) ||
+          cleanHostOnly(effectiveBridgeHost);
+        const enteredUser = (fallbackFritzUser || current.nasConnection?.username || '').trim();
+        const enteredPass =
+          fallbackFritzPass ||
+          current.nasConnection?.fritzPassword ||
+          current.nasConnection?.secret ||
+          '';
+        const enteredDisplayName =
+          (setupPromptDisplayName || current.user.displayName || current.user.username).trim();
+
+        const patchedBuf: LocalOnboardingBuffer = {
+          ...current,
+          serverUrl: fallbackServerInput.trim()
+            ? normalizeNasBaseUrl(fallbackServerInput) || fallbackServerInput.trim()
+            : current.serverUrl,
+          user: {
+            ...current.user,
+            displayName: enteredDisplayName || current.user.username,
+          },
+          nasConnection: current.nasConnection
+            ? {
+                ...current.nasConnection,
+                host: enteredHost || current.nasConnection.host,
+                username: enteredUser,
+                secret: enteredPass || current.nasConnection.secret,
+                fritzUsername: enteredUser,
+                fritzPassword: enteredPass || current.nasConnection.fritzPassword,
+              }
+            : enteredHost
+              ? {
+                  protocol: 'fritz_upnp',
+                  host: enteredHost,
+                  port: '80',
+                  shareOrPath: 'FRITZ.NAS',
+                  username: enteredUser,
+                  secret: enteredPass,
+                  fritzUsername: enteredUser,
+                  fritzPassword: enteredPass,
+                  useTls: false,
+                  storageBridgeMode: true,
+                }
+              : null,
+          updatedAt: new Date().toISOString(),
+        };
+        writeLocalOnboardingBuffer(patchedBuf);
+        setFallbackBuffer(patchedBuf);
+
+        let connectionOnline =
+          nasConnStatus === 'connected' || bridgeHealthStatus === 'online';
+        let remoteBackendVerified = Boolean(
+          hydratedBackendPath ||
+            patchedBuf.nasSyncedAt ||
+            patchedBuf.syncedBackendPath ||
+            patchedBuf.nasConnection?.backendProvisioned
+        );
+        let resolvedMount =
+          effectiveSyncedBackendPath ||
+          patchedBuf.syncedBackendPath ||
+          patchedBuf.nasConnection?.backendPath ||
+          '/EntenCenter-Backend';
+
+        if (!forceIgnoreMissing && enteredHost && enteredPass) {
+          const transferRes = await testAndTransferLocalBufferToNas({
+            buffer: patchedBuf,
+            overrideServerUrl: fallbackServerInput.trim() || patchedBuf.serverUrl || enteredHost,
+            overrideFritzCreds: {
+              username: enteredUser || undefined,
+              password: enteredPass,
+            },
+          }).catch(() => null);
+
+          if (transferRes?.ok && transferRes.token && transferRes.user) {
+            if (!isLocalFallbackToken(transferRes.token)) {
+              persistStoredSession(transferRes.token, transferRes.user);
+              setToken(transferRes.token);
+              setUser(transferRes.user);
+              setFallbackBuffer(null);
+              setManualSetupReopen(false);
+              setFallbackCardExpanded(false);
+              setSetupChecklistMissing([]);
+              setFallbackSyncNotice('Einrichtung abgeschlossen! Daten direkt aufs NAS übertragen.');
+              return;
+            }
+            connectionOnline = true;
+            if (transferRes.remoteWriteVerified) {
+              remoteBackendVerified = true;
+            }
+            if (transferRes.syncedBackendPath) {
+              resolvedMount = transferRes.syncedBackendPath;
+              setHydratedBackendPath(resolvedMount);
+              setNasMountPath(resolvedMount);
+            }
+            if (typeof transferRes.latencyMs === 'number') {
+              setNasLatencyMs(transferRes.latencyMs);
+            }
+            setBridgeHealthStatus('online');
+            setNasConnStatus('connected');
+          }
+        }
+
+        const latestBuf = readLocalOnboardingBuffer() ?? patchedBuf;
+        const completeness = evaluateNasSetupCompleteness({
+          buffer: latestBuf,
+          overrideHost: enteredHost,
+          overrideUsername: enteredUser,
+          overridePassword: enteredPass,
+          overrideDisplayName: enteredDisplayName,
+          overrideBackendPath: resolvedMount,
+          connectionOnline,
+          remoteBackendVerified,
+        });
+
+        if (!completeness.complete && !forceIgnoreMissing) {
+          setSetupChecklistMissing(completeness.missing);
+          setFallbackCardExpanded(true);
+          setManualSetupReopen(true);
+          setFallbackSyncError(
+            `Für den Abschluss der Einrichtung fehlen noch ${completeness.missing.length} Angabe(n). Bitte unten ergänzen oder prüfen.`
+          );
+          return;
+        }
+
+        const done = await markNasSetupCompleted({
+          buffer: latestBuf,
+          backendPath: completeness.resolvedBackendPath || resolvedMount,
+          host: completeness.resolvedHost || enteredHost,
+          username: enteredUser,
+          password: enteredPass,
+          displayName: enteredDisplayName,
+          autoCompleted: false,
+        });
+        if (done.buffer) {
+          setFallbackBuffer(done.buffer);
+          const nextUser = toNasUserFromBuffer(done.buffer);
+          setUser(nextUser);
+          persistStoredSession(done.buffer.localToken, nextUser);
+        }
+        setSetupChecklistMissing([]);
+        setFallbackSyncError(null);
+        setFallbackCardExpanded(false);
+        setManualSetupReopen(false);
+        setFallbackSyncNotice(
+          `Einrichtung abgeschlossen & Bridge-Modus beendet (${completeness.resolvedHost || enteredHost} · ${completeness.resolvedBackendPath || resolvedMount}).`
+        );
+      } finally {
+        setSetupFinishBusy(false);
+      }
+    },
+    [
+      bridgeHealthStatus,
+      effectiveBridgeHost,
+      effectiveSyncedBackendPath,
+      fallbackBuffer,
+      fallbackFritzPass,
+      fallbackFritzUser,
+      fallbackServerInput,
+      hydratedBackendPath,
+      nasConnStatus,
+      setupFinishBusy,
+      setupPromptDisplayName,
+    ]
+  );
+
+  // Automatisierter Abschluss sobald FRITZ!NAS online + EntenCenter-Backend verifiziert + Zugangsdaten vorhanden sind
+  useEffect(() => {
+    if (!isFallbackMode || isSetupCompleted || !fallbackBuffer) return;
+    const connectionOnline = nasConnStatus === 'connected' || bridgeHealthStatus === 'online';
+    const backendVerified = Boolean(
+      hydratedBackendPath ||
+        (fallbackBuffer.nasSyncedAt &&
+          (fallbackBuffer.syncedBackendPath || fallbackBuffer.nasConnection?.backendPath))
+    );
+    if (!connectionOnline || !backendVerified) return;
+    const completeness = evaluateNasSetupCompleteness({
+      buffer: fallbackBuffer,
+      overrideHost: effectiveBridgeHost,
+      overrideUsername: fallbackFritzUser,
+      overridePassword: fallbackFritzPass,
+      overrideBackendPath: effectiveSyncedBackendPath || undefined,
+      connectionOnline,
+      remoteBackendVerified: backendVerified,
+    });
+    if (!completeness.complete) return;
+    let cancelled = false;
+    void markNasSetupCompleted({
+      buffer: fallbackBuffer,
+      backendPath: completeness.resolvedBackendPath,
+      host: completeness.resolvedHost,
+      username: fallbackFritzUser.trim() || fallbackBuffer.nasConnection?.username,
+      password:
+        fallbackFritzPass ||
+        fallbackBuffer.nasConnection?.fritzPassword ||
+        fallbackBuffer.nasConnection?.secret,
+      autoCompleted: true,
+    }).then((done) => {
+      if (cancelled || !done.buffer) return;
+      setFallbackBuffer(done.buffer);
+      setFallbackCardExpanded(false);
+      setManualSetupReopen(false);
+      setSetupChecklistMissing([]);
+      setFallbackSyncError(null);
+      setFallbackSyncNotice(
+        `Einrichtung automatisch abgeschlossen & Bridge-Modus beendet (${completeness.resolvedHost} · ${completeness.resolvedBackendPath}).`
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    bridgeHealthStatus,
+    effectiveBridgeHost,
+    effectiveSyncedBackendPath,
+    fallbackBuffer,
+    fallbackFritzPass,
+    fallbackFritzUser,
+    hydratedBackendPath,
+    isFallbackMode,
+    isSetupCompleted,
+    nasConnStatus,
+  ]);
+
   // Automatisierter Background-Check im lokalen Fallback-Modus (nur solange Daten noch nicht aufs NAS übertragen wurden)
   useEffect(() => {
-    if (!isFallbackMode || !fallbackAutoCheck || !fallbackBuffer || isNasStorageSynced) return;
+    if (!isFallbackMode || isSetupCompleted || !fallbackAutoCheck || !fallbackBuffer || isNasStorageSynced) return;
     const effectiveTarget = (fallbackServerInput.trim() || fallbackBuffer.serverUrl).trim();
     if (isNativeAndroidShell() && !effectiveTarget) {
       return;
@@ -2303,6 +2603,7 @@ export default function App() {
     handleSyncFallbackBufferToNas,
     isFallbackMode,
     isNasStorageSynced,
+    isSetupCompleted,
   ]);
 
   const handleAuthenticated = (newToken: string, loggedInUser: NasUser) => {
@@ -3750,12 +4051,16 @@ export default function App() {
                       ? 'Wecke NAS aus dem Ruhemodus…'
                       : nasConnStatus === 'connected'
                         ? isFallbackMode
-                          ? `${bridgeTransportLabel || 'FRITZ!NAS / Storage-Bridge Online'}`
+                          ? isSetupCompleted
+                            ? 'FRITZ!NAS Direkt Online'
+                            : `${bridgeTransportLabel || 'FRITZ!NAS / Storage-Bridge Online'}`
                           : `Verbunden (${nasTransport === 'websocket' ? 'WebSocket' : 'Polling'})`
                         : bridgeHealthStatus === 'sleeping'
                           ? 'NAS möglicherweise im Ruhemodus — tippen zum Aufwecken'
                           : isFallbackMode && isBridgeActive
-                            ? 'Storage-Bridge bereit'
+                            ? isSetupCompleted
+                              ? 'NAS Direkt bereit'
+                              : 'Storage-Bridge bereit'
                             : nasConnStatus === 'offline'
                               ? 'Offline'
                               : 'Verbinde...'
@@ -3800,7 +4105,9 @@ export default function App() {
                           effectiveBridgeHost.includes('fritz') ||
                           effectiveBridgeHost.startsWith('192.168.178.')
                           ? 'FRITZ!NAS Online'
-                          : 'Storage-Bridge'
+                          : isSetupCompleted
+                            ? 'NAS Online'
+                            : 'Storage-Bridge'
                         : nasConnStatus === 'connected'
                           ? nasTransport === 'websocket'
                             ? 'NAS Live'
@@ -3808,7 +4115,9 @@ export default function App() {
                           : bridgeHealthStatus === 'sleeping'
                             ? 'NAS Ruhemodus'
                             : isFallbackMode && isBridgeActive
-                              ? 'Bridge Bereit'
+                              ? isSetupCompleted
+                                ? 'NAS Bereit'
+                                : 'Bridge Bereit'
                               : nasConnStatus === 'offline'
                                 ? 'NAS Offline'
                                 : 'Verbinde...'}
@@ -3847,11 +4156,15 @@ export default function App() {
                           ? 'Wecke NAS aus Ruhemodus…'
                           : isFallbackMode
                             ? nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
-                              ? 'FRITZ!NAS / Bridge Online'
+                              ? isSetupCompleted
+                                ? 'FRITZ!NAS Verbunden'
+                                : 'FRITZ!NAS / Bridge Online'
                               : bridgeHealthStatus === 'sleeping'
                                 ? 'Ruhemodus / Standby'
                                 : isNasStorageSynced || isBridgeActive
-                                  ? 'Storage-Bridge aktiv'
+                                  ? isSetupCompleted
+                                    ? 'NAS Direkt aktiv'
+                                    : 'Storage-Bridge aktiv'
                                   : 'On-Device-Puffer bereit'
                             : nasConnStatus === 'connected'
                               ? 'Verbunden'
@@ -3866,10 +4179,12 @@ export default function App() {
                         <span>Kanal</span>
                         <span className="text-slate-200 font-medium text-right max-w-[205px] truncate">
                           {isFallbackMode
-                            ? bridgeTransportLabel ||
-                              (nasConnStatus === 'connected' || isBridgeActive
-                                ? 'FRITZ!NAS / Storage-Bridge (Direkt)'
-                                : 'On-Device-Puffer')
+                            ? isSetupCompleted
+                              ? 'FRITZ!NAS Direkt (SMB :445 + Web)'
+                              : bridgeTransportLabel ||
+                                (nasConnStatus === 'connected' || isBridgeActive
+                                  ? 'FRITZ!NAS / Storage-Bridge (Direkt)'
+                                  : 'On-Device-Puffer')
                             : nasTransport === 'websocket'
                               ? 'WebSocket (/ws/nas-status)'
                               : 'HTTP-Polling (Fallback)'}
@@ -3966,6 +4281,34 @@ export default function App() {
                             : 'FRITZ!NAS aufwecken (Ruhemodus)'}
                         </span>
                       </button>
+
+                      {isFallbackMode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!isSetupCompleted) {
+                              setNasStatusMenuOpen(false);
+                              void handleCompleteSetupAndExit(false);
+                            } else {
+                              setManualSetupReopen(true);
+                              setFallbackCardExpanded(true);
+                              setNasStatusMenuOpen(false);
+                            }
+                          }}
+                          className={`w-full py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                            !isSetupCompleted
+                              ? 'bg-emerald-400 hover:bg-emerald-300 border-emerald-400 text-slate-950'
+                              : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200'
+                          }`}
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>
+                            {!isSetupCompleted
+                              ? 'Profileinrichtung abschließen & beenden'
+                              : 'NAS-Einrichtung & Backend-Optionen öffnen'}
+                          </span>
+                        </button>
+                      )}
 
                       <div className="flex items-center justify-between text-[11px] text-slate-400 pt-0.5">
                         <button
@@ -4636,9 +4979,9 @@ export default function App() {
             </div>
           )}
 
-          {isFallbackMode && isNasStorageSynced && !fallbackCardExpanded && (
+          {showSetupBanner && isNasStorageSynced && !fallbackCardExpanded && (
             <section
-              aria-label="NAS-Storage-Bridge aktiv und synchronisiert"
+              aria-label="NAS-Einrichtung bereit zum Abschluss"
               className="rounded-2xl bg-[#121722] border border-emerald-500/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
             >
               <div className="flex flex-wrap items-center gap-2.5 min-w-0">
@@ -4656,9 +4999,24 @@ export default function App() {
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  disabled={setupFinishBusy}
+                  onClick={() => void handleCompleteSetupAndExit(false)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-slate-950 text-[11px] font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>
+                    {setupFinishBusy
+                      ? 'Prüfe & schließe ab…'
+                      : isSetupCompleted
+                        ? 'Einrichtungs-Panel schließen'
+                        : 'Profileinrichtung abschließen & beenden'}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   disabled={fallbackSyncBusy}
                   onClick={() => void handleSyncFallbackBufferToNas(false)}
-                  className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/40 text-[11px] font-medium text-emerald-200 flex items-center gap-1.5 transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/40 text-[11px] font-medium text-emerald-200 flex items-center gap-1.5 transition-colors"
                 >
                   <RefreshCw className={`w-3 h-3 ${fallbackSyncBusy ? 'animate-spin' : ''}`} />
                   <span>Abgleichen</span>
@@ -4666,7 +5024,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => openAppProvisionDialog()}
-                  className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-sky-200 flex items-center gap-1.5 transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-sky-200 flex items-center gap-1.5 transition-colors"
                 >
                   <FolderTree className="w-3 h-3 text-sky-400" />
                   <span>Dateistruktur</span>
@@ -4674,7 +5032,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setFallbackCardExpanded(true)}
-                  className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 transition-colors"
                 >
                   Optionen
                 </button>
@@ -4682,9 +5040,9 @@ export default function App() {
             </section>
           )}
 
-          {isFallbackMode && (!isNasStorageSynced || fallbackCardExpanded) && (
+          {showSetupBanner && (!isNasStorageSynced || fallbackCardExpanded) && (
             <section
-              aria-label="Lokaler Fallback-Modus und nachträglicher NAS-Verbindungstest"
+              aria-label="NAS-Einrichtung und Verbindungstest"
               className={`rounded-2xl bg-[#121722] border p-4 sm:p-5 space-y-3 ${
                 nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
                   ? 'border-emerald-500/40'
@@ -4705,8 +5063,8 @@ export default function App() {
                         : fallbackBuffer?.nasConnection?.storageBridgeMode ||
                             fallbackBuffer?.nasConnection?.backendProvisioned ||
                             matchedProvisionedEntry
-                          ? 'NAS-Storage-Bridge bereit (ohne :3000-Abbruch)'
-                          : 'Lokaler Fallback-Modus aktiv (On-Device-Puffer)'}
+                          ? 'NAS-Verbindung bereit — Einrichtung prüfen & abschließen'
+                          : 'Lokaler Einrichtungs- & Fallback-Modus (On-Device-Puffer)'}
                     </h2>
                     {effectiveSyncedBackendPath && (
                       <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-mono text-emerald-300">
@@ -4716,18 +5074,34 @@ export default function App() {
                   </div>
                   <p className="text-xs text-slate-300">
                     {nasConnStatus === 'connected' || bridgeHealthStatus === 'online'
-                      ? `Direkte Verbindung über ${bridgeTransportLabel || 'FRITZ!NAS / SMB Storage-Bridge'} aktiv — kein EntenCenter-:3000-Server erforderlich.`
-                      : 'Du arbeitest ohne Verbindungsabbruch weiter. Wenn dein NAS im Ruhemodus ist oder kein :3000-Backend mitbringt, kannst du es hier aufwecken oder die NAS-Dateistruktur öffnen.'}
+                      ? `Direkte Verbindung über ${bridgeTransportLabel || 'FRITZ!NAS / SMB2'} aktiv — kein EntenCenter-:3000-Server erforderlich. Klicke auf „Profileinrichtung abschließen & beenden“, um den Einrichtungs- und Bridge-Modus zu schließen.`
+                      : 'Wenn dein NAS im Ruhemodus ist oder noch Angaben fehlen, kannst du diese hier ergänzen und danach die Einrichtung sauber abschließen.'}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {isNasStorageSynced && (
+                  <button
+                    type="button"
+                    disabled={setupFinishBusy}
+                    onClick={() => void handleCompleteSetupAndExit(false)}
+                    className="px-3.5 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-slate-950 text-[11px] font-semibold flex items-center gap-1.5 transition-colors"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>
+                      {setupFinishBusy
+                        ? 'Prüfe & schließe ab…'
+                        : 'Profileinrichtung abschließen & beenden'}
+                    </span>
+                  </button>
+                  {(isNasStorageSynced || isSetupCompleted) && (
                     <button
                       type="button"
-                      onClick={() => setFallbackCardExpanded(false)}
+                      onClick={() => {
+                        setFallbackCardExpanded(false);
+                        if (isSetupCompleted) setManualSetupReopen(false);
+                      }}
                       className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/40 text-[11px] text-emerald-200 shrink-0"
                     >
-                      Einklappen
+                      {isSetupCompleted ? 'Schließen' : 'Einklappen'}
                     </button>
                   )}
                   <button
@@ -4908,7 +5282,8 @@ export default function App() {
                 fallbackDiagnosis?.fritzBoxInfo?.detected ||
                 fallbackBuffer?.nasConnection?.protocol === 'fritz_upnp' ||
                 fallbackServerInput.toLowerCase().includes('fritz') ||
-                fallbackServerInput.includes('192.168.178.')) && (
+                fallbackServerInput.includes('192.168.178.') ||
+                setupChecklistMissing.some((m) => m.key === 'nas_credentials')) && (
                 <div className="rounded-xl bg-[#0B0E14]/90 border border-sky-500/40 p-3 space-y-2 text-slate-200">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <span className="text-[11px] font-semibold text-sky-200 flex items-center gap-1.5">
@@ -5076,6 +5451,84 @@ export default function App() {
                     {fallbackFritzResult && (
                       <span className="text-[11px] text-sky-200">{fallbackFritzResult}</span>
                     )}
+                  </div>
+                </div>
+              )}
+
+              {setupChecklistMissing.length > 0 && (
+                <div className="rounded-xl bg-amber-500/10 border border-amber-400/50 p-3.5 space-y-2.5 text-xs text-amber-100">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-amber-200">
+                        Noch fehlende Angaben für den Abschluss der Einrichtung
+                      </p>
+                      <p className="text-[11px] text-slate-300 mt-0.5">
+                        Bitte ergänze die fehlenden Punkte unten und klicke erneut auf „Prüfen &amp; Einrichtung abschließen“.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSetupChecklistMissing([])}
+                      className="text-[11px] text-slate-400 hover:text-white shrink-0"
+                    >
+                      Ausblenden
+                    </button>
+                  </div>
+
+                  <ul className="space-y-1.5 text-[11px]">
+                    {setupChecklistMissing.map((item) => (
+                      <li
+                        key={item.key}
+                        className="rounded-lg bg-[#0B0E14] border border-amber-400/30 px-2.5 py-2"
+                      >
+                        <span className="font-semibold text-amber-300">{item.label}: </span>
+                        <span className="text-slate-300">{item.detail}</span>
+                      </li>
+                    ))}
+                  </ul>
+
+                  {setupChecklistMissing.some((m) => m.key === 'profile') && (
+                    <div className="space-y-1">
+                      <label className="block text-[11px] text-slate-300">
+                        Profil-Anzeigename
+                      </label>
+                      <input
+                        type="text"
+                        value={setupPromptDisplayName}
+                        onChange={(e) => setSetupPromptDisplayName(e.target.value)}
+                        placeholder="z. B. Marc"
+                        className="w-full px-2.5 py-1.5 rounded bg-[#0B0E14] border border-slate-700 text-xs text-white"
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {setupChecklistMissing.some((m) => m.key === 'backend_path') && (
+                      <button
+                        type="button"
+                        onClick={() => openAppProvisionDialog()}
+                        className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[11px] font-semibold flex items-center gap-1.5"
+                      >
+                        <FolderTree className="w-3.5 h-3.5" />
+                        <span>Backend-Ordner auf NAS anlegen</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={setupFinishBusy}
+                      onClick={() => void handleCompleteSetupAndExit(false)}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 disabled:opacity-60 text-slate-950 text-[11px] font-semibold"
+                    >
+                      {setupFinishBusy ? 'Prüfe…' : 'Prüfen & Einrichtung abschließen'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={setupFinishBusy}
+                      onClick={() => void handleCompleteSetupAndExit(true)}
+                      className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300"
+                    >
+                      Trotzdem manuell abschließen &amp; beenden
+                    </button>
                   </div>
                 </div>
               )}
@@ -5504,12 +5957,22 @@ export default function App() {
                 updatedCredentials.useTls
               )
             );
+            const nowIso = new Date().toISOString();
+            const hasFullSetup = Boolean(
+              result.remoteWriteOk &&
+                effectiveHost &&
+                (updatedCredentials.fritzPassword || updatedCredentials.secret) &&
+                current.user.username.trim()
+            );
             const updated: LocalOnboardingBuffer = {
               ...current,
               mode: result.remoteWriteOk ? 'storage_bridge_active' : current.mode,
+              setupCompleted: hasFullSetup ? true : current.setupCompleted,
+              setupCompletedAt: hasFullSetup ? (current.setupCompletedAt || nowIso) : current.setupCompletedAt,
+              autoBackgroundCheck: hasFullSetup ? false : current.autoBackgroundCheck,
               ...(result.remoteWriteOk
                 ? {
-                    nasSyncedAt: current.nasSyncedAt || new Date().toISOString(),
+                    nasSyncedAt: current.nasSyncedAt || nowIso,
                     syncedBackendPath: result.backendPath,
                   }
                 : {}),
@@ -5526,10 +5989,15 @@ export default function App() {
                 backendProvisioned: true,
                 storageBridgeMode: true,
               },
-              updatedAt: new Date().toISOString(),
+              updatedAt: nowIso,
             };
             writeLocalOnboardingBuffer(updated);
             setFallbackBuffer(updated);
+            if (hasFullSetup) {
+              setManualSetupReopen(false);
+              setFallbackCardExpanded(false);
+              setSetupChecklistMissing([]);
+            }
           }
           if (result.remoteWriteOk) {
             setHydratedBackendPath(result.backendPath);
@@ -5539,9 +6007,9 @@ export default function App() {
           }
           setFallbackSyncError(null);
           setFallbackSyncNotice(
-            `EntenCenter-Backend unter "${result.backendPath}" eingerichtet (${
-              result.remoteWriteOk ? 'direkt auf dem NAS gespeichert' : 'Storage-Bridge aktiv'
-            }). Die NAS-Verbindung bleibt ohne Abbruch bestehen.`
+            result.remoteWriteOk
+              ? `EntenCenter-Backend unter "${result.backendPath}" eingerichtet & Einrichtung abgeschlossen.`
+              : `EntenCenter-Backend unter "${result.backendPath}" vorgemerkt.`
           );
         }}
       />
