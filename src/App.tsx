@@ -95,19 +95,20 @@ import {
   DEFAULT_ALTERNATIVE_PORTS,
   LOCAL_BUFFER_UPDATED_EVENT,
   cleanHostOnly,
+  discoverAndHydrateBackendFromNasBridge,
   fritzBoxChallengeLoginNative,
   fritzBoxDirectLoginWithSession,
   getAutoPortFallbackEnabled,
   getEffectiveNasOrigin,
   getPreferredAlternativePort,
   getStoredSharedNasCertificate,
+  inferMimeTypeFromPath,
   isLocalOrLanHost,
   isNativeAndroidShell,
   type NativeServerDiagnosis,
   normalizeNasBaseUrl,
   probeBridgeNasHealth,
   readAllLocalProvisionedBackends,
-  readFileFromNasBridge,
   readLocalBridgeCatalog,
   readLocalBridgeScanSettings,
   readLocalProvisionedBackendForHost,
@@ -115,8 +116,11 @@ import {
   refreshSharedNasCertificateFromNas,
   resolveNasUrl,
   resolveNasWsUrl,
+  resolvePlayableNasMediaUrl,
   runDeepNetworkDiagnostics,
   saveLocalBridgeCatalog,
+  saveLocalBridgePathSettings,
+  saveLocalBridgeScanSettings,
   saveLocalProvisionedBackendFolder,
   saveNasMacAddress,
   sanitizeNasPortForProtocol,
@@ -125,6 +129,7 @@ import {
   setAutoPortFallbackEnabled,
   setNasBaseUrl,
   setPreferredAlternativePort,
+  stripEphemeralMediaUrlForCatalog,
   upsertLocalBridgeCatalogItems,
   wakeNasFromSleep,
   writeFileToNasBridge,
@@ -460,6 +465,56 @@ export default function App() {
       matchedProvisionedEntry ||
       bridgeHealthStatus === 'online'
   );
+  const [hydratedBackendPath, setHydratedBackendPath] = useState<string | null>(null);
+  const [fallbackCardExpanded, setFallbackCardExpanded] = useState(false);
+
+  const activeBridgeTarget = useMemo(() => {
+    const conn = fallbackBuffer?.nasConnection;
+    const host = effectiveBridgeHost || cleanHostOnly(conn?.host);
+    const password = fallbackFritzPass || conn?.fritzPassword || conn?.secret || '';
+    if (!host || !password) return null;
+    const protocol = conn?.protocol ?? matchedProvisionedEntry?.protocol ?? 'fritz_upnp';
+    const useTls = protocol === 'smb' ? false : Boolean(conn?.useTls);
+    const port = String(
+      sanitizeNasPortForProtocol(
+        protocol,
+        conn?.port || (protocol === 'smb' ? '445' : useTls ? '443' : '80'),
+        useTls
+      )
+    );
+    return {
+      protocol,
+      host,
+      port,
+      shareOrPath: protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+      username: (fallbackFritzUser.trim() || conn?.username || '').trim(),
+      password,
+      secret: password,
+      fritzPassword: password,
+      domainOrWorkgroup: conn?.domainOrWorkgroup,
+      useTls,
+    };
+  }, [
+    effectiveBridgeHost,
+    fallbackBuffer?.nasConnection,
+    fallbackFritzPass,
+    fallbackFritzUser,
+    matchedProvisionedEntry?.protocol,
+  ]);
+
+  const effectiveSyncedBackendPath =
+    hydratedBackendPath ||
+    fallbackBuffer?.syncedBackendPath ||
+    fallbackBuffer?.nasConnection?.backendPath ||
+    matchedProvisionedEntry?.backendPath ||
+    null;
+
+  const isNasStorageSynced = Boolean(
+    isFallbackMode &&
+      (fallbackBuffer?.nasSyncedAt || hydratedBackendPath || fallbackBuffer?.syncedBackendPath) &&
+      !fallbackSyncError
+  );
+
   const [provisionDialogOpen, setProvisionDialogOpen] = useState(false);
   const [provisionDialogTarget, setProvisionDialogTarget] =
     useState<NasBackendProvisionTarget | null>(null);
@@ -754,48 +809,131 @@ export default function App() {
   const loadAllNasData = useCallback(
     async (activeToken: string) => {
       if (isLocalFallbackToken(activeToken)) {
-        const localItems = readLocalBridgeCatalog().map((item) => ({
-          ...item,
-          coverUrl:
-            item.coverUrl ||
-            MARCENTE_ASSETS[
-              item.kind === 'series'
-                ? 'posterCyberBerlin'
-                : item.kind === 'image'
-                  ? 'coverNasBilder'
-                  : item.kind === 'music'
-                    ? 'coverNasMusik'
-                    : item.kind === 'video'
-                      ? 'coverNasVideo'
-                      : item.kind === 'other'
-                        ? 'coverNasSonstiges'
-                        : 'posterDarkMatter'
-            ],
-        }));
-        setLibraryItems(localItems);
-        setLoadingData(false);
         const buf = readLocalOnboardingBuffer();
         const conn = buf?.nasConnection;
         const pass = conn?.fritzPassword || conn?.secret || '';
-        const backendRoot = conn?.backendPath || '/FRITZ/EntenCenter-Backend';
-        if (conn?.host && pass) {
-          void readFileFromNasBridge({
-            protocol: conn.protocol,
-            host: conn.host,
-            port: conn.port,
-            shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
-            username: conn.username,
-            password: pass,
-            fritzPassword: pass,
-            useTls: conn.useTls,
-            targetPath: `${backendRoot.replace(/\/+$/, '')}/config/catalog.json`,
+        const provisionedForHost =
+          readLocalProvisionedBackendForHost(conn?.host || buf?.serverUrl || '') ??
+          readAllLocalProvisionedBackends()[0] ??
+          null;
+        const targetHost =
+          cleanHostOnly(conn?.host) ||
+          cleanHostOnly(buf?.serverUrl) ||
+          cleanHostOnly(provisionedForHost?.host) ||
+          '';
+        const bridgeProto = conn?.protocol ?? provisionedForHost?.protocol ?? 'fritz_upnp';
+        const bridgeUseTls = bridgeProto === 'smb' ? false : Boolean(conn?.useTls);
+        const bridgePort = String(
+          sanitizeNasPortForProtocol(
+            bridgeProto,
+            conn?.port || (bridgeProto === 'smb' ? '445' : bridgeUseTls ? '443' : '80'),
+            bridgeUseTls
+          )
+        );
+        const bridgeTargetForLoad =
+          targetHost && pass
+            ? {
+                protocol: bridgeProto,
+                host: targetHost,
+                port: bridgePort,
+                shareOrPath: bridgeProto === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+                username: (conn?.username || '').trim(),
+                password: pass,
+                secret: pass,
+                fritzPassword: pass,
+                domainOrWorkgroup: conn?.domainOrWorkgroup,
+                useTls: bridgeUseTls,
+              }
+            : null;
+
+        const decorateBridgeItems = (items: NasMediaItem[]): NasMediaItem[] =>
+          items.map((item) => {
+            const fallbackCover =
+              item.coverUrl ||
+              MARCENTE_ASSETS[
+                item.kind === 'series'
+                  ? 'posterCyberBerlin'
+                  : item.kind === 'image'
+                    ? 'coverNasBilder'
+                    : item.kind === 'music'
+                      ? 'coverNasMusik'
+                      : item.kind === 'video'
+                        ? 'coverNasVideo'
+                        : item.kind === 'other'
+                          ? 'coverNasSonstiges'
+                          : 'posterDarkMatter'
+              ];
+            const resolvedUrl = resolvePlayableNasMediaUrl(item, bridgeTargetForLoad, activeToken);
+            const inferredMime =
+              item.uploadedMimeType ||
+              (item.nasPath ? inferMimeTypeFromPath(item.nasPath) : undefined);
+            return {
+              ...item,
+              coverUrl: fallbackCover,
+              uploadedMimeType: inferredMime,
+              mediaUrl: resolvedUrl ?? item.mediaUrl,
+            };
+          });
+
+        setLibraryItems(decorateBridgeItems(readLocalBridgeCatalog()));
+        setLoadingData(false);
+
+        if (bridgeTargetForLoad) {
+          const preferredBackend =
+            buf?.syncedBackendPath ||
+            conn?.backendPath ||
+            provisionedForHost?.backendPath ||
+            '/EntenCenter-Backend';
+          const effectiveUsername = buf?.user?.username || 'admin';
+          void discoverAndHydrateBackendFromNasBridge({
+            target: bridgeTargetForLoad,
+            username: effectiveUsername,
+            preferredBackendPath: preferredBackend,
           })
-            .then((res) => {
-              if (!res.ok || !res.content) return;
-              const parsed = JSON.parse(res.content) as NasMediaItem[];
-              if (Array.isArray(parsed) && parsed.length > 0) {
-                const merged = upsertLocalBridgeCatalogItems(parsed);
-                setLibraryItems(merged);
+            .then((discovered) => {
+              if (!discovered.found) return;
+              setHydratedBackendPath(discovered.backendPath);
+              setNasMountPath(discovered.backendPath);
+              setBridgeHealthStatus('online');
+              setNasConnStatus('connected');
+              setNasLastHeartbeat(new Date().toISOString());
+              saveLocalProvisionedBackendFolder(
+                targetHost,
+                bridgeProto,
+                discovered.backendPath
+              );
+              if (discovered.scanFolderSettings) {
+                saveLocalBridgeScanSettings(discovered.scanFolderSettings);
+              }
+              if (discovered.pathSettings) {
+                saveLocalBridgePathSettings(discovered.pathSettings);
+              }
+              if (Array.isArray(discovered.catalog) && discovered.catalog.length > 0) {
+                const merged = upsertLocalBridgeCatalogItems(discovered.catalog);
+                setLibraryItems(decorateBridgeItems(merged));
+              }
+              const latestBuf = readLocalOnboardingBuffer();
+              if (
+                latestBuf &&
+                (discovered.hasProfile || discovered.hasManifest || discovered.hasConfig) &&
+                (!latestBuf.nasSyncedAt || latestBuf.syncedBackendPath !== discovered.backendPath)
+              ) {
+                const updatedBuf: LocalOnboardingBuffer = {
+                  ...latestBuf,
+                  nasSyncedAt: latestBuf.nasSyncedAt || new Date().toISOString(),
+                  syncedBackendPath: discovered.backendPath,
+                  nasConnection: latestBuf.nasConnection
+                    ? {
+                        ...latestBuf.nasConnection,
+                        backendPath: discovered.backendPath,
+                        backendProvisioned: true,
+                        storageBridgeMode: true,
+                      }
+                    : latestBuf.nasConnection,
+                  updatedAt: new Date().toISOString(),
+                };
+                writeLocalOnboardingBuffer(updatedBuf);
+                setFallbackBuffer(updatedBuf);
               }
             })
             .catch(() => null);
@@ -1720,16 +1858,25 @@ export default function App() {
               setBridgeTransportLabel(res.bridgeTransportLabel);
             }
             const mount =
-              refreshedBuf?.nasConnection?.backendPath || matchedProvisionedEntry?.backendPath;
-            if (mount) {
-              setNasMountPath(mount);
-            }
+              res.syncedBackendPath ||
+              refreshedBuf?.syncedBackendPath ||
+              refreshedBuf?.nasConnection?.backendPath ||
+              matchedProvisionedEntry?.backendPath ||
+              '/EntenCenter-Backend';
+            setNasMountPath(mount);
+            setHydratedBackendPath(mount);
             setNasLastHeartbeat(new Date().toISOString());
             if (res.remoteWriteVerified) {
               setFallbackSyncError(null);
+              setFallbackCardExpanded(false);
               setFallbackSyncNotice(
-                `${res.wokeUp ? 'NAS geweckt & ' : ''}Daten erfolgreich auf das NAS übertragen (${res.transferredFilesCount ?? 0} Dateien unter ${mount ?? '/FRITZ/EntenCenter-Backend'} verifiziert · ${res.resolvedServerUrl ?? effectiveBridgeHost}).`
+                res.alreadySyncedOnNas
+                  ? `NAS-Backend unter ${mount} erkannt & abgeglichen (${res.transferredFilesCount ?? 0} Dateien verifiziert · ${res.resolvedServerUrl ?? effectiveBridgeHost}).`
+                  : `${res.wokeUp ? 'NAS geweckt & ' : ''}Daten erfolgreich auf das NAS übertragen (${res.transferredFilesCount ?? 0} Dateien unter ${mount} verifiziert · ${res.resolvedServerUrl ?? effectiveBridgeHost}).`
               );
+              if (refreshedBuf) {
+                void loadAllNasData(res.token);
+              }
             } else {
               setFallbackSyncError(
                 res.remoteWriteWarning ||
@@ -1949,9 +2096,9 @@ export default function App() {
     [fallbackBuffer]
   );
 
-  // Automatisierter Background-Check im lokalen Fallback-Modus
+  // Automatisierter Background-Check im lokalen Fallback-Modus (nur solange Daten noch nicht aufs NAS übertragen wurden)
   useEffect(() => {
-    if (!isFallbackMode || !fallbackAutoCheck || !fallbackBuffer) return;
+    if (!isFallbackMode || !fallbackAutoCheck || !fallbackBuffer || isNasStorageSynced) return;
     const effectiveTarget = (fallbackServerInput.trim() || fallbackBuffer.serverUrl).trim();
     if (isNativeAndroidShell() && !effectiveTarget) {
       return;
@@ -1971,6 +2118,7 @@ export default function App() {
     fallbackSyncBusy,
     handleSyncFallbackBufferToNas,
     isFallbackMode,
+    isNasStorageSynced,
   ]);
 
   const handleAuthenticated = (newToken: string, loggedInUser: NasUser) => {
@@ -2143,8 +2291,23 @@ export default function App() {
     [token]
   );
 
+  const enrichPlayableItemWithStreamUrl = useCallback(
+    (rawItem: NasMediaItem): NasMediaItem => {
+      const resolvedUrl = resolvePlayableNasMediaUrl(rawItem, activeBridgeTarget, token);
+      const inferredMime =
+        rawItem.uploadedMimeType ||
+        (rawItem.nasPath ? inferMimeTypeFromPath(rawItem.nasPath) : undefined);
+      return {
+        ...rawItem,
+        uploadedMimeType: inferredMime,
+        mediaUrl: resolvedUrl ?? rawItem.mediaUrl,
+      };
+    },
+    [activeBridgeTarget, token]
+  );
+
   const handlePlayItem = (item: NasMediaItem, episode?: NasSeriesEpisode) => {
-    const playable = buildPlayableMediaItem(item, episode);
+    const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(item, episode));
     if (playable.kind === 'music' && preferences.audioPlayerMode === 'external') {
       setCopiedAudioPath(false);
       setExternalAudioItem(playable);
@@ -2227,7 +2390,7 @@ export default function App() {
         return prev;
       }
       const [next, ...rest] = prev;
-      setActivePlayerItem(next.media);
+      setActivePlayerItem(enrichPlayableItemWithStreamUrl(next.media));
       return rest;
     });
   };
@@ -2236,7 +2399,7 @@ export default function App() {
     setPlaybackQueue((prev) => {
       const target = prev[index];
       if (!target) return prev;
-      setActivePlayerItem(target.media);
+      setActivePlayerItem(enrichPlayableItemWithStreamUrl(target.media));
       return prev.filter((_, i) => i !== index);
     });
   };
@@ -2254,9 +2417,9 @@ export default function App() {
       .map((it) => {
         if (it.kind === 'series' && it.episodes?.length) {
           const nextUnwatched = it.episodes.find((ep) => !ep.watched) ?? it.episodes[0];
-          return buildPlayableMediaItem(it, nextUnwatched);
+          return enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(it, nextUnwatched));
         }
-        return it;
+        return enrichPlayableItemWithStreamUrl(it);
       });
     if (playable.length === 0) return;
 
@@ -2598,92 +2761,146 @@ export default function App() {
         const conn = currentBuf?.nasConnection;
         const scanCfg = readLocalBridgeScanSettings();
         const effectivePass = fallbackFritzPass || conn?.fritzPassword || conn?.secret || '';
-        if (conn?.host && effectivePass) {
-          const scanPort = String(
-            sanitizeNasPortForProtocol(conn.protocol, conn.port, conn.useTls)
+        const scanHost = conn?.host || effectiveBridgeHost || '';
+        if (!scanHost || !effectivePass) {
+          setFallbackSyncError(
+            'Für den NAS-Scan werden Hostname/IP und NAS-Zugangsdaten (Benutzername/Passwort) benötigt.'
           );
-          const scanRes = await scanNasMediaFoldersBridge({
-            target: {
-              protocol: conn.protocol,
-              host: conn.host,
-              port: scanPort,
-              shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
-              username: fallbackFritzUser.trim() || conn.username || '',
-              password: effectivePass,
-              fritzPassword: effectivePass,
-              useTls: conn.protocol === 'smb' ? false : conn.useTls,
-            },
-            scanMode: scanCfg.scanMode,
-            folders: scanCfg.selectedFolders,
+          return;
+        }
+        const scanProto = conn?.protocol ?? matchedProvisionedEntry?.protocol ?? 'fritz_upnp';
+        const scanUseTls = scanProto === 'smb' ? false : Boolean(conn?.useTls);
+        const scanPort = String(
+          sanitizeNasPortForProtocol(
+            scanProto,
+            conn?.port || (scanProto === 'smb' ? '445' : scanUseTls ? '443' : '80'),
+            scanUseTls
+          )
+        );
+        const scanTarget = {
+          protocol: scanProto,
+          host: scanHost,
+          port: scanPort,
+          shareOrPath: scanProto === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+          username: (fallbackFritzUser.trim() || conn?.username || '').trim(),
+          password: effectivePass,
+          secret: effectivePass,
+          fritzPassword: effectivePass,
+          domainOrWorkgroup: conn?.domainOrWorkgroup,
+          useTls: scanUseTls,
+        };
+        const scanRes = await scanNasMediaFoldersBridge({
+          target: scanTarget,
+          scanMode: scanCfg.scanMode,
+          folders: scanCfg.selectedFolders,
+        });
+        if (scanRes.ok) {
+          const existing = readLocalBridgeCatalog().map((it) => {
+            if (!it.nasPath) return it;
+            const inferredMime = it.uploadedMimeType || inferMimeTypeFromPath(it.nasPath);
+            const fallbackName = it.uploadedFileName || it.nasPath.split('/').pop() || undefined;
+            return {
+              ...it,
+              uploadedFileName: fallbackName,
+              uploadedMimeType: inferredMime,
+            };
           });
-          if (scanRes.ok) {
-            const existing = readLocalBridgeCatalog();
-            const knownPaths = new Set(existing.map((i) => i.nasPath.toLowerCase()));
-            const discoveredItems: NasMediaItem[] = [];
-            for (const f of scanRes.files) {
-              if (knownPaths.has(f.path.toLowerCase())) continue;
-              const coverKey: keyof typeof MARCENTE_ASSETS =
-                f.inferredKind === 'series'
-                  ? 'posterCyberBerlin'
-                  : f.inferredKind === 'image'
-                    ? 'coverNasBilder'
-                    : f.inferredKind === 'music'
-                      ? 'coverNasMusik'
-                      : f.inferredKind === 'video'
-                        ? 'coverNasVideo'
-                        : f.inferredKind === 'other'
-                          ? 'coverNasSonstiges'
-                          : 'posterDarkMatter';
-              discoveredItems.push({
-                id: `nas-scan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                tmdbId: Math.floor(100000 + Math.random() * 800000),
-                title: f.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || f.name,
-                kind: f.inferredKind,
-                genre: f.inferredKind === 'series' ? 'Serie' : f.inferredKind === 'movie' ? 'Film' : 'Medien',
-                year: new Date().getFullYear(),
-                coverUrl: MARCENTE_ASSETS[coverKey],
-                synopsis: `Beim NAS-Ordnerscan in „${f.dirPath}“ entdeckt (${f.name}).`,
-                codec: f.inferredKind === 'image' ? 'Bild' : f.inferredKind === 'music' ? 'Audio' : 'Video-Stream',
-                audioTracks: f.inferredKind === 'image' || f.inferredKind === 'other' ? [] : ['Deutsch'],
-                subtitles: [],
-                totalDurationMinutes: f.inferredKind === 'movie' ? 105 : 42,
-                watchedMinutes: 0,
-                episodesWatchedCount: 0,
-                lastWatchedAt: null,
-                addedAt: new Date().toISOString(),
-                nasPath: f.path,
-                fileFormat: f.name.split('.').pop()?.toUpperCase() || 'FILE',
-                fileSize: f.sizeBytes > 1024 * 1024 ? `${(f.sizeBytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(f.sizeBytes / 1024))} KB`,
-                inWatchlist: false,
-                fsk: 0,
-              });
-            }
-            const merged = discoveredItems.length > 0 ? upsertLocalBridgeCatalogItems(discoveredItems) : existing;
-            saveLocalBridgeCatalog(merged);
-            setLibraryItems(merged);
-            const backendRoot = (conn.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
-            void writeFileToNasBridge({
-              protocol: conn.protocol,
-              host: conn.host,
-              port: String(sanitizeNasPortForProtocol(conn.protocol, conn.port, conn.useTls)),
-              shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
-              username: fallbackFritzUser.trim() || conn.username || '',
-              password: effectivePass,
-              fritzPassword: effectivePass,
-              useTls: conn.protocol === 'smb' ? false : conn.useTls,
-              targetPath: `${backendRoot}/config/catalog.json`,
-              content: JSON.stringify(merged, null, 2),
-              contentType: 'application/json; charset=utf-8',
-            });
-            setLastScanTs(new Date().toISOString());
-            setFallbackSyncNotice(
-              discoveredItems.length > 0
-                ? `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${discoveredItems.length} neue Dateien gefunden.`
-                : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): Keine neuen Medien hinzugekommen.`
-            );
-          } else if (scanRes.error) {
-            setFallbackSyncError(scanRes.error);
+          const knownPaths = new Set(existing.map((i) => i.nasPath.toLowerCase()));
+          const discoveredItems: NasMediaItem[] = [];
+          for (const f of scanRes.files) {
+            if (knownPaths.has(f.path.toLowerCase())) continue;
+            const coverKey: keyof typeof MARCENTE_ASSETS =
+              f.inferredKind === 'series'
+                ? 'posterCyberBerlin'
+                : f.inferredKind === 'image'
+                  ? 'coverNasBilder'
+                  : f.inferredKind === 'music'
+                    ? 'coverNasMusik'
+                    : f.inferredKind === 'video'
+                      ? 'coverNasVideo'
+                      : f.inferredKind === 'other'
+                        ? 'coverNasSonstiges'
+                        : 'posterDarkMatter';
+            const mimeType = inferMimeTypeFromPath(f.name);
+            const baseItem: NasMediaItem = {
+              id: `nas-scan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              tmdbId: Math.floor(100000 + Math.random() * 800000),
+              title: f.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || f.name,
+              kind: f.inferredKind,
+              genre: f.inferredKind === 'series' ? 'Serie' : f.inferredKind === 'movie' ? 'Film' : 'Medien',
+              year: new Date().getFullYear(),
+              coverUrl: MARCENTE_ASSETS[coverKey],
+              synopsis: `Beim NAS-Ordnerscan in „${f.dirPath}“ entdeckt (${f.name}).`,
+              codec: f.inferredKind === 'image' ? 'Bild' : f.inferredKind === 'music' ? 'Audio' : 'Video-Stream',
+              audioTracks: f.inferredKind === 'image' || f.inferredKind === 'other' ? [] : ['Deutsch'],
+              subtitles: [],
+              totalDurationMinutes: f.inferredKind === 'movie' ? 105 : 42,
+              watchedMinutes: 0,
+              episodesWatchedCount: 0,
+              lastWatchedAt: null,
+              addedAt: new Date().toISOString(),
+              nasPath: f.path,
+              fileFormat: f.name.split('.').pop()?.toUpperCase() || 'FILE',
+              fileSize: f.sizeBytes > 1024 * 1024 ? `${(f.sizeBytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(f.sizeBytes / 1024))} KB`,
+              inWatchlist: false,
+              fsk: 0,
+              uploadedFileName: f.name,
+              uploadedMimeType: mimeType,
+              uploadedByteSize: f.sizeBytes > 0 ? f.sizeBytes : undefined,
+            };
+            discoveredItems.push(baseItem);
           }
+          const cleanMerged = stripEphemeralMediaUrlForCatalog(
+            discoveredItems.length > 0
+              ? upsertLocalBridgeCatalogItems([...existing, ...discoveredItems])
+              : existing
+          );
+          saveLocalBridgeCatalog(cleanMerged);
+          const playableList = cleanMerged.map((it) => ({
+            ...it,
+            mediaUrl: resolvePlayableNasMediaUrl(it, scanTarget, token) ?? it.mediaUrl,
+          }));
+          setLibraryItems(playableList);
+
+          const backendRoot = (
+            hydratedBackendPath ||
+            currentBuf?.syncedBackendPath ||
+            matchedProvisionedEntry?.backendPath ||
+            conn?.backendPath ||
+            '/EntenCenter-Backend'
+          ).replace(/\/+$/, '');
+          await writeFileToNasBridge({
+            ...scanTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: JSON.stringify(cleanMerged, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+          await writeFileToNasBridge({
+            ...scanTarget,
+            targetPath: `${backendRoot}/wal/sync-wal.json`,
+            content: JSON.stringify(
+              {
+                lastEvent: 'nas-media-scan',
+                scannedAt: new Date().toISOString(),
+                scannedFolders: scanRes.scannedFolders,
+                discoveredCount: discoveredItems.length,
+                totalCatalogCount: cleanMerged.length,
+              },
+              null,
+              2
+            ),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+
+          setLastScanTs(new Date().toISOString());
+          setFallbackSyncError(null);
+          setFallbackSyncNotice(
+            discoveredItems.length > 0
+              ? `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${discoveredItems.length} neue Dateien gefunden & direkt abspielbar.`
+              : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${cleanMerged.length} Medien abgeglichen.`
+          );
+        } else if (scanRes.error) {
+          setFallbackSyncError(scanRes.error);
         }
         return;
       }
@@ -4022,7 +4239,53 @@ export default function App() {
             </div>
           )}
 
-          {isFallbackMode && (
+          {isFallbackMode && isNasStorageSynced && !fallbackCardExpanded && (
+            <section
+              aria-label="NAS-Storage-Bridge aktiv und synchronisiert"
+              className="rounded-2xl bg-[#121722] border border-emerald-500/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span className="font-display text-xs sm:text-sm font-semibold text-white">
+                  NAS / FRITZ!NAS synchronisiert ({effectiveBridgeHost || 'Direkt-Bridge'}
+                  {nasLatencyMs !== null ? ` · ${nasLatencyMs} ms` : ''})
+                </span>
+                {effectiveSyncedBackendPath && (
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-mono text-emerald-300">
+                    {effectiveSyncedBackendPath}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={fallbackSyncBusy}
+                  onClick={() => void handleSyncFallbackBufferToNas(false)}
+                  className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/40 text-[11px] font-medium text-emerald-200 flex items-center gap-1.5 transition-colors"
+                >
+                  <RefreshCw className={`w-3 h-3 ${fallbackSyncBusy ? 'animate-spin' : ''}`} />
+                  <span>Abgleichen</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openAppProvisionDialog()}
+                  className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-sky-200 flex items-center gap-1.5 transition-colors"
+                >
+                  <FolderTree className="w-3 h-3 text-sky-400" />
+                  <span>Dateistruktur</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFallbackCardExpanded(true)}
+                  className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300 transition-colors"
+                >
+                  Optionen
+                </button>
+              </div>
+            </section>
+          )}
+
+          {isFallbackMode && (!isNasStorageSynced || fallbackCardExpanded) && (
             <section
               aria-label="Lokaler Fallback-Modus und nachträglicher NAS-Verbindungstest"
               className={`rounded-2xl bg-[#121722] border p-4 sm:p-5 space-y-3 ${
@@ -4048,10 +4311,9 @@ export default function App() {
                           ? 'NAS-Storage-Bridge bereit (ohne :3000-Abbruch)'
                           : 'Lokaler Fallback-Modus aktiv (On-Device-Puffer)'}
                     </h2>
-                    {(fallbackBuffer?.nasConnection?.backendPath || matchedProvisionedEntry?.backendPath) && (
+                    {effectiveSyncedBackendPath && (
                       <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-[10px] font-mono text-emerald-300">
-                        Backend-Pfad:{' '}
-                        {fallbackBuffer?.nasConnection?.backendPath || matchedProvisionedEntry?.backendPath}
+                        Backend-Pfad: {effectiveSyncedBackendPath}
                       </span>
                     )}
                   </div>
@@ -4062,6 +4324,15 @@ export default function App() {
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {isNasStorageSynced && (
+                    <button
+                      type="button"
+                      onClick={() => setFallbackCardExpanded(false)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-emerald-500/40 text-[11px] text-emerald-200 shrink-0"
+                    >
+                      Einklappen
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={nasWakeBusy}
@@ -4764,7 +5035,7 @@ export default function App() {
                   onClick={() => {
                     const fallback = externalAudioItem;
                     setExternalAudioItem(null);
-                    setActivePlayerItem(fallback);
+                    setActivePlayerItem(enrichPlayableItemWithStreamUrl(fallback));
                   }}
                   className="px-4 py-2.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
                 >
@@ -4832,6 +5103,12 @@ export default function App() {
             );
             const updated: LocalOnboardingBuffer = {
               ...current,
+              ...(result.remoteWriteOk
+                ? {
+                    nasSyncedAt: current.nasSyncedAt || new Date().toISOString(),
+                    syncedBackendPath: result.backendPath,
+                  }
+                : {}),
               nasConnection: {
                 protocol: effectiveProtocol,
                 host: effectiveHost,
@@ -4849,6 +5126,10 @@ export default function App() {
             };
             writeLocalOnboardingBuffer(updated);
             setFallbackBuffer(updated);
+          }
+          if (result.remoteWriteOk) {
+            setHydratedBackendPath(result.backendPath);
+            setNasMountPath(result.backendPath);
           }
           setFallbackSyncError(null);
           setFallbackSyncNotice(

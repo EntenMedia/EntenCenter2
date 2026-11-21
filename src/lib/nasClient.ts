@@ -4143,20 +4143,46 @@ export function inferMimeTypeFromPath(filePath: string): string {
   return 'application/octet-stream';
 }
 
+export function isEphemeralLocalProxyUrl(url?: string | null): boolean {
+  if (!url) return false;
+  return /^https?:\/\/127\.0\.0\.1:\d+\//i.test(url.trim());
+}
+
+export function stripEphemeralMediaUrlForCatalog(items: NasMediaItem[]): NasMediaItem[] {
+  return items.map((item) => {
+    if (isEphemeralLocalProxyUrl(item.mediaUrl) || item.mediaUrl?.startsWith('/api/nas/storage/stream')) {
+      const rest = { ...item };
+      delete rest.mediaUrl;
+      return rest;
+    }
+    return item;
+  });
+}
+
 export function resolvePlayableNasMediaUrl(
   item: NasMediaItem,
   target?: NasFileBridgeTarget | null,
   authToken?: string | null
 ): string | undefined {
-  if (item.mediaUrl && /^(https?:\/\/|blob:|data:|\/api\/)/i.test(item.mediaUrl)) {
-    return item.mediaUrl;
+  const existingUrl = (item.mediaUrl || '').trim();
+  const isExternalOrBlobUrl =
+    Boolean(existingUrl) &&
+    /^(https?:\/\/|blob:|data:|\/api\/)/i.test(existingUrl) &&
+    !isEphemeralLocalProxyUrl(existingUrl) &&
+    !existingUrl.includes('/api/nas/storage/stream');
+
+  if (isExternalOrBlobUrl) {
+    return existingUrl;
   }
+
   const rawNasPath = (item.nasPath || '').trim();
-  if (!rawNasPath) return undefined;
+  if (!rawNasPath) {
+    return existingUrl && !isEphemeralLocalProxyUrl(existingUrl) ? existingUrl : undefined;
+  }
 
   // Offline/Demo-Platzhalterpfade unter /mnt/nas nicht als Live-NAS-Dateien auflösen,
-  // außer es handelt sich um tatsächlich gescannte Einträge.
-  if (rawNasPath.startsWith('/mnt/nas/') && !item.id.startsWith('nas-scan-')) {
+  // außer es handelt sich um tatsächlich gescannte Einträge oder echte hochgeladene Dateien.
+  if (rawNasPath.startsWith('/mnt/nas/') && !item.id.startsWith('nas-scan-') && !item.uploadedFileName) {
     return undefined;
   }
 

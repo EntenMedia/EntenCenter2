@@ -679,10 +679,14 @@ export async function testAndTransferLocalBufferToNas(options: {
           (directRes?.ok && directRes.verification?.protocolVerified)
       );
 
+      if ((bridgeHealth?.ok || directRes?.ok) && hasProvisionedOrCreds) {
         let resolvedBackendPath =
           effectiveNasConnForDirect?.backendPath ||
           provisionedEntry?.backendPath ||
-          effectiveNasConnForDirect?.shareOrPath ||
+          (effectiveNasConnForDirect?.shareOrPath &&
+          !['/', 'fritz.nas'].includes(effectiveNasConnForDirect.shareOrPath.trim().toLowerCase())
+            ? effectiveNasConnForDirect.shareOrPath
+            : '') ||
           '/EntenCenter-Backend';
         const nextProtocol = effectiveProtoForTest || (bridgeHealth?.smbOpen ? 'smb' : 'fritz_upnp');
         const sanitizedNextPort = String(

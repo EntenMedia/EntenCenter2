@@ -29,6 +29,7 @@ import {
   runUniversalNasProbe,
   sanitizeSmbPort,
   scanSmbMediaFolders,
+  statAndStreamSmbFileRange,
   testSingleUniversalProtocol,
   wakeNasDeviceServer,
   writeSmbFile,
@@ -2556,7 +2557,21 @@ function inferCodecLabel(kind: MediaKind, fileName: string, mimeType: string): s
 
 function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryEntry) {
   const hasFile = Boolean(item.uploadedFileName && resolveSafeUploadPath(item.uploadedFileName));
-  const mediaUrl = hasFile ? `/api/nas/media/${encodeURIComponent(item.id)}/stream` : undefined;
+  const hasScannedNasSource = Boolean(
+    !hasFile &&
+      item.nasPath &&
+      (item.id.startsWith('nas-scan-') ||
+        item.nasPath.startsWith('smb://') ||
+        fs.existsSync(item.nasPath))
+  );
+  const mediaUrl = hasFile
+    ? `/api/nas/media/${encodeURIComponent(item.id)}/stream`
+    : hasScannedNasSource
+      ? `/api/nas/storage/stream?mediaId=${encodeURIComponent(item.id)}`
+      : undefined;
+  const effectiveMime =
+    item.uploadedMimeType ||
+    (hasScannedNasSource && item.nasPath ? inferMimeType(item.nasPath) : undefined);
   let customCoverUrl: string | undefined;
   if (item.customCoverFileName && resolveSafeUploadPath(item.customCoverFileName)) {
     customCoverUrl = `/api/nas/uploads/${encodeURIComponent(item.customCoverFileName)}`;
@@ -2575,7 +2590,7 @@ function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryE
     customCoverUrl,
     mediaUrl,
     uploadedFileName: item.uploadedFileName,
-    uploadedMimeType: item.uploadedMimeType,
+    uploadedMimeType: effectiveMime,
     uploadedByteSize: item.uploadedByteSize,
     synopsis: item.synopsis,
     codec: item.codec,
@@ -5062,6 +5077,13 @@ app.get('/api/nas/admin/library', requireNasAuth, (req: AuthedRequest, res: Resp
         : hasUploadedFile && item.kind === 'image' && item.uploadedFileName
           ? `/api/nas/uploads/${encodeURIComponent(item.uploadedFileName)}`
           : undefined;
+    const hasScannedSource = Boolean(
+      !hasUploadedFile &&
+        item.nasPath &&
+        (item.id.startsWith('nas-scan-') ||
+          item.nasPath.startsWith('smb://') ||
+          fs.existsSync(item.nasPath))
+    );
     return {
       id: item.id,
       title: item.title,
@@ -5077,11 +5099,15 @@ app.get('/api/nas/admin/library', requireNasAuth, (req: AuthedRequest, res: Resp
       fileFormat: item.fileFormat,
       fileSize: item.fileSize,
       addedAt: item.addedAt ?? `${item.year}-06-01T12:00:00Z`,
-      hasUploadedFile,
+      hasUploadedFile: hasUploadedFile || hasScannedSource,
       uploadedFileName: item.uploadedFileName,
-      uploadedMimeType: item.uploadedMimeType,
+      uploadedMimeType: item.uploadedMimeType || (hasScannedSource && item.nasPath ? inferMimeType(item.nasPath) : undefined),
       uploadedByteSize: item.uploadedByteSize,
-      mediaUrl: hasUploadedFile ? `/api/nas/media/${encodeURIComponent(item.id)}/stream` : undefined,
+      mediaUrl: hasUploadedFile
+        ? `/api/nas/media/${encodeURIComponent(item.id)}/stream`
+        : hasScannedSource
+          ? `/api/nas/storage/stream?mediaId=${encodeURIComponent(item.id)}`
+          : undefined,
       customCoverUrl,
       coverKey: item.coverKey,
     };
@@ -11538,6 +11564,7 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
         subtitles: kind === 'movie' || kind === 'series' ? ['Deutsch'] : [],
         totalDurationMinutes: kind === 'movie' ? 102 : kind === 'series' ? 44 : 10,
         nasPath: file.fullPath,
+        uploadedMimeType: mimeType,
         addedAt: new Date().toISOString(),
         fileFormat: file.ext.replace(/^\./, '').toUpperCase() || 'FILE',
         fileSize: formatBytesHuman(file.sizeBytes),
@@ -11596,6 +11623,7 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
             subtitles: kind === 'movie' || kind === 'series' ? ['Deutsch'] : [],
             totalDurationMinutes: kind === 'movie' ? 102 : kind === 'series' ? 44 : 10,
             nasPath: remoteRef,
+            uploadedMimeType: inferMimeType(f.name),
             addedAt: new Date().toISOString(),
             fileFormat: path.extname(f.name).replace(/^\./, '').toUpperCase() || 'FILE',
             fileSize: formatBytesHuman(f.sizeBytes),
@@ -14430,6 +14458,162 @@ app.post('/api/nas/storage/read-file', async (req: Request, res: Response) => {
     domainOrWorkgroup: body.domainOrWorkgroup,
   }).catch((e) => ({ ok: false, filePath: targetPath, error: e instanceof Error ? e.message : 'Lesefehler' }));
   res.json(result);
+});
+
+app.get('/api/nas/storage/stream', async (req: Request, res: Response) => {
+  const username = resolveTokenFromRequest(req);
+  if (!username) {
+    res.status(401).json({ error: 'Ungültige oder fehlende NAS-Session.' });
+    return;
+  }
+
+  const mediaId = typeof req.query.mediaId === 'string' ? req.query.mediaId.trim() : '';
+  const rawQueryPath = typeof req.query.path === 'string' ? req.query.path.trim() : '';
+  let resolvedNasPath = rawQueryPath;
+  let catalogItem: NasLibraryRecord | undefined;
+
+  if (mediaId) {
+    const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+    catalogItem = catalog.find((entry) => entry.id === mediaId);
+    if (!catalogItem) {
+      res.status(404).json({ error: 'Katalogeintrag nicht gefunden.' });
+      return;
+    }
+    const userFskLimit = getUserFskLimit(username);
+    if (normalizeFskLimit(catalogItem.fsk, 0) > userFskLimit) {
+      res.status(403).json({ error: 'Inhalt durch Altersfreigabe (FSK) gesperrt.' });
+      return;
+    }
+    resolvedNasPath = catalogItem.nasPath || resolvedNasPath;
+  }
+
+  if (!resolvedNasPath) {
+    res.status(400).json({ error: 'Kein NAS-Dateipfad zum Streamen angegeben.' });
+    return;
+  }
+
+  const isDownload = req.query.download === '1';
+  const mimeType = inferMimeType(resolvedNasPath, catalogItem?.uploadedMimeType);
+  const downloadName = path.basename(resolvedNasPath.replace(/\\/g, '/')) || 'media.bin';
+  const rangeHeader = !isDownload ? req.headers.range : undefined;
+
+  // 1. Falls lokal gemountete Datei existiert -> direkt mit Range streamen
+  if (!/^smb:\/\//i.test(resolvedNasPath) && fs.existsSync(resolvedNasPath) && fs.statSync(resolvedNasPath).isFile()) {
+    const stat = fs.statSync(resolvedNasPath);
+    const fileSize = stat.size;
+    if (isDownload) {
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
+    }
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (match) {
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start <= end && start < fileSize) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Content-Length', String(end - start + 1));
+          res.setHeader('Content-Type', mimeType);
+          fs.createReadStream(resolvedNasPath, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Length', String(fileSize));
+    res.setHeader('Content-Type', mimeType);
+    fs.createReadStream(resolvedNasPath).pipe(res);
+    return;
+  }
+
+  // 2. SMB2 / FRITZ!NAS Streaming anhand gespeicherter NAS-Verbindung
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const activeConn =
+    connStore.users[username] ??
+    Object.values(connStore.users).find((c) => Boolean(c?.host && (c.encryptedSecret || c.encryptedFritzSecret)));
+
+  const smbHostMatch = /^smb:\/\/([^/]+)(\/.*)$/i.exec(resolvedNasPath);
+  const connHost = cleanHostInput(smbHostMatch ? smbHostMatch[1] : activeConn?.host || '').hostname;
+  const targetPath = `/${(smbHostMatch ? smbHostMatch[2] : resolvedNasPath).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  const secret = activeConn ? decryptNasSecret(activeConn.encryptedSecret || activeConn.encryptedFritzSecret) : '';
+
+  if (!connHost || !secret || targetPath === '/') {
+    res.status(404).json({ error: 'Keine aktive SMB-/FRITZ!NAS-Verbindung für den Direktstream hinterlegt.' });
+    return;
+  }
+
+  let rangeStart: number | undefined;
+  let rangeEnd: number | undefined;
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (match) {
+      rangeStart = match[1] ? Number(match[1]) : 0;
+      if (match[2]) rangeEnd = Number(match[2]);
+    }
+  }
+
+  let closedByClient = false;
+  req.on('close', () => {
+    closedByClient = true;
+  });
+
+  let headersSent = false;
+  const streamRes = await statAndStreamSmbFileRange({
+    host: connHost,
+    port: activeConn?.protocol === 'smb' ? sanitizeSmbPort(activeConn.port) : 445,
+    targetPath,
+    shareOrPath: activeConn?.shareOrPath || (activeConn?.protocol === 'fritz_upnp' || connHost.includes('fritz') ? 'FRITZ.NAS' : '/'),
+    username: activeConn?.username || activeConn?.fritzUsername || '',
+    password: secret,
+    domainOrWorkgroup: activeConn?.domainOrWorkgroup,
+    rangeStart,
+    rangeEnd,
+    isHeadOnly: req.method === 'HEAD',
+    onMetadata: (totalSize, startByte, endByte) => {
+      if (closedByClient) return false;
+      const hasRange = rangeStart !== undefined || rangeEnd !== undefined;
+      if (hasRange && totalSize > 0 && startByte >= totalSize) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.end();
+        headersSent = true;
+        return false;
+      }
+      const contentLen = totalSize <= 0 ? 0 : Math.max(0, endByte - startByte + 1);
+      if (hasRange && totalSize > 0) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${startByte}-${endByte}/${totalSize}`);
+      } else {
+        res.status(200);
+      }
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Length', String(contentLen));
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      if (isDownload) {
+        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
+      }
+      headersSent = true;
+      return req.method !== 'HEAD';
+    },
+    onChunk: async (chunk) => {
+      if (closedByClient || res.writableEnded) return false;
+      const ok = res.write(chunk);
+      if (!ok) {
+        await new Promise<void>((resolve) => res.once('drain', resolve));
+      }
+      return !closedByClient;
+    },
+  }).catch((e) => ({ ok: false, error: e instanceof Error ? e.message : 'SMB-Streamfehler' }));
+
+  if (!headersSent && !streamRes.ok) {
+    res.status(502).json({ error: streamRes.error || 'Mediendatei konnte nicht vom NAS gestreamt werden.' });
+    return;
+  }
+  if (!res.writableEnded) {
+    res.end();
+  }
 });
 
 // Modulare NAS-Verbindungsprofile (Lokal LAN + Externe NAS via DynDNS / Domain / VPN / Reverse Proxy)

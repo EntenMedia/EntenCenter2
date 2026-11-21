@@ -1397,6 +1397,70 @@ async function smb2Create(
   return { fileId: Buffer.from(resp.subarray(64 + 64, 64 + 80)), status: 0 };
 }
 
+async function smb2CreateStat(
+  sess: OpenSmb2Session,
+  treeId: number,
+  relWinPath: string,
+  desiredAccess: number,
+  fileAttributes: number,
+  createDisposition: number,
+  createOptions: number
+): Promise<{ fileId: Buffer | null; status: number; endOfFile: number }> {
+  const msgId = sess.nextMsgId++;
+  const nameBuf = Buffer.from(relWinPath, 'utf16le');
+  const body = Buffer.alloc(56 + Math.max(2, nameBuf.length));
+  body.writeUInt16LE(57, 0);
+  body.writeUInt8(0, 2);
+  body.writeUInt8(0, 3);
+  body.writeUInt32LE(2, 4);
+  body.writeUInt32LE(desiredAccess >>> 0, 24);
+  body.writeUInt32LE(fileAttributes >>> 0, 28);
+  body.writeUInt32LE(0x00000007, 32);
+  body.writeUInt32LE(createDisposition >>> 0, 36);
+  body.writeUInt32LE(createOptions >>> 0, 40);
+  body.writeUInt16LE(64 + 56, 44);
+  body.writeUInt16LE(nameBuf.length, 46);
+  if (nameBuf.length > 0) nameBuf.copy(body, 56);
+
+  const hdr = buildSmb2Header({
+    command: 0x0005,
+    messageId: msgId,
+    sessionId: sess.sessionId,
+    treeId,
+    creditCharge: sess.creditCharge,
+  });
+  sess.socket.write(wrapNetBiosFrame(Buffer.concat([hdr, body])));
+  const resp = await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs);
+  if (resp.length < 64) return { fileId: null, status: 0xc0000001, endOfFile: 0 };
+  const status = resp.readUInt32LE(8) >>> 0;
+  if (status !== 0 || resp.length < 144) return { fileId: null, status, endOfFile: 0 };
+  const rawSize = resp.readBigUInt64LE(64 + 48);
+  const endOfFile = rawSize > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(rawSize);
+  return {
+    fileId: Buffer.from(resp.subarray(64 + 64, 64 + 80)),
+    status: 0,
+    endOfFile: Math.max(0, endOfFile),
+  };
+}
+
+function smbRelWinPathForShare(cleanRemote: string, shareName: string): string {
+  const norm = cleanRemote.trim().replace(/\\/g, '/').replace(/\/+/g, '/') || '/';
+  const trimmed = norm.replace(/^\/+/, '');
+  const firstSeg = trimmed.split('/')[0] || '';
+  const lowerPrefix = `/${shareName.toLowerCase()}`;
+  let rel = trimmed;
+  if (norm === '/' || norm.toLowerCase() === lowerPrefix) {
+    rel = '';
+  } else if (norm.toLowerCase().startsWith(`${lowerPrefix}/`)) {
+    rel = norm.slice(lowerPrefix.length).replace(/^\/+/, '');
+  } else if (shareName.toLowerCase() === 'fritz.nas') {
+    rel = trimmed;
+  } else if (firstSeg.toLowerCase() === shareName.toLowerCase()) {
+    rel = trimmed.slice(firstSeg.length).replace(/^\/+/, '');
+  }
+  return rel.replace(/\//g, '\\');
+}
+
 async function smb2Close(sess: OpenSmb2Session, treeId: number, fileId: Buffer): Promise<void> {
   const msgId = sess.nextMsgId++;
   const body = Buffer.alloc(24);
@@ -1962,9 +2026,9 @@ export async function readSmbFile(params: {
 
 function inferScanMediaKind(name: string): 'movie' | 'series' | 'image' | 'music' | 'video' | 'other' {
   const lower = name.toLowerCase();
-  if (/\.(jpg|jpeg|png|webp|gif|bmp|heic)$/.test(lower)) return 'image';
-  if (/\.(mp3|flac|wav|ogg|m4a|aac|opus)$/.test(lower)) return 'music';
-  if (/\.(mp4|mkv|webm|mov|avi|m4v|ts)$/.test(lower)) {
+  if (/\.(jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif)$/.test(lower)) return 'image';
+  if (/\.(mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b)$/.test(lower)) return 'music';
+  if (/\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp)$/.test(lower)) {
     if (/s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(lower)) return 'series';
     if (/\.(mkv|m4v)$/.test(lower)) return 'movie';
     return 'video';
@@ -1975,7 +2039,7 @@ function inferScanMediaKind(name: string): 'movie' | 'series' | 'image' | 'music
 function isMediaScanFilename(name: string): boolean {
   const lower = name.toLowerCase();
   if (lower.startsWith('.') || lower === 'thumbs.db' || lower === 'desktop.ini') return false;
-  return /\.(mp4|mkv|webm|mov|avi|m4v|ts|mp3|flac|wav|ogg|m4a|aac|opus|jpg|jpeg|png|webp|gif|pdf)$/.test(lower);
+  return /\.(mp4|mkv|webm|mov|avi|m4v|ts|m2ts|mpg|mpeg|wmv|3gp|mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b|jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif|pdf)$/.test(lower);
 }
 
 export async function scanSmbMediaFolders(params: {
@@ -2038,9 +2102,15 @@ export async function scanSmbMediaFolders(params: {
       if (visited.has(normDir.toLowerCase())) continue;
       visited.add(normDir.toLowerCase());
 
-      const pathResolved = await resolveSmbTreeAndRel(sess, params.host, dnsRes.ip, normDir, rootResolved.shareName);
-      const relWin = pathResolved?.relWinPath ?? normDir.replace(/^\/+/, '').replace(/\//g, '\\');
-      const openDir = await smb2Create(sess, rootResolved.treeId, relWin, 0x00100081, 0x10, 1, 0x01);
+      const relWin = smbRelWinPathForShare(normDir, rootResolved.shareName);
+      let openDir = await smb2Create(sess, rootResolved.treeId, relWin, 0x00100081, 0x10, 1, 0x01);
+      if ((!openDir.fileId || openDir.status !== 0) && /^fritz(\\|$)/i.test(relWin)) {
+        const altRel = relWin.replace(/^fritz\\?/i, '');
+        const altOpen = await smb2Create(sess, rootResolved.treeId, altRel, 0x00100081, 0x10, 1, 0x01);
+        if (altOpen.fileId && altOpen.status === 0) {
+          openDir = altOpen;
+        }
+      }
       if (!openDir.fileId || openDir.status !== 0) continue;
       const entries = await smb2QueryDirectory(sess, rootResolved.treeId, openDir.fileId);
       await smb2Close(sess, rootResolved.treeId, openDir.fileId);
@@ -2071,6 +2141,110 @@ export async function scanSmbMediaFolders(params: {
       scannedFolders,
       files,
     };
+  } finally {
+    sess.socket.destroy();
+  }
+}
+
+export async function statAndStreamSmbFileRange(params: {
+  host: string;
+  port?: number;
+  targetPath: string;
+  shareOrPath?: string;
+  username?: string;
+  password: string;
+  domainOrWorkgroup?: string;
+  rangeStart?: number;
+  rangeEnd?: number;
+  isHeadOnly?: boolean;
+  onMetadata: (totalSize: number, startByte: number, endByte: number) => Promise<boolean> | boolean;
+  onChunk: (chunk: Buffer) => Promise<boolean> | boolean;
+}): Promise<{ ok: boolean; error?: string }> {
+  const cleanTarget = `/${params.targetPath.trim().replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  if (!params.password || cleanTarget === '/') {
+    return { ok: false, error: 'SMB-Passwort oder gültiger Pfad fehlt.' };
+  }
+  const dnsRes = await resolveHostIp(params.host);
+  if (!dnsRes.ok || !dnsRes.ip) {
+    return { ok: false, error: dnsRes.error || 'DNS fehlgeschlagen.' };
+  }
+  const sessRes = await openBestSmb2SessionWithRetries({
+    hostname: params.host,
+    resolvedIp: dnsRes.ip,
+    port: sanitizeSmbPort(params.port),
+    username: params.username,
+    password: params.password,
+    domainOrWorkgroup: params.domainOrWorkgroup,
+    timeoutMs: 6000,
+  });
+  if (!sessRes.session) {
+    return { ok: false, error: sessRes.error || 'SMB-Anmeldung abgelehnt.' };
+  }
+  const sess = sessRes.session;
+  try {
+    const resolved = await resolveSmbTreeAndRel(sess, params.host, dnsRes.ip, cleanTarget, params.shareOrPath);
+    if (!resolved || !resolved.relWinPath) {
+      return { ok: false, error: 'SMB-Freigabe nicht gefunden.' };
+    }
+    let stat = await smb2CreateStat(sess, resolved.treeId, resolved.relWinPath, 0x00120089, 0x80, 1, 0x60);
+    if ((!stat.fileId || stat.status !== 0) && /^fritz\\/i.test(resolved.relWinPath)) {
+      const altRel = resolved.relWinPath.replace(/^fritz\\/i, '');
+      if (altRel) {
+        const altStat = await smb2CreateStat(sess, resolved.treeId, altRel, 0x00120089, 0x80, 1, 0x60);
+        if (altStat.fileId && altStat.status === 0) stat = altStat;
+      }
+    }
+    if (!stat.fileId || stat.status !== 0) {
+      return { ok: false, error: explainNtStatusGerman(stat.status, resolved.shareName) };
+    }
+    try {
+      const totalSize = stat.endOfFile;
+      const startByte = Math.max(0, params.rangeStart ?? 0);
+      const endByte = totalSize <= 0 ? -1 : Math.min(totalSize - 1, params.rangeEnd ?? totalSize - 1);
+      const proceed = await params.onMetadata(totalSize, startByte, endByte);
+      if (!proceed || params.isHeadOnly || totalSize <= 0 || endByte < startByte) {
+        return { ok: true };
+      }
+
+      const chunkSize = Math.max(4096, Math.min(sess.maxTransactSize || 32768, 65536));
+      let offset = startByte;
+      while (offset <= endByte) {
+        const reqLen = Math.min(chunkSize, endByte - offset + 1);
+        const msgId = sess.nextMsgId++;
+        const body = Buffer.alloc(49);
+        body.writeUInt16LE(49, 0);
+        body.writeUInt8(0x50, 2);
+        body.writeUInt32LE(reqLen >>> 0, 4);
+        body.writeBigUInt64LE(BigInt(offset), 8);
+        stat.fileId.copy(body, 16, 0, 16);
+        body.writeUInt32LE(1, 32);
+        const hdr = buildSmb2Header({
+          command: 0x0008,
+          messageId: msgId,
+          sessionId: sess.sessionId,
+          treeId: resolved.treeId,
+          creditCharge: sess.creditCharge,
+        });
+        sess.socket.write(wrapNetBiosFrame(Buffer.concat([hdr, body])));
+        const resp = await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs);
+        if (resp.length < 64) return { ok: false, error: 'SMB2 Read Timeout.' };
+        const status = resp.readUInt32LE(8) >>> 0;
+        if (status === 0xc0000011) break;
+        if (status !== 0 || resp.length < 80) {
+          return { ok: false, error: explainNtStatusGerman(status, resolved.shareName) };
+        }
+        const dataOff = resp.readUInt8(64 + 2);
+        const dataLen = resp.readUInt32LE(64 + 4);
+        if (dataLen <= 0 || dataOff < 64 || dataOff + dataLen > resp.length) break;
+        const okChunk = await params.onChunk(resp.subarray(dataOff, dataOff + dataLen));
+        if (!okChunk) break;
+        offset += dataLen;
+        if (dataLen < reqLen) break;
+      }
+      return { ok: true };
+    } finally {
+      await smb2Close(sess, resolved.treeId, stat.fileId);
+    }
   } finally {
     sess.socket.destroy();
   }

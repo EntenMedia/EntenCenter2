@@ -214,32 +214,55 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [realMediaSec, setRealMediaSec] = useState(0);
   const [realMediaDurationSec, setRealMediaDurationSec] = useState(0);
   const [realMediaFallback, setRealMediaFallback] = useState(false);
+  const [mediaBuffering, setMediaBuffering] = useState(false);
+  const [imageProxyFailed, setImageProxyFailed] = useState(false);
+
+  const mediaHintText = `${item.mediaUrl || ''} ${item.nasPath || ''} ${item.uploadedFileName || ''}`;
+  const isImageByExtOrMime = Boolean(
+    item.uploadedMimeType?.startsWith('image/') ||
+      /\.(jpg|jpeg|png|webp|gif|bmp|heic|tiff|tif)(\?|$)/i.test(mediaHintText)
+  );
+  const isAudioByExtOrMime = Boolean(
+    item.uploadedMimeType?.startsWith('audio/') ||
+      /\.(mp3|flac|wav|ogg|m4a|aac|opus|wma|m4b)(\?|$)/i.test(mediaHintText)
+  );
+  const isVideoByExtOrMime = Boolean(
+    item.uploadedMimeType?.startsWith('video/') ||
+      /\.(mp4|webm|mov|m4v|mkv|avi|ts|m2ts|mpg|mpeg|wmv|3gp)(\?|$)/i.test(mediaHintText)
+  );
 
   const isUploadedVideo = Boolean(
     item.mediaUrl &&
       !realMediaFallback &&
-      (item.uploadedMimeType?.startsWith('video/') ||
-        /\.(mp4|webm|mov|m4v)(\?|$)/i.test(item.mediaUrl)) &&
+      !isImageByExtOrMime &&
+      !isAudioByExtOrMime &&
       item.kind !== 'image' &&
       item.kind !== 'music' &&
-      item.kind !== 'other'
+      item.kind !== 'other' &&
+      (isVideoByExtOrMime ||
+        item.kind === 'video' ||
+        item.kind === 'movie' ||
+        item.kind === 'series')
   );
   const isUploadedAudio = Boolean(
     item.mediaUrl &&
       !realMediaFallback &&
-      (item.uploadedMimeType?.startsWith('audio/') || item.kind === 'music')
+      (isAudioByExtOrMime || item.kind === 'music')
   );
   const isUploadedOtherFile = Boolean(
     item.mediaUrl &&
       item.kind === 'other' &&
-      !item.uploadedMimeType?.startsWith('image/') &&
-      !item.uploadedMimeType?.startsWith('video/') &&
-      !item.uploadedMimeType?.startsWith('audio/')
+      !isImageByExtOrMime &&
+      !isVideoByExtOrMime &&
+      !isAudioByExtOrMime
   );
   const hasRealTimeMedia = isUploadedVideo || isUploadedAudio;
 
-  // Aktives Bild für Episode oder Film bestimmen
+  // Aktives Bild für Episode, NAS-Bilddatei oder Film bestimmen
   const activeFrameUrl = useMemo(() => {
+    if (item.kind === 'image' && item.mediaUrl && !realMediaFallback && !imageProxyFailed) {
+      return item.mediaUrl;
+    }
     if (item.kind === 'series' && item.currentEpisode && item.episodes?.length) {
       const matchedEp = item.episodes.find(
         (ep) =>
@@ -249,7 +272,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (matchedEp?.screenshotUrl) return matchedEp.screenshotUrl;
     }
     return item.coverUrl;
-  }, [item]);
+  }, [imageProxyFailed, item, realMediaFallback]);
 
   // Automatische Live-Erkennung für TV, Tablet, Handy-App & Desktop
   useEffect(() => {
@@ -357,11 +380,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setRealMediaSec(0);
     setRealMediaDurationSec(0);
     setRealMediaFallback(false);
+    setMediaBuffering(false);
+    setImageProxyFailed(false);
     setSelectedAudio(item.audioTracks[0] ?? 'Standard');
     setSelectedSub('Aus');
     autoFinishedPathRef.current = null;
     setControlsVisible(true);
-  }, [item.id, item.nasPath, item.watchedMinutes, item.totalDurationMinutes, item.audioTracks, item.subtitles]);
+  }, [item.id, item.nasPath, item.mediaUrl, item.watchedMinutes, item.totalDurationMinutes, item.audioTracks, item.subtitles]);
 
   const smartVolume = Math.max(0, Math.min(100, smartHomeState?.volume ?? 70));
   const smartMuted = smartHomeState?.muted ?? false;
@@ -905,9 +930,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           <video
             ref={videoElRef}
             src={item.mediaUrl}
-            poster={activeFrameUrl}
+            poster={item.coverUrl}
             playsInline
+            preload="metadata"
+            onLoadStart={() => setMediaBuffering(true)}
+            onWaiting={() => setMediaBuffering(true)}
+            onCanPlay={() => setMediaBuffering(false)}
+            onPlaying={() => setMediaBuffering(false)}
             onLoadedMetadata={(e) => {
+              setMediaBuffering(false);
               const dur = e.currentTarget.duration;
               if (Number.isFinite(dur) && dur > 0) {
                 setRealMediaDurationSec(Math.round(dur));
@@ -932,7 +963,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 onPlaybackEnded();
               }
             }}
-            onError={() => setRealMediaFallback(true)}
+            onError={() => {
+              setMediaBuffering(false);
+              setRealMediaFallback(true);
+            }}
             className="w-full h-full object-contain"
           />
         ) : (
@@ -941,10 +975,41 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             src={activeFrameUrl}
             alt={item.title}
             referrerPolicy="no-referrer"
+            onError={() => {
+              if (item.kind === 'image' && item.mediaUrl && !imageProxyFailed) {
+                setImageProxyFailed(true);
+              }
+            }}
             className={`w-full h-full object-contain transition-opacity duration-300 ${
               isPlaying ? 'opacity-100' : 'opacity-80'
             }`}
           />
+        )}
+
+        {(isUploadedVideo || isUploadedAudio) && mediaBuffering && !realMediaFallback && (
+          <div className="absolute top-20 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-xl bg-black/80 border border-amber-400/40 text-xs text-amber-200 pointer-events-none">
+            NAS-Stream wird gepuffert…
+          </div>
+        )}
+
+        {item.mediaUrl && realMediaFallback && !isUploadedOtherFile && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute bottom-32 inset-x-4 max-w-md mx-auto z-20 p-4 rounded-2xl bg-[#121722]/95 border border-amber-400/50 shadow-2xl text-center space-y-2.5"
+          >
+            <p className="text-xs text-slate-200 leading-relaxed">
+              Dieses Dateiformat ({item.fileFormat || 'NAS-Medium'}) wird vom integrierten WebView-Decoder
+              nicht direkt unterstützt. Du kannst die Datei direkt vom NAS herunterladen oder extern öffnen.
+            </p>
+            <a
+              href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
+              download={item.uploadedFileName || undefined}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
+            >
+              <Download className="w-4 h-4" />
+              <span>Datei vom NAS öffnen / herunterladen</span>
+            </a>
+          </div>
         )}
 
         {isUploadedAudio && item.mediaUrl && (
@@ -952,7 +1017,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             <audio
               ref={audioElRef}
               src={item.mediaUrl}
+              preload="metadata"
+              onLoadStart={() => setMediaBuffering(true)}
+              onWaiting={() => setMediaBuffering(true)}
+              onCanPlay={() => setMediaBuffering(false)}
+              onPlaying={() => setMediaBuffering(false)}
               onLoadedMetadata={(e) => {
+                setMediaBuffering(false);
                 const dur = e.currentTarget.duration;
                 if (Number.isFinite(dur) && dur > 0) {
                   setRealMediaDurationSec(Math.round(dur));
@@ -976,7 +1047,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   onPlaybackEnded();
                 }
               }}
-              onError={() => setRealMediaFallback(true)}
+              onError={() => {
+                setMediaBuffering(false);
+                setRealMediaFallback(true);
+              }}
             />
             <div className="absolute bottom-32 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl bg-black/80 border border-amber-400/40 text-xs text-amber-200 flex items-center gap-2 pointer-events-none">
               <Music className="w-4 h-4 text-amber-400" />
@@ -1001,7 +1075,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             </div>
             <a
               href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
-              download
+              download={item.uploadedFileName || undefined}
               className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
             >
               <Download className="w-4 h-4" />

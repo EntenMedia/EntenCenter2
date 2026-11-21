@@ -90,12 +90,16 @@ import { AdminNasPathSettings } from './AdminNasPathSettings';
 import { isLocalFallbackToken, readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import {
   browseNasDirectoryTree,
+  discoverAndHydrateBackendFromNasBridge,
+  inferMimeTypeFromPath,
   readFileFromNasBridge,
   readLocalBridgeCatalog,
   readLocalBridgeScanSettings,
+  resolvePlayableNasMediaUrl,
   sanitizeNasPortForProtocol,
   saveLocalBridgeCatalog,
   saveLocalBridgeScanSettings,
+  stripEphemeralMediaUrlForCatalog,
   uploadBinaryFileToNasBridge,
   upsertLocalBridgeCatalogItems,
   writeFileToNasBridge,
@@ -696,32 +700,71 @@ export const AdminView: React.FC<AdminViewProps> = ({
     if (isLocalFallbackToken(token)) {
       setLoadingCatalog(true);
       try {
-        const localItems = readLocalBridgeCatalog();
-        setAdminCatalog(localItems.map(mapNasMediaItemToAdminCatalogItem));
-        setCatalogError(null);
-
         const buf = readLocalOnboardingBuffer();
         const conn = buf?.nasConnection;
         const pass = conn?.fritzPassword || conn?.secret || scanBrowserPass || '';
-        const backendRoot = (conn?.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
-        if (conn?.host && pass) {
+        const bridgeProto = conn?.protocol ?? 'fritz_upnp';
+        const bridgeTarget =
+          conn?.host && pass
+            ? {
+                protocol: bridgeProto,
+                host: conn.host,
+                port: String(
+                  sanitizeNasPortForProtocol(
+                    bridgeProto,
+                    conn.port,
+                    bridgeProto === 'smb' ? false : conn.useTls
+                  )
+                ),
+                shareOrPath: bridgeProto === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath || '/',
+                username: conn.username || '',
+                password: pass,
+                secret: pass,
+                fritzPassword: pass,
+                useTls: bridgeProto === 'smb' ? false : Boolean(conn.useTls),
+              }
+            : null;
+        const withResolvedUrls = (list: NasMediaItem[]): NasMediaItem[] =>
+          list.map((it) => ({
+            ...it,
+            uploadedMimeType:
+              it.uploadedMimeType || (it.nasPath ? inferMimeTypeFromPath(it.nasPath) : undefined),
+            mediaUrl: resolvePlayableNasMediaUrl(it, bridgeTarget, token) ?? it.mediaUrl,
+          }));
+
+        const localItems = withResolvedUrls(readLocalBridgeCatalog());
+        setAdminCatalog(localItems.map(mapNasMediaItemToAdminCatalogItem));
+        setCatalogError(null);
+
+        const backendRoot = (
+          buf?.syncedBackendPath ||
+          conn?.backendPath ||
+          '/EntenCenter-Backend'
+        ).replace(/\/+$/, '');
+        if (bridgeTarget) {
+          let loadedRemoteCatalog: NasMediaItem[] | null = null;
           const remoteRes = await readFileFromNasBridge({
-            protocol: conn.protocol,
-            host: conn.host,
-            port: conn.port,
-            shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
-            username: conn.username,
-            password: pass,
-            fritzPassword: pass,
-            useTls: conn.useTls,
+            ...bridgeTarget,
             targetPath: `${backendRoot}/config/catalog.json`,
           });
           if (remoteRes.ok && remoteRes.content) {
             const parsed = JSON.parse(remoteRes.content) as NasMediaItem[];
             if (Array.isArray(parsed) && parsed.length > 0) {
-              const merged = upsertLocalBridgeCatalogItems(parsed);
-              setAdminCatalog(merged.map(mapNasMediaItemToAdminCatalogItem));
+              loadedRemoteCatalog = parsed;
             }
+          } else {
+            const discovered = await discoverAndHydrateBackendFromNasBridge({
+              target: bridgeTarget,
+              username: buf?.user?.username || user.username,
+              preferredBackendPath: backendRoot,
+            }).catch(() => null);
+            if (discovered?.catalog && discovered.catalog.length > 0) {
+              loadedRemoteCatalog = discovered.catalog;
+            }
+          }
+          if (loadedRemoteCatalog) {
+            const merged = upsertLocalBridgeCatalogItems(loadedRemoteCatalog);
+            setAdminCatalog(withResolvedUrls(merged).map(mapNasMediaItemToAdminCatalogItem));
           }
         }
       } catch {
@@ -745,7 +788,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     } finally {
       setLoadingCatalog(false);
     }
-  }, [scanBrowserPass, token, user.role]);
+  }, [scanBrowserPass, token, user.role, user.username]);
 
   const loadScanFolderSettings = useCallback(async () => {
     if (user.role !== 'admin') {
@@ -768,28 +811,54 @@ export const AdminView: React.FC<AdminViewProps> = ({
           const storedPass = conn.fritzPassword || conn.secret || '';
           if (storedPass) setScanBrowserPass(storedPass);
           setScanBrowserUseTls(Boolean(conn.useTls));
-          const backendRoot = (conn.backendPath || '/FRITZ/EntenCenter-Backend').replace(/\/+$/, '');
+          const backendRoot = (
+            buf?.syncedBackendPath ||
+            conn.backendPath ||
+            '/EntenCenter-Backend'
+          ).replace(/\/+$/, '');
           if (conn.host && storedPass) {
-            const remoteCfg = await readFileFromNasBridge({
+            const bridgeTarget = {
               protocol: conn.protocol,
               host: conn.host,
-              port: conn.port,
-              shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath,
+              port: String(
+                sanitizeNasPortForProtocol(
+                  conn.protocol,
+                  conn.port,
+                  conn.protocol === 'smb' ? false : conn.useTls
+                )
+              ),
+              shareOrPath: conn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn.shareOrPath || '/',
               username: conn.username,
               password: storedPass,
+              secret: storedPass,
               fritzPassword: storedPass,
-              useTls: conn.useTls,
+              useTls: conn.protocol === 'smb' ? false : Boolean(conn.useTls),
+            };
+            let parsedScan: Partial<NasScanFolderSettings> | null = null;
+            const remoteCfg = await readFileFromNasBridge({
+              ...bridgeTarget,
               targetPath: `${backendRoot}/config/scan-folders.json`,
             });
             if (remoteCfg.ok && remoteCfg.content) {
-              const parsed = JSON.parse(remoteCfg.content) as Partial<NasScanFolderSettings>;
+              parsedScan = JSON.parse(remoteCfg.content) as Partial<NasScanFolderSettings>;
+            } else {
+              const discovered = await discoverAndHydrateBackendFromNasBridge({
+                target: bridgeTarget,
+                username: buf?.user?.username || user.username,
+                preferredBackendPath: backendRoot,
+              }).catch(() => null);
+              if (discovered?.scanFolderSettings) {
+                parsedScan = discovered.scanFolderSettings;
+              }
+            }
+            if (parsedScan) {
               const normalized: NasScanFolderSettings = {
-                scanMode: parsed.scanMode === 'selected' ? 'selected' : 'all',
-                selectedFolders: Array.isArray(parsed.selectedFolders)
-                  ? parsed.selectedFolders.map(normalizeScanFolderPath)
+                scanMode: parsedScan.scanMode === 'selected' ? 'selected' : 'all',
+                selectedFolders: Array.isArray(parsedScan.selectedFolders)
+                  ? parsedScan.selectedFolders.map(normalizeScanFolderPath)
                   : [],
-                updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
-                updatedBy: typeof parsed.updatedBy === 'string' ? parsed.updatedBy : null,
+                updatedAt: typeof parsedScan.updatedAt === 'string' ? parsedScan.updatedAt : null,
+                updatedBy: typeof parsedScan.updatedBy === 'string' ? parsedScan.updatedBy : null,
               };
               setScanFolderSettings(normalized);
               saveLocalBridgeScanSettings(normalized);
@@ -1922,7 +1991,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
         : conn?.shareOrPath || scanBrowserShare || '/';
     const username = (conn?.username || scanBrowserUser || '').trim();
     const password = (scanBrowserPass || conn?.fritzPassword || conn?.secret || '').trim();
-    const backendRoot = normalizeScanFolderPath(conn?.backendPath || '/FRITZ/EntenCenter-Backend');
+    const backendRoot = normalizeScanFolderPath(
+      buf?.syncedBackendPath || conn?.backendPath || '/EntenCenter-Backend'
+    );
     return {
       host,
       protocol,
@@ -2076,7 +2147,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
       }
 
       if (uploadedMediaItems.length > 0) {
-        const mergedCatalog = upsertLocalBridgeCatalogItems(uploadedMediaItems);
+        const mergedCatalog = stripEphemeralMediaUrlForCatalog(
+          upsertLocalBridgeCatalogItems(uploadedMediaItems)
+        );
+        saveLocalBridgeCatalog(mergedCatalog);
         const catRes = await writeFileToNasBridge({
           protocol: bridgeTarget.protocol,
           host: bridgeTarget.host,
@@ -2218,21 +2292,23 @@ export const AdminView: React.FC<AdminViewProps> = ({
     if (isLocalFallbackToken(token)) {
       try {
         const current = readLocalBridgeCatalog();
-        const nextList = current.map((item) =>
-          item.id === itemId
-            ? {
-                ...item,
-                title: updates.title ?? item.title,
-                kind: updates.kind ?? item.kind,
-                genre: updates.genre ?? item.genre,
-                year: updates.year ?? item.year,
-                fsk: updates.fsk ?? item.fsk,
-                nasPath: updates.nasPath ?? item.nasPath,
-                totalDurationMinutes:
-                  updates.totalDurationMinutes ?? item.totalDurationMinutes,
-                synopsis: updates.synopsis ?? item.synopsis,
-              }
-            : item
+        const nextList = stripEphemeralMediaUrlForCatalog(
+          current.map((item) =>
+            item.id === itemId
+              ? {
+                  ...item,
+                  title: updates.title ?? item.title,
+                  kind: updates.kind ?? item.kind,
+                  genre: updates.genre ?? item.genre,
+                  year: updates.year ?? item.year,
+                  fsk: updates.fsk ?? item.fsk,
+                  nasPath: updates.nasPath ?? item.nasPath,
+                  totalDurationMinutes:
+                    updates.totalDurationMinutes ?? item.totalDurationMinutes,
+                  synopsis: updates.synopsis ?? item.synopsis,
+                }
+              : item
+          )
         );
         saveLocalBridgeCatalog(nextList);
         const target = resolveBridgeTargetForAdmin();
@@ -2296,7 +2372,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setCatalogNotice(null);
     if (isLocalFallbackToken(token)) {
       try {
-        const nextList = readLocalBridgeCatalog().filter((item) => item.id !== itemId);
+        const nextList = stripEphemeralMediaUrlForCatalog(
+          readLocalBridgeCatalog().filter((item) => item.id !== itemId)
+        );
         saveLocalBridgeCatalog(nextList);
         const target = resolveBridgeTargetForAdmin();
         if (target.host && target.password) {
@@ -2382,7 +2460,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         currentPath: cleanPath,
         parentPath: cleanPath === '/' ? null : '/',
         entries: [],
-        recommendedBackendPath: '/FRITZ/EntenCenter-Backend',
+        recommendedBackendPath: '/EntenCenter-Backend',
         source: 'nas_template',
         error: err instanceof Error ? err.message : 'NAS-Ordner konnten nicht geladen werden.',
       });
@@ -5421,7 +5499,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         inWatchlist: false,
                         fsk: entry.fsk,
                       }));
-                      const mergedCatalog = upsertLocalBridgeCatalogItems(createdMediaItems);
+                      const mergedCatalog = stripEphemeralMediaUrlForCatalog(
+                        upsertLocalBridgeCatalogItems(createdMediaItems)
+                      );
+                      saveLocalBridgeCatalog(mergedCatalog);
                       let remoteSynced = false;
                       if (bridgeTarget.host && bridgeTarget.password) {
                         const wr = await writeFileToNasBridge({
@@ -5945,8 +6026,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
                           {item.hasUploadedFile && item.mediaUrl && (
                             <a
-                              href={`${item.mediaUrl}?token=${encodeURIComponent(token)}&download=1`}
-                              download
+                              href={
+                                item.mediaUrl.includes('?')
+                                  ? `${item.mediaUrl}&download=1`
+                                  : `${item.mediaUrl}?token=${encodeURIComponent(token)}&download=1`
+                              }
+                              download={item.uploadedFileName || undefined}
                               title="Hochgeladene Datei herunterladen"
                               className="p-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition-colors"
                             >
