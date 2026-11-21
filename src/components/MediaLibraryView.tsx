@@ -46,6 +46,7 @@ import {
   Clapperboard,
   Globe,
   Images,
+  Calendar,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -66,6 +67,7 @@ import {
   FskLevel,
   HomeRowKey,
   HomeToggleKey,
+  MarkWatchedDateOptions,
   MediaKind,
   MediaOnlineSearchCandidate,
   NasMediaItem,
@@ -122,7 +124,8 @@ interface MediaLibraryViewProps {
     mediaId: string,
     scope: 'item' | 'episode',
     watched: boolean,
-    episode?: { season: number; episode: number }
+    episode?: { season: number; episode: number },
+    options?: MarkWatchedDateOptions
   ) => void;
   onUpdateMediaMetadata?: (mediaId: string, patch: Partial<NasMediaItem>) => Promise<void> | void;
   onEnrichMetadata?: () => void;
@@ -181,7 +184,9 @@ interface MediaPosterCardProps {
   onMarkWatchedState: (
     mediaId: string,
     scope: 'item' | 'episode',
-    watched: boolean
+    watched: boolean,
+    episode?: { season: number; episode: number },
+    options?: MarkWatchedDateOptions
   ) => void;
 }
 
@@ -303,26 +308,46 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             </button>
 
             {isStreamable &&
-              (Boolean(item.lastWatchedAt) ||
-                item.watchedMinutes > 0 ||
-                item.episodesWatchedCount > 0) && (
+            (Boolean(item.lastWatchedAt) ||
+              Boolean(item.watchedWithoutDate) ||
+              item.watchedMinutes > 0 ||
+              item.episodesWatchedCount > 0) ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onMarkWatchedState(item.id, 'item', false);
+                }}
+                aria-label={`${item.title} als ungesehen markieren`}
+                title={
+                  item.kind === 'series'
+                    ? 'Ganze Serie als ungesehen markieren'
+                    : 'Als ungesehen markieren'
+                }
+                className="absolute bottom-3.5 left-3 w-9 h-9 rounded-full bg-black/75 border border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60 flex items-center justify-center shadow-md transition-colors"
+              >
+                <EyeOff className="w-4 h-4" />
+              </button>
+            ) : (
+              (item.kind === 'movie' || item.kind === 'series') && (
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onMarkWatchedState(item.id, 'item', false);
+                    onMarkWatchedState(item.id, 'item', true);
                   }}
-                  aria-label={`${item.title} als ungesehen markieren`}
+                  aria-label={`${item.title} als gesehen markieren`}
                   title={
                     item.kind === 'series'
-                      ? 'Ganze Serie als ungesehen markieren'
-                      : 'Als ungesehen markieren'
+                      ? 'Ganze Serie als gesehen markieren'
+                      : 'Als gesehen markieren'
                   }
-                  className="absolute bottom-3.5 left-3 w-9 h-9 rounded-full bg-black/75 border border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60 flex items-center justify-center shadow-md transition-colors"
+                  className="absolute bottom-3.5 left-3 w-9 h-9 rounded-full bg-black/75 border border-white/15 text-slate-200 hover:text-emerald-300 hover:border-emerald-400/60 flex items-center justify-center shadow-md transition-colors"
                 >
-                  <EyeOff className="w-4 h-4" />
+                  <Eye className="w-4 h-4" />
                 </button>
-              )}
+              )
+            )}
 
             {isStreamable ? (
               <button
@@ -507,6 +532,26 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [manualSearchLoading, setManualSearchLoading] = useState(false);
   const [manualSearchResults, setManualSearchResults] = useState<MediaOnlineSearchCandidate[]>([]);
   const [manualSearchFeedback, setManualSearchFeedback] = useState<string | null>(null);
+  const [watchDateTarget, setWatchDateTarget] = useState<{
+    item: NasMediaItem;
+    scope: 'item' | 'episode';
+    episode?: { season: number; episode: number; title?: string };
+    step: 'choose' | 'custom';
+  } | null>(null);
+  const [customWatchDate, setCustomWatchDate] = useState<string>(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+      now.getDate()
+    ).padStart(2, '0')}`;
+  });
+  const [customWatchTime, setCustomWatchTime] = useState<string>(() => {
+    const now = new Date();
+    return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(
+      2,
+      '0'
+    )}`;
+  });
+  const [customWatchError, setCustomWatchError] = useState<string | null>(null);
   const speechRecRef = React.useRef<{
     stop: () => void;
     abort?: () => void;
@@ -738,18 +783,254 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   }, [selectedMediaId]);
 
   useEffect(() => {
-    if (!selectedMedia) return;
+    if (!selectedMedia && !watchDateTarget) return;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelectedMediaId(null);
+      if (e.key !== 'Escape') return;
+      if (watchDateTarget) {
+        setWatchDateTarget(null);
+      } else {
+        setSelectedMediaId(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [selectedMedia]);
+  }, [selectedMedia, watchDateTarget]);
+
+  const normalizeWatchTitle = useCallback((raw: string): string => {
+    return raw
+      .toLowerCase()
+      .replace(/[^a-z0-9äöüß]+/g, ' ')
+      .trim();
+  }, []);
+
+  const resolveReleaseWatchInfo = useCallback(
+    (
+      item: NasMediaItem,
+      episode?: { season: number; episode: number }
+    ): { iso: string; displayDate: string; sourceHint: string } => {
+      const normTitle = normalizeWatchTitle(item.title);
+      let rawDate: string | undefined;
+      let isExactDate = false;
+
+      if (episode && item.kind === 'series') {
+        const epMatch = calendarReleases.find(
+          (rel) =>
+            normalizeWatchTitle(rel.seriesTitle) === normTitle &&
+            rel.seasonNumber === episode.season &&
+            rel.episodeNumber === episode.episode &&
+            Boolean(rel.releaseDate)
+        );
+        if (epMatch?.releaseDate) {
+          rawDate = epMatch.releaseDate;
+          isExactDate = true;
+        }
+      }
+
+      if (!rawDate && item.kind === 'movie') {
+        if (item.releaseDate && /^\d{4}-\d{2}-\d{2}/.test(item.releaseDate)) {
+          rawDate = item.releaseDate.slice(0, 10);
+          isExactDate = true;
+        } else {
+          const filmMatch = filmStarts.find(
+            (rel) => normalizeWatchTitle(rel.title) === normTitle
+          );
+          const candidateDate =
+            filmMatch?.releaseDateDE || filmMatch?.releaseDate || filmMatch?.releaseDateAT;
+          if (candidateDate && /^\d{4}-\d{2}-\d{2}/.test(candidateDate)) {
+            rawDate = candidateDate.slice(0, 10);
+            isExactDate = true;
+          }
+        }
+      }
+
+      if (!rawDate && item.kind === 'series') {
+        if (item.releaseDate && /^\d{4}-\d{2}-\d{2}/.test(item.releaseDate)) {
+          rawDate = item.releaseDate.slice(0, 10);
+          isExactDate = true;
+        } else {
+          const seriesMatches = calendarReleases
+            .filter(
+              (rel) =>
+                normalizeWatchTitle(rel.seriesTitle) === normTitle && Boolean(rel.releaseDate)
+            )
+            .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate));
+          const premiere =
+            seriesMatches.find((r) => r.seasonNumber === 1 && r.episodeNumber === 1) ??
+            seriesMatches[0];
+          if (premiere?.releaseDate) {
+            rawDate = premiere.releaseDate.slice(0, 10);
+            isExactDate = true;
+          }
+        }
+      }
+
+      if (!rawDate) {
+        const fallbackYear =
+          item.year && item.year >= 1900 && item.year <= new Date().getFullYear() + 5
+            ? item.year
+            : new Date().getFullYear();
+        rawDate = `${fallbackYear}-01-01`;
+        isExactDate = false;
+      }
+
+      const [yStr, mStr, dStr] = rawDate.slice(0, 10).split('-');
+      const y = Number(yStr) || new Date().getFullYear();
+      const m = Number(mStr) || 1;
+      const d = Number(dStr) || 1;
+      const releaseDt = new Date(y, Math.max(0, m - 1), Math.max(1, d), 20, 0, 0);
+      const formattedDate = releaseDt.toLocaleDateString('de-DE', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+      });
+
+      return {
+        iso: releaseDt.toISOString(),
+        displayDate: `${formattedDate} · 20:00 Uhr`,
+        sourceHint: isExactDate
+          ? 'Hinterlegtes Release-Datum'
+          : `Aus Erscheinungsjahr ${y} abgeleitet`,
+      };
+    },
+    [calendarReleases, filmStarts, normalizeWatchTitle]
+  );
+
+  const requestMarkWatchedState = useCallback(
+    (
+      mediaId: string,
+      scope: 'item' | 'episode',
+      watched: boolean,
+      episode?: { season: number; episode: number }
+    ) => {
+      if (!watched) {
+        onMarkWatchedState(mediaId, scope, false, episode);
+        return;
+      }
+      const targetItem = items.find((i) => i.id === mediaId);
+      if (
+        targetItem &&
+        (targetItem.kind === 'movie' ||
+          targetItem.kind === 'series' ||
+          scope === 'episode')
+      ) {
+        const now = new Date();
+        setCustomWatchDate(
+          `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
+            now.getDate()
+          ).padStart(2, '0')}`
+        );
+        setCustomWatchTime(
+          `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(
+            2,
+            '0'
+          )}`
+        );
+        setCustomWatchError(null);
+        const epMatch =
+          scope === 'episode' && episode
+            ? targetItem.episodes?.find(
+                (ep) => ep.season === episode.season && ep.episode === episode.episode
+              )
+            : undefined;
+        setWatchDateTarget({
+          item: targetItem,
+          scope,
+          episode: episode
+            ? {
+                season: episode.season,
+                episode: episode.episode,
+                title: epMatch?.title,
+              }
+            : undefined,
+          step: 'choose',
+        });
+        return;
+      }
+      onMarkWatchedState(mediaId, scope, true, episode, {
+        watchedAt: new Date().toISOString(),
+        dateMode: 'now',
+      });
+    },
+    [items, onMarkWatchedState]
+  );
+
+  const handleConfirmWatchNow = () => {
+    if (!watchDateTarget) return;
+    const epCoords = watchDateTarget.episode
+      ? { season: watchDateTarget.episode.season, episode: watchDateTarget.episode.episode }
+      : undefined;
+    onMarkWatchedState(watchDateTarget.item.id, watchDateTarget.scope, true, epCoords, {
+      watchedAt: new Date().toISOString(),
+      dateMode: 'now',
+    });
+    setWatchDateTarget(null);
+  };
+
+  const handleConfirmWatchAtRelease = () => {
+    if (!watchDateTarget) return;
+    const epCoords = watchDateTarget.episode
+      ? { season: watchDateTarget.episode.season, episode: watchDateTarget.episode.episode }
+      : undefined;
+    const releaseInfo = resolveReleaseWatchInfo(watchDateTarget.item, epCoords);
+    onMarkWatchedState(watchDateTarget.item.id, watchDateTarget.scope, true, epCoords, {
+      watchedAt: releaseInfo.iso,
+      dateMode: 'release',
+    });
+    setWatchDateTarget(null);
+  };
+
+  const handleConfirmWatchCustomDate = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!watchDateTarget) return;
+    const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(customWatchDate.trim());
+    if (!dateMatch) {
+      setCustomWatchError('Bitte wähle ein gültiges Datum aus.');
+      return;
+    }
+    const timeStr = customWatchTime.trim() || '20:00';
+    const timeMatch = /^(\d{2}):(\d{2})$/.exec(timeStr);
+    if (!timeMatch) {
+      setCustomWatchError('Bitte gib eine gültige Uhrzeit ein (HH:MM).');
+      return;
+    }
+    const year = Number(dateMatch[1]);
+    const month = Number(dateMatch[2]);
+    const day = Number(dateMatch[3]);
+    const hours = Number(timeMatch[1]);
+    const minutes = Number(timeMatch[2]);
+    const localDt = new Date(year, month - 1, day, hours, minutes, 0);
+    if (Number.isNaN(localDt.getTime())) {
+      setCustomWatchError('Das angegebene Datum konnte nicht verarbeitet werden.');
+      return;
+    }
+    const epCoords = watchDateTarget.episode
+      ? { season: watchDateTarget.episode.season, episode: watchDateTarget.episode.episode }
+      : undefined;
+    onMarkWatchedState(watchDateTarget.item.id, watchDateTarget.scope, true, epCoords, {
+      watchedAt: localDt.toISOString(),
+      dateMode: 'custom',
+    });
+    setCustomWatchError(null);
+    setWatchDateTarget(null);
+  };
+
+  const handleConfirmWatchWithoutDate = () => {
+    if (!watchDateTarget) return;
+    const epCoords = watchDateTarget.episode
+      ? { season: watchDateTarget.episode.season, episode: watchDateTarget.episode.episode }
+      : undefined;
+    onMarkWatchedState(watchDateTarget.item.id, watchDateTarget.scope, true, epCoords, {
+      watchedAt: null,
+      dateMode: 'without_date',
+    });
+    setCustomWatchError(null);
+    setWatchDateTarget(null);
+  };
 
   const handleLoadMoreCoversForSelected = async () => {
     if (!selectedMedia || coverLoadingMore) return;
@@ -842,6 +1123,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       kind: cand.kind,
       manualKindLock: true,
       year: cand.year ?? selectedMedia.year,
+      releaseDate: cand.releaseDate ?? selectedMedia.releaseDate,
       genre: cand.genre || selectedMedia.genre,
       synopsis: cand.synopsis || selectedMedia.synopsis,
       coverUrl: nextCover,
@@ -1114,7 +1396,10 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         searchedItems.filter((i) => {
           if (i.kind !== 'series') return false;
           const started =
-            Boolean(i.lastWatchedAt) || i.episodesWatchedCount > 0 || i.watchedMinutes > 0;
+            Boolean(i.lastWatchedAt) ||
+            Boolean(i.watchedWithoutDate) ||
+            i.episodesWatchedCount > 0 ||
+            i.watchedMinutes > 0;
           if (!started) return false;
           return Boolean(i.episodes?.some((ep) => !ep.watched));
         }),
@@ -1321,7 +1606,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         onPlayItem={onPlayItem}
         onToggleWatchlist={onToggleWatchlist}
         onQueueAdd={triggerQueueAdd}
-        onMarkWatchedState={onMarkWatchedState}
+        onMarkWatchedState={requestMarkWatchedState}
       />
     );
   };
@@ -1559,10 +1844,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               decoding="async"
               onError={(e) => {
                 const target = e.currentTarget;
-                if (target.dataset.fallbackStep !== 'default') {
+                const step = target.dataset.fallbackStep;
+                if (step !== 'default' && step !== 'mascot') {
                   target.dataset.fallbackStep = 'default';
                   target.src = DEFAULT_ASSISTANT_AVATAR_URL;
-                } else if (target.dataset.fallbackStep !== 'mascot') {
+                } else if (step !== 'mascot') {
                   target.dataset.fallbackStep = 'mascot';
                   target.src = MARCENTE_ASSETS.duckMascot;
                 }
@@ -2121,10 +2407,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               decoding="async"
               onError={(e) => {
                 const target = e.currentTarget;
-                if (target.dataset.fallbackStep !== 'default') {
+                const step = target.dataset.fallbackStep;
+                if (step !== 'default' && step !== 'mascot') {
                   target.dataset.fallbackStep = 'default';
                   target.src = DEFAULT_ASSISTANT_AVATAR_URL;
-                } else if (target.dataset.fallbackStep !== 'mascot') {
+                } else if (step !== 'mascot') {
                   target.dataset.fallbackStep = 'mascot';
                   target.src = MARCENTE_ASSETS.duckMascot;
                 }
@@ -3554,25 +3841,44 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70">
-                  <span className="text-xs text-slate-400 flex items-center gap-1.5">
-                    <HardDrive className="w-3.5 h-3.5 text-amber-400" />
-                    {selectedMedia.kind === 'series'
-                      ? `${selectedMedia.episodes?.length ?? 0} Folgen direkt auf dem NAS verfügbar`
-                      : selectedMedia.kind === 'image' || selectedMedia.kind === 'other'
-                        ? `${selectedMedia.fileFormat ?? getMediaKindLabel(selectedMedia.kind)}${
-                            selectedMedia.fileSize ? ` · ${selectedMedia.fileSize}` : ''
-                          }`
-                        : `Laufzeit: ${selectedMedia.totalDurationMinutes} Min.`}
-                  </span>
+                  <div className="space-y-1">
+                    <span className="text-xs text-slate-400 flex items-center gap-1.5">
+                      <HardDrive className="w-3.5 h-3.5 text-amber-400" />
+                      {selectedMedia.kind === 'series'
+                        ? `${selectedMedia.episodes?.length ?? 0} Folgen direkt auf dem NAS verfügbar`
+                        : selectedMedia.kind === 'image' || selectedMedia.kind === 'other'
+                          ? `${selectedMedia.fileFormat ?? getMediaKindLabel(selectedMedia.kind)}${
+                              selectedMedia.fileSize ? ` · ${selectedMedia.fileSize}` : ''
+                            }`
+                          : `Laufzeit: ${selectedMedia.totalDurationMinutes} Min.`}
+                    </span>
+                    {(selectedMedia.lastWatchedAt || selectedMedia.watchedWithoutDate) && (
+                      <p className="text-[11px] text-emerald-400 flex items-center gap-1.5 tabular-nums">
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {selectedMedia.lastWatchedAt
+                            ? `Gesehen am ${new Date(selectedMedia.lastWatchedAt).toLocaleDateString(
+                                'de-DE',
+                                { day: '2-digit', month: '2-digit', year: 'numeric' }
+                              )} um ${new Date(selectedMedia.lastWatchedAt).toLocaleTimeString(
+                                'de-DE',
+                                { hour: '2-digit', minute: '2-digit' }
+                              )} Uhr`
+                            : 'Als gesehen markiert (ohne Datum)'}
+                        </span>
+                      </p>
+                    )}
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     {selectedMedia.kind !== 'image' &&
                       selectedMedia.kind !== 'other' &&
                       (Boolean(selectedMedia.lastWatchedAt) ||
+                        Boolean(selectedMedia.watchedWithoutDate) ||
                         selectedMedia.watchedMinutes > 0 ||
                         selectedMedia.episodesWatchedCount > 0) && (
                         <button
                           type="button"
-                          onClick={() => onMarkWatchedState(selectedMedia.id, 'item', false)}
+                          onClick={() => requestMarkWatchedState(selectedMedia.id, 'item', false)}
                           className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-amber-400/60 text-slate-200 hover:text-amber-300 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
                           title={
                             selectedMedia.kind === 'series'
@@ -3594,11 +3900,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       (selectedMedia.kind === 'series'
                         ? selectedMedia.episodes?.some((ep) => !ep.watched) ??
                           selectedMedia.episodesWatchedCount < (selectedMedia.totalEpisodes ?? 0)
-                        : selectedMedia.watchedMinutes <
-                          Math.max(1, selectedMedia.totalDurationMinutes - 1)) && (
+                        : !selectedMedia.watchedWithoutDate &&
+                          selectedMedia.watchedMinutes <
+                            Math.max(1, selectedMedia.totalDurationMinutes - 1)) && (
                         <button
                           type="button"
-                          onClick={() => onMarkWatchedState(selectedMedia.id, 'item', true)}
+                          onClick={() => requestMarkWatchedState(selectedMedia.id, 'item', true)}
                           className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-emerald-400/60 text-slate-200 hover:text-emerald-300 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
                           title={
                             selectedMedia.kind === 'series'
@@ -3807,7 +4114,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                onMarkWatchedState(selectedMedia.id, 'episode', !ep.watched, {
+                                requestMarkWatchedState(selectedMedia.id, 'episode', !ep.watched, {
                                   season: ep.season,
                                   episode: ep.episode,
                                 })
@@ -3879,6 +4186,268 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Dialogfenster: Wann wurde Film oder Serie als gesehen markiert? */}
+      {watchDateTarget && (() => {
+        const releaseInfo = resolveReleaseWatchInfo(
+          watchDateTarget.item,
+          watchDateTarget.episode
+        );
+        const nowPreview = new Date().toLocaleString('de-DE', {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+        const epLabel = watchDateTarget.episode
+          ? `S${String(watchDateTarget.episode.season).padStart(2, '0')}E${String(
+              watchDateTarget.episode.episode
+            ).padStart(2, '0')}${
+              watchDateTarget.episode.title ? ` · ${watchDateTarget.episode.title}` : ''
+            }`
+          : null;
+
+        return (
+          <div
+            className="fixed inset-0 z-[60] bg-black/80 flex items-center justify-center px-3 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
+            onClick={() => setWatchDateTarget(null)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="watch-date-dialog-title"
+              className="w-full max-w-[min(28rem,calc(100vw-1.5rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/85 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="shrink-0 px-4 sm:px-5 py-3.5 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {watchDateTarget.step === 'custom' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomWatchError(null);
+                        setWatchDateTarget((prev) =>
+                          prev ? { ...prev, step: 'choose' } : null
+                        );
+                      }}
+                      aria-label="Zurück zur Auswahl"
+                      className="p-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300 hover:text-white shrink-0 transition-colors"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                  )}
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium text-amber-400 truncate">
+                      {watchDateTarget.step === 'choose'
+                        ? 'Als gesehen markieren'
+                        : 'Eigenes Datum & Uhrzeit'}
+                    </p>
+                    <h3
+                      id="watch-date-dialog-title"
+                      className="font-display text-base font-bold text-white truncate"
+                    >
+                      {watchDateTarget.item.title}
+                    </h3>
+                    {epLabel && (
+                      <p className="text-[11px] font-mono text-slate-400 truncate tabular-nums">
+                        {epLabel}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setWatchDateTarget(null)}
+                  aria-label="Dialog schließen"
+                  className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-400 hover:text-white shrink-0 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {watchDateTarget.step === 'choose' ? (
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-3">
+                  <p className="text-xs text-slate-300">
+                    Wann möchtest du{' '}
+                    <span className="font-semibold text-white">
+                      {epLabel
+                        ? 'diese Folge'
+                        : watchDateTarget.item.kind === 'series'
+                          ? 'diese Serie'
+                          : 'diesen Film'}
+                    </span>{' '}
+                    als gesehen markieren?
+                  </p>
+
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={handleConfirmWatchNow}
+                      className="w-full min-h-[56px] p-3.5 rounded-xl bg-[#0B0E14] hover:bg-slate-900 border border-slate-800 hover:border-emerald-400/60 text-left flex items-center justify-between gap-3 transition-colors group"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+                          <Clock className="w-4 h-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-white group-hover:text-emerald-300 transition-colors">
+                            Jetzt gesehen
+                          </p>
+                          <p className="text-xs font-mono text-slate-400 truncate tabular-nums">
+                            {nowPreview} Uhr
+                          </p>
+                        </div>
+                      </div>
+                      <Check className="w-4 h-4 text-slate-500 group-hover:text-emerald-400 shrink-0 transition-colors" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleConfirmWatchAtRelease}
+                      className="w-full min-h-[56px] p-3.5 rounded-xl bg-[#0B0E14] hover:bg-slate-900 border border-slate-800 hover:border-amber-400/60 text-left flex items-center justify-between gap-3 transition-colors group"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="w-9 h-9 rounded-lg bg-amber-400/15 border border-amber-400/30 text-amber-400 flex items-center justify-center shrink-0">
+                          <CalendarDays className="w-4 h-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-white group-hover:text-amber-300 transition-colors">
+                            Bei Release gesehen
+                          </p>
+                          <p className="text-xs font-mono text-slate-400 truncate tabular-nums">
+                            {releaseInfo.displayDate} · {releaseInfo.sourceHint}
+                          </p>
+                        </div>
+                      </div>
+                      <Check className="w-4 h-4 text-slate-500 group-hover:text-amber-400 shrink-0 transition-colors" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomWatchError(null);
+                        setWatchDateTarget((prev) =>
+                          prev ? { ...prev, step: 'custom' } : null
+                        );
+                      }}
+                      className="w-full min-h-[56px] p-3.5 rounded-xl bg-[#0B0E14] hover:bg-slate-900 border border-slate-800 hover:border-sky-400/60 text-left flex items-center justify-between gap-3 transition-colors group"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="w-9 h-9 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-400 flex items-center justify-center shrink-0">
+                          <Calendar className="w-4 h-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-white group-hover:text-sky-300 transition-colors">
+                            Eigenes Datum und Uhrzeit angeben
+                          </p>
+                          <p className="text-xs text-slate-400 truncate">
+                            Datum &amp; Uhrzeit wählen oder ohne Datum speichern
+                          </p>
+                        </div>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-sky-400 shrink-0 transition-colors" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <form
+                  onSubmit={handleConfirmWatchCustomDate}
+                  className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4"
+                >
+                  <p className="text-xs text-slate-300">
+                    Gib das gewünschte Datum und die Uhrzeit an oder markiere den Titel ohne
+                    Datumseintrag als gesehen.
+                  </p>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="space-y-1.5 block">
+                      <span className="text-xs font-medium text-slate-300 block">Datum</span>
+                      <input
+                        type="date"
+                        value={customWatchDate}
+                        onChange={(e) => {
+                          setCustomWatchDate(e.target.value);
+                          setCustomWatchError(null);
+                        }}
+                        required
+                        className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-amber-400 [color-scheme:dark]"
+                      />
+                    </label>
+
+                    <label className="space-y-1.5 block">
+                      <span className="text-xs font-medium text-slate-300 block">Uhrzeit</span>
+                      <input
+                        type="time"
+                        value={customWatchTime}
+                        onChange={(e) => {
+                          setCustomWatchTime(e.target.value);
+                          setCustomWatchError(null);
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-amber-400 [color-scheme:dark]"
+                      />
+                    </label>
+                  </div>
+
+                  {customWatchError && (
+                    <p className="text-xs text-rose-400 font-medium">{customWatchError}</p>
+                  )}
+
+                  <div className="space-y-2.5 pt-1">
+                    <button
+                      type="submit"
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                    >
+                      <Check className="w-4 h-4 shrink-0" />
+                      <span>Mit Datum &amp; Uhrzeit als gesehen markieren</span>
+                    </button>
+
+                    <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                      <span className="h-px flex-1 bg-slate-800" />
+                      <span>oder</span>
+                      <span className="h-px flex-1 bg-slate-800" />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleConfirmWatchWithoutDate}
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-emerald-400/60 text-slate-200 hover:text-emerald-300 text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                    >
+                      <Eye className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>Ohne Datum als gesehen markieren</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="shrink-0 px-4 sm:px-5 py-3 border-t border-slate-800/80 bg-[#0F141E] flex items-center justify-end gap-2">
+                {watchDateTarget.step === 'custom' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomWatchError(null);
+                      setWatchDateTarget((prev) =>
+                        prev ? { ...prev, step: 'choose' } : null
+                      );
+                    }}
+                    className="min-h-[40px] px-3.5 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-slate-300 hover:text-white text-xs font-medium transition-colors whitespace-nowrap"
+                  >
+                    Zurück
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setWatchDateTarget(null)}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-slate-300 hover:text-white text-xs font-medium transition-colors whitespace-nowrap"
+                >
+                  Abbrechen
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

@@ -1599,6 +1599,7 @@ export async function searchMediaMetadataOnline(
         title: show.name,
         kind: 'series',
         year: Number.isFinite(yr) ? yr : undefined,
+        releaseDate: show.premiered ? show.premiered.slice(0, 10) : undefined,
         genre: show.genres?.slice(0, 2).join(', ') || 'Serie',
         synopsis:
           (hit === tvHits?.[0] && wiki?.extract) ||
@@ -1629,6 +1630,7 @@ export async function searchMediaMetadataOnline(
         title: cleanName,
         kind: 'series',
         year: Number.isFinite(yr) ? yr : undefined,
+        releaseDate: item.releaseDate ? item.releaseDate.slice(0, 10) : undefined,
         genre: item.primaryGenreName || 'Serie',
         synopsis:
           stripHtmlTags(item.longDescription || item.shortDescription) ||
@@ -1698,6 +1700,7 @@ export async function searchMediaMetadataOnline(
       title,
       kind: 'movie',
       year: Number.isFinite(yr) ? yr : undefined,
+      releaseDate: hit.releaseDate ? hit.releaseDate.slice(0, 10) : undefined,
       genre: hit.primaryGenreName || 'Film',
       synopsis:
         stripHtmlTags(hit.longDescription || hit.shortDescription) ||
@@ -1798,6 +1801,7 @@ export async function enrichNasItemFromInternet(item: NasMediaItem): Promise<Nas
         coverCandidates: candidates.length > 0 ? candidates : item.coverCandidates,
         genre: show.genres && show.genres.length > 0 ? show.genres.slice(0, 2).join(', ') : item.genre,
         year: Number.isFinite(yr) && yr > 1920 ? yr : item.year,
+        releaseDate: show.premiered ? show.premiered.slice(0, 10) : item.releaseDate,
         synopsis:
           wiki?.extract ||
           stripHtmlTags(show.summary) ||
@@ -1897,6 +1901,7 @@ export async function enrichNasItemFromInternet(item: NasMediaItem): Promise<Nas
         coverCandidates: candidates.length > 0 ? candidates : item.coverCandidates,
         genre: hit?.primaryGenreName || item.genre,
         year: Number.isFinite(yr) && yr > 1920 ? yr : item.year,
+        releaseDate: hit?.releaseDate ? hit.releaseDate.slice(0, 10) : item.releaseDate,
         director: hit?.artistName || item.director,
         totalDurationMinutes: durMin,
         synopsis: bestSynopsis,

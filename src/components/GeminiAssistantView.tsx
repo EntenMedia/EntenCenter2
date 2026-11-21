@@ -379,10 +379,11 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
                 alt="EntenCenter Enten-Assistent"
                 onError={(e) => {
                   const target = e.currentTarget;
-                  if (target.dataset.fallbackStep !== 'default') {
+                  const step = target.dataset.fallbackStep;
+                  if (step !== 'default' && step !== 'mascot') {
                     target.dataset.fallbackStep = 'default';
                     target.src = DEFAULT_ASSISTANT_AVATAR_URL;
-                  } else if (target.dataset.fallbackStep !== 'mascot') {
+                  } else if (step !== 'mascot') {
                     target.dataset.fallbackStep = 'mascot';
                     target.src = MARCENTE_ASSETS.duckMascot;
                   }

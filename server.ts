@@ -157,7 +157,8 @@ interface WatchHistoryEntry {
   currentEpisode?: number;
   currentEpisodeTitle?: string;
   watchedEpisodeKeys?: string[];
-  lastWatchedAt: string;
+  lastWatchedAt: string | null;
+  watchedWithoutDate?: boolean;
 }
 
 interface FavoritesStore {
@@ -2653,6 +2654,7 @@ function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryE
         : undefined,
     episodes: buildNasEpisodesForSeries(item, watch),
     lastWatchedAt: watch?.lastWatchedAt ?? null,
+    watchedWithoutDate: Boolean(watch && (watch.watchedWithoutDate || !watch.lastWatchedAt)),
     addedAt: item.addedAt ?? `${item.year}-06-01T12:00:00Z`,
     nasPath: item.nasPath,
     fileFormat: item.fileFormat,
@@ -6121,6 +6123,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       currentEpisodeTitle: episodeTitle ?? media.defaultEpisodeTitle ?? 'Folge 1',
       watchedEpisodeKeys: media.kind === 'series' ? Array.from(watchedSet) : undefined,
       lastWatchedAt: new Date().toISOString(),
+      watchedWithoutDate: false,
     };
     history.watches.push(entry);
   } else {
@@ -6148,6 +6151,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       entry.episodesWatched = watchedSet.size;
     }
     entry.lastWatchedAt = new Date().toISOString();
+    entry.watchedWithoutDate = false;
   }
 
   writeJsonAtomic('history.json', history);
@@ -6173,17 +6177,32 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
 // Mark a movie, whole series, or individual episode as watched / unwatched on NAS
 app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
-  const { mediaId, scope, watched, season, episode } = req.body as {
+  const { mediaId, scope, watched, season, episode, watchedAt, dateMode } = req.body as {
     mediaId?: string;
     scope?: 'item' | 'episode';
     watched?: boolean;
     season?: number;
     episode?: number;
+    watchedAt?: string | null;
+    dateMode?: 'now' | 'release' | 'custom' | 'without_date';
   };
 
   if (!mediaId || (scope !== 'item' && scope !== 'episode') || typeof watched !== 'boolean') {
     res.status(400).json({ error: 'Ungültige Anfrage zum Markieren des Wiedergabestatus.' });
     return;
+  }
+
+  const isWithoutDate = dateMode === 'without_date' || watchedAt === null;
+  let resolvedWatchedAt: string | null = null;
+  if (watched && !isWithoutDate) {
+    if (typeof watchedAt === 'string' && watchedAt.trim()) {
+      const parsed = Date.parse(watchedAt);
+      resolvedWatchedAt = Number.isNaN(parsed)
+        ? new Date().toISOString()
+        : new Date(parsed).toISOString();
+    } else {
+      resolvedWatchedAt = new Date().toISOString();
+    }
   }
 
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
@@ -6220,7 +6239,8 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         genre: media.genre,
         watchedMinutes: media.totalDurationMinutes,
         episodesWatched: 1,
-        lastWatchedAt: new Date().toISOString(),
+        lastWatchedAt: resolvedWatchedAt,
+        watchedWithoutDate: isWithoutDate,
       };
       if (existingIdx >= 0) {
         history.watches[existingIdx] = nextEntry;
@@ -6244,7 +6264,8 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         currentEpisode: lastEp?.episode ?? 1,
         currentEpisodeTitle: lastEp?.title ?? 'Folge 1',
         watchedEpisodeKeys: allKeys,
-        lastWatchedAt: new Date().toISOString(),
+        lastWatchedAt: resolvedWatchedAt,
+        watchedWithoutDate: isWithoutDate,
       };
       if (existingIdx >= 0) {
         history.watches[existingIdx] = nextEntry;
@@ -6281,6 +6302,12 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         (ep) => !watchedSet.has(formatEpisodeKey(ep.season, ep.episode))
       );
       const fallbackEp = firstUnwatched ?? allEpisodes[allEpisodes.length - 1];
+      const nextLastWatchedAt = watched
+        ? resolvedWatchedAt
+        : (existingEntry?.lastWatchedAt ?? null);
+      const nextWithoutDate = watched
+        ? isWithoutDate
+        : Boolean(existingEntry?.watchedWithoutDate && !existingEntry?.lastWatchedAt);
       const nextEntry: WatchHistoryEntry = {
         username,
         mediaId: media.id,
@@ -6299,7 +6326,8 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         currentEpisode: fallbackEp?.episode ?? episode,
         currentEpisodeTitle: fallbackEp?.title ?? targetEp.title,
         watchedEpisodeKeys: Array.from(watchedSet),
-        lastWatchedAt: existingEntry?.lastWatchedAt ?? new Date().toISOString(),
+        lastWatchedAt: nextLastWatchedAt,
+        watchedWithoutDate: nextWithoutDate,
       };
       if (existingIdx >= 0) {
         history.watches[existingIdx] = nextEntry;
@@ -6326,6 +6354,8 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
     watched,
     season,
     episode,
+    dateMode: dateMode ?? (watched ? 'now' : undefined),
+    watchedAt: watched ? resolvedWatchedAt : undefined,
   });
 
   const calendarSync = syncCalendarAndAlerts(username);
@@ -8411,7 +8441,7 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
     ],
     genreBreakdown,
     historyItems: [...userWatches]
-      .sort((a, b) => b.lastWatchedAt.localeCompare(a.lastWatchedAt))
+      .sort((a, b) => (b.lastWatchedAt ?? '').localeCompare(a.lastWatchedAt ?? ''))
       .map((w) => {
         const media =
           catalogById.get(w.mediaId) ?? catalogByTitle.get(w.title.toLowerCase());
@@ -8424,7 +8454,8 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
           coverKey: media?.coverKey ?? 'posterDarkMatter',
           watchedMinutes: w.watchedMinutes,
           episodesWatched: w.episodesWatched,
-          timestamp: w.lastWatchedAt,
+          timestamp: w.lastWatchedAt ?? null,
+          watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
         };
       }),
   });
@@ -16238,7 +16269,7 @@ function recordUserSearchQuery(
   writeJsonAtomic('behavior.json', store);
 }
 
-function computeRecencyMultiplier(isoDate: string | undefined): number {
+function computeRecencyMultiplier(isoDate: string | null | undefined): number {
   if (!isoDate) return 0.7;
   const ts = Date.parse(isoDate);
   if (Number.isNaN(ts)) return 0.7;
@@ -16316,7 +16347,7 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   for (const w of userWatches) {
     const catalogItem = allowedById.get(w.mediaId);
     const recency = computeRecencyMultiplier(w.lastWatchedAt);
-    const parsedTs = Date.parse(w.lastWatchedAt);
+    const parsedTs = w.lastWatchedAt ? Date.parse(w.lastWatchedAt) : Number.NaN;
     if (!Number.isNaN(parsedTs)) {
       activityHours.push(new Date(parsedTs).getUTCHours());
     }

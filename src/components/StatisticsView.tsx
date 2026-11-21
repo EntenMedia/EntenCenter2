@@ -47,6 +47,13 @@ const HISTORY_FILTER_OPTIONS: Array<{
   { id: 'by_year', label: 'Nach dem Jahr' },
 ];
 
+const parseWatchTimestamp = (ts: string | null | undefined): Date | null => {
+  if (!ts) return null;
+  const parsed = Date.parse(ts);
+  if (Number.isNaN(parsed)) return null;
+  return new Date(parsed);
+};
+
 export const StatisticsView: React.FC<StatisticsViewProps> = ({
   stats,
   loading,
@@ -63,8 +70,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     if (!stats) return [] as number[];
     const years = new Set<number>();
     for (const item of stats.historyItems) {
-      const y = new Date(item.timestamp).getFullYear();
-      if (!Number.isNaN(y)) years.add(y);
+      const d = parseWatchTimestamp(item.timestamp);
+      if (d) years.add(d.getFullYear());
     }
     return Array.from(years).sort((a, b) => b - a);
   }, [stats]);
@@ -87,7 +94,13 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     };
     if (!stats) return counts;
     for (const item of stats.historyItems) {
-      const d = new Date(item.timestamp);
+      const d = parseWatchTimestamp(item.timestamp);
+      if (!d) {
+        if (selectedYear === 'all') {
+          counts.by_year += 1;
+        }
+        continue;
+      }
       if (selectedYear !== 'all' && d.getFullYear() !== selectedYear) continue;
       counts.by_year += 1;
       const key = `month_${d.getMonth()}` as HistoryFilter;
@@ -102,7 +115,10 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     if (!stats) return [];
     const activeOption = HISTORY_FILTER_OPTIONS.find((o) => o.id === historyFilter);
     return stats.historyItems.filter((item) => {
-      const d = new Date(item.timestamp);
+      const d = parseWatchTimestamp(item.timestamp);
+      if (!d) {
+        return selectedYear === 'all' && activeOption?.monthIndex === undefined;
+      }
       if (selectedYear !== 'all' && d.getFullYear() !== selectedYear) return false;
       if (activeOption?.monthIndex !== undefined) {
         return d.getMonth() === activeOption.monthIndex;
@@ -112,14 +128,19 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   }, [stats, historyFilter, selectedYear]);
 
   const groupedByYear = useMemo(() => {
-    const groups = new Map<number, typeof filteredHistory>();
+    const groups = new Map<number | 'undated', typeof filteredHistory>();
     for (const item of filteredHistory) {
-      const y = new Date(item.timestamp).getFullYear();
-      const existing = groups.get(y) ?? [];
+      const d = parseWatchTimestamp(item.timestamp);
+      const groupKey: number | 'undated' = d ? d.getFullYear() : 'undated';
+      const existing = groups.get(groupKey) ?? [];
       existing.push(item);
-      groups.set(y, existing);
+      groups.set(groupKey, existing);
     }
-    return Array.from(groups.entries()).sort((a, b) => b[0] - a[0]);
+    return Array.from(groups.entries()).sort((a, b) => {
+      if (a[0] === 'undated') return 1;
+      if (b[0] === 'undated') return -1;
+      return b[0] - a[0];
+    });
   }, [filteredHistory]);
 
   if (loading || !stats) {
@@ -147,15 +168,17 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const maxHours = Math.max(...seriesData.map((d) => d.hours), 1);
 
   const renderHistoryRow = (entry: WatchStatistics['historyItems'][number]) => {
-    const watchedDate = new Date(entry.timestamp);
-    const monthYearLabel = watchedDate.toLocaleDateString('de-DE', {
-      month: 'long',
-      year: 'numeric',
-    });
+    const watchedDate = parseWatchTimestamp(entry.timestamp);
+    const monthYearLabel = watchedDate
+      ? watchedDate.toLocaleDateString('de-DE', {
+          month: 'long',
+          year: 'numeric',
+        })
+      : 'Ohne Datum als gesehen markiert';
 
     return (
       <div
-        key={`${entry.mediaId}-${entry.timestamp}`}
+        key={`${entry.mediaId}-${entry.timestamp ?? 'undated'}`}
         className="px-4 sm:px-6 py-4 flex items-center justify-between gap-4 hover:bg-slate-900/40 transition-colors group"
       >
         <div className="flex items-center gap-4 min-w-0">
@@ -231,20 +254,26 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           <p className="text-xs font-mono tabular-nums text-amber-400 font-semibold">
             {entry.watchedMinutes} Min.
           </p>
-          <p className="text-xs font-mono tabular-nums text-slate-400 mt-1">
-            {watchedDate.toLocaleDateString('de-DE', {
-              day: '2-digit',
-              month: '2-digit',
-              year: 'numeric',
-            })}
-          </p>
-          <p className="text-[11px] font-mono tabular-nums text-slate-500">
-            {watchedDate.toLocaleTimeString('de-DE', {
-              hour: '2-digit',
-              minute: '2-digit',
-            })}{' '}
-            Uhr
-          </p>
+          {watchedDate ? (
+            <>
+              <p className="text-xs font-mono tabular-nums text-slate-400 mt-1">
+                {watchedDate.toLocaleDateString('de-DE', {
+                  day: '2-digit',
+                  month: '2-digit',
+                  year: 'numeric',
+                })}
+              </p>
+              <p className="text-[11px] font-mono tabular-nums text-slate-500">
+                {watchedDate.toLocaleTimeString('de-DE', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}{' '}
+                Uhr
+              </p>
+            </>
+          ) : (
+            <p className="text-xs font-mono text-slate-400 mt-1">Ohne Datum</p>
+          )}
         </div>
       </div>
     );
@@ -556,11 +585,11 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           </div>
         ) : historyFilter === 'by_year' ? (
           <div className="divide-y divide-slate-800/80">
-            {groupedByYear.map(([year, yearItems]) => (
-              <div key={year}>
+            {groupedByYear.map(([yearKey, yearItems]) => (
+              <div key={String(yearKey)}>
                 <div className="px-6 py-2.5 bg-[#0B0E14]/70 border-b border-slate-800/60 flex items-center justify-between">
                   <span className="font-display text-xs font-semibold text-amber-400 tabular-nums">
-                    Jahr {year}
+                    {yearKey === 'undated' ? 'Ohne Datum' : `Jahr ${yearKey}`}
                   </span>
                   <span className="text-[11px] font-mono tabular-nums text-slate-400">
                     {yearItems.length} Titel

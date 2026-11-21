@@ -77,6 +77,15 @@ export interface NasMediaItem {
   customCoverUrl?: string;
   coverCandidates?: string[];
   manualKindLock?: boolean;
+  releaseDate?: string;
+  watchedWithoutDate?: boolean;
+}
+
+export type WatchDateSelectionMode = 'now' | 'release' | 'custom' | 'without_date';
+
+export interface MarkWatchedDateOptions {
+  watchedAt?: string | null;
+  dateMode?: WatchDateSelectionMode;
 }
 
 export interface MediaOnlineSearchCandidate {
@@ -84,6 +93,7 @@ export interface MediaOnlineSearchCandidate {
   title: string;
   kind: 'movie' | 'series';
   year?: number;
+  releaseDate?: string;
   genre: string;
   synopsis: string;
   coverUrl?: string;
@@ -354,7 +364,8 @@ export interface WatchStatistics {
     coverUrl?: string;
     watchedMinutes: number;
     episodesWatched: number;
-    timestamp: string;
+    timestamp: string | null;
+    watchedWithoutDate?: boolean;
   }>;
 }
 

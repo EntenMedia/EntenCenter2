@@ -485,7 +485,7 @@ function resolveCastContentUrl(item: NasMediaItem): string {
   if (!candidate && isNativeAndroidShell()) {
     const buf = readLocalOnboardingBuffer();
     const conn = buf?.nasConnection;
-    if (conn?.host && (conn.password || conn.fritzPassword)) {
+    if (conn?.host && (conn.secret || conn.fritzPassword)) {
       const targetProto = conn.protocol ?? 'fritz_upnp';
       candidate =
         resolvePlayableNasMediaUrl(
@@ -496,7 +496,7 @@ function resolveCastContentUrl(item: NasMediaItem): string {
             port: String(sanitizeNasPortForProtocol(targetProto, conn.port, conn.useTls)),
             shareOrPath: conn.shareOrPath ?? (targetProto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
             username: conn.username ?? '',
-            password: conn.password ?? conn.fritzPassword ?? '',
+            password: conn.secret ?? conn.fritzPassword ?? '',
             fritzPassword: conn.fritzPassword,
             useTls: Boolean(conn.useTls),
           },

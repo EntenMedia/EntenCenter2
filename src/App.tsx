@@ -72,6 +72,7 @@ import {
   FilmNotificationMode,
   FilmStartRelease,
   FilmStartsResponse,
+  MarkWatchedDateOptions,
   NasMediaItem,
   NasNotification,
   NasSavedCollection,
@@ -497,7 +498,12 @@ function buildBridgeStorageStats(items: NasMediaItem[], mountPath: string): NasS
 }
 
 function buildBridgeStatistics(items: NasMediaItem[]): WatchStatistics {
-  const watchedItems = items.filter((i) => (i.watchedMinutes ?? 0) > 0);
+  const watchedItems = items.filter(
+    (i) =>
+      (i.watchedMinutes ?? 0) > 0 ||
+      Boolean(i.watchedWithoutDate) ||
+      (i.episodesWatchedCount ?? 0) > 0
+  );
   const totalMinutes = watchedItems.reduce((sum, i) => sum + (i.watchedMinutes ?? 0), 0);
   const totalHours = Math.round((totalMinutes / 60) * 10) / 10;
   const completedTitles = items.filter(
@@ -518,17 +524,24 @@ function buildBridgeStatistics(items: NasMediaItem[]): WatchStatistics {
     percentage: totalMinutes > 0 ? Math.round((mins / totalMinutes) * 100) : 0,
   }));
 
-  const historyItems = watchedItems.slice(0, 20).map((i) => ({
-    mediaId: i.id,
-    title: i.title,
-    mediaType: i.kind,
-    genre: i.genre || 'Allgemein',
-    year: i.year,
-    coverUrl: i.coverUrl,
-    watchedMinutes: i.watchedMinutes ?? 0,
-    episodesWatched: i.episodesWatchedCount ?? (i.kind === 'series' ? 1 : 0),
-    timestamp: i.lastWatchedAt ?? i.addedAt ?? new Date().toISOString(),
-  }));
+  const historyItems = [...watchedItems]
+    .sort((a, b) => (b.lastWatchedAt ?? '').localeCompare(a.lastWatchedAt ?? ''))
+    .slice(0, 30)
+    .map((i) => {
+      const isWithoutDate = Boolean(i.watchedWithoutDate) || !i.lastWatchedAt;
+      return {
+        mediaId: i.id,
+        title: i.title,
+        mediaType: i.kind,
+        genre: i.genre || 'Allgemein',
+        year: i.year,
+        coverUrl: i.coverUrl,
+        watchedMinutes: i.watchedMinutes ?? 0,
+        episodesWatched: i.episodesWatchedCount ?? (i.kind === 'series' ? 1 : 0),
+        timestamp: isWithoutDate ? null : i.lastWatchedAt,
+        watchedWithoutDate: isWithoutDate,
+      };
+    });
 
   return {
     totals: {
@@ -2904,6 +2917,7 @@ export default function App() {
           watchedMinutes,
           episodesWatchedCount: nextEpCount,
           lastWatchedAt: nowIso,
+          watchedWithoutDate: false,
           currentEpisode:
             incrementEpisode && item.currentEpisode
               ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
@@ -2922,6 +2936,7 @@ export default function App() {
                   ? (item.episodesWatchedCount ?? 0) + 1
                   : item.episodesWatchedCount,
                 lastWatchedAt: nowIso,
+                watchedWithoutDate: false,
               }
             : item
         )
@@ -3009,11 +3024,19 @@ export default function App() {
       mediaId: string,
       scope: 'item' | 'episode',
       watched: boolean,
-      episode?: { season: number; episode: number }
+      episode?: { season: number; episode: number },
+      options?: MarkWatchedDateOptions
     ) => {
       if (!token) return;
       if (isLocalFallbackToken(token)) {
-        const nowIso = new Date().toISOString();
+        const isWithoutDate =
+          options?.dateMode === 'without_date' || options?.watchedAt === null;
+        const resolvedIso = isWithoutDate
+          ? null
+          : options?.watchedAt && !Number.isNaN(Date.parse(options.watchedAt))
+            ? new Date(options.watchedAt).toISOString()
+            : new Date().toISOString();
+
         const applyWatchedUpdate = (item: NasMediaItem): NasMediaItem => {
           if (item.id !== mediaId) return item;
           if (scope === 'episode' && episode && item.episodes && item.episodes.length > 0) {
@@ -3029,13 +3052,24 @@ export default function App() {
               watchedCount > 0
                 ? Math.max(1, Math.round((watchedCount / nextEpisodes.length) * totalMin))
                 : 0;
+            const nextLastWatchedAt = watched
+              ? resolvedIso
+              : watchedCount > 0
+                ? item.lastWatchedAt
+                : null;
+            const nextWithoutDate = watched
+              ? isWithoutDate
+              : watchedCount > 0
+                ? Boolean(item.watchedWithoutDate && !item.lastWatchedAt)
+                : false;
             return {
               ...item,
               episodes: nextEpisodes,
               episodesWatchedCount: watchedCount,
               totalEpisodes: nextEpisodes.length,
               watchedMinutes: nextMinutes,
-              lastWatchedAt: watched ? nowIso : watchedCount > 0 ? item.lastWatchedAt : null,
+              lastWatchedAt: nextLastWatchedAt,
+              watchedWithoutDate: nextWithoutDate,
               currentEpisode: nextUnwatched
                 ? {
                     season: nextUnwatched.season,
@@ -3054,7 +3088,8 @@ export default function App() {
           return {
             ...item,
             watchedMinutes: nextMinutes,
-            lastWatchedAt: watched ? nowIso : null,
+            lastWatchedAt: watched ? resolvedIso : null,
+            watchedWithoutDate: watched ? isWithoutDate : false,
             episodes: nextEpisodes,
             episodesWatchedCount:
               item.kind === 'series'
@@ -3096,6 +3131,8 @@ export default function App() {
           watched,
           season: episode?.season,
           episode: episode?.episode,
+          watchedAt: options?.watchedAt,
+          dateMode: options?.dateMode,
         }),
       });
       if (res.ok) {
