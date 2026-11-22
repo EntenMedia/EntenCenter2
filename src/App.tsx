@@ -6075,6 +6075,8 @@ export default function App() {
               onUpdateMediaMetadata={handleUpdateMediaMetadata}
               onEnrichMetadata={handleEnrichLibraryMetadata}
               enrichingMetadata={enrichingMetadata}
+              onRunNasScan={handleRunNasScan}
+              scanningNas={scanningNas}
             />
           )}
 

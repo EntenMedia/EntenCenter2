@@ -127,6 +127,8 @@ interface MediaLibraryViewProps {
   onUpdateMediaMetadata?: (mediaId: string, patch: Partial<NasMediaItem>) => Promise<void> | void;
   onEnrichMetadata?: () => void;
   enrichingMetadata?: boolean;
+  onRunNasScan?: () => void;
+  scanningNas?: boolean;
 }
 
 type MediaRowKey = Exclude<HomeRowKey, 'ask_duck' | 'recommendations' | 'duck_radar'>;
@@ -494,6 +496,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onUpdateMediaMetadata,
   onEnrichMetadata,
   enrichingMetadata = false,
+  onRunNasScan,
+  scanningNas = false,
 }) => {
   const displayInfo = useDeviceDisplay();
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
@@ -3053,8 +3057,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         </div>
       )}
 
-      {/* Steuerleiste: Rubrikenauswahl sowie Suche, Genre-Filter & Sortierung + Cover/Info-Abruf */}
-      {(showHomeCategoryTabs || showHomeFilterSearch || (onEnrichMetadata && items.length > 0)) && (
+      {/* Steuerleiste: Rubrikenauswahl sowie Suche, Genre-Filter & Sortierung + Cover/Info-Abruf & NAS-Scan */}
+      {(showHomeCategoryTabs ||
+        showHomeFilterSearch ||
+        Boolean(onRunNasScan) ||
+        (onEnrichMetadata && items.length > 0)) && (
         <div
           className={`flex flex-col md:flex-row md:items-center gap-4 pb-2 border-b border-slate-800/80 ${
             showHomeCategoryTabs ? 'justify-between' : 'md:justify-end'
@@ -3144,13 +3151,29 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               <button
                 type="button"
                 onClick={onEnrichMetadata}
-                disabled={enrichingMetadata}
+                disabled={enrichingMetadata || scanningNas}
                 className="px-3 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800/80 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 text-amber-400 ${enrichingMetadata ? 'animate-spin' : ''}`}
                 />
                 <span>{enrichingMetadata ? 'Lade Infos & Cover…' : 'Infos & Cover laden'}</span>
+              </button>
+            )}
+
+            {onRunNasScan && (
+              <button
+                type="button"
+                onClick={onRunNasScan}
+                disabled={scanningNas || enrichingMetadata}
+                className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                {scanningNas ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{scanningNas ? 'Scanne NAS…' : 'NAS jetzt scannen'}</span>
               </button>
             )}
           </div>

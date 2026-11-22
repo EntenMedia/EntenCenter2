@@ -19036,10 +19036,38 @@ async function startServer() {
   let viteReadyPromise: Promise<void> | null = null;
 
   if (process.env.NODE_ENV !== 'production') {
-    const disableHmr = process.env.DISABLE_HMR === 'true';
+    const disableHmr = process.env.DISABLE_HMR !== 'false';
+    if (disableHmr && process.env.DISABLE_HMR === undefined) {
+      process.env.DISABLE_HMR = 'true';
+    }
     viteReadyPromise = (async () => {
       const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
+        plugins: disableHmr
+          ? [
+              {
+                name: 'disable-vite-hmr-client-ws',
+                enforce: 'post' as const,
+                transform(code: string, id: string) {
+                  const normalizedId = id.split('?')[0].replace(/\\/g, '/');
+                  if (!normalizedId.endsWith('/vite/dist/client/client.mjs')) {
+                    return null;
+                  }
+                  const updated = code
+                    .replace('console.debug("[vite] connecting...");', '/* [vite] HMR disabled */')
+                    .replace(
+                      /let wsTransport = createWebSocketModuleRunnerTransport\(\{[\s\S]*?\}\);/,
+                      'const wsTransport = { async connect() {}, disconnect() {}, send() {} };'
+                    )
+                    .replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* HMR WebSocket connection disabled */'
+                    );
+                  return { code: updated, map: null };
+                },
+              },
+            ]
+          : [],
         server: {
           middlewareMode: true,
           ...(disableHmr ? { hmr: false, ws: false } : {}),
@@ -19140,6 +19168,7 @@ async function startServer() {
   httpServer.on('upgrade', (request, socket, head) => {
     const parsedUrl = new URL(request.url ?? '/', `http://${request.headers.host || 'localhost'}`);
     if (parsedUrl.pathname !== '/ws/nas-status') {
+      socket.destroy();
       return;
     }
 
