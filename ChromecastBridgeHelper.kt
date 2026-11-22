@@ -59,7 +59,16 @@ class ChromecastBridgeHelper(private val appContext: Context) {
         .put("devices", JSONArray())
         .toString()
 
+    private val connectInProgress = AtomicBoolean(false)
+    @Volatile
+    private var lastConnectResultJson: String = JSONObject()
+        .put("running", false)
+        .put("ok", false)
+        .put("message", "")
+        .toString()
+
     private val discoveryExecutor = Executors.newSingleThreadExecutor()
+    private val connectExecutor = Executors.newSingleThreadExecutor()
     private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 
     private val sessionLock = Any()
@@ -574,6 +583,42 @@ class ChromecastBridgeHelper(private val appContext: Context) {
                 .toString()
         }
     }
+
+    fun startConnectAndCastMedia(requestJson: String): Boolean {
+        if (!connectInProgress.compareAndSet(false, true)) {
+            return true
+        }
+        lastConnectResultJson = JSONObject()
+            .put("running", true)
+            .put("ok", false)
+            .put("message", "Verbindung zum Chromecast wird hergestellt...")
+            .toString()
+        connectExecutor.execute {
+            try {
+                val rawResult = connectAndCastMedia(requestJson)
+                val parsed = try {
+                    JSONObject(rawResult)
+                } catch (_: Exception) {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("message", "Ungültige Chromecast-Antwort.")
+                }
+                parsed.put("running", false)
+                lastConnectResultJson = parsed.toString()
+            } catch (e: Exception) {
+                lastConnectResultJson = JSONObject()
+                    .put("running", false)
+                    .put("ok", false)
+                    .put("message", e.message ?: "Chromecast-Verbindung fehlgeschlagen.")
+                    .toString()
+            } finally {
+                connectInProgress.set(false)
+            }
+        }
+        return true
+    }
+
+    fun getCastConnectResultJson(): String = lastConnectResultJson
 
     fun controlMedia(requestJson: String): String {
         return try {

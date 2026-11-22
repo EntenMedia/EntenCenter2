@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'src/**'
+      - 'public/**'
       - 'index.html'
       - 'package.json'
       - 'vite.config.ts'
@@ -14,6 +15,7 @@ on:
       - 'gradle.properties'
       - 'gradle/**'
       - 'gradlew'
+      - '.github/workflows/build-apk.yml'
 
 jobs:
   build-apk:
@@ -102,7 +104,7 @@ jobs:
       - name: Build Debug APK
         run: |
           rm -rf app/build/outputs/apk/debug
-          ./gradlew :app:assembleDebug --no-daemon
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
           DEBUG_APK="$(ls -1 app/build/outputs/apk/debug/*.apk 2>/dev/null | head -n 1 || true)"
           if [ -z "$DEBUG_APK" ] || [ ! -f "$DEBUG_APK" ]; then
             echo "Fehler: Keine Debug-APK gefunden."

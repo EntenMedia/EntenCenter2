@@ -14,7 +14,15 @@
     *** Companion;
 }
 
-# Native NAS / FRITZ!Box / Vault Helpers
+# Native NAS / FRITZ!Box / Vault Helpers & WebView Bridge
+-keepattributes JavascriptInterface, *Annotation*
+-keepclassmembers class de.entencenter.app.MainActivity {
+    public *;
+}
+-keep class de.entencenter.app.MainActivity$AndroidBridge { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
 -keep class de.entencenter.app.FritzBoxSessionHelper { *; }
 -keep class de.entencenter.app.FritzBoxSessionHelper$* { *; }
 -keep class de.entencenter.app.NasProtocolProbeHelper { *; }
