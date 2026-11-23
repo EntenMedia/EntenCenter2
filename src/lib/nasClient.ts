@@ -37,6 +37,25 @@ const NAS_AUTO_PORT_FALLBACK_KEY = 'entencenter_auto_port_fallback';
 export const DEFAULT_LOCAL_NAS_URL = '';
 export const DEFAULT_ALTERNATIVE_PORTS = [3001, 3002, 3005, 3010, 8000, 8080, 8081, 8443, 8888, 9000, 9090] as const;
 
+function createTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  if (typeof AbortController === 'undefined') {
+    return undefined;
+  }
+  const controller = new AbortController();
+  const timerFn = typeof window !== 'undefined' ? window.setTimeout : setTimeout;
+  timerFn(() => {
+    try {
+      controller.abort();
+    } catch {
+      // ignore abort error
+    }
+  }, timeoutMs);
+  return controller.signal;
+}
+
 const NON_SMB_PORTS = new Set([
   20, 21, 22, 23, 25, 80, 110, 143, 443, 465, 587, 990, 993, 995,
   3000, 3001, 3002, 3005, 5000, 5001, 5005, 5006, 8000, 8080, 8081,
@@ -1072,7 +1091,7 @@ async function probeClientUpnpDescriptors(
             locationUrl,
             {
               method: 'GET',
-              signal: AbortSignal.timeout(controllerTimeout),
+              signal: createTimeoutSignal(controllerTimeout),
             },
             controllerTimeout
           );
@@ -1104,7 +1123,7 @@ async function probeClientUpnpDescriptors(
             sidUrl,
             {
               method: 'GET',
-              signal: AbortSignal.timeout(controllerTimeout),
+              signal: createTimeoutSignal(controllerTimeout),
             },
             controllerTimeout
           );
@@ -1185,7 +1204,7 @@ export async function scanUpnpDlnaDevices(
       : resolveNasUrl('/api/nas/fritz-discovery/probe');
     const res = await fetch(probeEndpoint, {
       method: 'GET',
-      signal: AbortSignal.timeout(Math.max(timeoutMs, 3500)),
+      signal: createTimeoutSignal(Math.max(timeoutMs, 3500)),
     });
     if (res.ok) {
       probeResult = (await res.json()) as FritzUpnpProbeResult;
@@ -1456,7 +1475,7 @@ async function probeClientLocalMdnsUrls(): Promise<DiscoveredNasDevice[]> {
       try {
         const res = await fetch(`${baseUrl}/api/nas/auth/bootstrap`, {
           method: 'GET',
-          signal: AbortSignal.timeout(700),
+          signal: createTimeoutSignal(700),
         });
         if (!res.ok) return;
         const data = (await res.json()) as { hasUsers?: unknown };
@@ -1514,7 +1533,7 @@ export async function discoverLocalNasDevices(
         : resolveNasUrl(`/api/nas/discovery/scan${query}`);
       const res = await fetch(endpoint, {
         method: 'GET',
-        signal: AbortSignal.timeout(4500),
+        signal: createTimeoutSignal(4500),
       });
       if (!res.ok) return null;
       return (await res.json()) as NetworkNasDiscoveryResponse;
@@ -1889,7 +1908,7 @@ export async function runDeepNetworkDiagnostics(options?: {
         const res = await fetch(probeUrl, {
           method: 'GET',
           headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(2200),
+          signal: createTimeoutSignal(2200),
         });
         const latencyMs = Math.max(1, Math.round((performance.now() - start) * 10) / 10);
         let isEntenCenter = false;
@@ -1946,7 +1965,7 @@ export async function runDeepNetworkDiagnostics(options?: {
       const sidUrl = `${spec.scheme}://${hostname}:${spec.port}/login_sid.lua`;
       const sidRes = await fetch(sidUrl, {
         method: 'GET',
-        signal: AbortSignal.timeout(1800),
+        signal: createTimeoutSignal(1800),
       });
       const bodyText = await sidRes.text().catch(() => '');
       if (sidRes.ok && bodyText.includes('<SessionInfo>') && bodyText.includes('<Challenge>')) {
@@ -3753,7 +3772,7 @@ export async function probeBridgeNasHealth(request: {
       await fetch(`${scheme}://${cleanHost}/login_sid.lua`, {
         method: 'GET',
         mode: 'no-cors',
-        signal: AbortSignal.timeout(2200),
+        signal: createTimeoutSignal(2200),
       });
       const rtt = Math.max(1, Math.round(performance.now() - started));
       return {
@@ -3869,7 +3888,7 @@ export async function wakeNasFromSleep(request: {
       await fetch(`http://${cleanHost}/login_sid.lua`, {
         method: 'GET',
         mode: 'no-cors',
-        signal: AbortSignal.timeout(4000),
+        signal: createTimeoutSignal(4000),
       });
       channels.push('FRITZ!NAS HTTP-Wake');
       const rtt = Math.max(1, Math.round(performance.now() - t0));

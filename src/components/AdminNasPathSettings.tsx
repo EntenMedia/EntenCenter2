@@ -148,11 +148,22 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
             targetPath: `${backendRoot}/config/path-settings.json`,
           }).catch(() => null);
           if (remoteRes?.ok && remoteRes.content) {
-            remoteParsed = JSON.parse(remoteRes.content) as AdminNasPathSettingsType;
+            try {
+              remoteParsed = JSON.parse(remoteRes.content) as AdminNasPathSettingsType;
+            } catch {
+              remoteParsed = null;
+            }
           }
         }
         const raw = window.localStorage.getItem(LOCAL_PATH_SETTINGS_KEY);
-        const localParsed = raw ? (JSON.parse(raw) as AdminNasPathSettingsType) : null;
+        let localParsed: AdminNasPathSettingsType | null = null;
+        if (raw) {
+          try {
+            localParsed = JSON.parse(raw) as AdminNasPathSettingsType;
+          } catch {
+            localParsed = null;
+          }
+        }
         const picked = remoteParsed ?? localParsed;
         const effective = picked ? { ...bridgeDefaults, ...picked } : bridgeDefaults;
         setSaved(effective);

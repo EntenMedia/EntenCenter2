@@ -376,7 +376,11 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
             targetPath: `${backendRoot}/config/network-config.json`,
           }).catch(() => null);
           if (remoteRes?.ok && remoteRes.content) {
-            remoteParsed = JSON.parse(remoteRes.content) as AdminNetworkConfig;
+            try {
+              remoteParsed = JSON.parse(remoteRes.content) as AdminNetworkConfig;
+            } catch {
+              remoteParsed = null;
+            }
           }
         }
         const defaultLan =
@@ -384,7 +388,14 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
           (buf?.nasConnection?.host ? `http://${buf.nasConnection.host}` : '') ||
           getNasBaseUrl() ||
           '';
-        const localParsed = raw ? (JSON.parse(raw) as AdminNetworkConfig) : null;
+        let localParsed: AdminNetworkConfig | null = null;
+        if (raw) {
+          try {
+            localParsed = JSON.parse(raw) as AdminNetworkConfig;
+          } catch {
+            localParsed = null;
+          }
+        }
         const parsed = remoteParsed ?? localParsed;
         const effectiveConfig: AdminNetworkConfig = parsed ?? {
           activeMode: buf?.connectionScope === 'internet' ? 'remote' : 'lan',

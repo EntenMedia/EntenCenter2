@@ -421,6 +421,11 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
 
   const handleClearToken = async () => {
     if (savingSettings) return;
+    if (isLocalFallbackToken(token)) {
+      setTokenInput('');
+      setSettingsNotice('Lokales GitHub-Token zurückgesetzt.');
+      return;
+    }
     setSavingSettings(true);
     setErrorMessage(null);
     setSettingsNotice(null);
@@ -433,13 +438,18 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
         },
         body: JSON.stringify({ clearGithubToken: true }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as AppUpdateConfig;
-        setConfig(data);
-        setTokenInput('');
-        setSettingsNotice('GitHub-Token entfernt.');
-        void loadLatestApkBuild({ repository: data.repository, silent: true });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        setErrorMessage(errData.error || 'GitHub-Token konnte nicht entfernt werden.');
+        return;
       }
+      const data = (await res.json()) as AppUpdateConfig;
+      setConfig(data);
+      setTokenInput('');
+      setSettingsNotice('GitHub-Token entfernt.');
+      void loadLatestApkBuild({ repository: data.repository, silent: true });
+    } catch {
+      setErrorMessage('Verbindung zum NAS beim Entfernen des GitHub-Tokens fehlgeschlagen.');
     } finally {
       setSavingSettings(false);
     }

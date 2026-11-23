@@ -920,12 +920,20 @@ export async function connectChromecastDevice(
         while (Date.now() < deadline) {
           await new Promise((r) => window.setTimeout(r, 200));
           const raw = bridge.getChromecastConnectResult();
-          result = JSON.parse(raw || '{}') as typeof result;
+          try {
+            result = JSON.parse(raw || '{}') as typeof result;
+          } catch {
+            continue;
+          }
           if (!result.running) break;
         }
       } else if (bridge.connectAndCastMedia) {
         const raw = bridge.connectAndCastMedia(payload);
-        result = JSON.parse(raw || '{}') as typeof result;
+        try {
+          result = JSON.parse(raw || '{}') as typeof result;
+        } catch {
+          result = { ok: false, message: 'Ungültige Antwort der Android-Chromecast-Bridge.' };
+        }
       }
 
       androidConnecting = false;

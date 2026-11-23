@@ -139,11 +139,22 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
             targetPath: `${backendRoot}/config/fritz-discovery.json`,
           }).catch(() => null);
           if (remoteRes?.ok && remoteRes.content) {
-            remoteParsed = JSON.parse(remoteRes.content) as FritzUpnpDiscoveryConfig;
+            try {
+              remoteParsed = JSON.parse(remoteRes.content) as FritzUpnpDiscoveryConfig;
+            } catch {
+              remoteParsed = null;
+            }
           }
         }
         const raw = window.localStorage.getItem(LOCAL_FRITZ_DISCOVERY_KEY);
-        const localParsed = raw ? (JSON.parse(raw) as FritzUpnpDiscoveryConfig) : null;
+        let localParsed: FritzUpnpDiscoveryConfig | null = null;
+        if (raw) {
+          try {
+            localParsed = JSON.parse(raw) as FritzUpnpDiscoveryConfig;
+          } catch {
+            localParsed = null;
+          }
+        }
         const parsed = remoteParsed ?? localParsed;
         applyServerConfig(parsed ? { ...DEFAULT_CONFIG, ...parsed } : DEFAULT_CONFIG);
       } catch {

@@ -3131,6 +3131,35 @@ function extractGeminiError(err: unknown): { status: number; message: string } {
 
 const app = express();
 app.disable('x-powered-by');
+(['get', 'post', 'put', 'patch', 'delete', 'all'] as const).forEach((method) => {
+  const originalMethod = app[method].bind(app) as (...args: unknown[]) => unknown;
+  (app as unknown as Record<string, (...args: unknown[]) => unknown>)[method] = (
+    ...args: unknown[]
+  ) => {
+    if (method === 'get' && args.length === 1 && typeof args[0] === 'string') {
+      return originalMethod(...args);
+    }
+    const wrappedArgs = args.map((arg) => {
+      if (typeof arg !== 'function' || arg.length > 3) return arg;
+      return (req: Request, res: Response, next: NextFunction) => {
+        try {
+          const result = (arg as (req: Request, res: Response, next: NextFunction) => unknown)(
+            req,
+            res,
+            next
+          );
+          if (result && typeof (result as Promise<unknown>).catch === 'function') {
+            (result as Promise<unknown>).catch(next);
+          }
+          return result;
+        } catch (err) {
+          next(err);
+        }
+      };
+    });
+    return originalMethod(...wrappedArgs);
+  };
+});
 app.use((req: Request, res: Response, next: NextFunction) => {
   const origin = req.headers.origin;
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
@@ -19166,7 +19195,13 @@ async function startServer() {
   });
 
   httpServer.on('upgrade', (request, socket, head) => {
-    const parsedUrl = new URL(request.url ?? '/', `http://${request.headers.host || 'localhost'}`);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(request.url ?? '/', `http://${request.headers.host || 'localhost'}`);
+    } catch {
+      socket.destroy();
+      return;
+    }
     if (parsedUrl.pathname !== '/ws/nas-status') {
       socket.destroy();
       return;

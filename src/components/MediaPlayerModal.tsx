@@ -208,6 +208,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [castMessage, setCastMessage] = useState<string | null>(null);
   const [manualCastHost, setManualCastHost] = useState<string>(() => getSavedManualChromecastHost());
   const castAutoScannedRef = useRef<boolean>(false);
+  const lastPlaybackKeyRef = useRef<string | null>(null);
+  const lastCastLoadedKeyRef = useRef<string | null>(null);
+  const initialStartMinRef = useRef<number>(initialStartMin);
+  initialStartMinRef.current = initialStartMin;
+  const castDeviceNameRef = useRef<string | null>(castSnapshot.deviceName);
+  castDeviceNameRef.current = castSnapshot.deviceName;
 
   const [screenshotBusy, setScreenshotBusy] = useState(false);
   const [shutterFlash, setShutterFlash] = useState(false);
@@ -450,6 +456,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   // Wiedergabestatus sauber zurücksetzen, wenn Datei/Folge wechselt
   useEffect(() => {
+    const mediaKey = `${item.id}::${item.nasPath}::${item.mediaUrl ?? ''}`;
+    if (lastPlaybackKeyRef.current === mediaKey) return;
+    lastPlaybackKeyRef.current = mediaKey;
     const startAt =
       item.watchedMinutes >= item.totalDurationMinutes ? 0 : item.watchedMinutes;
     setIsPlaying(true);
@@ -464,7 +473,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setSelectedSub('Aus');
     autoFinishedPathRef.current = null;
     setControlsVisible(true);
-  }, [item.id, item.nasPath, item.mediaUrl, item.watchedMinutes, item.totalDurationMinutes, item.audioTracks, item.subtitles]);
+  }, [item]);
 
   const smartVolume = Math.max(0, Math.min(100, smartHomeState?.volume ?? 70));
   const smartMuted = smartHomeState?.muted ?? false;
@@ -502,15 +511,21 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   // Wenn eine Chromecast-Sitzung aktiv ist, neuen Titel/Folge automatisch auf das Gerät laden
   useEffect(() => {
-    if (!isCastConnected) return;
-    void loadItemOnChromecast(item, initialStartMin).then((loaded) => {
+    if (!isCastConnected) {
+      lastCastLoadedKeyRef.current = null;
+      return;
+    }
+    const castKey = `${item.id}::${item.nasPath}::${item.mediaUrl ?? ''}`;
+    if (lastCastLoadedKeyRef.current === castKey) return;
+    lastCastLoadedKeyRef.current = castKey;
+    void loadItemOnChromecast(item, initialStartMinRef.current).then((loaded) => {
       if (loaded) {
         setCastMessage(
-          `Wird auf ${castSnapshot.deviceName ?? 'Chromecast'} wiedergegeben.`
+          `Wird auf ${castDeviceNameRef.current ?? 'Chromecast'} wiedergegeben.`
         );
       }
     });
-  }, [isCastConnected, item.id, item.nasPath, initialStartMin, castSnapshot.deviceName]);
+  }, [isCastConnected, item]);
 
   const quickAddMedia = useMemo(
     () => libraryItems.find((m) => m.id === quickAddMediaId) ?? libraryItems[0] ?? null,
@@ -593,14 +608,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   ]);
 
   const handleSaveProgress = useCallback(
-    async (nextMinutes: number, nextEpisode = false) => {
+    async (nextMinutes: number, nextEpisode = false, skipCastSeek = false) => {
       const clamped = Math.max(0, Math.min(item.totalDurationMinutes, nextMinutes));
-      if (isCastConnected && !nextEpisode) {
+      if (isCastConnected && !nextEpisode && !skipCastSeek) {
         syncChromecastPlayback('seek', clamped);
       }
       setSyncing(true);
       try {
-        await onSyncProgress(item.id, clamped, nextEpisode);
+        await onSyncProgress(item.id, clamped, nextEpisode).catch(() => null);
         setCurrentMin(clamped);
         if (nextEpisode) {
           if (autoPlayNext && queue.length > 0) {
@@ -651,7 +666,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         if (isCastConnected) {
           syncChromecastPlayback('seek', nextSec, true);
         }
-        void handleSaveProgress(Math.floor(nextSec / 60));
+        void handleSaveProgress(Math.floor(nextSec / 60), false, true);
       } else {
         const nextSec = Math.max(0, Math.min(totalSimulatedSec, simulatedSec + deltaSeconds));
         setSimulatedSec(nextSec);
@@ -660,13 +675,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         if (isCastConnected) {
           syncChromecastPlayback('seek', nextSec, true);
         }
-        void handleSaveProgress(nextMin);
+        void handleSaveProgress(nextMin, false, true);
       }
       wakeControls();
     },
     [
       hasRealTimeMedia,
       isUploadedVideo,
+      isCastConnected,
       realMediaDurationSec,
       totalSimulatedSec,
       realMediaSec,
@@ -1122,12 +1138,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               }
             }}
             onEnded={() => {
+              if (autoFinishedPathRef.current === item.nasPath) return;
+              autoFinishedPathRef.current = item.nasPath;
               setIsPlaying(false);
-              void handleSaveProgress(item.totalDurationMinutes, item.kind === 'series');
-              if (autoPlayNext && queue.length > 0) {
-                onPlayNext();
+              if (item.kind === 'series') {
+                void handleSaveProgress(item.totalDurationMinutes, true);
               } else {
-                onPlaybackEnded();
+                void handleSaveProgress(item.totalDurationMinutes, false);
+                if (autoPlayNext && queue.length > 0) {
+                  onPlayNext();
+                } else {
+                  onPlaybackEnded();
+                }
               }
             }}
             onError={() => {
@@ -1278,7 +1300,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               }
             }}
             onEnded={() => {
+              if (autoFinishedPathRef.current === item.nasPath) return;
+              autoFinishedPathRef.current = item.nasPath;
               setIsPlaying(false);
+              void handleSaveProgress(item.totalDurationMinutes, false);
               if (autoPlayNext && queue.length > 0) {
                 onPlayNext();
               } else {

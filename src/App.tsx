@@ -4102,6 +4102,7 @@ export default function App() {
       activeBridgeTarget,
       effectiveSyncedBackendPath,
       authHeaders,
+      savedCollections,
       refreshRecommendationsSilently,
       loadAllNasData,
     ]
@@ -4123,6 +4124,7 @@ export default function App() {
         setLibraryItems((prev) =>
           prev.map((item) => (idSet.has(item.id) ? { ...item, inWatchlist: true } : item))
         );
+        setRecommendations(buildBridgeRecommendations(cleanCatalog, savedCollections));
         if (activeBridgeTarget) {
           const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
             /\/+$/,
@@ -4161,6 +4163,7 @@ export default function App() {
       activeBridgeTarget,
       effectiveSyncedBackendPath,
       authHeaders,
+      savedCollections,
       refreshRecommendationsSilently,
     ]
   );
