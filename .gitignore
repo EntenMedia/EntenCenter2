@@ -1,5 +1,11 @@
 node_modules/
 build/
+.gradle/
+app/build/
+.cxx/
+local.properties
+*.apk
+*.ap_
 dist/
 coverage/
 .DS_Store

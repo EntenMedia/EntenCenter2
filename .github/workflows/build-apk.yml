@@ -17,6 +17,9 @@ on:
       - 'gradlew'
       - '.github/workflows/build-apk.yml'
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -103,6 +106,10 @@ jobs:
 
       - name: Build Debug APK
         run: |
+          python3 -c "import json,sys; clients=json.load(open('app/google-services.json')).get('client',[]); pkgs=[c.get('client_info',{}).get('android_client_info',{}).get('package_name') for c in clients]; sys.exit(0 if 'de.entencenter.app.release.debug' in pkgs else 1)" || {
+            echo "::error::In app/google-services.json fehlt der Android-Client 'de.entencenter.app.release.debug'."
+            exit 1
+          }
           rm -rf app/build/outputs/apk/debug
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
           DEBUG_APK="$(ls -1 app/build/outputs/apk/debug/*.apk 2>/dev/null | head -n 1 || true)"

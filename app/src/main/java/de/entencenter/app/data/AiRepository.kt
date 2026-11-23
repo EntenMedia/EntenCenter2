@@ -45,21 +45,21 @@ Du kennst dich mit Filmen, Serien im deutschsprachigen Raum (DE/AT), SMB/WebDAV/
     private val flashDefaultModel by lazy {
         Firebase.ai.generativeModel(
             modelName = GeminiModelOption.FLASH_DEFAULT.id,
-            systemInstruction = content { text(SYSTEM_PROMPT) }
+            systemInstruction = content { addText(SYSTEM_PROMPT) }
         )
     }
 
     private val flashLiteModel by lazy {
         Firebase.ai.generativeModel(
             modelName = GeminiModelOption.FLASH_LITE.id,
-            systemInstruction = content { text(SYSTEM_PROMPT) }
+            systemInstruction = content { addText(SYSTEM_PROMPT) }
         )
     }
 
     private val argonModel by lazy {
         Firebase.ai.generativeModel(
             modelName = GeminiModelOption.ARGON.id,
-            systemInstruction = content { text(SYSTEM_PROMPT) }
+            systemInstruction = content { addText(SYSTEM_PROMPT) }
         )
     }
 
@@ -67,7 +67,7 @@ Du kennst dich mit Filmen, Serien im deutschsprachigen Raum (DE/AT), SMB/WebDAV/
         Firebase.ai.generativeModel(
             modelName = GeminiModelOption.FLASH_DEFAULT.id,
             systemInstruction = content {
-                text(
+                addText(
                     "Du bist der EntenCenter Cover- & Bild-Scanner. Analysiere hochgeladene Film-/Serienposter, Screenshots oder Medienbilder auf Deutsch: Titel, Genre, Stimmung, erkennbare Darsteller/Objekte und passende NAS-Kategorie."
                 )
             }
@@ -81,15 +81,15 @@ Du kennst dich mit Filmen, Serien im deutschsprachigen Raum (DE/AT), SMB/WebDAV/
                     values = listOf("search", "watchlist", "playlist"),
                     description = "Gewünschte Aktion des Nutzers"
                 ),
-                "duckAnswer" to Schema.string(description = "Freundliche Antwort der Gummi-Ente auf Deutsch"),
-                "appliedScopeLabel" to Schema.string(description = "Kurze Bezeichnung des Suchbereichs"),
-                "collectionTitle" to Schema.string(description = "Optionaler Titel für Merkliste/Wiedergabeliste", nullable = true),
-                "collectionCriteria" to Schema.string(description = "Zusammenfassung der Kriterien", nullable = true),
+                "duckAnswer" to Schema.str(description = "Freundliche Antwort der Gummi-Ente auf Deutsch"),
+                "appliedScopeLabel" to Schema.str(description = "Kurze Bezeichnung des Suchbereichs"),
+                "collectionTitle" to Schema.str(description = "Optionaler Titel für Merkliste/Wiedergabeliste", nullable = true),
+                "collectionCriteria" to Schema.str(description = "Zusammenfassung der Kriterien", nullable = true),
                 "matches" to Schema.array(
                     items = Schema.obj(
                         properties = mapOf(
-                            "mediaId" to Schema.string(description = "Exakte ID des passenden Mediums aus dem Katalog"),
-                            "reason" to Schema.string(description = "Kurze Begründung auf Deutsch")
+                            "mediaId" to Schema.str(description = "Exakte ID des passenden Mediums aus dem Katalog"),
+                            "reason" to Schema.str(description = "Kurze Begründung auf Deutsch")
                         )
                     ),
                     description = "Passende Katalogtreffer (max 12)"
@@ -113,17 +113,17 @@ Du kennst dich mit Filmen, Serien im deutschsprachigen Raum (DE/AT), SMB/WebDAV/
     private val recommendationsSchema by lazy {
         Schema.obj(
             properties = mapOf(
-                "duckSummary" to Schema.string(description = "Zusammenfassung des Sehverhaltens durch die Gummi-Ente auf Deutsch"),
-                "topGenres" to Schema.array(items = Schema.string(), description = "Top 3 bevorzugte Genres"),
-                "viewingPattern" to Schema.string(description = "Beobachtetes Sehmuster"),
-                "analysisHeadline" to Schema.string(description = "Kurze Überschrift zur Analyse"),
+                "duckSummary" to Schema.str(description = "Zusammenfassung des Sehverhaltens durch die Gummi-Ente auf Deutsch"),
+                "topGenres" to Schema.array(items = Schema.str(), description = "Top 3 bevorzugte Genres"),
+                "viewingPattern" to Schema.str(description = "Beobachtetes Sehmuster"),
+                "analysisHeadline" to Schema.str(description = "Kurze Überschrift zur Analyse"),
                 "items" to Schema.array(
                     items = Schema.obj(
                         properties = mapOf(
-                            "mediaId" to Schema.string(description = "Exakte ID aus dem NAS-Katalog"),
-                            "reason" to Schema.string(description = "Persönliche Begründung auf Deutsch"),
-                            "score" to Schema.integer(description = "Relevanz-Score 60 bis 99"),
-                            "matchedSignals" to Schema.array(items = Schema.string())
+                            "mediaId" to Schema.str(description = "Exakte ID aus dem NAS-Katalog"),
+                            "reason" to Schema.str(description = "Persönliche Begründung auf Deutsch"),
+                            "score" to Schema.numInt(description = "Relevanz-Score 60 bis 99"),
+                            "matchedSignals" to Schema.array(items = Schema.str())
                         )
                     )
                 )
@@ -158,7 +158,7 @@ Du kennst dich mit Filmen, Serien im deutschsprachigen Raum (DE/AT), SMB/WebDAV/
             .takeLast(14)
             .map { msg ->
                 val role = if (msg.role == "user") "user" else "model"
-                content(role) { text(msg.text) }
+                content(role) { addText(msg.text) }
             }
 
         val chat = modelFor(modelOption).startChat(history = chatHistory)
@@ -198,8 +198,8 @@ Du kennst dich mit Filmen, Serien im deutschsprachigen Raum (DE/AT), SMB/WebDAV/
                 val targetModel = if (modelOption == GeminiModelOption.ARGON) argonModel else visionModel
                 targetModel.generateContent(
                     content {
-                        image(scaled)
-                        text(prompt.ifBlank { "Analysiere dieses Medien-Cover oder Bild ausführlich auf Deutsch." })
+                        addImage(scaled)
+                        addText(prompt.ifBlank { "Analysiere dieses Medien-Cover oder Bild ausführlich auf Deutsch." })
                     }
                 )
             }

@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'src/**'
+      - 'public/**'
       - 'index.html'
       - 'package.json'
       - 'vite.config.ts'
@@ -15,6 +16,9 @@ on:
       - 'gradle/**'
       - 'gradlew'
       - '.github/workflows/android.yml'
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
   build:
@@ -149,8 +153,12 @@ jobs:
 
       - name: Release-APK bauen
         run: |
+          python3 -c "import json,sys; clients=json.load(open('app/google-services.json')).get('client',[]); pkgs=[c.get('client_info',{}).get('android_client_info',{}).get('package_name') for c in clients]; sys.exit(0 if 'de.entencenter.app.release' in pkgs else 1)" || {
+            echo "::error::Für die Release-APK fehlt in app/google-services.json der Android-Client 'de.entencenter.app.release'. Bitte in der Firebase Console (Projekt gen-lang-client-0741393622) als Android-App registrieren und app/google-services.json aktualisieren. (Die Debug-APK über 'Build EntenCenter Android APK' nutzt 'de.entencenter.app.release.debug'.)"
+            exit 1
+          }
           rm -rf app/build/outputs/apk/release
-          ./gradlew :app:assembleRelease --no-daemon
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
       - name: APK-Signatur sicherstellen und verifizieren
         run: |
