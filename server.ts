@@ -9,7 +9,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -2551,9 +2551,17 @@ const MIME_BY_EXT: Record<string, string> = {
   '.vob': 'video/dvd',
   '.divx': 'video/x-msvideo',
   '.rmvb': 'video/x-msvideo',
+  '.wtv': 'video/x-ms-wmv',
+  '.dvr-ms': 'video/x-ms-wmv',
+  '.mxf': 'video/mxf',
+  '.m2v': 'video/mpeg',
+  '.mpv': 'video/mpeg',
+  '.mpeg4': 'video/mp4',
+  '.3gp2': 'video/3gpp',
   '.m3u8': 'application/vnd.apple.mpegurl',
   '.m3u': 'application/vnd.apple.mpegurl',
   '.mp3': 'audio/mpeg',
+  '.mp2': 'audio/mpeg',
   '.flac': 'audio/flac',
   '.wav': 'audio/wav',
   '.ogg': 'audio/ogg',
@@ -2610,10 +2618,10 @@ function inferMediaKindFromFile(fileName: string, mimeType: string): MediaKind {
   if (mime.startsWith('image/') || ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.heic', '.heif', '.avif', '.tiff', '.tif', '.svg'].includes(ext)) {
     return 'image';
   }
-  if (mime.startsWith('audio/') || ['.mp3', '.flac', '.wav', '.ogg', '.oga', '.m4a', '.m4b', '.aac', '.opus', '.wma', '.aiff', '.aif', '.alac', '.ape', '.wv', '.mka', '.amr', '.mid', '.midi', '.ac3', '.dts'].includes(ext)) {
+  if (mime.startsWith('audio/') || ['.mp3', '.mp2', '.flac', '.wav', '.ogg', '.oga', '.m4a', '.m4b', '.aac', '.opus', '.wma', '.aiff', '.aif', '.alac', '.ape', '.wv', '.mka', '.amr', '.mid', '.midi', '.ac3', '.dts'].includes(ext)) {
     return 'music';
   }
-  if (mime.startsWith('video/') || ['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.ts', '.m2ts', '.mts', '.mpg', '.mpeg', '.wmv', '.asf', '.flv', '.f4v', '.3gp', '.3g2', '.ogv', '.vob', '.divx', '.rmvb', '.m3u8', '.m3u'].includes(ext)) {
+  if (mime.startsWith('video/') || ['.mp4', '.mpeg4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.ts', '.m2ts', '.mts', '.mpg', '.mpeg', '.m2v', '.mpv', '.wmv', '.asf', '.wtv', '.dvr-ms', '.mxf', '.flv', '.f4v', '.3gp', '.3g2', '.3gp2', '.ogv', '.vob', '.divx', '.rmvb', '.m3u8', '.m3u'].includes(ext)) {
     if (/s\d{1,2}e\d{1,2}|staffel|episode|folge/i.test(fileName)) return 'series';
     if (['.mkv', '.m4v', '.avi', '.iso'].includes(ext)) return 'movie';
     return 'video';
@@ -2627,6 +2635,158 @@ function inferCodecLabel(kind: MediaKind, fileName: string, mimeType: string): s
   if (kind === 'music') return ext ? `${ext} Audio (${mimeType})` : 'Audio';
   if (kind === 'other') return ext ? `${ext} · Datei` : 'Dokument / Archiv';
   return ext ? `${ext} · Direkt vom NAS` : 'Video · Direkt vom NAS';
+}
+
+function parseTranscodeStartSeconds(rawStart: unknown): number {
+  const parsed = Number(rawStart);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.min(86400 * 7, Math.floor(parsed));
+}
+
+function streamWithFfmpegTranscode(options: {
+  inputSource: string;
+  isAudio: boolean;
+  startSec?: number;
+  bearerToken?: string | null;
+  req: Request;
+  res: Response;
+}): void {
+  const { inputSource, isAudio, startSec = 0, bearerToken, req, res } = options;
+  const outputMime = isAudio ? 'audio/mpeg' : 'video/mp4';
+
+  if (req.method === 'HEAD') {
+    res.status(200);
+    res.setHeader('Content-Type', outputMime);
+    res.setHeader('Accept-Ranges', 'none');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end();
+    return;
+  }
+
+  const args: string[] = ['-hide_banner', '-loglevel', 'error'];
+  if (/^https?:\/\//i.test(inputSource) && bearerToken) {
+    args.push('-headers', `Authorization: Bearer ${bearerToken}\r\n`);
+  }
+  if (startSec > 0) {
+    args.push('-ss', String(startSec));
+  }
+  args.push('-i', inputSource);
+
+  if (isAudio) {
+    args.push('-vn', '-c:a', 'libmp3lame', '-b:a', '256k', '-ac', '2', '-f', 'mp3', 'pipe:1');
+  } else {
+    args.push(
+      '-map',
+      '0:v:0?',
+      '-map',
+      '0:a:0?',
+      '-vf',
+      'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-tune',
+      'zerolatency',
+      '-crf',
+      '22',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-ac',
+      '2',
+      '-b:a',
+      '192k',
+      '-movflags',
+      'frag_keyframe+empty_moov+default_base_moof',
+      '-reset_timestamps',
+      '1',
+      '-f',
+      'mp4',
+      'pipe:1'
+    );
+  }
+
+  const ffmpegBin = fs.existsSync('/usr/bin/ffmpeg') ? '/usr/bin/ffmpeg' : 'ffmpeg';
+  let proc: ChildProcess;
+  try {
+    proc = spawn(ffmpegBin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'FFmpeg-Transkodierung konnte nicht gestartet werden.',
+      });
+    }
+    return;
+  }
+
+  let headersSent = false;
+  let closed = false;
+  let stderrBuffer = '';
+
+  const cleanupProc = () => {
+    closed = true;
+    if (!proc.killed) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // Prozess bereits beendet
+      }
+    }
+  };
+
+  req.on('close', cleanupProc);
+  res.on('close', cleanupProc);
+
+  proc.stderr?.on('data', (chunk: Buffer) => {
+    if (stderrBuffer.length < 2048) {
+      stderrBuffer += chunk.toString('utf8');
+    }
+  });
+
+  proc.on('error', (err) => {
+    if (!headersSent && !res.headersSent) {
+      res.status(502).json({
+        error: `Transkodierungsfehler: ${err.message}`,
+      });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    if (closed || res.writableEnded) return;
+    if (!headersSent) {
+      headersSent = true;
+      res.status(200);
+      res.setHeader('Content-Type', outputMime);
+      res.setHeader('Accept-Ranges', 'none');
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    const ok = res.write(chunk);
+    if (!ok) {
+      proc.stdout?.pause();
+      res.once('drain', () => {
+        if (!closed) proc.stdout?.resume();
+      });
+    }
+  });
+
+  proc.on('close', (code) => {
+    if (!headersSent && !res.headersSent && !closed) {
+      res.status(502).json({
+        error: stderrBuffer.trim() || `FFmpeg konnte die Datei nicht transkodieren (Code ${code ?? -1}).`,
+      });
+      return;
+    }
+    if (!res.writableEnded) {
+      res.end();
+    }
+  });
 }
 
 function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryEntry) {
@@ -5968,6 +6128,21 @@ app.get('/api/nas/media/:id/stream', (req: Request, res: Response) => {
   const fileSize = stat.size;
   const mimeType = inferMimeType(item.uploadedFileName, item.uploadedMimeType);
   const isDownload = req.query.download === '1';
+  const wantsTranscode = req.query.transcode === '1' && !isDownload;
+
+  if (wantsTranscode) {
+    const inferredKind = inferMediaKindFromFile(item.nasPath || item.uploadedFileName, mimeType);
+    const isAudio = inferredKind === 'music' || mimeType.startsWith('audio/');
+    const startSec = parseTranscodeStartSeconds(req.query.start);
+    streamWithFfmpegTranscode({
+      inputSource: path.resolve(filePath),
+      isAudio,
+      startSec,
+      req,
+      res,
+    });
+    return;
+  }
 
   if (isDownload) {
     const cleanDownloadName = path.basename(item.nasPath || item.uploadedFileName);
@@ -15348,9 +15523,49 @@ app.get('/api/nas/storage/stream', async (req: Request, res: Response) => {
   }
 
   const isDownload = req.query.download === '1';
+  const wantsTranscode = req.query.transcode === '1' && req.query.raw !== '1' && !isDownload;
   const mimeType = inferMimeType(resolvedNasPath, catalogItem?.uploadedMimeType);
   const downloadName = path.basename(resolvedNasPath.replace(/\\/g, '/')) || 'media.bin';
   const rangeHeader = !isDownload ? req.headers.range : undefined;
+
+  if (wantsTranscode) {
+    const inferredKind = inferMediaKindFromFile(resolvedNasPath, mimeType);
+    const isAudio = inferredKind === 'music' || mimeType.startsWith('audio/');
+    const startSec = parseTranscodeStartSeconds(req.query.start);
+
+    // 1a. Lokal gemountete Datei direkt transkodieren
+    if (!/^smb:\/\//i.test(resolvedNasPath) && fs.existsSync(resolvedNasPath) && fs.statSync(resolvedNasPath).isFile()) {
+      streamWithFfmpegTranscode({
+        inputSource: path.resolve(resolvedNasPath),
+        isAudio,
+        startSec,
+        req,
+        res,
+      });
+      return;
+    }
+
+    // 1b. SMB2 / FRITZ!NAS über internen Loopback-Raw-Stream (mit Range-Support für schnelles Seeking) transkodieren
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearerFromHeader = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const bearerFromQuery = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    const loopbackToken = bearerFromHeader || bearerFromQuery;
+    const loopbackParams = new URLSearchParams();
+    if (mediaId) loopbackParams.set('mediaId', mediaId);
+    loopbackParams.set('path', resolvedNasPath);
+    loopbackParams.set('raw', '1');
+    const loopbackUrl = `http://127.0.0.1:${activeServerPort}/api/nas/storage/stream?${loopbackParams.toString()}`;
+
+    streamWithFfmpegTranscode({
+      inputSource: loopbackUrl,
+      isAudio,
+      startSec,
+      bearerToken: loopbackToken,
+      req,
+      res,
+    });
+    return;
+  }
 
   // 1. Falls lokal gemountete Datei existiert -> direkt mit Range streamen
   if (!/^smb:\/\//i.test(resolvedNasPath) && fs.existsSync(resolvedNasPath) && fs.statSync(resolvedNasPath).isFile()) {

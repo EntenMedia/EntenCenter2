@@ -4498,53 +4498,70 @@ export async function uploadBinaryFileToNasBridge(options: {
 }
 
 export function inferMimeTypeFromPath(filePath: string): string {
-  const lower = (filePath || '').trim().toLowerCase();
-  // Video
-  if (/\.(mp4|m4v)(\?|$)/.test(lower)) return 'video/mp4';
-  if (/\.webm(\?|$)/.test(lower)) return 'video/webm';
-  if (/\.mov(\?|$)/.test(lower)) return 'video/quicktime';
-  if (/\.mkv(\?|$)/.test(lower)) return 'video/x-matroska';
-  if (/\.(avi|divx)(\?|$)/.test(lower)) return 'video/x-msvideo';
-  if (/\.(ts|m2ts|mts)(\?|$)/.test(lower)) return 'video/mp2t';
-  if (/\.(mpg|mpeg|vob)(\?|$)/.test(lower)) return 'video/mpeg';
-  if (/\.(wmv|asf)(\?|$)/.test(lower)) return 'video/x-ms-wmv';
-  if (/\.(flv|f4v)(\?|$)/.test(lower)) return 'video/x-flv';
-  if (/\.(3gp|3g2)(\?|$)/.test(lower)) return 'video/3gpp';
-  if (/\.ogv(\?|$)/.test(lower)) return 'video/ogg';
-  if (/\.rmvb(\?|$)/.test(lower)) return 'application/vnd.rn-realmedia-vbr';
-  if (/\.m3u8(\?|$)/.test(lower)) return 'application/vnd.apple.mpegurl';
-  if (/\.m3u(\?|$)/.test(lower)) return 'audio/x-mpegurl';
-  // Audio
-  if (/\.mp3(\?|$)/.test(lower)) return 'audio/mpeg';
-  if (/\.(m4a|m4b|alac)(\?|$)/.test(lower)) return 'audio/mp4';
-  if (/\.aac(\?|$)/.test(lower)) return 'audio/aac';
-  if (/\.flac(\?|$)/.test(lower)) return 'audio/flac';
-  if (/\.wav(\?|$)/.test(lower)) return 'audio/wav';
-  if (/\.(ogg|oga|opus)(\?|$)/.test(lower)) return 'audio/ogg';
-  if (/\.wma(\?|$)/.test(lower)) return 'audio/x-ms-wma';
-  if (/\.(aiff|aif)(\?|$)/.test(lower)) return 'audio/aiff';
-  if (/\.mka(\?|$)/.test(lower)) return 'audio/x-matroska';
-  if (/\.amr(\?|$)/.test(lower)) return 'audio/amr';
-  if (/\.(mid|midi)(\?|$)/.test(lower)) return 'audio/midi';
-  if (/\.ac3(\?|$)/.test(lower)) return 'audio/ac3';
-  if (/\.dts(\?|$)/.test(lower)) return 'audio/vnd.dts';
-  if (/\.(ape|wv)(\?|$)/.test(lower)) return 'audio/x-ape';
-  // Bilder
-  if (/\.(jpg|jpeg)(\?|$)/.test(lower)) return 'image/jpeg';
-  if (/\.png(\?|$)/.test(lower)) return 'image/png';
-  if (/\.webp(\?|$)/.test(lower)) return 'image/webp';
-  if (/\.gif(\?|$)/.test(lower)) return 'image/gif';
-  if (/\.bmp(\?|$)/.test(lower)) return 'image/bmp';
-  if (/\.(heic|heif)(\?|$)/.test(lower)) return 'image/heic';
-  if (/\.avif(\?|$)/.test(lower)) return 'image/avif';
-  if (/\.svg(\?|$)/.test(lower)) return 'image/svg+xml';
-  if (/\.(tiff|tif)(\?|$)/.test(lower)) return 'image/tiff';
-  // Dokumente / Untertitel
-  if (/\.pdf(\?|$)/.test(lower)) return 'application/pdf';
-  if (/\.epub(\?|$)/.test(lower)) return 'application/epub+zip';
-  if (/\.srt(\?|$)/.test(lower)) return 'application/x-subrip';
-  if (/\.vtt(\?|$)/.test(lower)) return 'text/vtt';
-  if (/\.txt(\?|$)/.test(lower)) return 'text/plain';
+  const raw = (filePath || '').trim();
+  const candidates: string[] = [raw];
+  try {
+    const parsed = new URL(raw, 'http://localhost');
+    if (parsed.pathname) candidates.push(parsed.pathname);
+    for (const key of ['path', 'file', 'filename', 'name']) {
+      const val = parsed.searchParams.get(key);
+      if (val) candidates.push(val);
+    }
+  } catch {
+    // Fallback auf rohe Pfadanalyse
+  }
+
+  for (const candidate of candidates) {
+    const clean = candidate.split(/[?#]/)[0].trim().toLowerCase();
+    if (!clean) continue;
+    // Video
+    if (/\.(mp4|m4v|mpeg4)$/.test(clean)) return 'video/mp4';
+    if (/\.webm$/.test(clean)) return 'video/webm';
+    if (/\.mov$/.test(clean)) return 'video/quicktime';
+    if (/\.mkv$/.test(clean)) return 'video/x-matroska';
+    if (/\.(avi|divx)$/.test(clean)) return 'video/x-msvideo';
+    if (/\.(ts|m2ts|mts)$/.test(clean)) return 'video/mp2t';
+    if (/\.(mpg|mpeg|m2v|mpv|vob)$/.test(clean)) return 'video/mpeg';
+    if (/\.(wmv|asf|wtv|dvr-ms)$/.test(clean)) return 'video/x-ms-wmv';
+    if (/\.mxf$/.test(clean)) return 'video/mxf';
+    if (/\.(flv|f4v)$/.test(clean)) return 'video/x-flv';
+    if (/\.(3gp|3g2|3gp2)$/.test(clean)) return 'video/3gpp';
+    if (/\.ogv$/.test(clean)) return 'video/ogg';
+    if (/\.rmvb$/.test(clean)) return 'application/vnd.rn-realmedia-vbr';
+    if (/\.m3u8$/.test(clean)) return 'application/vnd.apple.mpegurl';
+    if (/\.m3u$/.test(clean)) return 'audio/x-mpegurl';
+    // Audio
+    if (/\.(mp3|mp2)$/.test(clean)) return 'audio/mpeg';
+    if (/\.(m4a|m4b|alac)$/.test(clean)) return 'audio/mp4';
+    if (/\.aac$/.test(clean)) return 'audio/aac';
+    if (/\.flac$/.test(clean)) return 'audio/flac';
+    if (/\.wav$/.test(clean)) return 'audio/wav';
+    if (/\.(ogg|oga|opus)$/.test(clean)) return 'audio/ogg';
+    if (/\.wma$/.test(clean)) return 'audio/x-ms-wma';
+    if (/\.(aiff|aif)$/.test(clean)) return 'audio/aiff';
+    if (/\.mka$/.test(clean)) return 'audio/x-matroska';
+    if (/\.amr$/.test(clean)) return 'audio/amr';
+    if (/\.(mid|midi)$/.test(clean)) return 'audio/midi';
+    if (/\.ac3$/.test(clean)) return 'audio/ac3';
+    if (/\.dts$/.test(clean)) return 'audio/vnd.dts';
+    if (/\.(ape|wv)$/.test(clean)) return 'audio/x-ape';
+    // Bilder
+    if (/\.(jpg|jpeg)$/.test(clean)) return 'image/jpeg';
+    if (/\.png$/.test(clean)) return 'image/png';
+    if (/\.webp$/.test(clean)) return 'image/webp';
+    if (/\.gif$/.test(clean)) return 'image/gif';
+    if (/\.bmp$/.test(clean)) return 'image/bmp';
+    if (/\.(heic|heif)$/.test(clean)) return 'image/heic';
+    if (/\.avif$/.test(clean)) return 'image/avif';
+    if (/\.svg$/.test(clean)) return 'image/svg+xml';
+    if (/\.(tiff|tif)$/.test(clean)) return 'image/tiff';
+    // Dokumente / Untertitel
+    if (/\.pdf$/.test(clean)) return 'application/pdf';
+    if (/\.epub$/.test(clean)) return 'application/epub+zip';
+    if (/\.srt$/.test(clean)) return 'application/x-subrip';
+    if (/\.vtt$/.test(clean)) return 'text/vtt';
+    if (/\.txt$/.test(clean)) return 'text/plain';
+  }
   return 'application/octet-stream';
 }
 

@@ -6370,7 +6370,7 @@ export default function App() {
                 onRefreshRecommendations={handleRefreshRecommendations}
                 onPlayMediaId={(mediaId) => {
                   const match = libraryItems.find((item) => item.id === mediaId);
-                  if (match) setActivePlayerItem(match);
+                  if (match) handlePlayItem(match);
                 }}
               />
             )}

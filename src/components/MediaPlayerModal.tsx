@@ -142,6 +142,93 @@ function formatDurationClock(totalSeconds: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+const IMAGE_EXT_RE = /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|svg|tiff|tif)$/i;
+const AUDIO_EXT_RE =
+  /\.(mp3|mp2|flac|wav|ogg|oga|opus|m4a|aac|wma|m4b|alac|aiff|aif|mka|amr|mid|midi|ac3|dts|ape|wv)$/i;
+const VIDEO_EXT_RE =
+  /\.(mp4|mpeg4|webm|mov|m4v|mkv|avi|ts|m2ts|mts|mpg|mpeg|m2v|mpv|wmv|asf|wtv|dvr-ms|mxf|flv|f4v|3gp|3g2|3gp2|ogv|vob|divx|rmvb|m3u8)$/i;
+const REQUIRES_TRANSCODE_VIDEO_EXT_RE =
+  /\.(avi|divx|wmv|asf|wtv|dvr-ms|mxf|flv|f4v|ts|m2ts|mts|mpg|mpeg|m2v|mpv|vob|rmvb)$/i;
+const REQUIRES_TRANSCODE_AUDIO_EXT_RE = /\.(wma|ac3|dts|amr|aiff|aif|ape|wv|mka)$/i;
+const TEXT_DOC_EXT_RE =
+  /\.(txt|md|markdown|json|csv|xml|log|yml|yaml|ini|conf|srt|vtt|kt|py|ts|tsx|js|jsx|html|css|sql|sh)$/i;
+const PDF_EXT_RE = /\.pdf$/i;
+
+function extractMediaPathCandidates(item: NasMediaItem): string[] {
+  const candidates: string[] = [];
+  const pushClean = (raw?: string | null) => {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return;
+    candidates.push(trimmed);
+    const beforeQuery = trimmed.split(/[?#]/)[0].trim();
+    if (beforeQuery) candidates.push(beforeQuery);
+  };
+
+  pushClean(item.nasPath);
+  pushClean(item.uploadedFileName);
+
+  if (item.mediaUrl) {
+    pushClean(item.mediaUrl);
+    try {
+      const parsed = new URL(item.mediaUrl, 'http://localhost');
+      if (parsed.pathname) candidates.push(parsed.pathname);
+      for (const key of ['path', 'file', 'filename', 'name']) {
+        const val = parsed.searchParams.get(key);
+        if (val) pushClean(val);
+      }
+    } catch {
+      // Fallback auf rohe URL
+    }
+  }
+
+  const fmtToken = (item.fileFormat || '')
+    .trim()
+    .split(/[\s·(]/)[0]
+    .replace(/^\./, '')
+    .toLowerCase();
+  if (fmtToken && /^[a-z0-9-]{2,8}$/.test(fmtToken)) {
+    candidates.push(`format.${fmtToken}`);
+  }
+
+  return candidates;
+}
+
+function hasExtensionInCandidates(candidates: string[], extRegex: RegExp): boolean {
+  return candidates.some((candidate) => {
+    const clean = candidate.split(/[?#]/)[0].trim();
+    return Boolean(clean && extRegex.test(clean));
+  });
+}
+
+function isBackendTranscodableUrl(url?: string | null): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.startsWith('blob:') || trimmed.startsWith('data:')) return false;
+  if (/^https?:\/\/127\.0\.0\.1:\d+\//i.test(trimmed)) return false;
+  return /\/api\/nas\/(?:media\/[^/]+\/stream|storage\/stream)(?:[?#]|$)/i.test(trimmed);
+}
+
+function buildTranscodedStreamUrl(rawUrl: string, startSec: number): string {
+  const trimmed = rawUrl.trim();
+  const isRelative = trimmed.startsWith('/');
+  try {
+    const parsed = new URL(trimmed, 'http://localhost');
+    parsed.searchParams.delete('download');
+    parsed.searchParams.set('transcode', '1');
+    if (startSec > 0) {
+      parsed.searchParams.set('start', String(Math.floor(startSec)));
+    } else {
+      parsed.searchParams.delete('start');
+    }
+    return isRelative ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString();
+  } catch {
+    const sep = trimmed.includes('?') ? '&' : '?';
+    return startSec > 0
+      ? `${trimmed}${sep}transcode=1&start=${Math.floor(startSec)}`
+      : `${trimmed}${sep}transcode=1`;
+  }
+}
+
 interface MediaPlayerModalProps {
   item: NasMediaItem;
   queue: PlaybackQueueItem[];
@@ -230,65 +317,81 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [realMediaSec, setRealMediaSec] = useState(0);
   const [realMediaDurationSec, setRealMediaDurationSec] = useState(0);
   const [realMediaFallback, setRealMediaFallback] = useState(false);
+  const [transcodeMode, setTranscodeMode] = useState<'auto' | 'transcode'>('auto');
+  const [transcodeStartSec, setTranscodeStartSec] = useState(0);
+  const initialSeekAppliedRef = useRef<string | null>(null);
   const [mediaBuffering, setMediaBuffering] = useState(false);
   const [imageProxyFailed, setImageProxyFailed] = useState(false);
   const [documentPreviewText, setDocumentPreviewText] = useState<string | null>(null);
   const [documentPreviewLoading, setDocumentPreviewLoading] = useState(false);
 
-  const mediaHintText = `${item.mediaUrl || ''} ${item.nasPath || ''} ${item.uploadedFileName || ''}`;
+  const mediaCandidates = useMemo(() => extractMediaPathCandidates(item), [item]);
+  const cleanMime = (item.uploadedMimeType || '').split(';')[0].trim().toLowerCase();
   const isImageByExtOrMime = Boolean(
-    item.uploadedMimeType?.startsWith('image/') ||
-      /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|svg|tiff|tif)(\?|$)/i.test(mediaHintText)
+    cleanMime.startsWith('image/') || hasExtensionInCandidates(mediaCandidates, IMAGE_EXT_RE)
   );
   const isAudioByExtOrMime = Boolean(
-    item.uploadedMimeType?.startsWith('audio/') ||
-      /\.(mp3|flac|wav|ogg|oga|opus|m4a|aac|wma|m4b|alac|aiff|aif|mka|amr|mid|midi|ac3|dts|ape|wv)(\?|$)/i.test(
-        mediaHintText
-      )
+    cleanMime.startsWith('audio/') || hasExtensionInCandidates(mediaCandidates, AUDIO_EXT_RE)
   );
   const isVideoByExtOrMime = Boolean(
-    item.uploadedMimeType?.startsWith('video/') ||
-      /\.(mp4|webm|mov|m4v|mkv|avi|ts|m2ts|mts|mpg|mpeg|wmv|asf|flv|f4v|3gp|3g2|ogv|vob|divx|rmvb|m3u8)(\?|$)/i.test(
-        mediaHintText
-      )
+    cleanMime.startsWith('video/') || hasExtensionInCandidates(mediaCandidates, VIDEO_EXT_RE)
   );
   const mimeHint =
-    item.uploadedMimeType && item.uploadedMimeType !== 'application/octet-stream'
-      ? item.uploadedMimeType
+    cleanMime && cleanMime !== 'application/octet-stream'
+      ? cleanMime
       : inferMimeTypeFromPath(item.nasPath || item.uploadedFileName || item.mediaUrl || '');
 
   const isTextDocumentByExtOrMime = Boolean(
     mimeHint.startsWith('text/') ||
       mimeHint === 'application/json' ||
       mimeHint === 'application/xml' ||
-      /\.(txt|md|markdown|json|csv|xml|log|yml|yaml|ini|conf|srt|vtt|kt|py|ts|tsx|js|jsx|html|css|sql|sh)(\?|$)/i.test(
-        mediaHintText
-      )
+      hasExtensionInCandidates(mediaCandidates, TEXT_DOC_EXT_RE)
   );
   const isPdfDocumentByExtOrMime = Boolean(
-    mimeHint === 'application/pdf' || /\.pdf(\?|$)/i.test(mediaHintText)
+    mimeHint === 'application/pdf' || hasExtensionInCandidates(mediaCandidates, PDF_EXT_RE)
   );
 
+  const canBackendTranscode = isBackendTranscodableUrl(item.mediaUrl);
+  const prefersImmediateTranscode = Boolean(
+    canBackendTranscode &&
+      (hasExtensionInCandidates(mediaCandidates, REQUIRES_TRANSCODE_VIDEO_EXT_RE) ||
+        hasExtensionInCandidates(mediaCandidates, REQUIRES_TRANSCODE_AUDIO_EXT_RE))
+  );
+  const isTranscodingActive = Boolean(
+    canBackendTranscode && (transcodeMode === 'transcode' || prefersImmediateTranscode)
+  );
+  const activeMediaUrl = useMemo(() => {
+    if (!item.mediaUrl) return undefined;
+    if (isTranscodingActive) {
+      return buildTranscodedStreamUrl(item.mediaUrl, transcodeStartSec);
+    }
+    return item.mediaUrl;
+  }, [item.mediaUrl, isTranscodingActive, transcodeStartSec]);
+
   const isUploadedVideo = Boolean(
-    item.mediaUrl &&
+    activeMediaUrl &&
       !realMediaFallback &&
       !isImageByExtOrMime &&
       !isAudioByExtOrMime &&
       item.kind !== 'image' &&
       item.kind !== 'music' &&
-      item.kind !== 'other' &&
       (isVideoByExtOrMime ||
         item.kind === 'video' ||
         item.kind === 'movie' ||
         item.kind === 'series')
   );
   const isUploadedAudio = Boolean(
-    item.mediaUrl &&
+    activeMediaUrl &&
       !realMediaFallback &&
+      !isImageByExtOrMime &&
+      !isVideoByExtOrMime &&
       (isAudioByExtOrMime || item.kind === 'music')
   );
   const isUploadedOtherFile = Boolean(
-    (item.kind === 'other' && !isImageByExtOrMime && !isVideoByExtOrMime && !isAudioByExtOrMime) &&
+    item.kind === 'other' &&
+      !isImageByExtOrMime &&
+      !isVideoByExtOrMime &&
+      !isAudioByExtOrMime &&
       (item.mediaUrl || item.isOfflinePlayback)
   );
   const hasRealTimeMedia = isUploadedVideo || isUploadedAudio;
@@ -322,7 +425,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   // Aktives Bild für Episode, NAS-Bilddatei oder Film bestimmen
   const activeFrameUrl = useMemo(() => {
-    if (item.kind === 'image' && item.mediaUrl && !realMediaFallback && !imageProxyFailed) {
+    if ((item.kind === 'image' || isImageByExtOrMime) && item.mediaUrl && !realMediaFallback && !imageProxyFailed) {
       return item.mediaUrl;
     }
     if (item.kind === 'series' && item.currentEpisode && item.episodes?.length) {
@@ -334,7 +437,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (matchedEp?.screenshotUrl) return matchedEp.screenshotUrl;
     }
     return item.coverUrl;
-  }, [imageProxyFailed, item, realMediaFallback]);
+  }, [imageProxyFailed, isImageByExtOrMime, item, realMediaFallback]);
 
   // Automatische Live-Erkennung für TV, Tablet, Handy-App & Desktop
   useEffect(() => {
@@ -461,12 +564,23 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     lastPlaybackKeyRef.current = mediaKey;
     const startAt =
       item.watchedMinutes >= item.totalDurationMinutes ? 0 : item.watchedMinutes;
+    const nextCandidates = extractMediaPathCandidates(item);
+    const startsWithTranscode = Boolean(
+      isBackendTranscodableUrl(item.mediaUrl) &&
+        (hasExtensionInCandidates(nextCandidates, REQUIRES_TRANSCODE_VIDEO_EXT_RE) ||
+          hasExtensionInCandidates(nextCandidates, REQUIRES_TRANSCODE_AUDIO_EXT_RE))
+    );
     setIsPlaying(true);
     setCurrentMin(startAt);
     setSimulatedSec(startAt * 60);
-    setRealMediaSec(0);
-    setRealMediaDurationSec(0);
+    setRealMediaSec(startAt * 60);
+    setRealMediaDurationSec(
+      startsWithTranscode && item.totalDurationMinutes > 0 ? item.totalDurationMinutes * 60 : 0
+    );
     setRealMediaFallback(false);
+    setTranscodeMode('auto');
+    setTranscodeStartSec(startsWithTranscode && startAt > 0 ? startAt * 60 : 0);
+    initialSeekAppliedRef.current = null;
     setMediaBuffering(false);
     setImageProxyFailed(false);
     setSelectedAudio(item.audioTracks[0] ?? 'Standard');
@@ -493,7 +607,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     smartVolume,
     isUploadedVideo,
     isUploadedAudio,
-    item.mediaUrl,
+    activeMediaUrl,
   ]);
 
   // Play/Pause mit echtem HTML5 Video/Audio synchronisieren
@@ -507,7 +621,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     } else {
       mediaEl.pause();
     }
-  }, [isPlaying, isUploadedVideo, isUploadedAudio, item.mediaUrl]);
+  }, [isPlaying, isUploadedVideo, isUploadedAudio, activeMediaUrl]);
 
   // Wenn eine Chromecast-Sitzung aktiv ist, neuen Titel/Folge automatisch auf das Gerät laden
   useEffect(() => {
@@ -651,18 +765,79 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     wakeControls();
   }, [isCastConnected, wakeControls]);
 
+  const handleSeekAbsolute = useCallback(
+    (targetSec: number, commitTranscode = true) => {
+      const maxSec = realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
+      const clampedSec = Math.max(0, Math.min(maxSec, Math.round(targetSec)));
+      setRealMediaSec(clampedSec);
+      setCurrentMin(Math.floor(clampedSec / 60));
+
+      const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
+      if (isTranscodingActive) {
+        const localOffset = clampedSec - transcodeStartSec;
+        let canSeekBuffered = false;
+        if (mediaEl && localOffset >= 0 && mediaEl.buffered.length > 0) {
+          for (let i = 0; i < mediaEl.buffered.length; i += 1) {
+            if (
+              localOffset >= mediaEl.buffered.start(i) &&
+              localOffset <= mediaEl.buffered.end(i)
+            ) {
+              canSeekBuffered = true;
+              break;
+            }
+          }
+        }
+        if (canSeekBuffered && mediaEl) {
+          mediaEl.currentTime = localOffset;
+        } else if (commitTranscode) {
+          setMediaBuffering(true);
+          setTranscodeStartSec(clampedSec);
+        }
+      } else if (mediaEl) {
+        mediaEl.currentTime = clampedSec;
+      }
+      return clampedSec;
+    },
+    [
+      isTranscodingActive,
+      isUploadedVideo,
+      realMediaDurationSec,
+      totalSimulatedSec,
+      transcodeStartSec,
+    ]
+  );
+
+  const handleMediaPlaybackError = useCallback(() => {
+    if (canBackendTranscode && !isTranscodingActive) {
+      setMediaBuffering(true);
+      setRealMediaFallback(false);
+      setTranscodeMode('transcode');
+      const resumeSec =
+        realMediaSec > 5
+          ? realMediaSec
+          : initialStartMinRef.current > 0
+            ? initialStartMinRef.current * 60
+            : 0;
+      if (resumeSec > 0) {
+        setTranscodeStartSec(resumeSec);
+      }
+      if (item.totalDurationMinutes > 0) {
+        setRealMediaDurationSec((prev) =>
+          prev > 0 ? prev : item.totalDurationMinutes * 60
+        );
+      }
+      return;
+    }
+    setMediaBuffering(false);
+    setRealMediaFallback(true);
+  }, [canBackendTranscode, isTranscodingActive, item.totalDurationMinutes, realMediaSec]);
+
   const handleSeekRelative = useCallback(
     (deltaSeconds: number) => {
       if (hasRealTimeMedia) {
         const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
-        const maxSec = realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
-        const baseSec = mediaEl ? mediaEl.currentTime : realMediaSec;
-        const nextSec = Math.max(0, Math.min(maxSec, Math.round(baseSec + deltaSeconds)));
-        if (mediaEl) {
-          mediaEl.currentTime = nextSec;
-        }
-        setRealMediaSec(nextSec);
-        setCurrentMin(Math.floor(nextSec / 60));
+        const baseSec = mediaEl ? transcodeStartSec + mediaEl.currentTime : realMediaSec;
+        const nextSec = handleSeekAbsolute(baseSec + deltaSeconds, true);
         if (isCastConnected) {
           syncChromecastPlayback('seek', nextSec, true);
         }
@@ -683,10 +858,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       hasRealTimeMedia,
       isUploadedVideo,
       isCastConnected,
-      realMediaDurationSec,
-      totalSimulatedSec,
+      transcodeStartSec,
       realMediaSec,
       simulatedSec,
+      totalSimulatedSec,
+      handleSeekAbsolute,
       handleSaveProgress,
       wakeControls,
     ]
@@ -1108,33 +1284,65 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         className="relative flex-1 w-full h-full bg-black flex items-center justify-center overflow-hidden"
         onClick={handleStageTap}
       >
-        {isUploadedVideo && item.mediaUrl ? (
+        {isUploadedVideo && activeMediaUrl ? (
           <video
-            key={item.mediaUrl}
+            key={activeMediaUrl}
             ref={videoElRef}
-            src={item.mediaUrl}
-            poster={item.coverUrl}
+            src={activeMediaUrl}
+            poster={item.coverUrl || undefined}
+            autoPlay
             playsInline
             preload="metadata"
             onLoadStart={() => setMediaBuffering(true)}
             onWaiting={() => setMediaBuffering(true)}
-            onCanPlay={() => setMediaBuffering(false)}
+            onCanPlay={(e) => {
+              setMediaBuffering(false);
+              if (isPlaying && e.currentTarget.paused) {
+                void e.currentTarget.play().catch(() => {
+                  // Autoplay ggf. blockiert
+                });
+              }
+            }}
             onPlaying={() => setMediaBuffering(false)}
             onLoadedMetadata={(e) => {
               setMediaBuffering(false);
-              const dur = e.currentTarget.duration;
-              if (Number.isFinite(dur) && dur > 0) {
-                setRealMediaDurationSec(Math.round(dur));
+              const el = e.currentTarget;
+              const dur = el.duration;
+              if (isTranscodingActive) {
+                if (Number.isFinite(dur) && dur > 0 && transcodeStartSec === 0) {
+                  setRealMediaDurationSec(
+                    Math.max(Math.round(dur), Math.max(0, item.totalDurationMinutes * 60))
+                  );
+                } else if (item.totalDurationMinutes > 0) {
+                  setRealMediaDurationSec((prev) =>
+                    prev > 0 ? prev : item.totalDurationMinutes * 60
+                  );
+                }
+              } else {
+                if (Number.isFinite(dur) && dur > 0) {
+                  setRealMediaDurationSec(Math.round(dur));
+                }
+                const resumeSec = initialStartMinRef.current * 60;
+                if (
+                  resumeSec > 0 &&
+                  initialSeekAppliedRef.current !== activeMediaUrl &&
+                  (!Number.isFinite(dur) || dur <= 0 || resumeSec < dur - 5)
+                ) {
+                  initialSeekAppliedRef.current = activeMediaUrl;
+                  el.currentTime = resumeSec;
+                  setRealMediaSec(resumeSec);
+                }
               }
-              e.currentTarget.playbackRate = smartPlaybackRate;
-              e.currentTarget.muted = smartMuted || shouldMuteLocalForCast;
-              e.currentTarget.volume = Math.max(0, Math.min(1, smartVolume / 100));
+              el.playbackRate = smartPlaybackRate;
+              el.muted = smartMuted || shouldMuteLocalForCast;
+              el.volume = Math.max(0, Math.min(1, smartVolume / 100));
             }}
             onTimeUpdate={(e) => {
               const t = e.currentTarget.currentTime;
               if (Number.isFinite(t)) {
-                setRealMediaSec(Math.floor(t));
-                setCurrentMin(Math.floor(t / 60));
+                const absSec = transcodeStartSec + Math.floor(t);
+                setRealMediaSec(absSec);
+                setCurrentMin(Math.floor(absSec / 60));
               }
             }}
             onEnded={() => {
@@ -1152,13 +1360,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 }
               }
             }}
-            onError={() => {
-              setMediaBuffering(false);
-              setRealMediaFallback(true);
-            }}
+            onError={handleMediaPlaybackError}
             className="w-full h-full object-contain"
           />
-        ) : isUploadedAudio && item.mediaUrl ? (
+        ) : isUploadedAudio && activeMediaUrl ? (
           <div className="relative w-full h-full flex items-center justify-center p-6">
             <img
               ref={mediaImgRef}
@@ -1184,7 +1389,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   <Music className="w-3.5 h-3.5" />
                   <span>
                     {item.fileFormat || mimeHint.replace('audio/', '').toUpperCase()} ·{' '}
-                    {item.isOfflinePlayback ? 'Offline gespeichert' : 'NAS-Audio'}
+                    {item.isOfflinePlayback
+                      ? 'Offline gespeichert'
+                      : isTranscodingActive
+                        ? 'Live-Transkodierung'
+                        : 'NAS-Audio'}
                   </span>
                 </div>
                 <h4 className="font-display text-lg font-bold text-white truncate px-2">
@@ -1224,7 +1433,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             alt={item.title}
             referrerPolicy="no-referrer"
             onError={() => {
-              if (item.kind === 'image' && item.mediaUrl && !imageProxyFailed) {
+              if ((item.kind === 'image' || isImageByExtOrMime) && item.mediaUrl && !imageProxyFailed) {
                 setImageProxyFailed(true);
               }
             }}
@@ -1235,8 +1444,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         )}
 
         {(isUploadedVideo || isUploadedAudio) && mediaBuffering && !realMediaFallback && (
-          <div className="absolute top-20 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-xl bg-black/80 border border-amber-400/40 text-xs text-amber-200 pointer-events-none">
-            NAS-Stream wird gepuffert…
+          <div className="absolute top-20 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-xl bg-black/80 border border-amber-400/40 text-xs text-amber-200 pointer-events-none flex items-center gap-2">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+            <span>
+              {isTranscodingActive
+                ? 'Live-Konvertierung für Player wird gepuffert…'
+                : 'NAS-Stream wird gepuffert…'}
+            </span>
           </div>
         )}
 
@@ -1272,31 +1486,63 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           </div>
         )}
 
-        {isUploadedAudio && item.mediaUrl && (
+        {isUploadedAudio && activeMediaUrl && (
           <audio
-            key={item.mediaUrl}
+            key={activeMediaUrl}
             ref={audioElRef}
-            src={item.mediaUrl}
+            src={activeMediaUrl}
+            autoPlay
             preload="metadata"
             onLoadStart={() => setMediaBuffering(true)}
             onWaiting={() => setMediaBuffering(true)}
-            onCanPlay={() => setMediaBuffering(false)}
+            onCanPlay={(e) => {
+              setMediaBuffering(false);
+              if (isPlaying && e.currentTarget.paused) {
+                void e.currentTarget.play().catch(() => {
+                  // Autoplay ggf. blockiert
+                });
+              }
+            }}
             onPlaying={() => setMediaBuffering(false)}
             onLoadedMetadata={(e) => {
               setMediaBuffering(false);
-              const dur = e.currentTarget.duration;
-              if (Number.isFinite(dur) && dur > 0) {
-                setRealMediaDurationSec(Math.round(dur));
+              const el = e.currentTarget;
+              const dur = el.duration;
+              if (isTranscodingActive) {
+                if (Number.isFinite(dur) && dur > 0 && transcodeStartSec === 0) {
+                  setRealMediaDurationSec(
+                    Math.max(Math.round(dur), Math.max(0, item.totalDurationMinutes * 60))
+                  );
+                } else if (item.totalDurationMinutes > 0) {
+                  setRealMediaDurationSec((prev) =>
+                    prev > 0 ? prev : item.totalDurationMinutes * 60
+                  );
+                }
+              } else {
+                if (Number.isFinite(dur) && dur > 0) {
+                  setRealMediaDurationSec(Math.round(dur));
+                }
+                const resumeSec = initialStartMinRef.current * 60;
+                if (
+                  resumeSec > 0 &&
+                  initialSeekAppliedRef.current !== activeMediaUrl &&
+                  (!Number.isFinite(dur) || dur <= 0 || resumeSec < dur - 5)
+                ) {
+                  initialSeekAppliedRef.current = activeMediaUrl;
+                  el.currentTime = resumeSec;
+                  setRealMediaSec(resumeSec);
+                }
               }
-              e.currentTarget.playbackRate = smartPlaybackRate;
-              e.currentTarget.muted = smartMuted || shouldMuteLocalForCast;
-              e.currentTarget.volume = Math.max(0, Math.min(1, smartVolume / 100));
+              el.playbackRate = smartPlaybackRate;
+              el.muted = smartMuted || shouldMuteLocalForCast;
+              el.volume = Math.max(0, Math.min(1, smartVolume / 100));
             }}
             onTimeUpdate={(e) => {
               const t = e.currentTarget.currentTime;
               if (Number.isFinite(t)) {
-                setRealMediaSec(Math.floor(t));
-                setCurrentMin(Math.floor(t / 60));
+                const absSec = transcodeStartSec + Math.floor(t);
+                setRealMediaSec(absSec);
+                setCurrentMin(Math.floor(absSec / 60));
               }
             }}
             onEnded={() => {
@@ -1310,10 +1556,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 onPlaybackEnded();
               }
             }}
-            onError={() => {
-              setMediaBuffering(false);
-              setRealMediaFallback(true);
-            }}
+            onError={handleMediaPlaybackError}
           />
         )}
 
@@ -1559,6 +1802,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
           {/* Lokale Screenshot-Rückmeldung, Offline-Status, Chromecast- oder Smart-Home-Hinweis nur im HUD */}
           {(item.isOfflinePlayback ||
+            isTranscodingActive ||
             screenshotNotice ||
             screenshotError ||
             isCastConnected ||
@@ -1573,6 +1817,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 >
                   <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   <span>Offline vom Gerät</span>
+                </div>
+              )}
+              {isTranscodingActive && !realMediaFallback && (
+                <div
+                  role="status"
+                  className="px-3 py-1.5 rounded-lg bg-black/80 border border-amber-400/50 text-xs text-amber-200 flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Kompatibilitäts-Stream aktiv</span>
                 </div>
               )}
               {screenshotNotice && (
@@ -1652,19 +1905,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   value={Math.min(realMediaSec, realMediaDurationSec)}
                   onChange={(e) => {
                     const nextSec = Number(e.target.value);
-                    setRealMediaSec(nextSec);
-                    setCurrentMin(Math.floor(nextSec / 60));
-                    const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
-                    if (mediaEl) mediaEl.currentTime = nextSec;
+                    handleSeekAbsolute(nextSec, false);
                     wakeControls();
                   }}
                   onMouseUp={() => {
-                    if (isCastConnected) syncChromecastPlayback('seek', realMediaSec, true);
-                    void handleSaveProgress(Math.floor(realMediaSec / 60));
+                    const committed = handleSeekAbsolute(realMediaSec, true);
+                    if (isCastConnected) syncChromecastPlayback('seek', committed, true);
+                    void handleSaveProgress(Math.floor(committed / 60));
                   }}
                   onTouchEnd={() => {
-                    if (isCastConnected) syncChromecastPlayback('seek', realMediaSec, true);
-                    void handleSaveProgress(Math.floor(realMediaSec / 60));
+                    const committed = handleSeekAbsolute(realMediaSec, true);
+                    if (isCastConnected) syncChromecastPlayback('seek', committed, true);
+                    void handleSaveProgress(Math.floor(committed / 60));
                   }}
                   className={`w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
                   aria-label="Wiedergabeposition"
@@ -1690,6 +1942,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   </div>
                 </div>
               </>
+            ) : hasRealTimeMedia ? (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-slate-300 ${
+                  isTv ? 'text-sm' : 'text-xs'
+                }`}
+              >
+                <span>
+                  {formatDurationClock(realMediaSec)} ·{' '}
+                  {isTranscodingActive ? 'Live-Transkodierung' : 'Direktstream'}
+                </span>
+                {syncing && <span className="text-amber-300">Synchronisiere…</span>}
+              </div>
             ) : (
               <>
                 <input
