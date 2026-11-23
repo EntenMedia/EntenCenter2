@@ -163,6 +163,7 @@ import {
   readCachedFilmstartsBridge,
   readCachedSeriesCalendarBridge,
   searchSeriesOnlineBridge,
+  setMetadataSearchAuthToken,
   simulateFilmReleaseBridge,
   simulateSeriesReleaseBridge,
   toggleFilmFavoriteBridge,
@@ -1068,6 +1069,10 @@ export default function App() {
   });
   const [token, setToken] = useState<string | null>(initialSession?.token ?? null);
   const [user, setUser] = useState<NasUser | null>(initialSession?.user ?? null);
+
+  useEffect(() => {
+    setMetadataSearchAuthToken(token);
+  }, [token]);
 
   const isFallbackMode = isLocalFallbackToken(token);
   const [fallbackBuffer, setFallbackBuffer] = useState<LocalOnboardingBuffer | null>(() =>
@@ -4834,7 +4839,7 @@ export default function App() {
     try {
       if (isLocalFallbackToken(token)) {
         const currentCatalog = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
-        const result = await enrichNasCatalogFromInternet(currentCatalog, 36);
+        const result = await enrichNasCatalogFromInternet(currentCatalog, 36, true);
         if (result.enrichedCount > 0) {
           const cleanEnriched = groupAndNormalizeNasCatalog(
             stripEphemeralMediaUrlForCatalog(result.items)
@@ -4860,19 +4865,66 @@ export default function App() {
             }).catch(() => null);
           }
           setFallbackSyncNotice(
-            `${result.enrichedCount} Titel erfolgreich mit Online-Covern und Inhaltsinfos ergänzt.`
+            `${result.enrichedCount} Titel erfolgreich mit deutschen Infos & Online-Covern ergänzt.`
           );
         } else {
           setFallbackSyncNotice(
-            'Alle erkannten Filme, Serien und Musiktitel besitzen bereits Cover & Inhaltsinfos.'
+            'Alle erkannten Filme, Serien und Musiktitel besitzen bereits deutsche Infos & Cover.'
           );
         }
         return;
       }
 
-      const result = await enrichNasCatalogFromInternet(libraryItems, 36);
+      const prevById = new Map(libraryItems.map((it) => [it.id, it]));
+      const result = await enrichNasCatalogFromInternet(libraryItems, 36, true);
       if (result.enrichedCount > 0) {
         setLibraryItems(result.items);
+        const changedItems = result.items.filter((next) => {
+          const prev = prevById.get(next.id);
+          return (
+            prev &&
+            (prev.title !== next.title ||
+              prev.originalTitle !== next.originalTitle ||
+              prev.synopsis !== next.synopsis ||
+              prev.coverUrl !== next.coverUrl ||
+              prev.tmdbId !== next.tmdbId ||
+              prev.genre !== next.genre ||
+              prev.year !== next.year ||
+              prev.releaseDate !== next.releaseDate ||
+              (prev.coverCandidates?.length ?? 0) !== (next.coverCandidates?.length ?? 0))
+          );
+        });
+        for (let i = 0; i < changedItems.length; i += 4) {
+          const chunk = changedItems.slice(i, i + 4);
+          await Promise.all(
+            chunk.map((it) =>
+              fetch(`/api/nas/library/items/${encodeURIComponent(it.id)}/metadata`, {
+                method: 'PATCH',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...authHeaders,
+                },
+                body: JSON.stringify({
+                  title: it.title,
+                  originalTitle: it.originalTitle,
+                  year: it.year,
+                  releaseDate: it.releaseDate,
+                  genre: it.genre,
+                  synopsis: it.synopsis,
+                  coverUrl: it.coverUrl,
+                  coverCandidates: it.coverCandidates,
+                  director: it.director,
+                  studio: it.studio,
+                  cast: it.cast,
+                  seriesStatus: it.seriesStatus,
+                  fsk: it.fsk,
+                  totalDurationMinutes: it.totalDurationMinutes,
+                  tmdbId: it.tmdbId,
+                }),
+              }).catch(() => null)
+            )
+          );
+        }
       }
     } finally {
       setEnrichingMetadata(false);
@@ -4883,22 +4935,24 @@ export default function App() {
     activeBridgeTarget,
     effectiveSyncedBackendPath,
     libraryItems,
+    authHeaders,
   ]);
 
   const handleUpdateMediaMetadata = useCallback(
     async (mediaId: string, patch: Partial<NasMediaItem>) => {
       if (!token) return;
+      const {
+        episodes: _ignoreEps,
+        nasPath: _ignoreNasPath,
+        watchedMinutes: _ignoreWatchedMin,
+        episodesWatchedCount: _ignoreEpWatched,
+        uploadedByteSize: _ignoreBytes,
+        inWatchlist: _ignoreWatchlist,
+        ...safePatch
+      } = patch;
+
       const mergePatchSafely = (item: NasMediaItem): NasMediaItem => {
         if (item.id !== mediaId) return item;
-        const {
-          episodes: _ignoreEps,
-          nasPath: _ignoreNasPath,
-          watchedMinutes: _ignoreWatchedMin,
-          episodesWatchedCount: _ignoreEpWatched,
-          uploadedByteSize: _ignoreBytes,
-          inWatchlist: _ignoreWatchlist,
-          ...safePatch
-        } = patch;
         return {
           ...item,
           ...safePatch,
@@ -4932,15 +4986,25 @@ export default function App() {
       }
 
       setLibraryItems((prev) => prev.map(mergePatchSafely));
-      if (patch.customCoverUrl) {
-        void fetch(`/api/nas/library/items/${encodeURIComponent(mediaId)}/cover`, {
-          method: 'POST',
+      try {
+        const res = await fetch(`/api/nas/library/items/${encodeURIComponent(mediaId)}/metadata`, {
+          method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
             ...authHeaders,
           },
-          body: JSON.stringify({ coverUrl: patch.customCoverUrl }),
-        }).catch(() => null);
+          body: JSON.stringify(safePatch),
+        });
+        if (res.ok) {
+          const data = (await res.json().catch(() => null)) as { item?: NasMediaItem } | null;
+          if (data?.item) {
+            setLibraryItems((prev) =>
+              prev.map((it) => (it.id === mediaId ? { ...it, ...data.item } : it))
+            );
+          }
+        }
+      } catch {
+        // Lokaler State wurde bereits optimistisch aktualisiert
       }
     },
     [
@@ -4951,6 +5015,7 @@ export default function App() {
       nasMountPath,
       activeBridgeTarget,
       authHeaders,
+      savedCollections,
     ]
   );
 

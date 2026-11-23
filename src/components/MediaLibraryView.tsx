@@ -1136,7 +1136,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       ])
     );
     await onUpdateMediaMetadata(selectedMedia.id, {
+      tmdbId: cand.tmdbId ?? selectedMedia.tmdbId,
       title: cand.title,
+      originalTitle: cand.originalTitle,
       kind: cand.kind,
       manualKindLock: true,
       year: cand.year ?? selectedMedia.year,
@@ -3460,6 +3462,13 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 >
                   {selectedMedia.title}
                 </h3>
+                {selectedMedia.originalTitle &&
+                  selectedMedia.originalTitle.trim().toLowerCase() !==
+                    selectedMedia.title.trim().toLowerCase() && (
+                    <p className="text-xs text-slate-400 truncate mt-0.5">
+                      Originaltitel: {selectedMedia.originalTitle}
+                    </p>
+                  )}
               </div>
               <button
                 type="button"
@@ -3689,7 +3698,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="space-y-0.5">
                             <p className="text-xs font-semibold text-white">
-                              Informationen &amp; Cover manuell online suchen
+                              Informationen &amp; Cover manuell online suchen (TMDB, iTunes DE, TVMaze &amp; Wikipedia DE)
                             </p>
                             {selectedMedia.kind === 'series' && (
                               <p className="text-[11px] text-amber-300">
@@ -3774,10 +3783,19 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                 </div>
                                 <div className="flex-1 min-w-0 space-y-1">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <p className="text-xs font-semibold text-white truncate">
-                                      {cand.title}
-                                      {cand.year ? ` (${cand.year})` : ''}
-                                    </p>
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-semibold text-white truncate">
+                                        {cand.title}
+                                        {cand.year ? ` (${cand.year})` : ''}
+                                      </p>
+                                      {cand.originalTitle &&
+                                        cand.originalTitle.trim().toLowerCase() !==
+                                          cand.title.trim().toLowerCase() && (
+                                          <p className="text-[10px] text-slate-400 truncate">
+                                            Original: {cand.originalTitle}
+                                          </p>
+                                        )}
+                                    </div>
                                     <span className="text-[10px] font-mono text-slate-400">
                                       {cand.sourceLabel}
                                     </span>

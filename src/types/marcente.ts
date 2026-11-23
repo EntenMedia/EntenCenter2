@@ -82,6 +82,7 @@ export interface NasMediaItem {
   coverCandidates?: string[];
   manualKindLock?: boolean;
   releaseDate?: string;
+  originalTitle?: string;
   watchedWithoutDate?: boolean;
   isOfflinePlayback?: boolean;
 }
@@ -95,7 +96,9 @@ export interface MarkWatchedDateOptions {
 
 export interface MediaOnlineSearchCandidate {
   id: string;
+  tmdbId?: number;
   title: string;
+  originalTitle?: string;
   kind: 'movie' | 'series';
   year?: number;
   releaseDate?: string;

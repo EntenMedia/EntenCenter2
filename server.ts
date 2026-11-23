@@ -173,6 +173,12 @@ interface NasLibraryRecord {
   uploadedMimeType?: string;
   uploadedByteSize?: number;
   customCoverFileName?: string;
+  coverUrl?: string;
+  customCoverUrl?: string;
+  coverCandidates?: string[];
+  releaseDate?: string;
+  originalTitle?: string;
+  manualKindLock?: boolean;
 }
 
 interface WatchHistoryEntry {
@@ -2811,17 +2817,26 @@ function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryE
     customCoverUrl = `/api/nas/uploads/${encodeURIComponent(item.customCoverFileName)}`;
   } else if (hasFile && item.kind === 'image' && item.uploadedFileName) {
     customCoverUrl = `/api/nas/uploads/${encodeURIComponent(item.uploadedFileName)}`;
+  } else if (item.customCoverUrl) {
+    customCoverUrl = item.customCoverUrl;
   }
 
   return {
     id: item.id,
     tmdbId: item.tmdbId,
     title: item.title,
+    originalTitle: item.originalTitle,
     kind: item.kind,
     genre: item.genre,
     year: item.year,
+    releaseDate: item.releaseDate,
     coverKey: item.coverKey,
+    ...(item.coverUrl ? { coverUrl: item.coverUrl } : {}),
     customCoverUrl,
+    ...(Array.isArray(item.coverCandidates) && item.coverCandidates.length > 0
+      ? { coverCandidates: item.coverCandidates }
+      : {}),
+    ...(item.manualKindLock ? { manualKindLock: true } : {}),
     mediaUrl,
     uploadedFileName: item.uploadedFileName,
     uploadedMimeType: effectiveMime,
@@ -5933,6 +5948,135 @@ app.post('/api/nas/library/items/:id/cover', requireNasAuth, (req: AuthedRequest
   });
 });
 
+function sanitizeSafeCoverUrl(raw?: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('/api/') || trimmed.startsWith('/assets/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+// Persist metadata, German title/synopsis & online cover updates for a library item
+app.patch('/api/nas/library/items/:id/metadata', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasWriteAccess(req, res);
+  if (!adminUser) return;
+
+  const targetId = req.params.id;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const idx = catalog.findIndex((item) => item.id === targetId);
+  if (idx < 0) {
+    res.status(404).json({ error: 'NAS-Eintrag wurde nicht gefunden.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const current = catalog[idx];
+  const next: NasLibraryRecord = { ...current };
+
+  if (typeof body.title === 'string' && body.title.trim()) {
+    next.title = body.title.trim().slice(0, 240);
+  }
+  if (typeof body.originalTitle === 'string' && body.originalTitle.trim()) {
+    next.originalTitle = body.originalTitle.trim().slice(0, 240);
+  }
+  if (
+    body.kind === 'movie' ||
+    body.kind === 'series' ||
+    body.kind === 'video' ||
+    body.kind === 'music' ||
+    body.kind === 'image' ||
+    body.kind === 'other'
+  ) {
+    next.kind = body.kind;
+  }
+  if (typeof body.manualKindLock === 'boolean') {
+    next.manualKindLock = body.manualKindLock;
+  }
+  if (typeof body.year === 'number' && Number.isFinite(body.year) && body.year >= 1900 && body.year <= 2040) {
+    next.year = Math.round(body.year);
+  }
+  if (typeof body.releaseDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(body.releaseDate.trim())) {
+    next.releaseDate = body.releaseDate.trim().slice(0, 10);
+  }
+  if (typeof body.genre === 'string' && body.genre.trim()) {
+    next.genre = body.genre.trim().slice(0, 120);
+  }
+  if (typeof body.synopsis === 'string' && body.synopsis.trim()) {
+    next.synopsis = body.synopsis.trim().slice(0, 4000);
+  }
+  if (typeof body.director === 'string' && body.director.trim()) {
+    next.director = body.director.trim().slice(0, 200);
+  }
+  if (typeof body.studio === 'string' && body.studio.trim()) {
+    next.studio = body.studio.trim().slice(0, 200);
+  }
+  if (Array.isArray(body.cast)) {
+    next.cast = body.cast
+      .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      .map((c) => c.trim().slice(0, 100))
+      .slice(0, 15);
+  }
+  if (
+    body.seriesStatus === 'returning' ||
+    body.seriesStatus === 'ended' ||
+    body.seriesStatus === 'canceled'
+  ) {
+    next.seriesStatus = body.seriesStatus;
+  }
+  if (body.fsk !== undefined) {
+    next.fsk = normalizeFskLimit(body.fsk as number, current.fsk ?? 0);
+  }
+  if (
+    typeof body.totalDurationMinutes === 'number' &&
+    Number.isFinite(body.totalDurationMinutes) &&
+    body.totalDurationMinutes > 0 &&
+    body.totalDurationMinutes <= 1440
+  ) {
+    next.totalDurationMinutes = Math.round(body.totalDurationMinutes);
+  }
+  if (typeof body.tmdbId === 'number' && Number.isFinite(body.tmdbId) && body.tmdbId > 0) {
+    next.tmdbId = Math.round(body.tmdbId);
+  }
+
+  const safeCoverUrl = sanitizeSafeCoverUrl(body.coverUrl);
+  if (safeCoverUrl) {
+    next.coverUrl = safeCoverUrl;
+  }
+  const safeCustomCoverUrl = sanitizeSafeCoverUrl(body.customCoverUrl);
+  if (safeCustomCoverUrl) {
+    next.customCoverUrl = safeCustomCoverUrl;
+  }
+  if (Array.isArray(body.coverCandidates)) {
+    next.coverCandidates = Array.from(
+      new Set(
+        body.coverCandidates
+          .map((u) => sanitizeSafeCoverUrl(u))
+          .filter((u): u is string => Boolean(u))
+      )
+    ).slice(0, 24);
+  }
+
+  catalog[idx] = next;
+  writeJsonAtomic('catalog.json', catalog);
+  appendWal('NAS_METADATA_UPDATED', adminUser.username, {
+    id: targetId,
+    title: next.title,
+    tmdbId: next.tmdbId,
+  });
+
+  res.json({
+    item: buildLibraryClientPayload(next),
+  });
+});
+
 // Admin / NAS Write-Access: Send one grouped notification for a batch of newly uploaded items
 app.post('/api/nas/library/notify-batch', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const adminUser = requireNasWriteAccess(req, res);
@@ -7212,7 +7356,9 @@ app.post('/api/nas/calendar/release-now', requireNasAuth, (req: AuthedRequest, r
 
 interface SeriesLookupCandidateRecord {
   id: string;
+  tmdbId?: number;
   title: string;
+  originalTitle?: string;
   year?: number;
   season: number;
   episode: number;
@@ -7228,6 +7374,710 @@ interface SeriesLookupCandidateRecord {
   fsk?: FskLevel;
   sourceLabel: string;
 }
+
+interface MetadataOnlineCandidateRecord {
+  id: string;
+  tmdbId?: number;
+  title: string;
+  originalTitle?: string;
+  kind: 'movie' | 'series';
+  year?: number;
+  releaseDate?: string;
+  genre: string;
+  synopsis: string;
+  coverUrl?: string;
+  coverCandidates: string[];
+  director?: string;
+  studio?: string;
+  cast?: string[];
+  durationMinutes?: number;
+  seriesStatus?: SeriesProductionStatus;
+  fsk?: FskLevel;
+  sourceLabel: string;
+}
+
+function getTmdbAuthConfig(): { apiKey?: string; readToken?: string } {
+  const rawToken = (process.env.TMDB_READ_TOKEN ?? '').trim();
+  const rawKey = (process.env.TMDB_API_KEY ?? '').trim();
+  if (rawToken) {
+    return { readToken: rawToken, apiKey: rawKey || undefined };
+  }
+  // Falls Nutzer das v4 Bearer-JWT versehentlich in TMDB_API_KEY eingetragen hat
+  if (rawKey.startsWith('eyJ') && rawKey.length > 40) {
+    return { readToken: rawKey };
+  }
+  return { apiKey: rawKey || undefined };
+}
+
+function isTmdbConfigured(): boolean {
+  const cfg = getTmdbAuthConfig();
+  return Boolean(cfg.apiKey || cfg.readToken);
+}
+
+async function fetchTmdbJson<T>(
+  endpointPath: string,
+  params: Record<string, string> = {},
+  timeoutMs = 6000
+): Promise<T | null> {
+  const { apiKey, readToken } = getTmdbAuthConfig();
+  if (!apiKey && !readToken) return null;
+
+  const url = new URL(`https://api.themoviedb.org/3${endpointPath}`);
+  if (!params.language) {
+    url.searchParams.set('language', 'de-DE');
+  }
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '') {
+      url.searchParams.set(k, v);
+    }
+  }
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Accept-Language': 'de-DE,de;q=0.9',
+  };
+  if (readToken) {
+    headers.Authorization = `Bearer ${readToken}`;
+  } else if (apiKey) {
+    url.searchParams.set('api_key', apiKey);
+  }
+
+  try {
+    const resp = await fetch(url.toString(), {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+function buildTmdbImageUrl(filePath?: string | null, size: 'w780' | 'original' = 'w780'): string | undefined {
+  if (!filePath || typeof filePath !== 'string') return undefined;
+  const clean = filePath.trim();
+  if (!clean) return undefined;
+  return `https://image.tmdb.org/t/p/${size}${clean.startsWith('/') ? clean : `/${clean}`}`;
+}
+
+function mapTmdbCertificationToFsk(cert?: string | null): FskLevel | undefined {
+  if (!cert) return undefined;
+  const digits = cert.replace(/\D/g, '');
+  if (!digits) return undefined;
+  const num = Number(digits);
+  if (num === 0 || num === 6 || num === 12 || num === 16 || num === 18) {
+    return num as FskLevel;
+  }
+  return undefined;
+}
+
+function pickSortedTmdbPosters(
+  posters?: Array<{ file_path?: string; iso_639_1?: string | null; vote_average?: number; vote_count?: number }>,
+  primaryPoster?: string | null,
+  backdropPath?: string | null,
+  limit = 16
+): string[] {
+  const ranked = [...(posters ?? [])].sort((a, b) => {
+    const langScore = (iso?: string | null) =>
+      iso === 'de' ? 4 : iso === null || iso === undefined ? 3 : iso === 'en' ? 2 : 1;
+    const diff = langScore(b.iso_639_1) - langScore(a.iso_639_1);
+    if (diff !== 0) return diff;
+    return (b.vote_average ?? 0) * (1 + (b.vote_count ?? 0) * 0.1) - (a.vote_average ?? 0) * (1 + (a.vote_count ?? 0) * 0.1);
+  });
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addUrl = (u?: string) => {
+    if (!u || seen.has(u) || out.length >= limit) return;
+    seen.add(u);
+    out.push(u);
+  };
+
+  // Deutsche Poster zuerst priorisieren, dann TMDB Hauptposter
+  for (const p of ranked) {
+    if (p.iso_639_1 === 'de') addUrl(buildTmdbImageUrl(p.file_path, 'w780'));
+  }
+  addUrl(buildTmdbImageUrl(primaryPoster, 'w780'));
+  for (const p of ranked) {
+    addUrl(buildTmdbImageUrl(p.file_path, 'w780'));
+  }
+  addUrl(buildTmdbImageUrl(backdropPath, 'w780'));
+  return out;
+}
+
+async function fetchWikipediaSummaryDEServer(
+  rawQuery: string,
+  kind: 'movie' | 'series'
+): Promise<{ title?: string; extract?: string; coverUrl?: string } | null> {
+  const clean = rawQuery.trim();
+  if (clean.length < 2) return null;
+  try {
+    const searchUrl = `https://de.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+      clean
+    )}&srlimit=6&format=json&origin=*`;
+    const searchResp = await fetch(searchUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'EntenCenter/1.0' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!searchResp.ok) return null;
+    const searchData = (await searchResp.json()) as {
+      query?: { search?: Array<{ title?: string; snippet?: string }> };
+    };
+    const hits = (searchData.query?.search ?? []).filter((h) => {
+      const t = h.title ?? '';
+      return (
+        Boolean(t) &&
+        !/\/(Episodenliste|Figuren|Staffel)/i.test(t) &&
+        !/^Liste\s+der/i.test(t)
+      );
+    });
+    const kindRe =
+      kind === 'series'
+        ? /fernsehserie|miniserie|serie|zeichentrickserie|animeserie|sitcom|staffel/i
+        : /spielfilm|kinofilm|film|animationsfilm|dokumentarfilm|komödie|thriller|actionfilm|drama/i;
+    const prioritized = [
+      ...hits.filter((h) => kindRe.test(`${h.title ?? ''} ${stripHtmlTags(h.snippet ?? '')}`)),
+      ...hits.filter((h) => !kindRe.test(`${h.title ?? ''} ${stripHtmlTags(h.snippet ?? '')}`)),
+    ].slice(0, 3);
+
+    for (const candidate of prioritized) {
+      if (!candidate.title) continue;
+      const sumResp = await fetch(
+        `https://de.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(candidate.title)}`,
+        {
+          headers: { Accept: 'application/json', 'User-Agent': 'EntenCenter/1.0' },
+          signal: AbortSignal.timeout(4500),
+        }
+      );
+      if (!sumResp.ok) continue;
+      const summary = (await sumResp.json()) as {
+        title?: string;
+        type?: string;
+        description?: string;
+        extract?: string;
+        originalimage?: { source?: string };
+        thumbnail?: { source?: string };
+      };
+      if (summary.type === 'disambiguation' || !summary.extract?.trim()) continue;
+      const textToCheck = `${summary.description ?? ''} ${summary.extract}`;
+      if (!kindRe.test(textToCheck) && prioritized.length > 1) continue;
+      const cleanTitle = (summary.title || candidate.title)
+        .replace(/\s*\((?:Film|Spielfilm|Fernsehserie|Miniserie|Serie|Anime|US-amerikanische Fernsehserie|Deutsche Fernsehserie)[^)]*\)\s*$/i, '')
+        .trim();
+      return {
+        title: cleanTitle,
+        extract: summary.extract.trim(),
+        coverUrl: summary.originalimage?.source || summary.thumbnail?.source,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+interface TmdbMovieSearchResp {
+  results?: Array<{
+    id: number;
+    title?: string;
+    original_title?: string;
+    overview?: string;
+    release_date?: string;
+    poster_path?: string | null;
+    backdrop_path?: string | null;
+  }>;
+}
+
+interface TmdbMovieDetailResp {
+  id: number;
+  title?: string;
+  original_title?: string;
+  overview?: string;
+  release_date?: string;
+  runtime?: number | null;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  genres?: Array<{ id: number; name: string }>;
+  production_companies?: Array<{ name?: string }>;
+  credits?: {
+    cast?: Array<{ name?: string }>;
+    crew?: Array<{ name?: string; job?: string }>;
+  };
+  images?: {
+    posters?: Array<{ file_path?: string; iso_639_1?: string | null; vote_average?: number; vote_count?: number }>;
+  };
+  translations?: {
+    translations?: Array<{
+      iso_639_1?: string;
+      iso_3166_1?: string;
+      data?: { title?: string; overview?: string };
+    }>;
+  };
+  release_dates?: {
+    results?: Array<{
+      iso_3166_1?: string;
+      release_dates?: Array<{ certification?: string; release_date?: string }>;
+    }>;
+  };
+}
+
+interface TmdbTvSearchResp {
+  results?: Array<{
+    id: number;
+    name?: string;
+    original_name?: string;
+    overview?: string;
+    first_air_date?: string;
+    poster_path?: string | null;
+    backdrop_path?: string | null;
+  }>;
+}
+
+interface TmdbTvDetailResp {
+  id: number;
+  name?: string;
+  original_name?: string;
+  overview?: string;
+  first_air_date?: string;
+  last_air_date?: string;
+  status?: string;
+  number_of_seasons?: number;
+  number_of_episodes?: number;
+  episode_run_time?: number[];
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  genres?: Array<{ id: number; name: string }>;
+  networks?: Array<{ name?: string }>;
+  next_episode_to_air?: {
+    season_number?: number;
+    episode_number?: number;
+    name?: string;
+    air_date?: string;
+  } | null;
+  last_episode_to_air?: {
+    season_number?: number;
+    episode_number?: number;
+    name?: string;
+    air_date?: string;
+  } | null;
+  credits?: {
+    cast?: Array<{ name?: string }>;
+  };
+  images?: {
+    posters?: Array<{ file_path?: string; iso_639_1?: string | null; vote_average?: number; vote_count?: number }>;
+  };
+  translations?: {
+    translations?: Array<{
+      iso_639_1?: string;
+      iso_3166_1?: string;
+      data?: { name?: string; overview?: string };
+    }>;
+  };
+  content_ratings?: {
+    results?: Array<{ iso_3166_1?: string; rating?: string }>;
+  };
+  'watch/providers'?: {
+    results?: {
+      DE?: {
+        flatrate?: Array<{ provider_name?: string }>;
+      };
+    };
+  };
+}
+
+function pickGermanTranslation<T extends { iso_639_1?: string; iso_3166_1?: string }>(
+  list?: T[]
+): T | undefined {
+  if (!Array.isArray(list)) return undefined;
+  return (
+    list.find((t) => t.iso_639_1 === 'de' && t.iso_3166_1 === 'DE') ??
+    list.find((t) => t.iso_639_1 === 'de')
+  );
+}
+
+async function searchTmdbMetadata(
+  query: string,
+  kind: 'movie' | 'series',
+  yearHint?: number
+): Promise<MetadataOnlineCandidateRecord[]> {
+  if (!isTmdbConfigured()) return [];
+  const clean = query.trim();
+  if (clean.length < 2) return [];
+
+  if (kind === 'movie') {
+    let search = await fetchTmdbJson<TmdbMovieSearchResp>('/search/movie', {
+      query: clean,
+      language: 'de-DE',
+      region: 'DE',
+      include_adult: 'false',
+      ...(yearHint ? { year: String(yearHint) } : {}),
+    });
+    if ((!search?.results || search.results.length === 0) && yearHint) {
+      search = await fetchTmdbJson<TmdbMovieSearchResp>('/search/movie', {
+        query: clean,
+        language: 'de-DE',
+        region: 'DE',
+        include_adult: 'false',
+      });
+    }
+    const topHits = (search?.results ?? []).slice(0, 5);
+    const details = await Promise.all(
+      topHits.map((hit) =>
+        fetchTmdbJson<TmdbMovieDetailResp>(`/movie/${hit.id}`, {
+          language: 'de-DE',
+          append_to_response: 'credits,images,translations,release_dates',
+          include_image_language: 'de,en,null',
+        })
+      )
+    );
+
+    const out: MetadataOnlineCandidateRecord[] = [];
+    for (let i = 0; i < topHits.length; i += 1) {
+      const hit = topHits[i];
+      const detail = details[i];
+      const deTrans = pickGermanTranslation(detail?.translations?.translations);
+      const germanTitle =
+        deTrans?.data?.title?.trim() ||
+        detail?.title?.trim() ||
+        hit.title?.trim() ||
+        hit.original_title?.trim() ||
+        '';
+      if (!germanTitle) continue;
+      const originalTitle = (detail?.original_title || hit.original_title || '').trim() || undefined;
+      let germanSynopsis =
+        deTrans?.data?.overview?.trim() || detail?.overview?.trim() || hit.overview?.trim() || '';
+      if (!germanSynopsis && i === 0) {
+        const wikiDe = await fetchWikipediaSummaryDEServer(germanTitle, 'movie');
+        if (wikiDe?.extract) germanSynopsis = wikiDe.extract;
+      }
+
+      const deReleaseEntry = detail?.release_dates?.results?.find((r) => r.iso_3166_1 === 'DE');
+      const deCert = deReleaseEntry?.release_dates?.find((d) => d.certification?.trim())?.certification;
+      const deReleaseDate =
+        deReleaseEntry?.release_dates?.find((d) => d.release_date)?.release_date?.slice(0, 10) ||
+        detail?.release_date ||
+        hit.release_date ||
+        undefined;
+      const yearNum = deReleaseDate ? Number(deReleaseDate.slice(0, 4)) : undefined;
+      const covers = pickSortedTmdbPosters(
+        detail?.images?.posters,
+        detail?.poster_path ?? hit.poster_path,
+        detail?.backdrop_path ?? hit.backdrop_path
+      );
+      const director = detail?.credits?.crew?.find((c) => c.job === 'Director')?.name?.trim();
+      const cast = (detail?.credits?.cast ?? [])
+        .map((c) => c.name?.trim())
+        .filter((n): n is string => Boolean(n))
+        .slice(0, 6);
+      const genresDe = (detail?.genres ?? [])
+        .map((g) => g.name?.trim())
+        .filter(Boolean)
+        .slice(0, 2)
+        .join(', ');
+
+      out.push({
+        id: `tmdb-movie-${hit.id}`,
+        tmdbId: hit.id,
+        title: germanTitle,
+        originalTitle: originalTitle && originalTitle !== germanTitle ? originalTitle : undefined,
+        kind: 'movie',
+        year: Number.isFinite(yearNum) ? yearNum : undefined,
+        releaseDate: deReleaseDate,
+        genre: genresDe || 'Film',
+        synopsis:
+          germanSynopsis ||
+          `${germanTitle}${director ? ` (Regie: ${director})` : ''} auf TMDB.`,
+        coverUrl: covers[0],
+        coverCandidates: covers,
+        director,
+        studio: detail?.production_companies?.[0]?.name?.trim() || undefined,
+        cast: cast.length > 0 ? cast : undefined,
+        durationMinutes:
+          typeof detail?.runtime === 'number' && detail.runtime > 0 ? detail.runtime : undefined,
+        fsk: mapTmdbCertificationToFsk(deCert),
+        sourceLabel: 'TMDB (DE)',
+      });
+    }
+    return out;
+  }
+
+  // Serien (TMDB TV)
+  const search = await fetchTmdbJson<TmdbTvSearchResp>('/search/tv', {
+    query: clean,
+    language: 'de-DE',
+    include_adult: 'false',
+  });
+  const topHits = (search?.results ?? []).slice(0, 5);
+  const details = await Promise.all(
+    topHits.map((hit) =>
+      fetchTmdbJson<TmdbTvDetailResp>(`/tv/${hit.id}`, {
+        language: 'de-DE',
+        append_to_response: 'credits,images,translations,content_ratings,watch/providers',
+        include_image_language: 'de,en,null',
+      })
+    )
+  );
+
+  const out: MetadataOnlineCandidateRecord[] = [];
+  for (let i = 0; i < topHits.length; i += 1) {
+    const hit = topHits[i];
+    const detail = details[i];
+    const deTrans = pickGermanTranslation(detail?.translations?.translations);
+    const germanTitle =
+      deTrans?.data?.name?.trim() ||
+      detail?.name?.trim() ||
+      hit.name?.trim() ||
+      hit.original_name?.trim() ||
+      '';
+    if (!germanTitle) continue;
+    const originalTitle = (detail?.original_name || hit.original_name || '').trim() || undefined;
+    let germanSynopsis =
+      deTrans?.data?.overview?.trim() || detail?.overview?.trim() || hit.overview?.trim() || '';
+    if (!germanSynopsis && i === 0) {
+      const wikiDe = await fetchWikipediaSummaryDEServer(germanTitle, 'series');
+      if (wikiDe?.extract) germanSynopsis = wikiDe.extract;
+    }
+
+    const deRating = detail?.content_ratings?.results?.find((r) => r.iso_3166_1 === 'DE')?.rating;
+    const firstAir = detail?.first_air_date || hit.first_air_date || undefined;
+    const yearNum = firstAir ? Number(firstAir.slice(0, 4)) : undefined;
+    const covers = pickSortedTmdbPosters(
+      detail?.images?.posters,
+      detail?.poster_path ?? hit.poster_path,
+      detail?.backdrop_path ?? hit.backdrop_path
+    );
+    const cast = (detail?.credits?.cast ?? [])
+      .map((c) => c.name?.trim())
+      .filter((n): n is string => Boolean(n))
+      .slice(0, 6);
+    const genresDe = (detail?.genres ?? [])
+      .map((g) => g.name?.trim())
+      .filter(Boolean)
+      .slice(0, 2)
+      .join(', ');
+    const deProvider =
+      detail?.['watch/providers']?.results?.DE?.flatrate?.[0]?.provider_name?.trim() ||
+      detail?.networks?.[0]?.name?.trim() ||
+      undefined;
+    const statusLower = (detail?.status ?? '').toLowerCase();
+    const seriesStatus: SeriesProductionStatus =
+      statusLower.includes('cancel')
+        ? 'canceled'
+        : statusLower.includes('end')
+          ? 'ended'
+          : 'returning';
+
+    out.push({
+      id: `tmdb-tv-${hit.id}`,
+      tmdbId: hit.id,
+      title: germanTitle,
+      originalTitle: originalTitle && originalTitle !== germanTitle ? originalTitle : undefined,
+      kind: 'series',
+      year: Number.isFinite(yearNum) ? yearNum : undefined,
+      releaseDate: firstAir,
+      genre: genresDe || 'Serie',
+      synopsis:
+        germanSynopsis || `${germanTitle}${deProvider ? ` (${deProvider})` : ''} auf TMDB.`,
+      coverUrl: covers[0],
+      coverCandidates: covers,
+      studio: deProvider,
+      cast: cast.length > 0 ? cast : undefined,
+      durationMinutes: detail?.episode_run_time?.[0],
+      seriesStatus,
+      fsk: mapTmdbCertificationToFsk(deRating) ?? 12,
+      sourceLabel: 'TMDB (DE)',
+    });
+  }
+  return out;
+}
+
+async function fetchTmdbExtraCovers(
+  query: string,
+  kind: 'movie' | 'series'
+): Promise<string[]> {
+  if (!isTmdbConfigured()) return [];
+  const clean = query.trim();
+  if (clean.length < 2) return [];
+  if (kind === 'series') {
+    const search = await fetchTmdbJson<TmdbTvSearchResp>('/search/tv', {
+      query: clean,
+      language: 'de-DE',
+      include_adult: 'false',
+    });
+    const top = search?.results?.[0];
+    if (!top) return [];
+    const imgs = await fetchTmdbJson<{
+      posters?: Array<{ file_path?: string; iso_639_1?: string | null; vote_average?: number; vote_count?: number }>;
+    }>(`/tv/${top.id}/images`, { include_image_language: 'de,en,null' });
+    return pickSortedTmdbPosters(imgs?.posters, top.poster_path, top.backdrop_path, 16);
+  }
+  const search = await fetchTmdbJson<TmdbMovieSearchResp>('/search/movie', {
+    query: clean,
+    language: 'de-DE',
+    region: 'DE',
+    include_adult: 'false',
+  });
+  const top = search?.results?.[0];
+  if (!top) return [];
+  const imgs = await fetchTmdbJson<{
+    posters?: Array<{ file_path?: string; iso_639_1?: string | null; vote_average?: number; vote_count?: number }>;
+  }>(`/movie/${top.id}/images`, { include_image_language: 'de,en,null' });
+  return pickSortedTmdbPosters(imgs?.posters, top.poster_path, top.backdrop_path, 16);
+}
+
+async function searchSeriesTmdb(query: string): Promise<SeriesLookupCandidateRecord[]> {
+  if (!isTmdbConfigured()) return [];
+  const search = await fetchTmdbJson<TmdbTvSearchResp>('/search/tv', {
+    query: query.trim(),
+    language: 'de-DE',
+    include_adult: 'false',
+  });
+  const topHits = (search?.results ?? []).slice(0, 5);
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  const details = await Promise.all(
+    topHits.map((hit) =>
+      fetchTmdbJson<TmdbTvDetailResp>(`/tv/${hit.id}`, {
+        language: 'de-DE',
+        append_to_response: 'credits,images,translations,content_ratings,watch/providers',
+        include_image_language: 'de,en,null',
+      })
+    )
+  );
+
+  const out: SeriesLookupCandidateRecord[] = [];
+  for (let i = 0; i < topHits.length; i += 1) {
+    const hit = topHits[i];
+    const detail = details[i];
+    const deTrans = pickGermanTranslation(detail?.translations?.translations);
+    const germanTitle =
+      deTrans?.data?.name?.trim() ||
+      detail?.name?.trim() ||
+      hit.name?.trim() ||
+      hit.original_name?.trim() ||
+      '';
+    if (!germanTitle) continue;
+    const originalTitle = (detail?.original_name || hit.original_name || '').trim() || undefined;
+    let germanSynopsis =
+      deTrans?.data?.overview?.trim() || detail?.overview?.trim() || hit.overview?.trim() || '';
+    if (!germanSynopsis && i === 0) {
+      const wikiDe = await fetchWikipediaSummaryDEServer(germanTitle, 'series');
+      if (wikiDe?.extract) germanSynopsis = wikiDe.extract;
+    }
+
+    const epRef = detail?.next_episode_to_air ?? detail?.last_episode_to_air;
+    const seasonNum = Math.max(1, epRef?.season_number ?? detail?.number_of_seasons ?? 1);
+    const episodeNum = Math.max(1, epRef?.episode_number ?? 1);
+    const episodeTitle = epRef?.name?.trim() || `Folge ${episodeNum}`;
+    const releaseDate =
+      (epRef?.air_date && /^\d{4}-\d{2}-\d{2}$/.test(epRef.air_date) ? epRef.air_date : null) ??
+      (detail?.first_air_date && /^\d{4}-\d{2}-\d{2}$/.test(detail.first_air_date)
+        ? detail.first_air_date
+        : null) ??
+      todayIso;
+    const yearMatch = (detail?.first_air_date || hit.first_air_date || '').match(/^(\d{4})/);
+    const rawNetwork =
+      detail?.['watch/providers']?.results?.DE?.flatrate?.[0]?.provider_name?.trim() ||
+      detail?.networks?.[0]?.name?.trim() ||
+      undefined;
+    const deRating = detail?.content_ratings?.results?.find((r) => r.iso_3166_1 === 'DE')?.rating;
+    const statusLower = (detail?.status ?? '').toLowerCase();
+    const seriesStatus: SeriesProductionStatus =
+      statusLower.includes('cancel')
+        ? 'canceled'
+        : statusLower.includes('end')
+          ? 'ended'
+          : 'returning';
+    const covers = pickSortedTmdbPosters(
+      detail?.images?.posters,
+      detail?.poster_path ?? hit.poster_path,
+      detail?.backdrop_path ?? hit.backdrop_path,
+      4
+    );
+    const genresDe = (detail?.genres ?? [])
+      .map((g) => g.name?.trim())
+      .filter(Boolean)
+      .slice(0, 2)
+      .join(' & ');
+
+    out.push({
+      id: `tmdb-${hit.id}`,
+      tmdbId: hit.id,
+      title: germanTitle,
+      originalTitle: originalTitle && originalTitle !== germanTitle ? originalTitle : undefined,
+      year: yearMatch ? Number(yearMatch[1]) : undefined,
+      season: seasonNum,
+      episode: episodeNum,
+      episodeTitle,
+      releaseDate,
+      provider: mapNetworkToDeProvider(rawNetwork, Boolean(detail?.['watch/providers']?.results?.DE?.flatrate?.length)),
+      networkLabel: rawNetwork,
+      genre: genresDe || 'Drama & Serie',
+      synopsis:
+        germanSynopsis || `Serie „${germanTitle}“${rawNetwork ? ` (${rawNetwork})` : ''}.`,
+      cast: (detail?.credits?.cast ?? [])
+        .map((c) => c.name?.trim())
+        .filter((n): n is string => Boolean(n))
+        .slice(0, 4),
+      coverUrl: covers[0],
+      seriesStatus,
+      fsk: mapTmdbCertificationToFsk(deRating) ?? 12,
+      sourceLabel: 'TMDB (DE)',
+    });
+  }
+  return out;
+}
+
+app.get('/api/nas/metadata/search', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const kind = req.query.kind === 'series' ? 'series' : 'movie';
+  const yearRaw = Number(req.query.year);
+  const yearHint = Number.isFinite(yearRaw) && yearRaw >= 1900 && yearRaw <= 2040 ? yearRaw : undefined;
+
+  if (q.length < 2) {
+    res.status(400).json({ error: 'Bitte mindestens 2 Zeichen als Suchbegriff angeben.' });
+    return;
+  }
+
+  const [tmdbCandidates, wikiDe] = await Promise.all([
+    searchTmdbMetadata(q, kind, yearHint),
+    fetchWikipediaSummaryDEServer(q, kind),
+  ]);
+
+  const candidates = [...tmdbCandidates];
+  if (wikiDe?.extract && (candidates.length === 0 || !candidates[0]?.synopsis)) {
+    candidates.push({
+      id: `wiki-de-${makeFilmSlug(wikiDe.title || q)}`,
+      title: wikiDe.title || q,
+      kind,
+      genre: kind === 'series' ? 'Serie' : 'Film',
+      synopsis: wikiDe.extract,
+      coverUrl: wikiDe.coverUrl,
+      coverCandidates: wikiDe.coverUrl ? [wikiDe.coverUrl] : [],
+      sourceLabel: 'Wikipedia DE',
+    });
+  }
+
+  res.json({
+    tmdbConfigured: isTmdbConfigured(),
+    candidates,
+  });
+});
+
+app.get('/api/nas/metadata/covers', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const kind = req.query.kind === 'series' ? 'series' : 'movie';
+  if (q.length < 2) {
+    res.json({ tmdbConfigured: isTmdbConfigured(), covers: [] });
+    return;
+  }
+  const covers = await fetchTmdbExtraCovers(q, kind);
+  res.json({
+    tmdbConfigured: isTmdbConfigured(),
+    covers,
+  });
+});
 
 function mapNetworkToDeProvider(
   networkName?: string | null,
@@ -7559,22 +8409,25 @@ Gib ausschließlich ein valides JSON-Array (max. 5 passende Serien, falls der Ti
 }
 
 async function searchSeriesOnline(query: string): Promise<SeriesLookupCandidateRecord[]> {
-  const [geminiResults, tvMazeResults, itunesResults] = await Promise.all([
+  const [tmdbResults, geminiResults, tvMazeResults, itunesResults] = await Promise.all([
+    searchSeriesTmdb(query),
     searchSeriesGemini(query),
     searchSeriesTvMaze(query),
     searchSeriesItunesDe(query),
   ]);
 
   const merged = new Map<string, SeriesLookupCandidateRecord>();
-  const all = [...geminiResults, ...tvMazeResults, ...itunesResults];
+  const all = [...tmdbResults, ...geminiResults, ...tvMazeResults, ...itunesResults];
 
   for (const item of all) {
     const key = `${normalizeFilmTitle(item.title)}:${item.year ?? 'any'}`;
     const normOnly = normalizeFilmTitle(item.title);
-    // Falls bereits ohne Jahr oder mit gleichem Titel vorhanden, zusammenführen
+    const normOrig = item.originalTitle ? normalizeFilmTitle(item.originalTitle) : '';
     const existingKey = merged.has(key)
       ? key
-      : Array.from(merged.keys()).find((k) => k.startsWith(`${normOnly}:`));
+      : Array.from(merged.keys()).find(
+          (k) => k.startsWith(`${normOnly}:`) || (normOrig && k.startsWith(`${normOrig}:`))
+        );
 
     if (!existingKey) {
       merged.set(key, item);
@@ -7582,26 +8435,35 @@ async function searchSeriesOnline(query: string): Promise<SeriesLookupCandidateR
     }
 
     const existing = merged.get(existingKey)!;
+    const preferGermanItemTitle =
+      (item.sourceLabel.includes('TMDB') || item.sourceLabel.includes('Apple TV DE')) &&
+      !existing.sourceLabel.includes('TMDB');
     merged.set(existingKey, {
       ...existing,
+      tmdbId: existing.tmdbId ?? item.tmdbId,
+      title: preferGermanItemTitle ? item.title : existing.title,
+      originalTitle: existing.originalTitle ?? item.originalTitle,
       year: existing.year ?? item.year,
       coverUrl: existing.coverUrl ?? item.coverUrl,
       cast: existing.cast.length > 0 ? existing.cast : item.cast,
       seriesStatus: existing.seriesStatus ?? item.seriesStatus,
       networkLabel: existing.networkLabel ?? item.networkLabel,
       synopsis:
-        item.sourceLabel === 'Apple TV DE' && existing.sourceLabel === 'TVMaze'
-          ? item.synopsis
-          : existing.synopsis.length >= item.synopsis.length
-            ? existing.synopsis
-            : item.synopsis,
+        existing.sourceLabel.includes('TMDB') && existing.synopsis.length >= 25
+          ? existing.synopsis
+          : item.sourceLabel === 'TMDB (DE)' ||
+              (item.sourceLabel === 'Apple TV DE' && existing.sourceLabel === 'TVMaze')
+            ? item.synopsis
+            : existing.synopsis.length >= item.synopsis.length
+              ? existing.synopsis
+              : item.synopsis,
       sourceLabel: existing.sourceLabel.includes(item.sourceLabel)
         ? existing.sourceLabel
         : `${existing.sourceLabel} + ${item.sourceLabel}`,
     });
   }
 
-  return Array.from(merged.values()).slice(0, 8);
+  return Array.from(merged.values()).slice(0, 10);
 }
 
 // Live online search for series by title alone (returns matching candidates for selection modal)

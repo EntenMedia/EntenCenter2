@@ -17,8 +17,14 @@ import type {
 } from '../types/marcente';
 import { MARCENTE_ASSETS } from '../data/coverAssets';
 import { mapNetworkToGermanProvider } from '../data/germanProviders';
-import { nativeAndroidFetch, isNativeAndroidShell } from './nasClient';
+import { nativeAndroidFetch, isNativeAndroidShell, resolveNasUrl } from './nasClient';
 import { parseSeriesEpisodeInfo } from './mediaGrouping';
+
+let metadataSearchAuthToken: string | null = null;
+
+export function setMetadataSearchAuthToken(token?: string | null): void {
+  metadataSearchAuthToken = token && !token.startsWith('local-fallback-') ? token : null;
+}
 
 const BRIDGE_FILMSTARTS_CACHE_KEY = 'entencenter_bridge_filmstarts_v1';
 const BRIDGE_FILM_PREFS_KEY = 'entencenter_bridge_film_prefs_v1';
@@ -1271,7 +1277,8 @@ export async function searchSeriesOnlineBridge(query: string): Promise<SeriesLoo
     }>;
   }
 
-  const [tvmazeHits, itunesResp] = await Promise.all([
+  const [tmdbRes, tvmazeHits, itunesResp, wikiDe] = await Promise.all([
+    fetchBackendMetadataSearch(clean, 'series'),
     fetchExternalJson<TvMazeSearchHit[]>(
       `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(clean)}`,
       7000
@@ -1280,38 +1287,35 @@ export async function searchSeriesOnlineBridge(query: string): Promise<SeriesLoo
       `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&country=de&entity=tvSeason&limit=8`,
       7000
     ),
+    fetchWikipediaSummaryDE(clean, 'series'),
   ]);
 
   const candidates: SeriesLookupCandidate[] = [];
   const seen = new Set<string>();
   const todayIso = new Date().toISOString().slice(0, 10);
 
-  for (const hit of tvmazeHits ?? []) {
-    const show = hit.show;
-    if (!show?.name) continue;
-    const key = normalizeTitleKey(show.name);
-    if (seen.has(key)) continue;
+  for (const cand of tmdbRes.candidates) {
+    const key = normalizeTitleKey(cand.title);
+    if (!key || seen.has(key)) continue;
     seen.add(key);
-    const isWeb = Boolean(show.webChannel?.name);
-    const netName = show.webChannel?.name || show.network?.name || 'Streaming / TV';
-    const yearNum = show.premiered ? Number(show.premiered.slice(0, 4)) : undefined;
+    if (cand.originalTitle) seen.add(normalizeTitleKey(cand.originalTitle));
     candidates.push({
-      id: `tvmaze-${show.id}`,
-      title: show.name,
-      year: Number.isFinite(yearNum) ? yearNum : undefined,
+      id: cand.id,
+      title: cand.title,
+      year: cand.year,
       season: 1,
       episode: 1,
       episodeTitle: 'Neue Folge / Serienstart',
-      releaseDate: (show.premiered || todayIso).slice(0, 10),
-      provider: mapNetworkToProviderDE(netName, isWeb),
-      networkLabel: netName,
-      genre: show.genres?.slice(0, 2).join(', ') || 'Serie',
-      synopsis: stripHtmlTags(show.summary) || `${show.name} (${netName}).`,
-      cast: [],
-      coverUrl: upscaleArtworkUrl(show.image?.original || show.image?.medium),
-      seriesStatus: mapTvMazeStatus(show.status),
-      fsk: 12,
-      sourceLabel: 'TVMaze Live',
+      releaseDate: (cand.releaseDate || todayIso).slice(0, 10),
+      provider: mapNetworkToProviderDE(cand.studio, true),
+      networkLabel: cand.studio || 'TMDB (DE)',
+      genre: cand.genre || 'Serie',
+      synopsis: cand.synopsis,
+      cast: cand.cast ?? [],
+      coverUrl: cand.coverUrl,
+      seriesStatus: cand.seriesStatus ?? 'returning',
+      fsk: cand.fsk ?? 12,
+      sourceLabel: cand.sourceLabel,
     });
   }
 
@@ -1333,12 +1337,53 @@ export async function searchSeriesOnlineBridge(query: string): Promise<SeriesLoo
       provider: 'Apple TV+',
       networkLabel: 'iTunes DE',
       genre: item.primaryGenreName || 'Serie',
-      synopsis: stripHtmlTags(item.longDescription || item.shortDescription) || `${rawName} im Apple TV / iTunes Katalog.`,
+      synopsis:
+        stripHtmlTags(item.longDescription || item.shortDescription) ||
+        wikiDe?.extract ||
+        `${rawName} im Apple TV / iTunes Katalog.`,
       cast: [],
       coverUrl: upscaleArtworkUrl(item.artworkUrl100),
       seriesStatus: 'returning',
       fsk: 12,
       sourceLabel: 'Apple TV / iTunes DE',
+    });
+  }
+
+  for (const hit of tvmazeHits ?? []) {
+    const show = hit.show;
+    if (!show?.name) continue;
+    const key = normalizeTitleKey(show.name);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const isTopHit = hit === tvmazeHits?.[0];
+    const germanTitle =
+      isTopHit && wikiDe?.title && normalizeTitleKey(wikiDe.title).length >= 2
+        ? wikiDe.title
+        : show.name;
+    if (germanTitle !== show.name) seen.add(normalizeTitleKey(germanTitle));
+    const isWeb = Boolean(show.webChannel?.name);
+    const netName = show.webChannel?.name || show.network?.name || 'Streaming / TV';
+    const yearNum = show.premiered ? Number(show.premiered.slice(0, 4)) : undefined;
+    candidates.push({
+      id: `tvmaze-${show.id}`,
+      title: germanTitle,
+      year: Number.isFinite(yearNum) ? yearNum : undefined,
+      season: 1,
+      episode: 1,
+      episodeTitle: 'Neue Folge / Serienstart',
+      releaseDate: (show.premiered || todayIso).slice(0, 10),
+      provider: mapNetworkToProviderDE(netName, isWeb),
+      networkLabel: netName,
+      genre: show.genres?.slice(0, 2).join(', ') || 'Serie',
+      synopsis:
+        (isTopHit && wikiDe?.extract) ||
+        stripHtmlTags(show.summary) ||
+        `${germanTitle} (${netName}).`,
+      cast: [],
+      coverUrl: upscaleArtworkUrl(show.image?.original || show.image?.medium),
+      seriesStatus: mapTvMazeStatus(show.status),
+      fsk: 12,
+      sourceLabel: isTopHit && wikiDe?.extract ? 'TVMaze + Wikipedia DE' : 'TVMaze Live',
     });
   }
 
@@ -1551,15 +1596,153 @@ async function fetchTvMazeShowCovers(showId: number): Promise<string[]> {
   );
 }
 
-async function fetchWikipediaSummaryDE(query: string): Promise<WikipediaSummaryResp | null> {
-  const searchUrl = `https://de.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(
-    query
+async function fetchBackendMetadataSearch(
+  query: string,
+  kind: 'movie' | 'series',
+  yearHint?: number
+): Promise<{ tmdbConfigured: boolean; candidates: MediaOnlineSearchCandidate[] }> {
+  if (!metadataSearchAuthToken || query.trim().length < 2) {
+    return { tmdbConfigured: false, candidates: [] };
+  }
+  try {
+    const params = new URLSearchParams({
+      q: query.trim(),
+      kind,
+    });
+    if (yearHint) params.set('year', String(yearHint));
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 7500) : null;
+    try {
+      const resp = await fetch(resolveNasUrl(`/api/nas/metadata/search?${params.toString()}`), {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${metadataSearchAuthToken}`,
+        },
+        signal: controller?.signal,
+      });
+      if (!resp.ok) return { tmdbConfigured: false, candidates: [] };
+      const data = (await resp.json()) as {
+        tmdbConfigured?: boolean;
+        candidates?: MediaOnlineSearchCandidate[];
+      };
+      return {
+        tmdbConfigured: Boolean(data.tmdbConfigured),
+        candidates: Array.isArray(data.candidates) ? data.candidates : [],
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  } catch {
+    return { tmdbConfigured: false, candidates: [] };
+  }
+}
+
+async function fetchBackendMetadataCovers(
+  query: string,
+  kind: 'movie' | 'series'
+): Promise<string[]> {
+  if (!metadataSearchAuthToken || query.trim().length < 2) return [];
+  try {
+    const params = new URLSearchParams({ q: query.trim(), kind });
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 6500) : null;
+    try {
+      const resp = await fetch(resolveNasUrl(`/api/nas/metadata/covers?${params.toString()}`), {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${metadataSearchAuthToken}`,
+        },
+        signal: controller?.signal,
+      });
+      if (!resp.ok) return [];
+      const data = (await resp.json()) as { covers?: string[] };
+      return Array.isArray(data.covers) ? data.covers : [];
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  } catch {
+    return [];
+  }
+}
+
+function cleanWikipediaDeTitle(rawTitle?: string): string {
+  return (rawTitle || '')
+    .replace(
+      /\s*\((?:Film|Spielfilm|Kinofilm|Fernsehfilm|Fernsehserie|Miniserie|Serie|Anime|US-amerikanische Fernsehserie|Deutsche Fernsehserie)[^)]*\)\s*$/i,
+      ''
+    )
+    .trim();
+}
+
+function isLikelyEnglishText(text?: string | null): boolean {
+  if (!text || text.trim().length < 30) return false;
+  const enWords = (text.match(/\b(the|and|with|his|her|their|when|after|into|from|who|that|which|where|series|follows|story)\b/gi) ?? []).length;
+  const deWords = (text.match(/\b(der|die|das|und|mit|ein|eine|einer|einem|einen|von|auf|für|über|nach|als|wird|sind|sich|durch|aus)\b/gi) ?? []).length;
+  return enWords >= 3 && enWords > deWords * 1.5;
+}
+
+async function fetchWikipediaSummaryDE(
+  query: string,
+  kindHint?: 'movie' | 'series'
+): Promise<WikipediaSummaryResp | null> {
+  const clean = query.trim();
+  if (clean.length < 2) return null;
+
+  interface WikiQuerySearchResp {
+    query?: { search?: Array<{ title?: string; snippet?: string }> };
+  }
+  const searchUrl = `https://de.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+    clean
+  )}&srlimit=6&format=json&origin=*`;
+  const searchData = await fetchExternalJson<WikiQuerySearchResp>(searchUrl, 5000);
+  const hits = (searchData?.query?.search ?? []).filter((h) => {
+    const t = h.title ?? '';
+    return Boolean(t) && !/\/(Episodenliste|Figuren|Staffel)/i.test(t) && !/^Liste\s+der/i.test(t);
+  });
+
+  const kindRe =
+    kindHint === 'series'
+      ? /fernsehserie|miniserie|serie|zeichentrickserie|animeserie|sitcom|staffel/i
+      : /spielfilm|kinofilm|fernsehfilm|film|animationsfilm|dokumentarfilm|komödie|thriller|actionfilm|drama/i;
+  const prioritized = [
+    ...hits.filter((h) => kindRe.test(`${h.title ?? ''} ${stripHtmlTags(h.snippet)}`)),
+    ...hits.filter((h) => !kindRe.test(`${h.title ?? ''} ${stripHtmlTags(h.snippet)}`)),
+  ].slice(0, 3);
+
+  for (const candidate of prioritized) {
+    if (!candidate.title) continue;
+    const summaryUrl = `https://de.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(candidate.title)}`;
+    const sum = await fetchExternalJson<WikipediaSummaryResp & { type?: string; description?: string }>(
+      summaryUrl,
+      5000
+    );
+    if (!sum || sum.type === 'disambiguation' || !sum.extract?.trim()) continue;
+    const checkText = `${sum.description ?? ''} ${sum.extract}`;
+    if (kindHint && !kindRe.test(checkText) && prioritized.length > 1) continue;
+    return {
+      ...sum,
+      title: cleanWikipediaDeTitle(sum.title || candidate.title),
+    };
+  }
+
+  // Fallback auf opensearch falls query/list=search leer war
+  const openUrl = `https://de.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(
+    clean
   )}&limit=1&namespace=0&format=json&origin=*`;
-  const searchRes = await fetchExternalJson<[string, string[]]>(searchUrl, 5000);
-  const pageTitle = searchRes?.[1]?.[0];
+  const openRes = await fetchExternalJson<[string, string[]]>(openUrl, 4500);
+  const pageTitle = openRes?.[1]?.[0];
   if (!pageTitle) return null;
-  const summaryUrl = `https://de.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(pageTitle)}`;
-  return fetchExternalJson<WikipediaSummaryResp>(summaryUrl, 5000);
+  const sum = await fetchExternalJson<WikipediaSummaryResp>(
+    `https://de.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(pageTitle)}`,
+    4500
+  );
+  if (!sum?.extract?.trim()) return null;
+  return {
+    ...sum,
+    title: cleanWikipediaDeTitle(sum.title || pageTitle),
+  };
 }
 
 export async function fetchExtraCoverCandidatesForMedia(
@@ -1576,7 +1759,8 @@ export async function fetchExtraCoverCandidatesForMedia(
     interface TvMazeSearchHit {
       show?: TvMazeShow;
     }
-    const [tvHits, itunesTv, wiki] = await Promise.all([
+    const [tmdbCovers, tvHits, itunesTv, wiki] = await Promise.all([
+      fetchBackendMetadataCovers(cleanTitle, 'series'),
       fetchExternalJson<TvMazeSearchHit[]>(
         `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(cleanTitle)}`,
         6000
@@ -1585,19 +1769,20 @@ export async function fetchExtraCoverCandidatesForMedia(
         `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTitle)}&country=de&entity=tvSeason&limit=8`,
         6000
       ),
-      fetchWikipediaSummaryDE(`${cleanTitle} Fernsehserie`),
+      fetchWikipediaSummaryDE(cleanTitle, 'series'),
     ]);
     const topShowId = tvHits?.[0]?.show?.id;
     const showGallery = topShowId ? await fetchTvMazeShowCovers(topShowId) : [];
     return dedupeCoverUrls(
       [
+        ...tmdbCovers,
         ...showGallery,
         ...(tvHits ?? []).map((h) => upscaleArtworkUrl(h.show?.image?.original || h.show?.image?.medium)),
         ...(itunesTv?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
         wiki?.originalimage?.source,
         wiki?.thumbnail?.source,
       ],
-      16
+      20
     );
   }
 
@@ -1612,20 +1797,22 @@ export async function fetchExtraCoverCandidatesForMedia(
     );
   }
 
-  const [itunesMovie, wiki] = await Promise.all([
+  const [tmdbCovers, itunesMovie, wiki] = await Promise.all([
+    fetchBackendMetadataCovers(cleanTitle, 'movie'),
     fetchExternalJson<ItunesMovieOrTvResp>(
       `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTitle)}&country=de&media=movie&limit=10`,
       6000
     ),
-    fetchWikipediaSummaryDE(cleanTitle),
+    fetchWikipediaSummaryDE(cleanTitle, 'movie'),
   ]);
   return dedupeCoverUrls(
     [
+      ...tmdbCovers,
       ...(itunesMovie?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
       wiki?.originalimage?.source,
       wiki?.thumbnail?.source,
     ],
-    14
+    18
   );
 }
 
@@ -1638,11 +1825,13 @@ export async function searchMediaMetadataOnline(
 
   if (kind === 'series') {
     // Bei Serien strikt nur nach dem kompletten Serientitel suchen (keine Episodennummern mitsenden)
-    const seriesQuery = parseSeriesEpisodeInfo(trimmed).seriesTitle || cleanMediaTitleForLookup(trimmed).query;
+    const seriesQuery =
+      parseSeriesEpisodeInfo(trimmed).seriesTitle || cleanMediaTitleForLookup(trimmed).query || trimmed;
     interface TvMazeSearchHit {
       show?: TvMazeShow;
     }
-    const [tvHits, itunesTv, wiki] = await Promise.all([
+    const [tmdbRes, tvHits, itunesTv, wiki] = await Promise.all([
+      fetchBackendMetadataSearch(seriesQuery, 'series'),
       fetchExternalJson<TvMazeSearchHit[]>(
         `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(seriesQuery)}`,
         7000
@@ -1651,7 +1840,7 @@ export async function searchMediaMetadataOnline(
         `https://itunes.apple.com/search?term=${encodeURIComponent(seriesQuery)}&country=de&entity=tvSeason&limit=8`,
         7000
       ),
-      fetchWikipediaSummaryDE(`${seriesQuery} Fernsehserie`),
+      fetchWikipediaSummaryDE(seriesQuery, 'series'),
     ]);
 
     const topShowImages = tvHits?.[0]?.show?.id ? await fetchTvMazeShowCovers(tvHits[0].show.id) : [];
@@ -1663,40 +1852,33 @@ export async function searchMediaMetadataOnline(
     const results: MediaOnlineSearchCandidate[] = [];
     const seenKeys = new Set<string>();
 
-    for (const hit of tvHits ?? []) {
-      const show = hit.show;
-      if (!show?.name) continue;
-      const k = normalizeTitleKey(show.name);
-      const yr = show.premiered ? Number(show.premiered.slice(0, 4)) : undefined;
-      const dedupeKey = `${k}-${yr ?? ''}`;
+    // 1. TMDB (DE) priorisieren — liefert deutschen Titel, deutsche Inhaltsangabe & deutsche Cover
+    for (const cand of tmdbRes.candidates) {
+      if (cand.kind !== 'series') continue;
+      const k = normalizeTitleKey(cand.title);
+      const dedupeKey = `${k}-${cand.year ?? ''}`;
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
-      const mainCover = upscaleArtworkUrl(show.image?.original || show.image?.medium);
-      const covers = dedupeCoverUrls([
-        mainCover,
-        ...(hit === tvHits?.[0] ? topShowImages : []),
+      if (cand.originalTitle) {
+        seenKeys.add(`${normalizeTitleKey(cand.originalTitle)}-${cand.year ?? ''}`);
+      }
+      const mergedCovers = dedupeCoverUrls([
+        ...(cand.coverCandidates ?? []),
         ...itunesCovers,
+        ...topShowImages,
       ]);
       results.push({
-        id: `tvmaze-${show.id}`,
-        title: show.name,
-        kind: 'series',
-        year: Number.isFinite(yr) ? yr : undefined,
-        releaseDate: show.premiered ? show.premiered.slice(0, 10) : undefined,
-        genre: show.genres?.slice(0, 2).join(', ') || 'Serie',
+        ...cand,
         synopsis:
-          (hit === tvHits?.[0] && wiki?.extract) ||
-          stripHtmlTags(show.summary) ||
-          `${show.name} (${show.network?.name || show.webChannel?.name || 'TV/Streaming'}).`,
-        coverUrl: covers[0] ?? mainCover,
-        coverCandidates: covers,
-        studio: show.network?.name || show.webChannel?.name || undefined,
-        seriesStatus: mapTvMazeStatus(show.status),
-        fsk: 12,
-        sourceLabel: 'TVMaze',
+          cand.synopsis && !isLikelyEnglishText(cand.synopsis)
+            ? cand.synopsis
+            : wiki?.extract || cand.synopsis,
+        coverUrl: cand.coverUrl ?? mergedCovers[0],
+        coverCandidates: mergedCovers,
       });
     }
 
+    // 2. iTunes DE (deutsche Serientitel & deutsche Beschreibungen)
     for (const item of itunesTv?.results ?? []) {
       const cleanName = (item.collectionName || item.artistName || '')
         .replace(/[,:\s-]*staffel\s*\d+/i, '')
@@ -1704,7 +1886,7 @@ export async function searchMediaMetadataOnline(
         .trim();
       if (!cleanName) continue;
       const yr = item.releaseDate ? Number(item.releaseDate.slice(0, 4)) : undefined;
-      const dedupeKey = `itunes-${normalizeTitleKey(cleanName)}-${yr ?? ''}`;
+      const dedupeKey = `${normalizeTitleKey(cleanName)}-${yr ?? ''}`;
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
       const mainCover = upscaleArtworkUrl(item.artworkUrl100);
@@ -1728,6 +1910,46 @@ export async function searchMediaMetadataOnline(
       });
     }
 
+    // 3. TVMaze (mit deutschem Titel/Inhalt aus Wikipedia DE für Top-Treffer aufgewertet)
+    for (const hit of tvHits ?? []) {
+      const show = hit.show;
+      if (!show?.name) continue;
+      const isTopHit = hit === tvHits?.[0];
+      const germanTitle =
+        isTopHit && wiki?.title && wiki.title.length >= 2 ? wiki.title : show.name;
+      const yr = show.premiered ? Number(show.premiered.slice(0, 4)) : undefined;
+      const dedupeOriginal = `${normalizeTitleKey(show.name)}-${yr ?? ''}`;
+      const dedupeGerman = `${normalizeTitleKey(germanTitle)}-${yr ?? ''}`;
+      if (seenKeys.has(dedupeOriginal) || seenKeys.has(dedupeGerman)) continue;
+      seenKeys.add(dedupeOriginal);
+      seenKeys.add(dedupeGerman);
+      const mainCover = upscaleArtworkUrl(show.image?.original || show.image?.medium);
+      const covers = dedupeCoverUrls([
+        mainCover,
+        ...(isTopHit ? topShowImages : []),
+        ...itunesCovers,
+      ]);
+      results.push({
+        id: `tvmaze-${show.id}`,
+        title: germanTitle,
+        originalTitle: germanTitle !== show.name ? show.name : undefined,
+        kind: 'series',
+        year: Number.isFinite(yr) ? yr : undefined,
+        releaseDate: show.premiered ? show.premiered.slice(0, 10) : undefined,
+        genre: show.genres?.slice(0, 2).join(', ') || 'Serie',
+        synopsis:
+          (isTopHit && wiki?.extract) ||
+          stripHtmlTags(show.summary) ||
+          `${germanTitle} (${show.network?.name || show.webChannel?.name || 'TV/Streaming'}).`,
+        coverUrl: covers[0] ?? mainCover,
+        coverCandidates: covers,
+        studio: show.network?.name || show.webChannel?.name || undefined,
+        seriesStatus: mapTvMazeStatus(show.status),
+        fsk: 12,
+        sourceLabel: isTopHit && wiki?.extract ? 'TVMaze + Wikipedia DE' : 'TVMaze',
+      });
+    }
+
     if (results.length === 0 && wiki?.extract) {
       const wCovers = dedupeCoverUrls([wiki.originalimage?.source, wiki.thumbnail?.source]);
       results.push({
@@ -1745,35 +1967,59 @@ export async function searchMediaMetadataOnline(
     return results.slice(0, 14);
   }
 
-  // Filme-Suche (iTunes DE + Wikipedia DE)
+  // Filme-Suche (TMDB DE + iTunes DE + Wikipedia DE)
   const { query: cleanQuery, yearHint } = cleanMediaTitleForLookup(trimmed);
   const qTerm = yearHint ? `${cleanQuery} ${yearHint}` : cleanQuery || trimmed;
 
-  const [movieResp, wiki] = await Promise.all([
+  const [tmdbRes, movieResp, wiki] = await Promise.all([
+    fetchBackendMetadataSearch(cleanQuery || trimmed, 'movie', yearHint),
     fetchExternalJson<ItunesMovieOrTvResp>(
       `https://itunes.apple.com/search?term=${encodeURIComponent(qTerm)}&country=de&media=movie&limit=10`,
       7000
     ),
-    fetchWikipediaSummaryDE(`${cleanQuery || trimmed} Film`),
+    fetchWikipediaSummaryDE(cleanQuery || trimmed, 'movie'),
   ]);
 
   const allMovieCovers = dedupeCoverUrls(
     [
+      ...tmdbRes.candidates.flatMap((c) => c.coverCandidates ?? []),
       ...(movieResp?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
       wiki?.originalimage?.source,
       wiki?.thumbnail?.source,
     ],
-    14
+    18
   );
 
   const results: MediaOnlineSearchCandidate[] = [];
   const seenKeys = new Set<string>();
 
+  // 1. TMDB (DE) priorisieren
+  for (const cand of tmdbRes.candidates) {
+    if (cand.kind !== 'movie') continue;
+    const key = `${normalizeTitleKey(cand.title)}-${cand.year ?? ''}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    if (cand.originalTitle) {
+      seenKeys.add(`${normalizeTitleKey(cand.originalTitle)}-${cand.year ?? ''}`);
+    }
+    const covers = dedupeCoverUrls([...(cand.coverCandidates ?? []), ...allMovieCovers]);
+    results.push({
+      ...cand,
+      synopsis:
+        cand.synopsis && !isLikelyEnglishText(cand.synopsis)
+          ? cand.synopsis
+          : wiki?.extract || cand.synopsis,
+      coverUrl: cand.coverUrl ?? covers[0],
+      coverCandidates: covers,
+    });
+  }
+
+  // 2. iTunes DE Filme
   for (const hit of movieResp?.results ?? []) {
     const title = (hit.trackName || '').trim();
     if (!title) continue;
     const yr = hit.releaseDate ? Number(hit.releaseDate.slice(0, 4)) : undefined;
-    const key = `${normalizeTitleKey(title)}-${yr ?? ''}-${hit.artistName ?? ''}`;
+    const key = `${normalizeTitleKey(title)}-${yr ?? ''}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
     const mainCover = upscaleArtworkUrl(hit.artworkUrl100);
@@ -1797,24 +2043,33 @@ export async function searchMediaMetadataOnline(
     });
   }
 
+  // 3. Wikipedia DE Fallback (nur hinzufügen, falls noch nicht als TMDB/iTunes-Titel enthalten oder zur Ergänzung)
   if (wiki?.extract) {
-    const wCovers = dedupeCoverUrls([wiki.originalimage?.source, wiki.thumbnail?.source, ...allMovieCovers]);
-    results.push({
-      id: `wiki-movie-${Date.now()}`,
-      title: (wiki.title || cleanQuery).replace(/\s*\(Film\)\s*$/i, '').trim(),
-      kind: 'movie',
-      genre: 'Film',
-      synopsis: wiki.extract,
-      coverUrl: wCovers[0],
-      coverCandidates: wCovers,
-      sourceLabel: 'Wikipedia DE',
-    });
+    const wikiTitle = cleanWikipediaDeTitle(wiki.title || cleanQuery);
+    const wikiKey = `${normalizeTitleKey(wikiTitle)}-`;
+    const alreadyHasExact = Array.from(seenKeys).some((k) => k.startsWith(wikiKey));
+    if (!alreadyHasExact || results.length === 0) {
+      const wCovers = dedupeCoverUrls([wiki.originalimage?.source, wiki.thumbnail?.source, ...allMovieCovers]);
+      results.push({
+        id: `wiki-movie-${Date.now()}`,
+        title: wikiTitle,
+        kind: 'movie',
+        genre: 'Film',
+        synopsis: wiki.extract,
+        coverUrl: wCovers[0],
+        coverCandidates: wCovers,
+        sourceLabel: 'Wikipedia DE',
+      });
+    }
   }
 
   return results.slice(0, 14);
 }
 
-export async function enrichNasItemFromInternet(item: NasMediaItem): Promise<NasMediaItem> {
+export async function enrichNasItemFromInternet(
+  item: NasMediaItem,
+  forceGermanRefresh = false
+): Promise<NasMediaItem> {
   const isSeries = item.kind === 'series';
   const rawSeriesTitle = isSeries
     ? parseSeriesEpisodeInfo(item.title || item.uploadedFileName || '', item.nasPath).seriesTitle
@@ -1831,37 +2086,44 @@ export async function enrichNasItemFromInternet(item: NasMediaItem): Promise<Nas
     item.synopsis.startsWith('Beim NAS-Ordnerscan') ||
     item.synopsis.startsWith('Beim Live-NAS-Ordnerscan') ||
     item.synopsis.startsWith('Direkt auf das NAS hochgeladene') ||
-    item.synopsis.startsWith('Serie „');
+    item.synopsis.startsWith('Serie „') ||
+    (forceGermanRefresh && isLikelyEnglishText(item.synopsis));
   const needsMoreCovers = !item.coverCandidates || item.coverCandidates.length === 0;
+  const needsGermanTitleOrTmdb =
+    forceGermanRefresh &&
+    (!item.originalTitle || (item.tmdbId >= 100000 && item.tmdbId <= 999999));
 
-  if (!needsCover && !needsSynopsis && !needsMoreCovers) return item;
+  if (!needsCover && !needsSynopsis && !needsMoreCovers && !needsGermanTitleOrTmdb) return item;
 
   if (isSeries) {
-    // Bei Serien strikt nur den kompletten Serientitel suchen
-    let show = await fetchExternalJson<TvMazeShow>(
-      `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(query)}&embed=cast`,
-      6500
-    );
-    if (!show) {
-      const searchHits = await fetchExternalJson<Array<{ show?: TvMazeShow }>>(
-        `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`,
-        6000
-      );
-      show = searchHits?.[0]?.show ?? null;
-    }
-
-    const [wiki, showGallery, itunesTv] = await Promise.all([
-      needsSynopsis ? fetchWikipediaSummaryDE(`${query} Fernsehserie`) : Promise.resolve(null),
-      show?.id ? fetchTvMazeShowCovers(show.id) : Promise.resolve([]),
+    const [tmdbRes, wiki, itunesTv, tvMazeSingle] = await Promise.all([
+      fetchBackendMetadataSearch(query, 'series'),
+      fetchWikipediaSummaryDE(query, 'series'),
       fetchExternalJson<ItunesMovieOrTvResp>(
         `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&country=de&entity=tvSeason&limit=4`,
         5500
       ),
+      fetchExternalJson<TvMazeShow>(
+        `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(query)}&embed=cast`,
+        6000
+      ),
     ]);
+
+    const tmdbTop = tmdbRes.candidates.find((c) => c.kind === 'series');
+    let show = tvMazeSingle;
+    if (!show && !tmdbTop) {
+      const searchHits = await fetchExternalJson<Array<{ show?: TvMazeShow }>>(
+        `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(query)}`,
+        5500
+      );
+      show = searchHits?.[0]?.show ?? null;
+    }
+    const showGallery = show?.id ? await fetchTvMazeShowCovers(show.id) : [];
 
     const candidates = dedupeCoverUrls([
       item.customCoverUrl,
       ...(item.coverCandidates ?? []),
+      ...(tmdbTop?.coverCandidates ?? []),
       upscaleArtworkUrl(show?.image?.original || show?.image?.medium),
       ...showGallery,
       ...(itunesTv?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
@@ -1869,44 +2131,76 @@ export async function enrichNasItemFromInternet(item: NasMediaItem): Promise<Nas
       wiki?.thumbnail?.source,
     ]);
 
-    if (show) {
+    if (tmdbTop) {
       const nextCover = needsCover ? candidates[0] ?? item.coverUrl : item.coverUrl;
-      const castNames =
-        show._embedded?.cast
-          ?.map((c) => c.person?.name?.trim())
-          .filter((n): n is string => Boolean(n))
-          .slice(0, 5) ?? item.cast;
-      const yr = show.premiered ? Number(show.premiered.slice(0, 4)) : item.year;
+      const germanSynopsis =
+        tmdbTop.synopsis && !isLikelyEnglishText(tmdbTop.synopsis)
+          ? tmdbTop.synopsis
+          : wiki?.extract ||
+            stripHtmlTags(itunesTv?.results?.[0]?.longDescription || itunesTv?.results?.[0]?.shortDescription) ||
+            tmdbTop.synopsis ||
+            item.synopsis;
       return {
         ...item,
-        title: show.name || rawSeriesTitle || query,
+        tmdbId: tmdbTop.tmdbId ?? item.tmdbId,
+        title: tmdbTop.title || rawSeriesTitle || query,
+        originalTitle: tmdbTop.originalTitle ?? item.originalTitle,
         coverUrl: nextCover,
         coverCandidates: candidates.length > 0 ? candidates : item.coverCandidates,
-        genre: show.genres && show.genres.length > 0 ? show.genres.slice(0, 2).join(', ') : item.genre,
-        year: Number.isFinite(yr) && yr > 1920 ? yr : item.year,
-        releaseDate: show.premiered ? show.premiered.slice(0, 10) : item.releaseDate,
-        synopsis:
-          wiki?.extract ||
-          stripHtmlTags(show.summary) ||
-          stripHtmlTags(itunesTv?.results?.[0]?.longDescription || itunesTv?.results?.[0]?.shortDescription) ||
-          item.synopsis,
-        cast: castNames,
-        seriesStatus: mapTvMazeStatus(show.status),
-        studio: show.network?.name || show.webChannel?.name || item.studio,
+        genre: tmdbTop.genre || item.genre,
+        year: tmdbTop.year ?? item.year,
+        releaseDate: tmdbTop.releaseDate ?? item.releaseDate,
+        synopsis: germanSynopsis,
+        cast: tmdbTop.cast && tmdbTop.cast.length > 0 ? tmdbTop.cast : item.cast,
+        seriesStatus: tmdbTop.seriesStatus ?? item.seriesStatus,
+        studio: tmdbTop.studio ?? item.studio,
+        fsk: tmdbTop.fsk ?? item.fsk,
       };
     }
 
-    if (wiki?.extract || candidates.length > 0 || itunesTv?.results?.[0]) {
-      const firstItunes = itunesTv?.results?.[0];
+    const firstItunes = itunesTv?.results?.[0];
+    const itunesSeriesTitle = (firstItunes?.artistName || firstItunes?.collectionName || '')
+      .replace(/[,:\s-]*(staffel|season)\s*\d+.*$/i, '')
+      .trim();
+    const germanSeriesTitle =
+      (wiki?.title && wiki.title.length >= 2 ? wiki.title : '') ||
+      itunesSeriesTitle ||
+      show?.name ||
+      rawSeriesTitle ||
+      query;
+    const origSeriesTitle =
+      show?.name && normalizeTitleKey(show.name) !== normalizeTitleKey(germanSeriesTitle)
+        ? show.name
+        : item.originalTitle;
+
+    if (show || wiki?.extract || candidates.length > 0 || firstItunes) {
+      const nextCover = needsCover ? candidates[0] ?? item.coverUrl : item.coverUrl;
+      const castNames =
+        show?._embedded?.cast
+          ?.map((c) => c.person?.name?.trim())
+          .filter((n): n is string => Boolean(n))
+          .slice(0, 5) ?? item.cast;
+      const yr = show?.premiered ? Number(show.premiered.slice(0, 4)) : item.year;
       return {
         ...item,
-        coverUrl: needsCover ? candidates[0] || item.coverUrl : item.coverUrl,
+        title: germanSeriesTitle,
+        originalTitle: origSeriesTitle,
+        coverUrl: nextCover,
         coverCandidates: candidates.length > 0 ? candidates : item.coverCandidates,
+        genre:
+          show?.genres && show.genres.length > 0
+            ? show.genres.slice(0, 2).join(', ')
+            : firstItunes?.primaryGenreName || item.genre,
+        year: Number.isFinite(yr) && yr > 1920 ? yr : item.year,
+        releaseDate: show?.premiered ? show.premiered.slice(0, 10) : item.releaseDate,
         synopsis:
           wiki?.extract ||
           stripHtmlTags(firstItunes?.longDescription || firstItunes?.shortDescription) ||
+          stripHtmlTags(show?.summary) ||
           item.synopsis,
-        genre: firstItunes?.primaryGenreName || item.genre,
+        cast: castNames,
+        seriesStatus: show ? mapTvMazeStatus(show.status) : item.seriesStatus,
+        studio: show?.network?.name || show?.webChannel?.name || item.studio,
       };
     }
     return item;
@@ -1952,34 +2246,67 @@ export async function enrichNasItemFromInternet(item: NasMediaItem): Promise<Nas
 
   if (item.kind === 'movie' || item.kind === 'video') {
     const qTerm = yearHint ? `${query} ${yearHint}` : query;
-    const [movieResp, wiki] = await Promise.all([
+    const [tmdbRes, movieResp, wiki] = await Promise.all([
+      fetchBackendMetadataSearch(query, 'movie', yearHint),
       fetchExternalJson<ItunesMovieOrTvResp>(
         `https://itunes.apple.com/search?term=${encodeURIComponent(qTerm)}&country=de&media=movie&limit=6`,
         6500
       ),
-      fetchWikipediaSummaryDE(query),
+      fetchWikipediaSummaryDE(query, 'movie'),
     ]);
+
+    const tmdbTop = tmdbRes.candidates.find((c) => c.kind === 'movie');
     const hit = movieResp?.results?.[0];
     const candidates = dedupeCoverUrls([
       item.customCoverUrl,
       ...(item.coverCandidates ?? []),
+      ...(tmdbTop?.coverCandidates ?? []),
       ...(movieResp?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
       wiki?.originalimage?.source,
       wiki?.thumbnail?.source,
     ]);
+
+    if (tmdbTop) {
+      const bestCover = needsCover ? candidates[0] || item.coverUrl : item.coverUrl;
+      const bestSynopsis =
+        (tmdbTop.synopsis && !isLikelyEnglishText(tmdbTop.synopsis) ? tmdbTop.synopsis : '') ||
+        stripHtmlTags(hit?.longDescription || hit?.shortDescription) ||
+        wiki?.extract ||
+        tmdbTop.synopsis ||
+        item.synopsis;
+      return {
+        ...item,
+        tmdbId: tmdbTop.tmdbId ?? item.tmdbId,
+        title: tmdbTop.title || hit?.trackName || query,
+        originalTitle: tmdbTop.originalTitle ?? item.originalTitle,
+        coverUrl: bestCover,
+        coverCandidates: candidates.length > 0 ? candidates : item.coverCandidates,
+        genre: tmdbTop.genre || hit?.primaryGenreName || item.genre,
+        year: tmdbTop.year ?? item.year,
+        releaseDate: tmdbTop.releaseDate ?? item.releaseDate,
+        director: tmdbTop.director ?? hit?.artistName ?? item.director,
+        studio: tmdbTop.studio ?? item.studio,
+        cast: tmdbTop.cast && tmdbTop.cast.length > 0 ? tmdbTop.cast : item.cast,
+        totalDurationMinutes: tmdbTop.durationMinutes ?? item.totalDurationMinutes,
+        fsk: tmdbTop.fsk ?? item.fsk,
+        synopsis: bestSynopsis,
+      };
+    }
+
     if (hit || wiki?.extract || candidates.length > 0) {
       const yr = hit?.releaseDate ? Number(hit.releaseDate.slice(0, 4)) : yearHint ?? item.year;
       const durMin = hit?.trackTimeMillis
         ? Math.max(5, Math.round(hit.trackTimeMillis / 60000))
         : item.totalDurationMinutes;
       const bestCover = needsCover ? candidates[0] || item.coverUrl : item.coverUrl;
+      const bestTitle = hit?.trackName || (wiki?.title ? cleanWikipediaDeTitle(wiki.title) : '') || query;
       const bestSynopsis =
         stripHtmlTags(hit?.longDescription || hit?.shortDescription) ||
         wiki?.extract ||
         item.synopsis;
       return {
         ...item,
-        title: hit?.trackName || query,
+        title: bestTitle,
         coverUrl: bestCover,
         coverCandidates: candidates.length > 0 ? candidates : item.coverCandidates,
         genre: hit?.primaryGenreName || item.genre,
@@ -1997,7 +2324,8 @@ export async function enrichNasItemFromInternet(item: NasMediaItem): Promise<Nas
 
 export async function enrichNasCatalogFromInternet(
   items: NasMediaItem[],
-  maxItems = 24
+  maxItems = 24,
+  forceGermanRefresh = false
 ): Promise<{ items: NasMediaItem[]; enrichedCount: number; remainingCount: number }> {
   const rawCandidates = items.filter((item) => {
     if (item.kind === 'image' || item.kind === 'other') return false;
@@ -2007,8 +2335,13 @@ export async function enrichNasCatalogFromInternet(
       item.synopsis.startsWith('Beim NAS-Ordnerscan') ||
       item.synopsis.startsWith('Beim Live-NAS-Ordnerscan') ||
       item.synopsis.startsWith('Direkt auf das NAS hochgeladene') ||
-      item.synopsis.startsWith('Serie „');
-    return needsCover || needsSynopsis;
+      item.synopsis.startsWith('Serie „') ||
+      (forceGermanRefresh && isLikelyEnglishText(item.synopsis));
+    const needsGermanTmdb =
+      forceGermanRefresh &&
+      (item.kind === 'movie' || item.kind === 'series') &&
+      (!item.originalTitle || (item.tmdbId >= 100000 && item.tmdbId <= 999999));
+    return needsCover || needsSynopsis || needsGermanTmdb;
   });
 
   if (rawCandidates.length === 0) {
@@ -2027,7 +2360,9 @@ export async function enrichNasCatalogFromInternet(
   // Begrenzte Parallelität (4 gleichzeitige Lookups)
   for (let i = 0; i < batch.length; i += 4) {
     const chunk = batch.slice(i, i + 4);
-    const results = await Promise.all(chunk.map((it) => enrichNasItemFromInternet(it).catch(() => it)));
+    const results = await Promise.all(
+      chunk.map((it) => enrichNasItemFromInternet(it, forceGermanRefresh).catch(() => it))
+    );
     for (let j = 0; j < chunk.length; j += 1) {
       const orig = chunk[j];
       const next = results[j];
@@ -2035,6 +2370,7 @@ export async function enrichNasCatalogFromInternet(
         next.coverUrl !== orig.coverUrl ||
         next.synopsis !== orig.synopsis ||
         next.title !== orig.title ||
+        next.tmdbId !== orig.tmdbId ||
         (next.coverCandidates?.length ?? 0) !== (orig.coverCandidates?.length ?? 0)
       ) {
         enrichedCount += 1;
