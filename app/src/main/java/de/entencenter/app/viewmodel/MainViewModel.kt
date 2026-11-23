@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import de.entencenter.app.ChromecastBridgeHelper
 import de.entencenter.app.data.EntenCenterRepository
 import de.entencenter.app.data.InternetMediaRepository
+import de.entencenter.app.data.OfflineDownloadManager
 import de.entencenter.app.model.*
 import de.entencenter.app.network.NetworkToolsHelper
 import de.entencenter.app.ui.theme.AutoThemeEvaluation
@@ -30,7 +31,8 @@ data class ActivePlaybackSession(
     val streamUrl: String,
     val title: String,
     val subtitle: String,
-    val mimeType: String
+    val mimeType: String,
+    val isOfflinePlayback: Boolean = false
 )
 
 data class CastDeviceUi(
@@ -116,6 +118,13 @@ class MainViewModel(
     private val _activePlayback = MutableStateFlow<ActivePlaybackSession?>(null)
     val activePlayback: StateFlow<ActivePlaybackSession?> = _activePlayback.asStateFlow()
 
+    private val offlineDownloadManager = OfflineDownloadManager(appContext)
+    private val _offlineDownloads = MutableStateFlow<List<OfflineDownloadEntry>>(emptyList())
+    val offlineDownloads: StateFlow<List<OfflineDownloadEntry>> = _offlineDownloads.asStateFlow()
+
+    private val _offlineProgressMap = MutableStateFlow<Map<String, OfflineDownloadProgress>>(emptyMap())
+    val offlineProgressMap: StateFlow<Map<String, OfflineDownloadProgress>> = _offlineProgressMap.asStateFlow()
+
     private val _nasConnection = MutableStateFlow(repo.getNasConnection())
     val nasConnection: StateFlow<NasConnectionConfig> = _nasConnection.asStateFlow()
 
@@ -200,6 +209,9 @@ class MainViewModel(
             val prefs = repo.loadPreferences()
             _preferences.value = prefs
             recomputeAutoTheme(prefs)
+            _offlineDownloads.value = withContext(Dispatchers.IO) {
+                offlineDownloadManager.listDownloads()
+            }
         }
     }
 
@@ -417,6 +429,11 @@ class MainViewModel(
     // ==================== PLAYBACK, QUEUE & CHROMECAST ====================
 
     fun playMedia(item: NasMediaItem, episode: NasSeriesEpisode? = null) {
+        val localUri = offlineDownloadManager.resolveLocalFileUri(item.id, episode)
+        if (localUri != null || offlineDownloadManager.getEntry(OfflineDownloadManager.makeDownloadKey(item.id, episode)) != null) {
+            openInternalPlayer(item, episode, forceOffline = true)
+            return
+        }
         if (item.kind == MediaKind.MUSIC && _preferences.value.audioPlayerMode == AudioPlayerMode.EXTERNAL) {
             viewModelScope.launch {
                 val url = repo.resolvePlayableStreamUrl(item, episode)
@@ -432,26 +449,152 @@ class MainViewModel(
         openInternalPlayer(item, episode)
     }
 
-    private fun openInternalPlayer(item: NasMediaItem, episode: NasSeriesEpisode?) {
+    fun playOfflineDownload(entry: OfflineDownloadEntry) {
+        openInternalPlayer(entry.mediaSnapshot, entry.episode, forceOffline = true)
+    }
+
+    fun downloadForOffline(item: NasMediaItem, episode: NasSeriesEpisode? = null) {
+        val key = OfflineDownloadManager.makeDownloadKey(item.id, episode)
+        if (_offlineProgressMap.value[key]?.isDownloading == true) return
         viewModelScope.launch {
-            val streamUrl = repo.resolvePlayableStreamUrl(item, episode)
+            try {
+                val resolvedUrl = repo.resolvePlayableStreamUrl(item, episode)
+                val entry = offlineDownloadManager.downloadForOffline(
+                    item = item,
+                    episode = episode,
+                    resolvedStreamUrl = resolvedUrl,
+                    onProgress = { progress ->
+                        _offlineProgressMap.update { it + (key to progress) }
+                    }
+                )
+                _offlineProgressMap.update { it - key }
+                _offlineDownloads.value = withContext(Dispatchers.IO) { offlineDownloadManager.listDownloads() }
+                showMessage(
+                    if (entry.hasMediaFile) "„${item.title}“ offline auf dem Gerät gespeichert."
+                    else "„${item.title}“ als Offline-Vorschau gespeichert."
+                )
+            } catch (ex: Exception) {
+                val errMsg = ex.message ?: "Download fehlgeschlagen."
+                _offlineProgressMap.update {
+                    it + (
+                        key to OfflineDownloadProgress(
+                            downloadKey = key,
+                            mediaId = item.id,
+                            title = item.title,
+                            isDownloading = false,
+                            error = errMsg
+                        )
+                    )
+                }
+                showMessage("Download fehlgeschlagen: $errMsg")
+            }
+        }
+    }
+
+    fun downloadSeasonForOffline(item: NasMediaItem, season: Int) {
+        val eps = item.episodes.filter { it.season == season }
+        if (eps.isEmpty()) return
+        viewModelScope.launch {
+            for (ep in eps) {
+                val key = OfflineDownloadManager.makeDownloadKey(item.id, ep)
+                if (offlineDownloadManager.getEntry(key) == null) {
+                    val resolvedUrl = repo.resolvePlayableStreamUrl(item, ep)
+                    runCatching {
+                        offlineDownloadManager.downloadForOffline(
+                            item = item,
+                            episode = ep,
+                            resolvedStreamUrl = resolvedUrl,
+                            onProgress = { progress ->
+                                _offlineProgressMap.update { it + (key to progress) }
+                            }
+                        )
+                    }.onFailure { err ->
+                        _offlineProgressMap.update {
+                            it + (
+                                key to OfflineDownloadProgress(
+                                    downloadKey = key,
+                                    mediaId = item.id,
+                                    title = "${item.title} · S${ep.season}E${ep.episode}",
+                                    isDownloading = false,
+                                    error = err.message ?: "Download fehlgeschlagen."
+                                )
+                            )
+                        }
+                    }
+                    _offlineProgressMap.update { it - key }
+                }
+            }
+            _offlineDownloads.value = withContext(Dispatchers.IO) { offlineDownloadManager.listDownloads() }
+            showMessage("Staffel $season von „${item.title}“ offline verarbeitet.")
+        }
+    }
+
+    fun deleteOfflineDownload(downloadKey: String) {
+        viewModelScope.launch {
+            _offlineDownloads.value = withContext(Dispatchers.IO) {
+                offlineDownloadManager.deleteDownload(downloadKey)
+            }
+            _offlineProgressMap.update { it - downloadKey }
+            showMessage("Offline-Datei gelöscht.")
+        }
+    }
+
+    fun deleteSeriesOfflineDownloads(mediaId: String) {
+        viewModelScope.launch {
+            _offlineDownloads.value = withContext(Dispatchers.IO) {
+                offlineDownloadManager.deleteSeriesDownloads(mediaId)
+            }
+            showMessage("Heruntergeladene Folgen der Serie gelöscht.")
+        }
+    }
+
+    fun clearAllOfflineDownloads() {
+        viewModelScope.launch {
+            _offlineDownloads.value = withContext(Dispatchers.IO) {
+                offlineDownloadManager.clearAllDownloads()
+            }
+            _offlineProgressMap.value = emptyMap()
+            showMessage("Alle Offline-Downloads gelöscht.")
+        }
+    }
+
+    private fun openInternalPlayer(
+        item: NasMediaItem,
+        episode: NasSeriesEpisode?,
+        forceOffline: Boolean = false
+    ) {
+        viewModelScope.launch {
+            val offlineEntry = offlineDownloadManager.getEntry(
+                OfflineDownloadManager.makeDownloadKey(item.id, episode)
+            )
+            val localFileUri = offlineDownloadManager.resolveLocalFileUri(item.id, episode)
+            val useOffline = forceOffline || localFileUri != null
+            val streamUrl = when {
+                localFileUri != null -> localFileUri
+                useOffline && offlineEntry != null -> ""
+                else -> repo.resolvePlayableStreamUrl(item, episode)
+            }
             val subtitle = when {
                 episode != null -> "Staffel ${episode.season}, Folge ${episode.episode} · ${episode.title}"
                 item.kind == MediaKind.MUSIC -> item.director ?: item.genre
                 else -> "${item.genre} · ${item.year}"
             }
-            val mime = item.uploadedMimeType ?: when (item.kind) {
-                MediaKind.IMAGE -> "image/jpeg"
-                MediaKind.MUSIC -> "audio/mpeg"
-                else -> "video/mp4"
-            }
+            val mime = offlineEntry?.mimeType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                ?: item.uploadedMimeType
+                ?: when (item.kind) {
+                    MediaKind.IMAGE -> "image/jpeg"
+                    MediaKind.MUSIC -> "audio/mpeg"
+                    MediaKind.OTHER -> "application/octet-stream"
+                    else -> "video/mp4"
+                }
             _activePlayback.value = ActivePlaybackSession(
                 media = item,
                 episode = episode,
                 streamUrl = streamUrl,
                 title = item.title,
                 subtitle = subtitle,
-                mimeType = mime
+                mimeType = mime,
+                isOfflinePlayback = useOffline
             )
             _smartHome.value = repo.applySmartHomeCommand(
                 source = "app",
@@ -513,8 +656,13 @@ class MainViewModel(
             showMessage("Für diesen Demotitel liegt keine lokale/NAS-Stream-URL vor.")
             return
         }
-        val ok = networkTools.openExternalMediaPlayer(active.streamUrl, active.mimeType, active.title)
-        if (!ok) showMessage("Keine externe Player-App verfügbar.")
+        viewModelScope.launch {
+            val safeUrl = withContext(Dispatchers.IO) {
+                repo.toHttpStreamUrlIfLocalFile(active.streamUrl, active.mimeType)
+            }
+            val ok = networkTools.openExternalMediaPlayer(safeUrl, active.mimeType, active.title)
+            if (!ok) showMessage("Keine externe Player-App verfügbar.")
+        }
     }
 
     fun scanCastDevices() {

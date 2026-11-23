@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -37,7 +38,11 @@ import de.entencenter.app.ui.theme.LocalEntenColors
 import de.entencenter.app.viewmodel.ActivePlaybackSession
 import de.entencenter.app.viewmodel.CastDeviceUi
 import de.entencenter.app.viewmodel.CastSessionUi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.net.URL
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,14 +76,48 @@ fun MediaPlayerModal(
 
     val isImage = session.media.kind == MediaKind.IMAGE
     val isAudio = session.media.kind == MediaKind.MUSIC
+    val isOtherDocument = session.media.kind == MediaKind.OTHER
     val hasStreamUrl = session.streamUrl.isNotBlank()
 
     var exoPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
     var isPlaying by remember { mutableStateOf(false) }
     var currentPosMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
+    var documentTextPreview by remember(session.streamUrl) { mutableStateOf<String?>(null) }
 
-    if (!isImage && hasStreamUrl) {
+    LaunchedEffect(isOtherDocument, session.streamUrl, session.mimeType) {
+        if (!isOtherDocument || !hasStreamUrl) return@LaunchedEffect
+        val hint = "${session.streamUrl} ${session.media.nasPath} ${session.media.uploadedFileName.orEmpty()} ${session.mimeType}"
+        val looksLikeText = session.mimeType.startsWith("text/", true) ||
+            session.mimeType.contains("json", true) ||
+            session.mimeType.contains("xml", true) ||
+            Regex("\\.(txt|md|markdown|json|csv|xml|log|yml|yaml|ini|conf|srt|vtt|kt|py|js|ts|html|css)(\\?|$)", RegexOption.IGNORE_CASE)
+                .containsMatchIn(hint)
+        if (!looksLikeText) return@LaunchedEffect
+
+        documentTextPreview = withContext(Dispatchers.IO) {
+            runCatching {
+                when {
+                    session.streamUrl.startsWith("file://", true) -> {
+                        val f = File(android.net.Uri.parse(session.streamUrl).path.orEmpty())
+                        if (f.exists()) f.readText(Charsets.UTF_8).take(120_000) else null
+                    }
+                    session.streamUrl.startsWith("content://", true) -> {
+                        context.contentResolver.openInputStream(android.net.Uri.parse(session.streamUrl))
+                            ?.bufferedReader(Charsets.UTF_8)
+                            ?.use { it.readText().take(120_000) }
+                    }
+                    session.streamUrl.startsWith("http://", true) || session.streamUrl.startsWith("https://", true) -> {
+                        URL(session.streamUrl).openStream().bufferedReader(Charsets.UTF_8)
+                            .use { it.readText().take(120_000) }
+                    }
+                    else -> null
+                }
+            }.getOrNull()
+        }
+    }
+
+    if (!isImage && !isOtherDocument && hasStreamUrl) {
         DisposableEffect(session.streamUrl) {
             playerError = null
             val player = ExoPlayer.Builder(context).build().apply {
@@ -151,9 +190,9 @@ fun MediaPlayerModal(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = session.subtitle,
+                            text = if (session.isOfflinePlayback) "Offline auf Gerät · ${session.subtitle}" else session.subtitle,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = Color.White.copy(alpha = 0.7f),
+                            color = if (session.isOfflinePlayback) ext.success else Color.White.copy(alpha = 0.7f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -212,6 +251,107 @@ fun MediaPlayerModal(
                         )
                     }
 
+                    isOtherDocument -> {
+                        Surface(
+                            color = Color(0xFF121722),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(vertical = 8.dp)
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(16.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Description,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(32.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = session.title,
+                                            style = MaterialTheme.typography.titleLarge,
+                                            color = Color.White
+                                        )
+                                        Text(
+                                            text = buildString {
+                                                append(session.media.nasPath.ifBlank { "Dokument" })
+                                                if (!session.media.fileSize.isNullOrBlank()) append(" · ${session.media.fileSize}")
+                                                if (session.isOfflinePlayback) append(" · Offline gespeichert")
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = Color.White.copy(alpha = 0.7f),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (hasStreamUrl) {
+                                        Button(onClick = onOpenExternal) {
+                                            Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Extern öffnen")
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
+
+                                val previewText = documentTextPreview
+                                if (previewText != null) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0xFF0B0E14))
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(12.dp)
+                                    ) {
+                                        Text(
+                                            text = previewText,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = Color(0xFFE2E8F0)
+                                        )
+                                    }
+                                } else {
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .verticalScroll(rememberScrollState())
+                                    ) {
+                                        if (session.media.synopsis.isNotBlank()) {
+                                            Text(
+                                                text = session.media.synopsis,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = Color.White.copy(alpha = 0.85f)
+                                            )
+                                        }
+                                        Text(
+                                            text = if (hasStreamUrl) {
+                                                "Dieses Dokument liegt lokal/auf dem NAS vor. Tippe oben auf „Extern öffnen“, um es mit einer spezialisierten Dokumenten-App (z. B. PDF-Viewer) darzustellen."
+                                            } else {
+                                                "Offline-Metadaten sind auf diesem Gerät gespeichert. Sobald eine echte NAS- oder Upload-Dokumentdatei vorliegt, kann sie hier direkt geöffnet werden."
+                                            },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = Color.White.copy(alpha = 0.65f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     !hasStreamUrl -> {
                         // Seed / Demo metadata fallback
                         Column(
@@ -228,12 +368,16 @@ fun MediaPlayerModal(
                                     .clip(RoundedCornerShape(16.dp))
                             )
                             Text(
-                                text = "Vorschau-Modus (Demokatalog)",
+                                text = if (session.isOfflinePlayback) "Offline-Vorschau gespeichert" else "Vorschau-Modus (Demokatalog)",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "Für diesen Demotitel ist keine aktive lokale Videodatei hinterlegt. Verknüpfe im Admin-Bereich dein NAS oder lade eigene Mediendateien hoch.",
+                                text = if (session.isOfflinePlayback) {
+                                    "Dieser Demokatalog-Eintrag ist offline auf diesem Gerät vorgemerkt. Sobald ein echter NAS-Stream existiert, wird die Datei direkt offline geladen."
+                                } else {
+                                    "Für diesen Demotitel ist keine aktive lokale Videodatei hinterlegt. Verknüpfe im Admin-Bereich dein NAS oder lade eigene Mediendateien hoch."
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = Color.White.copy(alpha = 0.75f)
                             )
@@ -309,7 +453,7 @@ fun MediaPlayerModal(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (!isImage && hasStreamUrl && durationMs > 0L) {
+                    if (!isImage && !isOtherDocument && hasStreamUrl && durationMs > 0L) {
                         Slider(
                             value = currentPosMs.toFloat().coerceIn(0f, durationMs.toFloat()),
                             onValueChange = { exoPlayer?.seekTo(it.toLong()) },
@@ -323,7 +467,7 @@ fun MediaPlayerModal(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (!isImage && hasStreamUrl) {
+                            if (!isImage && !isOtherDocument && hasStreamUrl) {
                                 OutlinedButton(
                                     onClick = {
                                         val player = exoPlayer ?: return@OutlinedButton

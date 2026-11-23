@@ -226,6 +226,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [realMediaFallback, setRealMediaFallback] = useState(false);
   const [mediaBuffering, setMediaBuffering] = useState(false);
   const [imageProxyFailed, setImageProxyFailed] = useState(false);
+  const [documentPreviewText, setDocumentPreviewText] = useState<string | null>(null);
+  const [documentPreviewLoading, setDocumentPreviewLoading] = useState(false);
 
   const mediaHintText = `${item.mediaUrl || ''} ${item.nasPath || ''} ${item.uploadedFileName || ''}`;
   const isImageByExtOrMime = Boolean(
@@ -249,6 +251,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       ? item.uploadedMimeType
       : inferMimeTypeFromPath(item.nasPath || item.uploadedFileName || item.mediaUrl || '');
 
+  const isTextDocumentByExtOrMime = Boolean(
+    mimeHint.startsWith('text/') ||
+      mimeHint === 'application/json' ||
+      mimeHint === 'application/xml' ||
+      /\.(txt|md|markdown|json|csv|xml|log|yml|yaml|ini|conf|srt|vtt|kt|py|ts|tsx|js|jsx|html|css|sql|sh)(\?|$)/i.test(
+        mediaHintText
+      )
+  );
+  const isPdfDocumentByExtOrMime = Boolean(
+    mimeHint === 'application/pdf' || /\.pdf(\?|$)/i.test(mediaHintText)
+  );
+
   const isUploadedVideo = Boolean(
     item.mediaUrl &&
       !realMediaFallback &&
@@ -268,13 +282,37 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       (isAudioByExtOrMime || item.kind === 'music')
   );
   const isUploadedOtherFile = Boolean(
-    item.mediaUrl &&
-      item.kind === 'other' &&
-      !isImageByExtOrMime &&
-      !isVideoByExtOrMime &&
-      !isAudioByExtOrMime
+    (item.kind === 'other' && !isImageByExtOrMime && !isVideoByExtOrMime && !isAudioByExtOrMime) &&
+      (item.mediaUrl || item.isOfflinePlayback)
   );
   const hasRealTimeMedia = isUploadedVideo || isUploadedAudio;
+
+  useEffect(() => {
+    setDocumentPreviewText(null);
+    setDocumentPreviewLoading(false);
+    if (item.kind !== 'other' || !item.mediaUrl || !isTextDocumentByExtOrMime) {
+      return;
+    }
+    let cancelled = false;
+    setDocumentPreviewLoading(true);
+    void fetch(item.mediaUrl)
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Textvorschau nicht verfügbar');
+        const text = await res.text();
+        if (!cancelled) {
+          setDocumentPreviewText(text.slice(0, 120000));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDocumentPreviewText(null);
+      })
+      .finally(() => {
+        if (!cancelled) setDocumentPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [item.kind, item.mediaUrl, isTextDocumentByExtOrMime]);
 
   // Aktives Bild für Episode, NAS-Bilddatei oder Film bestimmen
   const activeFrameUrl = useMemo(() => {
@@ -1122,7 +1160,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               <div className="space-y-1 max-w-full">
                 <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-amber-400/15 border border-amber-400/35 text-[11px] font-mono text-amber-300">
                   <Music className="w-3.5 h-3.5" />
-                  <span>{item.fileFormat || mimeHint.replace('audio/', '').toUpperCase()} · NAS-Audio</span>
+                  <span>
+                    {item.fileFormat || mimeHint.replace('audio/', '').toUpperCase()} ·{' '}
+                    {item.isOfflinePlayback ? 'Offline gespeichert' : 'NAS-Audio'}
+                  </span>
                 </div>
                 <h4 className="font-display text-lg font-bold text-white truncate px-2">
                   {item.title}
@@ -1251,38 +1292,83 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           />
         )}
 
-        {isUploadedOtherFile && item.mediaUrl && (
+        {isUploadedOtherFile && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="absolute inset-x-4 max-w-lg mx-auto p-6 rounded-2xl bg-[#121722]/95 border border-slate-700/90 shadow-2xl text-center space-y-4 z-10"
+            className={`relative z-10 mx-4 w-full ${
+              isPdfDocumentByExtOrMime || documentPreviewText !== null ? 'max-w-4xl' : 'max-w-lg'
+            } max-h-[75dvh] p-5 sm:p-6 rounded-2xl bg-[#121722]/95 border border-slate-700/90 shadow-2xl flex flex-col gap-4`}
           >
-            <div className="w-12 h-12 rounded-2xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center mx-auto">
-              <FileText className="w-6 h-6" />
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                  <FileText className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h4 className="font-display text-base font-semibold text-white truncate">
+                    {item.title}
+                  </h4>
+                  <p className="text-xs text-slate-400 font-mono truncate tabular-nums">
+                    {item.nasPath} {item.fileSize ? `· ${item.fileSize}` : ''}
+                    {item.isOfflinePlayback ? ' · Offline auf Gerät' : ''}
+                  </p>
+                </div>
+              </div>
+              {item.mediaUrl && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {!item.mediaUrl.startsWith('blob:') && (
+                    <button
+                      type="button"
+                      onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Extern öffnen</span>
+                    </button>
+                  )}
+                  <a
+                    href={
+                      item.mediaUrl.startsWith('blob:')
+                        ? item.mediaUrl
+                        : `${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`
+                    }
+                    download={item.uploadedFileName || item.title}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Datei sichern</span>
+                  </a>
+                </div>
+              )}
             </div>
-            <div className="space-y-1">
-              <h4 className="font-display text-base font-semibold text-white">{item.title}</h4>
-              <p className="text-xs text-slate-400 font-mono truncate">
-                {item.nasPath} {item.fileSize ? `· ${item.fileSize}` : ''}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
-              >
-                <ExternalLink className="w-4 h-4" />
-                <span>In externer App öffnen</span>
-              </button>
-              <a
-                href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
-                download={item.uploadedFileName || undefined}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
-              >
-                <Download className="w-4 h-4 text-amber-400" />
-                <span>Datei herunterladen</span>
-              </a>
-            </div>
+
+            {item.mediaUrl && isPdfDocumentByExtOrMime ? (
+              <iframe
+                src={item.mediaUrl}
+                title={item.title}
+                className="w-full h-[54dvh] rounded-xl border border-slate-700 bg-white"
+              />
+            ) : documentPreviewLoading ? (
+              <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-300">
+                <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                <span>Dokumentvorschau wird geladen…</span>
+              </div>
+            ) : documentPreviewText !== null ? (
+              <pre className="flex-1 min-h-[16rem] max-h-[54dvh] overflow-auto rounded-xl bg-[#0B0E14] border border-slate-800 p-4 font-mono text-xs text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
+                {documentPreviewText}
+              </pre>
+            ) : (
+              <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 text-xs text-slate-300 space-y-2">
+                {item.synopsis && <p className="leading-relaxed">{item.synopsis}</p>}
+                {!item.mediaUrl && (
+                  <p className="text-slate-400">
+                    Offline-Metadaten sind auf diesem Gerät gespeichert. Sobald ein NAS-Stream oder
+                    eine hochgeladene Dokumentdatei verknüpft ist, wird der Dateiinhalt hier direkt
+                    im Player angezeigt.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -1446,14 +1532,24 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             </div>
           </div>
 
-          {/* Lokale Screenshot-Rückmeldung, Chromecast- oder Smart-Home-Hinweis nur im HUD */}
-          {(screenshotNotice ||
+          {/* Lokale Screenshot-Rückmeldung, Offline-Status, Chromecast- oder Smart-Home-Hinweis nur im HUD */}
+          {(item.isOfflinePlayback ||
+            screenshotNotice ||
             screenshotError ||
             isCastConnected ||
             smartPlaybackRate !== 1 ||
             smartMuted ||
             smartVolume !== 70) && (
             <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              {item.isOfflinePlayback && (
+                <div
+                  role="status"
+                  className="px-3 py-1.5 rounded-lg bg-emerald-950/90 border border-emerald-700/70 text-xs text-emerald-200 flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Offline vom Gerät</span>
+                </div>
+              )}
               {screenshotNotice && (
                 <div
                   role="status"

@@ -79,6 +79,7 @@ class MainActivity : ComponentActivity() {
             val onboardingBuffer by mainViewModel.onboardingBuffer.collectAsStateWithLifecycle()
             val savedServerUrl by mainViewModel.savedServerUrl.collectAsStateWithLifecycle()
             val unreadNotifications by mainViewModel.unreadNotificationsCount.collectAsStateWithLifecycle()
+            val offlineDownloads by mainViewModel.offlineDownloads.collectAsStateWithLifecycle()
             val avatarUri by mainViewModel.assistantAvatarUri.collectAsStateWithLifecycle()
 
             val activePlayback by mainViewModel.activePlayback.collectAsStateWithLifecycle()
@@ -128,6 +129,7 @@ class MainActivity : ComponentActivity() {
                             nasConnection = nasConnection,
                             onboardingBuffer = onboardingBuffer,
                             unreadNotifications = unreadNotifications,
+                            offlineDownloadsCount = offlineDownloads.size,
                             duckAssistantEnabled = preferences.duckAssistantEnabled,
                             snackbarHostState = snackbarHostState,
                             onNavigate = { route -> mainViewModel.navigateTo(route) },
@@ -141,6 +143,10 @@ class MainActivity : ComponentActivity() {
                                     assistantViewModel = assistantViewModel,
                                     user = user,
                                     preferences = preferences
+                                )
+                                EntenRoute.Downloads -> DownloadsScreen(
+                                    mainViewModel = mainViewModel,
+                                    onBackHome = backHome
                                 )
                                 EntenRoute.Calendar -> SeriesCalendarScreen(
                                     mainViewModel = mainViewModel,

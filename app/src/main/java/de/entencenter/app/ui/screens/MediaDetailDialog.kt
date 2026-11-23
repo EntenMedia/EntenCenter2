@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import de.entencenter.app.data.OfflineDownloadManager
 import de.entencenter.app.model.*
 import de.entencenter.app.ui.components.CoverArtwork
 import de.entencenter.app.ui.components.FskBadge
@@ -32,13 +33,19 @@ import kotlinx.coroutines.launch
 @Composable
 fun MediaDetailSheet(
     item: NasMediaItem,
+    offlineDownloads: List<OfflineDownloadEntry> = emptyList(),
+    offlineProgressMap: Map<String, OfflineDownloadProgress> = emptyMap(),
     onDismiss: () -> Unit,
     onPlay: (NasMediaItem, NasSeriesEpisode?) -> Unit,
     onAddToQueue: (NasMediaItem, NasSeriesEpisode?) -> Unit,
     onToggleWatchlist: () -> Unit,
     onMarkWatched: (NasSeriesEpisode?, Boolean, MarkWatchedDateOptions) -> Unit,
     onSearchOnlineMetadata: suspend (String, String) -> List<MediaOnlineSearchCandidate>,
-    onApplyMetadataUpdate: ((NasMediaItem) -> NasMediaItem) -> Unit
+    onApplyMetadataUpdate: ((NasMediaItem) -> NasMediaItem) -> Unit,
+    onDownloadOffline: (NasMediaItem, NasSeriesEpisode?) -> Unit = { _, _ -> },
+    onDownloadSeasonOffline: (NasMediaItem, Int) -> Unit = { _, _ -> },
+    onPlayOffline: (OfflineDownloadEntry) -> Unit = {},
+    onDeleteOffline: (String) -> Unit = {}
 ) {
     BackHandler { onDismiss() }
 
@@ -116,6 +123,22 @@ fun MediaDetailSheet(
                 }
             }
 
+            val offlineByKey = remember(offlineDownloads) {
+                offlineDownloads.associateBy { it.downloadKey }
+            }
+            val mainTargetEpisode = remember(item) {
+                if (item.kind == MediaKind.SERIES && item.episodes.isNotEmpty()) {
+                    item.episodes.firstOrNull {
+                        it.season == item.currentEpisode?.season && it.episode == item.currentEpisode?.episode
+                    } ?: item.episodes.first()
+                } else {
+                    null
+                }
+            }
+            val mainOfflineKey = OfflineDownloadManager.makeDownloadKey(item.id, mainTargetEpisode)
+            val mainOfflineEntry = offlineByKey[mainOfflineKey]
+            val mainOfflineProgress = offlineProgressMap[mainOfflineKey]
+
             // Primary action buttons
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -123,20 +146,85 @@ fun MediaDetailSheet(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Button(
-                    onClick = { onPlay(item, null) },
+                    onClick = { onPlay(item, mainTargetEpisode) },
                     modifier = Modifier.testTag("detail_play_button")
                 ) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
-                    Text("Abspielen")
+                    Text(
+                        when (item.kind) {
+                            MediaKind.IMAGE -> "Bild im Player"
+                            MediaKind.OTHER -> "Dokument öffnen"
+                            MediaKind.SERIES -> "Folge abspielen"
+                            else -> "Abspielen"
+                        }
+                    )
                 }
-                OutlinedButton(
-                    onClick = { onAddToQueue(item, null) },
-                    modifier = Modifier.testTag("detail_queue_button")
-                ) {
-                    Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Warteschlange")
+
+                when {
+                    mainOfflineProgress?.isDownloading == true -> {
+                        OutlinedButton(
+                            onClick = {},
+                            enabled = false,
+                            modifier = Modifier.testTag("detail_offline_progress_button")
+                        ) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                mainOfflineProgress.percent?.let { "Lädt $it%" }
+                                    ?: "Lädt ${OfflineDownloadManager.formatBytes(mainOfflineProgress.loadedBytes)}"
+                            )
+                        }
+                    }
+
+                    mainOfflineEntry != null -> {
+                        OutlinedButton(
+                            onClick = { onPlayOffline(mainOfflineEntry) },
+                            modifier = Modifier.testTag("detail_play_offline_button")
+                        ) {
+                            Icon(Icons.Rounded.DownloadDone, contentDescription = null, tint = ext.success)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Offline ansehen")
+                        }
+                        IconButton(
+                            onClick = { onDeleteOffline(mainOfflineKey) },
+                            modifier = Modifier.testTag("detail_delete_offline_button")
+                        ) {
+                            Icon(
+                                Icons.Rounded.Delete,
+                                contentDescription = "Offline-Download löschen",
+                                tint = ext.danger
+                            )
+                        }
+                    }
+
+                    else -> {
+                        OutlinedButton(
+                            onClick = { onDownloadOffline(item, mainTargetEpisode) },
+                            modifier = Modifier.testTag("detail_download_offline_button")
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (item.kind == MediaKind.SERIES) "Folge offline laden"
+                                else "Für offline speichern"
+                            )
+                        }
+                    }
+                }
+
+                if (item.kind != MediaKind.IMAGE && item.kind != MediaKind.OTHER) {
+                    OutlinedButton(
+                        onClick = { onAddToQueue(item, null) },
+                        modifier = Modifier.testTag("detail_queue_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.QueueMusic, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Warteschlange")
+                    }
                 }
                 OutlinedButton(
                     onClick = onToggleWatchlist,
@@ -149,16 +237,18 @@ fun MediaDetailSheet(
                     Spacer(Modifier.width(6.dp))
                     Text(if (item.inWatchlist) "Auf Merkliste" else "Merken")
                 }
-                OutlinedButton(
-                    onClick = {
-                        watchDateTarget = null
-                        showWatchDateDialog = true
-                    },
-                    modifier = Modifier.testTag("detail_mark_watched_button")
-                ) {
-                    Icon(Icons.Rounded.CheckCircleOutline, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Gesehen-Status")
+                if (item.kind != MediaKind.IMAGE && item.kind != MediaKind.OTHER) {
+                    OutlinedButton(
+                        onClick = {
+                            watchDateTarget = null
+                            showWatchDateDialog = true
+                        },
+                        modifier = Modifier.testTag("detail_mark_watched_button")
+                    ) {
+                        Icon(Icons.Rounded.CheckCircleOutline, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Gesehen-Status")
+                    }
                 }
                 OutlinedButton(
                     onClick = { showMetadataEditor = !showMetadataEditor },
@@ -280,13 +370,52 @@ fun MediaDetailSheet(
             }
 
             // Series Episodes
-            if (!item.episodes.isNullOrEmpty()) {
-                Text(
-                    text = "Episoden (${item.episodes.count { it.watched }}/${item.episodes.size} gesehen)",
-                    style = MaterialTheme.typography.titleLarge
-                )
+            if (item.episodes.isNotEmpty()) {
+                val seasons = remember(item.episodes) {
+                    item.episodes.map { it.season }.distinct().sorted()
+                }
+                var activeSeason by remember(item.id, seasons) {
+                    mutableIntStateOf(item.currentEpisode?.season ?: seasons.firstOrNull() ?: 1)
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Episoden (${item.episodes.count { it.watched }}/${item.episodes.size} gesehen)",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    OutlinedButton(
+                        onClick = { onDownloadSeasonOffline(item, activeSeason) }
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Staffel $activeSeason offline")
+                    }
+                }
+                if (seasons.size > 1) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        seasons.forEach { sNum ->
+                            FilterChip(
+                                selected = activeSeason == sNum,
+                                onClick = { activeSeason = sNum },
+                                label = { Text("Staffel $sNum") }
+                            )
+                        }
+                    }
+                }
+
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item.episodes.forEach { ep ->
+                    item.episodes.filter { it.season == activeSeason }.forEach { ep ->
+                        val epKey = OfflineDownloadManager.makeDownloadKey(item.id, ep)
+                        val epOffline = offlineByKey[epKey]
+                        val epProgress = offlineProgressMap[epKey]
+
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                             shape = RoundedCornerShape(12.dp),
@@ -313,11 +442,54 @@ fun MediaDetailSheet(
                                         )
                                     }
                                     Text(
-                                        text = "${ep.durationMinutes} Min. ${if (ep.fileSize.isNotBlank()) "· ${ep.fileSize}" else ""}",
+                                        text = buildString {
+                                            append("${ep.durationMinutes} Min.")
+                                            if (ep.fileSize.isNotBlank()) append(" · ${ep.fileSize}")
+                                            if (epOffline != null) append(" · Offline bereit")
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (epOffline != null) ext.success else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+
+                                when {
+                                    epProgress?.isDownloading == true -> {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier
+                                                .padding(horizontal = 8.dp)
+                                                .size(20.dp)
+                                        )
+                                    }
+
+                                    epOffline != null -> {
+                                        IconButton(onClick = { onPlayOffline(epOffline) }) {
+                                            Icon(
+                                                Icons.Rounded.DownloadDone,
+                                                contentDescription = "Offline ansehen",
+                                                tint = ext.success
+                                            )
+                                        }
+                                        IconButton(onClick = { onDeleteOffline(epKey) }) {
+                                            Icon(
+                                                Icons.Rounded.Delete,
+                                                contentDescription = "Offline-Folge löschen",
+                                                tint = ext.danger
+                                            )
+                                        }
+                                    }
+
+                                    else -> {
+                                        IconButton(onClick = { onDownloadOffline(item, ep) }) {
+                                            Icon(
+                                                Icons.Rounded.Download,
+                                                contentDescription = "Folge offline speichern",
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                }
+
                                 IconButton(
                                     onClick = {
                                         if (ep.watched) {

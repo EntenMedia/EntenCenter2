@@ -47,6 +47,7 @@ import {
   Globe,
   Images,
   Calendar,
+  Download,
 } from 'lucide-react';
 import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
 import { AssistantAvatarImage } from './AssistantAvatarImage';
@@ -70,9 +71,12 @@ import {
   NasMediaItem,
   NasSavedCollection,
   NasSeriesEpisode,
+  OfflineDownloadEntry,
+  OfflineDownloadProgress,
 } from '../types/marcente';
 import { useDeviceDisplay } from '../lib/deviceDisplay';
 import { parseSeriesEpisodeInfo } from '../lib/mediaGrouping';
+import { formatOfflineBytes, makeOfflineDownloadKey } from '../lib/offlineDownloadStore';
 import {
   cleanMediaTitleForLookup,
   fetchExtraCoverCandidatesForMedia,
@@ -129,6 +133,12 @@ interface MediaLibraryViewProps {
   enrichingMetadata?: boolean;
   onRunNasScan?: () => void;
   scanningNas?: boolean;
+  offlineDownloads?: Record<string, OfflineDownloadEntry>;
+  offlineProgressMap?: Record<string, OfflineDownloadProgress>;
+  onDownloadOffline?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onDownloadSeasonOffline?: (item: NasMediaItem, season: number) => void;
+  onPlayOffline?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onDeleteOffline?: (downloadKey: string) => void;
 }
 
 type MediaRowKey = Exclude<HomeRowKey, 'ask_duck' | 'recommendations' | 'duck_radar'>;
@@ -498,6 +508,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   enrichingMetadata = false,
   onRunNasScan,
   scanningNas = false,
+  offlineDownloads = {},
+  offlineProgressMap = {},
+  onDownloadOffline,
+  onDownloadSeasonOffline,
+  onPlayOffline,
+  onDeleteOffline,
 }) => {
   const displayInfo = useDeviceDisplay();
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
@@ -3944,59 +3960,165 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => onToggleWatchlist(selectedMedia.id)}
-                      aria-pressed={Boolean(selectedMedia.inWatchlist)}
-                      className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                        selectedMedia.inWatchlist
-                          ? 'bg-amber-400/15 border-amber-400/60 text-amber-300 hover:bg-amber-400/25'
-                          : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:border-amber-400/60 hover:text-white'
-                      }`}
-                    >
-                      <Bookmark
-                        className={`w-3.5 h-3.5 ${selectedMedia.inWatchlist ? 'fill-current text-amber-400' : ''}`}
-                      />
-                      <span>
-                        {selectedMedia.inWatchlist ? 'Auf Watchlist' : 'Zur Watchlist'}
-                      </span>
-                    </button>
-
-                    {selectedMedia.kind !== 'image' && selectedMedia.kind !== 'other' ? (
                       <button
                         type="button"
-                        onClick={() => {
-                          const target = selectedMedia;
-                          setSelectedMediaId(null);
-                          onPlayItem(target);
-                        }}
-                        className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                        onClick={() => onToggleWatchlist(selectedMedia.id)}
+                        aria-pressed={Boolean(selectedMedia.inWatchlist)}
+                        className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                          selectedMedia.inWatchlist
+                            ? 'bg-amber-400/15 border-amber-400/60 text-amber-300 hover:bg-amber-400/25'
+                            : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:border-amber-400/60 hover:text-white'
+                        }`}
                       >
-                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <Bookmark
+                          className={`w-3.5 h-3.5 ${selectedMedia.inWatchlist ? 'fill-current text-amber-400' : ''}`}
+                        />
                         <span>
-                          {selectedMedia.kind === 'series'
-                            ? 'Aktuelle Folge fortsetzen'
-                            : selectedMedia.kind === 'music'
-                              ? audioPlayerMode === 'external'
-                                ? 'Im externen Player öffnen'
-                                : 'Musik abspielen'
-                              : selectedMedia.kind === 'video'
-                                ? 'Video abspielen'
-                                : 'Film abspielen'}
+                          {selectedMedia.inWatchlist ? 'Auf Watchlist' : 'Zur Watchlist'}
                         </span>
                       </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedMediaId(null)}
-                        className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Vorschau schließen</span>
-                      </button>
-                    )}
+
+                    {(() => {
+                      const targetEpisodeForMain =
+                        selectedMedia.kind === 'series' && selectedMedia.episodes?.length
+                          ? (selectedMedia.episodes.find(
+                              (ep) =>
+                                ep.season === selectedMedia.currentEpisode?.season &&
+                                ep.episode === selectedMedia.currentEpisode?.episode
+                            ) ?? selectedMedia.episodes[0])
+                          : undefined;
+                      const mainOfflineKey = makeOfflineDownloadKey(
+                        selectedMedia.id,
+                        targetEpisodeForMain
+                      );
+                      const mainOfflineEntry = offlineDownloads[mainOfflineKey];
+                      const mainOfflineProgress = offlineProgressMap[mainOfflineKey];
+                      const isDownloadingMain = mainOfflineProgress?.status === 'downloading';
+
+                      if (!onDownloadOffline) return null;
+
+                      if (isDownloadingMain) {
+                        return (
+                          <button
+                            type="button"
+                            disabled
+                            className="px-3 py-2 rounded-lg bg-sky-500/15 border border-sky-400/50 text-sky-200 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap tabular-nums"
+                          >
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                            <span>
+                              Lädt
+                              {typeof mainOfflineProgress.percent === 'number'
+                                ? ` ${mainOfflineProgress.percent}%`
+                                : mainOfflineProgress.loadedBytes > 0
+                                  ? ` (${formatOfflineBytes(mainOfflineProgress.loadedBytes)})`
+                                  : '…'}
+                            </span>
+                          </button>
+                        );
+                      }
+
+                      if (mainOfflineEntry) {
+                        return (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const target = selectedMedia;
+                                setSelectedMediaId(null);
+                                if (onPlayOffline) {
+                                  onPlayOffline(target, targetEpisodeForMain);
+                                } else {
+                                  onPlayItem(target, targetEpisodeForMain);
+                                }
+                              }}
+                              className="px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/50 text-emerald-200 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>
+                                {selectedMedia.kind === 'series'
+                                  ? 'Folge offline ansehen'
+                                  : 'Offline ansehen'}
+                              </span>
+                            </button>
+                            {onDeleteOffline && (
+                              <button
+                                type="button"
+                                onClick={() => onDeleteOffline(mainOfflineKey)}
+                                title="Heruntergeladene Offline-Datei vom Gerät löschen"
+                                aria-label="Offline-Download löschen"
+                                className="p-2 rounded-lg bg-[#0B0E14] hover:bg-rose-950/70 border border-slate-700 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => onDownloadOffline(selectedMedia, targetEpisodeForMain)}
+                          className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-sky-400/60 text-slate-200 hover:text-sky-200 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5 text-sky-400" />
+                          <span>
+                            {selectedMedia.kind === 'series'
+                              ? 'Aktuelle Folge offline speichern'
+                              : 'Für offline speichern'}
+                          </span>
+                        </button>
+                      );
+                    })()}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = selectedMedia;
+                        setSelectedMediaId(null);
+                        onPlayItem(target);
+                      }}
+                      className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>
+                        {selectedMedia.kind === 'series'
+                          ? 'Aktuelle Folge fortsetzen'
+                          : selectedMedia.kind === 'music'
+                            ? audioPlayerMode === 'external'
+                              ? 'Im externen Player öffnen'
+                              : 'Musik abspielen'
+                            : selectedMedia.kind === 'video'
+                              ? 'Video abspielen'
+                              : selectedMedia.kind === 'image'
+                                ? 'Bild im Player ansehen'
+                                : selectedMedia.kind === 'other'
+                                  ? 'Dokument im Player öffnen'
+                                  : 'Film abspielen'}
+                      </span>
+                    </button>
                   </div>
                 </div>
+                {(() => {
+                  const targetEpisodeForMain =
+                    selectedMedia.kind === 'series' && selectedMedia.episodes?.length
+                      ? (selectedMedia.episodes.find(
+                          (ep) =>
+                            ep.season === selectedMedia.currentEpisode?.season &&
+                            ep.episode === selectedMedia.currentEpisode?.episode
+                        ) ?? selectedMedia.episodes[0])
+                      : undefined;
+                  const mainKey = makeOfflineDownloadKey(selectedMedia.id, targetEpisodeForMain);
+                  const errProg = offlineProgressMap[mainKey];
+                  if (errProg?.status === 'error' && errProg.error) {
+                    return (
+                      <p className="text-xs text-rose-300 bg-rose-950/50 border border-rose-800/60 rounded-lg px-3 py-2">
+                        Offline-Download fehlgeschlagen: {errProg.error}
+                      </p>
+                    );
+                  }
+                  return null;
+                })()}
               </div>
             </div>
 
@@ -4004,9 +4126,21 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             {selectedMedia.kind === 'series' && selectedMedia.episodes && (
               <div className="p-5 sm:p-6 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h4 className="font-display text-sm font-semibold text-white">
-                    Verfügbare Folgen auf dem NAS
-                  </h4>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <h4 className="font-display text-sm font-semibold text-white">
+                      Verfügbare Folgen auf dem NAS
+                    </h4>
+                    {onDownloadSeasonOffline && (
+                      <button
+                        type="button"
+                        onClick={() => onDownloadSeasonOffline(selectedMedia, activeSeason)}
+                        className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-sky-400/60 text-xs font-medium text-sky-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5 text-sky-400" />
+                        <span>Staffel {activeSeason} offline laden</span>
+                      </button>
+                    )}
+                  </div>
                   {availableSeasons.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg">
                       {availableSeasons.map((seasonNum) => (
@@ -4035,6 +4169,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         selectedMedia.currentEpisode?.season === ep.season &&
                         selectedMedia.currentEpisode?.episode === ep.episode;
                       const stillSrc = ep.screenshotUrl ?? selectedMedia.coverUrl;
+                      const epDownloadKey = makeOfflineDownloadKey(selectedMedia.id, ep);
+                      const epOfflineEntry = offlineDownloads[epDownloadKey];
+                      const epOfflineProgress = offlineProgressMap[epDownloadKey];
                       return (
                         <div
                           key={`S${ep.season}E${ep.episode}`}
@@ -4100,6 +4237,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                     Aktuell
                                   </span>
                                 )}
+                                {epOfflineEntry && (
+                                  <span className="text-[11px] text-sky-300 font-medium shrink-0">
+                                    · Offline bereit
+                                  </span>
+                                )}
                               </div>
 
                               <p className="text-xs text-slate-300 leading-relaxed line-clamp-2">
@@ -4109,6 +4251,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                               <p className="text-[11px] font-mono text-slate-500 truncate tabular-nums">
                                 {ep.durationMinutes} Min. · {ep.fileSize} · {ep.nasPath}
                               </p>
+                              {epOfflineProgress?.status === 'error' && epOfflineProgress.error && (
+                                <p className="text-[11px] text-rose-300">{epOfflineProgress.error}</p>
+                              )}
                             </div>
                           </div>
 
@@ -4165,6 +4310,63 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                   : '+ Warteschlange'}
                               </span>
                             </button>
+
+                            {onDownloadOffline && (
+                              epOfflineProgress?.status === 'downloading' ? (
+                                <button
+                                  type="button"
+                                  disabled
+                                  className="px-3 py-1.5 rounded-lg bg-sky-500/15 border border-sky-400/50 text-sky-200 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap tabular-nums"
+                                >
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                                  <span>
+                                    Lädt
+                                    {typeof epOfflineProgress.percent === 'number'
+                                      ? ` ${epOfflineProgress.percent}%`
+                                      : '…'}
+                                  </span>
+                                </button>
+                              ) : epOfflineEntry ? (
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const target = selectedMedia;
+                                      setSelectedMediaId(null);
+                                      if (onPlayOffline) {
+                                        onPlayOffline(target, ep);
+                                      } else {
+                                        onPlayItem(target, ep);
+                                      }
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/50 text-emerald-200 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span>Offline ansehen</span>
+                                  </button>
+                                  {onDeleteOffline && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onDeleteOffline(epDownloadKey)}
+                                      title="Heruntergeladene Folge löschen"
+                                      aria-label="Heruntergeladene Folge löschen"
+                                      className="p-1.5 rounded-lg bg-[#121722] hover:bg-rose-950/70 border border-slate-700 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 transition-colors"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => onDownloadOffline(selectedMedia, ep)}
+                                  className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 hover:border-sky-400/60 text-slate-200 hover:text-sky-200 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                                >
+                                  <Download className="w-3.5 h-3.5 text-sky-400" />
+                                  <span>Offline laden</span>
+                                </button>
+                              )
+                            )}
 
                             <button
                               type="button"

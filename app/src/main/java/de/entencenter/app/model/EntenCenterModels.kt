@@ -1001,6 +1001,43 @@ data class AndroidApkArtifactCandidate(
     val runHtmlUrl: String
 )
 
+@Serializable
+data class OfflineDownloadEntry(
+    val downloadKey: String,
+    val mediaId: String,
+    val title: String,
+    val kind: MediaKind,
+    val genre: String = "",
+    val year: Int = 2026,
+    val coverUrl: String = "",
+    val coverKey: String? = null,
+    val synopsis: String = "",
+    val nasPath: String = "",
+    val fileName: String = "",
+    val mimeType: String = "application/octet-stream",
+    val fileFormat: String? = null,
+    val fileSizeLabel: String? = null,
+    val byteSize: Long = 0L,
+    val localFilePath: String = "",
+    val hasMediaFile: Boolean = false,
+    val downloadedAt: String = "",
+    val totalDurationMinutes: Int = 0,
+    val fsk: FskLevel = FskLevel.FSK_0,
+    val episode: NasSeriesEpisode? = null,
+    val mediaSnapshot: NasMediaItem
+)
+
+data class OfflineDownloadProgress(
+    val downloadKey: String,
+    val mediaId: String,
+    val title: String,
+    val isDownloading: Boolean = false,
+    val loadedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+    val percent: Int? = null,
+    val error: String? = null
+)
+
 sealed interface UiState<out T> {
     data object Idle : UiState<Nothing>
     data object Loading : UiState<Nothing>
@@ -1018,6 +1055,11 @@ sealed interface EntenRoute {
         override val routeKey = "library"
         override val title = "EntenTheke"
         override val subtitle = "Filme, Serien und zuletzt gesehene Inhalte vom NAS & Vault"
+    }
+    data object Downloads : EntenRoute {
+        override val routeKey = "downloads"
+        override val title = "Enten Download"
+        override val subtitle = "Heruntergeladene Filme, Serien-Episoden, Audio, Videos & Dokumente"
     }
     data object Calendar : EntenRoute {
         override val routeKey = "calendar"
@@ -1067,6 +1109,7 @@ sealed interface EntenRoute {
 
     companion object {
         fun fromKey(key: String?): EntenRoute = when (key) {
+            Downloads.routeKey -> Downloads
             Calendar.routeKey -> Calendar
             Filmstarts.routeKey -> Filmstarts
             Statistics.routeKey -> Statistics

@@ -48,6 +48,7 @@ val primaryEntenNavItems = listOf(
 
 fun allEntenNavItems(isAdmin: Boolean, duckAssistantEnabled: Boolean): List<EntenNavItem> = buildList {
     add(EntenNavItem(EntenRoute.Library, "EntenTheke", Icons.Rounded.VideoLibrary, "nav_library"))
+    add(EntenNavItem(EntenRoute.Downloads, "Enten Download", Icons.Rounded.DownloadForOffline, "nav_downloads"))
     add(EntenNavItem(EntenRoute.Calendar, "Serienkalender", Icons.Rounded.CalendarMonth, "nav_calendar"))
     add(EntenNavItem(EntenRoute.Filmstarts, "Filmstarts DE", Icons.Rounded.Movie, "nav_filmstarts"))
     add(EntenNavItem(EntenRoute.Statistics, "Statistiken", Icons.Rounded.BarChart, "nav_statistics"))
@@ -72,6 +73,7 @@ fun EntenAdaptiveShell(
     nasConnection: NasConnectionConfig,
     onboardingBuffer: LocalOnboardingBuffer?,
     unreadNotifications: Int,
+    offlineDownloadsCount: Int = 0,
     duckAssistantEnabled: Boolean,
     snackbarHostState: SnackbarHostState,
     onNavigate: (EntenRoute) -> Unit,
@@ -126,12 +128,20 @@ fun EntenAdaptiveShell(
                             selected = currentRoute == item.route,
                             onClick = { onNavigate(item.route) },
                             icon = {
-                                if (item.route == EntenRoute.Notifications && unreadNotifications > 0) {
-                                    BadgedBox(badge = { Badge { Text(unreadNotifications.toString()) } }) {
+                                when {
+                                    item.route == EntenRoute.Notifications && unreadNotifications > 0 -> {
+                                        BadgedBox(badge = { Badge { Text(unreadNotifications.toString()) } }) {
+                                            Icon(item.icon, contentDescription = item.label)
+                                        }
+                                    }
+                                    item.route == EntenRoute.Downloads && offlineDownloadsCount > 0 -> {
+                                        BadgedBox(badge = { Badge { Text(offlineDownloadsCount.toString()) } }) {
+                                            Icon(item.icon, contentDescription = item.label)
+                                        }
+                                    }
+                                    else -> {
                                         Icon(item.icon, contentDescription = item.label)
                                     }
-                                } else {
-                                    Icon(item.icon, contentDescription = item.label)
                                 }
                             },
                             label = {
@@ -331,6 +341,7 @@ fun EntenAdaptiveShell(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -376,6 +387,8 @@ fun EntenAdaptiveShell(
                             )
                             if (item.route == EntenRoute.Notifications && unreadNotifications > 0) {
                                 Badge { Text(unreadNotifications.toString()) }
+                            } else if (item.route == EntenRoute.Downloads && offlineDownloadsCount > 0) {
+                                Badge { Text(offlineDownloadsCount.toString()) }
                             }
                         }
                     }

@@ -80,6 +80,8 @@ import {
   NasSeriesEpisode,
   NasStorageStats,
   NasUser,
+  OfflineDownloadEntry,
+  OfflineDownloadProgress,
   PlaybackQueueItem,
   SeriesCalendarResponse,
   SeriesLookupCandidate,
@@ -193,6 +195,16 @@ import {
   type NasBackendProvisionTarget,
 } from './components/NasBackendProvisionDialog';
 
+import {
+  clearAllOfflineDownloads,
+  deleteOfflineDownload,
+  deleteSeriesOfflineDownloads,
+  downloadMediaForOffline,
+  getOfflineBlobUrl,
+  listOfflineDownloads,
+  makeOfflineDownloadKey,
+} from './lib/offlineDownloadStore';
+
 const SeriesCalendarView = lazy(() =>
   import('./components/SeriesCalendarView').then((m) => ({ default: m.SeriesCalendarView }))
 );
@@ -223,6 +235,9 @@ const NotificationsView = lazy(() =>
 const SystemUpdateView = lazy(() =>
   import('./components/SystemUpdateView').then((m) => ({ default: m.SystemUpdateView }))
 );
+const DownloadsView = lazy(() =>
+  import('./components/DownloadsView').then((m) => ({ default: m.DownloadsView }))
+);
 
 const ViewLoadingFallback: React.FC = () => (
   <div className="flex items-center justify-center py-20 text-xs text-slate-400">
@@ -235,6 +250,7 @@ const ViewLoadingFallback: React.FC = () => (
 
 type SectionId =
   | 'library'
+  | 'downloads'
   | 'calendar'
   | 'filmstarts'
   | 'statistics'
@@ -254,6 +270,10 @@ const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
   library: {
     title: 'EntenTheke',
     subtitle: 'Filme, Serien und zuletzt gesehene Inhalte direkt vom zentralen Vault',
+  },
+  downloads: {
+    title: 'Enten Download',
+    subtitle: 'Heruntergeladene Filme, Serien-Episoden, Audio, Videos & Dokumente offline auf diesem Gerät',
   },
   calendar: {
     title: 'Serienkalender (DE-Raum)',
@@ -1303,6 +1323,11 @@ export default function App() {
   const bridgeEnrichInFlightRef = useRef(false);
 
   const [activePlayerItem, setActivePlayerItem] = useState<NasMediaItem | null>(null);
+  const [offlineDownloadsList, setOfflineDownloadsList] = useState<OfflineDownloadEntry[]>([]);
+  const [offlineProgressMap, setOfflineProgressMap] = useState<
+    Record<string, OfflineDownloadProgress>
+  >({});
+  const activeOfflineBlobUrlRef = useRef<string | null>(null);
   const [homeResetSignal, setHomeResetSignal] = useState(0);
   const [externalAudioItem, setExternalAudioItem] = useState<NasMediaItem | null>(null);
   const [copiedAudioPath, setCopiedAudioPath] = useState(false);
@@ -1313,6 +1338,33 @@ export default function App() {
   const [assistantAvatarUrl, setAssistantAvatarUrl] = useState<string>(
     DEFAULT_ASSISTANT_AVATAR_URL
   );
+
+  const offlineDownloadsMap = useMemo(() => {
+    const map: Record<string, OfflineDownloadEntry> = {};
+    for (const entry of offlineDownloadsList) {
+      map[entry.downloadKey] = entry;
+    }
+    return map;
+  }, [offlineDownloadsList]);
+
+  const refreshOfflineDownloads = useCallback(async () => {
+    try {
+      const entries = await listOfflineDownloads();
+      setOfflineDownloadsList(entries);
+    } catch {
+      // IndexedDB im aktuellen Browser-Kontext ggf. nicht verfügbar
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshOfflineDownloads();
+    return () => {
+      if (activeOfflineBlobUrlRef.current) {
+        URL.revokeObjectURL(activeOfflineBlobUrlRef.current);
+        activeOfflineBlobUrlRef.current = null;
+      }
+    };
+  }, [refreshOfflineDownloads]);
 
   useEffect(() => {
     const mode = preferences.autoTheme?.mode ?? 'off';
@@ -3680,18 +3732,174 @@ export default function App() {
     [activeBridgeTarget, token]
   );
 
+  const setActivePlayerWithBlobCleanup = useCallback((nextItem: NasMediaItem | null) => {
+    const prevUrl = activeOfflineBlobUrlRef.current;
+    const nextUrl = nextItem?.mediaUrl?.startsWith('blob:') ? nextItem.mediaUrl : null;
+    if (prevUrl && prevUrl !== nextUrl) {
+      URL.revokeObjectURL(prevUrl);
+    }
+    activeOfflineBlobUrlRef.current = nextUrl;
+    setActivePlayerItem(nextItem);
+  }, []);
+
+  const handlePlayOfflineEntry = useCallback(
+    async (entry: OfflineDownloadEntry) => {
+      const resolvedBlob = await getOfflineBlobUrl(entry.downloadKey).catch(() => null);
+      const snapshot = entry.mediaSnapshot;
+      const playableOffline: NasMediaItem = {
+        ...snapshot,
+        mediaUrl: resolvedBlob?.url,
+        isOfflinePlayback: true,
+      };
+      setActivePlayerWithBlobCleanup(playableOffline);
+      void syncActiveMediaToSmartHome(playableOffline.id, playableOffline.title, 'PLAYING');
+    },
+    [setActivePlayerWithBlobCleanup, syncActiveMediaToSmartHome]
+  );
+
+  const handlePlayOffline = useCallback(
+    (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+      const key = makeOfflineDownloadKey(item.id, episode);
+      const entry = offlineDownloadsMap[key];
+      if (entry) {
+        void handlePlayOfflineEntry(entry);
+        return;
+      }
+      const fallbackPlayable: NasMediaItem = {
+        ...buildPlayableMediaItem(item, episode),
+        isOfflinePlayback: true,
+      };
+      setActivePlayerWithBlobCleanup(fallbackPlayable);
+      void syncActiveMediaToSmartHome(fallbackPlayable.id, fallbackPlayable.title, 'PLAYING');
+    },
+    [
+      handlePlayOfflineEntry,
+      offlineDownloadsMap,
+      setActivePlayerWithBlobCleanup,
+      syncActiveMediaToSmartHome,
+    ]
+  );
+
+  const handleDownloadOffline = useCallback(
+    async (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+      const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(item, episode));
+      const key = makeOfflineDownloadKey(item.id, episode);
+      try {
+        await downloadMediaForOffline({
+          item,
+          episode,
+          streamUrl: playable.mediaUrl,
+          onProgress: (progress) => {
+            setOfflineProgressMap((prev) => ({
+              ...prev,
+              [progress.downloadKey]: progress,
+            }));
+          },
+        });
+        setOfflineProgressMap((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        await refreshOfflineDownloads();
+      } catch (err) {
+        setOfflineProgressMap((prev) => ({
+          ...prev,
+          [key]: {
+            downloadKey: key,
+            mediaId: item.id,
+            title: episode ? `${item.title} · S${episode.season}E${episode.episode}` : item.title,
+            status: 'error',
+            loadedBytes: 0,
+            totalBytes: null,
+            percent: null,
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Datei konnte nicht offline gespeichert werden.',
+          },
+        }));
+      }
+    },
+    [enrichPlayableItemWithStreamUrl, refreshOfflineDownloads]
+  );
+
+  const handleDownloadSeasonOffline = useCallback(
+    async (item: NasMediaItem, season: number) => {
+      const seasonEpisodes = (item.episodes ?? []).filter((ep) => ep.season === season);
+      for (const ep of seasonEpisodes) {
+        const key = makeOfflineDownloadKey(item.id, ep);
+        if (!offlineDownloadsMap[key]) {
+          await handleDownloadOffline(item, ep);
+        }
+      }
+    },
+    [handleDownloadOffline, offlineDownloadsMap]
+  );
+
+  const handleDeleteOffline = useCallback(
+    async (downloadKey: string) => {
+      await deleteOfflineDownload(downloadKey).catch(() => null);
+      setOfflineProgressMap((prev) => {
+        if (!(downloadKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[downloadKey];
+        return next;
+      });
+      await refreshOfflineDownloads();
+    },
+    [refreshOfflineDownloads]
+  );
+
+  const handleDeleteSeriesOffline = useCallback(
+    async (mediaId: string) => {
+      await deleteSeriesOfflineDownloads(mediaId).catch(() => null);
+      await refreshOfflineDownloads();
+    },
+    [refreshOfflineDownloads]
+  );
+
+  const handleClearAllOffline = useCallback(async () => {
+    await clearAllOfflineDownloads().catch(() => null);
+    setOfflineProgressMap({});
+    await refreshOfflineDownloads();
+  }, [refreshOfflineDownloads]);
+
   const handlePlayItem = useCallback(
     (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+      const targetEpisode =
+        episode ??
+        (item.kind === 'series' && item.episodes?.length && item.currentEpisode
+          ? item.episodes.find(
+              (ep) =>
+                ep.season === item.currentEpisode?.season &&
+                ep.episode === item.currentEpisode?.episode
+            )
+          : undefined);
+      const offlineKey = makeOfflineDownloadKey(item.id, targetEpisode ?? episode);
+      const offlineEntry = offlineDownloadsMap[offlineKey];
+      if (offlineEntry) {
+        void handlePlayOfflineEntry(offlineEntry);
+        return;
+      }
+
       const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(item, episode));
       if (playable.kind === 'music' && preferences.audioPlayerMode === 'external') {
         setCopiedAudioPath(false);
         setExternalAudioItem(playable);
         return;
       }
-      setActivePlayerItem(playable);
+      setActivePlayerWithBlobCleanup(playable);
       void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
     },
-    [enrichPlayableItemWithStreamUrl, preferences.audioPlayerMode, syncActiveMediaToSmartHome]
+    [
+      enrichPlayableItemWithStreamUrl,
+      handlePlayOfflineEntry,
+      offlineDownloadsMap,
+      preferences.audioPlayerMode,
+      setActivePlayerWithBlobCleanup,
+      syncActiveMediaToSmartHome,
+    ]
   );
 
   const handleLaunchExternalM3u = (item: NasMediaItem) => {
@@ -3761,7 +3969,7 @@ export default function App() {
   };
 
   const handlePlaybackEnded = () => {
-    setActivePlayerItem(null);
+    setActivePlayerWithBlobCleanup(null);
     setSection('library');
     setHomeResetSignal((n) => n + 1);
   };
@@ -3769,13 +3977,13 @@ export default function App() {
   const handlePlayNextInQueue = () => {
     setPlaybackQueue((prev) => {
       if (prev.length === 0) {
-        setActivePlayerItem(null);
+        setActivePlayerWithBlobCleanup(null);
         setSection('library');
         setHomeResetSignal((n) => n + 1);
         return prev;
       }
       const [next, ...rest] = prev;
-      setActivePlayerItem(enrichPlayableItemWithStreamUrl(next.media));
+      setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(next.media));
       return rest;
     });
   };
@@ -4772,6 +4980,12 @@ export default function App() {
 
   const navItems: Array<NavLeafItem | NavGroupItem> = [
     { id: 'library', label: 'EntenTheke', icon: Film },
+    {
+      id: 'downloads',
+      label: 'Enten Download',
+      icon: Download,
+      badge: offlineDownloadsList.length > 0 ? offlineDownloadsList.length : undefined,
+    },
     {
       id: 'calendar-group',
       label: 'Kalender',
@@ -6077,10 +6291,28 @@ export default function App() {
               enrichingMetadata={enrichingMetadata}
               onRunNasScan={handleRunNasScan}
               scanningNas={scanningNas}
+              offlineDownloads={offlineDownloadsMap}
+              offlineProgressMap={offlineProgressMap}
+              onDownloadOffline={handleDownloadOffline}
+              onDownloadSeasonOffline={handleDownloadSeasonOffline}
+              onPlayOffline={handlePlayOffline}
+              onDeleteOffline={handleDeleteOffline}
             />
           )}
 
           <Suspense fallback={<ViewLoadingFallback />}>
+            {section === 'downloads' && (
+              <DownloadsView
+                downloads={offlineDownloadsList}
+                progressMap={offlineProgressMap}
+                onPlayEntry={(entry) => void handlePlayOfflineEntry(entry)}
+                onDeleteEntry={(key) => void handleDeleteOffline(key)}
+                onDeleteSeries={(mediaId) => void handleDeleteSeriesOffline(mediaId)}
+                onClearAll={() => void handleClearAllOffline()}
+                onGoToLibrary={() => setSection('library')}
+              />
+            )}
+
             {section === 'calendar' && (
               <SeriesCalendarView
                 releases={calendarReleases}
@@ -6258,7 +6490,7 @@ export default function App() {
             seekBackwardSec={preferences.playerSeekBackwardSec ?? 30}
             seekForwardSec={preferences.playerSeekForwardSec ?? 30}
             onClose={() => {
-              setActivePlayerItem(null);
+              setActivePlayerWithBlobCleanup(null);
               void syncActiveMediaToSmartHome(null, null, 'IDLE');
             }}
             onPlaybackEnded={handlePlaybackEnded}

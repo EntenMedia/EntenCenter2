@@ -41,6 +41,8 @@ fun MediaLibraryScreen(
     val calendarReleases by mainViewModel.calendarReleases.collectAsStateWithLifecycle()
     val filmStarts by mainViewModel.filmStarts.collectAsStateWithLifecycle()
     val avatarUri by mainViewModel.assistantAvatarUri.collectAsStateWithLifecycle()
+    val offlineDownloads by mainViewModel.offlineDownloads.collectAsStateWithLifecycle()
+    val offlineProgressMap by mainViewModel.offlineProgressMap.collectAsStateWithLifecycle()
 
     val askDuckState by assistantViewModel.askDuckState.collectAsStateWithLifecycle()
     val recsState by assistantViewModel.recommendationsState.collectAsStateWithLifecycle()
@@ -369,6 +371,8 @@ fun MediaLibraryScreen(
         val liveItem = catalog.firstOrNull { it.id == currentSelected.id } ?: currentSelected
         MediaDetailSheet(
             item = liveItem,
+            offlineDownloads = offlineDownloads,
+            offlineProgressMap = offlineProgressMap,
             onDismiss = { selectedMedia = null },
             onPlay = { item, ep ->
                 selectedMedia = null
@@ -380,7 +384,14 @@ fun MediaLibraryScreen(
                 mainViewModel.markWatchedState(liveItem, ep, watched, opts)
             },
             onSearchOnlineMetadata = { q, kind -> mainViewModel.searchMediaOnline(q, kind) },
-            onApplyMetadataUpdate = { updater -> mainViewModel.updateMediaMetadata(liveItem.id, updater) }
+            onApplyMetadataUpdate = { updater -> mainViewModel.updateMediaMetadata(liveItem.id, updater) },
+            onDownloadOffline = { item, ep -> mainViewModel.downloadForOffline(item, ep) },
+            onDownloadSeasonOffline = { item, season -> mainViewModel.downloadSeasonForOffline(item, season) },
+            onPlayOffline = { entry ->
+                selectedMedia = null
+                mainViewModel.playOfflineDownload(entry)
+            },
+            onDeleteOffline = { key -> mainViewModel.deleteOfflineDownload(key) }
         )
     }
 }

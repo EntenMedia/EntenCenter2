@@ -83,6 +83,7 @@ export interface NasMediaItem {
   manualKindLock?: boolean;
   releaseDate?: string;
   watchedWithoutDate?: boolean;
+  isOfflinePlayback?: boolean;
 }
 
 export type WatchDateSelectionMode = 'now' | 'release' | 'custom' | 'without_date';
@@ -1639,3 +1640,50 @@ export interface NasMediaFolderScanResult {
   mediaBreakdown?: NasMediaFolderScanBreakdown;
   error?: string;
 }
+
+export type OfflineDownloadCategory = MediaKind;
+
+export interface OfflineDownloadEntry {
+  downloadKey: string;
+  mediaId: string;
+  title: string;
+  kind: OfflineDownloadCategory;
+  genre: string;
+  year: number;
+  coverUrl: string;
+  synopsis: string;
+  nasPath: string;
+  fileName: string;
+  mimeType: string;
+  fileFormat?: string;
+  fileSizeLabel?: string;
+  byteSize: number;
+  hasMediaBlob: boolean;
+  sourceUrl?: string;
+  downloadedAt: string;
+  totalDurationMinutes: number;
+  fsk?: FskLevel;
+  episode?: {
+    season: number;
+    episode: number;
+    title: string;
+    summary: string;
+    durationMinutes: number;
+    nasPath: string;
+    fileSize: string;
+    screenshotUrl?: string;
+  };
+  mediaSnapshot: NasMediaItem;
+}
+
+export interface OfflineDownloadProgress {
+  downloadKey: string;
+  mediaId: string;
+  title: string;
+  status: 'downloading' | 'error';
+  loadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  error?: string;
+}
+

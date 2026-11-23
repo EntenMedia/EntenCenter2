@@ -949,6 +949,13 @@ class EntenCenterRepository(
         if (httpUrl.isBlank()) "" else localProxy.rewriteLoopbackUrlForLan(httpUrl, castTargetHost)
     }
 
+    fun toHttpStreamUrlIfLocalFile(url: String, mimeType: String?): String {
+        if (url.startsWith("file://", true) || url.startsWith("content://", true)) {
+            return localProxy.registerLocalUriStreamSource(url, mimeType) ?: url
+        }
+        return url
+    }
+
     fun rewriteUrlForLanCast(rawUrl: String, castTargetHost: String?): String =
         localProxy.rewriteLoopbackUrlForLan(rawUrl, castTargetHost.orEmpty())
 
