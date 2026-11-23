@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Calendar, Film, Play, RefreshCw, Sparkles, Tv } from 'lucide-react';
+import { ArrowDownAZ, Calendar, Clock, Film, Play, RefreshCw, Sparkles, Tv } from 'lucide-react';
 import { DuckRecommendationData, WatchStatistics } from '../types/marcente';
+import { MARCENTE_ASSETS } from '../data/coverAssets';
 
 interface StatisticsViewProps {
   stats: WatchStatistics | null;
@@ -12,6 +13,8 @@ interface StatisticsViewProps {
 }
 
 type TimeRange = 'week' | 'month' | 'year';
+type HistoryMediaFilter = 'all' | 'movie' | 'series';
+type HistorySortMode = 'date' | 'abc';
 type HistoryFilter =
   | 'month_0'
   | 'month_1'
@@ -65,6 +68,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const [range, setRange] = useState<TimeRange>('week');
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('by_year');
   const [selectedYear, setSelectedYear] = useState<number | 'all'>('all');
+  const [mediaFilter, setMediaFilter] = useState<HistoryMediaFilter>('all');
+  const [sortMode, setSortMode] = useState<HistorySortMode>('date');
+  const [brokenCovers, setBrokenCovers] = useState<Record<string, boolean>>({});
 
   const availableYears = useMemo(() => {
     if (!stats) return [] as number[];
@@ -75,6 +81,12 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     }
     return Array.from(years).sort((a, b) => b - a);
   }, [stats]);
+
+  const mediaFilteredBase = useMemo(() => {
+    if (!stats) return [];
+    if (mediaFilter === 'all') return stats.historyItems;
+    return stats.historyItems.filter((item) => item.mediaType === mediaFilter);
+  }, [stats, mediaFilter]);
 
   const filterCounts = useMemo(() => {
     const counts: Record<HistoryFilter, number> = {
@@ -92,8 +104,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       month_11: 0,
       by_year: 0,
     };
-    if (!stats) return counts;
-    for (const item of stats.historyItems) {
+    for (const item of mediaFilteredBase) {
       const d = parseWatchTimestamp(item.timestamp);
       if (!d) {
         if (selectedYear === 'all') {
@@ -109,9 +120,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       }
     }
     return counts;
-  }, [stats, selectedYear]);
+  }, [mediaFilteredBase, selectedYear]);
 
-  const filteredHistory = useMemo(() => {
+  const timeFilteredHistory = useMemo(() => {
     if (!stats) return [];
     const activeOption = HISTORY_FILTER_OPTIONS.find((o) => o.id === historyFilter);
     return stats.historyItems.filter((item) => {
@@ -126,6 +137,46 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       return true;
     });
   }, [stats, historyFilter, selectedYear]);
+
+  const mediaCounts = useMemo(() => {
+    let movie = 0;
+    let series = 0;
+    for (const item of timeFilteredHistory) {
+      if (item.mediaType === 'movie') movie += 1;
+      else if (item.mediaType === 'series') series += 1;
+    }
+    return {
+      all: timeFilteredHistory.length,
+      movie,
+      series,
+    };
+  }, [timeFilteredHistory]);
+
+  const filteredHistory = useMemo(() => {
+    const list = timeFilteredHistory.filter((item) => {
+      if (mediaFilter === 'movie') return item.mediaType === 'movie';
+      if (mediaFilter === 'series') return item.mediaType === 'series';
+      return true;
+    });
+    return [...list].sort((a, b) => {
+      if (sortMode === 'abc') {
+        const titleCmp = a.title.localeCompare(b.title, 'de', {
+          sensitivity: 'base',
+          numeric: true,
+        });
+        if (titleCmp !== 0) return titleCmp;
+      }
+      const ta = parseWatchTimestamp(a.timestamp)?.getTime() ?? Number.NaN;
+      const tb = parseWatchTimestamp(b.timestamp)?.getTime() ?? Number.NaN;
+      if (!Number.isNaN(ta) && !Number.isNaN(tb) && tb !== ta) return tb - ta;
+      if (!Number.isNaN(tb) && Number.isNaN(ta)) return 1;
+      if (!Number.isNaN(ta) && Number.isNaN(tb)) return -1;
+      return a.title.localeCompare(b.title, 'de', {
+        sensitivity: 'base',
+        numeric: true,
+      });
+    });
+  }, [timeFilteredHistory, mediaFilter, sortMode]);
 
   const groupedByYear = useMemo(() => {
     const groups = new Map<number | 'undated', typeof filteredHistory>();
@@ -176,21 +227,34 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         })
       : 'Ohne Datum als gesehen markiert';
 
+    const rowKey = `${entry.mediaId}-${entry.timestamp ?? 'undated'}`;
+    const resolvedCoverUrl =
+      entry.coverUrl ||
+      (entry.coverKey
+        ? MARCENTE_ASSETS[entry.coverKey as keyof typeof MARCENTE_ASSETS]
+        : undefined);
+    const showCoverImage = Boolean(resolvedCoverUrl && !brokenCovers[rowKey]);
+
     return (
       <div
-        key={`${entry.mediaId}-${entry.timestamp ?? 'undated'}`}
+        key={rowKey}
         className="px-4 sm:px-6 py-4 flex items-center justify-between gap-4 hover:bg-slate-900/40 transition-colors group"
       >
         <div className="flex items-center gap-4 min-w-0">
           {/* Cover-Vorschau in der Historie */}
           <div className="relative w-14 h-20 sm:w-16 sm:h-24 rounded-lg overflow-hidden bg-slate-900 border border-slate-800/90 shrink-0">
-            {entry.coverUrl ? (
+            {showCoverImage ? (
               <img
-                src={entry.coverUrl}
+                src={resolvedCoverUrl}
                 alt={entry.title}
                 referrerPolicy="no-referrer"
                 loading="lazy"
                 decoding="async"
+                onError={() =>
+                  setBrokenCovers((prev) =>
+                    prev[rowKey] ? prev : { ...prev, [rowKey]: true }
+                  )
+                }
                 className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
               />
             ) : (
@@ -525,65 +589,144 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             </span>
           </div>
 
-          {/* Monats- und Jahres-Auswahl */}
+          {/* Filterpunkte (Alle / Filme / Serien) & Sortierung (Datum / ABC) */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1.5 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg">
-              {HISTORY_FILTER_OPTIONS.map((opt) => {
-                const active = historyFilter === opt.id;
-                const count = filterCounts[opt.id];
+            <div
+              role="group"
+              aria-label="Inhaltstyp in der Gesehen-Historie filtern"
+              className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg w-fit"
+            >
+              {(
+                [
+                  { id: 'all', label: 'Alle', count: mediaCounts.all, icon: null },
+                  { id: 'movie', label: 'Filme', count: mediaCounts.movie, icon: Film },
+                  { id: 'series', label: 'Serien', count: mediaCounts.series, icon: Tv },
+                ] as const
+              ).map((opt) => {
+                const active = mediaFilter === opt.id;
+                const Icon = opt.icon;
                 return (
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => setHistoryFilter(opt.id)}
+                    aria-pressed={active}
+                    onClick={() => setMediaFilter(opt.id)}
                     className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                       active
                         ? 'bg-amber-400 text-slate-950 font-semibold'
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
+                    {Icon && <Icon className="w-3.5 h-3.5" />}
                     <span>{opt.label}</span>
                     <span
                       className={`font-mono tabular-nums text-[11px] ${
                         active ? 'text-slate-900' : 'text-slate-500'
                       }`}
                     >
-                      ({count})
+                      ({opt.count})
                     </span>
                   </button>
                 );
               })}
             </div>
 
-            {availableYears.length > 0 && (
-              <label className="flex items-center gap-2 text-xs text-slate-400">
-                <Calendar className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>Jahr:</span>
-                <select
-                  value={selectedYear}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setSelectedYear(val === 'all' ? 'all' : Number(val));
-                  }}
-                  className="bg-[#0B0E14] border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <span>Anzeigen / Sortierung:</span>
+                <div
+                  role="group"
+                  aria-label="Sortierung der Gesehen-Historie"
+                  className="flex items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg"
                 >
-                  <option value="all">Alle Jahre ({stats.historyItems.length})</option>
-                  {availableYears.map((y) => (
-                    <option key={y} value={y}>
-                      {y}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+                  <button
+                    type="button"
+                    aria-pressed={sortMode === 'date'}
+                    onClick={() => setSortMode('date')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      sortMode === 'date'
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Nach Datum</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={sortMode === 'abc'}
+                    onClick={() => setSortMode('abc')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      sortMode === 'abc'
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <ArrowDownAZ className="w-3.5 h-3.5" />
+                    <span>Nach ABC</span>
+                  </button>
+                </div>
+              </div>
+
+              {availableYears.length > 0 && (
+                <label className="flex items-center gap-2 text-xs text-slate-400">
+                  <Calendar className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Jahr:</span>
+                  <select
+                    value={selectedYear}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSelectedYear(val === 'all' ? 'all' : Number(val));
+                    }}
+                    className="bg-[#0B0E14] border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
+                  >
+                    <option value="all">Alle Jahre ({mediaFilteredBase.length})</option>
+                    {availableYears.map((y) => (
+                      <option key={y} value={y}>
+                        {y}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+          </div>
+
+          {/* Monats- und Jahres-Auswahl */}
+          <div className="flex flex-wrap items-center gap-1.5 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg">
+            {HISTORY_FILTER_OPTIONS.map((opt) => {
+              const active = historyFilter === opt.id;
+              const count = filterCounts[opt.id];
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setHistoryFilter(opt.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-amber-400 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  <span
+                    className={`font-mono tabular-nums text-[11px] ${
+                      active ? 'text-slate-900' : 'text-slate-500'
+                    }`}
+                  >
+                    ({count})
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
         {filteredHistory.length === 0 ? (
           <div className="p-10 text-center text-xs text-slate-400">
-            Für diesen Monat sind noch keine Wiedergaben im NAS-Protokoll hinterlegt.
+            Für diese Filterauswahl sind noch keine Wiedergaben im NAS-Protokoll hinterlegt.
           </div>
-        ) : historyFilter === 'by_year' ? (
+        ) : sortMode === 'date' && historyFilter === 'by_year' ? (
           <div className="divide-y divide-slate-800/80">
             {groupedByYear.map(([yearKey, yearItems]) => (
               <div key={String(yearKey)}>

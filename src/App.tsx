@@ -588,7 +588,6 @@ function buildBridgeStatistics(items: NasMediaItem[]): WatchStatistics {
       if (!Number.isNaN(ta)) return -1;
       return a.title.localeCompare(b.title, 'de');
     })
-    .slice(0, 30)
     .map((i) => {
       const isWithoutDate = Boolean(i.watchedWithoutDate) || !i.lastWatchedAt;
       const watchedEp =
