@@ -110,6 +110,7 @@ const CALENDAR_NOTIFICATION_OPTIONS: Array<{
 ];
 
 type CalendarTab = 'all' | 'nas' | 'favorites' | 'available';
+type CalendarDisplayFilter = 'all' | 'new_series' | 'new_seasons' | 'new_episodes';
 
 function getSeriesFetchMethodLabel(method?: SeriesCalendarResponse['fetchMethod']): string {
   switch (method) {
@@ -146,6 +147,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   const [savingNotifMode, setSavingNotifMode] = useState(false);
   const [showSources, setShowSources] = useState(false);
   const [tab, setTab] = useState<CalendarTab>('all');
+  const [displayFilter, setDisplayFilter] = useState<CalendarDisplayFilter>('all');
   const [providerFilter, setProviderFilter] = useState<'Alle' | StreamingProviderDE>('Alle');
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -186,9 +188,17 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       if (tab === 'available' && !rel.isAvailableNow) return false;
       if (onlyFavorites && !rel.favorite.isFavorite) return false;
       if (providerFilter !== 'Alle' && rel.provider !== providerFilter) return false;
+      if (displayFilter !== 'all') {
+        const isNewSeries = rel.seasonNumber === 1 && rel.episodeNumber <= 1;
+        const isNewSeason =
+          rel.seasonNumber > 1 && (rel.isSeasonPremiere || rel.episodeNumber <= 1);
+        if (displayFilter === 'new_series' && !isNewSeries) return false;
+        if (displayFilter === 'new_seasons' && !isNewSeason) return false;
+        if (displayFilter === 'new_episodes' && (isNewSeries || isNewSeason)) return false;
+      }
       return true;
     });
-  }, [releases, tab, onlyFavorites, providerFilter]);
+  }, [releases, tab, displayFilter, onlyFavorites, providerFilter]);
 
   const stats = useMemo(() => {
     const matched = releases.filter((r) => r.nasMatch.availableOnNas || r.nasMatch.matched).length;
@@ -541,28 +551,47 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
 
       {/* Filterleiste + Manuell-Hinzufügen-Button */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-[#121722] border border-slate-800/80 rounded-lg w-fit">
-          {(
-            [
-              { id: 'all', label: 'Alle DE-Starts' },
-              { id: 'nas', label: 'NAS-Abgleich' },
-              { id: 'favorites', label: 'Favoriten' },
-              { id: 'available', label: 'Jetzt verfügbar' },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setTab(item.id)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                tab === item.id
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'text-slate-400 hover:text-white'
-              }`}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#121722] border border-slate-800/80 rounded-lg w-fit">
+            {(
+              [
+                { id: 'all', label: 'Alle DE-Starts' },
+                { id: 'nas', label: 'NAS-Abgleich' },
+                { id: 'favorites', label: 'Favoriten' },
+                { id: 'available', label: 'Jetzt verfügbar' },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  tab === item.id
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-400">
+            <span>Anzeigen:</span>
+            <select
+              aria-label="Anzeigen"
+              value={displayFilter}
+              onChange={(e) =>
+                setDisplayFilter(e.target.value as CalendarDisplayFilter)
+              }
+              className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
             >
-              {item.label}
-            </button>
-          ))}
+              <option value="all">Alle</option>
+              <option value="new_series">Nur neue Serien</option>
+              <option value="new_seasons">Nur neue Staffeln</option>
+              <option value="new_episodes">Nur neue Folgen</option>
+            </select>
+          </label>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
