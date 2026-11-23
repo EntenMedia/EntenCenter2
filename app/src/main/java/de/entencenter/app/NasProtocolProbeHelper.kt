@@ -2316,7 +2316,7 @@ object NasProtocolProbeHelper {
                     )
                 )
                 webAuth = sidRes.optBoolean("ok", false)
-                if (!webAuth) webErr = sidRes.optString("error", null)
+                if (!webAuth) webErr = sidRes.optString("error", "").ifBlank { null }
             }
             val smbOk = smbRes.optBoolean("authVerified", false)
             val mismatchWarn = if (webAuth && !smbOk) {

@@ -81,6 +81,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           cache-provider: 'basic'
+          cache-read-only: true
 
       - name: Web-Assets bauen und für Debug-APK einbetten
         run: |
@@ -107,86 +108,6 @@ jobs:
           if [ "$VERSION_CODE" -lt 100 ]; then VERSION_CODE=100; fi
           echo "ANDROID_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
           echo "ANDROID_VERSION_NAME=1.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
-
-      - name: google-services.json für Debug-Build absichern
-        env:
-          GOOGLE_SERVICES_JSON_SECRET: ${{ secrets.GOOGLE_SERVICES_JSON }}
-        run: |
-          python3 - <<'PY'
-          import base64, copy, json, os, sys
-
-          gs_path = "app/google-services.json"
-          secret = os.environ.get("GOOGLE_SERVICES_JSON_SECRET", "").strip()
-          if secret:
-              if secret.startswith("{"):
-                  with open(gs_path, "w", encoding="utf-8") as f:
-                      f.write(secret)
-              else:
-                  with open(gs_path, "wb") as f:
-                      f.write(base64.b64decode(secret))
-
-          if not os.path.exists(gs_path):
-              if os.path.exists("firebase-applet-config.json"):
-                  with open("firebase-applet-config.json", "r", encoding="utf-8") as f:
-                      fb = json.load(f)
-                  data = {
-                      "project_info": {
-                          "project_number": fb.get("messagingSenderId", ""),
-                          "project_id": fb.get("projectId", ""),
-                          "storage_bucket": fb.get("storageBucket", ""),
-                      },
-                      "client": [
-                          {
-                              "client_info": {
-                                  "mobilesdk_app_id": fb.get("appId", ""),
-                                  "android_client_info": {"package_name": "de.entencenter.app.release.debug"},
-                              },
-                              "oauth_client": [
-                                  {"client_id": fb.get("oAuthClientId", ""), "client_type": 3}
-                              ] if fb.get("oAuthClientId") else [],
-                              "api_key": [{"current_key": fb.get("apiKey", "")}],
-                              "services": {"appinvite_service": {"other_platform_oauth_client": []}},
-                          }
-                      ],
-                      "configuration_version": "1",
-                  }
-              else:
-                  print("::error::app/google-services.json wurde nicht gefunden.")
-                  sys.exit(1)
-          else:
-              with open(gs_path, "r", encoding="utf-8") as f:
-                  data = json.load(f)
-
-          clients = data.setdefault("client", [])
-          if not clients:
-              print("::error::app/google-services.json enthält keine Android-Clients.")
-              sys.exit(1)
-
-          def pkg_of(c):
-              return c.get("client_info", {}).get("android_client_info", {}).get("package_name", "")
-
-          by_pkg = {pkg_of(c): c for c in clients if pkg_of(c)}
-          template = (
-              by_pkg.get("de.entencenter.app.release.debug")
-              or by_pkg.get("de.entencenter.app.release")
-              or clients[0]
-          )
-
-          changed = False
-          for required_pkg in ("de.entencenter.app.release.debug", "de.entencenter.app.release"):
-              if required_pkg not in by_pkg:
-                  cloned = copy.deepcopy(template)
-                  cloned.setdefault("client_info", {}).setdefault("android_client_info", {})["package_name"] = required_pkg
-                  clients.append(cloned)
-                  by_pkg[required_pkg] = cloned
-                  changed = True
-                  print(f"::notice::Android-Client '{required_pkg}' fehlte in app/google-services.json und wurde für diesen Build aus Projekt '{data.get('project_info', {}).get('project_id', '')}' ergänzt.")
-
-          if changed or secret:
-              with open(gs_path, "w", encoding="utf-8") as f:
-                  json.dump(data, f, indent=2)
-                  f.write("\n")
-          PY
 
       - name: Build Debug APK
         run: |
