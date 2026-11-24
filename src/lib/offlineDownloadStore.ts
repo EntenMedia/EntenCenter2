@@ -720,7 +720,7 @@ export async function downloadMediaForOffline(options: {
 
 export async function updateOfflineDownloadWatchedState(
   mediaId: string,
-  scope: 'item' | 'episode',
+  scope: 'item' | 'season' | 'episode',
   watched: boolean,
   episode?: { season: number; episode: number }
 ): Promise<void> {
@@ -732,6 +732,9 @@ export async function updateOfflineDownloadWatchedState(
         entry.episode?.season === episode.season &&
         entry.episode?.episode === episode.episode
       );
+    }
+    if (scope === 'season' && episode) {
+      return entry.episode?.season === episode.season;
     }
     return true;
   });
@@ -760,6 +763,9 @@ export async function updateOfflineDownloadWatchedState(
             return ep.season === episode.season && ep.episode === episode.episode
               ? { ...ep, watched }
               : ep;
+          }
+          if (scope === 'season' && episode) {
+            return ep.season === episode.season ? { ...ep, watched } : ep;
           }
           return { ...ep, watched };
         }),

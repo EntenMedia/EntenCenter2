@@ -14,6 +14,8 @@ import type {
   NasNotification,
   SeriesCalendarResponse,
   SeriesLookupCandidate,
+  SeriesMissingEpisodeInfo,
+  SeriesMissingSeasonInfo,
   SeriesProductionStatus,
   StreamingProviderDE,
 } from '../types/marcente';
@@ -2571,3 +2573,374 @@ export async function enrichNasCatalogFromInternet(
     remainingCount,
   };
 }
+
+interface RawSeasonLookupCacheEntry {
+  cachedAt: string;
+  sourceLabel: string;
+  seasons: Array<{
+    season: number;
+    name: string;
+    premiereDate?: string | null;
+    endDate?: string | null;
+    episodeOrder?: number;
+    episodes: SeriesMissingEpisodeInfo[];
+  }>;
+}
+
+const SERIES_SEASONS_RAW_CACHE_KEY = 'entencenter_series_seasons_raw_v1';
+
+function readCachedRawSeriesSeasons(seriesKey: string): RawSeasonLookupCacheEntry | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(SERIES_SEASONS_RAW_CACHE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, RawSeasonLookupCacheEntry>;
+    const entry = map?.[seriesKey];
+    if (!entry || !entry.cachedAt) return null;
+    const ageMs = Date.now() - Date.parse(entry.cachedAt);
+    if (Number.isNaN(ageMs) || ageMs > 12 * 60 * 60 * 1000) return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedRawSeriesSeasons(seriesKey: string, entry: RawSeasonLookupCacheEntry): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const raw = window.localStorage.getItem(SERIES_SEASONS_RAW_CACHE_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, RawSeasonLookupCacheEntry>) : {};
+    map[seriesKey] = entry;
+    const keys = Object.keys(map);
+    if (keys.length > 80) {
+      keys
+        .sort((a, b) => Date.parse(map[a]?.cachedAt ?? '0') - Date.parse(map[b]?.cachedAt ?? '0'))
+        .slice(0, keys.length - 80)
+        .forEach((k) => {
+          delete map[k];
+        });
+    }
+    window.localStorage.setItem(SERIES_SEASONS_RAW_CACHE_KEY, JSON.stringify(map));
+  } catch {
+    // localStorage optional
+  }
+}
+
+interface TvMazeSeasonRaw {
+  id?: number;
+  number?: number;
+  name?: string;
+  episodeOrder?: number | null;
+  premiereDate?: string | null;
+  endDate?: string | null;
+}
+
+interface TvMazeEpisodeRaw {
+  id?: number;
+  name?: string;
+  season?: number;
+  number?: number;
+  airdate?: string | null;
+  runtime?: number | null;
+  summary?: string | null;
+}
+
+interface TvMazeShowWithSeasonsResp extends TvMazeShow {
+  _embedded?: {
+    seasons?: TvMazeSeasonRaw[];
+    episodes?: TvMazeEpisodeRaw[];
+    cast?: Array<{ person?: { name?: string } }>;
+  };
+}
+
+export async function fetchSeriesMissingSeasonsFromInternet(
+  item: NasMediaItem,
+  calendarReleases: CalendarRelease[] = []
+): Promise<SeriesMissingSeasonInfo[]> {
+  if (item.kind !== 'series') return [];
+
+  const cleanPrimary =
+    parseSeriesEpisodeInfo(item.title, item.nasPath).seriesTitle ||
+    cleanMediaTitleForLookup(item.title).query ||
+    item.title;
+  const cleanOriginal = item.originalTitle
+    ? parseSeriesEpisodeInfo(item.originalTitle).seriesTitle ||
+      cleanMediaTitleForLookup(item.originalTitle).query ||
+      item.originalTitle
+    : '';
+  const seriesKey = normalizeTitleKey(cleanPrimary || item.title);
+  if (!seriesKey) return [];
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  let rawEntry = readCachedRawSeriesSeasons(seriesKey);
+  if (!rawEntry) {
+    const candidatesToTry = Array.from(
+      new Set([cleanPrimary, cleanOriginal].map((s) => s.trim()).filter((s) => s.length >= 2))
+    );
+
+    let tvMazeDetail: TvMazeShowWithSeasonsResp | null = null;
+    for (const q of candidatesToTry) {
+      const single = await fetchExternalJson<TvMazeShowWithSeasonsResp>(
+        `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(q)}&embed[]=seasons&embed[]=episodes`,
+        6500
+      );
+      if (single && (single._embedded?.seasons?.length || single._embedded?.episodes?.length)) {
+        tvMazeDetail = single;
+        break;
+      }
+      const hits = await fetchExternalJson<Array<{ show?: TvMazeShow }>>(
+        `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(q)}`,
+        5500
+      );
+      const firstId = hits?.[0]?.show?.id;
+      if (firstId) {
+        const detailed = await fetchExternalJson<TvMazeShowWithSeasonsResp>(
+          `https://api.tvmaze.com/shows/${firstId}?embed[]=seasons&embed[]=episodes`,
+          6500
+        );
+        if (detailed && (detailed._embedded?.seasons?.length || detailed._embedded?.episodes?.length)) {
+          tvMazeDetail = detailed;
+          break;
+        }
+      }
+    }
+
+    const itunesQuery = candidatesToTry[0] || item.title;
+    const itunesSeasons = await fetchExternalJson<{
+      results?: Array<{
+        collectionName?: string;
+        artistName?: string;
+        trackCount?: number;
+        releaseDate?: string;
+      }>;
+    }>(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(itunesQuery)}&country=de&entity=tvSeason&limit=25`,
+      5500
+    );
+
+    const seasonsMap = new Map<
+      number,
+      {
+        season: number;
+        name: string;
+        premiereDate?: string | null;
+        endDate?: string | null;
+        episodeOrder?: number;
+        episodes: SeriesMissingEpisodeInfo[];
+      }
+    >();
+
+    if (tvMazeDetail) {
+      const rawSeasons = tvMazeDetail._embedded?.seasons ?? [];
+      const rawEpisodes = tvMazeDetail._embedded?.episodes ?? [];
+
+      for (const s of rawSeasons) {
+        const num = Number(s.number);
+        if (!Number.isInteger(num) || num <= 0) continue;
+        const premiere = typeof s.premiereDate === 'string' && s.premiereDate.trim() ? s.premiereDate.trim().slice(0, 10) : null;
+        seasonsMap.set(num, {
+          season: num,
+          name: s.name?.trim() ? `Staffel ${num} · ${s.name.trim()}` : `Staffel ${num}`,
+          premiereDate: premiere,
+          endDate: typeof s.endDate === 'string' && s.endDate.trim() ? s.endDate.trim().slice(0, 10) : null,
+          episodeOrder: typeof s.episodeOrder === 'number' && s.episodeOrder > 0 ? s.episodeOrder : undefined,
+          episodes: [],
+        });
+      }
+
+      for (const ep of rawEpisodes) {
+        const sNum = Number(ep.season);
+        const eNum = Number(ep.number);
+        if (!Number.isInteger(sNum) || sNum <= 0 || !Number.isInteger(eNum) || eNum <= 0) continue;
+        const airdate = typeof ep.airdate === 'string' && ep.airdate.trim() ? ep.airdate.trim().slice(0, 10) : null;
+        const seasonBucket = seasonsMap.get(sNum) ?? {
+          season: sNum,
+          name: `Staffel ${sNum}`,
+          premiereDate: airdate,
+          endDate: null,
+          episodes: [],
+        };
+        if (!seasonBucket.premiereDate && airdate) {
+          seasonBucket.premiereDate = airdate;
+        }
+        // Nur bereits ausgestrahlte Folgen aufnehmen (oder Folgen einer bereits gestarteten Staffel ohne künftiges Airdate)
+        const isFutureAirdate = Boolean(airdate && airdate > todayIso);
+        if (!isFutureAirdate) {
+          seasonBucket.episodes.push({
+            season: sNum,
+            episode: eNum,
+            title: ep.name?.trim() || `Folge ${eNum}`,
+            airdate,
+            runtimeMinutes: typeof ep.runtime === 'number' && ep.runtime > 0 ? ep.runtime : item.totalDurationMinutes || 45,
+            summary: stripHtmlTags(ep.summary) || undefined,
+          });
+        }
+        seasonsMap.set(sNum, seasonBucket);
+      }
+    }
+
+    // Ergänzung durch iTunes DE tvSeason (falls TVMaze Staffeln fehlen oder deutsche Staffeldaten vorhanden sind)
+    const normArtistTarget = normalizeTitleKey(cleanPrimary);
+    for (const r of itunesSeasons?.results ?? []) {
+      const colName = r.collectionName?.trim() ?? '';
+      const artistNorm = normalizeTitleKey(r.artistName ?? '');
+      if (artistNorm && normArtistTarget && !artistNorm.includes(normArtistTarget) && !normArtistTarget.includes(artistNorm)) {
+        continue;
+      }
+      const m = /(?:staffel|season)\s*(\d{1,2})/i.exec(colName);
+      if (!m) continue;
+      const sNum = Number(m[1]);
+      if (!Number.isInteger(sNum) || sNum <= 0) continue;
+      const relDate = r.releaseDate ? r.releaseDate.slice(0, 10) : null;
+      if (relDate && relDate > todayIso) continue;
+      const existing = seasonsMap.get(sNum);
+      if (!existing) {
+        seasonsMap.set(sNum, {
+          season: sNum,
+          name: `Staffel ${sNum}`,
+          premiereDate: relDate,
+          endDate: null,
+          episodeOrder: typeof r.trackCount === 'number' && r.trackCount > 0 ? r.trackCount : undefined,
+          episodes: [],
+        });
+      } else {
+        if (!existing.premiereDate && relDate) existing.premiereDate = relDate;
+        if (!existing.episodeOrder && typeof r.trackCount === 'number' && r.trackCount > 0) {
+          existing.episodeOrder = r.trackCount;
+        }
+      }
+    }
+
+    // Nur Staffeln behalten, die bereits erschienen sind
+    const releasedSeasons = Array.from(seasonsMap.values())
+      .filter((s) => {
+        if (s.episodes.length > 0) return true;
+        if (s.premiereDate && s.premiereDate <= todayIso) return true;
+        return false;
+      })
+      .map((s) => ({
+        ...s,
+        episodes: s.episodes.sort((a, b) => a.episode - b.episode),
+      }))
+      .sort((a, b) => a.season - b.season);
+
+    rawEntry = {
+      cachedAt: new Date().toISOString(),
+      sourceLabel: tvMazeDetail ? 'TVMaze / Serien-Archiv' : 'iTunes / Serienkalender',
+      seasons: releasedSeasons,
+    };
+    if (releasedSeasons.length > 0) {
+      writeCachedRawSeriesSeasons(seriesKey, rawEntry);
+    }
+  }
+
+  // Auch bereits ausgestrahlte Episoden aus dem internen Serienkalender ergänzen
+  const mergedSeasonsMap = new Map<
+    number,
+    {
+      season: number;
+      name: string;
+      premiereDate?: string | null;
+      endDate?: string | null;
+      episodeOrder?: number;
+      episodes: SeriesMissingEpisodeInfo[];
+    }
+  >();
+
+  for (const s of rawEntry.seasons) {
+    mergedSeasonsMap.set(s.season, {
+      ...s,
+      episodes: [...s.episodes],
+    });
+  }
+
+  for (const cal of calendarReleases) {
+    if (!cal.isAvailableNow && cal.releaseDate > todayIso) continue;
+    const calNorm = normalizeTitleKey(cal.seriesTitle);
+    const matchesSeries =
+      (cal.nasMatch.nasMediaId && cal.nasMatch.nasMediaId === item.id) ||
+      calNorm === seriesKey ||
+      (cleanOriginal && calNorm === normalizeTitleKey(cleanOriginal));
+    if (!matchesSeries || cal.seasonNumber <= 0) continue;
+
+    const bucket = mergedSeasonsMap.get(cal.seasonNumber) ?? {
+      season: cal.seasonNumber,
+      name: `Staffel ${cal.seasonNumber}`,
+      premiereDate: cal.releaseDate,
+      endDate: null,
+      episodes: [],
+    };
+    if (!bucket.episodes.some((e) => e.episode === cal.episodeNumber)) {
+      bucket.episodes.push({
+        season: cal.seasonNumber,
+        episode: cal.episodeNumber,
+        title: cal.episodeTitle || `Folge ${cal.episodeNumber}`,
+        airdate: cal.releaseDate,
+        runtimeMinutes: item.totalDurationMinutes || 45,
+        summary: cal.synopsis || undefined,
+      });
+    }
+    mergedSeasonsMap.set(cal.seasonNumber, bucket);
+  }
+
+  // Mit den lokal auf dem NAS vorhandenen Folgen abgleichen
+  const nasBySeason = new Map<number, Set<number>>();
+  for (const ep of item.episodes ?? []) {
+    const set = nasBySeason.get(ep.season) ?? new Set<number>();
+    set.add(ep.episode);
+    nasBySeason.set(ep.season, set);
+  }
+
+  const missingOut: SeriesMissingSeasonInfo[] = [];
+  const sortedSeasons = Array.from(mergedSeasonsMap.values()).sort((a, b) => a.season - b.season);
+
+  for (const s of sortedSeasons) {
+    const nasEps = nasBySeason.get(s.season) ?? new Set<number>();
+    const isCompletelyMissingFromNas = nasEps.size === 0;
+    const missingEpisodes = s.episodes
+      .filter((ep) => !nasEps.has(ep.episode))
+      .sort((a, b) => a.episode - b.episode);
+
+    if (isCompletelyMissingFromNas) {
+      const totalCount = Math.max(missingEpisodes.length, s.episodeOrder ?? 0, 1);
+      const effectiveEpisodes =
+        missingEpisodes.length > 0
+          ? missingEpisodes
+          : Array.from({ length: totalCount }, (_, idx) => ({
+              season: s.season,
+              episode: idx + 1,
+              title: `Folge ${idx + 1}`,
+              airdate: s.premiereDate ?? null,
+              runtimeMinutes: item.totalDurationMinutes || 45,
+            }));
+      missingOut.push({
+        season: s.season,
+        name: s.name,
+        premiereDate: s.premiereDate ?? null,
+        endDate: s.endDate ?? null,
+        totalEpisodeCount: totalCount,
+        missingEpisodeCount: effectiveEpisodes.length,
+        isCompletelyMissingFromNas: true,
+        episodes: effectiveEpisodes,
+        sourceLabel: rawEntry.sourceLabel,
+      });
+    } else if (missingEpisodes.length > 0) {
+      const totalCount = Math.max(s.episodes.length, s.episodeOrder ?? 0, nasEps.size + missingEpisodes.length);
+      missingOut.push({
+        season: s.season,
+        name: s.name,
+        premiereDate: s.premiereDate ?? null,
+        endDate: s.endDate ?? null,
+        totalEpisodeCount: totalCount,
+        missingEpisodeCount: missingEpisodes.length,
+        isCompletelyMissingFromNas: false,
+        episodes: missingEpisodes,
+        sourceLabel: rawEntry.sourceLabel,
+      });
+    }
+  }
+
+  return missingOut;
+}
+

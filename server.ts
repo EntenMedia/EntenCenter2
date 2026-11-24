@@ -181,6 +181,13 @@ interface NasLibraryRecord {
   manualKindLock?: boolean;
 }
 
+interface WatchHistoryExternalSeason {
+  season: number;
+  episodeCount: number;
+  watchedAt: string | null;
+  watchedWithoutDate?: boolean;
+}
+
 interface WatchHistoryEntry {
   username: string;
   mediaId: string;
@@ -194,6 +201,7 @@ interface WatchHistoryEntry {
   currentEpisode?: number;
   currentEpisodeTitle?: string;
   watchedEpisodeKeys?: string[];
+  watchedExternalSeasons?: WatchHistoryExternalSeason[];
   lastWatchedAt: string | null;
   watchedWithoutDate?: boolean;
 }
@@ -2859,6 +2867,9 @@ function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryE
           }
         : undefined,
     episodes: buildNasEpisodesForSeries(item, watch),
+    ...(watch?.watchedExternalSeasons?.length
+      ? { watchedExternalSeasons: watch.watchedExternalSeasons }
+      : {}),
     lastWatchedAt: watch?.lastWatchedAt ?? null,
     watchedWithoutDate: Boolean(watch && (watch.watchedWithoutDate || !watch.lastWatchedAt)),
     addedAt: item.addedAt ?? `${item.year}-06-01T12:00:00Z`,
@@ -6693,17 +6704,33 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
 // Mark a movie, whole series, or individual episode as watched / unwatched on NAS
 app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
-  const { mediaId, scope, watched, season, episode, watchedAt, dateMode } = req.body as {
+  const {
+    mediaId,
+    scope,
+    watched,
+    season,
+    episode,
+    seasonEpisodeCount,
+    seasonRuntimeMinutes,
+    watchedAt,
+    dateMode,
+  } = req.body as {
     mediaId?: string;
-    scope?: 'item' | 'episode';
+    scope?: 'item' | 'season' | 'episode';
     watched?: boolean;
     season?: number;
     episode?: number;
+    seasonEpisodeCount?: number;
+    seasonRuntimeMinutes?: number;
     watchedAt?: string | null;
     dateMode?: 'now' | 'release' | 'custom' | 'without_date';
   };
 
-  if (!mediaId || (scope !== 'item' && scope !== 'episode') || typeof watched !== 'boolean') {
+  if (
+    !mediaId ||
+    (scope !== 'item' && scope !== 'season' && scope !== 'episode') ||
+    typeof watched !== 'boolean'
+  ) {
     res.status(400).json({ error: 'Ungültige Anfrage zum Markieren des Wiedergabestatus.' });
     return;
   }
@@ -6783,8 +6810,95 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         currentEpisode: lastEp?.episode ?? 1,
         currentEpisodeTitle: lastEp?.title ?? 'Folge 1',
         watchedEpisodeKeys: allKeys,
+        watchedExternalSeasons: existingEntry?.watchedExternalSeasons,
         lastWatchedAt: resolvedWatchedAt,
         watchedWithoutDate: isWithoutDate,
+      };
+      if (existingIdx >= 0) {
+        history.watches[existingIdx] = nextEntry;
+      } else {
+        history.watches.push(nextEntry);
+      }
+    }
+  } else if (scope === 'season') {
+    if (media.kind !== 'series' || typeof season !== 'number' || !Number.isInteger(season) || season < 1) {
+      res.status(400).json({ error: 'Gültige Staffelnummer ist erforderlich.' });
+      return;
+    }
+    const allEpisodes = buildNasEpisodesForSeries(media, existingEntry) ?? [];
+    const watchedSet = getWatchedEpisodeSet(media, existingEntry);
+    const nasSeasonEps = allEpisodes.filter((ep) => ep.season === season);
+    for (const ep of nasSeasonEps) {
+      const key = formatEpisodeKey(ep.season, ep.episode);
+      if (watched) {
+        watchedSet.add(key);
+      } else {
+        watchedSet.delete(key);
+      }
+    }
+
+    let nextExternalSeasons = [...(existingEntry?.watchedExternalSeasons ?? [])];
+    if (watched) {
+      const extCount =
+        nasSeasonEps.length === 0
+          ? Math.max(1, Number(seasonEpisodeCount) || 8)
+          : typeof seasonEpisodeCount === 'number' && seasonEpisodeCount > nasSeasonEps.length
+            ? seasonEpisodeCount - nasSeasonEps.length
+            : 0;
+      if (extCount > 0) {
+        nextExternalSeasons = nextExternalSeasons.filter((s) => s.season !== season);
+        nextExternalSeasons.push({
+          season,
+          episodeCount: extCount,
+          watchedAt: resolvedWatchedAt,
+          watchedWithoutDate: isWithoutDate,
+        });
+        nextExternalSeasons.sort((a, b) => a.season - b.season);
+      }
+    } else {
+      nextExternalSeasons = nextExternalSeasons.filter((s) => s.season !== season);
+    }
+
+    const externalEpisodeTotal = nextExternalSeasons.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0);
+    const totalWatchedCount = watchedSet.size + externalEpisodeTotal;
+
+    if (totalWatchedCount === 0) {
+      history.watches = history.watches.filter(
+        (w) => !(w.username === username && w.mediaId === mediaId)
+      );
+    } else {
+      const firstUnwatched = allEpisodes.find(
+        (ep) => !watchedSet.has(formatEpisodeKey(ep.season, ep.episode))
+      );
+      const fallbackEp = firstUnwatched ?? allEpisodes[allEpisodes.length - 1];
+      const epMinutes = allEpisodes
+        .filter((ep) => watchedSet.has(formatEpisodeKey(ep.season, ep.episode)))
+        .reduce((sum, ep) => sum + Math.max(1, ep.durationMinutes || 42), 0);
+      const avgEpRuntime = Math.max(20, Number(seasonRuntimeMinutes) || media.totalDurationMinutes || 42);
+      const totalMinutes = epMinutes + externalEpisodeTotal * avgEpRuntime;
+      const nextLastWatchedAt = watched
+        ? resolvedWatchedAt
+        : (existingEntry?.lastWatchedAt ?? null);
+      const nextWithoutDate = watched
+        ? isWithoutDate
+        : Boolean(existingEntry?.watchedWithoutDate && !existingEntry?.lastWatchedAt);
+
+      const nextEntry: WatchHistoryEntry = {
+        username,
+        mediaId: media.id,
+        tmdbId: media.tmdbId,
+        title: media.title,
+        mediaType: 'series',
+        genre: media.genre,
+        watchedMinutes: totalMinutes,
+        episodesWatched: totalWatchedCount,
+        currentSeason: fallbackEp?.season ?? season,
+        currentEpisode: fallbackEp?.episode ?? 1,
+        currentEpisodeTitle: fallbackEp?.title ?? `Staffel ${season}`,
+        watchedEpisodeKeys: Array.from(watchedSet),
+        watchedExternalSeasons: nextExternalSeasons,
+        lastWatchedAt: nextLastWatchedAt,
+        watchedWithoutDate: nextWithoutDate,
       };
       if (existingIdx >= 0) {
         history.watches[existingIdx] = nextEntry;
@@ -6812,7 +6926,10 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
       watchedSet.delete(key);
     }
 
-    if (watchedSet.size === 0) {
+    const existingExternalSeasons = existingEntry?.watchedExternalSeasons ?? [];
+    const externalEpisodeTotal = existingExternalSeasons.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0);
+
+    if (watchedSet.size + externalEpisodeTotal === 0) {
       history.watches = history.watches.filter(
         (w) => !(w.username === username && w.mediaId === mediaId)
       );
@@ -6838,17 +6955,18 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         mediaType: 'series',
         genre: media.genre,
         watchedMinutes: watched
-          ? Math.max(existingEntry?.watchedMinutes ?? 0, epMinutes)
+          ? Math.max(existingEntry?.watchedMinutes ?? 0, epMinutes + externalEpisodeTotal * 42)
           : !watched &&
               existingEntry?.currentSeason === season &&
               existingEntry?.currentEpisode === episode
-            ? epMinutes
-            : Math.min(existingEntry?.watchedMinutes ?? epMinutes, epMinutes),
-        episodesWatched: watchedSet.size,
+            ? epMinutes + externalEpisodeTotal * 42
+            : Math.min(existingEntry?.watchedMinutes ?? epMinutes, epMinutes + externalEpisodeTotal * 42),
+        episodesWatched: watchedSet.size + externalEpisodeTotal,
         currentSeason: fallbackEp?.season ?? season,
         currentEpisode: fallbackEp?.episode ?? episode,
         currentEpisodeTitle: fallbackEp?.title ?? targetEp.title,
         watchedEpisodeKeys: Array.from(watchedSet),
+        watchedExternalSeasons: existingExternalSeasons,
         lastWatchedAt: nextLastWatchedAt,
         watchedWithoutDate: nextWithoutDate,
       };

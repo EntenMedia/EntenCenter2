@@ -42,6 +42,34 @@ export interface NasSeriesEpisode {
   screenshotUrl?: string;
 }
 
+export interface SeriesWatchedExternalSeason {
+  season: number;
+  episodeCount: number;
+  watchedAt: string | null;
+  watchedWithoutDate?: boolean;
+}
+
+export interface SeriesMissingEpisodeInfo {
+  season: number;
+  episode: number;
+  title: string;
+  airdate?: string | null;
+  runtimeMinutes?: number;
+  summary?: string;
+}
+
+export interface SeriesMissingSeasonInfo {
+  season: number;
+  name: string;
+  premiereDate?: string | null;
+  endDate?: string | null;
+  totalEpisodeCount: number;
+  missingEpisodeCount: number;
+  isCompletelyMissingFromNas: boolean;
+  episodes: SeriesMissingEpisodeInfo[];
+  sourceLabel: string;
+}
+
 export interface NasMediaItem {
   id: string;
   tmdbId: number;
@@ -60,6 +88,7 @@ export interface NasMediaItem {
   totalEpisodes?: number;
   currentEpisode?: EpisodeInfo;
   episodes?: NasSeriesEpisode[];
+  watchedExternalSeasons?: SeriesWatchedExternalSeason[];
   lastWatchedAt: string | null;
   addedAt?: string;
   nasPath: string;
@@ -92,6 +121,9 @@ export type WatchDateSelectionMode = 'now' | 'release' | 'custom' | 'without_dat
 export interface MarkWatchedDateOptions {
   watchedAt?: string | null;
   dateMode?: WatchDateSelectionMode;
+  season?: number;
+  seasonEpisodeCount?: number;
+  seasonRuntimeMinutes?: number;
 }
 
 export interface MediaOnlineSearchCandidate {

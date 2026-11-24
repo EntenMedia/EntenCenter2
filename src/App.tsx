@@ -3766,12 +3766,16 @@ export default function App() {
   const handleMarkWatchedState = useCallback(
     async (
       mediaId: string,
-      scope: 'item' | 'episode',
+      scope: 'item' | 'season' | 'episode',
       watched: boolean,
       episode?: { season: number; episode: number },
       options?: MarkWatchedDateOptions
     ) => {
       if (!token) return;
+      const resolvedSeason = options?.season ?? episode?.season;
+      const effectiveEpRef =
+        episode ?? (resolvedSeason ? { season: resolvedSeason, episode: 0 } : undefined);
+
       if (isLocalFallbackToken(token)) {
         const isWithoutDate =
           options?.dateMode === 'without_date' || options?.watchedAt === null;
@@ -3789,27 +3793,34 @@ export default function App() {
                 ? { ...ep, watched }
                 : ep
             );
-            const watchedCount = nextEpisodes.filter((ep) => Boolean(ep.watched)).length;
+            const nasWatchedCount = nextEpisodes.filter((ep) => Boolean(ep.watched)).length;
+            const extSeasons = item.watchedExternalSeasons ?? [];
+            const extWatchedCount = extSeasons.reduce(
+              (sum, s) => sum + Math.max(1, s.episodeCount),
+              0
+            );
+            const totalWatchedCount = nasWatchedCount + extWatchedCount;
             const nextUnwatched = nextEpisodes.find((ep) => !ep.watched) ?? nextEpisodes[0];
             const totalMin = Math.max(1, item.totalDurationMinutes || nextEpisodes.length * 42);
-            const nextMinutes =
-              watchedCount > 0
-                ? Math.max(1, Math.round((watchedCount / nextEpisodes.length) * totalMin))
+            const nasMinutes =
+              nasWatchedCount > 0
+                ? Math.max(1, Math.round((nasWatchedCount / nextEpisodes.length) * totalMin))
                 : 0;
+            const nextMinutes = nasMinutes + extWatchedCount * 42;
             const nextLastWatchedAt = watched
               ? resolvedIso
-              : watchedCount > 0
+              : totalWatchedCount > 0
                 ? item.lastWatchedAt
                 : null;
             const nextWithoutDate = watched
               ? isWithoutDate
-              : watchedCount > 0
+              : totalWatchedCount > 0
                 ? Boolean(item.watchedWithoutDate && !item.lastWatchedAt)
                 : false;
             return {
               ...item,
               episodes: nextEpisodes,
-              episodesWatchedCount: watchedCount,
+              episodesWatchedCount: totalWatchedCount,
               totalEpisodes: nextEpisodes.length,
               watchedMinutes: nextMinutes,
               lastWatchedAt: nextLastWatchedAt,
@@ -3824,21 +3835,110 @@ export default function App() {
                 : item.currentEpisode,
             };
           }
+
+          if (scope === 'season' && typeof resolvedSeason === 'number' && resolvedSeason >= 1) {
+            const currentEpisodes = item.episodes ?? [];
+            const nasSeasonEps = currentEpisodes.filter((ep) => ep.season === resolvedSeason);
+            const nextEpisodes =
+              currentEpisodes.length > 0
+                ? currentEpisodes.map((ep) =>
+                    ep.season === resolvedSeason ? { ...ep, watched } : ep
+                  )
+                : currentEpisodes;
+
+            let nextExtSeasons = [...(item.watchedExternalSeasons ?? [])];
+            if (watched) {
+              const extCount =
+                nasSeasonEps.length === 0
+                  ? Math.max(1, options?.seasonEpisodeCount ?? 8)
+                  : typeof options?.seasonEpisodeCount === 'number' &&
+                      options.seasonEpisodeCount > nasSeasonEps.length
+                    ? options.seasonEpisodeCount - nasSeasonEps.length
+                    : 0;
+              if (extCount > 0) {
+                nextExtSeasons = nextExtSeasons.filter((s) => s.season !== resolvedSeason);
+                nextExtSeasons.push({
+                  season: resolvedSeason,
+                  episodeCount: extCount,
+                  watchedAt: resolvedIso,
+                  watchedWithoutDate: isWithoutDate,
+                });
+                nextExtSeasons.sort((a, b) => a.season - b.season);
+              }
+            } else {
+              nextExtSeasons = nextExtSeasons.filter((s) => s.season !== resolvedSeason);
+            }
+
+            const nasWatchedCount = nextEpisodes.filter((ep) => Boolean(ep.watched)).length;
+            const extWatchedCount = nextExtSeasons.reduce(
+              (sum, s) => sum + Math.max(1, s.episodeCount),
+              0
+            );
+            const totalWatchedCount = nasWatchedCount + extWatchedCount;
+            const nextUnwatched = nextEpisodes.find((ep) => !ep.watched) ?? nextEpisodes[0];
+            const totalNasMin = Math.max(
+              1,
+              item.totalDurationMinutes || Math.max(1, nextEpisodes.length) * 42
+            );
+            const nasMinutes =
+              nasWatchedCount > 0 && nextEpisodes.length > 0
+                ? Math.max(1, Math.round((nasWatchedCount / nextEpisodes.length) * totalNasMin))
+                : 0;
+            const avgExtRuntime = Math.max(20, options?.seasonRuntimeMinutes ?? 42);
+            const nextMinutes =
+              totalWatchedCount > 0 ? nasMinutes + extWatchedCount * avgExtRuntime : 0;
+            const nextLastWatchedAt = watched
+              ? resolvedIso
+              : totalWatchedCount > 0
+                ? item.lastWatchedAt
+                : null;
+            const nextWithoutDate = watched
+              ? isWithoutDate
+              : totalWatchedCount > 0
+                ? Boolean(item.watchedWithoutDate && !item.lastWatchedAt)
+                : false;
+
+            return {
+              ...item,
+              episodes: nextEpisodes,
+              watchedExternalSeasons: nextExtSeasons,
+              episodesWatchedCount: totalWatchedCount,
+              totalEpisodes: nextEpisodes.length,
+              watchedMinutes: nextMinutes,
+              lastWatchedAt: nextLastWatchedAt,
+              watchedWithoutDate: nextWithoutDate,
+              currentEpisode: nextUnwatched
+                ? {
+                    season: nextUnwatched.season,
+                    episode: nextUnwatched.episode,
+                    title: nextUnwatched.title,
+                    durationMinutes: nextUnwatched.durationMinutes,
+                  }
+                : item.currentEpisode,
+            };
+          }
+
           const nextMinutes = watched ? Math.max(1, item.totalDurationMinutes || 60) : 0;
           const nextEpisodes =
             item.episodes && item.episodes.length > 0
               ? item.episodes.map((ep) => ({ ...ep, watched }))
               : item.episodes;
+          const nextExtSeasons = watched ? item.watchedExternalSeasons : [];
+          const extCount = (nextExtSeasons ?? []).reduce(
+            (sum, s) => sum + Math.max(1, s.episodeCount),
+            0
+          );
           return {
             ...item,
             watchedMinutes: nextMinutes,
             lastWatchedAt: watched ? resolvedIso : null,
             watchedWithoutDate: watched ? isWithoutDate : false,
             episodes: nextEpisodes,
+            watchedExternalSeasons: nextExtSeasons,
             episodesWatchedCount:
               item.kind === 'series'
                 ? watched
-                  ? item.totalEpisodes ?? nextEpisodes?.length ?? 1
+                  ? (item.totalEpisodes ?? nextEpisodes?.length ?? 1) + extCount
                   : 0
                 : item.episodesWatchedCount,
           };
@@ -3862,7 +3962,7 @@ export default function App() {
             contentType: 'application/json; charset=utf-8',
           }).catch(() => null);
         }
-        void updateOfflineDownloadWatchedState(mediaId, scope, watched, episode)
+        void updateOfflineDownloadWatchedState(mediaId, scope, watched, effectiveEpRef)
           .then(() => refreshOfflineDownloads())
           .catch(() => null);
         return;
@@ -3877,15 +3977,17 @@ export default function App() {
           mediaId,
           scope,
           watched,
-          season: episode?.season,
+          season: resolvedSeason,
           episode: episode?.episode,
+          seasonEpisodeCount: options?.seasonEpisodeCount,
+          seasonRuntimeMinutes: options?.seasonRuntimeMinutes,
           watchedAt: options?.watchedAt,
           dateMode: options?.dateMode,
         }),
       });
       if (res.ok) {
         await loadAllNasData(token);
-        void updateOfflineDownloadWatchedState(mediaId, scope, watched, episode)
+        void updateOfflineDownloadWatchedState(mediaId, scope, watched, effectiveEpRef)
           .then(() => refreshOfflineDownloads())
           .catch(() => null);
       }
@@ -3895,6 +3997,7 @@ export default function App() {
       activeBridgeTarget,
       effectiveSyncedBackendPath,
       authHeaders,
+      savedCollections,
       loadAllNasData,
       refreshOfflineDownloads,
     ]

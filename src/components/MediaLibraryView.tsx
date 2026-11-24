@@ -73,6 +73,7 @@ import {
   NasSeriesEpisode,
   OfflineDownloadEntry,
   OfflineDownloadProgress,
+  SeriesMissingSeasonInfo,
 } from '../types/marcente';
 import { useDeviceDisplay } from '../lib/deviceDisplay';
 import { parseSeriesEpisodeInfo } from '../lib/mediaGrouping';
@@ -80,6 +81,7 @@ import { formatOfflineBytes, makeOfflineDownloadKey } from '../lib/offlineDownlo
 import {
   cleanMediaTitleForLookup,
   fetchExtraCoverCandidatesForMedia,
+  fetchSeriesMissingSeasonsFromInternet,
   searchMediaMetadataOnline,
 } from '../lib/internetMediaService';
 import {
@@ -127,7 +129,7 @@ interface MediaLibraryViewProps {
   onAddToQueue: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onMarkWatchedState: (
     mediaId: string,
-    scope: 'item' | 'episode',
+    scope: 'item' | 'season' | 'episode',
     watched: boolean,
     episode?: { season: number; episode: number },
     options?: MarkWatchedDateOptions
@@ -324,7 +326,8 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             (Boolean(item.lastWatchedAt) ||
               Boolean(item.watchedWithoutDate) ||
               item.watchedMinutes > 0 ||
-              item.episodesWatchedCount > 0) ? (
+              item.episodesWatchedCount > 0 ||
+              (item.watchedExternalSeasons?.length ?? 0) > 0) ? (
               <button
                 type="button"
                 onClick={(e) => {
@@ -555,10 +558,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [manualSearchFeedback, setManualSearchFeedback] = useState<string | null>(null);
   const [watchDateTarget, setWatchDateTarget] = useState<{
     item: NasMediaItem;
-    scope: 'item' | 'episode';
+    scope: 'item' | 'season' | 'episode';
     episode?: { season: number; episode: number; title?: string };
+    seasonMeta?: {
+      season: number;
+      episodeCount?: number;
+      runtimeMinutes?: number;
+      releaseDate?: string | null;
+      seasonTitle?: string;
+    };
     step: 'choose' | 'custom';
   } | null>(null);
+  const [missingSeasons, setMissingSeasons] = useState<SeriesMissingSeasonInfo[]>([]);
+  const [missingSeasonsLoading, setMissingSeasonsLoading] = useState(false);
+  const [activeMissingSeason, setActiveMissingSeason] = useState<number | null>(null);
   const [customWatchDate, setCustomWatchDate] = useState<string>(() => {
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
@@ -850,6 +863,38 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   }, [selectedMedia, availableSeasons]);
 
   useEffect(() => {
+    if (!selectedMedia || selectedMedia.kind !== 'series') {
+      setMissingSeasons([]);
+      setMissingSeasonsLoading(false);
+      setActiveMissingSeason(null);
+      return;
+    }
+    let cancelled = false;
+    setMissingSeasonsLoading(true);
+    void fetchSeriesMissingSeasonsFromInternet(selectedMedia, calendarReleases)
+      .then((res) => {
+        if (cancelled) return;
+        setMissingSeasons(res);
+        setActiveMissingSeason((prev) =>
+          prev !== null && res.some((s) => s.season === prev) ? prev : (res[0]?.season ?? null)
+        );
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setMissingSeasons([]);
+        setActiveMissingSeason(null);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setMissingSeasonsLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMedia?.id, selectedMedia?.kind, selectedMedia?.episodes?.length, calendarReleases]);
+
+  useEffect(() => {
     if (!selectedMediaId) {
       setCoverPickerOpen(false);
       setManualSearchOpen(false);
@@ -939,13 +984,40 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const resolveReleaseWatchInfo = useCallback(
     (
       item: NasMediaItem,
-      episode?: { season: number; episode: number }
+      episode?: { season: number; episode: number },
+      seasonMeta?: {
+        season: number;
+        episodeCount?: number;
+        runtimeMinutes?: number;
+        releaseDate?: string | null;
+        seasonTitle?: string;
+      }
     ): { iso: string; displayDate: string; sourceHint: string } => {
       const normTitle = normalizeWatchTitle(item.title);
       let rawDate: string | undefined;
       let isExactDate = false;
 
-      if (episode && item.kind === 'series') {
+      if (seasonMeta && item.kind === 'series') {
+        if (seasonMeta.releaseDate && /^\d{4}-\d{2}-\d{2}/.test(seasonMeta.releaseDate)) {
+          rawDate = seasonMeta.releaseDate.slice(0, 10);
+          isExactDate = true;
+        } else {
+          const seasonMatches = calendarReleases
+            .filter(
+              (rel) =>
+                normalizeWatchTitle(rel.seriesTitle) === normTitle &&
+                rel.seasonNumber === seasonMeta.season &&
+                Boolean(rel.releaseDate)
+            )
+            .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate));
+          if (seasonMatches[0]?.releaseDate) {
+            rawDate = seasonMatches[0].releaseDate.slice(0, 10);
+            isExactDate = true;
+          }
+        }
+      }
+
+      if (!rawDate && episode && episode.episode > 0 && item.kind === 'series') {
         const epMatch = calendarReleases.find(
           (rel) =>
             normalizeWatchTitle(rel.seriesTitle) === normTitle &&
@@ -1031,12 +1103,31 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const requestMarkWatchedState = useCallback(
     (
       mediaId: string,
-      scope: 'item' | 'episode',
+      scope: 'item' | 'season' | 'episode',
       watched: boolean,
-      episode?: { season: number; episode: number }
+      episode?: { season: number; episode: number },
+      seasonMeta?: {
+        season: number;
+        episodeCount?: number;
+        runtimeMinutes?: number;
+        releaseDate?: string | null;
+        seasonTitle?: string;
+      }
     ) => {
       if (!watched) {
-        onMarkWatchedState(mediaId, scope, false, episode);
+        onMarkWatchedState(
+          mediaId,
+          scope,
+          false,
+          episode,
+          seasonMeta
+            ? {
+                season: seasonMeta.season,
+                seasonEpisodeCount: seasonMeta.episodeCount,
+                seasonRuntimeMinutes: seasonMeta.runtimeMinutes,
+              }
+            : undefined
+        );
         return;
       }
       const targetItem = items.find((i) => i.id === mediaId);
@@ -1044,7 +1135,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         targetItem &&
         (targetItem.kind === 'movie' ||
           targetItem.kind === 'series' ||
-          scope === 'episode')
+          scope === 'episode' ||
+          scope === 'season')
       ) {
         const now = new Date();
         setCustomWatchDate(
@@ -1075,6 +1167,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 title: epMatch?.title,
               }
             : undefined,
+          seasonMeta,
           step: 'choose',
         });
         return;
@@ -1082,6 +1175,13 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       onMarkWatchedState(mediaId, scope, true, episode, {
         watchedAt: new Date().toISOString(),
         dateMode: 'now',
+        ...(seasonMeta
+          ? {
+              season: seasonMeta.season,
+              seasonEpisodeCount: seasonMeta.episodeCount,
+              seasonRuntimeMinutes: seasonMeta.runtimeMinutes,
+            }
+          : {}),
       });
     },
     [items, onMarkWatchedState]
@@ -1095,6 +1195,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     onMarkWatchedState(watchDateTarget.item.id, watchDateTarget.scope, true, epCoords, {
       watchedAt: new Date().toISOString(),
       dateMode: 'now',
+      season: watchDateTarget.seasonMeta?.season,
+      seasonEpisodeCount: watchDateTarget.seasonMeta?.episodeCount,
+      seasonRuntimeMinutes: watchDateTarget.seasonMeta?.runtimeMinutes,
     });
     setWatchDateTarget(null);
   };
@@ -1104,10 +1207,17 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     const epCoords = watchDateTarget.episode
       ? { season: watchDateTarget.episode.season, episode: watchDateTarget.episode.episode }
       : undefined;
-    const releaseInfo = resolveReleaseWatchInfo(watchDateTarget.item, epCoords);
+    const releaseInfo = resolveReleaseWatchInfo(
+      watchDateTarget.item,
+      epCoords,
+      watchDateTarget.seasonMeta
+    );
     onMarkWatchedState(watchDateTarget.item.id, watchDateTarget.scope, true, epCoords, {
       watchedAt: releaseInfo.iso,
       dateMode: 'release',
+      season: watchDateTarget.seasonMeta?.season,
+      seasonEpisodeCount: watchDateTarget.seasonMeta?.episodeCount,
+      seasonRuntimeMinutes: watchDateTarget.seasonMeta?.runtimeMinutes,
     });
     setWatchDateTarget(null);
   };
@@ -1142,6 +1252,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     onMarkWatchedState(watchDateTarget.item.id, watchDateTarget.scope, true, epCoords, {
       watchedAt: localDt.toISOString(),
       dateMode: 'custom',
+      season: watchDateTarget.seasonMeta?.season,
+      seasonEpisodeCount: watchDateTarget.seasonMeta?.episodeCount,
+      seasonRuntimeMinutes: watchDateTarget.seasonMeta?.runtimeMinutes,
     });
     setCustomWatchError(null);
     setWatchDateTarget(null);
@@ -1155,6 +1268,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     onMarkWatchedState(watchDateTarget.item.id, watchDateTarget.scope, true, epCoords, {
       watchedAt: null,
       dateMode: 'without_date',
+      season: watchDateTarget.seasonMeta?.season,
+      seasonEpisodeCount: watchDateTarget.seasonMeta?.episodeCount,
+      seasonRuntimeMinutes: watchDateTarget.seasonMeta?.runtimeMinutes,
     });
     setCustomWatchError(null);
     setWatchDateTarget(null);
@@ -1741,7 +1857,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         onPlayItem={onPlayItem}
         onToggleWatchlist={onToggleWatchlist}
         onQueueAdd={triggerQueueAdd}
-        onMarkWatchedState={requestMarkWatchedState}
+        onMarkWatchedState={(mediaId, scope, watched, episode) =>
+          requestMarkWatchedState(mediaId, scope, watched, episode)
+        }
       />
     );
   };
@@ -4030,7 +4148,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       (Boolean(selectedMedia.lastWatchedAt) ||
                         Boolean(selectedMedia.watchedWithoutDate) ||
                         selectedMedia.watchedMinutes > 0 ||
-                        selectedMedia.episodesWatchedCount > 0) && (
+                        selectedMedia.episodesWatchedCount > 0 ||
+                        (selectedMedia.watchedExternalSeasons?.length ?? 0) > 0) && (
                         <button
                           type="button"
                           onClick={() => requestMarkWatchedState(selectedMedia.id, 'item', false)}
@@ -4258,47 +4377,125 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </div>
             </div>
 
-            {/* Folgen-Liste für Serien auf dem NAS */}
-            {selectedMedia.kind === 'series' && selectedMedia.episodes && (
-              <div className="p-5 sm:p-6 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <h4 className="font-display text-sm font-semibold text-white">
-                      Verfügbare Folgen auf dem NAS
-                    </h4>
-                    {onDownloadSeasonOffline && (
-                      <button
-                        type="button"
-                        onClick={() => onDownloadSeasonOffline(selectedMedia, activeSeason)}
-                        className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-sky-400/60 text-xs font-medium text-sky-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                      >
-                        <Download className="w-3.5 h-3.5 text-sky-400" />
-                        <span>Staffel {activeSeason} offline laden</span>
-                      </button>
-                    )}
-                  </div>
-                  {availableSeasons.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg">
-                      {availableSeasons.map((seasonNum) => (
-                        <button
-                          key={seasonNum}
-                          type="button"
-                          onClick={() => setActiveSeason(seasonNum)}
-                          className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                            activeSeason === seasonNum
-                              ? 'bg-amber-400 text-slate-950 font-semibold'
-                              : 'text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          Staffel {seasonNum}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
+            {/* Folgen-Liste für Serien auf dem NAS + Nicht verfügbare Staffeln */}
+            {selectedMedia.kind === 'series' && (
+              <div className="p-5 sm:p-6 space-y-6">
+                {(selectedMedia.episodes?.length ?? 0) > 0 && (() => {
+                  const activeSeasonEpisodes = (selectedMedia.episodes ?? []).filter(
+                    (ep) => ep.season === activeSeason
+                  );
+                  const activeSeasonHasUnwatched = activeSeasonEpisodes.some((ep) => !ep.watched);
+                  const activeSeasonHasWatched = activeSeasonEpisodes.some((ep) => ep.watched);
+                  const activeSeasonMissingMeta = missingSeasons.find(
+                    (ms) => ms.season === activeSeason
+                  );
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <h4 className="font-display text-sm font-semibold text-white">
+                            Verfügbare Folgen auf dem NAS
+                          </h4>
+                          {activeSeasonEpisodes.length > 0 && activeSeasonHasUnwatched && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                requestMarkWatchedState(
+                                  selectedMedia.id,
+                                  'season',
+                                  true,
+                                  { season: activeSeason, episode: 0 },
+                                  {
+                                    season: activeSeason,
+                                    episodeCount: activeSeasonEpisodes.length,
+                                    runtimeMinutes:
+                                      activeSeasonEpisodes[0]?.durationMinutes ??
+                                      selectedMedia.totalDurationMinutes,
+                                    releaseDate: activeSeasonMissingMeta?.premiereDate ?? null,
+                                    seasonTitle: `Staffel ${activeSeason}`,
+                                  }
+                                )
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-emerald-400/60 text-xs font-medium text-slate-200 hover:text-emerald-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            >
+                              <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Staffel {activeSeason} als gesehen</span>
+                            </button>
+                          )}
+                          {activeSeasonEpisodes.length > 0 && activeSeasonHasWatched && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                requestMarkWatchedState(
+                                  selectedMedia.id,
+                                  'season',
+                                  false,
+                                  { season: activeSeason, episode: 0 },
+                                  {
+                                    season: activeSeason,
+                                    episodeCount: activeSeasonEpisodes.length,
+                                    runtimeMinutes:
+                                      activeSeasonEpisodes[0]?.durationMinutes ??
+                                      selectedMedia.totalDurationMinutes,
+                                    seasonTitle: `Staffel ${activeSeason}`,
+                                  }
+                                )
+                              }
+                              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-amber-400/60 text-xs font-medium text-slate-300 hover:text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            >
+                              <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                              <span>Staffel {activeSeason} als ungesehen</span>
+                            </button>
+                          )}
+                          {onDownloadSeasonOffline && (
+                            <button
+                              type="button"
+                              onClick={() => onDownloadSeasonOffline(selectedMedia, activeSeason)}
+                              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-sky-400/60 text-xs font-medium text-sky-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            >
+                              <Download className="w-3.5 h-3.5 text-sky-400" />
+                              <span>Staffel {activeSeason} offline laden</span>
+                            </button>
+                          )}
+                        </div>
+                        {availableSeasons.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg">
+                            {availableSeasons.map((seasonNum) => {
+                              const sEps = (selectedMedia.episodes ?? []).filter(
+                                (e) => e.season === seasonNum
+                              );
+                              const seasonAllWatched =
+                                sEps.length > 0 && sEps.every((e) => Boolean(e.watched));
+                              return (
+                                <button
+                                  key={seasonNum}
+                                  type="button"
+                                  onClick={() => setActiveSeason(seasonNum)}
+                                  className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
+                                    activeSeason === seasonNum
+                                      ? 'bg-amber-400 text-slate-950 font-semibold'
+                                      : 'text-slate-400 hover:text-white'
+                                  }`}
+                                >
+                                  <span>Staffel {seasonNum}</span>
+                                  {seasonAllWatched && (
+                                    <CheckCircle2
+                                      className={`w-3 h-3 shrink-0 ${
+                                        activeSeason === seasonNum
+                                          ? 'text-slate-950'
+                                          : 'text-emerald-400'
+                                      }`}
+                                    />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
 
                 <div className="divide-y divide-slate-800/80 rounded-xl border border-slate-800/80 bg-[#0B0E14] overflow-hidden">
-                  {selectedMedia.episodes
+                  {(selectedMedia.episodes ?? [])
                     .filter((ep) => ep.season === activeSeason)
                     .map((ep) => {
                       const isCurrent =
@@ -4521,6 +4718,219 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       );
                     })}
                 </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Nicht verfügbare Folgen / Staffeln auf dem NAS */}
+                <div className="pt-2 border-t border-slate-800/80 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <h4 className="font-display text-sm font-semibold text-white flex items-center gap-2">
+                        <span>Nicht verfügbare Folgen auf dem NAS</span>
+                        {missingSeasonsLoading && (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                        )}
+                      </h4>
+                      <p className="text-[11px] text-slate-400">
+                        Bereits erschienene Staffeln &amp; Episoden, die aktuell nicht auf deinem NAS gespeichert sind
+                      </p>
+                    </div>
+                    {missingSeasons.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg">
+                        {missingSeasons.map((ms) => {
+                          const extRec = selectedMedia.watchedExternalSeasons?.find(
+                            (w) => w.season === ms.season
+                          );
+                          const nasEpsInSeason = (selectedMedia.episodes ?? []).filter(
+                            (e) => e.season === ms.season
+                          );
+                          const isSeasonWatched = ms.isCompletelyMissingFromNas
+                            ? Boolean(extRec)
+                            : Boolean(extRec) &&
+                              nasEpsInSeason.every((e) => Boolean(e.watched));
+                          const isActive = activeMissingSeason === ms.season;
+                          return (
+                            <button
+                              key={ms.season}
+                              type="button"
+                              onClick={() => setActiveMissingSeason(ms.season)}
+                              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
+                                isActive
+                                  ? 'bg-amber-400 text-slate-950 font-semibold'
+                                  : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              <span>Staffel {ms.season}</span>
+                              {isSeasonWatched && (
+                                <CheckCircle2
+                                  className={`w-3 h-3 shrink-0 ${
+                                    isActive ? 'text-slate-950' : 'text-emerald-400'
+                                  }`}
+                                />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {missingSeasonsLoading && missingSeasons.length === 0 ? (
+                    <div className="rounded-xl border border-slate-800/80 bg-[#0B0E14] p-4 flex items-center gap-2.5 text-xs text-slate-400">
+                      <Loader2 className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
+                      <span>Suche bereits erschienene Staffeln &amp; Folgen …</span>
+                    </div>
+                  ) : missingSeasons.length === 0 ? (
+                    <div className="rounded-xl border border-slate-800/80 bg-[#0B0E14] px-4 py-3 text-xs text-slate-400">
+                      Alle bereits erschienenen Staffeln und Folgen dieser Serie sind auf dem NAS vorhanden oder es liegen keine weiteren Release-Daten vor.
+                    </div>
+                  ) : (() => {
+                    const curMissing =
+                      missingSeasons.find((ms) => ms.season === activeMissingSeason) ??
+                      missingSeasons[0];
+                    if (!curMissing) return null;
+                    const extRecord = selectedMedia.watchedExternalSeasons?.find(
+                      (w) => w.season === curMissing.season
+                    );
+                    const nasEpsInSeason = (selectedMedia.episodes ?? []).filter(
+                      (e) => e.season === curMissing.season
+                    );
+                    const isMissingSeasonWatched = curMissing.isCompletelyMissingFromNas
+                      ? Boolean(extRecord)
+                      : Boolean(extRecord) && nasEpsInSeason.every((e) => Boolean(e.watched));
+                    const avgRuntime =
+                      curMissing.episodes.find((e) => e.runtimeMinutes)?.runtimeMinutes ??
+                      selectedMedia.totalDurationMinutes ??
+                      42;
+
+                    return (
+                      <div className="space-y-3">
+                        <div className="rounded-xl border border-slate-800/80 bg-[#0B0E14] p-4 flex flex-wrap items-center justify-between gap-3">
+                          <div className="space-y-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-semibold text-white">
+                                {curMissing.name || `Staffel ${curMissing.season}`}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-slate-800/90 border border-slate-700 text-[11px] font-medium text-slate-300">
+                                {curMissing.isCompletelyMissingFromNas
+                                  ? 'Komplette Staffel nicht auf NAS'
+                                  : `Teilweise nicht auf NAS · ${curMissing.missingEpisodeCount} Folgen fehlen`}
+                              </span>
+                              {isMissingSeasonWatched && (
+                                <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400 font-medium">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>
+                                    Gesehen
+                                    {extRecord?.watchedAt
+                                      ? ` (${new Date(extRecord.watchedAt).toLocaleDateString('de-DE')})`
+                                      : extRecord?.watchedWithoutDate
+                                        ? ' (ohne Datum)'
+                                        : ''}
+                                  </span>
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-slate-400 tabular-nums">
+                              {curMissing.premiereDate
+                                ? `Erschienen: ${new Date(
+                                    `${curMissing.premiereDate.slice(0, 10)}T12:00:00`
+                                  ).toLocaleDateString('de-DE')}`
+                                : 'Bereits erschienen'}{' '}
+                              · {curMissing.missingEpisodeCount} nicht auf NAS
+                              {curMissing.totalEpisodeCount > curMissing.missingEpisodeCount
+                                ? ` (von ${curMissing.totalEpisodeCount} Folgen)`
+                                : ' Folgen'}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              requestMarkWatchedState(
+                                selectedMedia.id,
+                                'season',
+                                !isMissingSeasonWatched,
+                                { season: curMissing.season, episode: 0 },
+                                {
+                                  season: curMissing.season,
+                                  episodeCount: curMissing.totalEpisodeCount,
+                                  runtimeMinutes: avgRuntime,
+                                  releaseDate: curMissing.premiereDate,
+                                  seasonTitle: curMissing.name || `Staffel ${curMissing.season}`,
+                                }
+                              )
+                            }
+                            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                              isMissingSeasonWatched
+                                ? 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-300 hover:text-amber-300'
+                                : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200 hover:text-emerald-300'
+                            }`}
+                          >
+                            {isMissingSeasonWatched ? (
+                              <>
+                                <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                                <span>Staffel {curMissing.season} als ungesehen</span>
+                              </>
+                            ) : (
+                              <>
+                                <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                                <span>Staffel {curMissing.season} als gesehen</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        {curMissing.episodes.length > 0 && (
+                          <div className="divide-y divide-slate-800/80 rounded-xl border border-slate-800/80 bg-[#0B0E14] overflow-hidden">
+                            {curMissing.episodes.map((ep) => (
+                              <div
+                                key={`missing-S${ep.season}E${ep.episode}`}
+                                className="p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">
+                                      S{String(ep.season).padStart(2, '0')}E
+                                      {String(ep.episode).padStart(2, '0')}
+                                    </span>
+                                    <span className="text-sm font-semibold text-white">
+                                      {ep.title}
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700/80 text-[10px] font-medium text-slate-300">
+                                      Nicht auf NAS
+                                    </span>
+                                    {isMissingSeasonWatched && (
+                                      <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
+                                        <CheckCircle2 className="w-3.5 h-3.5" />
+                                        <span>Gesehen</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                  {ep.summary && (
+                                    <p className="text-xs text-slate-400 leading-relaxed line-clamp-2">
+                                      {ep.summary}
+                                    </p>
+                                  )}
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-500 shrink-0 tabular-nums">
+                                  {[
+                                    ep.airdate
+                                      ? new Date(`${ep.airdate.slice(0, 10)}T12:00:00`).toLocaleDateString('de-DE')
+                                      : null,
+                                    ep.runtimeMinutes ? `${ep.runtimeMinutes} Min.` : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ') || 'Bereits erschienen'}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
               </div>
             )}
             </div>
@@ -4532,7 +4942,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       {watchDateTarget && (() => {
         const releaseInfo = resolveReleaseWatchInfo(
           watchDateTarget.item,
-          watchDateTarget.episode
+          watchDateTarget.episode,
+          watchDateTarget.seasonMeta
         );
         const nowPreview = new Date().toLocaleString('de-DE', {
           day: '2-digit',
@@ -4541,13 +4952,23 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           hour: '2-digit',
           minute: '2-digit',
         });
-        const epLabel = watchDateTarget.episode
-          ? `S${String(watchDateTarget.episode.season).padStart(2, '0')}E${String(
-              watchDateTarget.episode.episode
-            ).padStart(2, '0')}${
-              watchDateTarget.episode.title ? ` · ${watchDateTarget.episode.title}` : ''
-            }`
-          : null;
+        const seasonLabel =
+          watchDateTarget.scope === 'season' && watchDateTarget.seasonMeta
+            ? `${watchDateTarget.seasonMeta.seasonTitle || `Staffel ${watchDateTarget.seasonMeta.season}`}${
+                typeof watchDateTarget.seasonMeta.episodeCount === 'number' &&
+                watchDateTarget.seasonMeta.episodeCount > 0
+                  ? ` (${watchDateTarget.seasonMeta.episodeCount} Folgen)`
+                  : ''
+              }`
+            : null;
+        const epLabel =
+          watchDateTarget.scope === 'episode' && watchDateTarget.episode
+            ? `S${String(watchDateTarget.episode.season).padStart(2, '0')}E${String(
+                watchDateTarget.episode.episode
+              ).padStart(2, '0')}${
+                watchDateTarget.episode.title ? ` · ${watchDateTarget.episode.title}` : ''
+              }`
+            : seasonLabel;
 
         return (
           <div
@@ -4613,11 +5034,13 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   <p className="text-xs text-slate-300">
                     Wann möchtest du{' '}
                     <span className="font-semibold text-white">
-                      {epLabel
-                        ? 'diese Folge'
-                        : watchDateTarget.item.kind === 'series'
-                          ? 'diese Serie'
-                          : 'diesen Film'}
+                      {watchDateTarget.scope === 'season' && watchDateTarget.seasonMeta
+                        ? `Staffel ${watchDateTarget.seasonMeta.season}`
+                        : epLabel
+                          ? 'diese Folge'
+                          : watchDateTarget.item.kind === 'series'
+                            ? 'diese Serie'
+                            : 'diesen Film'}
                     </span>{' '}
                     als gesehen markieren?
                   </p>
