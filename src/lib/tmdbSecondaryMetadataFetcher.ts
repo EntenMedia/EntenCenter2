@@ -184,16 +184,14 @@ export async function fetchSecondaryTmdbMetadataForItem(
   const itunesMedia = searchKind === 'series' ? 'tvSeason' : 'movie';
   const itunesTerm = yearHint && searchKind === 'movie' ? `${query} ${yearHint}` : query;
 
-  const [tmdbRes, wikiDe, itunesResp] = await Promise.all([
-    fetchBackendMetadataSearch(query, searchKind, yearHint, item.tmdbId > 0 ? item.tmdbId : undefined),
-    fetchWikipediaSummaryDE(query, searchKind),
-    fetchExternalJson<ItunesSearchResp>(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(itunesTerm)}&country=de&entity=${itunesMedia}&limit=4`,
-      6000
-    ),
-  ]);
+  // Bei Filmen immer zuerst bei TMDB suchen; Wikipedia DE & iTunes DE nur als Fallback bei fehlendem Treffer/Synopsis/Cover
+  const tmdbRes = await fetchBackendMetadataSearch(
+    query,
+    searchKind,
+    yearHint,
+    item.tmdbId > 0 ? item.tmdbId : undefined
+  );
 
-  // For ambiguous 'video' files, also check series if movie TMDB returned nothing
   let tmdbCandidate = pickBestCandidate(tmdbRes.candidates, searchKind, yearHint);
   let resolvedKind: MediaKind = item.kind;
   if (!tmdbCandidate && item.kind === 'video') {
@@ -204,6 +202,27 @@ export async function fetchSecondaryTmdbMetadataForItem(
       if (!item.manualKindLock) resolvedKind = 'series';
     }
   }
+
+  const effectiveKindForFallback: 'movie' | 'series' =
+    resolvedKind === 'series' ? 'series' : searchKind;
+  const hasGoodTmdbSynopsis = Boolean(
+    tmdbCandidate?.synopsis &&
+      !isLikelyEnglishText(tmdbCandidate.synopsis) &&
+      !isNasSynopsisIncomplete(tmdbCandidate.synopsis)
+  );
+  const hasTmdbCover = (tmdbCandidate?.coverCandidates?.length ?? 0) > 0;
+
+  const [wikiDe, itunesResp] = await Promise.all([
+    !tmdbCandidate || !hasGoodTmdbSynopsis || effectiveKindForFallback === 'series'
+      ? fetchWikipediaSummaryDE(tmdbCandidate?.title || query, effectiveKindForFallback)
+      : Promise.resolve(null),
+    !tmdbCandidate || !hasTmdbCover
+      ? fetchExternalJson<ItunesSearchResp>(
+          `https://itunes.apple.com/search?term=${encodeURIComponent(itunesTerm)}&country=de&entity=${itunesMedia}&limit=4`,
+          6000
+        )
+      : Promise.resolve(null),
+  ]);
 
   const itunesHit = itunesResp?.results?.[0];
   const itunesGermanTitle =

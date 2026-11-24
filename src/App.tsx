@@ -5819,6 +5819,12 @@ export default function App() {
               },
               {
                 id: 'admin' as const,
+                adminTab: 'tmdb' as const,
+                label: 'TMDB API',
+                icon: Clapperboard,
+              },
+              {
+                id: 'admin' as const,
                 adminTab: 'auth' as const,
                 label: 'Anmeldewege',
                 icon: KeyRound,

@@ -1731,3 +1731,22 @@ export interface OfflineDownloadProgress {
   error?: string;
 }
 
+export interface AdminTmdbConfigStatus {
+  configured: boolean;
+  hasApiKey: boolean;
+  hasReadToken: boolean;
+  apiKeyMasked: string | null;
+  readTokenMasked: string | null;
+  source: 'nas' | 'env' | 'nas+env' | 'none';
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface NasBridgeTmdbConfigPayload {
+  apiKey?: string;
+  readToken?: string;
+  updatedAt?: string | null;
+  updatedBy?: string | null;
+}
+
+

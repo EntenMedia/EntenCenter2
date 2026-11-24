@@ -21,13 +21,32 @@ import type {
 } from '../types/marcente';
 import { MARCENTE_ASSETS } from '../data/coverAssets';
 import { mapNetworkToGermanProvider } from '../data/germanProviders';
-import { nativeAndroidFetch, isNativeAndroidShell, resolveNasUrl } from './nasClient';
+import {
+  nativeAndroidFetch,
+  isNativeAndroidShell,
+  readLocalBridgeTmdbConfig,
+  resolveNasUrl,
+} from './nasClient';
 import { parseSeriesEpisodeInfo } from './mediaGrouping';
 
 let metadataSearchAuthToken: string | null = null;
 
 export function setMetadataSearchAuthToken(token?: string | null): void {
   metadataSearchAuthToken = token && !token.startsWith('local-fallback-') ? token : null;
+}
+
+function getEffectiveBridgeTmdbCredentials(): { apiKey?: string; readToken?: string } {
+  const cfg = readLocalBridgeTmdbConfig();
+  let apiKey = (cfg?.apiKey ?? '').trim();
+  let readToken = (cfg?.readToken ?? '').trim();
+  if (!readToken && apiKey.startsWith('eyJ') && apiKey.length > 40) {
+    readToken = apiKey;
+    apiKey = '';
+  }
+  return {
+    apiKey: apiKey || undefined,
+    readToken: readToken || undefined,
+  };
 }
 
 const BRIDGE_FILMSTARTS_CACHE_KEY = 'entencenter_bridge_filmstarts_v1';
@@ -71,11 +90,13 @@ function saveFavoritePrefs(key: string, prefs: FavoritePrefsStore): void {
 export async function fetchExternalText(
   url: string,
   timeoutMs = 8000,
-  accept = 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8'
+  accept = 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+  extraHeaders?: Record<string, string>
 ): Promise<{ ok: boolean; status: number; text: string }> {
-  const headers = {
+  const headers: Record<string, string> = {
     Accept: accept,
     'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8',
+    ...(extraHeaders ?? {}),
   };
   if (isNativeAndroidShell()) {
     try {
@@ -107,9 +128,10 @@ export async function fetchExternalText(
 
 export async function fetchExternalJson<T = unknown>(
   url: string,
-  timeoutMs = 7500
+  timeoutMs = 7500,
+  extraHeaders?: Record<string, string>
 ): Promise<T | null> {
-  const res = await fetchExternalText(url, timeoutMs, 'application/json,text/plain,*/*');
+  const res = await fetchExternalText(url, timeoutMs, 'application/json,text/plain,*/*', extraHeaders);
   if (!res.ok || !res.text) return null;
   try {
     return JSON.parse(res.text) as T;
@@ -1775,79 +1797,679 @@ async function fetchTvMazeShowCovers(showId: number): Promise<string[]> {
   );
 }
 
+interface DirectTmdbPosterItem {
+  file_path?: string;
+  iso_639_1?: string | null;
+  vote_average?: number;
+  vote_count?: number;
+}
+
+interface DirectTmdbTranslationItem {
+  iso_639_1?: string;
+  iso_3166_1?: string;
+  data?: { title?: string; name?: string; overview?: string };
+}
+
+interface DirectTmdbMovieSearchResp {
+  results?: Array<{
+    id: number;
+    title?: string;
+    original_title?: string;
+    overview?: string;
+    release_date?: string;
+    poster_path?: string | null;
+    backdrop_path?: string | null;
+  }>;
+}
+
+interface DirectTmdbMovieDetailResp {
+  id: number;
+  title?: string;
+  original_title?: string;
+  overview?: string;
+  release_date?: string;
+  runtime?: number | null;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  genres?: Array<{ name?: string }>;
+  production_companies?: Array<{ name?: string }>;
+  credits?: {
+    cast?: Array<{ name?: string }>;
+    crew?: Array<{ name?: string; job?: string }>;
+  };
+  images?: { posters?: DirectTmdbPosterItem[] };
+  translations?: { translations?: DirectTmdbTranslationItem[] };
+  release_dates?: {
+    results?: Array<{
+      iso_3166_1?: string;
+      release_dates?: Array<{ certification?: string; release_date?: string }>;
+    }>;
+  };
+}
+
+interface DirectTmdbTvSearchResp {
+  results?: Array<{
+    id: number;
+    name?: string;
+    original_name?: string;
+    overview?: string;
+    first_air_date?: string;
+    poster_path?: string | null;
+    backdrop_path?: string | null;
+  }>;
+}
+
+interface DirectTmdbTvDetailResp {
+  id: number;
+  name?: string;
+  original_name?: string;
+  overview?: string;
+  first_air_date?: string;
+  episode_run_time?: number[];
+  status?: string;
+  poster_path?: string | null;
+  backdrop_path?: string | null;
+  genres?: Array<{ name?: string }>;
+  networks?: Array<{ name?: string }>;
+  credits?: { cast?: Array<{ name?: string }> };
+  images?: { posters?: DirectTmdbPosterItem[] };
+  translations?: { translations?: DirectTmdbTranslationItem[] };
+  content_ratings?: { results?: Array<{ iso_3166_1?: string; rating?: string }> };
+  'watch/providers'?: {
+    results?: { DE?: { flatrate?: Array<{ provider_name?: string }> } };
+  };
+}
+
+function buildDirectTmdbImageUrl(filePath?: string | null): string | undefined {
+  if (!filePath || typeof filePath !== 'string') return undefined;
+  const clean = filePath.trim();
+  if (!clean) return undefined;
+  return `https://image.tmdb.org/t/p/w780${clean.startsWith('/') ? clean : `/${clean}`}`;
+}
+
+function pickDirectGermanTranslation(
+  translations?: DirectTmdbTranslationItem[]
+): DirectTmdbTranslationItem | undefined {
+  if (!Array.isArray(translations)) return undefined;
+  return (
+    translations.find((t) => t.iso_639_1 === 'de' && t.iso_3166_1 === 'DE') ??
+    translations.find((t) => t.iso_639_1 === 'de')
+  );
+}
+
+function mapDirectTmdbCertificationToFsk(cert?: string | null): FskLevel | undefined {
+  if (!cert) return undefined;
+  const digits = cert.replace(/\D/g, '');
+  if (!digits) return undefined;
+  const num = Number(digits);
+  if (num === 0 || num === 6 || num === 12 || num === 16 || num === 18) {
+    return num as FskLevel;
+  }
+  return undefined;
+}
+
+function pickSortedDirectTmdbPosters(
+  posters?: DirectTmdbPosterItem[],
+  primaryPoster?: string | null,
+  backdropPath?: string | null,
+  limit = 16
+): string[] {
+  const ranked = [...(posters ?? [])].sort((a, b) => {
+    const langScore = (iso?: string | null) =>
+      iso === 'de' ? 4 : iso === null || iso === undefined ? 3 : iso === 'en' ? 2 : 1;
+    const diff = langScore(b.iso_639_1) - langScore(a.iso_639_1);
+    if (diff !== 0) return diff;
+    return (
+      (b.vote_average ?? 0) * (1 + (b.vote_count ?? 0) * 0.1) -
+      (a.vote_average ?? 0) * (1 + (a.vote_count ?? 0) * 0.1)
+    );
+  });
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addUrl = (u?: string) => {
+    if (!u || seen.has(u) || out.length >= limit) return;
+    seen.add(u);
+    out.push(u);
+  };
+  for (const p of ranked) {
+    if (p.iso_639_1 === 'de') addUrl(buildDirectTmdbImageUrl(p.file_path));
+  }
+  addUrl(buildDirectTmdbImageUrl(primaryPoster));
+  for (const p of ranked) {
+    addUrl(buildDirectTmdbImageUrl(p.file_path));
+  }
+  addUrl(buildDirectTmdbImageUrl(backdropPath));
+  return out;
+}
+
+async function fetchDirectTmdbJson<T>(
+  endpointPath: string,
+  params: Record<string, string> = {},
+  timeoutMs = 6000,
+  authOverride?: { apiKey?: string; readToken?: string }
+): Promise<T | null> {
+  const creds = authOverride ?? getEffectiveBridgeTmdbCredentials();
+  let apiKey = (creds.apiKey ?? '').trim();
+  let readToken = (creds.readToken ?? '').trim();
+  if (!readToken && apiKey.startsWith('eyJ') && apiKey.length > 40) {
+    readToken = apiKey;
+    apiKey = '';
+  }
+  if (!apiKey && !readToken) return null;
+
+  const buildUrl = (withKey?: string) => {
+    const url = new URL(`https://api.themoviedb.org/3${endpointPath}`);
+    if (!params.language) {
+      url.searchParams.set('language', 'de-DE');
+    }
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') {
+        url.searchParams.set(k, v);
+      }
+    }
+    if (withKey) {
+      url.searchParams.set('api_key', withKey);
+    }
+    return url.toString();
+  };
+
+  if (readToken) {
+    const res = await fetchExternalJson<T>(buildUrl(), timeoutMs, {
+      Authorization: `Bearer ${readToken}`,
+    });
+    if (res) return res;
+  }
+  if (apiKey) {
+    return fetchExternalJson<T>(buildUrl(apiKey), timeoutMs);
+  }
+  return null;
+}
+
+export async function testDirectTmdbCredentialsBridge(credentials: {
+  apiKey?: string;
+  readToken?: string;
+}): Promise<{ valid: boolean; message: string }> {
+  const apiKey = (credentials.apiKey ?? '').trim();
+  const readToken = (credentials.readToken ?? '').trim();
+  if (!apiKey && !readToken) {
+    return {
+      valid: false,
+      message: 'Bitte mindestens einen TMDB API-Schlüssel oder ein API-Token eingeben.',
+    };
+  }
+  const authRes = await fetchDirectTmdbJson<{ success?: boolean }>(
+    '/authentication',
+    {},
+    5500,
+    { apiKey, readToken }
+  );
+  if (authRes?.success) {
+    return {
+      valid: true,
+      message: 'TMDB-Verbindung erfolgreich geprüft — Zugangsdaten gültig.',
+    };
+  }
+  const cfgRes = await fetchDirectTmdbJson<{ images?: { base_url?: string } }>(
+    '/configuration',
+    {},
+    5500,
+    { apiKey, readToken }
+  );
+  if (cfgRes?.images?.base_url) {
+    return {
+      valid: true,
+      message: 'TMDB API-Schlüssel ist gültig und einsatzbereit.',
+    };
+  }
+  return {
+    valid: false,
+    message: 'TMDB hat den API-Schlüssel oder das API-Token abgelehnt. Bitte Eingaben prüfen.',
+  };
+}
+
+async function fetchDirectTmdbMetadataSearch(
+  query: string,
+  kind: 'movie' | 'series',
+  yearHint?: number,
+  tmdbId?: number
+): Promise<{ tmdbConfigured: boolean; candidates: MediaOnlineSearchCandidate[] }> {
+  const { apiKey, readToken } = getEffectiveBridgeTmdbCredentials();
+  if (!apiKey && !readToken) {
+    return { tmdbConfigured: false, candidates: [] };
+  }
+
+  const out: MediaOnlineSearchCandidate[] = [];
+  const seenIds = new Set<number>();
+
+  if (kind === 'movie') {
+    if (tmdbId && Number.isFinite(tmdbId) && tmdbId > 0) {
+      const detail = await fetchDirectTmdbJson<DirectTmdbMovieDetailResp>(
+        `/movie/${Math.round(tmdbId)}`,
+        {
+          language: 'de-DE',
+          append_to_response: 'credits,images,translations,release_dates',
+          include_image_language: 'de,en,null',
+        }
+      );
+      if (detail?.id) {
+        const deTrans = pickDirectGermanTranslation(detail.translations?.translations);
+        const germanTitle =
+          deTrans?.data?.title?.trim() || detail.title?.trim() || detail.original_title?.trim() || '';
+        if (germanTitle) {
+          seenIds.add(detail.id);
+          const orig = detail.original_title?.trim();
+          const deReleaseEntry = detail.release_dates?.results?.find((r) => r.iso_3166_1 === 'DE');
+          const deCert = deReleaseEntry?.release_dates?.find((d) => d.certification?.trim())?.certification;
+          const deReleaseDate =
+            deReleaseEntry?.release_dates?.find((d) => d.release_date)?.release_date?.slice(0, 10) ||
+            detail.release_date ||
+            undefined;
+          const yr = deReleaseDate ? Number(deReleaseDate.slice(0, 4)) : undefined;
+          const covers = pickSortedDirectTmdbPosters(
+            detail.images?.posters,
+            detail.poster_path,
+            detail.backdrop_path
+          );
+          const director = detail.credits?.crew?.find((c) => c.job === 'Director')?.name?.trim();
+          const cast = (detail.credits?.cast ?? [])
+            .map((c) => c.name?.trim())
+            .filter((n): n is string => Boolean(n))
+            .slice(0, 6);
+          const genresDe = (detail.genres ?? [])
+            .map((g) => g.name?.trim())
+            .filter(Boolean)
+            .slice(0, 2)
+            .join(', ');
+          const syn = deTrans?.data?.overview?.trim() || detail.overview?.trim() || '';
+          out.push({
+            id: `tmdb-movie-${detail.id}`,
+            tmdbId: detail.id,
+            title: germanTitle,
+            originalTitle: orig && orig !== germanTitle ? orig : undefined,
+            kind: 'movie',
+            year: Number.isFinite(yr) ? yr : undefined,
+            releaseDate: deReleaseDate,
+            genre: genresDe || 'Film',
+            synopsis: syn || `${germanTitle}${director ? ` (Regie: ${director})` : ''} auf TMDB.`,
+            coverUrl: covers[0],
+            coverCandidates: covers,
+            director,
+            studio: detail.production_companies?.[0]?.name?.trim() || undefined,
+            cast: cast.length > 0 ? cast : undefined,
+            durationMinutes:
+              typeof detail.runtime === 'number' && detail.runtime > 0 ? detail.runtime : undefined,
+            fsk: mapDirectTmdbCertificationToFsk(deCert),
+            sourceLabel: 'TMDB (DE)',
+          });
+        }
+      }
+    }
+
+    if (query.trim().length >= 2) {
+      let search = await fetchDirectTmdbJson<DirectTmdbMovieSearchResp>('/search/movie', {
+        query: query.trim(),
+        language: 'de-DE',
+        region: 'DE',
+        include_adult: 'false',
+        ...(yearHint ? { year: String(yearHint) } : {}),
+      });
+      if ((!search?.results || search.results.length === 0) && yearHint) {
+        search = await fetchDirectTmdbJson<DirectTmdbMovieSearchResp>('/search/movie', {
+          query: query.trim(),
+          language: 'de-DE',
+          region: 'DE',
+          include_adult: 'false',
+        });
+      }
+      const topHits = (search?.results ?? []).filter((h) => !seenIds.has(h.id)).slice(0, 5);
+      const details = await Promise.all(
+        topHits.map((h) =>
+          fetchDirectTmdbJson<DirectTmdbMovieDetailResp>(`/movie/${h.id}`, {
+            language: 'de-DE',
+            append_to_response: 'credits,images,translations,release_dates',
+            include_image_language: 'de,en,null',
+          })
+        )
+      );
+      for (let i = 0; i < topHits.length; i += 1) {
+        const hit = topHits[i];
+        const detail = details[i];
+        const deTrans = pickDirectGermanTranslation(detail?.translations?.translations);
+        const germanTitle =
+          deTrans?.data?.title?.trim() ||
+          detail?.title?.trim() ||
+          hit.title?.trim() ||
+          hit.original_title?.trim() ||
+          '';
+        if (!germanTitle) continue;
+        const orig = (detail?.original_title || hit.original_title || '').trim() || undefined;
+        const deReleaseEntry = detail?.release_dates?.results?.find((r) => r.iso_3166_1 === 'DE');
+        const deCert = deReleaseEntry?.release_dates?.find((d) => d.certification?.trim())?.certification;
+        const deReleaseDate =
+          deReleaseEntry?.release_dates?.find((d) => d.release_date)?.release_date?.slice(0, 10) ||
+          detail?.release_date ||
+          hit.release_date ||
+          undefined;
+        const yr = deReleaseDate ? Number(deReleaseDate.slice(0, 4)) : undefined;
+        const covers = pickSortedDirectTmdbPosters(
+          detail?.images?.posters,
+          detail?.poster_path ?? hit.poster_path,
+          detail?.backdrop_path ?? hit.backdrop_path
+        );
+        const director = detail?.credits?.crew?.find((c) => c.job === 'Director')?.name?.trim();
+        const cast = (detail?.credits?.cast ?? [])
+          .map((c) => c.name?.trim())
+          .filter((n): n is string => Boolean(n))
+          .slice(0, 6);
+        const genresDe = (detail?.genres ?? [])
+          .map((g) => g.name?.trim())
+          .filter(Boolean)
+          .slice(0, 2)
+          .join(', ');
+        const syn =
+          deTrans?.data?.overview?.trim() || detail?.overview?.trim() || hit.overview?.trim() || '';
+        out.push({
+          id: `tmdb-movie-${hit.id}`,
+          tmdbId: hit.id,
+          title: germanTitle,
+          originalTitle: orig && orig !== germanTitle ? orig : undefined,
+          kind: 'movie',
+          year: Number.isFinite(yr) ? yr : undefined,
+          releaseDate: deReleaseDate,
+          genre: genresDe || 'Film',
+          synopsis: syn || `${germanTitle}${director ? ` (Regie: ${director})` : ''} auf TMDB.`,
+          coverUrl: covers[0],
+          coverCandidates: covers,
+          director,
+          studio: detail?.production_companies?.[0]?.name?.trim() || undefined,
+          cast: cast.length > 0 ? cast : undefined,
+          durationMinutes:
+            typeof detail?.runtime === 'number' && detail.runtime > 0 ? detail.runtime : undefined,
+          fsk: mapDirectTmdbCertificationToFsk(deCert),
+          sourceLabel: 'TMDB (DE)',
+        });
+      }
+    }
+    return { tmdbConfigured: true, candidates: out };
+  }
+
+  // Serien direkt über TMDB (de-DE)
+  if (tmdbId && Number.isFinite(tmdbId) && tmdbId > 0) {
+    const detail = await fetchDirectTmdbJson<DirectTmdbTvDetailResp>(
+      `/tv/${Math.round(tmdbId)}`,
+      {
+        language: 'de-DE',
+        append_to_response: 'credits,images,translations,content_ratings,watch/providers',
+        include_image_language: 'de,en,null',
+      }
+    );
+    if (detail?.id) {
+      const deTrans = pickDirectGermanTranslation(detail.translations?.translations);
+      const germanTitle =
+        deTrans?.data?.name?.trim() || detail.name?.trim() || detail.original_name?.trim() || '';
+      if (germanTitle) {
+        seenIds.add(detail.id);
+        const orig = detail.original_name?.trim();
+        const deRating = detail.content_ratings?.results?.find((r) => r.iso_3166_1 === 'DE')?.rating;
+        const firstAir = detail.first_air_date || undefined;
+        const yr = firstAir ? Number(firstAir.slice(0, 4)) : undefined;
+        const covers = pickSortedDirectTmdbPosters(
+          detail.images?.posters,
+          detail.poster_path,
+          detail.backdrop_path
+        );
+        const cast = (detail.credits?.cast ?? [])
+          .map((c) => c.name?.trim())
+          .filter((n): n is string => Boolean(n))
+          .slice(0, 6);
+        const genresDe = (detail.genres ?? [])
+          .map((g) => g.name?.trim())
+          .filter(Boolean)
+          .slice(0, 2)
+          .join(', ');
+        const deProvider =
+          detail['watch/providers']?.results?.DE?.flatrate?.[0]?.provider_name?.trim() ||
+          detail.networks?.[0]?.name?.trim() ||
+          undefined;
+        const statusLower = (detail.status ?? '').toLowerCase();
+        const seriesStatus: SeriesProductionStatus = statusLower.includes('cancel')
+          ? 'canceled'
+          : statusLower.includes('end')
+            ? 'ended'
+            : 'returning';
+        const syn = deTrans?.data?.overview?.trim() || detail.overview?.trim() || '';
+        out.push({
+          id: `tmdb-tv-${detail.id}`,
+          tmdbId: detail.id,
+          title: germanTitle,
+          originalTitle: orig && orig !== germanTitle ? orig : undefined,
+          kind: 'series',
+          year: Number.isFinite(yr) ? yr : undefined,
+          releaseDate: firstAir,
+          genre: genresDe || 'Serie',
+          synopsis: syn || `${germanTitle}${deProvider ? ` (${deProvider})` : ''} auf TMDB.`,
+          coverUrl: covers[0],
+          coverCandidates: covers,
+          studio: deProvider,
+          cast: cast.length > 0 ? cast : undefined,
+          durationMinutes: detail.episode_run_time?.[0],
+          seriesStatus,
+          fsk: mapDirectTmdbCertificationToFsk(deRating) ?? 12,
+          sourceLabel: 'TMDB (DE)',
+        });
+      }
+    }
+  }
+
+  if (query.trim().length >= 2) {
+    const search = await fetchDirectTmdbJson<DirectTmdbTvSearchResp>('/search/tv', {
+      query: query.trim(),
+      language: 'de-DE',
+      include_adult: 'false',
+    });
+    const topHits = (search?.results ?? []).filter((h) => !seenIds.has(h.id)).slice(0, 5);
+    const details = await Promise.all(
+      topHits.map((h) =>
+        fetchDirectTmdbJson<DirectTmdbTvDetailResp>(`/tv/${h.id}`, {
+          language: 'de-DE',
+          append_to_response: 'credits,images,translations,content_ratings,watch/providers',
+          include_image_language: 'de,en,null',
+        })
+      )
+    );
+    for (let i = 0; i < topHits.length; i += 1) {
+      const hit = topHits[i];
+      const detail = details[i];
+      const deTrans = pickDirectGermanTranslation(detail?.translations?.translations);
+      const germanTitle =
+        deTrans?.data?.name?.trim() ||
+        detail?.name?.trim() ||
+        hit.name?.trim() ||
+        hit.original_name?.trim() ||
+        '';
+      if (!germanTitle) continue;
+      const orig = (detail?.original_name || hit.original_name || '').trim() || undefined;
+      const deRating = detail?.content_ratings?.results?.find((r) => r.iso_3166_1 === 'DE')?.rating;
+      const firstAir = detail?.first_air_date || hit.first_air_date || undefined;
+      const yr = firstAir ? Number(firstAir.slice(0, 4)) : undefined;
+      const covers = pickSortedDirectTmdbPosters(
+        detail?.images?.posters,
+        detail?.poster_path ?? hit.poster_path,
+        detail?.backdrop_path ?? hit.backdrop_path
+      );
+      const cast = (detail?.credits?.cast ?? [])
+        .map((c) => c.name?.trim())
+        .filter((n): n is string => Boolean(n))
+        .slice(0, 6);
+      const genresDe = (detail?.genres ?? [])
+        .map((g) => g.name?.trim())
+        .filter(Boolean)
+        .slice(0, 2)
+        .join(', ');
+      const deProvider =
+        detail?.['watch/providers']?.results?.DE?.flatrate?.[0]?.provider_name?.trim() ||
+        detail?.networks?.[0]?.name?.trim() ||
+        undefined;
+      const statusLower = (detail?.status ?? '').toLowerCase();
+      const seriesStatus: SeriesProductionStatus = statusLower.includes('cancel')
+        ? 'canceled'
+        : statusLower.includes('end')
+          ? 'ended'
+          : 'returning';
+      const syn =
+        deTrans?.data?.overview?.trim() || detail?.overview?.trim() || hit.overview?.trim() || '';
+      out.push({
+        id: `tmdb-tv-${hit.id}`,
+        tmdbId: hit.id,
+        title: germanTitle,
+        originalTitle: orig && orig !== germanTitle ? orig : undefined,
+        kind: 'series',
+        year: Number.isFinite(yr) ? yr : undefined,
+        releaseDate: firstAir,
+        genre: genresDe || 'Serie',
+        synopsis: syn || `${germanTitle}${deProvider ? ` (${deProvider})` : ''} auf TMDB.`,
+        coverUrl: covers[0],
+        coverCandidates: covers,
+        studio: deProvider,
+        cast: cast.length > 0 ? cast : undefined,
+        durationMinutes: detail?.episode_run_time?.[0],
+        seriesStatus,
+        fsk: mapDirectTmdbCertificationToFsk(deRating) ?? 12,
+        sourceLabel: 'TMDB (DE)',
+      });
+    }
+  }
+
+  return { tmdbConfigured: true, candidates: out };
+}
+
+async function fetchDirectTmdbExtraCovers(
+  query: string,
+  kind: 'movie' | 'series'
+): Promise<string[]> {
+  const { apiKey, readToken } = getEffectiveBridgeTmdbCredentials();
+  if ((!apiKey && !readToken) || query.trim().length < 2) return [];
+
+  if (kind === 'series') {
+    const search = await fetchDirectTmdbJson<DirectTmdbTvSearchResp>('/search/tv', {
+      query: query.trim(),
+      language: 'de-DE',
+      include_adult: 'false',
+    });
+    const top = search?.results?.[0];
+    if (!top) return [];
+    const imgs = await fetchDirectTmdbJson<{ posters?: DirectTmdbPosterItem[] }>(
+      `/tv/${top.id}/images`,
+      { include_image_language: 'de,en,null' }
+    );
+    return pickSortedDirectTmdbPosters(imgs?.posters, top.poster_path, top.backdrop_path, 16);
+  }
+
+  const search = await fetchDirectTmdbJson<DirectTmdbMovieSearchResp>('/search/movie', {
+    query: query.trim(),
+    language: 'de-DE',
+    region: 'DE',
+    include_adult: 'false',
+  });
+  const top = search?.results?.[0];
+  if (!top) return [];
+  const imgs = await fetchDirectTmdbJson<{ posters?: DirectTmdbPosterItem[] }>(
+    `/movie/${top.id}/images`,
+    { include_image_language: 'de,en,null' }
+  );
+  return pickSortedDirectTmdbPosters(imgs?.posters, top.poster_path, top.backdrop_path, 16);
+}
+
 export async function fetchBackendMetadataSearch(
   query: string,
   kind: 'movie' | 'series',
   yearHint?: number,
   tmdbId?: number
 ): Promise<{ tmdbConfigured: boolean; candidates: MediaOnlineSearchCandidate[] }> {
-  if (!metadataSearchAuthToken || (query.trim().length < 2 && !(tmdbId && tmdbId > 0))) {
+  if (query.trim().length < 2 && !(tmdbId && tmdbId > 0)) {
     return { tmdbConfigured: false, candidates: [] };
   }
-  try {
-    const params = new URLSearchParams({
-      q: query.trim(),
-      kind,
-    });
-    if (yearHint) params.set('year', String(yearHint));
-    if (tmdbId && Number.isFinite(tmdbId) && tmdbId > 0) {
-      params.set('tmdbId', String(Math.round(tmdbId)));
-    }
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 7500) : null;
+
+  if (metadataSearchAuthToken) {
     try {
-      const resp = await fetch(resolveNasUrl(`/api/nas/metadata/search?${params.toString()}`), {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          Authorization: `Bearer ${metadataSearchAuthToken}`,
-        },
-        signal: controller?.signal,
+      const params = new URLSearchParams({
+        q: query.trim(),
+        kind,
       });
-      if (!resp.ok) return { tmdbConfigured: false, candidates: [] };
-      const data = (await resp.json()) as {
-        tmdbConfigured?: boolean;
-        candidates?: MediaOnlineSearchCandidate[];
-      };
-      return {
-        tmdbConfigured: Boolean(data.tmdbConfigured),
-        candidates: Array.isArray(data.candidates) ? data.candidates : [],
-      };
-    } finally {
-      if (timer) clearTimeout(timer);
+      if (yearHint) params.set('year', String(yearHint));
+      if (tmdbId && Number.isFinite(tmdbId) && tmdbId > 0) {
+        params.set('tmdbId', String(Math.round(tmdbId)));
+      }
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 7500) : null;
+      try {
+        const resp = await fetch(resolveNasUrl(`/api/nas/metadata/search?${params.toString()}`), {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${metadataSearchAuthToken}`,
+          },
+          signal: controller?.signal,
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as {
+            tmdbConfigured?: boolean;
+            candidates?: MediaOnlineSearchCandidate[];
+          };
+          const backendCandidates = Array.isArray(data.candidates) ? data.candidates : [];
+          if (data.tmdbConfigured || backendCandidates.length > 0) {
+            return {
+              tmdbConfigured: Boolean(data.tmdbConfigured),
+              candidates: backendCandidates,
+            };
+          }
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch {
+      // Fallback unten auf direkten NAS-Bridge-TMDB-Abruf falls konfiguriert
     }
-  } catch {
-    return { tmdbConfigured: false, candidates: [] };
   }
+
+  return fetchDirectTmdbMetadataSearch(query, kind, yearHint, tmdbId);
 }
 
 async function fetchBackendMetadataCovers(
   query: string,
   kind: 'movie' | 'series'
 ): Promise<string[]> {
-  if (!metadataSearchAuthToken || query.trim().length < 2) return [];
-  try {
-    const params = new URLSearchParams({ q: query.trim(), kind });
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 6500) : null;
+  if (query.trim().length < 2) return [];
+  if (metadataSearchAuthToken) {
     try {
-      const resp = await fetch(resolveNasUrl(`/api/nas/metadata/covers?${params.toString()}`), {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          Authorization: `Bearer ${metadataSearchAuthToken}`,
-        },
-        signal: controller?.signal,
-      });
-      if (!resp.ok) return [];
-      const data = (await resp.json()) as { covers?: string[] };
-      return Array.isArray(data.covers) ? data.covers : [];
-    } finally {
-      if (timer) clearTimeout(timer);
+      const params = new URLSearchParams({ q: query.trim(), kind });
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 6500) : null;
+      try {
+        const resp = await fetch(resolveNasUrl(`/api/nas/metadata/covers?${params.toString()}`), {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${metadataSearchAuthToken}`,
+          },
+          signal: controller?.signal,
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { tmdbConfigured?: boolean; covers?: string[] };
+          const covers = Array.isArray(data.covers) ? data.covers : [];
+          if (covers.length > 0 || data.tmdbConfigured) {
+            return covers;
+          }
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch {
+      // Fallback unten auf direkten NAS-Bridge-TMDB-Abruf
     }
-  } catch {
-    return [];
   }
+  return fetchDirectTmdbExtraCovers(query, kind);
 }
 
 export function cleanWikipediaDeTitle(rawTitle?: string): string {
@@ -1980,8 +2602,13 @@ export async function fetchExtraCoverCandidatesForMedia(
     );
   }
 
-  const [tmdbCovers, itunesMovie, wiki] = await Promise.all([
-    fetchBackendMetadataCovers(cleanTitle, 'movie'),
+  // Bei Filmen immer zuerst TMDB abfragen; iTunes/Wikipedia nur ergänzen, falls TMDB zu wenig Cover liefert
+  const tmdbCovers = await fetchBackendMetadataCovers(cleanTitle, 'movie');
+  if (tmdbCovers.length >= 6) {
+    return dedupeCoverUrls(tmdbCovers, 18);
+  }
+
+  const [itunesMovie, wiki] = await Promise.all([
     fetchExternalJson<ItunesMovieOrTvResp>(
       `https://itunes.apple.com/search?term=${encodeURIComponent(cleanTitle)}&country=de&media=movie&limit=10`,
       6000
@@ -2150,22 +2777,35 @@ export async function searchMediaMetadataOnline(
     return results.slice(0, 14);
   }
 
-  // Filme-Suche (TMDB DE + iTunes DE + Wikipedia DE)
+  // Filme-Suche: Immer zuerst bei TMDB (DE) suchen; iTunes DE & Wikipedia DE erst als Fallback/Ergänzung
   const { query: cleanQuery, yearHint } = cleanMediaTitleForLookup(trimmed);
   const qTerm = yearHint ? `${cleanQuery} ${yearHint}` : cleanQuery || trimmed;
 
-  const [tmdbRes, movieResp, wiki] = await Promise.all([
-    fetchBackendMetadataSearch(cleanQuery || trimmed, 'movie', yearHint),
-    fetchExternalJson<ItunesMovieOrTvResp>(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(qTerm)}&country=de&media=movie&limit=10`,
-      7000
-    ),
-    fetchWikipediaSummaryDE(cleanQuery || trimmed, 'movie'),
+  const tmdbRes = await fetchBackendMetadataSearch(cleanQuery || trimmed, 'movie', yearHint);
+  const tmdbMovieCandidates = tmdbRes.candidates.filter((c) => c.kind === 'movie');
+  const topTmdbSynopsis = tmdbMovieCandidates[0]?.synopsis?.trim() ?? '';
+  const needsSynopsisFallback =
+    tmdbMovieCandidates.length === 0 ||
+    !topTmdbSynopsis ||
+    topTmdbSynopsis.endsWith('auf TMDB.') ||
+    isLikelyEnglishText(topTmdbSynopsis);
+  const needsMoreMovieCandidates = tmdbMovieCandidates.length < 3;
+
+  const [movieResp, wiki] = await Promise.all([
+    needsMoreMovieCandidates
+      ? fetchExternalJson<ItunesMovieOrTvResp>(
+          `https://itunes.apple.com/search?term=${encodeURIComponent(qTerm)}&country=de&media=movie&limit=10`,
+          7000
+        )
+      : Promise.resolve(null),
+    needsSynopsisFallback
+      ? fetchWikipediaSummaryDE(cleanQuery || trimmed, 'movie')
+      : Promise.resolve(null),
   ]);
 
   const allMovieCovers = dedupeCoverUrls(
     [
-      ...tmdbRes.candidates.flatMap((c) => c.coverCandidates ?? []),
+      ...tmdbMovieCandidates.flatMap((c) => c.coverCandidates ?? []),
       ...(movieResp?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
       wiki?.originalimage?.source,
       wiki?.thumbnail?.source,
@@ -2176,9 +2816,8 @@ export async function searchMediaMetadataOnline(
   const results: MediaOnlineSearchCandidate[] = [];
   const seenKeys = new Set<string>();
 
-  // 1. TMDB (DE) priorisieren
-  for (const cand of tmdbRes.candidates) {
-    if (cand.kind !== 'movie') continue;
+  // 1. TMDB (DE) immer an erster Stelle
+  for (const cand of tmdbMovieCandidates) {
     const key = `${normalizeTitleKey(cand.title)}-${cand.year ?? ''}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
@@ -2189,7 +2828,7 @@ export async function searchMediaMetadataOnline(
     results.push({
       ...cand,
       synopsis:
-        cand.synopsis && !isLikelyEnglishText(cand.synopsis)
+        cand.synopsis && !isLikelyEnglishText(cand.synopsis) && !cand.synopsis.endsWith('auf TMDB.')
           ? cand.synopsis
           : wiki?.extract || cand.synopsis,
       coverUrl: cand.coverUrl ?? covers[0],
@@ -2197,7 +2836,7 @@ export async function searchMediaMetadataOnline(
     });
   }
 
-  // 2. iTunes DE Filme
+  // 2. iTunes DE Filme (Fallback / Ergänzung)
   for (const hit of movieResp?.results ?? []) {
     const title = (hit.trackName || '').trim();
     if (!title) continue;
@@ -2429,16 +3068,33 @@ export async function enrichNasItemFromInternet(
 
   if (item.kind === 'movie' || item.kind === 'video') {
     const qTerm = yearHint ? `${query} ${yearHint}` : query;
-    const [tmdbRes, movieResp, wiki] = await Promise.all([
-      fetchBackendMetadataSearch(query, 'movie', yearHint),
-      fetchExternalJson<ItunesMovieOrTvResp>(
-        `https://itunes.apple.com/search?term=${encodeURIComponent(qTerm)}&country=de&media=movie&limit=6`,
-        6500
-      ),
-      fetchWikipediaSummaryDE(query, 'movie'),
+    // Bei Filmen immer zuerst TMDB abfragen; iTunes/Wikipedia nur wenn TMDB keinen vollständigen Treffer liefert
+    const tmdbRes = await fetchBackendMetadataSearch(
+      query,
+      'movie',
+      yearHint,
+      item.tmdbId > 0 ? item.tmdbId : undefined
+    );
+    const tmdbTop = tmdbRes.candidates.find((c) => c.kind === 'movie');
+    const tmdbSynopsisOk = Boolean(
+      tmdbTop?.synopsis &&
+        !isLikelyEnglishText(tmdbTop.synopsis) &&
+        !tmdbTop.synopsis.endsWith('auf TMDB.')
+    );
+    const tmdbCoversOk = (tmdbTop?.coverCandidates?.length ?? 0) > 0;
+
+    const [movieResp, wiki] = await Promise.all([
+      !tmdbTop || !tmdbCoversOk
+        ? fetchExternalJson<ItunesMovieOrTvResp>(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(qTerm)}&country=de&media=movie&limit=6`,
+            6500
+          )
+        : Promise.resolve(null),
+      !tmdbTop || !tmdbSynopsisOk
+        ? fetchWikipediaSummaryDE(query, 'movie')
+        : Promise.resolve(null),
     ]);
 
-    const tmdbTop = tmdbRes.candidates.find((c) => c.kind === 'movie');
     const hit = movieResp?.results?.[0];
     const candidates = dedupeCoverUrls([
       item.customCoverUrl,

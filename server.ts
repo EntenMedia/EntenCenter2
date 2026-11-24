@@ -7544,17 +7544,138 @@ interface MetadataOnlineCandidateRecord {
   sourceLabel: string;
 }
 
+interface StoredTmdbConfigRecord {
+  encryptedApiKey?: string | null;
+  encryptedReadToken?: string | null;
+  updatedAt?: string | null;
+  updatedBy?: string | null;
+}
+
+interface PublicTmdbConfigStatus {
+  configured: boolean;
+  hasApiKey: boolean;
+  hasReadToken: boolean;
+  apiKeyMasked: string | null;
+  readTokenMasked: string | null;
+  source: 'nas' | 'env' | 'nas+env' | 'none';
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+function maskTmdbCredential(value?: string | null): string | null {
+  const clean = (value ?? '').trim();
+  if (!clean) return null;
+  if (clean.length <= 8) {
+    return `${clean.slice(0, 2)}••••`;
+  }
+  return `${clean.slice(0, 4)}••••••${clean.slice(-4)}`;
+}
+
+function readStoredTmdbConfigRecord(): StoredTmdbConfigRecord {
+  const primary = readJsonFile<StoredTmdbConfigRecord>('tmdb_config.json', {});
+  if (primary.encryptedApiKey || primary.encryptedReadToken) {
+    return primary;
+  }
+  try {
+    const effectiveDir = resolveEffectiveDataDir();
+    if (effectiveDir !== NAS_DATA_DIR) {
+      const overridePath = path.join(effectiveDir, 'tmdb_config.json');
+      if (fs.existsSync(overridePath)) {
+        const raw = fs.readFileSync(overridePath, 'utf-8');
+        const parsed = JSON.parse(raw) as StoredTmdbConfigRecord;
+        if (parsed && typeof parsed === 'object') {
+          return parsed;
+        }
+      }
+    }
+  } catch {
+    // ignore override read failure
+  }
+  return primary;
+}
+
+function writeStoredTmdbConfigRecord(record: StoredTmdbConfigRecord): void {
+  writeJsonAtomic('tmdb_config.json', record, { allowEmptyOverwrite: true });
+  try {
+    const effectiveDir = resolveEffectiveDataDir();
+    if (effectiveDir !== NAS_DATA_DIR) {
+      fs.mkdirSync(effectiveDir, { recursive: true });
+      const overridePath = path.join(effectiveDir, 'tmdb_config.json');
+      const tmpPath = `${overridePath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmpPath, JSON.stringify(record, null, 2), 'utf-8');
+      fs.renameSync(tmpPath, overridePath);
+    }
+  } catch {
+    // ignore optional override mirror failure
+  }
+}
+
+function resolveTmdbAuthDetails(): {
+  apiKey?: string;
+  readToken?: string;
+  source: 'nas' | 'env' | 'nas+env' | 'none';
+  hasNasApiKey: boolean;
+  hasNasReadToken: boolean;
+  updatedAt: string | null;
+  updatedBy: string | null;
+} {
+  const stored = readStoredTmdbConfigRecord();
+  const nasKeyRaw = (decryptNasSecret(stored.encryptedApiKey) ?? '').trim();
+  const nasTokenRaw = (decryptNasSecret(stored.encryptedReadToken) ?? '').trim();
+  const envTokenRaw = (process.env.TMDB_READ_TOKEN ?? '').trim();
+  const envKeyRaw = (process.env.TMDB_API_KEY ?? '').trim();
+
+  let effectiveKey = nasKeyRaw || envKeyRaw;
+  let effectiveToken = nasTokenRaw || envTokenRaw;
+
+  // Falls Nutzer das v4 Bearer-JWT versehentlich im API-Schlüssel-Feld eingetragen hat
+  if (!effectiveToken && effectiveKey.startsWith('eyJ') && effectiveKey.length > 40) {
+    effectiveToken = effectiveKey;
+    effectiveKey = '';
+  }
+
+  const hasNas = Boolean(nasKeyRaw || nasTokenRaw);
+  const hasEnv = Boolean(envKeyRaw || envTokenRaw);
+  const source: 'nas' | 'env' | 'nas+env' | 'none' =
+    hasNas && hasEnv && ((!nasKeyRaw && envKeyRaw) || (!nasTokenRaw && envTokenRaw))
+      ? 'nas+env'
+      : hasNas
+        ? 'nas'
+        : hasEnv
+          ? 'env'
+          : 'none';
+
+  return {
+    apiKey: effectiveKey || undefined,
+    readToken: effectiveToken || undefined,
+    source,
+    hasNasApiKey: Boolean(nasKeyRaw),
+    hasNasReadToken: Boolean(nasTokenRaw),
+    updatedAt: stored.updatedAt ?? null,
+    updatedBy: stored.updatedBy ?? null,
+  };
+}
+
+function buildPublicTmdbConfigStatus(): PublicTmdbConfigStatus {
+  const resolved = resolveTmdbAuthDetails();
+  return {
+    configured: Boolean(resolved.apiKey || resolved.readToken),
+    hasApiKey: Boolean(resolved.apiKey),
+    hasReadToken: Boolean(resolved.readToken),
+    apiKeyMasked: maskTmdbCredential(resolved.apiKey),
+    readTokenMasked: maskTmdbCredential(resolved.readToken),
+    source: resolved.source,
+    updatedAt: resolved.updatedAt,
+    updatedBy: resolved.updatedBy,
+  };
+}
+
 function getTmdbAuthConfig(): { apiKey?: string; readToken?: string } {
-  const rawToken = (process.env.TMDB_READ_TOKEN ?? '').trim();
-  const rawKey = (process.env.TMDB_API_KEY ?? '').trim();
-  if (rawToken) {
-    return { readToken: rawToken, apiKey: rawKey || undefined };
-  }
-  // Falls Nutzer das v4 Bearer-JWT versehentlich in TMDB_API_KEY eingetragen hat
-  if (rawKey.startsWith('eyJ') && rawKey.length > 40) {
-    return { readToken: rawKey };
-  }
-  return { apiKey: rawKey || undefined };
+  const resolved = resolveTmdbAuthDetails();
+  return {
+    apiKey: resolved.apiKey,
+    readToken: resolved.readToken,
+  };
 }
 
 function isTmdbConfigured(): boolean {
@@ -7565,41 +7686,66 @@ function isTmdbConfigured(): boolean {
 async function fetchTmdbJson<T>(
   endpointPath: string,
   params: Record<string, string> = {},
-  timeoutMs = 6000
+  timeoutMs = 6000,
+  authOverride?: { apiKey?: string; readToken?: string }
 ): Promise<T | null> {
-  const { apiKey, readToken } = getTmdbAuthConfig();
+  const { apiKey, readToken } = authOverride ?? getTmdbAuthConfig();
   if (!apiKey && !readToken) return null;
 
-  const url = new URL(`https://api.themoviedb.org/3${endpointPath}`);
-  if (!params.language) {
-    url.searchParams.set('language', 'de-DE');
-  }
-  for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== '') {
-      url.searchParams.set(k, v);
+  const buildRequestUrl = (withApiKey?: string) => {
+    const url = new URL(`https://api.themoviedb.org/3${endpointPath}`);
+    if (!params.language) {
+      url.searchParams.set('language', 'de-DE');
     }
-  }
-  const headers: Record<string, string> = {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') {
+        url.searchParams.set(k, v);
+      }
+    }
+    if (withApiKey) {
+      url.searchParams.set('api_key', withApiKey);
+    }
+    return url.toString();
+  };
+
+  const baseHeaders: Record<string, string> = {
     Accept: 'application/json',
     'Accept-Language': 'de-DE,de;q=0.9',
   };
+
   if (readToken) {
-    headers.Authorization = `Bearer ${readToken}`;
-  } else if (apiKey) {
-    url.searchParams.set('api_key', apiKey);
+    try {
+      const resp = await fetch(buildRequestUrl(), {
+        method: 'GET',
+        headers: {
+          ...baseHeaders,
+          Authorization: `Bearer ${readToken}`,
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (resp.ok) {
+        return (await resp.json()) as T;
+      }
+    } catch {
+      // Fallback auf apiKey falls vorhanden
+    }
   }
 
-  try {
-    const resp = await fetch(url.toString(), {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!resp.ok) return null;
-    return (await resp.json()) as T;
-  } catch {
-    return null;
+  if (apiKey) {
+    try {
+      const resp = await fetch(buildRequestUrl(apiKey), {
+        method: 'GET',
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!resp.ok) return null;
+      return (await resp.json()) as T;
+    } catch {
+      return null;
+    }
   }
+
+  return null;
 }
 
 function buildTmdbImageUrl(filePath?: string | null, size: 'w780' | 'original' = 'w780'): string | undefined {
@@ -8812,6 +8958,61 @@ app.get('/api/nas/metadata/search', requireNasAuth, async (req: AuthedRequest, r
     return;
   }
 
+  // Bei Filmen immer zuerst TMDB abfragen, bevor Wikipedia DE als Fallback herangezogen wird
+  if (kind === 'movie') {
+    const [directTmdb, tmdbCandidates] = await Promise.all([
+      tmdbIdHint ? fetchTmdbDirectCandidate(tmdbIdHint, 'movie', q || undefined) : Promise.resolve(null),
+      q.length >= 2 ? searchTmdbMetadata(q, 'movie', yearHint) : Promise.resolve([]),
+    ]);
+
+    const candidates: MetadataOnlineCandidateRecord[] = [];
+    const seenTmdbIds = new Set<number>();
+    if (directTmdb) {
+      candidates.push(directTmdb);
+      if (directTmdb.tmdbId) seenTmdbIds.add(directTmdb.tmdbId);
+    }
+    for (const c of tmdbCandidates) {
+      if (c.tmdbId && seenTmdbIds.has(c.tmdbId)) continue;
+      if (c.tmdbId) seenTmdbIds.add(c.tmdbId);
+      candidates.push(c);
+    }
+
+    const needsWikiFallback =
+      q.length >= 2 &&
+      (candidates.length === 0 ||
+        !candidates[0]?.synopsis ||
+        isNasSynopsisIncompleteServer(candidates[0]?.synopsis));
+
+    if (needsWikiFallback) {
+      const wikiDe = await fetchWikipediaSummaryDEServer(q, 'movie');
+      if (wikiDe?.extract) {
+        if (candidates.length > 0 && (!candidates[0].synopsis || isNasSynopsisIncompleteServer(candidates[0].synopsis))) {
+          candidates[0] = {
+            ...candidates[0],
+            synopsis: wikiDe.extract,
+          };
+        } else if (candidates.length === 0) {
+          candidates.push({
+            id: `wiki-de-${makeFilmSlug(wikiDe.title || q)}`,
+            title: wikiDe.title || q,
+            kind: 'movie',
+            genre: 'Film',
+            synopsis: wikiDe.extract,
+            coverUrl: wikiDe.coverUrl,
+            coverCandidates: wikiDe.coverUrl ? [wikiDe.coverUrl] : [],
+            sourceLabel: 'Wikipedia DE',
+          });
+        }
+      }
+    }
+
+    res.json({
+      tmdbConfigured: isTmdbConfigured(),
+      candidates,
+    });
+    return;
+  }
+
   const [directTmdb, tmdbCandidates, wikiDe] = await Promise.all([
     tmdbIdHint ? fetchTmdbDirectCandidate(tmdbIdHint, kind, q || undefined) : Promise.resolve(null),
     q.length >= 2 ? searchTmdbMetadata(q, kind, yearHint) : Promise.resolve([]),
@@ -8855,7 +9056,14 @@ app.get('/api/nas/metadata/covers', requireNasAuth, async (req: AuthedRequest, r
     res.json({ tmdbConfigured: isTmdbConfigured(), covers: [] });
     return;
   }
+  // Bei Filmen zuerst TMDB-Poster laden; Wikipedia-Cover nur als Fallback bei 0 TMDB-Covern
   const covers = await fetchTmdbExtraCovers(q, kind);
+  if (covers.length === 0 && kind === 'movie') {
+    const wikiDe = await fetchWikipediaSummaryDEServer(q, 'movie');
+    if (wikiDe?.coverUrl) {
+      covers.push(wikiDe.coverUrl);
+    }
+  }
   res.json({
     tmdbConfigured: isTmdbConfigured(),
     covers,
@@ -15131,6 +15339,136 @@ app.put('/api/nas/admin/path-settings', requireNasAuth, (req: AuthedRequest, res
     effectiveUploadsDir: resolveEffectiveUploadsDir(nextSettings),
     resolvedVaultFilePath,
     writable: true,
+  });
+});
+
+// Admin Only: Globale TMDB API Zugangsdaten auf dem NAS speichern (gilt automatisch für alle Benutzer)
+app.get('/api/nas/admin/tmdb-config', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  res.json({
+    ok: true,
+    status: buildPublicTmdbConfigStatus(),
+  });
+});
+
+app.put('/api/nas/admin/tmdb-config', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actor = requireNasAdmin(req, res);
+  if (!actor) return;
+
+  const body = (req.body ?? {}) as {
+    apiKey?: unknown;
+    readToken?: unknown;
+    clearApiKey?: unknown;
+    clearReadToken?: unknown;
+    clearAll?: unknown;
+  };
+
+  if (
+    (typeof body.apiKey === 'string' && body.apiKey.length > 2048) ||
+    (typeof body.readToken === 'string' && body.readToken.length > 4096)
+  ) {
+    res.status(400).json({ error: 'API-Schlüssel oder API-Token überschreitet die zulässige Länge.' });
+    return;
+  }
+
+  const existing = readStoredTmdbConfigRecord();
+  const nextRecord: StoredTmdbConfigRecord = {
+    encryptedApiKey: existing.encryptedApiKey ?? null,
+    encryptedReadToken: existing.encryptedReadToken ?? null,
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.username,
+  };
+
+  if (body.clearAll === true) {
+    nextRecord.encryptedApiKey = null;
+    nextRecord.encryptedReadToken = null;
+  } else {
+    if (body.clearApiKey === true) {
+      nextRecord.encryptedApiKey = null;
+    } else if (typeof body.apiKey === 'string') {
+      const trimmedKey = body.apiKey.trim();
+      if (trimmedKey) {
+        nextRecord.encryptedApiKey = encryptNasSecret(trimmedKey);
+      }
+    }
+
+    if (body.clearReadToken === true) {
+      nextRecord.encryptedReadToken = null;
+    } else if (typeof body.readToken === 'string') {
+      const trimmedToken = body.readToken.trim();
+      if (trimmedToken) {
+        nextRecord.encryptedReadToken = encryptNasSecret(trimmedToken);
+      }
+    }
+  }
+
+  writeStoredTmdbConfigRecord(nextRecord);
+  const status = buildPublicTmdbConfigStatus();
+  appendWal('ADMIN_TMDB_CONFIG_UPDATED', actor.username, {
+    hasApiKey: status.hasApiKey,
+    hasReadToken: status.hasReadToken,
+    source: status.source,
+  });
+  broadcastNasStatus('nas:status');
+
+  res.json({
+    ok: true,
+    status,
+  });
+});
+
+app.post('/api/nas/admin/tmdb-config/test', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+
+  const body = (req.body ?? {}) as { apiKey?: unknown; readToken?: unknown };
+  const resolved = resolveTmdbAuthDetails();
+  const draftKey = typeof body.apiKey === 'string' && body.apiKey.trim() ? body.apiKey.trim() : resolved.apiKey;
+  const draftToken =
+    typeof body.readToken === 'string' && body.readToken.trim() ? body.readToken.trim() : resolved.readToken;
+
+  if (!draftKey && !draftToken) {
+    res.status(400).json({
+      ok: false,
+      valid: false,
+      message: 'Es ist weder ein TMDB API-Schlüssel noch ein API-Token hinterlegt.',
+    });
+    return;
+  }
+
+  const authCheck = await fetchTmdbJson<{ success?: boolean; status_message?: string }>(
+    '/authentication',
+    {},
+    5500,
+    { apiKey: draftKey, readToken: draftToken }
+  );
+  if (authCheck?.success) {
+    res.json({
+      ok: true,
+      valid: true,
+      message: 'TMDB-Verbindung erfolgreich geprüft — Schlüssel/Token gültig.',
+    });
+    return;
+  }
+
+  const cfgCheck = await fetchTmdbJson<{ images?: { base_url?: string } }>(
+    '/configuration',
+    {},
+    5500,
+    { apiKey: draftKey, readToken: draftToken }
+  );
+  if (cfgCheck?.images?.base_url) {
+    res.json({
+      ok: true,
+      valid: true,
+      message: 'TMDB API-Schlüssel ist gültig und einsatzbereit.',
+    });
+    return;
+  }
+
+  res.status(400).json({
+    ok: false,
+    valid: false,
+    message: 'TMDB hat den API-Schlüssel oder das API-Token abgelehnt. Bitte Eingaben prüfen.',
   });
 });
 

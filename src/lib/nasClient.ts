@@ -1,5 +1,6 @@
 import type {
   AdminNasPathSettings,
+  AdminTmdbConfigStatus,
   AlternativePortScanEntry,
   AlternativePortScanResult,
   AskDuckCollectionType,
@@ -12,6 +13,7 @@ import type {
   FritzUpnpProbeResult,
   Http400DiagnosticDetail,
   MediaKind,
+  NasBridgeTmdbConfigPayload,
   NasBrowseTreeResult,
   NasConnectionScope,
   NasDirectoryTreeEntry,
@@ -4813,6 +4815,89 @@ export function resolvePlayableNasMediaUrl(
   return undefined;
 }
 
+const BRIDGE_TMDB_CONFIG_STORAGE_KEY = 'entencenter_bridge_tmdb_config_v1';
+
+export function maskTmdbCredentialClient(value?: string | null): string | null {
+  const clean = (value ?? '').trim();
+  if (!clean) return null;
+  if (clean.length <= 8) return `${clean.slice(0, 2)}••••`;
+  return `${clean.slice(0, 4)}••••••${clean.slice(-4)}`;
+}
+
+export function readLocalBridgeTmdbConfig(): NasBridgeTmdbConfigPayload | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(BRIDGE_TMDB_CONFIG_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as NasBridgeTmdbConfigPayload;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
+    const readToken = typeof parsed.readToken === 'string' ? parsed.readToken.trim() : '';
+    if (!apiKey && !readToken) return null;
+    return {
+      apiKey: apiKey || undefined,
+      readToken: readToken || undefined,
+      updatedAt: parsed.updatedAt ?? null,
+      updatedBy: parsed.updatedBy ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalBridgeTmdbConfig(cfg?: NasBridgeTmdbConfigPayload | null): NasBridgeTmdbConfigPayload | null {
+  if (typeof window === 'undefined') return null;
+  const apiKey = typeof cfg?.apiKey === 'string' ? cfg.apiKey.trim() : '';
+  const readToken = typeof cfg?.readToken === 'string' ? cfg.readToken.trim() : '';
+  if (!apiKey && !readToken) {
+    try {
+      window.localStorage.removeItem(BRIDGE_TMDB_CONFIG_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  }
+  const normalized: NasBridgeTmdbConfigPayload = {
+    apiKey: apiKey || undefined,
+    readToken: readToken || undefined,
+    updatedAt: cfg?.updatedAt ?? new Date().toISOString(),
+    updatedBy: cfg?.updatedBy ?? null,
+  };
+  try {
+    window.localStorage.setItem(BRIDGE_TMDB_CONFIG_STORAGE_KEY, JSON.stringify(normalized));
+  } catch {
+    // ignore storage errors
+  }
+  return normalized;
+}
+
+export function clearLocalBridgeTmdbConfig(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(BRIDGE_TMDB_CONFIG_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function toPublicBridgeTmdbStatus(cfg?: NasBridgeTmdbConfigPayload | null): AdminTmdbConfigStatus {
+  const effective = cfg ?? readLocalBridgeTmdbConfig();
+  const apiKey = (effective?.apiKey ?? '').trim();
+  const readToken = (effective?.readToken ?? '').trim();
+  const hasApiKey = Boolean(apiKey);
+  const hasReadToken = Boolean(readToken);
+  return {
+    configured: hasApiKey || hasReadToken,
+    hasApiKey,
+    hasReadToken,
+    apiKeyMasked: maskTmdbCredentialClient(apiKey),
+    readTokenMasked: maskTmdbCredentialClient(readToken),
+    source: hasApiKey || hasReadToken ? 'nas' : 'none',
+    updatedAt: effective?.updatedAt ?? null,
+    updatedBy: effective?.updatedBy ?? null,
+  };
+}
+
 export interface NasBackendDiscoveryResult {
   found: boolean;
   backendPath: string;
@@ -4823,6 +4908,7 @@ export interface NasBackendDiscoveryResult {
   nasConnection: Record<string, unknown> | null;
   scanFolderSettings: NasScanFolderSettings | null;
   pathSettings: AdminNasPathSettings | null;
+  tmdbConfig: NasBridgeTmdbConfigPayload | null;
   catalog: NasMediaItem[] | null;
   verifiedFiles: string[];
 }
@@ -4864,37 +4950,48 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
     ]);
 
     if (!manifest && !profile && !nasConn) {
-      // Prüfe zusätzlich ob wenigstens config/catalog.json oder config/scan-folders.json dort liegt
+      // Prüfe zusätzlich ob wenigstens config/catalog.json, config/scan-folders.json oder config/tmdb-config.json dort liegt
       const catCheck = await tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`);
       const scanCheck = await tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`);
-      if (!catCheck && !scanCheck) {
+      const tmdbCheck = await tryReadJson<NasBridgeTmdbConfigPayload>(`${root}/config/tmdb-config.json`);
+      if (!catCheck && !scanCheck && !tmdbCheck) {
         continue;
       }
       const pathCfg = await tryReadJson<AdminNasPathSettings>(`${root}/config/path-settings.json`);
+      if (tmdbCheck && (tmdbCheck.apiKey || tmdbCheck.readToken)) {
+        saveLocalBridgeTmdbConfig(tmdbCheck);
+      }
       return {
         found: true,
         backendPath: root,
         hasProfile: false,
         hasManifest: false,
-        hasConfig: Boolean(scanCheck || pathCfg),
+        hasConfig: Boolean(scanCheck || pathCfg || tmdbCheck),
         profile: null,
         nasConnection: null,
         scanFolderSettings: scanCheck,
         pathSettings: pathCfg,
+        tmdbConfig: tmdbCheck,
         catalog: Array.isArray(catCheck) ? catCheck : null,
         verifiedFiles: [
           ...(catCheck ? [`${root}/config/catalog.json`] : []),
           ...(scanCheck ? [`${root}/config/scan-folders.json`] : []),
           ...(pathCfg ? [`${root}/config/path-settings.json`] : []),
+          ...(tmdbCheck ? [`${root}/config/tmdb-config.json`] : []),
         ],
       };
     }
 
-    const [scanCfg, pathCfg, catalog] = await Promise.all([
+    const [scanCfg, pathCfg, tmdbCfg, catalog] = await Promise.all([
       tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`),
       tryReadJson<AdminNasPathSettings>(`${root}/config/path-settings.json`),
+      tryReadJson<NasBridgeTmdbConfigPayload>(`${root}/config/tmdb-config.json`),
       tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`),
     ]);
+
+    if (tmdbCfg && (tmdbCfg.apiKey || tmdbCfg.readToken)) {
+      saveLocalBridgeTmdbConfig(tmdbCfg);
+    }
 
     const verifiedFiles: string[] = [];
     if (manifest) verifiedFiles.push(`${root}/entencenter-backend.json`);
@@ -4902,6 +4999,7 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
     if (nasConn) verifiedFiles.push(`${root}/config/nas-connection.json`);
     if (scanCfg) verifiedFiles.push(`${root}/config/scan-folders.json`);
     if (pathCfg) verifiedFiles.push(`${root}/config/path-settings.json`);
+    if (tmdbCfg) verifiedFiles.push(`${root}/config/tmdb-config.json`);
     if (Array.isArray(catalog)) verifiedFiles.push(`${root}/config/catalog.json`);
 
     return {
@@ -4909,11 +5007,12 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
       backendPath: root,
       hasProfile: Boolean(profile),
       hasManifest: Boolean(manifest),
-      hasConfig: Boolean(nasConn || scanCfg || pathCfg),
+      hasConfig: Boolean(nasConn || scanCfg || pathCfg || tmdbCfg),
       profile,
       nasConnection: nasConn,
       scanFolderSettings: scanCfg,
       pathSettings: pathCfg,
+      tmdbConfig: tmdbCfg,
       catalog: Array.isArray(catalog) ? catalog : null,
       verifiedFiles,
     };
@@ -4929,6 +5028,7 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
     nasConnection: null,
     scanFolderSettings: null,
     pathSettings: null,
+    tmdbConfig: null,
     catalog: null,
     verifiedFiles: [],
   };
@@ -5053,10 +5153,18 @@ export async function syncEntenCenterDataToNasBridge(options: {
     },
   ];
 
+  const effectiveTmdbCfg = readLocalBridgeTmdbConfig();
+
   if (options.pathSettings) {
     filesToWrite.push({
       rel: 'config/path-settings.json',
       json: options.pathSettings,
+    });
+  }
+  if (effectiveTmdbCfg && (effectiveTmdbCfg.apiKey || effectiveTmdbCfg.readToken)) {
+    filesToWrite.push({
+      rel: 'config/tmdb-config.json',
+      json: effectiveTmdbCfg,
     });
   }
   if (options.catalog && options.catalog.length > 0) {

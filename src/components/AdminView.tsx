@@ -92,6 +92,7 @@ import {
 import { FritzDiscoverySettings } from './FritzDiscoverySettings';
 import { AdminNetworkConfigSection } from './AdminNetworkConfigSection';
 import { AdminNasPathSettings } from './AdminNasPathSettings';
+import { AdminTmdbSettingsSection } from './AdminTmdbSettingsSection';
 import { isLocalFallbackToken, readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import {
   browseNasDirectoryTree,
@@ -144,6 +145,7 @@ export type AdminSectionTab =
   | 'profiles'
   | 'network'
   | 'paths'
+  | 'tmdb'
   | 'auth'
   | 'storage';
 
@@ -153,6 +155,7 @@ type CollapsibleAdminSectionKey =
   | 'profiles'
   | 'network'
   | 'paths'
+  | 'tmdb'
   | 'auth'
   | 'storage'
   | 'contentScanFolders'
@@ -166,6 +169,7 @@ const DEFAULT_COLLAPSED_SECTIONS: Record<CollapsibleAdminSectionKey, boolean> = 
   profiles: false,
   network: false,
   paths: false,
+  tmdb: false,
   auth: false,
   storage: false,
   contentScanFolders: false,
@@ -383,6 +387,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       profiles: collapsed,
       network: collapsed,
       paths: collapsed,
+      tmdb: collapsed,
       auth: collapsed,
       storage: collapsed,
       contentScanFolders: collapsed,
@@ -408,6 +413,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
       setCollapsedSections((prev) => ({ ...prev, network: false }));
     } else if (nextTab === 'paths') {
       setCollapsedSections((prev) => ({ ...prev, paths: false }));
+    } else if (nextTab === 'tmdb') {
+      setCollapsedSections((prev) => ({ ...prev, tmdb: false }));
     } else if (nextTab === 'auth') {
       setCollapsedSections((prev) => ({ ...prev, auth: false }));
     } else if (nextTab === 'storage') {
@@ -3289,6 +3296,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const showProfilesSection = activeTab === 'all' || activeTab === 'profiles';
   const showNetworkSection = activeTab === 'all' || activeTab === 'network';
   const showPathsSection = activeTab === 'all' || activeTab === 'paths';
+  const showTmdbSection = activeTab === 'all' || activeTab === 'tmdb';
   const showAuthSection = activeTab === 'all' || activeTab === 'auth';
   const showStorageSection = activeTab === 'all' || activeTab === 'storage';
 
@@ -3391,6 +3399,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
                 { id: 'network', label: 'Netzwerk-Konfiguration' },
                 { id: 'paths', label: 'Pfad-Einstellungen' },
+                { id: 'tmdb', label: 'TMDB API' },
                 { id: 'auth', label: 'Anmeldewege & FRITZ!Box' },
                 { id: 'storage', label: 'Nutzerdaten & Cloud' },
               ] as Array<{ id: AdminSectionTab; label: string }>
@@ -4392,6 +4401,16 @@ export const AdminView: React.FC<AdminViewProps> = ({
           token={token}
           collapsed={collapsedSections.paths}
           onToggleCollapse={() => toggleSectionCollapse('paths')}
+        />
+      )}
+
+      {/* TMDB API: Globaler API-Schlüssel & API-Token auf dem NAS */}
+      {showTmdbSection && (
+        <AdminTmdbSettingsSection
+          token={token}
+          username={user.username}
+          collapsed={collapsedSections.tmdb}
+          onToggleCollapse={() => toggleSectionCollapse('tmdb')}
         />
       )}
 
