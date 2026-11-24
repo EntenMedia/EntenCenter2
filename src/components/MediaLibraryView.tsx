@@ -604,8 +604,38 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     }
   }, [showHomeFilterSearch]);
 
+  const nativeVoiceReqIdRef = useRef<string | null>(null);
+  const executeAskDuckRef = useRef<(rawText: string, modeOverride?: AskDuckMode) => Promise<void>>(
+    async () => {}
+  );
+
   useEffect(() => {
+    const onNativeVoiceResult = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          ok?: boolean;
+          transcript?: string;
+          cancelled?: boolean;
+          error?: string;
+          requestId?: string;
+        }>
+      ).detail;
+      if (!detail || !nativeVoiceReqIdRef.current) return;
+      if (detail.requestId && detail.requestId !== nativeVoiceReqIdRef.current) return;
+      nativeVoiceReqIdRef.current = null;
+      setIsVoiceListening(false);
+      if (detail.ok && detail.transcript && detail.transcript.trim().length > 0) {
+        const spoken = detail.transcript.trim();
+        setVoiceError(null);
+        setAskDuckQuery(spoken);
+        void executeAskDuckRef.current(spoken);
+      } else if (!detail.cancelled && detail.error) {
+        setVoiceError(detail.error);
+      }
+    };
+    window.addEventListener('entencenter-native-voice-result', onNativeVoiceResult);
     return () => {
+      window.removeEventListener('entencenter-native-voice-result', onNativeVoiceResult);
       try {
         speechRecRef.current?.abort?.();
       } catch {
@@ -637,6 +667,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       setAskDuckLoading(false);
     }
   };
+  executeAskDuckRef.current = executeAskDuck;
 
   const handleAskDuckSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -645,9 +676,38 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
   const handleToggleVoiceSearch = () => {
     setVoiceError(null);
+    setAskDuckError(null);
     if (isVoiceListening && speechRecRef.current) {
       speechRecRef.current.stop();
       setIsVoiceListening(false);
+      return;
+    }
+
+    const nativeBridge = (
+      window as unknown as {
+        EntenCenterAndroid?: {
+          startNativeVoiceRecognition?: (lang?: string, requestId?: string) => boolean;
+        };
+      }
+    ).EntenCenterAndroid;
+
+    const tryNativeVoice = (): boolean => {
+      if (typeof nativeBridge?.startNativeVoiceRecognition !== 'function') {
+        return false;
+      }
+      const reqId = `askduck-${Date.now()}`;
+      nativeVoiceReqIdRef.current = reqId;
+      setIsVoiceListening(true);
+      const started = nativeBridge.startNativeVoiceRecognition('de-DE', reqId);
+      if (!started) {
+        nativeVoiceReqIdRef.current = null;
+        setIsVoiceListening(false);
+        return false;
+      }
+      return true;
+    };
+
+    if (tryNativeVoice()) {
       return;
     }
 
@@ -673,7 +733,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
     if (!Recognition) {
       setVoiceError(
-        'Spracherkennung wird in diesem Browser leider nicht unterstützt. Nutze bitte die Texteingabe.'
+        'Spracherkennung wird auf diesem Gerät leider nicht unterstützt. Nutze bitte die Texteingabe.'
       );
       return;
     }
@@ -701,8 +761,16 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
       rec.onerror = (event) => {
         setIsVoiceListening(false);
+        if (
+          (event.error === 'network' ||
+            event.error === 'service-not-allowed' ||
+            event.error === 'audio-capture') &&
+          tryNativeVoice()
+        ) {
+          return;
+        }
         if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-          setVoiceError('Mikrofonzugriff wurde blockiert. Bitte erlaube das Mikrofon im Browser.');
+          setVoiceError('Mikrofonzugriff wurde blockiert. Bitte erlaube das Mikrofon in den App-/Browsereinstellungen.');
         } else if (event.error !== 'aborted' && event.error !== 'no-speech') {
           setVoiceError('Spracherkennung unterbrochen. Bitte versuche es erneut.');
         }

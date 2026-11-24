@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.speech.RecognizerIntent
 import android.util.Base64
 import android.view.Gravity
 import android.view.TextureView
@@ -121,9 +122,73 @@ class MainActivity : ComponentActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingPermissionRequest: PermissionRequest? = null
+    @Volatile
+    private var pendingVoiceRequestId: String = ""
 
     @Volatile
     private var lastInsetsJson: String = "{}"
+
+    private val voiceRecognitionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val reqId = pendingVoiceRequestId
+        pendingVoiceRequestId = ""
+        if (result.resultCode == RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val transcript = matches?.firstOrNull { !it.isNullOrBlank() }?.trim() ?: ""
+            if (transcript.isNotEmpty()) {
+                dispatchVoiceResultToWebView(
+                    ok = true,
+                    transcript = transcript,
+                    cancelled = false,
+                    errorMessage = null,
+                    requestId = reqId
+                )
+            } else {
+                dispatchVoiceResultToWebView(
+                    ok = false,
+                    transcript = "",
+                    cancelled = false,
+                    errorMessage = "Keine Sprache erkannt. Bitte erneut versuchen.",
+                    requestId = reqId
+                )
+            }
+        } else {
+            dispatchVoiceResultToWebView(
+                ok = false,
+                transcript = "",
+                cancelled = true,
+                errorMessage = null,
+                requestId = reqId
+            )
+        }
+    }
+
+    private fun dispatchVoiceResultToWebView(
+        ok: Boolean,
+        transcript: String,
+        cancelled: Boolean,
+        errorMessage: String?,
+        requestId: String
+    ) {
+        val payload = JSONObject()
+            .put("ok", ok)
+            .put("transcript", transcript)
+            .put("cancelled", cancelled)
+            .put("requestId", requestId)
+        if (!errorMessage.isNullOrBlank()) {
+            payload.put("error", errorMessage)
+        }
+        val json = payload.toString()
+        if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+            webView.post {
+                if (!isDestroyed && !isFinishing) {
+                    val js = "window.dispatchEvent(new CustomEvent('entencenter-native-voice-result',{detail:$json}));"
+                    webView.evaluateJavascript(js, null)
+                }
+            }
+        }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -1692,6 +1757,36 @@ class MainActivity : ComponentActivity() {
             } catch (_: Exception) {
                 ""
             }
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun startNativeVoiceRecognition(lang: String?, requestId: String?): Boolean {
+            val cleanLang = lang?.trim()?.takeIf { it.isNotEmpty() } ?: "de-DE"
+            val reqId = requestId?.trim() ?: ""
+            pendingVoiceRequestId = reqId
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, cleanLang)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, cleanLang)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Frag die Ente — Suche, Watchlist oder Playlist")
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            val launched = AtomicBoolean(false)
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                val ok = runCatching {
+                    voiceRecognitionLauncher.launch(intent)
+                    true
+                }.getOrDefault(false)
+                launched.set(ok)
+                latch.countDown()
+            }
+            runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+            if (!launched.get()) {
+                pendingVoiceRequestId = ""
+            }
+            return launched.get()
         }
     }
 }

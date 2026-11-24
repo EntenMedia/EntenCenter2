@@ -101,7 +101,9 @@ import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTa
 import {
   DEFAULT_ALTERNATIVE_PORTS,
   LOCAL_BUFFER_UPDATED_EVENT,
+  addLocalBridgeCollection,
   cleanHostOnly,
+  deleteLocalBridgeCollection,
   discoverAndHydrateBackendFromNasBridge,
   fetchNasStorageStatsBridge,
   fritzBoxChallengeLoginNative,
@@ -121,6 +123,7 @@ import {
   readAllLocalProvisionedBackends,
   readFileFromNasBridge,
   readLocalBridgeCatalog,
+  readLocalBridgeCollections,
   readLocalBridgeScanSettings,
   readLocalBridgeVolumeStats,
   readLocalProvisionedBackendForHost,
@@ -130,7 +133,9 @@ import {
   resolveNasWsUrl,
   resolvePlayableNasMediaUrl,
   runDeepNetworkDiagnostics,
+  runLocalBridgeAskDuckSearch,
   saveLocalBridgeCatalog,
+  saveLocalBridgeCollections,
   saveLocalBridgePathSettings,
   saveLocalBridgeScanSettings,
   saveLocalBridgeVolumeStats,
@@ -1696,12 +1701,14 @@ export default function App() {
           conn?.backendPath ||
           provisionedForHost?.backendPath ||
           '/EntenCenter-Backend';
+        const initialCollections = readLocalBridgeCollections();
         setLibraryItems(initialBridgeItems);
         setNasCatalogCount(initialBridgeItems.length);
         setNasMountPath(initialMountPath);
+        setSavedCollections(initialCollections);
         setNasStorage(buildBridgeStorageStats(initialBridgeItems, initialMountPath));
         setStatistics(buildBridgeStatistics(initialBridgeItems));
-        setRecommendations(buildBridgeRecommendations(initialBridgeItems));
+        setRecommendations(buildBridgeRecommendations(initialBridgeItems, initialCollections));
         setSyncMode(readStoredBridgeSyncMode());
         const cachedAdminBroadcasts = readBridgeAdminBroadcasts();
         if (cachedAdminBroadcasts.length > 0) {
@@ -1856,8 +1863,22 @@ export default function App() {
               setNasCatalogCount(latestItems.length);
               setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
               setStatistics(buildBridgeStatistics(latestItems));
-              setRecommendations(buildBridgeRecommendations(latestItems));
+              setRecommendations(buildBridgeRecommendations(latestItems, initialCollections));
               triggerBridgeCatalogEnrichment(latestItems, discovered.backendPath);
+              void readFileFromNasBridge({
+                ...bridgeTargetForLoad,
+                targetPath: `${discovered.backendPath}/config/collections.json`,
+              })
+                .then((res) => {
+                  if (!res?.ok || !res.content) return;
+                  const parsed = JSON.parse(res.content) as NasSavedCollection[];
+                  if (Array.isArray(parsed)) {
+                    const saved = saveLocalBridgeCollections(parsed);
+                    setSavedCollections(saved);
+                    setRecommendations(buildBridgeRecommendations(latestItems, saved));
+                  }
+                })
+                .catch(() => null);
               void readFileFromNasBridge({
                 ...bridgeTargetForLoad,
                 targetPath: `${discovered.backendPath}/config/admin-broadcasts.json`,
@@ -2177,22 +2198,58 @@ export default function App() {
       if (!token) {
         throw new Error('Bitte melde dich zuerst auf dem NAS an.');
       }
-      const res = await fetch('/api/nas/ask-duck', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders,
-        },
-        body: JSON.stringify({ query, mode }),
-      });
-      const data = (await res.json()) as AskDuckResponse & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Die NAS-Suche konnte nicht ausgeführt werden.');
+      const runBridgeFallback = (): AskDuckResponse => {
+        const activeCatalog =
+          libraryItems.length > 0 ? libraryItems : readLocalBridgeCatalog();
+        const effectiveFsk = user?.fskLimit ?? 18;
+        const result = runLocalBridgeAskDuckSearch(query, activeCatalog, mode, effectiveFsk);
+        void refreshRecommendationsSilently();
+        return result;
+      };
+
+      if (isLocalFallbackToken(token)) {
+        return runBridgeFallback();
       }
-      void refreshRecommendationsSilently();
-      return data;
+
+      try {
+        const res = await fetch('/api/nas/ask-duck', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders,
+          },
+          body: JSON.stringify({ query, mode }),
+        });
+        const contentType = res.headers.get('content-type') || '';
+        const rawText = await res.text();
+        if (
+          !contentType.toLowerCase().includes('application/json') ||
+          rawText.trimStart().startsWith('<')
+        ) {
+          return runBridgeFallback();
+        }
+        const data = JSON.parse(rawText) as AskDuckResponse & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || 'Die NAS-Suche konnte nicht ausgeführt werden.');
+        }
+        void refreshRecommendationsSilently();
+        return data;
+      } catch (err) {
+        if (libraryItems.length > 0) {
+          return runBridgeFallback();
+        }
+        throw err instanceof Error
+          ? err
+          : new Error('Die NAS-Suche konnte nicht ausgeführt werden.');
+      }
     },
-    [token, authHeaders, refreshRecommendationsSilently]
+    [
+      token,
+      authHeaders,
+      libraryItems,
+      user?.fskLimit,
+      refreshRecommendationsSilently,
+    ]
   );
 
   const handleSaveCollection = useCallback(
@@ -2206,6 +2263,24 @@ export default function App() {
       if (!token) {
         throw new Error('Bitte melde dich zuerst auf dem NAS an.');
       }
+      if (isLocalFallbackToken(token)) {
+        const { collection, collections } = addLocalBridgeCollection(payload);
+        setSavedCollections(collections);
+        setRecommendations(buildBridgeRecommendations(readLocalBridgeCatalog(), collections));
+        if (activeBridgeTarget) {
+          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+            /\/+$/,
+            ''
+          );
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/collections.json`,
+            content: JSON.stringify(collections, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return collection;
+      }
       const res = await fetch('/api/nas/collections', {
         method: 'POST',
         headers: {
@@ -2214,7 +2289,13 @@ export default function App() {
         },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as {
+      const rawText = await res.text();
+      if (rawText.trimStart().startsWith('<')) {
+        const { collection, collections } = addLocalBridgeCollection(payload);
+        setSavedCollections(collections);
+        return collection;
+      }
+      const data = JSON.parse(rawText) as {
         collection?: NasSavedCollection;
         collections?: NasSavedCollection[];
         error?: string;
@@ -2228,24 +2309,51 @@ export default function App() {
       void refreshRecommendationsSilently();
       return data.collection;
     },
-    [token, authHeaders, refreshRecommendationsSilently]
+    [
+      token,
+      authHeaders,
+      activeBridgeTarget,
+      effectiveSyncedBackendPath,
+      refreshRecommendationsSilently,
+    ]
   );
 
   const handleDeleteCollection = useCallback(
     async (collectionId: string) => {
       if (!token) return;
+      if (isLocalFallbackToken(token)) {
+        const collections = deleteLocalBridgeCollection(collectionId);
+        setSavedCollections(collections);
+        setRecommendations(buildBridgeRecommendations(readLocalBridgeCatalog(), collections));
+        if (activeBridgeTarget) {
+          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+            /\/+$/,
+            ''
+          );
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/collections.json`,
+            content: JSON.stringify(collections, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return;
+      }
       const res = await fetch(`/api/nas/collections/${encodeURIComponent(collectionId)}`, {
         method: 'DELETE',
         headers: authHeaders,
       });
       if (res.ok) {
-        const data = (await res.json()) as { collections?: NasSavedCollection[] };
-        if (Array.isArray(data.collections)) {
-          setSavedCollections(data.collections);
+        const rawText = await res.text();
+        if (!rawText.trimStart().startsWith('<')) {
+          const data = JSON.parse(rawText) as { collections?: NasSavedCollection[] };
+          if (Array.isArray(data.collections)) {
+            setSavedCollections(data.collections);
+          }
         }
       }
     },
-    [token, authHeaders]
+    [token, authHeaders, activeBridgeTarget, effectiveSyncedBackendPath]
   );
 
   const handleRefreshStorage = async () => {

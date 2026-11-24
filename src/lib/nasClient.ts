@@ -2,12 +2,16 @@ import type {
   AdminNasPathSettings,
   AlternativePortScanEntry,
   AlternativePortScanResult,
+  AskDuckCollectionType,
+  AskDuckMode,
+  AskDuckResponse,
   DeepNetworkDiagnosticsResult,
   DiscoveredNasDevice,
   DiscoveredNasService,
   FritzUpnpDiscoveredDevice,
   FritzUpnpProbeResult,
   Http400DiagnosticDetail,
+  MediaKind,
   NasBrowseTreeResult,
   NasConnectionScope,
   NasDirectoryTreeEntry,
@@ -17,6 +21,7 @@ import type {
   NasProtocolId,
   NasProtocolVerificationResult,
   NasProvisionBackendResult,
+  NasSavedCollection,
   NasScanFolderSettings,
   NasSecurityCertificateInfo,
   NasStorageReadFileResult,
@@ -5284,4 +5289,387 @@ export async function scanNasMediaFoldersBridge(options: {
     error: scannedFolders.length === 0 ? 'Kein Live-Ordnerzugriff auf das NAS möglich (Zugangsdaten prüfen).' : undefined,
   };
 }
+
+const LOCAL_BRIDGE_COLLECTIONS_KEY = 'entencenter_bridge_collections_v1';
+
+export function readLocalBridgeCollections(): NasSavedCollection[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LOCAL_BRIDGE_COLLECTIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as NasSavedCollection[];
+    return Array.isArray(parsed)
+      ? parsed.filter((c) => c && typeof c.id === 'string' && typeof c.title === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalBridgeCollections(collections: NasSavedCollection[]): NasSavedCollection[] {
+  const normalized = collections
+    .filter((c) => c && typeof c.id === 'string' && typeof c.title === 'string')
+    .slice(0, 60);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(LOCAL_BRIDGE_COLLECTIONS_KEY, JSON.stringify(normalized));
+      notifyLocalBufferUpdated();
+    } catch {
+      // localStorage optional
+    }
+  }
+  return normalized;
+}
+
+export function addLocalBridgeCollection(payload: {
+  collectionType: AskDuckCollectionType;
+  title: string;
+  criteriaSummary: string;
+  createdByPrompt: string;
+  mediaIds: string[];
+}): { collection: NasSavedCollection; collections: NasSavedCollection[] } {
+  const existing = readLocalBridgeCollections();
+  const cleanTitle = payload.title.trim() || (payload.collectionType === 'watchlist' ? 'Enten-Watchlist' : 'Enten-Playlist');
+  const uniqueIds = Array.from(new Set(payload.mediaIds.filter((id) => typeof id === 'string' && id.trim())));
+  const created: NasSavedCollection = {
+    id: `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    title: cleanTitle,
+    collectionType: payload.collectionType === 'watchlist' ? 'watchlist' : 'playlist',
+    criteriaSummary: payload.criteriaSummary.trim() || 'EntenCenter Kuratierung',
+    createdByPrompt: payload.createdByPrompt.trim(),
+    mediaIds: uniqueIds,
+    createdAt: new Date().toISOString(),
+  };
+  const next = saveLocalBridgeCollections([created, ...existing]);
+  return { collection: created, collections: next };
+}
+
+export function deleteLocalBridgeCollection(collectionId: string): NasSavedCollection[] {
+  const existing = readLocalBridgeCollections();
+  const next = existing.filter((c) => c.id !== collectionId);
+  return saveLocalBridgeCollections(next);
+}
+
+type AskDuckResolvedIntent = 'search' | 'watchlist' | 'playlist';
+
+function inferBridgeAskDuckIntentAndScope(
+  query: string,
+  requestedMode: AskDuckMode = 'auto'
+): {
+  intent: AskDuckResolvedIntent;
+  targetKinds: MediaKind[];
+  scopeLabel: string;
+} {
+  const q = query.toLowerCase();
+
+  let intent: AskDuckResolvedIntent = 'search';
+  if (requestedMode === 'watchlist') {
+    intent = 'watchlist';
+  } else if (requestedMode === 'playlist') {
+    intent = 'playlist';
+  } else if (requestedMode === 'search') {
+    intent = 'search';
+  } else {
+    const wantsWatchlist = /\b(watchlist|merkliste|wortliste|vormerken)\b/i.test(q);
+    const wantsPlaylist = /\b(playlist|playliste|abspielliste|diashow|mix|zusammenstellen|erstelle|erstell|kuratiere)\b/i.test(q);
+    if (wantsWatchlist && !wantsPlaylist) {
+      intent = 'watchlist';
+    } else if (wantsPlaylist) {
+      intent = 'playlist';
+    }
+  }
+
+  const wantsAllNas =
+    /\b(alle\s+dateien|gesamte[sn]?\s+nas|alles\s+auf\s+dem\s+nas|alle\s+inhalte|alle\s+medien)\b/i.test(q);
+  if (wantsAllNas) {
+    return {
+      intent,
+      targetKinds: ['movie', 'series', 'image', 'music', 'video', 'other'],
+      scopeLabel: 'Gesamtes NAS-Archiv',
+    };
+  }
+
+  const mentionsMovie = /\b(film|filme|filmen|spielfilm|spielfilme|kinofilm|movie|movies)\b/i.test(q);
+  const mentionsSeries = /\b(serie|serien|miniserie|staffel|staffeln|episode|folgen)\b/i.test(q);
+  const mentionsImage = /\b(bild|bilder|foto|fotos|raw|jpg|png|fotografie|diashow)\b/i.test(q);
+  const mentionsMusic = /\b(musik|mp3|flac|audio|song|songs|album|alben|soundtrack|jazz|synthesizer|synthwave|ambient|klassik|akustik|lieder)\b/i.test(q);
+  const mentionsVideo = /\b(video|videos|drohne|drohnenflug|konzert|mitschnitt|clip|clips)\b/i.test(q);
+  const mentionsOther = /\b(pdf|handbuch|dokument|dokumente|anleitung|epub|zip|archiv|sonstiges)\b/i.test(q);
+
+  const explicitKinds: MediaKind[] = [];
+  if (mentionsMovie) explicitKinds.push('movie');
+  if (mentionsSeries) explicitKinds.push('series');
+  if (mentionsMusic) explicitKinds.push('music');
+  if (mentionsImage) explicitKinds.push('image');
+  if (mentionsVideo) explicitKinds.push('video');
+  if (mentionsOther) explicitKinds.push('other');
+
+  const labels: Record<MediaKind, string> = {
+    movie: 'Filme',
+    series: 'Serien',
+    image: 'Bilder',
+    music: 'Musik',
+    video: 'Videos',
+    other: 'Sonstiges / PDFs',
+  };
+
+  if (explicitKinds.length > 0) {
+    const unique = Array.from(new Set(explicitKinds));
+    const scopeLabel =
+      unique.length === 1
+        ? `Nur ${labels[unique[0]]}`
+        : unique.map((k) => labels[k]).join(', ');
+    return { intent, targetKinds: unique, scopeLabel };
+  }
+
+  if (intent === 'playlist') {
+    return {
+      intent,
+      targetKinds: ['movie', 'series', 'music', 'image', 'video'],
+      scopeLabel: 'Filme, Serien, Musik, Videos & Bilder',
+    };
+  }
+
+  return {
+    intent,
+    targetKinds: ['movie', 'series'],
+    scopeLabel: 'Filme & Serien',
+  };
+}
+
+const BRIDGE_ASK_DUCK_SYNONYMS: Record<string, string[]> = {
+  action: ['action', 'abenteuer', 'kampf', 'explosion', 'stunt', 'verfolgung', 'thriller'],
+  'science-fiction': ['sci-fi', 'scifi', 'science', 'fiction', 'weltraum', 'zeitreise', 'zeitschleife', 'zukunft', 'orbit', 'alien'],
+  'sci-fi': ['science-fiction', 'scifi', 'science', 'weltraum', 'zeitreise', 'zeitschleife', 'alien'],
+  comedy: ['komödie', 'humor', 'satire', 'witzig', 'lustig', 'comedy-anteil', 'schmunzeln', 'leicht'],
+  komödie: ['comedy', 'humor', 'satire', 'witzig', 'lustig', 'comedy-anteil', 'schmunzeln', 'leicht'],
+  krimi: ['kriminal', 'crime', 'ermittlung', 'kommissar', 'polizei', 'mord', 'ermittler', 'detektiv', 'tatort'],
+  thriller: ['spannung', 'spannend', 'psychothriller', 'verdeckt', 'kartell', 'noir', 'neo-noir', 'krimi'],
+  drama: ['drama', 'emotional', 'schicksal', 'familie', 'biografie'],
+  horror: ['horror', 'grusel', 'unheimlich', 'schocker', 'zombie', 'geist'],
+  mystery: ['mystery', 'rätsel', 'geheimnis', 'übernatürlich'],
+  fantasy: ['fantasy', 'magie', 'drachen', 'märchen', 'zauber'],
+  animation: ['animation', 'zeichentrick', 'anime', 'trickfilm', 'familie', 'kinder'],
+  familie: ['familienfilm', 'familienfreundlich', 'kinder', 'animation'],
+  doku: ['dokumentation', 'reportage', 'natur', 'gletscher', 'geschichte'],
+  dokumentation: ['doku', 'reportage', 'natur', 'geschichte'],
+  schauspieler: ['cast', 'darsteller'],
+  künstler: ['cast', 'darsteller', 'komponist', 'fotograf', 'interpret'],
+  studio: ['produktionsstudio', 'produktion', 'label', 'records'],
+  produktionsstudio: ['studio', 'produktion'],
+  entspannt: ['ruhig', 'gemütlich', 'ambient', 'leicht', 'lounge', 'familienfreundlich'],
+  ruhig: ['entspannt', 'gemütlich', 'ambient', 'minimalismus', 'nachdenklich'],
+  gemütlich: ['entspannt', 'ruhig', 'jazz', 'akustik', 'ambient'],
+  spannend: ['spannung', 'thriller', 'krimi', 'ermittlung', 'noir', 'action'],
+  düster: ['noir', 'neo-noir', 'nordic noir', 'mystery', 'schwarzwald', 'nacht'],
+  lustig: ['humor', 'comedy', 'komödie', 'satire', 'fröhlich', 'leicht'],
+  fröhlich: ['lustig', 'humor', 'urlaub', 'sommer', 'comedy'],
+  nachdenklich: ['drama', 'klassik', 'neoklassik', 'historie', 'ambient'],
+  noir: ['neo-noir', 'nordic noir', 'düster', 'ermittlung'],
+  'neo-noir': ['noir', 'thriller', 'krimi', 'nacht'],
+  'nordic-noir': ['nordic noir', 'nordsee', 'krimi', 'sturm'],
+  synthwave: ['synthesizer', 'electronic', 'ambient'],
+  ambient: ['electronic', 'synthesizer', 'ruhig', 'entspannt'],
+  jazz: ['akustik', 'vinyl', 'flac', 'lounge'],
+  klassik: ['soundtrack', 'orchester', 'neoklassik', 'filmmusik'],
+  bauhaus: ['architektur', 'minimalismus', 'design'],
+  minimalismus: ['bauhaus', 'ruhig', 'design'],
+  frühling: ['frühling', 'natur', 'leicht', 'panorama', 'wandern'],
+  sommer: ['sommer', 'urlaub', 'nordsee', 'alpen', 'panorama', 'sonne'],
+  herbst: ['herbst', 'sturm', 'nebel', 'gemütlich', 'düster', 'regen', 'nordsee'],
+  winter: ['winter', 'eis', 'schnee', 'gletscher', 'gemütlich', 'kalt', 'nacht'],
+};
+
+const BRIDGE_ASK_DUCK_STOPWORDS = new Set([
+  'ich', 'möchte', 'suche', 'einen', 'eine', 'ein', 'der', 'die', 'das', 'den', 'dem', 'des',
+  'mit', 'etwas', 'bisschen', 'einem', 'einer', 'anteil', 'und', 'oder', 'aber', 'bitte', 'zeig',
+  'zeige', 'mir', 'was', 'auf', 'vom', 'nas', 'gibt', 'es', 'beinhaltet', 'enthält', 'über',
+  'von', 'für', 'nach', 'alles', 'nur', 'film', 'filme', 'filmen', 'serie', 'serien', 'musik',
+  'bild', 'bilder', 'fotos', 'video', 'videos', 'schauspieler', 'künstler', 'produktionsstudio',
+  'studio', 'darsteller', 'regisseur', 'genre', 'genres', 'stilrichtung', 'stilrichtungen',
+  'stimmung', 'stimmungen', 'jahreszeit', 'jahreszeiten', 'wo', 'wie', 'hat', 'haben', 'ist',
+  'sind', 'soll', 'kann', 'gerne', 'mal', 'etwa', 'als', 'erstelle', 'erstell', 'mach', 'mache',
+  'baue', 'zusammenstellen', 'kuratiere', 'watchlist', 'playlist', 'playliste', 'abspielliste',
+  'merkliste', 'wortliste', 'sich', 'thema', 'auch', 'noch', 'dazu', 'drin', 'wo', 'so',
+]);
+
+function buildBridgeCollectionSuggestion(
+  query: string,
+  intent: AskDuckResolvedIntent,
+  scopeLabel: string
+): { collectionType: AskDuckCollectionType; title: string; criteriaSummary: string } | null {
+  if (intent === 'search') return null;
+  const collectionType: AskDuckCollectionType = intent === 'watchlist' ? 'watchlist' : 'playlist';
+  const cleaned = query
+    .replace(/^(bitte\s+)?(erstelle|erstell|mach|baue|kuratiere)\s+(mir\s+)?(eine|einen)?\s*/i, '')
+    .replace(/\b(watchlist|playlist|playliste|abspielliste|merkliste|wortliste)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const baseLabel = cleaned.length > 2 ? cleaned.slice(0, 55) : scopeLabel;
+  const formatted = baseLabel.charAt(0).toUpperCase() + baseLabel.slice(1);
+  return {
+    collectionType,
+    title:
+      collectionType === 'watchlist'
+        ? `Watchlist: ${formatted}`
+        : `Playlist: ${formatted}`,
+    criteriaSummary: `Kuratierte Auswahl (${scopeLabel}) passend zu „${query}“`,
+  };
+}
+
+export function runLocalBridgeAskDuckSearch(
+  rawQuery: string,
+  catalog: NasMediaItem[],
+  requestedMode: AskDuckMode = 'auto',
+  userFskLimit = 18
+): AskDuckResponse {
+  const query = rawQuery.trim();
+  const { intent, targetKinds, scopeLabel } = inferBridgeAskDuckIntentAndScope(query, requestedMode);
+  const eligibleItems = catalog.filter(
+    (item) => (typeof item.fsk === 'number' ? item.fsk : 0) <= userFskLimit
+  );
+
+  if (eligibleItems.length === 0) {
+    return {
+      query,
+      intent,
+      duckAnswer:
+        'Quak! In deinem NAS-Katalog sind aktuell noch keine Einträge für diese Altersfreigabe vorhanden. Tippe oben auf „NAS jetzt scannen“, damit ich dein Archiv durchsuchen kann.',
+      appliedScopeLabel: scopeLabel,
+      targetKinds,
+      source: 'nas-analyzer',
+      collectionSuggestion: null,
+      matches: [],
+    };
+  }
+
+  const kindSet = new Set(targetKinds);
+  let candidates = eligibleItems.filter((item) => kindSet.has(item.kind));
+  if (candidates.length === 0) {
+    candidates = eligibleItems;
+  }
+
+  const rawTokens = query
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}-]+/gu, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2 && !BRIDGE_ASK_DUCK_STOPWORDS.has(t));
+
+  const expandedGroups: string[][] = rawTokens.map((tok) => {
+    const syns = BRIDGE_ASK_DUCK_SYNONYMS[tok] ?? [];
+    return Array.from(new Set([tok, ...syns]));
+  });
+
+  const maxResults = intent === 'search' ? 8 : 10;
+
+  const scored = candidates
+    .map((item) => {
+      const episodeTitles = (item.episodes ?? []).map((ep) => ep.title ?? '').filter(Boolean);
+      const hayParts = [
+        item.title,
+        item.genre,
+        item.synopsis,
+        item.studio ?? '',
+        item.director ?? '',
+        ...(item.cast ?? []),
+        ...(item.moodTags ?? []),
+        ...(item.seasons ?? []),
+        ...episodeTitles,
+        item.fileFormat ?? '',
+        item.codec ?? '',
+        item.nasPath ?? '',
+        String(item.year ?? ''),
+      ];
+      const hay = hayParts.join(' ').toLowerCase();
+
+      let matchedGroups = 0;
+      let weightedScore = 0;
+      const matchedLabels: string[] = [];
+
+      for (const group of expandedGroups) {
+        const hitTerm = group.find((term) => hay.includes(term));
+        if (hitTerm) {
+          matchedGroups += 1;
+          let bonus = 10;
+          if (item.title.toLowerCase().includes(hitTerm)) {
+            bonus += 18;
+            matchedLabels.push(`Titel (${item.title})`);
+          } else if ((item.seasons ?? []).some((s) => s.toLowerCase().includes(hitTerm))) {
+            bonus += 16;
+            const seasonHit = item.seasons?.find((s) => s.toLowerCase().includes(hitTerm));
+            if (seasonHit) matchedLabels.push(`Jahreszeit: ${seasonHit}`);
+          } else if ((item.cast ?? []).some((c) => c.toLowerCase().includes(hitTerm))) {
+            bonus += 16;
+            matchedLabels.push(
+              `Künstler/Besetzung (${item.cast?.find((c) => c.toLowerCase().includes(hitTerm))})`
+            );
+          } else if ((item.studio ?? '').toLowerCase().includes(hitTerm)) {
+            bonus += 15;
+            matchedLabels.push(`Studio/Label (${item.studio})`);
+          } else if ((item.genre ?? '').toLowerCase().includes(hitTerm)) {
+            bonus += 14;
+            matchedLabels.push(`Genre: ${item.genre}`);
+          } else if ((item.moodTags ?? []).some((t) => t.toLowerCase().includes(hitTerm))) {
+            bonus += 12;
+            const tag = item.moodTags?.find((t) => t.toLowerCase().includes(hitTerm));
+            if (tag) matchedLabels.push(tag);
+          } else {
+            matchedLabels.push(hitTerm);
+          }
+          weightedScore += bonus;
+        }
+      }
+
+      if (matchedGroups > 1) {
+        weightedScore += matchedGroups * 14;
+      }
+
+      const reasonParts = Array.from(new Set(matchedLabels)).slice(0, 3);
+      const seasonHint = item.seasons?.length ? ` · ${item.seasons.slice(0, 2).join('/')}` : '';
+      const reason =
+        reasonParts.length > 0
+          ? `Passt durch ${reasonParts.join(' · ')}${item.studio ? ` (${item.studio})` : ''}.`
+          : `${item.genre} (${item.year}${seasonHint}) auf dem NAS verfügbar.`;
+
+      return { item, matchedGroups, weightedScore, reason };
+    })
+    .filter((entry) => (expandedGroups.length === 0 ? true : entry.matchedGroups > 0))
+    .sort(
+      (a, b) =>
+        b.matchedGroups - a.matchedGroups ||
+        b.weightedScore - a.weightedScore ||
+        (b.item.year ?? 0) - (a.item.year ?? 0)
+    )
+    .slice(0, maxResults);
+
+  const actionNoun =
+    intent === 'watchlist'
+      ? 'Watchlist'
+      : intent === 'playlist'
+        ? 'Playlist'
+        : 'Suchanfrage';
+
+  const duckAnswer =
+    scored.length > 0
+      ? intent === 'search'
+        ? `Quak! Ich habe im Bereich „${scopeLabel}“ ${scored.length} passende Treffer auf deinem NAS gefunden.`
+        : `Quak! Ich habe eine ${actionNoun} im Bereich „${scopeLabel}“ mit ${scored.length} passenden NAS-Einträgen für dich zusammengestellt.`
+      : `Quak! Für deine ${actionNoun} im Bereich „${scopeLabel}“ habe ich leider keinen genauen Treffer gefunden — probiere ein Genre, eine Stimmung, einen Künstler oder eine Jahreszeit.`;
+
+  return {
+    query,
+    intent,
+    duckAnswer,
+    appliedScopeLabel: scopeLabel,
+    targetKinds,
+    source: 'nas-analyzer',
+    collectionSuggestion:
+      scored.length > 0 ? buildBridgeCollectionSuggestion(query, intent, scopeLabel) : null,
+    matches: scored.map((s) => ({
+      mediaId: s.item.id,
+      reason: s.reason,
+    })),
+  };
+}
+
 
