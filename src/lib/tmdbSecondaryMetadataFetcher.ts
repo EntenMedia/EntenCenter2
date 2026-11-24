@@ -31,6 +31,7 @@ export interface SecondaryMetadataFetchResult {
 
 export interface SecondaryBatchEnrichmentResult {
   items: NasMediaItem[];
+  checkedCount: number;
   enrichedCount: number;
   remainingCount: number;
   tmdbMatchedCount: number;
@@ -88,10 +89,13 @@ export function isNasTitleUnlocalizedOrRaw(item: Pick<NasMediaItem, 'title' | 'o
  */
 export function isInternalNasMetadataIncomplete(
   item: NasMediaItem,
-  options?: { forceGermanRefresh?: boolean }
+  options?: { forceGermanRefresh?: boolean; forceRefresh?: boolean }
 ): boolean {
   if (item.kind === 'image' || item.kind === 'other' || item.kind === 'music') {
     return false;
+  }
+  if (options?.forceRefresh) {
+    return true;
   }
   const missingCover = !item.customCoverUrl && isPlaceholderCoverUrl(item.coverUrl);
   const missingSynopsis = isNasSynopsisIncomplete(item.synopsis);
@@ -146,14 +150,15 @@ function pickBestCandidate(
  */
 export async function fetchSecondaryTmdbMetadataForItem(
   item: NasMediaItem,
-  options?: { forceGermanRefresh?: boolean }
+  options?: { forceGermanRefresh?: boolean; forceRefresh?: boolean }
 ): Promise<SecondaryMetadataFetchResult> {
   if (item.kind === 'image' || item.kind === 'other' || item.kind === 'music') {
     return { item, updated: false, fieldsUpdated: [], source: 'none', tmdbMatched: false };
   }
 
   const forceGermanRefresh = Boolean(options?.forceGermanRefresh);
-  if (!isInternalNasMetadataIncomplete(item, { forceGermanRefresh })) {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  if (!isInternalNasMetadataIncomplete(item, { forceGermanRefresh, forceRefresh })) {
     return { item, updated: false, fieldsUpdated: [], source: 'none', tmdbMatched: false };
   }
 
@@ -209,14 +214,25 @@ export async function fetchSecondaryTmdbMetadataForItem(
       : (itunesHit?.trackName || '').trim();
   const itunesSynopsis = stripHtmlTags(itunesHit?.longDescription || itunesHit?.shortDescription);
 
-  const mergedCovers = dedupeCoverUrls([
-    item.customCoverUrl,
-    ...(item.coverCandidates ?? []),
-    ...(tmdbCandidate?.coverCandidates ?? []),
-    ...(itunesResp?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
-    wikiDe?.originalimage?.source,
-    wikiDe?.thumbnail?.source,
-  ]);
+  const mergedCovers = dedupeCoverUrls(
+    forceRefresh
+      ? [
+          item.customCoverUrl,
+          ...(tmdbCandidate?.coverCandidates ?? []),
+          ...(itunesResp?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
+          wikiDe?.originalimage?.source,
+          wikiDe?.thumbnail?.source,
+          ...(item.coverCandidates ?? []),
+        ]
+      : [
+          item.customCoverUrl,
+          ...(item.coverCandidates ?? []),
+          ...(tmdbCandidate?.coverCandidates ?? []),
+          ...(itunesResp?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
+          wikiDe?.originalimage?.source,
+          wikiDe?.thumbnail?.source,
+        ]
+  );
 
   const fieldsUpdated: string[] = [];
   const next: NasMediaItem = { ...item, kind: resolvedKind };
@@ -224,6 +240,7 @@ export async function fetchSecondaryTmdbMetadataForItem(
   const shouldReplaceTitle =
     isNasTitleUnlocalizedOrRaw(item) ||
     forceGermanRefresh ||
+    forceRefresh ||
     item.id.startsWith('nas-scan-') ||
     item.id.startsWith('nas-upload-');
 
@@ -250,7 +267,11 @@ export async function fetchSecondaryTmdbMetadataForItem(
       }
       next.title = germanTmdbTitle;
       fieldsUpdated.push('title');
-    } else if (tmdbCandidate.originalTitle && !item.originalTitle) {
+    } else if (
+      tmdbCandidate.originalTitle &&
+      (!item.originalTitle || forceRefresh) &&
+      tmdbCandidate.originalTitle !== item.originalTitle
+    ) {
       next.originalTitle = tmdbCandidate.originalTitle;
       fieldsUpdated.push('originalTitle');
     }
@@ -262,12 +283,11 @@ export async function fetchSecondaryTmdbMetadataForItem(
       !isNasSynopsisIncomplete(tmdbCandidate.synopsis)
         ? tmdbCandidate.synopsis.trim()
         : '';
-    const bestGermanSynopsis =
-      tmdbGermanSynopsis ||
+    const richFallbackSynopsis =
       (wikiDe?.extract && !isLikelyEnglishText(wikiDe.extract) ? wikiDe.extract.trim() : '') ||
-      (itunesSynopsis && !isLikelyEnglishText(itunesSynopsis) ? itunesSynopsis.trim() : '') ||
-      tmdbCandidate.synopsis?.trim() ||
-      '';
+      (itunesSynopsis && !isLikelyEnglishText(itunesSynopsis) ? itunesSynopsis.trim() : '');
+    const richGermanSynopsis = tmdbGermanSynopsis || richFallbackSynopsis;
+    const bestGermanSynopsis = richGermanSynopsis || tmdbCandidate.synopsis?.trim() || '';
 
     if (!tmdbGermanSynopsis && wikiDe?.extract) {
       source = 'tmdb+wikipedia-de';
@@ -275,47 +295,79 @@ export async function fetchSecondaryTmdbMetadataForItem(
 
     if (
       bestGermanSynopsis &&
+      bestGermanSynopsis !== item.synopsis &&
       (isNasSynopsisIncomplete(item.synopsis) ||
-        (forceGermanRefresh && isLikelyEnglishText(item.synopsis))) &&
-      bestGermanSynopsis !== item.synopsis
+        (forceGermanRefresh && isLikelyEnglishText(item.synopsis)) ||
+        (forceRefresh && Boolean(richGermanSynopsis)))
     ) {
       next.synopsis = bestGermanSynopsis;
       fieldsUpdated.push('synopsis');
     }
 
-    if (tmdbCandidate.genre && (!item.genre || item.genre === 'Filme' || item.genre === 'Serien' || item.genre === 'Videos')) {
+    if (
+      tmdbCandidate.genre &&
+      tmdbCandidate.genre !== item.genre &&
+      (forceRefresh || !item.genre || item.genre === 'Filme' || item.genre === 'Serien' || item.genre === 'Videos')
+    ) {
       next.genre = tmdbCandidate.genre;
       fieldsUpdated.push('genre');
     }
-    if (tmdbCandidate.year && (!item.year || item.year >= new Date().getFullYear())) {
+    if (
+      tmdbCandidate.year &&
+      tmdbCandidate.year !== item.year &&
+      (forceRefresh || !item.year || item.year >= new Date().getFullYear())
+    ) {
       next.year = tmdbCandidate.year;
       fieldsUpdated.push('year');
     }
-    if (tmdbCandidate.releaseDate && !item.releaseDate) {
+    if (
+      tmdbCandidate.releaseDate &&
+      tmdbCandidate.releaseDate !== item.releaseDate &&
+      (forceRefresh || !item.releaseDate)
+    ) {
       next.releaseDate = tmdbCandidate.releaseDate;
       fieldsUpdated.push('releaseDate');
     }
-    if (tmdbCandidate.director && !item.director) {
+    if (tmdbCandidate.director && tmdbCandidate.director !== item.director && (forceRefresh || !item.director)) {
       next.director = tmdbCandidate.director;
       fieldsUpdated.push('director');
     }
-    if (tmdbCandidate.studio && !item.studio) {
+    if (tmdbCandidate.studio && tmdbCandidate.studio !== item.studio && (forceRefresh || !item.studio)) {
       next.studio = tmdbCandidate.studio;
       fieldsUpdated.push('studio');
     }
-    if (tmdbCandidate.cast && tmdbCandidate.cast.length > 0 && (!item.cast || item.cast.length === 0)) {
-      next.cast = tmdbCandidate.cast;
-      fieldsUpdated.push('cast');
+    if (tmdbCandidate.cast && tmdbCandidate.cast.length > 0 && (forceRefresh || !item.cast || item.cast.length === 0)) {
+      const sameCast =
+        item.cast &&
+        item.cast.length === tmdbCandidate.cast.length &&
+        item.cast.every((c, idx) => c === tmdbCandidate.cast?.[idx]);
+      if (!sameCast) {
+        next.cast = tmdbCandidate.cast;
+        fieldsUpdated.push('cast');
+      }
     }
-    if (tmdbCandidate.fsk !== undefined && (!item.fsk || Number(item.fsk) === 0)) {
+    if (
+      tmdbCandidate.fsk !== undefined &&
+      tmdbCandidate.fsk !== item.fsk &&
+      (forceRefresh || !item.fsk || Number(item.fsk) === 0)
+    ) {
       next.fsk = tmdbCandidate.fsk;
       fieldsUpdated.push('fsk');
     }
-    if (tmdbCandidate.seriesStatus && resolvedKind === 'series' && !item.seriesStatus) {
+    if (
+      tmdbCandidate.seriesStatus &&
+      resolvedKind === 'series' &&
+      tmdbCandidate.seriesStatus !== item.seriesStatus &&
+      (forceRefresh || !item.seriesStatus)
+    ) {
       next.seriesStatus = tmdbCandidate.seriesStatus;
       fieldsUpdated.push('seriesStatus');
     }
-    if (tmdbCandidate.durationMinutes && (!item.totalDurationMinutes || item.totalDurationMinutes === 102)) {
+    if (
+      tmdbCandidate.durationMinutes &&
+      tmdbCandidate.durationMinutes !== item.totalDurationMinutes &&
+      (forceRefresh || !item.totalDurationMinutes || item.totalDurationMinutes === 102)
+    ) {
       next.totalDurationMinutes = tmdbCandidate.durationMinutes;
       fieldsUpdated.push('totalDurationMinutes');
     }
@@ -340,30 +392,49 @@ export async function fetchSecondaryTmdbMetadataForItem(
       (wikiDe?.extract && !isLikelyEnglishText(wikiDe.extract) ? wikiDe.extract.trim() : '') ||
       (itunesSynopsis && !isLikelyEnglishText(itunesSynopsis) ? itunesSynopsis.trim() : '');
 
-    if (fallbackSynopsis && isNasSynopsisIncomplete(item.synopsis) && fallbackSynopsis !== item.synopsis) {
+    if (
+      fallbackSynopsis &&
+      (isNasSynopsisIncomplete(item.synopsis) || forceRefresh) &&
+      fallbackSynopsis !== item.synopsis
+    ) {
       next.synopsis = fallbackSynopsis;
       fieldsUpdated.push('synopsis');
     }
 
-    if (itunesHit?.primaryGenreName && (!item.genre || item.genre === 'Filme' || item.genre === 'Serien')) {
+    if (
+      itunesHit?.primaryGenreName &&
+      itunesHit.primaryGenreName !== item.genre &&
+      (forceRefresh || !item.genre || item.genre === 'Filme' || item.genre === 'Serien')
+    ) {
       next.genre = itunesHit.primaryGenreName;
       fieldsUpdated.push('genre');
     }
-    if (itunesHit?.releaseDate && !item.releaseDate) {
-      next.releaseDate = itunesHit.releaseDate.slice(0, 10);
-      const parsedYr = Number(itunesHit.releaseDate.slice(0, 4));
-      if (Number.isFinite(parsedYr) && parsedYr >= 1920) {
-        next.year = parsedYr;
+    if (itunesHit?.releaseDate && (forceRefresh || !item.releaseDate)) {
+      const nextDate = itunesHit.releaseDate.slice(0, 10);
+      if (nextDate !== item.releaseDate) {
+        next.releaseDate = nextDate;
+        const parsedYr = Number(itunesHit.releaseDate.slice(0, 4));
+        if (Number.isFinite(parsedYr) && parsedYr >= 1920) {
+          next.year = parsedYr;
+        }
+        fieldsUpdated.push('releaseDate');
       }
-      fieldsUpdated.push('releaseDate');
     }
   }
 
-  if (!item.customCoverUrl && isPlaceholderCoverUrl(item.coverUrl) && mergedCovers[0]) {
-    next.coverUrl = mergedCovers[0];
+  const freshCoverCandidate = mergedCovers[0];
+  if (
+    !item.customCoverUrl &&
+    freshCoverCandidate &&
+    (isPlaceholderCoverUrl(item.coverUrl) || (forceRefresh && tmdbMatched && freshCoverCandidate !== item.coverUrl))
+  ) {
+    next.coverUrl = freshCoverCandidate;
     fieldsUpdated.push('coverUrl');
   }
-  if (mergedCovers.length > (item.coverCandidates?.length ?? 0)) {
+  if (
+    mergedCovers.length > (item.coverCandidates?.length ?? 0) ||
+    (forceRefresh && mergedCovers.length > 0 && mergedCovers[0] !== item.coverCandidates?.[0])
+  ) {
     next.coverCandidates = mergedCovers;
     fieldsUpdated.push('coverCandidates');
   }
@@ -383,17 +454,21 @@ export async function fetchSecondaryTmdbMetadataForItem(
  */
 export async function runSecondaryTmdbMetadataBatch(
   items: NasMediaItem[],
-  options?: { maxItems?: number; forceGermanRefresh?: boolean }
+  options?: { itemIds?: string[]; maxItems?: number; forceGermanRefresh?: boolean; forceRefresh?: boolean }
 ): Promise<SecondaryBatchEnrichmentResult> {
   const maxItems = options?.maxItems ?? 24;
   const forceGermanRefresh = Boolean(options?.forceGermanRefresh);
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const targetIdSet = options?.itemIds?.length ? new Set(options.itemIds) : null;
 
-  const candidates = items.filter((item) =>
-    isInternalNasMetadataIncomplete(item, { forceGermanRefresh })
-  );
+  const candidates = items.filter((item) => {
+    if (targetIdSet && !targetIdSet.has(item.id)) return false;
+    return isInternalNasMetadataIncomplete(item, { forceGermanRefresh, forceRefresh });
+  });
   if (candidates.length === 0) {
     return {
       items,
+      checkedCount: 0,
       enrichedCount: 0,
       remainingCount: 0,
       tmdbMatchedCount: 0,
@@ -415,7 +490,7 @@ export async function runSecondaryTmdbMetadataBatch(
     const chunk = batch.slice(i, i + 4);
     const results = await Promise.all(
       chunk.map((entry) =>
-        fetchSecondaryTmdbMetadataForItem(entry, { forceGermanRefresh }).catch(
+        fetchSecondaryTmdbMetadataForItem(entry, { forceGermanRefresh, forceRefresh }).catch(
           (): SecondaryMetadataFetchResult => ({
             item: entry,
             updated: false,
@@ -439,6 +514,7 @@ export async function runSecondaryTmdbMetadataBatch(
   if (updatedById.size === 0) {
     return {
       items,
+      checkedCount: batch.length,
       enrichedCount: 0,
       remainingCount,
       tmdbMatchedCount: 0,
@@ -448,6 +524,7 @@ export async function runSecondaryTmdbMetadataBatch(
 
   return {
     items: items.map((it) => updatedById.get(it.id) ?? it),
+    checkedCount: batch.length,
     enrichedCount: updatedById.size,
     remainingCount,
     tmdbMatchedCount,
@@ -461,7 +538,7 @@ export async function runSecondaryTmdbMetadataBatch(
  */
 export async function runServerSecondaryTmdbEnrichment(
   authHeaders: Record<string, string>,
-  options?: { itemIds?: string[]; maxItems?: number; forceGermanRefresh?: boolean }
+  options?: { itemIds?: string[]; maxItems?: number; forceGermanRefresh?: boolean; forceRefresh?: boolean }
 ): Promise<ServerSecondaryTmdbEnrichResponse> {
   try {
     const res = await fetch(resolveNasUrl('/api/nas/metadata/enrich-catalog'), {
@@ -474,6 +551,7 @@ export async function runServerSecondaryTmdbEnrichment(
         itemIds: options?.itemIds,
         maxItems: options?.maxItems ?? 36,
         forceGermanRefresh: Boolean(options?.forceGermanRefresh),
+        forceRefresh: Boolean(options?.forceRefresh),
       }),
     });
     if (!res.ok) {

@@ -346,6 +346,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }>({ audio: [], subtitle: [] });
   const triedNativeUrlsRef = useRef<Set<string>>(new Set());
   const triedWebFallbackUrlsRef = useRef<Set<string>>(new Set());
+  const nativeErrorHandledForUrlRef = useRef<string | null>(null);
   const nativeOfflineUploadCacheRef = useRef<Map<string, string>>(new Map());
   const videoHealthTimerRef = useRef<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
@@ -385,6 +386,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const isTranscodingActive = Boolean(
     canBackendTranscode && (transcodeMode === 'transcode' || prefersImmediateTranscode)
   );
+  const canBackendTranscodeRef = useRef(canBackendTranscode);
+  canBackendTranscodeRef.current = canBackendTranscode;
+  const isTranscodingActiveRef = useRef(isTranscodingActive);
+  isTranscodingActiveRef.current = isTranscodingActive;
+  const realMediaSecRef = useRef(realMediaSec);
+  realMediaSecRef.current = realMediaSec;
   const activeMediaUrl = useMemo(() => {
     if (!item.mediaUrl) return undefined;
     if (isTranscodingActive) {
@@ -607,6 +614,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
     triedNativeUrlsRef.current.clear();
     triedWebFallbackUrlsRef.current.clear();
+    nativeErrorHandledForUrlRef.current = null;
     setPlaybackErrorDetail(null);
     setNativeVideoTracks({ audio: [], subtitle: [] });
     setIsPlaying(true);
@@ -635,6 +643,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const startNativePlaybackForUrl = useCallback(
     (targetUrl: string, resumeSec = 0) => {
       if (!nativePlayerAvailable) return false;
+      nativeErrorHandledForUrlRef.current = null;
       const started = startNativeInAppVideoPlayback({
         url: targetUrl,
         startSec: resumeSec,
@@ -645,6 +654,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       });
       if (started) {
         triedNativeUrlsRef.current.add(targetUrl);
+        nativeVideoActiveRef.current = true;
         setNativeVideoActive(true);
         setRealMediaFallback(false);
         setPlaybackErrorDetail(null);
@@ -1093,6 +1103,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (!detail) return;
       if (detail.error && nativeVideoActiveRef.current) {
         const failedUrl = detail.url || activeMediaUrl || '';
+        if (failedUrl && nativeErrorHandledForUrlRef.current === failedUrl) {
+          return;
+        }
+        if (failedUrl) {
+          nativeErrorHandledForUrlRef.current = failedUrl;
+        }
+        nativeVideoActiveRef.current = false;
         controlNativeInAppVideoPlayback({ action: 'stop' });
         setNativeVideoActive(false);
         if (
@@ -1104,6 +1121,22 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           triedWebFallbackUrlsRef.current.add(failedUrl);
           setPlaybackErrorDetail(detail.error);
           setMediaBuffering(true);
+          return;
+        }
+        if (canBackendTranscodeRef.current && !isTranscodingActiveRef.current) {
+          const resumeSec =
+            realMediaSecRef.current > 5
+              ? realMediaSecRef.current
+              : initialStartMinRef.current > 0
+                ? initialStartMinRef.current * 60
+                : 0;
+          setMediaBuffering(true);
+          setRealMediaFallback(false);
+          setPlaybackErrorDetail(null);
+          setTranscodeMode('transcode');
+          if (resumeSec > 0) {
+            setTranscodeStartSec(resumeSec);
+          }
           return;
         }
         setPlaybackErrorDetail(detail.error);
@@ -1872,9 +1905,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 onClick={() => {
                   triedNativeUrlsRef.current.clear();
                   triedWebFallbackUrlsRef.current.clear();
+                  nativeErrorHandledForUrlRef.current = null;
                   setPlaybackErrorDetail(null);
+                  setTranscodeMode('auto');
+                  setTranscodeStartSec(0);
                   setRealMediaFallback(false);
                   setMediaBuffering(true);
+                  setIsPlaying(true);
                   setRetryNonce((prev) => prev + 1);
                 }}
                 className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"

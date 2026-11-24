@@ -48,6 +48,7 @@ import {
   Images,
   Calendar,
   Download,
+  CheckSquare,
 } from 'lucide-react';
 import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
 import { AssistantAvatarImage } from './AssistantAvatarImage';
@@ -137,6 +138,13 @@ interface MediaLibraryViewProps {
   onUpdateMediaMetadata?: (mediaId: string, patch: Partial<NasMediaItem>) => Promise<void> | void;
   onEnrichMetadata?: () => void;
   enrichingMetadata?: boolean;
+  onBatchEnrichSelectedMetadata?: (mediaIds: string[]) => Promise<{
+    enrichedCount: number;
+    checkedCount: number;
+    totalSelected: number;
+    tmdbConfigured: boolean;
+  }>;
+  batchEnrichingMetadata?: boolean;
   onRunNasScan?: () => void;
   scanningNas?: boolean;
   offlineDownloads?: Record<string, OfflineDownloadEntry>;
@@ -192,6 +200,9 @@ interface MediaPosterCardProps {
   nextUnwatched?: NasSeriesEpisode;
   isRecentlyQueued: boolean;
   audioPlayerMode: AudioPlayerMode;
+  selectionMode?: boolean;
+  isSelected?: boolean;
+  onToggleSelect?: (mediaId: string) => void;
   onOpenDetail: (mediaId: string) => void;
   onPlayItem: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onToggleWatchlist: (mediaId: string) => void;
@@ -213,6 +224,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
     nextUnwatched,
     isRecentlyQueued,
     audioPlayerMode,
+    selectionMode = false,
+    isSelected = false,
+    onToggleSelect,
     onOpenDetail,
     onPlayItem,
     onToggleWatchlist,
@@ -234,6 +248,10 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
     const episodeCount = item.episodes?.length ?? item.totalEpisodes ?? 0;
 
     const handleCardOpen = () => {
+      if (selectionMode && onToggleSelect) {
+        onToggleSelect(item.id);
+        return;
+      }
       if (mode === 'continue' && nextUnwatched) {
         onPlayItem(item, nextUnwatched);
       } else {
@@ -243,13 +261,16 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
 
     return (
       <article
-        className={`mc-card-perf group bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden flex flex-col justify-between hover:border-amber-400/60 transition-colors ${
-          compactWidth ? 'w-48 sm:w-56 shrink-0 snap-start' : 'w-full'
-        }`}
+        className={`mc-card-perf group bg-[#121722] border rounded-xl overflow-hidden flex flex-col justify-between transition-colors ${
+          selectionMode && isSelected
+            ? 'border-amber-400 ring-2 ring-amber-400/60'
+            : 'border-slate-800/80 hover:border-amber-400/60'
+        } ${compactWidth ? 'w-48 sm:w-56 shrink-0 snap-start' : 'w-full'}`}
       >
         <div
           role="button"
           tabIndex={0}
+          aria-pressed={selectionMode ? isSelected : undefined}
           onClick={handleCardOpen}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
@@ -269,9 +290,32 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               referrerPolicy="no-referrer"
               loading="lazy"
               decoding="async"
-              className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+              className={`w-full h-full object-cover transition-transform duration-300 ${
+                selectionMode && isSelected ? 'scale-[1.02] brightness-95' : 'group-hover:scale-[1.03]'
+              }`}
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
+
+            {selectionMode ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className={`absolute top-3 left-3 w-8 h-8 rounded-lg flex items-center justify-center border shadow-md transition-colors ${
+                    isSelected
+                      ? 'bg-amber-400 border-amber-300 text-slate-950'
+                      : 'bg-black/75 border-white/30 text-transparent group-hover:border-amber-400/70'
+                  }`}
+                >
+                  <Check className="w-4 h-4 stroke-[2.75]" />
+                </span>
+                {isSelected && (
+                  <span className="absolute top-3 right-3 px-2 py-1 rounded-md bg-amber-400 text-slate-950 text-[10px] font-bold tracking-wide shadow">
+                    Ausgewählt
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
 
             {isStreamable && (
               <button
@@ -404,6 +448,8 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                 <Eye className="w-4 h-4" />
               </button>
             )}
+              </>
+            )}
 
             {isStreamable && item.watchedMinutes > 0 && (
               <div className="absolute bottom-0 inset-x-0 h-1 bg-slate-800">
@@ -513,6 +559,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onUpdateMediaMetadata,
   onEnrichMetadata,
   enrichingMetadata = false,
+  onBatchEnrichSelectedMetadata,
+  batchEnrichingMetadata = false,
   onRunNasScan,
   scanningNas = false,
   offlineDownloads = {},
@@ -588,6 +636,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [customWatchError, setCustomWatchError] = useState<string | null>(null);
   const [secondaryEnrichingId, setSecondaryEnrichingId] = useState<string | null>(null);
   const autoAttemptedSecondaryIdsRef = useRef<Set<string>>(new Set());
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedBatchIds, setSelectedBatchIds] = useState<Set<string>>(() => new Set());
+  const [batchRefreshFeedback, setBatchRefreshFeedback] = useState<{
+    message: string;
+    tone: 'success' | 'info' | 'error';
+  } | null>(null);
   const speechRecRef = React.useRef<{
     stop: () => void;
     abort?: () => void;
@@ -603,12 +657,32 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       setSelectedMediaId(null);
       setSearchQuery('');
       setSelectedGenre('all');
+      setSelectionMode(false);
+      setSelectedBatchIds(new Set());
+      setBatchRefreshFeedback(null);
       window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
       window.requestAnimationFrame(() => {
         window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
       });
     }
   }, [homeResetSignal]);
+
+  useEffect(() => {
+    const validIds = new Set(items.map((it) => it.id));
+    setSelectedBatchIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [items]);
 
   useEffect(() => {
     if (!showHomeFilterSearch) {
@@ -1785,22 +1859,6 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     return list;
   }, [homeSectionOrder]);
 
-  if (loading) {
-    return (
-      <div className="space-y-6">
-        <div className="h-72 rounded-2xl bg-[#121722] border border-slate-800/80 animate-pulse" />
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-          {[1, 2, 3, 4].map((idx) => (
-            <div
-              key={idx}
-              className="h-80 rounded-xl bg-[#121722] border border-slate-800/80 animate-pulse"
-            />
-          ))}
-        </div>
-      </div>
-    );
-  }
-
   const getMediaKindLabel = (kind: MediaKind): string => {
     switch (kind) {
       case 'movie':
@@ -1835,6 +1893,18 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     }
   };
 
+  const toggleBatchSelect = useCallback((mediaId: string) => {
+    setSelectedBatchIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(mediaId)) {
+        next.delete(mediaId);
+      } else {
+        next.add(mediaId);
+      }
+      return next;
+    });
+  }, []);
+
   const renderPosterCard = (
     item: NasMediaItem,
     compactWidth = false,
@@ -1853,6 +1923,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         nextUnwatched={nextUnwatched}
         isRecentlyQueued={recentlyQueuedKey === queuedKey}
         audioPlayerMode={audioPlayerMode}
+        selectionMode={selectionMode}
+        isSelected={selectedBatchIds.has(item.id)}
+        onToggleSelect={toggleBatchSelect}
         onOpenDetail={setSelectedMediaId}
         onPlayItem={onPlayItem}
         onToggleWatchlist={onToggleWatchlist}
@@ -1970,6 +2043,98 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       !hiddenSet.has(key) &&
       (duckAssistantEnabled || (key !== 'ask_duck' && key !== 'recommendations'))
   );
+
+  const visibleSelectableIds = useMemo(() => {
+    if (selectedCategory !== 'all') {
+      return focusedItems.map((it) => it.id);
+    }
+    const idSet = new Set<string>();
+    categoryRows.forEach((row) => {
+      row.rowItems.slice(0, 24).forEach((it) => idSet.add(it.id));
+    });
+    return Array.from(idSet);
+  }, [selectedCategory, focusedItems, categoryRows]);
+
+  if (loading) {
+    return (
+      <div className="space-y-6">
+        <div className="h-72 rounded-2xl bg-[#121722] border border-slate-800/80 animate-pulse" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+          {[1, 2, 3, 4].map((idx) => (
+            <div
+              key={idx}
+              className="h-80 rounded-xl bg-[#121722] border border-slate-800/80 animate-pulse"
+            />
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const handleToggleSelectionMode = () => {
+    if (selectionMode) {
+      setSelectionMode(false);
+      setSelectedBatchIds(new Set());
+    } else {
+      setSelectionMode(true);
+      setBatchRefreshFeedback(null);
+    }
+  };
+
+  const handleSelectAllVisible = () => {
+    setSelectedBatchIds((prev) => {
+      const next = new Set(prev);
+      visibleSelectableIds.forEach((id) => next.add(id));
+      return next;
+    });
+  };
+
+  const handleClearBatchSelection = () => {
+    setSelectedBatchIds(new Set());
+  };
+
+  const handleRunBatchMetadataRefresh = async () => {
+    if (!onBatchEnrichSelectedMetadata || selectedBatchIds.size === 0 || batchEnrichingMetadata) {
+      return;
+    }
+    const selectedIds = Array.from(selectedBatchIds);
+    const eligibleCount = selectedIds.filter((id) => {
+      const found = items.find((it) => it.id === id);
+      return found && (found.kind === 'movie' || found.kind === 'series' || found.kind === 'video');
+    }).length;
+
+    setBatchRefreshFeedback(null);
+    try {
+      const result = await onBatchEnrichSelectedMetadata(selectedIds);
+      if (eligibleCount === 0) {
+        setBatchRefreshFeedback({
+          message: 'TMDB-Metadaten sind nur für Filme, Serien und Videos verfügbar.',
+          tone: 'info',
+        });
+      } else if (result.enrichedCount > 0) {
+        setBatchRefreshFeedback({
+          message: `${result.enrichedCount} von ${result.totalSelected} ausgewählten Medien über TMDB (de-DE) aktualisiert.`,
+          tone: 'success',
+        });
+      } else if (!result.tmdbConfigured) {
+        setBatchRefreshFeedback({
+          message:
+            'Keine neuen deutschen Treffer über Fallback-Quellen gefunden (für direkte TMDB-Abfragen TMDB_API_KEY auf dem Server hinterlegen).',
+          tone: 'info',
+        });
+      } else {
+        setBatchRefreshFeedback({
+          message: `Alle ${result.totalSelected} ausgewählten Medien sind über TMDB bereits aktuell.`,
+          tone: 'info',
+        });
+      }
+    } catch {
+      setBatchRefreshFeedback({
+        message: 'TMDB-Batch-Abgleich konnte nicht abgeschlossen werden.',
+        tone: 'error',
+      });
+    }
+  };
 
   const renderAskDuckSection = () => {
     const resolvedMatches = (askDuckResult?.matches ?? [])
@@ -3308,7 +3473,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       {(showHomeCategoryTabs ||
         showHomeFilterSearch ||
         Boolean(onRunNasScan) ||
-        (onEnrichMetadata && items.length > 0)) && (
+        (onEnrichMetadata && items.length > 0) ||
+        (onBatchEnrichSelectedMetadata && items.length > 0)) && (
         <div
           className={`flex flex-col md:flex-row md:items-center gap-4 pb-2 border-b border-slate-800/80 ${
             showHomeCategoryTabs ? 'justify-between' : 'md:justify-end'
@@ -3394,11 +3560,28 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </>
             )}
 
+            {onBatchEnrichSelectedMetadata && items.length > 0 && (
+              <button
+                type="button"
+                onClick={handleToggleSelectionMode}
+                disabled={batchEnrichingMetadata}
+                aria-pressed={selectionMode}
+                className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                  selectionMode
+                    ? 'bg-amber-400/15 border-amber-400/70 text-amber-300 hover:bg-amber-400/25'
+                    : 'bg-[#121722] hover:bg-slate-800 border-slate-800/80 text-slate-200'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>{selectionMode ? 'Auswahl beenden' : 'Mehrfachauswahl'}</span>
+              </button>
+            )}
+
             {onEnrichMetadata && items.length > 0 && (
               <button
                 type="button"
                 onClick={onEnrichMetadata}
-                disabled={enrichingMetadata || scanningNas}
+                disabled={enrichingMetadata || batchEnrichingMetadata || scanningNas}
                 className="px-3 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800/80 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
               >
                 <RefreshCw
@@ -3412,7 +3595,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               <button
                 type="button"
                 onClick={onRunNasScan}
-                disabled={scanningNas || enrichingMetadata}
+                disabled={scanningNas || enrichingMetadata || batchEnrichingMetadata}
                 className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
               >
                 {scanningNas ? (
@@ -3424,6 +3607,99 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </button>
             )}
           </div>
+        </div>
+      )}
+
+      {(selectionMode || batchRefreshFeedback) && (
+        <div className="space-y-3">
+          {selectionMode && (
+            <div className="p-3.5 sm:px-4 rounded-xl bg-[#121722] border border-amber-400/40 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 shadow-lg">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-400/15 border border-amber-400/40 text-xs font-semibold text-amber-300 tabular-nums">
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  <span>{selectedBatchIds.size} ausgewählt</span>
+                </span>
+                <span className="text-xs text-slate-400">
+                  Klicke auf Medien-Cover, um sie für den TMDB-Metadaten-Abgleich auszuwählen.
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {visibleSelectableIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSelectAllVisible}
+                    disabled={batchEnrichingMetadata}
+                    className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap tabular-nums disabled:opacity-60"
+                  >
+                    Alle sichtbaren ({visibleSelectableIds.length})
+                  </button>
+                )}
+
+                {selectedBatchIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearBatchSelection}
+                    disabled={batchEnrichingMetadata}
+                    className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-300 transition-colors whitespace-nowrap disabled:opacity-60"
+                  >
+                    Auswahl leeren
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleRunBatchMetadataRefresh()}
+                  disabled={selectedBatchIds.size === 0 || batchEnrichingMetadata || enrichingMetadata}
+                  className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {batchEnrichingMetadata ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {batchEnrichingMetadata
+                      ? `Aktualisiere (${selectedBatchIds.size})…`
+                      : `TMDB-Metadaten aktualisieren (${selectedBatchIds.size})`}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleSelectionMode}
+                  disabled={batchEnrichingMetadata}
+                  aria-label="Mehrfachauswahl beenden"
+                  className="p-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-400 hover:text-white transition-colors disabled:opacity-60"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {batchRefreshFeedback && (
+            <div
+              role="status"
+              className={`px-4 py-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                batchRefreshFeedback.tone === 'success'
+                  ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-100'
+                  : batchRefreshFeedback.tone === 'error'
+                    ? 'bg-rose-950/40 border-rose-500/40 text-rose-100'
+                    : 'bg-sky-950/40 border-sky-500/40 text-sky-100'
+              }`}
+            >
+              <span>{batchRefreshFeedback.message}</span>
+              <button
+                type="button"
+                onClick={() => setBatchRefreshFeedback(null)}
+                aria-label="Meldung schließen"
+                className="text-slate-400 hover:text-white shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 

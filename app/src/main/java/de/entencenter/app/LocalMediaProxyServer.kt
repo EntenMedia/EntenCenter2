@@ -155,7 +155,8 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
 
     private fun handleClient(socket: Socket) {
         try {
-            socket.soTimeout = 30000
+            socket.soTimeout = 45000
+            socket.tcpNoDelay = true
             val input = BufferedInputStream(socket.getInputStream())
             val output = socket.getOutputStream()
 
@@ -248,6 +249,10 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                     configureTrust = entry.configureTrust,
                     onMetadata = { totalSize, startByte, endByte ->
                         metadataSent = true
+                        if (rangeHeader != null && totalSize > 0L && startByte >= totalSize) {
+                            sendRangeNotSatisfiable(output, totalSize)
+                            return@statAndStreamSmbFileRange false
+                        }
                         writeStreamHeaders(
                             output = output,
                             mimeType = entry.mimeType,
@@ -290,39 +295,50 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                         respContentType.startsWith("text/html") ||
                             respContentType.startsWith("application/json")
                     if (code in 200..299 && !isInvalidErrorPayload) {
-                        entry.smbUnavailable = true
+                        val transientSmbTimeout = smbErr?.let {
+                            it.contains("Timeout", ignoreCase = true) ||
+                                it.contains("Stream", ignoreCase = true)
+                        } == true
+                        if (!transientSmbTimeout) {
+                            entry.smbUnavailable = true
+                        }
                         val contentLen = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
                         val contentRange = conn.getHeaderField("Content-Range")
                         val upstreamStream = if (isHead) null else conn.inputStream
 
-                        if (code == 200 && rangeStart != null && rangeStart > 0L) {
-                            if (contentLen > rangeStart) {
-                                val effEnd = (rangeEnd ?: (contentLen - 1L)).coerceIn(rangeStart, contentLen - 1L)
-                                val bytesToSend = effEnd - rangeStart + 1L
+                        if (code == 200 && rangeHeader != null) {
+                            val reqStart = (rangeStart ?: 0L).coerceAtLeast(0L)
+                            if (contentLen > 0L) {
+                                if (reqStart >= contentLen) {
+                                    sendRangeNotSatisfiable(output, contentLen)
+                                    return
+                                }
+                                val effEnd = (rangeEnd ?: (contentLen - 1L)).coerceIn(reqStart, contentLen - 1L)
+                                val bytesToSend = effEnd - reqStart + 1L
                                 val sb = StringBuilder()
                                 sb.append("HTTP/1.1 206 Partial Content\r\n")
                                 sb.append("Content-Type: ").append(entry.mimeType).append("\r\n")
                                 sb.append("Accept-Ranges: bytes\r\n")
                                 sb.append("Access-Control-Allow-Origin: *\r\n")
-                                sb.append("Content-Range: bytes ").append(rangeStart).append('-').append(effEnd).append('/').append(contentLen).append("\r\n")
+                                sb.append("Content-Range: bytes ").append(reqStart).append('-').append(effEnd).append('/').append(contentLen).append("\r\n")
                                 sb.append("Content-Length: ").append(bytesToSend).append("\r\n")
                                 sb.append("Connection: close\r\n\r\n")
                                 output.write(sb.toString().toByteArray(Charsets.UTF_8))
                                 if (!isHead && upstreamStream != null) {
-                                    if (skipExactBytes(upstreamStream, rangeStart)) {
+                                    if (reqStart == 0L || skipExactBytes(upstreamStream, reqStart)) {
                                         copyExactBytes(upstreamStream, output, bytesToSend)
                                     }
                                 }
                                 output.flush()
                                 return
                             }
-                            if (contentLen in 0L..rangeStart) {
+                            if (reqStart > 0L) {
                                 sendSimpleResponse(
                                     output,
                                     416,
                                     "Range Not Satisfiable",
                                     "text/plain",
-                                    "Requested range exceeds content length"
+                                    "Upstream FRITZ!NAS stream does not support arbitrary offset seeking without Content-Length"
                                 )
                                 return
                             }
@@ -343,7 +359,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                         sb.append("Connection: close\r\n\r\n")
                         output.write(sb.toString().toByteArray(Charsets.UTF_8))
                         if (!isHead && upstreamStream != null) {
-                            val buf = ByteArray(32768)
+                            val buf = ByteArray(65536)
                             while (true) {
                                 val read = upstreamStream.read(buf)
                                 if (read <= 0) break
@@ -506,7 +522,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
 
     private fun skipExactBytes(input: InputStream, bytesToSkip: Long): Boolean {
         var remaining = bytesToSkip
-        val scratch = ByteArray(16384)
+        val scratch = ByteArray(65536)
         while (remaining > 0L) {
             val chunk = minOf(scratch.size.toLong(), remaining).toInt()
             val read = input.read(scratch, 0, chunk)
@@ -518,7 +534,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
 
     private fun copyExactBytes(input: InputStream, output: OutputStream, bytesToCopy: Long) {
         var remaining = bytesToCopy
-        val buf = ByteArray(32768)
+        val buf = ByteArray(65536)
         while (remaining > 0L) {
             val chunk = minOf(buf.size.toLong(), remaining).toInt()
             val read = input.read(buf, 0, chunk)
@@ -526,6 +542,18 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
             output.write(buf, 0, read)
             remaining -= read
         }
+    }
+
+    private fun sendRangeNotSatisfiable(output: OutputStream, totalSize: Long) {
+        val header = (
+            "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                "Content-Range: bytes */$totalSize\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Content-Length: 0\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray(Charsets.UTF_8)
+        output.write(header)
+        output.flush()
     }
 
     private fun writeStreamHeaders(

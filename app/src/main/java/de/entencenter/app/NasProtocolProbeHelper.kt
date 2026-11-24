@@ -502,6 +502,7 @@ object NasProtocolProbeHelper {
         val dialect: String,
         val dialectCode: Int,
         val maxTransactSize: Int,
+        val maxReadSize: Int,
         val effectiveUser: String,
         var nextMsgId: Long
     ) : java.io.Closeable {
@@ -565,6 +566,9 @@ object NasProtocolProbeHelper {
             val maxTransact = if (resp.size >= 96) {
                 readUInt32LE(resp, 92).toInt().coerceIn(8192, 65536)
             } else 32768
+            val maxRead = if (resp.size >= 100) {
+                readUInt32LE(resp, 96).toInt().coerceIn(8192, 65536)
+            } else maxTransact
             val charge = if (dialectCode == 0x0202) 0 else 1
 
             val spnego1 = derWrap(
@@ -592,7 +596,7 @@ object NasProtocolProbeHelper {
             val status1 = readUInt32LE(resp1, 8)
             val sessionId = readUInt64LE(resp1, 40)
             if (status1 == 0L) {
-                return Triple(SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, username, 2L), 0L, null)
+                return Triple(SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, maxRead, username, 2L), 0L, null)
             }
             if (status1 != 0xC0000016L) {
                 sock.close()
@@ -632,7 +636,7 @@ object NasProtocolProbeHelper {
                 sock.close()
                 return Triple(null, status2, explainNtStatus(status2, ""))
             }
-            Triple(SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, username.trim(), 3L), 0L, null)
+            Triple(SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, maxRead, username.trim(), 3L), 0L, null)
         } catch (e: Exception) {
             try { sock?.close() } catch (_: Exception) {}
             Triple(null, 0xC0000001L, e.message ?: "SMB-Verbindungsfehler")
@@ -3382,14 +3386,30 @@ object NasProtocolProbeHelper {
         } catch (e: Exception) {
             return "DNS fehlgeschlagen: ${e.message}"
         }
-        val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+        var (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
             hostname, resolvedIp, port, username, password, domain, 6000, allowLocalSelfSignedTls, configureTrust
         )
+        if (sess == null && (authStatus == 0xC0000001L || (authErr?.contains("Timeout", true) == true || authErr?.contains("erreichbar", true) == true))) {
+            nudgeNasWakeChannels(resolvedIp, hostname, allowLocalSelfSignedTls, configureTrust)
+            val retry = openBestSmbSessionWithRetries(
+                hostname, resolvedIp, port, username, password, domain, 9000, allowLocalSelfSignedTls, configureTrust
+            )
+            sess = retry.first
+            authStatus = retry.second
+            authErr = retry.third
+        }
         if (sess == null) {
             return authErr ?: explainNtStatus(authStatus, shareHint)
         }
         return sess.use { s ->
-            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false)
+            runCatching {
+                s.socket.soTimeout = 25000
+                s.socket.tcpNoDelay = true
+            }
+            val isFritz = hostname.contains("fritz", true) ||
+                req.optBoolean("isFritzBox", false) ||
+                req.optString("protocol", "").equals("fritz_upnp", true) ||
+                shareHint.contains("FRITZ", true)
             val resolved = resolveSmbShareAndRelPath(s, hostname, resolvedIp, targetPath, shareHint, isFritz)
                 ?: return@use "SMB-Freigabe nicht erreichbar."
             val (shareName, tidAndRel) = resolved
@@ -3443,7 +3463,7 @@ object NasProtocolProbeHelper {
                     return@use null
                 }
 
-                val chunkMax = minOf(s.maxTransactSize, 65536).coerceIn(4096, 65536)
+                val chunkMax = minOf(s.maxReadSize, 65536).coerceIn(4096, 65536)
                 var offset = startByte
                 while (offset <= endByte) {
                     val remaining = (endByte - offset + 1L).coerceAtMost(chunkMax.toLong()).toInt()

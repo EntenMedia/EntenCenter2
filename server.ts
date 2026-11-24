@@ -3350,14 +3350,14 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   const origin = req.headers.origin;
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
   res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
     'Content-Type, Authorization, X-File-Name, X-Upload-Type, Range'
   );
   res.setHeader(
     'Access-Control-Expose-Headers',
-    'Content-Length, Content-Range, Content-Disposition'
+    'Content-Length, Content-Range, Content-Disposition, Accept-Ranges'
   );
   res.setHeader('Access-Control-Allow-Private-Network', 'true');
   if (req.method === 'OPTIONS') {
@@ -6321,7 +6321,7 @@ app.get('/api/nas/media/:id/stream', (req: Request, res: Response) => {
   }
 
   const rangeHeader = req.headers.range;
-  if (rangeHeader && !isDownload) {
+  if (rangeHeader && !isDownload && fileSize > 0) {
     const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
     if (match) {
       const start = match[1] ? Number(match[1]) : 0;
@@ -6332,7 +6332,17 @@ app.get('/api/nas/media/:id/stream', (req: Request, res: Response) => {
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('Content-Length', String(end - start + 1));
         res.setHeader('Content-Type', mimeType);
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
         fs.createReadStream(filePath, { start, end }).pipe(res);
+        return;
+      }
+      if (Number.isFinite(start) && start >= fileSize) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        res.end();
         return;
       }
     }
@@ -6341,6 +6351,10 @@ app.get('/api/nas/media/:id/stream', (req: Request, res: Response) => {
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Content-Length', String(fileSize));
   res.setHeader('Content-Type', mimeType);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
   fs.createReadStream(filePath).pipe(res);
 });
 
@@ -8255,10 +8269,14 @@ function cleanNasTitleForTmdbLookup(
 
 function isNasMetadataIncompleteForTmdb(
   record: NasLibraryRecord,
-  forceGermanRefresh = false
+  forceGermanRefresh = false,
+  forceRefresh = false
 ): boolean {
   if (record.kind !== 'movie' && record.kind !== 'series' && record.kind !== 'video') {
     return false;
+  }
+  if (forceRefresh) {
+    return true;
   }
   const missingCover =
     !record.customCoverFileName && !record.customCoverUrl && !record.coverUrl;
@@ -8444,7 +8462,7 @@ async function fetchTmdbDirectCandidate(
  */
 async function fetchSecondaryTmdbMetadataForRecord(
   record: NasLibraryRecord,
-  options?: { forceGermanRefresh?: boolean; allowWikiFallback?: boolean }
+  options?: { forceGermanRefresh?: boolean; forceRefresh?: boolean; allowWikiFallback?: boolean }
 ): Promise<{
   record: NasLibraryRecord;
   updated: boolean;
@@ -8452,9 +8470,10 @@ async function fetchSecondaryTmdbMetadataForRecord(
   source: 'tmdb' | 'tmdb+wikipedia-de' | 'wikipedia-de' | 'none';
 }> {
   const forceGermanRefresh = Boolean(options?.forceGermanRefresh);
+  const forceRefresh = Boolean(options?.forceRefresh);
   const allowWikiFallback = options?.allowWikiFallback ?? true;
 
-  if (!isNasMetadataIncompleteForTmdb(record, forceGermanRefresh)) {
+  if (!isNasMetadataIncompleteForTmdb(record, forceGermanRefresh, forceRefresh)) {
     return { record, updated: false, fieldsUpdated: [], source: 'none' };
   }
 
@@ -8493,6 +8512,7 @@ async function fetchSecondaryTmdbMetadataForRecord(
   const shouldUpdateTitle =
     NAS_FILENAME_NOISE_RE.test(record.title) ||
     forceGermanRefresh ||
+    forceRefresh ||
     record.id.startsWith('nas-scan-') ||
     record.id.startsWith('nas-upload-');
 
@@ -8524,7 +8544,7 @@ async function fetchSecondaryTmdbMetadataForRecord(
       }
       next.title = candidate.title.trim();
       fieldsUpdated.push('title');
-    } else if (candidate.originalTitle && !record.originalTitle) {
+    } else if (candidate.originalTitle && (!record.originalTitle || forceRefresh) && candidate.originalTitle !== record.originalTitle) {
       next.originalTitle = candidate.originalTitle;
       fieldsUpdated.push('originalTitle');
     }
@@ -8533,57 +8553,85 @@ async function fetchSecondaryTmdbMetadataForRecord(
       candidate.synopsis && !isNasSynopsisIncompleteServer(candidate.synopsis)
         ? candidate.synopsis.trim()
         : '';
-    const bestGermanSynopsis =
-      tmdbOverview ||
-      (wikiFallback?.extract && !isLikelyEnglishTextServer(wikiFallback.extract)
+    const wikiOverview =
+      wikiFallback?.extract && !isLikelyEnglishTextServer(wikiFallback.extract)
         ? wikiFallback.extract.trim()
-        : '') ||
-      candidate.synopsis?.trim() ||
-      '';
+        : '';
+    const richGermanSynopsis = tmdbOverview || wikiOverview;
+    const bestGermanSynopsis = richGermanSynopsis || candidate.synopsis?.trim() || '';
 
-    if (
-      bestGermanSynopsis &&
+    const shouldReplaceSynopsis =
+      Boolean(bestGermanSynopsis) &&
+      bestGermanSynopsis !== record.synopsis &&
       (isNasSynopsisIncompleteServer(record.synopsis) ||
-        (forceGermanRefresh && isLikelyEnglishTextServer(record.synopsis))) &&
-      bestGermanSynopsis !== record.synopsis
-    ) {
+        (forceGermanRefresh && isLikelyEnglishTextServer(record.synopsis)) ||
+        (forceRefresh && Boolean(richGermanSynopsis)));
+
+    if (shouldReplaceSynopsis) {
       next.synopsis = bestGermanSynopsis;
       fieldsUpdated.push('synopsis');
     }
 
-    if (candidate.genre && (!record.genre || record.genre === 'Filme' || record.genre === 'Serien' || record.genre === 'Videos')) {
+    if (
+      candidate.genre &&
+      candidate.genre !== record.genre &&
+      (forceRefresh || !record.genre || record.genre === 'Filme' || record.genre === 'Serien' || record.genre === 'Videos')
+    ) {
       next.genre = candidate.genre;
       fieldsUpdated.push('genre');
     }
-    if (candidate.year && (!record.year || record.year >= new Date().getFullYear())) {
+    if (
+      candidate.year &&
+      candidate.year !== record.year &&
+      (forceRefresh || !record.year || record.year >= new Date().getFullYear())
+    ) {
       next.year = candidate.year;
       fieldsUpdated.push('year');
     }
-    if (candidate.releaseDate && !record.releaseDate) {
+    if (candidate.releaseDate && candidate.releaseDate !== record.releaseDate && (forceRefresh || !record.releaseDate)) {
       next.releaseDate = candidate.releaseDate;
       fieldsUpdated.push('releaseDate');
     }
-    if (candidate.director && !record.director) {
+    if (candidate.director && candidate.director !== record.director && (forceRefresh || !record.director)) {
       next.director = candidate.director;
       fieldsUpdated.push('director');
     }
-    if (candidate.studio && !record.studio) {
+    if (candidate.studio && candidate.studio !== record.studio && (forceRefresh || !record.studio)) {
       next.studio = candidate.studio;
       fieldsUpdated.push('studio');
     }
-    if (candidate.cast && candidate.cast.length > 0 && (!record.cast || record.cast.length === 0)) {
-      next.cast = candidate.cast;
-      fieldsUpdated.push('cast');
+    if (candidate.cast && candidate.cast.length > 0 && (forceRefresh || !record.cast || record.cast.length === 0)) {
+      const sameCast =
+        record.cast &&
+        record.cast.length === candidate.cast.length &&
+        record.cast.every((c, idx) => c === candidate.cast?.[idx]);
+      if (!sameCast) {
+        next.cast = candidate.cast;
+        fieldsUpdated.push('cast');
+      }
     }
-    if (candidate.fsk !== undefined && (!record.fsk || Number(record.fsk) === 0)) {
+    if (
+      candidate.fsk !== undefined &&
+      candidate.fsk !== record.fsk &&
+      (forceRefresh || !record.fsk || Number(record.fsk) === 0)
+    ) {
       next.fsk = candidate.fsk;
       fieldsUpdated.push('fsk');
     }
-    if (candidate.seriesStatus && candidate.kind === 'series' && !record.seriesStatus) {
+    if (
+      candidate.seriesStatus &&
+      candidate.kind === 'series' &&
+      candidate.seriesStatus !== record.seriesStatus &&
+      (forceRefresh || !record.seriesStatus)
+    ) {
       next.seriesStatus = candidate.seriesStatus;
       fieldsUpdated.push('seriesStatus');
     }
-    if (candidate.durationMinutes && (!record.totalDurationMinutes || record.totalDurationMinutes === 102 || record.totalDurationMinutes === 90)) {
+    if (
+      candidate.durationMinutes &&
+      candidate.durationMinutes !== record.totalDurationMinutes &&
+      (forceRefresh || !record.totalDurationMinutes || record.totalDurationMinutes === 102 || record.totalDurationMinutes === 90)
+    ) {
       next.totalDurationMinutes = candidate.durationMinutes;
       fieldsUpdated.push('totalDurationMinutes');
     }
@@ -8593,19 +8641,31 @@ async function fetchSecondaryTmdbMetadataForRecord(
     }
 
     const safePrimaryCover = sanitizeSafeCoverUrl(candidate.coverUrl);
-    if (!record.customCoverFileName && !record.customCoverUrl && !record.coverUrl && safePrimaryCover) {
+    if (
+      !record.customCoverFileName &&
+      !record.customCoverUrl &&
+      safePrimaryCover &&
+      (forceRefresh || !record.coverUrl) &&
+      safePrimaryCover !== record.coverUrl
+    ) {
       next.coverUrl = safePrimaryCover;
       fieldsUpdated.push('coverUrl');
     }
+    const freshSafeCovers = candidate.coverCandidates
+      .map((u) => sanitizeSafeCoverUrl(u))
+      .filter((u): u is string => Boolean(u));
     const mergedCoverList = Array.from(
       new Set(
-        [
-          ...(record.coverCandidates ?? []),
-          ...candidate.coverCandidates.map((u) => sanitizeSafeCoverUrl(u)).filter((u): u is string => Boolean(u)),
-        ].slice(0, 16)
+        (forceRefresh
+          ? [...freshSafeCovers, ...(record.coverCandidates ?? [])]
+          : [...(record.coverCandidates ?? []), ...freshSafeCovers]
+        ).slice(0, 16)
       )
     );
-    if (mergedCoverList.length > (record.coverCandidates?.length ?? 0)) {
+    if (
+      mergedCoverList.length > (record.coverCandidates?.length ?? 0) ||
+      (forceRefresh && mergedCoverList.length > 0 && mergedCoverList[0] !== record.coverCandidates?.[0])
+    ) {
       next.coverCandidates = mergedCoverList;
       fieldsUpdated.push('coverCandidates');
     }
@@ -8622,7 +8682,10 @@ async function fetchSecondaryTmdbMetadataForRecord(
       next.title = wikiFallback.title.trim();
       fieldsUpdated.push('title');
     }
-    if (isNasSynopsisIncompleteServer(record.synopsis) && wikiFallback.extract.trim() !== record.synopsis) {
+    if (
+      (isNasSynopsisIncompleteServer(record.synopsis) || forceRefresh) &&
+      wikiFallback.extract.trim() !== record.synopsis
+    ) {
       next.synopsis = wikiFallback.extract.trim();
       fieldsUpdated.push('synopsis');
     }
@@ -8647,6 +8710,7 @@ async function runSecondaryTmdbMetadataFetcherOnCatalog(options?: {
   itemIds?: string[];
   maxItems?: number;
   forceGermanRefresh?: boolean;
+  forceRefresh?: boolean;
   allowWikiFallback?: boolean;
 }): Promise<{
   tmdbConfigured: boolean;
@@ -8671,11 +8735,13 @@ async function runSecondaryTmdbMetadataFetcherOnCatalog(options?: {
     const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
     const targetIdSet = options?.itemIds?.length ? new Set(options.itemIds) : null;
     const forceGermanRefresh = Boolean(options?.forceGermanRefresh);
-    const maxItems = Math.max(1, Math.min(60, options?.maxItems ?? 24));
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const maxCap = targetIdSet ? 100 : 60;
+    const maxItems = Math.max(1, Math.min(maxCap, options?.maxItems ?? 24));
 
     const candidates = catalog.filter((record) => {
       if (targetIdSet && !targetIdSet.has(record.id)) return false;
-      return isNasMetadataIncompleteForTmdb(record, forceGermanRefresh);
+      return isNasMetadataIncompleteForTmdb(record, forceGermanRefresh, forceRefresh);
     });
 
     if (candidates.length === 0) {
@@ -8697,6 +8763,7 @@ async function runSecondaryTmdbMetadataFetcherOnCatalog(options?: {
         chunk.map((item) =>
           fetchSecondaryTmdbMetadataForRecord(item, {
             forceGermanRefresh,
+            forceRefresh,
             allowWikiFallback: options?.allowWikiFallback ?? true,
           }).catch(() => ({ record: item, updated: false, fieldsUpdated: [], source: 'none' as const }))
         )
@@ -8795,7 +8862,7 @@ app.get('/api/nas/metadata/covers', requireNasAuth, async (req: AuthedRequest, r
   });
 });
 
-// Secondary TMDB Metadata Fetcher: enriches incomplete NAS catalog items with German titles & synopses
+// Secondary TMDB Metadata Fetcher: enriches incomplete or explicitly selected NAS catalog items with German titles & synopses
 app.post('/api/nas/metadata/enrich-catalog', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const adminUser = requireNasWriteAccess(req, res);
   if (!adminUser) return;
@@ -8804,18 +8871,26 @@ app.post('/api/nas/metadata/enrich-catalog', requireNasAuth, async (req: AuthedR
     itemIds?: unknown;
     maxItems?: unknown;
     forceGermanRefresh?: unknown;
+    forceRefresh?: unknown;
   };
   const itemIds = Array.isArray(body.itemIds)
-    ? body.itemIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 60)
+    ? body.itemIds
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0 && id.length <= 200)
+        .map((id) => id.trim())
+        .slice(0, 100)
     : undefined;
   const maxItemsRaw = Number(body.maxItems);
-  const maxItems = Number.isFinite(maxItemsRaw) && maxItemsRaw > 0 ? Math.min(60, Math.round(maxItemsRaw)) : 36;
+  const maxCap = itemIds && itemIds.length > 0 ? 100 : 60;
+  const maxItems =
+    Number.isFinite(maxItemsRaw) && maxItemsRaw > 0 ? Math.min(maxCap, Math.round(maxItemsRaw)) : 36;
   const forceGermanRefresh = Boolean(body.forceGermanRefresh);
+  const forceRefresh = Boolean(body.forceRefresh);
 
   const result = await runSecondaryTmdbMetadataFetcherOnCatalog({
     itemIds,
     maxItems,
     forceGermanRefresh,
+    forceRefresh,
     allowWikiFallback: true,
   });
 
@@ -17209,7 +17284,7 @@ app.get('/api/nas/storage/stream', async (req: Request, res: Response) => {
     if (isDownload) {
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
     }
-    if (rangeHeader) {
+    if (rangeHeader && fileSize > 0) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
       if (match) {
         const start = match[1] ? Number(match[1]) : 0;
@@ -17220,7 +17295,17 @@ app.get('/api/nas/storage/stream', async (req: Request, res: Response) => {
           res.setHeader('Accept-Ranges', 'bytes');
           res.setHeader('Content-Length', String(end - start + 1));
           res.setHeader('Content-Type', mimeType);
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
           fs.createReadStream(resolvedNasPath, { start, end }).pipe(res);
+          return;
+        }
+        if (Number.isFinite(start) && start >= fileSize) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${fileSize}`);
+          res.end();
           return;
         }
       }
@@ -17228,6 +17313,10 @@ app.get('/api/nas/storage/stream', async (req: Request, res: Response) => {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Length', String(fileSize));
     res.setHeader('Content-Type', mimeType);
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
     fs.createReadStream(resolvedNasPath).pipe(res);
     return;
   }

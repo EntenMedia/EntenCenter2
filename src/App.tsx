@@ -1347,6 +1347,7 @@ export default function App() {
   const [lastScanTs, setLastScanTs] = useState<string | null>(null);
   const [scanningNas, setScanningNas] = useState(false);
   const [enrichingMetadata, setEnrichingMetadata] = useState(false);
+  const [batchEnrichingMetadata, setBatchEnrichingMetadata] = useState(false);
   const autoSecondaryEnrichSessionRef = useRef<boolean>(false);
   const autoScannedSessionRef = useRef(false);
   const bridgeEnrichInFlightRef = useRef(false);
@@ -5422,6 +5423,221 @@ export default function App() {
     authHeaders,
   ]);
 
+  const handleBatchRefreshSelectedMetadata = useCallback(
+    async (
+      mediaIds: string[]
+    ): Promise<{
+      enrichedCount: number;
+      checkedCount: number;
+      totalSelected: number;
+      tmdbConfigured: boolean;
+    }> => {
+      const uniqueIds = Array.from(
+        new Set(mediaIds.map((id) => id.trim()).filter(Boolean))
+      );
+      if (!token || uniqueIds.length === 0 || batchEnrichingMetadata) {
+        return {
+          enrichedCount: 0,
+          checkedCount: 0,
+          totalSelected: uniqueIds.length,
+          tmdbConfigured: false,
+        };
+      }
+
+      setBatchEnrichingMetadata(true);
+      try {
+        if (isLocalFallbackToken(token)) {
+          const currentCatalog = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
+          const secondaryRes = await runSecondaryTmdbMetadataBatch(currentCatalog, {
+            itemIds: uniqueIds,
+            maxItems: uniqueIds.length,
+            forceGermanRefresh: true,
+            forceRefresh: true,
+          });
+          if (secondaryRes.enrichedCount > 0) {
+            const cleanEnriched = groupAndNormalizeNasCatalog(
+              stripEphemeralMediaUrlForCatalog(secondaryRes.items)
+            ).items;
+            saveLocalBridgeCatalog(cleanEnriched);
+            setLibraryItems(
+              cleanEnriched.map((it) => ({
+                ...it,
+                mediaUrl: resolvePlayableNasMediaUrl(it, activeBridgeTarget, token) ?? it.mediaUrl,
+              }))
+            );
+            setNasCatalogCount(cleanEnriched.length);
+            if (activeBridgeTarget) {
+              const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+                /\/+$/,
+                ''
+              );
+              void writeFileToNasBridge({
+                ...activeBridgeTarget,
+                targetPath: `${backendRoot}/config/catalog.json`,
+                content: JSON.stringify(cleanEnriched, null, 2),
+                contentType: 'application/json; charset=utf-8',
+              }).catch(() => null);
+            }
+          }
+          return {
+            enrichedCount: secondaryRes.enrichedCount,
+            checkedCount: secondaryRes.checkedCount,
+            totalSelected: uniqueIds.length,
+            tmdbConfigured: secondaryRes.tmdbMatchedCount > 0,
+          };
+        }
+
+        const prevById = new Map(libraryItems.map((it) => [it.id, it]));
+        let workingItems = [...libraryItems];
+        const serverUpdatedIds = new Set<string>();
+        let totalChecked = 0;
+        let tmdbConfigured = false;
+
+        const tokenSuffix = `token=${encodeURIComponent(token)}`;
+        const withToken = (rawUrl?: string) => {
+          if (!rawUrl) return undefined;
+          const resolved = resolveNasUrl(rawUrl);
+          return `${resolved}${resolved.includes('?') ? '&' : '?'}${tokenSuffix}`;
+        };
+
+        // 1. Serverseitiger TMDB-Batch-Abgleich in Chunks von bis zu 80 IDs
+        for (let i = 0; i < uniqueIds.length; i += 80) {
+          const idChunk = uniqueIds.slice(i, i + 80);
+          const serverEnrich = await runServerSecondaryTmdbEnrichment(authHeaders, {
+            itemIds: idChunk,
+            maxItems: idChunk.length,
+            forceGermanRefresh: true,
+            forceRefresh: true,
+          });
+          if (serverEnrich.tmdbConfigured) {
+            tmdbConfigured = true;
+          }
+          totalChecked += serverEnrich.totalChecked;
+          if (serverEnrich.updatedItems.length > 0) {
+            const updatedServerMap = new Map(
+              serverEnrich.updatedItems.map((u) => {
+                serverUpdatedIds.add(u.id);
+                const fallbackKey =
+                  u.coverKey && u.coverKey in MARCENTE_ASSETS
+                    ? (u.coverKey as keyof typeof MARCENTE_ASSETS)
+                    : 'posterDarkMatter';
+                return [
+                  u.id,
+                  {
+                    ...u,
+                    coverUrl:
+                      withToken(u.customCoverUrl) ??
+                      (u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
+                        ? u.coverUrl
+                        : withToken(u.coverUrl)) ??
+                      MARCENTE_ASSETS[fallbackKey],
+                    mediaUrl: withToken(u.mediaUrl),
+                  },
+                ];
+              })
+            );
+            workingItems = workingItems.map((it) => updatedServerMap.get(it.id) ?? it);
+          }
+        }
+
+        if (serverUpdatedIds.size > 0) {
+          setLibraryItems(workingItems);
+        }
+
+        // 2. Client-seitiger Fallback-Abgleich (Wikipedia DE / iTunes DE / TMDB-Suche) für nicht vom Server aktualisierte Auswahl
+        const remainingIds = uniqueIds.filter((id) => !serverUpdatedIds.has(id));
+        const allUpdatedIds = new Set<string>(serverUpdatedIds);
+
+        if (remainingIds.length > 0) {
+          const secondaryRes = await runSecondaryTmdbMetadataBatch(workingItems, {
+            itemIds: remainingIds,
+            maxItems: remainingIds.length,
+            forceGermanRefresh: true,
+            forceRefresh: true,
+          });
+          totalChecked = Math.max(totalChecked, serverUpdatedIds.size + secondaryRes.checkedCount);
+          if (secondaryRes.tmdbMatchedCount > 0) {
+            tmdbConfigured = true;
+          }
+
+          if (secondaryRes.enrichedCount > 0) {
+            setLibraryItems(secondaryRes.items);
+            const changedItems = secondaryRes.items.filter((next) => {
+              if (!secondaryRes.updatedItemIds.includes(next.id)) return false;
+              allUpdatedIds.add(next.id);
+              const prev = prevById.get(next.id);
+              return (
+                prev &&
+                (prev.title !== next.title ||
+                  prev.originalTitle !== next.originalTitle ||
+                  prev.synopsis !== next.synopsis ||
+                  prev.coverUrl !== next.coverUrl ||
+                  prev.tmdbId !== next.tmdbId ||
+                  prev.genre !== next.genre ||
+                  prev.year !== next.year ||
+                  prev.releaseDate !== next.releaseDate ||
+                  prev.director !== next.director ||
+                  prev.studio !== next.studio ||
+                  prev.fsk !== next.fsk ||
+                  prev.seriesStatus !== next.seriesStatus ||
+                  prev.totalDurationMinutes !== next.totalDurationMinutes ||
+                  (prev.coverCandidates?.length ?? 0) !== (next.coverCandidates?.length ?? 0))
+              );
+            });
+            for (let i = 0; i < changedItems.length; i += 4) {
+              const chunk = changedItems.slice(i, i + 4);
+              await Promise.all(
+                chunk.map((it) =>
+                  fetch(resolveNasUrl(`/api/nas/library/items/${encodeURIComponent(it.id)}/metadata`), {
+                    method: 'PATCH',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      ...authHeaders,
+                    },
+                    body: JSON.stringify({
+                      title: it.title,
+                      originalTitle: it.originalTitle,
+                      year: it.year,
+                      releaseDate: it.releaseDate,
+                      genre: it.genre,
+                      synopsis: it.synopsis,
+                      coverUrl: it.coverUrl,
+                      coverCandidates: it.coverCandidates,
+                      director: it.director,
+                      studio: it.studio,
+                      cast: it.cast,
+                      seriesStatus: it.seriesStatus,
+                      fsk: it.fsk,
+                      totalDurationMinutes: it.totalDurationMinutes,
+                      tmdbId: it.tmdbId,
+                    }),
+                  }).catch(() => null)
+                )
+              );
+            }
+          }
+        }
+
+        return {
+          enrichedCount: allUpdatedIds.size,
+          checkedCount: totalChecked,
+          totalSelected: uniqueIds.length,
+          tmdbConfigured,
+        };
+      } finally {
+        setBatchEnrichingMetadata(false);
+      }
+    },
+    [
+      token,
+      batchEnrichingMetadata,
+      activeBridgeTarget,
+      effectiveSyncedBackendPath,
+      libraryItems,
+      authHeaders,
+    ]
+  );
+
   const handleUpdateMediaMetadata = useCallback(
     async (mediaId: string, patch: Partial<NasMediaItem>) => {
       if (!token) return;
@@ -6840,6 +7056,8 @@ export default function App() {
               onUpdateMediaMetadata={handleUpdateMediaMetadata}
               onEnrichMetadata={handleEnrichLibraryMetadata}
               enrichingMetadata={enrichingMetadata}
+              onBatchEnrichSelectedMetadata={handleBatchRefreshSelectedMetadata}
+              batchEnrichingMetadata={batchEnrichingMetadata}
               onRunNasScan={handleRunNasScan}
               scanningNas={scanningNas}
               offlineDownloads={offlineDownloadsMap}

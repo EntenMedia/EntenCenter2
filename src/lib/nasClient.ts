@@ -4710,20 +4710,52 @@ export function resolvePlayableNasMediaUrl(
   authToken?: string | null,
   options?: { preferLanHost?: boolean }
 ): string | undefined {
+  const appendTokenIfNasApiUrl = (rawUrl: string): string => {
+    if (!authToken || authToken.startsWith('local-fallback-')) return rawUrl;
+    try {
+      const isRelative = rawUrl.startsWith('/');
+      const parsed = new URL(rawUrl, 'http://localhost');
+      if (parsed.pathname.startsWith('/api/nas/') && !parsed.searchParams.has('token')) {
+        parsed.searchParams.set('token', authToken);
+        return isRelative ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString();
+      }
+    } catch {
+      // Fallback unten
+    }
+    return rawUrl;
+  };
+
   const existingUrl = (item.mediaUrl || '').trim();
-  const isExternalOrBlobUrl =
+  if (existingUrl && /^(blob:|data:)/i.test(existingUrl)) {
+    return existingUrl;
+  }
+
+  const isNasApiMediaUrl =
     Boolean(existingUrl) &&
-    /^(https?:\/\/|blob:|data:|\/api\/)/i.test(existingUrl) &&
+    !isEphemeralLocalProxyUrl(existingUrl) &&
+    !existingUrl.includes('/api/nas/storage/stream') &&
+    (/\/api\/nas\//i.test(existingUrl) || existingUrl.startsWith('/uploads/'));
+
+  if (isNasApiMediaUrl) {
+    return resolveNasUrl(appendTokenIfNasApiUrl(existingUrl));
+  }
+
+  const isExternalUrl =
+    Boolean(existingUrl) &&
+    /^https?:\/\//i.test(existingUrl) &&
     !isEphemeralLocalProxyUrl(existingUrl) &&
     !existingUrl.includes('/api/nas/storage/stream');
 
-  if (isExternalOrBlobUrl) {
+  if (isExternalUrl) {
     return existingUrl;
   }
 
   const rawNasPath = (item.nasPath || '').trim();
   if (!rawNasPath) {
-    return existingUrl && !isEphemeralLocalProxyUrl(existingUrl) ? existingUrl : undefined;
+    if (existingUrl && !isEphemeralLocalProxyUrl(existingUrl)) {
+      return resolveNasUrl(appendTokenIfNasApiUrl(existingUrl));
+    }
+    return undefined;
   }
 
   // Offline/Demo-Platzhalterpfade unter /mnt/nas nicht als Live-NAS-Dateien auflösen,

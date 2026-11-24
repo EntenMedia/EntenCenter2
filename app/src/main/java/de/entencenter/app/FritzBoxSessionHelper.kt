@@ -24,7 +24,27 @@ import javax.net.ssl.X509TrustManager
  */
 object FritzBoxSessionHelper {
     private const val EMPTY_SID = "0000000000000000"
+    private data class CachedSidMeta(
+        val sid: String,
+        val scheme: String,
+        val port: Int,
+        val verifiedAtMs: Long
+    )
     private val sidCache = ConcurrentHashMap<String, String>()
+    private val sidMetaCache = ConcurrentHashMap<String, CachedSidMeta>()
+
+    private fun invalidateSidCacheForHost(hostClean: String, username: String) {
+        val u = username.trim().lowercase()
+        val prefixes = listOf("http://$hostClean", "https://$hostClean")
+        for (p in prefixes) {
+            sidCache.remove("$p|$u")
+            sidMetaCache.remove("$p|$u")
+        }
+        sidMetaCache.keys.filter { it.contains("://$hostClean") && it.endsWith("|$u") }.forEach {
+            sidCache.remove(it)
+            sidMetaCache.remove(it)
+        }
+    }
 
     fun isLocalLanHost(rawHost: String?): Boolean {
         val clean = (rawHost ?: "")
@@ -462,6 +482,7 @@ object FritzBoxSessionHelper {
             val username = req.optString("username", "").trim()
             val password = req.optString("password", "")
             val forceRefresh = req.optBoolean("forceRefresh", false)
+            val skipDeviceProbe = req.optBoolean("skipDeviceProbe", false)
 
             val hostClean = extractHostClean(rawHost)
 
@@ -475,7 +496,26 @@ object FritzBoxSessionHelper {
             var httpsFallbackError: String? = null
             var loginPath = "/login_sid.lua?version=2"
 
-            val tr064Info = probeTr064DeviceInfo(hostClean, allowLocalSelfSignedTls, configureTrust)
+            if (!forceRefresh && skipDeviceProbe) {
+                val uLower = username.lowercase()
+                val fastMeta = sidMetaCache["$baseUrl|$uLower"]
+                    ?: sidMetaCache["http://$hostClean|$uLower"]
+                    ?: sidMetaCache["https://$hostClean|$uLower"]
+                if (fastMeta != null && fastMeta.sid != EMPTY_SID &&
+                    (System.currentTimeMillis() - fastMeta.verifiedAtMs) < 60_000L
+                ) {
+                    return JSONObject()
+                        .put("ok", true)
+                        .put("reused", true)
+                        .put("sid", fastMeta.sid)
+                        .put("sidPreview", maskSid(fastMeta.sid) ?: JSONObject.NULL)
+                        .put("effectiveScheme", fastMeta.scheme)
+                        .put("effectivePort", fastMeta.port)
+                        .toString()
+                }
+            }
+
+            val tr064Info = if (skipDeviceProbe) null else probeTr064DeviceInfo(hostClean, allowLocalSelfSignedTls, configureTrust)
 
             fun fetchLoginSidAt(targetBase: String): Triple<Int, String, String> {
                 val paths = listOf("/login_sid.lua?version=2", "/login_sid.lua")
@@ -585,6 +625,14 @@ object FritzBoxSessionHelper {
                             )
                             if (checkStatus in 200..299 && extractXmlTag(checkXml, "SID") == cachedSid) {
                                 val usedHttps = targetBase.startsWith("https://")
+                                val usedScheme = if (usedHttps) "https" else "http"
+                                val usedPort = if (usedHttps) 443 else 80
+                                sidMetaCache["$targetBase|${username.lowercase()}"] = CachedSidMeta(
+                                    sid = cachedSid,
+                                    scheme = usedScheme,
+                                    port = usedPort,
+                                    verifiedAtMs = System.currentTimeMillis()
+                                )
                                 val rightsArr = JSONArray().apply {
                                     extractXmlTagList(checkXml, "Name").forEach { put(it) }
                                 }
@@ -594,8 +642,8 @@ object FritzBoxSessionHelper {
                                     .put("sid", cachedSid)
                                     .put("sidPreview", maskSid(cachedSid))
                                     .put("rights", rightsArr)
-                                    .put("effectiveScheme", if (usedHttps) "https" else "http")
-                                    .put("effectivePort", if (usedHttps) 443 else 80)
+                                    .put("effectiveScheme", usedScheme)
+                                    .put("effectivePort", usedPort)
                                     .put("httpsFallbackToHttp", activeUseTls && !usedHttps)
                                     .put("httpFallbackToHttps", !activeUseTls && usedHttps)
                                     .put("tr064Available", tr064Info != null)
@@ -751,8 +799,21 @@ object FritzBoxSessionHelper {
             val ok = postStatus in 200..299 && sid != EMPTY_SID
             if (ok) {
                 sidCache[effectiveCacheKey] = sid
+                sidMetaCache[effectiveCacheKey] = CachedSidMeta(
+                    sid = sid,
+                    scheme = activeScheme,
+                    port = activePort,
+                    verifiedAtMs = System.currentTimeMillis()
+                )
                 if (selectedUser.isNotBlank()) {
-                    sidCache["$baseUrl|${selectedUser.lowercase()}"] = sid
+                    val selKey = "$baseUrl|${selectedUser.lowercase()}"
+                    sidCache[selKey] = sid
+                    sidMetaCache[selKey] = CachedSidMeta(
+                        sid = sid,
+                        scheme = activeScheme,
+                        port = activePort,
+                        verifiedAtMs = System.currentTimeMillis()
+                    )
                 }
             }
 
@@ -1819,43 +1880,79 @@ object FritzBoxSessionHelper {
         val targetPath = normalizeRemotePath(req.optString("targetPath", ""))
         if (password.isEmpty() || targetPath == "/") return null
 
-        val authObj = JSONObject(
-            authenticateAndReuseSid(
-                JSONObject()
-                    .put("host", hostClean)
-                    .put("port", requestedPort)
-                    .put("useTls", requestedTls)
-                    .put("username", username)
-                    .put("password", password)
-                    .toString(),
-                allowLocalSelfSignedTls,
-                configureTrust
-            )
-        )
-        val sid = authObj.optString("sid", "")
-        if (!authObj.optBoolean("ok", false) || sid.isBlank() || sid == EMPTY_SID) return null
-
-        val scheme = authObj.optString("effectiveScheme", "http")
-        val effPort = authObj.optInt("effectivePort", 80)
-        val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
-        val baseUrl = "$scheme://$hostClean$portSuffix"
-        val encSid = URLEncoder.encode(sid, "UTF-8")
-        val encPath = URLEncoder.encode(targetPath, "UTF-8")
-        val urlStr = "$baseUrl/nas/cgi-bin/luacgi_notimeout?sid=$encSid&cmd=get_file&path=$encPath"
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            applyLocalTlsIfAllowed(this, allowLocalSelfSignedTls, configureTrust)
-            requestMethod = if (isHeadOnly) "HEAD" else "GET"
-            connectTimeout = 7000
-            readTimeout = 30000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
-            setRequestProperty("Origin", baseUrl)
-            setRequestProperty("Referer", "$baseUrl/nas/")
-            if (!rangeHeader.isNullOrBlank()) {
-                setRequestProperty("Range", rangeHeader)
+        for (attempt in 0..1) {
+            val forceRefresh = attempt > 0
+            if (forceRefresh) {
+                invalidateSidCacheForHost(hostClean, username)
             }
+            val authObj = JSONObject(
+                authenticateAndReuseSid(
+                    JSONObject()
+                        .put("host", hostClean)
+                        .put("port", requestedPort)
+                        .put("useTls", requestedTls)
+                        .put("username", username)
+                        .put("password", password)
+                        .put("skipDeviceProbe", true)
+                        .put("forceRefresh", forceRefresh)
+                        .toString(),
+                    allowLocalSelfSignedTls,
+                    configureTrust
+                )
+            )
+            val sid = authObj.optString("sid", "")
+            if (!authObj.optBoolean("ok", false) || sid.isBlank() || sid == EMPTY_SID) return null
+
+            val scheme = authObj.optString("effectiveScheme", "http")
+            val effPort = authObj.optInt("effectivePort", 80)
+            val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
+            val baseUrl = "$scheme://$hostClean$portSuffix"
+            val encSid = URLEncoder.encode(sid, "UTF-8")
+            val encPath = URLEncoder.encode(targetPath, "UTF-8")
+            var currentUrl = "$baseUrl/nas/cgi-bin/luacgi_notimeout?sid=$encSid&cmd=get_file&path=$encPath"
+
+            var redirectHops = 0
+            var finalConn: HttpURLConnection? = null
+            while (redirectHops <= 5) {
+                val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    applyLocalTlsIfAllowed(this, allowLocalSelfSignedTls, configureTrust)
+                    requestMethod = if (isHeadOnly) "HEAD" else "GET"
+                    connectTimeout = 10000
+                    readTimeout = 45000
+                    instanceFollowRedirects = false
+                    setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    setRequestProperty("Origin", baseUrl)
+                    setRequestProperty("Referer", "$baseUrl/nas/")
+                    if (!rangeHeader.isNullOrBlank()) {
+                        setRequestProperty("Range", rangeHeader)
+                    }
+                }
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val loc = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    if (loc.isNullOrBlank()) {
+                        return null
+                    }
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    redirectHops++
+                    continue
+                }
+                finalConn = conn
+                break
+            }
+
+            val conn = finalConn ?: continue
+            val code = conn.responseCode
+            val cType = (conn.contentType ?: "").lowercase()
+            if (attempt == 0 && (code == 401 || code == 403 || cType.startsWith("text/html"))) {
+                conn.disconnect()
+                continue
+            }
+            return conn
         }
-        return conn
+        return null
     }
 
     fun scanFritzNasFoldersForMediaJson(

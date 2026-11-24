@@ -50,14 +50,27 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSourceException
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
+import java.net.URL
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.cert.CertificateFactory
@@ -112,6 +125,8 @@ class MainActivity : ComponentActivity() {
     private var nativeVideoUrl: String = ""
     @Volatile
     private var nativeVideoLastError: String? = null
+    @Volatile
+    private var nativeVideoErrorDispatched: Boolean = false
     @Volatile
     private var nativeVideoEndedDispatched: Boolean = false
     @Volatile
@@ -546,9 +561,301 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private inner class LanTrustHttpDataSourceFactory : HttpDataSource.Factory {
+        private val defaultProps = mutableMapOf<String, String>()
+
+        override fun createDataSource(): HttpDataSource {
+            val snapshot = synchronized(defaultProps) { HashMap(defaultProps) }
+            return LanTrustHttpDataSource(snapshot)
+        }
+
+        override fun setDefaultRequestProperties(
+            defaultRequestProperties: Map<String, String>
+        ): HttpDataSource.Factory {
+            synchronized(defaultProps) {
+                defaultProps.clear()
+                defaultProps.putAll(defaultRequestProperties)
+            }
+            return this
+        }
+    }
+
+    private inner class LanTrustHttpDataSource(
+        initialProps: Map<String, String>
+    ) : BaseDataSource(/* isNetwork = */ true), HttpDataSource {
+
+        private val requestProps = mutableMapOf<String, String>().apply { putAll(initialProps) }
+        private var currentDataSpec: DataSpec? = null
+        private var connection: HttpURLConnection? = null
+        private var inputStream: InputStream? = null
+        private var opened = false
+        private var currentResponseCode = -1
+        private var currentResponseHeaders: Map<String, List<String>> = emptyMap()
+        private var currentUri: Uri? = null
+        private var bytesToSkip = 0L
+        private var bytesToRead = 0L
+        private var bytesRead = 0L
+
+        override fun setRequestProperty(name: String, value: String) {
+            synchronized(requestProps) { requestProps[name] = value }
+        }
+
+        override fun clearRequestProperty(name: String) {
+            synchronized(requestProps) { requestProps.remove(name) }
+        }
+
+        override fun clearAllRequestProperties() {
+            synchronized(requestProps) { requestProps.clear() }
+        }
+
+        override fun getResponseCode(): Int = currentResponseCode
+
+        override fun getResponseHeaders(): Map<String, List<String>> = currentResponseHeaders
+
+        override fun getUri(): Uri? = currentUri
+
+        override fun open(dataSpec: DataSpec): Long {
+            currentDataSpec = dataSpec
+            bytesToSkip = 0L
+            bytesToRead = 0L
+            bytesRead = 0L
+            transferInitializing(dataSpec)
+
+            var url = try {
+                URL(dataSpec.uri.toString())
+            } catch (e: Exception) {
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    IOException("Ungültige Medien-URL: ${dataSpec.uri}", e),
+                    dataSpec,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                )
+            }
+
+            val propsSnapshot = synchronized(requestProps) { HashMap(requestProps) }
+            val method = when (dataSpec.httpMethod) {
+                DataSpec.HTTP_METHOD_HEAD -> "HEAD"
+                DataSpec.HTTP_METHOD_POST -> "POST"
+                else -> "GET"
+            }
+
+            var finalConn: HttpURLConnection? = null
+            var code = -1
+            try {
+                for (redirectHop in 0..5) {
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        configureHttpUrlConnectionTrust(this)
+                        connectTimeout = 15000
+                        readTimeout = 30000
+                        instanceFollowRedirects = false
+                        useCaches = false
+                        requestMethod = method
+                        setRequestProperty("User-Agent", "EntenCenter-Android/1.0")
+                        setRequestProperty("Accept-Encoding", "identity")
+                        for ((k, v) in propsSnapshot) {
+                            setRequestProperty(k, v)
+                        }
+                        for ((k, v) in dataSpec.httpRequestHeaders) {
+                            setRequestProperty(k, v)
+                        }
+                        val lengthUnset = C.LENGTH_UNSET.toLong()
+                        if (dataSpec.position != 0L || dataSpec.length != lengthUnset) {
+                            val rangeStart = dataSpec.position
+                            val rangeEnd = if (dataSpec.length != lengthUnset) {
+                                rangeStart + dataSpec.length - 1L
+                            } else {
+                                null
+                            }
+                            setRequestProperty(
+                                "Range",
+                                if (rangeEnd != null) "bytes=$rangeStart-$rangeEnd" else "bytes=$rangeStart-"
+                            )
+                        }
+                    }
+
+                    conn.connect()
+                    code = conn.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val location = conn.getHeaderField("Location")
+                        conn.disconnect()
+                        if (location.isNullOrBlank() || redirectHop == 5) {
+                            throw HttpDataSource.HttpDataSourceException(
+                                IOException("Zu viele Weiterleitungen ($code) bei $url"),
+                                dataSpec,
+                                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                            )
+                        }
+                        url = URL(url, location)
+                        continue
+                    }
+                    finalConn = conn
+                    break
+                }
+            } catch (e: HttpDataSource.HttpDataSourceException) {
+                closeConnectionQuietly()
+                throw e
+            } catch (e: IOException) {
+                closeConnectionQuietly()
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    e,
+                    dataSpec,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                )
+            }
+
+            val conn = finalConn ?: throw HttpDataSource.HttpDataSourceException(
+                IOException("Keine HTTP-Verbindung hergestellt für $url"),
+                dataSpec,
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+
+            connection = conn
+            currentResponseCode = code
+            currentResponseHeaders = conn.headerFields ?: emptyMap()
+            currentUri = Uri.parse(conn.url.toString())
+
+            if (code == 416) {
+                closeConnectionQuietly()
+                throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+            }
+            if (code !in 200..299) {
+                val msg = conn.responseMessage ?: ""
+                closeConnectionQuietly()
+                throw HttpDataSource.HttpDataSourceException(
+                    IOException("HTTP $code $msg ($url)".trim()),
+                    dataSpec,
+                    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                )
+            }
+
+            if (code == 200 && dataSpec.position > 0L) {
+                bytesToSkip = dataSpec.position
+            }
+
+            val headerLen = conn.getHeaderField("Content-Length")?.toLongOrNull()
+                ?: parseContentRangeLength(conn.getHeaderField("Content-Range"))
+                ?: -1L
+            val lengthUnset = C.LENGTH_UNSET.toLong()
+            bytesToRead = when {
+                dataSpec.length != lengthUnset -> dataSpec.length
+                headerLen >= 0L -> if (code == 200 && dataSpec.position > 0L) {
+                    (headerLen - dataSpec.position).coerceAtLeast(0L)
+                } else {
+                    headerLen
+                }
+                else -> lengthUnset
+            }
+
+            try {
+                inputStream = conn.inputStream
+            } catch (e: IOException) {
+                closeConnectionQuietly()
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    e,
+                    dataSpec,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                )
+            }
+
+            opened = true
+            transferStarted(dataSpec)
+            return bytesToRead
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            val stream = inputStream ?: return C.RESULT_END_OF_INPUT
+            val spec = currentDataSpec
+            try {
+                if (bytesToSkip > 0L) {
+                    val skipBuf = ByteArray(4096)
+                    while (bytesToSkip > 0L) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedIOException()
+                        }
+                        val toRead = minOf(bytesToSkip, skipBuf.size.toLong()).toInt()
+                        val read = stream.read(skipBuf, 0, toRead)
+                        if (read == -1) {
+                            throw HttpDataSource.HttpDataSourceException(
+                                IOException("Unerwartetes Stream-Ende beim Überspringen"),
+                                spec ?: DataSpec(Uri.EMPTY),
+                                PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                                HttpDataSource.HttpDataSourceException.TYPE_READ
+                            )
+                        }
+                        bytesToSkip -= read.toLong()
+                        bytesTransferred(read)
+                    }
+                }
+
+                val lengthUnset = C.LENGTH_UNSET.toLong()
+                val readLen = if (bytesToRead != lengthUnset) {
+                    val remaining = bytesToRead - bytesRead
+                    if (remaining <= 0L) return C.RESULT_END_OF_INPUT
+                    minOf(length.toLong(), remaining).toInt()
+                } else {
+                    length
+                }
+
+                val read = stream.read(buffer, offset, readLen)
+                if (read == -1) return C.RESULT_END_OF_INPUT
+                bytesRead += read.toLong()
+                bytesTransferred(read)
+                return read
+            } catch (e: HttpDataSource.HttpDataSourceException) {
+                throw e
+            } catch (e: IOException) {
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    e,
+                    spec ?: DataSpec(Uri.EMPTY),
+                    HttpDataSource.HttpDataSourceException.TYPE_READ
+                )
+            }
+        }
+
+        override fun close() {
+            currentDataSpec = null
+            currentUri = null
+            currentResponseCode = -1
+            currentResponseHeaders = emptyMap()
+            closeConnectionQuietly()
+            if (opened) {
+                opened = false
+                transferEnded()
+            }
+        }
+
+        private fun closeConnectionQuietly() {
+            try { inputStream?.close() } catch (_: Exception) {}
+            inputStream = null
+            try { connection?.disconnect() } catch (_: Exception) {}
+            connection = null
+        }
+
+        private fun parseContentRangeLength(header: String?): Long? {
+            if (header.isNullOrBlank()) return null
+            val match = Regex("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)", RegexOption.IGNORE_CASE).find(header)
+                ?: return null
+            val start = match.groupValues.getOrNull(1)?.toLongOrNull() ?: return null
+            val end = match.groupValues.getOrNull(2)?.toLongOrNull() ?: return null
+            return if (end >= start) (end - start + 1L) else null
+        }
+    }
+
     private fun ensureExoPlayerOnMain(): ExoPlayer {
         exoPlayer?.let { return it }
-        val created = ExoPlayer.Builder(this).build().apply {
+        val httpFactory = LanTrustHttpDataSourceFactory()
+        val dataSourceFactory: DataSource.Factory = DefaultDataSource.Factory(this, httpFactory)
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+
+        val created = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build().apply {
             setVideoTextureView(nativeTextureView)
             addListener(object : Player.Listener {
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -571,7 +878,7 @@ class MainActivity : ComponentActivity() {
                             nativeVideoEndedDispatched = true
                             dispatchNativePlayerState(ended = true)
                         }
-                    } else {
+                    } else if (nativeVideoActive && !(playbackState == Player.STATE_IDLE && nativeVideoErrorDispatched)) {
                         dispatchNativePlayerState()
                     }
                 }
@@ -581,10 +888,22 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
-                    nativeVideoLastError = error.localizedMessage
-                        ?.takeIf { it.isNotBlank() }
-                        ?: error.errorCodeName
-                    dispatchNativePlayerState(errorMessage = nativeVideoLastError)
+                    val chain = mutableListOf<String>()
+                    var cur: Throwable? = error
+                    var depth = 0
+                    while (cur != null && depth < 5) {
+                        val msg = cur.localizedMessage?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: cur::class.java.simpleName
+                        if (chain.lastOrNull() != msg) {
+                            chain.add(msg)
+                        }
+                        cur = cur.cause
+                        depth++
+                    }
+                    val detailed = chain.joinToString(" · ").ifBlank { error.errorCodeName }
+                    nativeVideoLastError = detailed
+                    nativeVideoErrorDispatched = true
+                    dispatchNativePlayerState(errorMessage = detailed)
                 }
             })
         }
@@ -702,6 +1021,7 @@ class MainActivity : ComponentActivity() {
         nativeVideoActive = false
         nativeVideoUrl = ""
         nativeVideoLastError = null
+        nativeVideoErrorDispatched = false
         nativeVideoEndedDispatched = false
         stopNativeProgressLoop()
         exoPlayer?.let { p ->
@@ -1614,6 +1934,23 @@ class MainActivity : ComponentActivity() {
             val playbackRate = req.optDouble("playbackRate", 1.0).toFloat().coerceIn(0.5f, 2.0f)
             val muted = req.optBoolean("muted", false)
             val volume = req.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
+            val rawMime = req.optString("mimeType", "").trim().lowercase(Locale.US)
+            val safeMime = rawMime.takeIf {
+                it in setOf(
+                    "video/mp4",
+                    "video/x-matroska",
+                    "video/webm",
+                    "video/quicktime",
+                    "video/3gpp",
+                    "video/mp2t",
+                    "audio/mpeg",
+                    "audio/mp4",
+                    "audio/flac",
+                    "audio/ogg",
+                    "application/vnd.apple.mpegurl",
+                    "application/x-mpegurl"
+                )
+            }
 
             mainHandler.post {
                 if (isDestroyed || isFinishing) return@post
@@ -1621,14 +1958,18 @@ class MainActivity : ComponentActivity() {
                 nativeVideoActive = true
                 nativeVideoUrl = url
                 nativeVideoLastError = null
+                nativeVideoErrorDispatched = false
                 nativeVideoEndedDispatched = false
 
                 nativeVideoContainer.visibility = View.VISIBLE
                 rootContainer.setBackgroundColor(Color.BLACK)
                 webView.setBackgroundColor(Color.TRANSPARENT)
 
-                val mediaItem = MediaItem.Builder().setUri(url).build()
-                player.setMediaItem(mediaItem)
+                val itemBuilder = MediaItem.Builder().setUri(url)
+                if (safeMime != null) {
+                    itemBuilder.setMimeType(safeMime)
+                }
+                player.setMediaItem(itemBuilder.build())
                 player.playbackParameters = PlaybackParameters(playbackRate)
                 player.volume = if (muted) 0f else volume
                 player.prepare()
