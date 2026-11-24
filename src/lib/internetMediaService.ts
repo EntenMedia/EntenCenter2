@@ -240,7 +240,7 @@ function parseGermanDateToIso(raw?: string | null): string | null {
   return null;
 }
 
-function upscaleArtworkUrl(url?: string | null): string | undefined {
+export function upscaleArtworkUrl(url?: string | null): string | undefined {
   if (!url) return undefined;
   return url
     .replace(/\/\d+x\d+bb\.(jpg|png|webp)/i, '/600x600bb.$1')
@@ -1563,7 +1563,7 @@ interface ItunesMovieOrTvResp {
   }>;
 }
 
-function dedupeCoverUrls(urls: Array<string | undefined | null>, limit = 16): string[] {
+export function dedupeCoverUrls(urls: Array<string | undefined | null>, limit = 16): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of urls) {
@@ -1596,12 +1596,13 @@ async function fetchTvMazeShowCovers(showId: number): Promise<string[]> {
   );
 }
 
-async function fetchBackendMetadataSearch(
+export async function fetchBackendMetadataSearch(
   query: string,
   kind: 'movie' | 'series',
-  yearHint?: number
+  yearHint?: number,
+  tmdbId?: number
 ): Promise<{ tmdbConfigured: boolean; candidates: MediaOnlineSearchCandidate[] }> {
-  if (!metadataSearchAuthToken || query.trim().length < 2) {
+  if (!metadataSearchAuthToken || (query.trim().length < 2 && !(tmdbId && tmdbId > 0))) {
     return { tmdbConfigured: false, candidates: [] };
   }
   try {
@@ -1610,6 +1611,9 @@ async function fetchBackendMetadataSearch(
       kind,
     });
     if (yearHint) params.set('year', String(yearHint));
+    if (tmdbId && Number.isFinite(tmdbId) && tmdbId > 0) {
+      params.set('tmdbId', String(Math.round(tmdbId)));
+    }
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), 7500) : null;
     try {
@@ -1667,7 +1671,7 @@ async function fetchBackendMetadataCovers(
   }
 }
 
-function cleanWikipediaDeTitle(rawTitle?: string): string {
+export function cleanWikipediaDeTitle(rawTitle?: string): string {
   return (rawTitle || '')
     .replace(
       /\s*\((?:Film|Spielfilm|Kinofilm|Fernsehfilm|Fernsehserie|Miniserie|Serie|Anime|US-amerikanische Fernsehserie|Deutsche Fernsehserie)[^)]*\)\s*$/i,
@@ -1676,14 +1680,14 @@ function cleanWikipediaDeTitle(rawTitle?: string): string {
     .trim();
 }
 
-function isLikelyEnglishText(text?: string | null): boolean {
+export function isLikelyEnglishText(text?: string | null): boolean {
   if (!text || text.trim().length < 30) return false;
   const enWords = (text.match(/\b(the|and|with|his|her|their|when|after|into|from|who|that|which|where|series|follows|story)\b/gi) ?? []).length;
   const deWords = (text.match(/\b(der|die|das|und|mit|ein|eine|einer|einem|einen|von|auf|für|über|nach|als|wird|sind|sich|durch|aus)\b/gi) ?? []).length;
   return enWords >= 3 && enWords > deWords * 1.5;
 }
 
-async function fetchWikipediaSummaryDE(
+export async function fetchWikipediaSummaryDE(
   query: string,
   kindHint?: 'movie' | 'series'
 ): Promise<WikipediaSummaryResp | null> {

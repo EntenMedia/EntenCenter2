@@ -169,6 +169,11 @@ import {
   toggleFilmFavoriteBridge,
   toggleSeriesFavoriteBridge,
 } from './lib/internetMediaService';
+import {
+  isInternalNasMetadataIncomplete,
+  runSecondaryTmdbMetadataBatch,
+  runServerSecondaryTmdbEnrichment,
+} from './lib/tmdbSecondaryMetadataFetcher';
 import { initDeviceDisplayListener } from './lib/deviceDisplay';
 import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
 import {
@@ -265,6 +270,7 @@ type SectionId =
 
 interface ServerLibraryItem extends Omit<NasMediaItem, 'coverUrl'> {
   coverKey: keyof typeof MARCENTE_ASSETS;
+  coverUrl?: string;
 }
 
 const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
@@ -1323,6 +1329,7 @@ export default function App() {
   const [lastScanTs, setLastScanTs] = useState<string | null>(null);
   const [scanningNas, setScanningNas] = useState(false);
   const [enrichingMetadata, setEnrichingMetadata] = useState(false);
+  const autoSecondaryEnrichSessionRef = useRef<boolean>(false);
   const autoScannedSessionRef = useRef(false);
   const bridgeEnrichInFlightRef = useRef(false);
 
@@ -1914,27 +1921,79 @@ export default function App() {
             const resolved = resolveNasUrl(rawUrl);
             return `${resolved}${resolved.includes('?') ? '&' : '?'}${tokenSuffix}`;
           };
-          setLibraryItems(
-            libData.items.map((item) => {
-              const fallbackCover =
-                MARCENTE_ASSETS[item.coverKey] ?? MARCENTE_ASSETS.posterDarkMatter;
-              const resolvedCustomCover = withToken(item.customCoverUrl);
-              const resolvedCover = resolvedCustomCover ?? fallbackCover;
-              return {
-                ...item,
-                coverUrl: resolvedCover,
-                customCoverUrl: resolvedCustomCover,
-                mediaUrl: withToken(item.mediaUrl),
-                episodes: item.episodes?.map((ep) => ({
-                  ...ep,
-                  screenshotUrl: ep.screenshotKey
-                    ? MARCENTE_ASSETS[ep.screenshotKey as keyof typeof MARCENTE_ASSETS] ??
-                      resolvedCover
-                    : resolvedCover,
-                })),
-              };
-            })
-          );
+          const mappedItems: NasMediaItem[] = libData.items.map((item) => {
+            const fallbackCover =
+              MARCENTE_ASSETS[item.coverKey] ?? MARCENTE_ASSETS.posterDarkMatter;
+            const resolvedCustomCover = withToken(item.customCoverUrl);
+            const resolvedItemCover = item.coverUrl
+              ? /^https?:\/\//i.test(item.coverUrl)
+                ? item.coverUrl
+                : withToken(item.coverUrl)
+              : undefined;
+            const resolvedCover = resolvedCustomCover ?? resolvedItemCover ?? fallbackCover;
+            return {
+              ...item,
+              coverUrl: resolvedCover,
+              customCoverUrl: resolvedCustomCover,
+              mediaUrl: withToken(item.mediaUrl),
+              episodes: item.episodes?.map((ep) => ({
+                ...ep,
+                screenshotUrl: ep.screenshotKey
+                  ? MARCENTE_ASSETS[ep.screenshotKey as keyof typeof MARCENTE_ASSETS] ??
+                    resolvedCover
+                  : resolvedCover,
+              })),
+            };
+          });
+          setLibraryItems(mappedItems);
+
+          // Sekundärer TMDB-Fetcher im Hintergrund für NAS-Einträge mit fehlenden deutschen Titeln/Inhaltsangaben
+          if (!autoSecondaryEnrichSessionRef.current) {
+            const incompleteItems = mappedItems.filter((it) => isInternalNasMetadataIncomplete(it));
+            if (incompleteItems.length > 0) {
+              autoSecondaryEnrichSessionRef.current = true;
+              const reqHeaders = { Authorization: `Bearer ${activeToken}` };
+              void runServerSecondaryTmdbEnrichment(reqHeaders, {
+                itemIds: incompleteItems.slice(0, 16).map((it) => it.id),
+                maxItems: 16,
+              })
+                .then(async (srvRes) => {
+                  if (srvRes.updatedItems.length > 0) {
+                    const updatedMap = new Map(
+                      srvRes.updatedItems.map((u) => {
+                        const fallbackKey =
+                          u.coverKey && u.coverKey in MARCENTE_ASSETS
+                            ? (u.coverKey as keyof typeof MARCENTE_ASSETS)
+                            : 'posterDarkMatter';
+                        return [
+                          u.id,
+                          {
+                            ...u,
+                            coverUrl:
+                              withToken(u.customCoverUrl) ??
+                              (u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
+                                ? u.coverUrl
+                                : withToken(u.coverUrl)) ??
+                              MARCENTE_ASSETS[fallbackKey],
+                            mediaUrl: withToken(u.mediaUrl),
+                          },
+                        ];
+                      })
+                    );
+                    setLibraryItems((prev) => prev.map((it) => updatedMap.get(it.id) ?? it));
+                  } else if (!srvRes.tmdbConfigured) {
+                    const fallbackBatch = await runSecondaryTmdbMetadataBatch(incompleteItems, {
+                      maxItems: 10,
+                    });
+                    if (fallbackBatch.enrichedCount > 0) {
+                      const fbMap = new Map(fallbackBatch.items.map((u) => [u.id, u]));
+                      setLibraryItems((prev) => prev.map((it) => fbMap.get(it.id) ?? it));
+                    }
+                  }
+                })
+                .catch(() => null);
+            }
+          }
         }
 
         if (calRes.ok) {
@@ -4839,10 +4898,15 @@ export default function App() {
     try {
       if (isLocalFallbackToken(token)) {
         const currentCatalog = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
-        const result = await enrichNasCatalogFromInternet(currentCatalog, 36, true);
-        if (result.enrichedCount > 0) {
+        const secondaryRes = await runSecondaryTmdbMetadataBatch(currentCatalog, {
+          maxItems: 36,
+          forceGermanRefresh: true,
+        });
+        const musicResult = await enrichNasCatalogFromInternet(secondaryRes.items, 18, true);
+        const totalChanged = secondaryRes.enrichedCount + musicResult.enrichedCount;
+        if (totalChanged > 0) {
           const cleanEnriched = groupAndNormalizeNasCatalog(
-            stripEphemeralMediaUrlForCatalog(result.items)
+            stripEphemeralMediaUrlForCatalog(musicResult.items)
           ).items;
           saveLocalBridgeCatalog(cleanEnriched);
           setLibraryItems(
@@ -4865,7 +4929,7 @@ export default function App() {
             }).catch(() => null);
           }
           setFallbackSyncNotice(
-            `${result.enrichedCount} Titel erfolgreich mit deutschen Infos & Online-Covern ergänzt.`
+            `${totalChanged} Titel erfolgreich mit deutschen Infos & Online-Covern ergänzt.`
           );
         } else {
           setFallbackSyncNotice(
@@ -4876,10 +4940,54 @@ export default function App() {
       }
 
       const prevById = new Map(libraryItems.map((it) => [it.id, it]));
-      const result = await enrichNasCatalogFromInternet(libraryItems, 36, true);
-      if (result.enrichedCount > 0) {
-        setLibraryItems(result.items);
-        const changedItems = result.items.filter((next) => {
+      let workingItems = libraryItems;
+
+      // 1. Serverseitiger sekundärer TMDB-Fetcher direkt über /api/nas/metadata/enrich-catalog
+      const serverEnrich = await runServerSecondaryTmdbEnrichment(authHeaders, {
+        maxItems: 36,
+        forceGermanRefresh: true,
+      });
+      if (serverEnrich.updatedItems.length > 0) {
+        const tokenSuffix = `token=${encodeURIComponent(token)}`;
+        const withToken = (rawUrl?: string) => {
+          if (!rawUrl) return undefined;
+          const resolved = resolveNasUrl(rawUrl);
+          return `${resolved}${resolved.includes('?') ? '&' : '?'}${tokenSuffix}`;
+        };
+        const updatedServerMap = new Map(
+          serverEnrich.updatedItems.map((u) => {
+            const fallbackKey =
+              u.coverKey && u.coverKey in MARCENTE_ASSETS
+                ? (u.coverKey as keyof typeof MARCENTE_ASSETS)
+                : 'posterDarkMatter';
+            return [
+              u.id,
+              {
+                ...u,
+                coverUrl:
+                  withToken(u.customCoverUrl) ??
+                  (u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
+                    ? u.coverUrl
+                    : withToken(u.coverUrl)) ??
+                  MARCENTE_ASSETS[fallbackKey],
+                mediaUrl: withToken(u.mediaUrl),
+              },
+            ];
+          })
+        );
+        workingItems = workingItems.map((it) => updatedServerMap.get(it.id) ?? it);
+        setLibraryItems(workingItems);
+      }
+
+      // 2. Client-seitiger sekundärer Fetcher + Musik-Abgleich für verbleibende Lücken
+      const secondaryRes = await runSecondaryTmdbMetadataBatch(workingItems, {
+        maxItems: 36,
+        forceGermanRefresh: true,
+      });
+      const musicResult = await enrichNasCatalogFromInternet(secondaryRes.items, 18, true);
+      if (secondaryRes.enrichedCount > 0 || musicResult.enrichedCount > 0) {
+        setLibraryItems(musicResult.items);
+        const changedItems = musicResult.items.filter((next) => {
           const prev = prevById.get(next.id);
           return (
             prev &&

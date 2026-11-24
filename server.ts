@@ -5651,6 +5651,14 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
   settings.lastScanTimestamp = nowIso;
   writeJsonAtomic('settings.json', settings);
 
+  // Sekundärer TMDB-Metadaten-Abruf für neu hinzugefügte Einträge mit unvollständigen deutschen Infos
+  const createdIds = createdRecords.map((r) => r.id);
+  void runSecondaryTmdbMetadataFetcherOnCatalog({
+    itemIds: createdIds,
+    maxItems: createdIds.length,
+    allowWikiFallback: true,
+  }).catch(() => null);
+
   const notifiedUsers = notifyAllUsersNewNasItems(createdRecords);
   appendWal('NAS_ITEMS_ADDED', adminUser.username, {
     count: createdRecords.length,
@@ -5839,6 +5847,14 @@ app.post(['/api/nas/upload', '/api/nas/library/upload'], requireNasAuth, (req: A
     settings.knownCatalogIds = catalog.map((item) => item.id);
     settings.lastScanTimestamp = nowIso;
     writeJsonAtomic('settings.json', settings);
+
+    if (record.kind === 'movie' || record.kind === 'series' || record.kind === 'video') {
+      void runSecondaryTmdbMetadataFetcherOnCatalog({
+        itemIds: [record.id],
+        maxItems: 1,
+        allowWikiFallback: true,
+      }).catch(() => null);
+    }
 
     const notifiedUsers = deferNotify ? 0 : notifyAllUsersNewNasItems([record]);
     appendWal('NAS_FILE_UPLOADED', adminUser.username, {
@@ -8029,23 +8045,605 @@ async function searchSeriesTmdb(query: string): Promise<SeriesLookupCandidateRec
   return out;
 }
 
+function isLikelyEnglishTextServer(text?: string | null): boolean {
+  if (!text || text.trim().length < 30) return false;
+  const enWords = (
+    text.match(
+      /\b(the|and|with|his|her|their|when|after|into|from|who|that|which|where|series|follows|story)\b/gi
+    ) ?? []
+  ).length;
+  const deWords = (
+    text.match(
+      /\b(der|die|das|und|mit|ein|eine|einer|einem|einen|von|auf|für|über|nach|als|wird|sind|sich|durch|aus)\b/gi
+    ) ?? []
+  ).length;
+  return enWords >= 3 && enWords > deWords * 1.5;
+}
+
+const NAS_FILENAME_NOISE_RE =
+  /\.(mkv|mp4|avi|mov|m4v|wmv|ts|webm|mpg|mpeg|flv)$|_|\b(1080p|2160p|720p|4k|uhd|x264|x265|hevc|bluray|blu-ray|web-dl|webdl|webrip|german|dl|hdr10|atmos|dts)\b/i;
+
+function isNasSynopsisIncompleteServer(synopsis?: string | null): boolean {
+  const trimmed = (synopsis ?? '').trim();
+  if (!trimmed || trimmed.length < 24) return true;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith('beim nas-ordnerscan') ||
+    lower.startsWith('beim live-nas-ordnerscan') ||
+    lower.startsWith('direkt auf das nas hochgeladen') ||
+    lower.startsWith('direkt auf das entencenter nas hochgeladen') ||
+    lower.startsWith('neu auf dem nas hinzugefügt') ||
+    lower.startsWith('serie „') ||
+    lower.endsWith('auf tmdb.') ||
+    lower.endsWith('im apple tv / itunes katalog.')
+  ) {
+    return true;
+  }
+  return isLikelyEnglishTextServer(trimmed);
+}
+
+function cleanNasTitleForTmdbLookup(
+  rawTitleOrFile: string,
+  nasPath?: string,
+  kind?: MediaKind
+): { query: string; yearHint?: number; inferredKind: 'movie' | 'series' } {
+  let s = (rawTitleOrFile || '').trim();
+  if (!s && nasPath) {
+    s = path.basename(nasPath);
+  }
+  s = s.replace(/\.[a-z0-9]{2,5}$/i, '');
+
+  let isSeriesFromPattern = kind === 'series';
+  const seMatch = /(?:^|[\s._-])s(\d{1,2})e(\d{1,2})(?:$|[\s._-])/i.exec(s);
+  if (seMatch) {
+    isSeriesFromPattern = true;
+    s = s.slice(0, seMatch.index).trim() || s.replace(seMatch[0], ' ');
+  } else {
+    const xMatch = /(?:^|[\s._-])(\d{1,2})x(\d{1,2})(?:$|[\s._-])/i.exec(s);
+    if (xMatch) {
+      isSeriesFromPattern = true;
+      s = s.slice(0, xMatch.index).trim() || s.replace(xMatch[0], ' ');
+    }
+  }
+
+  let yearHint: number | undefined;
+  const yearMatches = s.match(/(?:^|[\s._([-])((?:19|20)\d{2})(?=$|[\s._)\]-])/g);
+  if (yearMatches && yearMatches.length > 0) {
+    const lastYr = yearMatches[yearMatches.length - 1].replace(/\D/g, '');
+    const yrNum = Number(lastYr);
+    if (yrNum >= 1920 && yrNum <= 2035) {
+      yearHint = yrNum;
+      s = s.replace(yearMatches[yearMatches.length - 1], ' ');
+    }
+  }
+
+  s = s.replace(/^\d{1,3}\s*[-._)]\s+/, '');
+  s = s.replace(
+    /\[[^\]]*\]|\([^)]*(?:1080p|720p|2160p|4k|x264|x265|hevc|bluray|web|flac|mp3|german|dl)[^)]*\)/gi,
+    ' '
+  );
+  s = s.replace(/[._]+/g, ' ');
+  s = s.replace(
+    /\b(2160p|1080p|720p|480p|4k|uhd|hdr|hdr10|dolby|atmos|vision|bluray|blu-ray|bdrip|brrip|dvdrip|webrip|web-dl|webdl|hdtv|hdrip|remux|x264|x265|h264|h265|hevc|avc|vp9|av1|xvid|divx|aac|ac3|dts|dts-hd|truehd|flac|mp3|german|deutsch|eng|english|multi|dual|dl|subbed|dubbed|uncut|extended|directors\s*cut|proper|repack|internal)\b/gi,
+    ' '
+  );
+  s = s.replace(/\s+-\s*$/, '').replace(/\s+/g, ' ').trim();
+  return {
+    query: s || rawTitleOrFile.trim(),
+    yearHint,
+    inferredKind: isSeriesFromPattern ? 'series' : 'movie',
+  };
+}
+
+function isNasMetadataIncompleteForTmdb(
+  record: NasLibraryRecord,
+  forceGermanRefresh = false
+): boolean {
+  if (record.kind !== 'movie' && record.kind !== 'series' && record.kind !== 'video') {
+    return false;
+  }
+  const missingCover =
+    !record.customCoverFileName && !record.customCoverUrl && !record.coverUrl;
+  const incompleteSynopsis = isNasSynopsisIncompleteServer(record.synopsis);
+  const rawTitle =
+    !record.title ||
+    record.title.trim().length < 2 ||
+    NAS_FILENAME_NOISE_RE.test(record.title);
+  const needsGermanVerification =
+    forceGermanRefresh &&
+    (record.kind === 'movie' || record.kind === 'series') &&
+    (!record.originalTitle || (record.tmdbId >= 100000 && record.tmdbId <= 999999));
+  return missingCover || incompleteSynopsis || rawTitle || needsGermanVerification;
+}
+
+function titlesShareSignificantToken(a: string, b: string): boolean {
+  const norm = (v: string) =>
+    v
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((w) => w.length >= 3);
+  const tokensA = norm(a);
+  const tokensB = norm(b);
+  if (tokensA.length === 0 || tokensB.length === 0) return false;
+  return tokensA.some((t) => tokensB.includes(t));
+}
+
+async function fetchTmdbDirectCandidate(
+  tmdbId: number,
+  kind: 'movie' | 'series',
+  expectedTitle?: string
+): Promise<MetadataOnlineCandidateRecord | null> {
+  if (!isTmdbConfigured() || !Number.isFinite(tmdbId) || tmdbId <= 0) return null;
+
+  if (kind === 'movie') {
+    const detail = await fetchTmdbJson<TmdbMovieDetailResp>(`/movie/${tmdbId}`, {
+      language: 'de-DE',
+      append_to_response: 'credits,images,translations,release_dates',
+      include_image_language: 'de,en,null',
+    });
+    if (!detail?.id) return null;
+    const deTrans = pickGermanTranslation(detail.translations?.translations);
+    const germanTitle =
+      deTrans?.data?.title?.trim() ||
+      detail.title?.trim() ||
+      detail.original_title?.trim() ||
+      '';
+    if (!germanTitle) return null;
+    const orig = detail.original_title?.trim();
+    if (
+      expectedTitle &&
+      !titlesShareSignificantToken(expectedTitle, germanTitle) &&
+      !(orig && titlesShareSignificantToken(expectedTitle, orig))
+    ) {
+      return null;
+    }
+    let germanSynopsis = deTrans?.data?.overview?.trim() || detail.overview?.trim() || '';
+    if (!germanSynopsis || isLikelyEnglishTextServer(germanSynopsis)) {
+      const wikiDe = await fetchWikipediaSummaryDEServer(germanTitle, 'movie');
+      if (wikiDe?.extract && !isLikelyEnglishTextServer(wikiDe.extract)) {
+        germanSynopsis = wikiDe.extract;
+      }
+    }
+    const deReleaseEntry = detail.release_dates?.results?.find((r) => r.iso_3166_1 === 'DE');
+    const deCert = deReleaseEntry?.release_dates?.find((d) => d.certification?.trim())?.certification;
+    const deReleaseDate =
+      deReleaseEntry?.release_dates?.find((d) => d.release_date)?.release_date?.slice(0, 10) ||
+      detail.release_date ||
+      undefined;
+    const yearNum = deReleaseDate ? Number(deReleaseDate.slice(0, 4)) : undefined;
+    const covers = pickSortedTmdbPosters(detail.images?.posters, detail.poster_path, detail.backdrop_path);
+    const director = detail.credits?.crew?.find((c) => c.job === 'Director')?.name?.trim();
+    const cast = (detail.credits?.cast ?? [])
+      .map((c) => c.name?.trim())
+      .filter((n): n is string => Boolean(n))
+      .slice(0, 6);
+    const genresDe = (detail.genres ?? [])
+      .map((g) => g.name?.trim())
+      .filter(Boolean)
+      .slice(0, 2)
+      .join(', ');
+    return {
+      id: `tmdb-movie-${detail.id}`,
+      tmdbId: detail.id,
+      title: germanTitle,
+      originalTitle: orig && orig !== germanTitle ? orig : undefined,
+      kind: 'movie',
+      year: Number.isFinite(yearNum) ? yearNum : undefined,
+      releaseDate: deReleaseDate,
+      genre: genresDe || 'Film',
+      synopsis: germanSynopsis || `${germanTitle}${director ? ` (Regie: ${director})` : ''} auf TMDB.`,
+      coverUrl: covers[0],
+      coverCandidates: covers,
+      director,
+      studio: detail.production_companies?.[0]?.name?.trim() || undefined,
+      cast: cast.length > 0 ? cast : undefined,
+      durationMinutes: typeof detail.runtime === 'number' && detail.runtime > 0 ? detail.runtime : undefined,
+      fsk: mapTmdbCertificationToFsk(deCert),
+      sourceLabel: 'TMDB (DE)',
+    };
+  }
+
+  const detail = await fetchTmdbJson<TmdbTvDetailResp>(`/tv/${tmdbId}`, {
+    language: 'de-DE',
+    append_to_response: 'credits,images,translations,content_ratings,watch/providers',
+    include_image_language: 'de,en,null',
+  });
+  if (!detail?.id) return null;
+  const deTrans = pickGermanTranslation(detail.translations?.translations);
+  const germanTitle =
+    deTrans?.data?.name?.trim() ||
+    detail.name?.trim() ||
+    detail.original_name?.trim() ||
+    '';
+  if (!germanTitle) return null;
+  const orig = detail.original_name?.trim();
+  if (
+    expectedTitle &&
+    !titlesShareSignificantToken(expectedTitle, germanTitle) &&
+    !(orig && titlesShareSignificantToken(expectedTitle, orig))
+  ) {
+    return null;
+  }
+  let germanSynopsis = deTrans?.data?.overview?.trim() || detail.overview?.trim() || '';
+  if (!germanSynopsis || isLikelyEnglishTextServer(germanSynopsis)) {
+    const wikiDe = await fetchWikipediaSummaryDEServer(germanTitle, 'series');
+    if (wikiDe?.extract && !isLikelyEnglishTextServer(wikiDe.extract)) {
+      germanSynopsis = wikiDe.extract;
+    }
+  }
+  const deRating = detail.content_ratings?.results?.find((r) => r.iso_3166_1 === 'DE')?.rating;
+  const firstAir = detail.first_air_date || undefined;
+  const yearNum = firstAir ? Number(firstAir.slice(0, 4)) : undefined;
+  const covers = pickSortedTmdbPosters(detail.images?.posters, detail.poster_path, detail.backdrop_path);
+  const cast = (detail.credits?.cast ?? [])
+    .map((c) => c.name?.trim())
+    .filter((n): n is string => Boolean(n))
+    .slice(0, 6);
+  const genresDe = (detail.genres ?? [])
+    .map((g) => g.name?.trim())
+    .filter(Boolean)
+    .slice(0, 2)
+    .join(', ');
+  const deProvider =
+    detail['watch/providers']?.results?.DE?.flatrate?.[0]?.provider_name?.trim() ||
+    detail.networks?.[0]?.name?.trim() ||
+    undefined;
+  const statusLower = (detail.status ?? '').toLowerCase();
+  const seriesStatus: SeriesProductionStatus = statusLower.includes('cancel')
+    ? 'canceled'
+    : statusLower.includes('end')
+      ? 'ended'
+      : 'returning';
+  return {
+    id: `tmdb-tv-${detail.id}`,
+    tmdbId: detail.id,
+    title: germanTitle,
+    originalTitle: orig && orig !== germanTitle ? orig : undefined,
+    kind: 'series',
+    year: Number.isFinite(yearNum) ? yearNum : undefined,
+    releaseDate: firstAir,
+    genre: genresDe || 'Serie',
+    synopsis: germanSynopsis || `${germanTitle}${deProvider ? ` (${deProvider})` : ''} auf TMDB.`,
+    coverUrl: covers[0],
+    coverCandidates: covers,
+    studio: deProvider,
+    cast: cast.length > 0 ? cast : undefined,
+    durationMinutes: detail.episode_run_time?.[0],
+    seriesStatus,
+    fsk: mapTmdbCertificationToFsk(deRating) ?? 12,
+    sourceLabel: 'TMDB (DE)',
+  };
+}
+
+/**
+ * Secondary server-side TMDB metadata fetcher: fills missing German titles,
+ * German synopses, covers, cast, genre, release year, and FSK when internal
+ * NAS metadata is unavailable or incomplete.
+ */
+async function fetchSecondaryTmdbMetadataForRecord(
+  record: NasLibraryRecord,
+  options?: { forceGermanRefresh?: boolean; allowWikiFallback?: boolean }
+): Promise<{
+  record: NasLibraryRecord;
+  updated: boolean;
+  fieldsUpdated: string[];
+  source: 'tmdb' | 'tmdb+wikipedia-de' | 'wikipedia-de' | 'none';
+}> {
+  const forceGermanRefresh = Boolean(options?.forceGermanRefresh);
+  const allowWikiFallback = options?.allowWikiFallback ?? true;
+
+  if (!isNasMetadataIncompleteForTmdb(record, forceGermanRefresh)) {
+    return { record, updated: false, fieldsUpdated: [], source: 'none' };
+  }
+
+  const { query, yearHint, inferredKind } = cleanNasTitleForTmdbLookup(
+    record.title || '',
+    record.nasPath,
+    record.kind
+  );
+  if (!query || query.length < 2) {
+    return { record, updated: false, fieldsUpdated: [], source: 'none' };
+  }
+
+  const searchKind: 'movie' | 'series' =
+    record.kind === 'series' ? 'series' : record.kind === 'movie' ? 'movie' : inferredKind;
+
+  let candidate: MetadataOnlineCandidateRecord | null = null;
+  if (isTmdbConfigured()) {
+    if (record.tmdbId > 0) {
+      candidate = await fetchTmdbDirectCandidate(record.tmdbId, searchKind, query);
+    }
+    if (!candidate) {
+      const hits = await searchTmdbMetadata(query, searchKind, yearHint);
+      candidate = hits[0] ?? null;
+    }
+    if (!candidate && record.kind === 'video') {
+      const altKind = searchKind === 'movie' ? 'series' : 'movie';
+      const altHits = await searchTmdbMetadata(query, altKind, yearHint);
+      candidate = altHits[0] ?? null;
+    }
+  }
+
+  const next: NasLibraryRecord = { ...record };
+  const fieldsUpdated: string[] = [];
+  let source: 'tmdb' | 'tmdb+wikipedia-de' | 'wikipedia-de' | 'none' = 'none';
+
+  const shouldUpdateTitle =
+    NAS_FILENAME_NOISE_RE.test(record.title) ||
+    forceGermanRefresh ||
+    record.id.startsWith('nas-scan-') ||
+    record.id.startsWith('nas-upload-');
+
+  let wikiFallback: { title?: string; extract?: string; coverUrl?: string } | null = null;
+  if (
+    allowWikiFallback &&
+    (!candidate || !candidate.synopsis || isNasSynopsisIncompleteServer(candidate.synopsis))
+  ) {
+    wikiFallback = await fetchWikipediaSummaryDEServer(candidate?.title || query, candidate?.kind ?? searchKind);
+  }
+
+  if (candidate) {
+    source = wikiFallback?.extract ? 'tmdb+wikipedia-de' : 'tmdb';
+
+    if (candidate.tmdbId && candidate.tmdbId !== record.tmdbId) {
+      next.tmdbId = candidate.tmdbId;
+      fieldsUpdated.push('tmdbId');
+    }
+
+    if (
+      candidate.title &&
+      shouldUpdateTitle &&
+      candidate.title.trim().toLowerCase() !== record.title.trim().toLowerCase()
+    ) {
+      if (!record.originalTitle && !NAS_FILENAME_NOISE_RE.test(record.title)) {
+        next.originalTitle = candidate.originalTitle || record.title;
+      } else if (candidate.originalTitle) {
+        next.originalTitle = candidate.originalTitle;
+      }
+      next.title = candidate.title.trim();
+      fieldsUpdated.push('title');
+    } else if (candidate.originalTitle && !record.originalTitle) {
+      next.originalTitle = candidate.originalTitle;
+      fieldsUpdated.push('originalTitle');
+    }
+
+    const tmdbOverview =
+      candidate.synopsis && !isNasSynopsisIncompleteServer(candidate.synopsis)
+        ? candidate.synopsis.trim()
+        : '';
+    const bestGermanSynopsis =
+      tmdbOverview ||
+      (wikiFallback?.extract && !isLikelyEnglishTextServer(wikiFallback.extract)
+        ? wikiFallback.extract.trim()
+        : '') ||
+      candidate.synopsis?.trim() ||
+      '';
+
+    if (
+      bestGermanSynopsis &&
+      (isNasSynopsisIncompleteServer(record.synopsis) ||
+        (forceGermanRefresh && isLikelyEnglishTextServer(record.synopsis))) &&
+      bestGermanSynopsis !== record.synopsis
+    ) {
+      next.synopsis = bestGermanSynopsis;
+      fieldsUpdated.push('synopsis');
+    }
+
+    if (candidate.genre && (!record.genre || record.genre === 'Filme' || record.genre === 'Serien' || record.genre === 'Videos')) {
+      next.genre = candidate.genre;
+      fieldsUpdated.push('genre');
+    }
+    if (candidate.year && (!record.year || record.year >= new Date().getFullYear())) {
+      next.year = candidate.year;
+      fieldsUpdated.push('year');
+    }
+    if (candidate.releaseDate && !record.releaseDate) {
+      next.releaseDate = candidate.releaseDate;
+      fieldsUpdated.push('releaseDate');
+    }
+    if (candidate.director && !record.director) {
+      next.director = candidate.director;
+      fieldsUpdated.push('director');
+    }
+    if (candidate.studio && !record.studio) {
+      next.studio = candidate.studio;
+      fieldsUpdated.push('studio');
+    }
+    if (candidate.cast && candidate.cast.length > 0 && (!record.cast || record.cast.length === 0)) {
+      next.cast = candidate.cast;
+      fieldsUpdated.push('cast');
+    }
+    if (candidate.fsk !== undefined && (!record.fsk || Number(record.fsk) === 0)) {
+      next.fsk = candidate.fsk;
+      fieldsUpdated.push('fsk');
+    }
+    if (candidate.seriesStatus && candidate.kind === 'series' && !record.seriesStatus) {
+      next.seriesStatus = candidate.seriesStatus;
+      fieldsUpdated.push('seriesStatus');
+    }
+    if (candidate.durationMinutes && (!record.totalDurationMinutes || record.totalDurationMinutes === 102 || record.totalDurationMinutes === 90)) {
+      next.totalDurationMinutes = candidate.durationMinutes;
+      fieldsUpdated.push('totalDurationMinutes');
+    }
+    if (!record.manualKindLock && record.kind === 'video' && candidate.kind === 'series') {
+      next.kind = 'series';
+      fieldsUpdated.push('kind');
+    }
+
+    const safePrimaryCover = sanitizeSafeCoverUrl(candidate.coverUrl);
+    if (!record.customCoverFileName && !record.customCoverUrl && !record.coverUrl && safePrimaryCover) {
+      next.coverUrl = safePrimaryCover;
+      fieldsUpdated.push('coverUrl');
+    }
+    const mergedCoverList = Array.from(
+      new Set(
+        [
+          ...(record.coverCandidates ?? []),
+          ...candidate.coverCandidates.map((u) => sanitizeSafeCoverUrl(u)).filter((u): u is string => Boolean(u)),
+        ].slice(0, 16)
+      )
+    );
+    if (mergedCoverList.length > (record.coverCandidates?.length ?? 0)) {
+      next.coverCandidates = mergedCoverList;
+      fieldsUpdated.push('coverCandidates');
+    }
+  } else if (wikiFallback?.extract) {
+    source = 'wikipedia-de';
+    if (
+      wikiFallback.title &&
+      shouldUpdateTitle &&
+      wikiFallback.title.trim().toLowerCase() !== record.title.trim().toLowerCase()
+    ) {
+      if (!record.originalTitle && !NAS_FILENAME_NOISE_RE.test(record.title)) {
+        next.originalTitle = record.title;
+      }
+      next.title = wikiFallback.title.trim();
+      fieldsUpdated.push('title');
+    }
+    if (isNasSynopsisIncompleteServer(record.synopsis) && wikiFallback.extract.trim() !== record.synopsis) {
+      next.synopsis = wikiFallback.extract.trim();
+      fieldsUpdated.push('synopsis');
+    }
+    const safeWikiCover = sanitizeSafeCoverUrl(wikiFallback.coverUrl);
+    if (!record.customCoverFileName && !record.customCoverUrl && !record.coverUrl && safeWikiCover) {
+      next.coverUrl = safeWikiCover;
+      fieldsUpdated.push('coverUrl');
+    }
+  }
+
+  return {
+    record: next,
+    updated: fieldsUpdated.length > 0,
+    fieldsUpdated,
+    source: fieldsUpdated.length > 0 ? source : 'none',
+  };
+}
+
+let secondaryTmdbBatchRunning = false;
+
+async function runSecondaryTmdbMetadataFetcherOnCatalog(options?: {
+  itemIds?: string[];
+  maxItems?: number;
+  forceGermanRefresh?: boolean;
+  allowWikiFallback?: boolean;
+}): Promise<{
+  tmdbConfigured: boolean;
+  totalChecked: number;
+  enrichedCount: number;
+  remainingCount: number;
+  updatedItems: NasLibraryRecord[];
+}> {
+  if (secondaryTmdbBatchRunning && !options?.itemIds?.length) {
+    return {
+      tmdbConfigured: isTmdbConfigured(),
+      totalChecked: 0,
+      enrichedCount: 0,
+      remainingCount: 0,
+      updatedItems: [],
+    };
+  }
+  const useLock = !options?.itemIds?.length;
+  if (useLock) secondaryTmdbBatchRunning = true;
+
+  try {
+    const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+    const targetIdSet = options?.itemIds?.length ? new Set(options.itemIds) : null;
+    const forceGermanRefresh = Boolean(options?.forceGermanRefresh);
+    const maxItems = Math.max(1, Math.min(60, options?.maxItems ?? 24));
+
+    const candidates = catalog.filter((record) => {
+      if (targetIdSet && !targetIdSet.has(record.id)) return false;
+      return isNasMetadataIncompleteForTmdb(record, forceGermanRefresh);
+    });
+
+    if (candidates.length === 0) {
+      return {
+        tmdbConfigured: isTmdbConfigured(),
+        totalChecked: 0,
+        enrichedCount: 0,
+        remainingCount: 0,
+        updatedItems: [],
+      };
+    }
+
+    const batch = candidates.slice(0, maxItems);
+    const updatedMap = new Map<string, NasLibraryRecord>();
+
+    for (let i = 0; i < batch.length; i += 4) {
+      const chunk = batch.slice(i, i + 4);
+      const results = await Promise.all(
+        chunk.map((item) =>
+          fetchSecondaryTmdbMetadataForRecord(item, {
+            forceGermanRefresh,
+            allowWikiFallback: options?.allowWikiFallback ?? true,
+          }).catch(() => ({ record: item, updated: false, fieldsUpdated: [], source: 'none' as const }))
+        )
+      );
+      for (const res of results) {
+        if (res.updated) {
+          updatedMap.set(res.record.id, res.record);
+        }
+      }
+    }
+
+    if (updatedMap.size > 0) {
+      const latestCatalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+      const nextCatalog = latestCatalog.map((item) => updatedMap.get(item.id) ?? item);
+      writeJsonAtomic('catalog.json', nextCatalog);
+      appendWal('TMDB_SECONDARY_METADATA_ENRICHED', 'system', {
+        enrichedCount: updatedMap.size,
+        tmdbConfigured: isTmdbConfigured(),
+        titles: Array.from(updatedMap.values()).map((r) => r.title).slice(0, 12),
+      });
+      broadcastNasStatus('nas:status');
+    }
+
+    return {
+      tmdbConfigured: isTmdbConfigured(),
+      totalChecked: batch.length,
+      enrichedCount: updatedMap.size,
+      remainingCount: Math.max(0, candidates.length - batch.length),
+      updatedItems: Array.from(updatedMap.values()),
+    };
+  } finally {
+    if (useLock) secondaryTmdbBatchRunning = false;
+  }
+}
+
 app.get('/api/nas/metadata/search', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   const kind = req.query.kind === 'series' ? 'series' : 'movie';
   const yearRaw = Number(req.query.year);
   const yearHint = Number.isFinite(yearRaw) && yearRaw >= 1900 && yearRaw <= 2040 ? yearRaw : undefined;
+  const tmdbIdRaw = Number(req.query.tmdbId);
+  const tmdbIdHint = Number.isFinite(tmdbIdRaw) && tmdbIdRaw > 0 ? Math.round(tmdbIdRaw) : undefined;
 
-  if (q.length < 2) {
+  if (q.length < 2 && !tmdbIdHint) {
     res.status(400).json({ error: 'Bitte mindestens 2 Zeichen als Suchbegriff angeben.' });
     return;
   }
 
-  const [tmdbCandidates, wikiDe] = await Promise.all([
-    searchTmdbMetadata(q, kind, yearHint),
-    fetchWikipediaSummaryDEServer(q, kind),
+  const [directTmdb, tmdbCandidates, wikiDe] = await Promise.all([
+    tmdbIdHint ? fetchTmdbDirectCandidate(tmdbIdHint, kind, q || undefined) : Promise.resolve(null),
+    q.length >= 2 ? searchTmdbMetadata(q, kind, yearHint) : Promise.resolve([]),
+    q.length >= 2 ? fetchWikipediaSummaryDEServer(q, kind) : Promise.resolve(null),
   ]);
 
-  const candidates = [...tmdbCandidates];
+  const candidates: MetadataOnlineCandidateRecord[] = [];
+  const seenTmdbIds = new Set<number>();
+  if (directTmdb) {
+    candidates.push(directTmdb);
+    if (directTmdb.tmdbId) seenTmdbIds.add(directTmdb.tmdbId);
+  }
+  for (const c of tmdbCandidates) {
+    if (c.tmdbId && seenTmdbIds.has(c.tmdbId)) continue;
+    if (c.tmdbId) seenTmdbIds.add(c.tmdbId);
+    candidates.push(c);
+  }
   if (wikiDe?.extract && (candidates.length === 0 || !candidates[0]?.synopsis)) {
     candidates.push({
       id: `wiki-de-${makeFilmSlug(wikiDe.title || q)}`,
@@ -8076,6 +8674,39 @@ app.get('/api/nas/metadata/covers', requireNasAuth, async (req: AuthedRequest, r
   res.json({
     tmdbConfigured: isTmdbConfigured(),
     covers,
+  });
+});
+
+// Secondary TMDB Metadata Fetcher: enriches incomplete NAS catalog items with German titles & synopses
+app.post('/api/nas/metadata/enrich-catalog', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasWriteAccess(req, res);
+  if (!adminUser) return;
+
+  const body = (req.body ?? {}) as {
+    itemIds?: unknown;
+    maxItems?: unknown;
+    forceGermanRefresh?: unknown;
+  };
+  const itemIds = Array.isArray(body.itemIds)
+    ? body.itemIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 60)
+    : undefined;
+  const maxItemsRaw = Number(body.maxItems);
+  const maxItems = Number.isFinite(maxItemsRaw) && maxItemsRaw > 0 ? Math.min(60, Math.round(maxItemsRaw)) : 36;
+  const forceGermanRefresh = Boolean(body.forceGermanRefresh);
+
+  const result = await runSecondaryTmdbMetadataFetcherOnCatalog({
+    itemIds,
+    maxItems,
+    forceGermanRefresh,
+    allowWikiFallback: true,
+  });
+
+  res.json({
+    tmdbConfigured: result.tmdbConfigured,
+    totalChecked: result.totalChecked,
+    enrichedCount: result.enrichedCount,
+    remainingCount: result.remainingCount,
+    updatedItems: result.updatedItems.map((record) => buildLibraryClientPayload(record)),
   });
 });
 
@@ -13533,6 +14164,28 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     writeJsonAtomic('catalog.json', catalog);
   }
 
+  // Sekundärer TMDB-Metadaten-Fetcher: fehlende deutsche Titel, Inhaltsangaben & Cover für neue/unvollständige NAS-Einträge laden
+  let secondaryEnrichedCount = 0;
+  try {
+    const enrichPromise = runSecondaryTmdbMetadataFetcherOnCatalog({
+      maxItems: 12,
+      allowWikiFallback: true,
+    });
+    const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500));
+    const enrichRes = await Promise.race([enrichPromise, timeoutPromise]);
+    if (enrichRes) {
+      secondaryEnrichedCount = enrichRes.enrichedCount;
+      if (enrichRes.remainingCount > 0) {
+        void runSecondaryTmdbMetadataFetcherOnCatalog({
+          maxItems: 36,
+          allowWikiFallback: true,
+        }).catch(() => null);
+      }
+    }
+  } catch {
+    // Hintergrund-Anreicherung bricht den NAS-Scan nicht ab
+  }
+
   const newlyAdded = detectAndNotifyNewCatalogItems();
   const updatedSettings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
@@ -13544,6 +14197,7 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     lastScanTimestamp: updatedSettings.lastScanTimestamp,
     newlyAddedCount: newlyAdded.length,
     discoveredCount,
+    secondaryEnrichedCount,
     scanMode: scanConfig.scanMode,
     scannedFolders: scannedFoldersSummary,
   });
@@ -13561,11 +14215,12 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     scanned: true,
     newlyAddedCount: newlyAdded.length,
     discoveredFilesCount: discoveredCount,
+    secondaryEnrichedCount,
     alerts: userAlerts,
     message:
       newlyAdded.length > 0
-        ? `NAS gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}): ${newlyAdded.length} neue Inhalte erkannt und alle Benutzer benachrichtigt.`
-        : `NAS-Ordner gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}). Keine neuen Inhalte hinzugekommen.`,
+        ? `NAS gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}): ${newlyAdded.length} neue Inhalte erkannt${secondaryEnrichedCount > 0 ? `, ${secondaryEnrichedCount} mit deutschen TMDB-Infos ergänzt` : ''} und alle Benutzer benachrichtigt.`
+        : `NAS-Ordner gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}).${secondaryEnrichedCount > 0 ? ` ${secondaryEnrichedCount} Einträge mit deutschen Metadaten ergänzt.` : ' Keine neuen Inhalte hinzugekommen.'}`,
   });
 });
 

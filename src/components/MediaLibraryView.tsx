@@ -82,6 +82,10 @@ import {
   fetchExtraCoverCandidatesForMedia,
   searchMediaMetadataOnline,
 } from '../lib/internetMediaService';
+import {
+  fetchSecondaryTmdbMetadataForItem,
+  isInternalNasMetadataIncomplete,
+} from '../lib/tmdbSecondaryMetadataFetcher';
 
 interface MediaLibraryViewProps {
   items: NasMediaItem[];
@@ -569,6 +573,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     )}`;
   });
   const [customWatchError, setCustomWatchError] = useState<string | null>(null);
+  const [secondaryEnrichingId, setSecondaryEnrichingId] = useState<string | null>(null);
+  const autoAttemptedSecondaryIdsRef = useRef<Set<string>>(new Set());
   const speechRecRef = React.useRef<{
     stop: () => void;
     abort?: () => void;
@@ -796,6 +802,43 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         ? parseSeriesEpisodeInfo(selectedMedia.title, selectedMedia.nasPath).seriesTitle || selectedMedia.title
         : cleanMediaTitleForLookup(selectedMedia.title).query || selectedMedia.title;
     setManualSearchQuery(defaultQuery);
+
+    if (
+      onUpdateMediaMetadata &&
+      !autoAttemptedSecondaryIdsRef.current.has(selectedMedia.id) &&
+      isInternalNasMetadataIncomplete(selectedMedia)
+    ) {
+      autoAttemptedSecondaryIdsRef.current.add(selectedMedia.id);
+      const targetId = selectedMedia.id;
+      setSecondaryEnrichingId(targetId);
+      void fetchSecondaryTmdbMetadataForItem(selectedMedia)
+        .then(async (res) => {
+          if (!res.updated) return;
+          const next = res.item;
+          await onUpdateMediaMetadata(targetId, {
+            tmdbId: next.tmdbId,
+            title: next.title,
+            originalTitle: next.originalTitle,
+            kind: next.kind,
+            year: next.year,
+            releaseDate: next.releaseDate,
+            genre: next.genre,
+            synopsis: next.synopsis,
+            coverUrl: next.coverUrl,
+            coverCandidates: next.coverCandidates,
+            director: next.director,
+            studio: next.studio,
+            cast: next.cast,
+            seriesStatus: next.seriesStatus,
+            fsk: next.fsk,
+            totalDurationMinutes: next.totalDurationMinutes,
+          });
+        })
+        .catch(() => null)
+        .finally(() => {
+          setSecondaryEnrichingId((cur) => (cur === targetId ? null : cur));
+        });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedMediaId]);
 
@@ -3821,6 +3864,13 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             ))}
                           </div>
                         )}
+                      </div>
+                    )}
+
+                    {secondaryEnrichingId === selectedMedia.id && (
+                      <div className="flex items-center gap-2 text-xs text-amber-300 bg-amber-950/25 border border-amber-500/30 rounded-lg px-3 py-2">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>Ergänze fehlende deutsche Titel &amp; Inhaltsangabe über TMDB…</span>
                       </div>
                     )}
 
