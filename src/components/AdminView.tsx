@@ -109,6 +109,13 @@ import {
   upsertLocalBridgeCatalogItems,
   writeFileToNasBridge,
 } from '../lib/nasClient';
+import {
+  applyBridgeAdminBroadcastsToNotifications,
+  formatBridgeAdminBroadcast,
+  readBridgeAdminBroadcasts,
+  retractBridgeAdminBroadcast,
+  saveBridgeAdminBroadcasts,
+} from '../lib/internetMediaService';
 
 interface AdminProfileEntry {
   id: string;
@@ -1228,6 +1235,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
     if (isLocalFallbackToken(token)) {
       setLoadingBroadcasts(true);
+      const localCached = readBridgeAdminBroadcasts();
+      if (localCached.length > 0) {
+        setBroadcastHistory(localCached);
+      }
       try {
         const target = resolveBridgeTargetForAdmin();
         if (target.host && target.password) {
@@ -1245,12 +1256,15 @@ export const AdminView: React.FC<AdminViewProps> = ({
           if (res?.ok && res.content) {
             const parsed = JSON.parse(res.content) as AdminBroadcastNotificationSummary[];
             if (Array.isArray(parsed)) {
-              setBroadcastHistory(parsed);
+              const saved = saveBridgeAdminBroadcasts(parsed);
+              setBroadcastHistory(saved);
+              applyBridgeAdminBroadcastsToNotifications(saved);
+              onNotificationsBroadcasted?.();
             }
           }
         }
       } catch {
-        setBroadcastHistory([]);
+        setBroadcastHistory(localCached);
       } finally {
         setBroadcastError(null);
         setLoadingBroadcasts(false);
@@ -1273,7 +1287,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     } finally {
       setLoadingBroadcasts(false);
     }
-  }, [resolveBridgeTargetForAdmin, token, user.role]);
+  }, [onNotificationsBroadcasted, resolveBridgeTargetForAdmin, token, user.role]);
 
   useEffect(() => {
     void loadProfiles();
@@ -1316,6 +1330,106 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setSendingBroadcast(true);
     setBroadcastError(null);
     setBroadcastNotice(null);
+    const selectedTypeMeta = ADMIN_NOTIFICATION_TYPE_OPTIONS.find(
+      (opt) => opt.id === broadcastMessageType
+    );
+
+    if (isLocalFallbackToken(token)) {
+      try {
+        const nowIso = new Date().toISOString();
+        const batchId = `admin_msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const actorName = user.displayName || user.username;
+        const { formattedTitle, formattedMessage, senderLabel } = formatBridgeAdminBroadcast(
+          broadcastMessageType,
+          cleanTitle,
+          cleanMessage,
+          actorName
+        );
+        const recipientCount = Math.max(1, profiles.length);
+        const newBroadcast: AdminBroadcastNotificationSummary = {
+          broadcastId: batchId,
+          title: formattedTitle,
+          message: formattedMessage,
+          messageType: broadcastMessageType,
+          createdAt: nowIso,
+          senderLabel,
+          recipientCount,
+          readCount: 0,
+        };
+
+        const target = resolveBridgeTargetForAdmin();
+        let existingList = readBridgeAdminBroadcasts();
+        if (target.host && target.password) {
+          const remoteExisting = await readFileFromNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/admin-broadcasts.json`,
+          }).catch(() => null);
+          if (remoteExisting?.ok && remoteExisting.content) {
+            try {
+              const parsed = JSON.parse(
+                remoteExisting.content
+              ) as AdminBroadcastNotificationSummary[];
+              if (Array.isArray(parsed)) {
+                existingList = parsed;
+              }
+            } catch {
+              // Bestehende lokale Liste behalten
+            }
+          }
+        }
+
+        const nextBroadcasts = saveBridgeAdminBroadcasts([newBroadcast, ...existingList]);
+        applyBridgeAdminBroadcastsToNotifications(nextBroadcasts);
+        setBroadcastHistory(nextBroadcasts);
+
+        let nasSynced = false;
+        let nasSyncWarn: string | null = null;
+        if (target.host && target.password) {
+          const wr = await writeFileToNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/admin-broadcasts.json`,
+            content: JSON.stringify(nextBroadcasts, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch((err) => ({
+            ok: false,
+            error: err instanceof Error ? err.message : 'NAS-Schreibfehler',
+          }));
+          nasSynced = Boolean(wr?.ok);
+          if (!nasSynced) {
+            nasSyncWarn = wr?.error || 'NAS-Datei admin-broadcasts.json konnte nicht beschrieben werden.';
+          }
+        }
+
+        setBroadcastTitle('');
+        setBroadcastMessage('');
+        setBroadcastNotice(
+          nasSynced
+            ? `${selectedTypeMeta?.label ?? 'Allgemein'}-Benachrichtigung „${formattedTitle}“ auf dem NAS gespeichert und an ${recipientCount} Benutzer zugestellt.`
+            : `${selectedTypeMeta?.label ?? 'Allgemein'}-Benachrichtigung „${formattedTitle}“ lokal zugestellt${nasSyncWarn ? ` (Hinweis NAS-Sync: ${nasSyncWarn})` : ''}.`
+        );
+        onNotificationsBroadcasted?.();
+      } catch {
+        setBroadcastError('Benachrichtigung konnte nicht im NAS-Speicher abgelegt werden.');
+      } finally {
+        setSendingBroadcast(false);
+      }
+      return;
+    }
+
     try {
       const res = await fetch('/api/nas/admin/notifications', {
         method: 'POST',
@@ -1344,9 +1458,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
       if (Array.isArray(data.broadcasts)) {
         setBroadcastHistory(data.broadcasts);
       }
-      const selectedTypeMeta = ADMIN_NOTIFICATION_TYPE_OPTIONS.find(
-        (opt) => opt.id === broadcastMessageType
-      );
       setBroadcastTitle('');
       setBroadcastMessage('');
       setBroadcastNotice(
@@ -1364,6 +1475,37 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setDeletingBroadcastId(broadcastId);
     setBroadcastError(null);
     setBroadcastNotice(null);
+
+    if (isLocalFallbackToken(token)) {
+      try {
+        const { broadcasts: nextBroadcasts } = retractBridgeAdminBroadcast(broadcastId);
+        setBroadcastHistory(nextBroadcasts);
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          await writeFileToNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/admin-broadcasts.json`,
+            content: JSON.stringify(nextBroadcasts, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        setBroadcastNotice('Benachrichtigung wurde für alle Benutzer zurückgezogen.');
+        onNotificationsBroadcasted?.();
+      } catch {
+        setBroadcastError('Benachrichtigung konnte nicht aus dem NAS-Speicher entfernt werden.');
+      } finally {
+        setDeletingBroadcastId(null);
+      }
+      return;
+    }
+
     try {
       const res = await fetch(
         `/api/nas/admin/notifications/${encodeURIComponent(broadcastId)}`,

@@ -1,4 +1,6 @@
 import type {
+  AdminBroadcastNotificationSummary,
+  AdminNotificationMessageType,
   CalendarNotificationMode,
   CalendarRelease,
   FilmGroundSource,
@@ -32,6 +34,8 @@ const BRIDGE_SERIES_CACHE_KEY = 'entencenter_bridge_series_calendar_v1';
 const BRIDGE_SERIES_MANUAL_KEY = 'entencenter_bridge_manual_series_v1';
 const BRIDGE_SERIES_PREFS_KEY = 'entencenter_bridge_series_prefs_v1';
 const BRIDGE_NOTIFICATIONS_KEY = 'entencenter_bridge_notifications_v1';
+const BRIDGE_ADMIN_BROADCASTS_KEY = 'entencenter_bridge_admin_broadcasts_v1';
+const BRIDGE_DISMISSED_BROADCASTS_KEY = 'entencenter_bridge_dismissed_broadcasts_v1';
 
 interface FavoritePrefsStore {
   pinned: string[];
@@ -293,19 +297,53 @@ export function markBridgeNotificationsRead(notificationId?: string): NasNotific
   return saveBridgeNotifications(next);
 }
 
+function readDismissedBridgeBroadcastIds(): Set<string> {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = window.localStorage.getItem(BRIDGE_DISMISSED_BROADCASTS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return new Set(Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function recordDismissedBridgeBroadcastIds(ids: string[]): void {
+  if (typeof window === 'undefined' || ids.length === 0) return;
+  try {
+    const merged = Array.from(new Set([...readDismissedBridgeBroadcastIds(), ...ids])).slice(-200);
+    window.localStorage.setItem(BRIDGE_DISMISSED_BROADCASTS_KEY, JSON.stringify(merged));
+  } catch {
+    // ignore storage limits
+  }
+}
+
 export function deleteBridgeNotification(notificationId: string): NasNotification[] {
-  return saveBridgeNotifications(
-    readBridgeNotifications().filter((n) => n.id !== notificationId)
-  );
+  const current = readBridgeNotifications();
+  const target = current.find((n) => n.id === notificationId);
+  if (target?.triggerType === 'admin_broadcast' && target.releaseId) {
+    recordDismissedBridgeBroadcastIds([target.releaseId]);
+  }
+  return saveBridgeNotifications(current.filter((n) => n.id !== notificationId));
 }
 
 export function deleteAllBridgeNotifications(): NasNotification[] {
+  const dismissedBroadcastIds = readBridgeNotifications()
+    .filter((n) => n.triggerType === 'admin_broadcast' && n.releaseId)
+    .map((n) => n.releaseId as string);
+  recordDismissedBridgeBroadcastIds(dismissedBroadcastIds);
   return saveBridgeNotifications([]);
 }
 
 export function deleteBridgeNotificationsBatch(notificationIds: string[]): NasNotification[] {
   const del = new Set(notificationIds);
-  return saveBridgeNotifications(readBridgeNotifications().filter((n) => !del.has(n.id)));
+  const current = readBridgeNotifications();
+  const dismissedBroadcastIds = current
+    .filter((n) => del.has(n.id) && n.triggerType === 'admin_broadcast' && n.releaseId)
+    .map((n) => n.releaseId as string);
+  recordDismissedBridgeBroadcastIds(dismissedBroadcastIds);
+  return saveBridgeNotifications(current.filter((n) => !del.has(n.id)));
 }
 
 function appendUniqueNotifications(incoming: NasNotification[]): NasNotification[] {
@@ -313,6 +351,145 @@ function appendUniqueNotifications(incoming: NasNotification[]): NasNotification
   const existingIds = new Set(existing.map((e) => e.id));
   const fresh = incoming.filter((a) => !existingIds.has(a.id));
   return saveBridgeNotifications([...fresh, ...existing]);
+}
+
+export function formatBridgeAdminBroadcast(
+  messageType: AdminNotificationMessageType,
+  rawTitle: string,
+  rawMessage: string,
+  actorName: string
+): {
+  formattedTitle: string;
+  formattedMessage: string;
+  provider: string;
+  senderLabel: string;
+} {
+  if (messageType === 'maintenance') {
+    const hasPrefix = /^(\[?wartung\]?:?\s*)/i.test(rawTitle);
+    const formattedTitle = hasPrefix ? rawTitle : `[Wartung] ${rawTitle}`;
+    const formattedMessage = `Wartungshinweis · System & NAS\n${rawMessage}`;
+    return {
+      formattedTitle,
+      formattedMessage,
+      provider: 'EntenCenter Wartung',
+      senderLabel: `Wartung · Admin (${actorName})`,
+    };
+  }
+
+  if (messageType === 'new_content') {
+    const hasPrefix = /^(\[?neue\s+inhalte\]?:?\s*)/i.test(rawTitle);
+    const formattedTitle = hasPrefix ? rawTitle : `[Neue Inhalte] ${rawTitle}`;
+    const formattedMessage = `Neu in der Mediathek verfügbar\n${rawMessage}`;
+    return {
+      formattedTitle,
+      formattedMessage,
+      provider: 'EntenCenter Mediathek',
+      senderLabel: `Neue Inhalte · Admin (${actorName})`,
+    };
+  }
+
+  return {
+    formattedTitle: rawTitle,
+    formattedMessage: rawMessage,
+    provider: 'EntenCenter Admin',
+    senderLabel: `Allgemein · Admin (${actorName})`,
+  };
+}
+
+export function readBridgeAdminBroadcasts(): AdminBroadcastNotificationSummary[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(BRIDGE_ADMIN_BROADCASTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? (parsed as AdminBroadcastNotificationSummary[]).sort((a, b) =>
+          (b.createdAt || '').localeCompare(a.createdAt || '')
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveBridgeAdminBroadcasts(
+  broadcasts: AdminBroadcastNotificationSummary[]
+): AdminBroadcastNotificationSummary[] {
+  const deduped: AdminBroadcastNotificationSummary[] = [];
+  const seen = new Set<string>();
+  for (const b of broadcasts) {
+    if (!b?.broadcastId || seen.has(b.broadcastId)) continue;
+    seen.add(b.broadcastId);
+    deduped.push(b);
+  }
+  const sorted = deduped
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+    .slice(0, 80);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(BRIDGE_ADMIN_BROADCASTS_KEY, JSON.stringify(sorted));
+    } catch {
+      // ignore storage limits
+    }
+  }
+  return sorted;
+}
+
+export function applyBridgeAdminBroadcastsToNotifications(
+  broadcasts: AdminBroadcastNotificationSummary[]
+): NasNotification[] {
+  const activeIds = new Set(broadcasts.map((b) => b.broadcastId));
+  const dismissedIds = readDismissedBridgeBroadcastIds();
+  const existing = readBridgeNotifications().filter(
+    (n) => n.triggerType !== 'admin_broadcast' || (n.releaseId && activeIds.has(n.releaseId))
+  );
+  const existingBroadcastIds = new Set(
+    existing
+      .filter((n) => n.triggerType === 'admin_broadcast' && n.releaseId)
+      .map((n) => n.releaseId as string)
+  );
+
+  const fresh: NasNotification[] = [];
+  for (const b of broadcasts) {
+    if (!b?.broadcastId) continue;
+    if (existingBroadcastIds.has(b.broadcastId) || dismissedIds.has(b.broadcastId)) continue;
+    const provider =
+      b.messageType === 'maintenance'
+        ? 'EntenCenter Wartung'
+        : b.messageType === 'new_content'
+          ? 'EntenCenter Mediathek'
+          : 'EntenCenter Admin';
+    fresh.push({
+      id: `admin_broadcast_${b.broadcastId}`,
+      seriesTitle: b.title,
+      info: b.message,
+      provider,
+      releaseDate: (b.createdAt || new Date().toISOString()).slice(0, 10),
+      releaseId: b.broadcastId,
+      createdAt: b.createdAt || new Date().toISOString(),
+      read: false,
+      triggerType: 'admin_broadcast',
+      messageType: b.messageType,
+      senderLabel: b.senderLabel,
+    });
+  }
+
+  return saveBridgeNotifications([...fresh, ...existing]);
+}
+
+export function retractBridgeAdminBroadcast(broadcastId: string): {
+  broadcasts: AdminBroadcastNotificationSummary[];
+  alerts: NasNotification[];
+} {
+  const nextBroadcasts = saveBridgeAdminBroadcasts(
+    readBridgeAdminBroadcasts().filter((b) => b.broadcastId !== broadcastId)
+  );
+  const nextAlerts = saveBridgeNotifications(
+    readBridgeNotifications().filter(
+      (n) => !(n.triggerType === 'admin_broadcast' && n.releaseId === broadcastId)
+    )
+  );
+  return { broadcasts: nextBroadcasts, alerts: nextAlerts };
 }
 
 // ============================================================================

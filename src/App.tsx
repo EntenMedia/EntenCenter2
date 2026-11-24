@@ -57,6 +57,7 @@ import {
   resolveAssistantAvatarSrc,
 } from './data/coverAssets';
 import {
+  AdminBroadcastNotificationSummary,
   AlternativePortScanResult,
   AskDuckCollectionType,
   AskDuckMode,
@@ -118,6 +119,7 @@ import {
   openNativeExternalPlayer,
   probeBridgeNasHealth,
   readAllLocalProvisionedBackends,
+  readFileFromNasBridge,
   readLocalBridgeCatalog,
   readLocalBridgeScanSettings,
   readLocalBridgeVolumeStats,
@@ -151,6 +153,7 @@ import {
 } from './lib/mediaGrouping';
 import {
   addManualSeriesBridge,
+  applyBridgeAdminBroadcastsToNotifications,
   deleteAllBridgeNotifications,
   deleteBridgeNotification,
   deleteBridgeNotificationsBatch,
@@ -160,9 +163,11 @@ import {
   fetchLiveSeriesCalendarBridge,
   isPlaceholderCoverUrl,
   markBridgeNotificationsRead,
+  readBridgeAdminBroadcasts,
   readBridgeNotifications,
   readCachedFilmstartsBridge,
   readCachedSeriesCalendarBridge,
+  saveBridgeAdminBroadcasts,
   searchSeriesOnlineBridge,
   setMetadataSearchAuthToken,
   simulateFilmReleaseBridge,
@@ -1698,7 +1703,12 @@ export default function App() {
         setStatistics(buildBridgeStatistics(initialBridgeItems));
         setRecommendations(buildBridgeRecommendations(initialBridgeItems));
         setSyncMode(readStoredBridgeSyncMode());
-        setNotifications(readBridgeNotifications());
+        const cachedAdminBroadcasts = readBridgeAdminBroadcasts();
+        if (cachedAdminBroadcasts.length > 0) {
+          setNotifications(applyBridgeAdminBroadcastsToNotifications(cachedAdminBroadcasts));
+        } else {
+          setNotifications(readBridgeNotifications());
+        }
 
         const prefsNow = readStoredPreferences();
         const calMode = prefsNow.calendarNotificationMode ?? 'favorites_all';
@@ -1848,6 +1858,21 @@ export default function App() {
               setStatistics(buildBridgeStatistics(latestItems));
               setRecommendations(buildBridgeRecommendations(latestItems));
               triggerBridgeCatalogEnrichment(latestItems, discovered.backendPath);
+              void readFileFromNasBridge({
+                ...bridgeTargetForLoad,
+                targetPath: `${discovered.backendPath}/config/admin-broadcasts.json`,
+              })
+                .then((res) => {
+                  if (!res?.ok || !res.content) return;
+                  const parsed = JSON.parse(
+                    res.content
+                  ) as AdminBroadcastNotificationSummary[];
+                  if (Array.isArray(parsed)) {
+                    const saved = saveBridgeAdminBroadcasts(parsed);
+                    setNotifications(applyBridgeAdminBroadcastsToNotifications(saved));
+                  }
+                })
+                .catch(() => null);
 
               const latestBuf = readLocalOnboardingBuffer();
               if (
@@ -6769,7 +6794,11 @@ export default function App() {
                   setAssistantAvatarUrl(nextAvatarUrl);
                 }}
                 onNotificationsBroadcasted={() => {
-                  if (!token || isLocalFallbackToken(token)) return;
+                  if (!token) return;
+                  if (isLocalFallbackToken(token)) {
+                    setNotifications(readBridgeNotifications());
+                    return;
+                  }
                   void fetch('/api/nas/notifications', {
                     headers: { Authorization: `Bearer ${token}` },
                   })
