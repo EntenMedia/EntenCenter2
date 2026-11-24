@@ -21,12 +21,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 object NasProtocolProbeHelper {
+    private val cachedWorkingSmbUser = ConcurrentHashMap<String, String>()
 
     fun cleanHost(raw: String): String {
         val trimmed = raw.trim()
@@ -1304,10 +1306,28 @@ object NasProtocolProbeHelper {
         allowLocalSelfSignedTls: Boolean,
         configureTrust: ((HttpURLConnection) -> Unit)?
     ): Triple<SmbSessionConn?, Long, String?> {
+        val cacheKey = "$resolvedIp:${sanitizeSmbPort(port)}"
+        val trimmedExplicit = explicitUsername.trim()
+        val cachedUser = cachedWorkingSmbUser[cacheKey]
+        if (!cachedUser.isNullOrBlank() && password.isNotEmpty() &&
+            (trimmedExplicit.isEmpty() || cachedUser.equals(trimmedExplicit, ignoreCase = true))
+        ) {
+            val (fastSess, fastSt, _) = openAuthenticatedSmb2Session(
+                resolvedIp, port, cachedUser, password, domain, timeoutMs, forceEmptyDomain = false
+            )
+            if (fastSess != null) return Triple(fastSess, 0L, null)
+            if (fastSt == 0xC000006DL || fastSt == 0xC000006AL) {
+                val (fastSess2, _, _) = openAuthenticatedSmb2Session(
+                    resolvedIp, port, cachedUser, password, "", timeoutMs, forceEmptyDomain = true
+                )
+                if (fastSess2 != null) return Triple(fastSess2, 0L, null)
+            }
+        }
+
         val (userCandidates, isFritz) = resolveEffectiveSmbUserCandidates(
             explicitUsername, password, resolvedIp, allowLocalSelfSignedTls, configureTrust
         )
-        val usersToTry = if (userCandidates.isNotEmpty()) userCandidates else listOf(explicitUsername.trim())
+        val usersToTry = if (userCandidates.isNotEmpty()) userCandidates else listOf(trimmedExplicit)
         var lastStatus = 0xC000006DL
         var lastErr: String? = "SMB-Anmeldung erforderlich."
 
@@ -1316,7 +1336,10 @@ object NasProtocolProbeHelper {
             val (sess1, st1, err1) = openAuthenticatedSmb2Session(
                 resolvedIp, port, u, password, domain, timeoutMs, forceEmptyDomain = false
             )
-            if (sess1 != null) return Triple(sess1, 0L, null)
+            if (sess1 != null) {
+                cachedWorkingSmbUser[cacheKey] = u
+                return Triple(sess1, 0L, null)
+            }
             lastStatus = st1
             lastErr = err1
             // Bei 0xC000006D einmal mit leerer Domäne testen (AVM FRITZ!OS / Samba NTLMv2 Eigenheit)
@@ -1324,7 +1347,10 @@ object NasProtocolProbeHelper {
                 val (sess2, st2, err2) = openAuthenticatedSmb2Session(
                     resolvedIp, port, u, password, "", timeoutMs, forceEmptyDomain = true
                 )
-                if (sess2 != null) return Triple(sess2, 0L, null)
+                if (sess2 != null) {
+                    cachedWorkingSmbUser[cacheKey] = u
+                    return Triple(sess2, 0L, null)
+                }
                 lastStatus = st2
                 lastErr = err2
             }

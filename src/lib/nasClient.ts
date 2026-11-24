@@ -242,6 +242,12 @@ interface AndroidBridgeWindow extends Window {
     pickDeviceDownloadFolder?: () => boolean;
     verifyDeviceStorageLocation?: () => string;
     revokeDeviceStorageAccess?: () => boolean;
+    hasNativeInAppPlayer?: () => boolean;
+    getLocalMediaProxyBaseUrl?: () => string;
+    startNativeVideoPlayback?: (requestJson: string) => boolean;
+    controlNativeVideoPlayback?: (requestJson: string) => boolean;
+    getNativeVideoPlaybackState?: () => string;
+    captureNativeVideoFrame?: () => string;
   };
 }
 
@@ -4106,6 +4112,113 @@ export function openNativeExternalPlayer(
   return false;
 }
 
+export interface NativePlayerTrackOption {
+  groupIndex: number;
+  trackIndex: number;
+  label: string;
+  selected: boolean;
+}
+
+export interface NativeInAppPlayerState {
+  active: boolean;
+  url: string;
+  isPlaying: boolean;
+  buffering: boolean;
+  currentSec: number;
+  durationSec: number;
+  videoWidth: number;
+  videoHeight: number;
+  ended: boolean;
+  error?: string;
+  audioTracks: NativePlayerTrackOption[];
+  subtitleTracks: NativePlayerTrackOption[];
+}
+
+export function hasNativeInAppVideoPlayer(): boolean {
+  if (!isNativeAndroidShell()) return false;
+  try {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    return Boolean(bridge?.hasNativeInAppPlayer?.() && bridge?.startNativeVideoPlayback);
+  } catch {
+    return false;
+  }
+}
+
+export function getNativeMediaProxyBaseUrl(): string {
+  if (!isNativeAndroidShell()) return '';
+  try {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    return (bridge?.getLocalMediaProxyBaseUrl?.() || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function startNativeInAppVideoPlayback(options: {
+  url: string;
+  startSec?: number;
+  playbackRate?: number;
+  muted?: boolean;
+  volume?: number;
+  mimeType?: string;
+}): boolean {
+  if (!hasNativeInAppVideoPlayer()) return false;
+  try {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    return Boolean(bridge?.startNativeVideoPlayback?.(JSON.stringify(options)));
+  } catch {
+    return false;
+  }
+}
+
+export function controlNativeInAppVideoPlayback(request: {
+  action:
+    | 'play'
+    | 'pause'
+    | 'seek'
+    | 'rate'
+    | 'volume'
+    | 'selectaudiotrack'
+    | 'selectsubtitletrack'
+    | 'stop';
+  positionSec?: number;
+  playbackRate?: number;
+  muted?: boolean;
+  volume?: number;
+  groupIndex?: number;
+  trackIndex?: number;
+}): boolean {
+  if (!hasNativeInAppVideoPlayer()) return false;
+  try {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    return Boolean(bridge?.controlNativeVideoPlayback?.(JSON.stringify(request)));
+  } catch {
+    return false;
+  }
+}
+
+export function getNativeInAppVideoPlaybackState(): NativeInAppPlayerState | null {
+  if (!hasNativeInAppVideoPlayer()) return null;
+  try {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    const raw = bridge?.getNativeVideoPlaybackState?.();
+    if (!raw) return null;
+    return JSON.parse(raw) as NativeInAppPlayerState;
+  } catch {
+    return null;
+  }
+}
+
+export function captureNativeInAppVideoFrame(): string {
+  if (!hasNativeInAppVideoPlayer()) return '';
+  try {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    return bridge?.captureNativeVideoFrame?.() || '';
+  } catch {
+    return '';
+  }
+}
+
 const CATALOG_IDB_NAME = 'entencenter_catalog_db';
 const CATALOG_IDB_STORE = 'catalog';
 const CATALOG_IDB_KEY = 'bridge_items_v1';
@@ -4589,7 +4702,8 @@ export function stripEphemeralMediaUrlForCatalog(items: NasMediaItem[]): NasMedi
 export function resolvePlayableNasMediaUrl(
   item: NasMediaItem,
   target?: NasFileBridgeTarget | null,
-  authToken?: string | null
+  authToken?: string | null,
+  options?: { preferLanHost?: boolean }
 ): string | undefined {
   const existingUrl = (item.mediaUrl || '').trim();
   const isExternalOrBlobUrl =
@@ -4638,9 +4752,14 @@ export function resolvePlayableNasMediaUrl(
           })
         );
         if (raw) {
-          const parsed = JSON.parse(raw) as { ok?: boolean; url?: string };
-          if (parsed?.ok && parsed.url) {
-            return parsed.url;
+          const parsed = JSON.parse(raw) as { ok?: boolean; url?: string; lanUrl?: string };
+          if (parsed?.ok) {
+            if (options?.preferLanHost && parsed.lanUrl) {
+              return parsed.lanUrl;
+            }
+            if (parsed.url) {
+              return parsed.url;
+            }
           }
         }
       }

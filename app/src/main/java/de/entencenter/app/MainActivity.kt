@@ -6,12 +6,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
+import android.util.Base64
+import android.view.Gravity
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -35,9 +41,21 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.webkit.WebViewAssetLoader
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.security.KeyStore
 import java.security.SecureRandom
@@ -47,7 +65,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
@@ -55,6 +75,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
+@OptIn(androidx.media3.common.util.UnstableApi::class)
 class MainActivity : ComponentActivity() {
 
     companion object {
@@ -73,11 +94,28 @@ class MainActivity : ComponentActivity() {
     }
 
     private lateinit var rootContainer: FrameLayout
+    private lateinit var nativeVideoContainer: FrameLayout
+    private lateinit var nativeAspectFrame: AspectRatioFrameLayout
+    private lateinit var nativeTextureView: TextureView
     private lateinit var webView: WebView
     private lateinit var assetLoader: WebViewAssetLoader
     private lateinit var localProxyServer: LocalMediaProxyServer
     private lateinit var chromecastHelper: ChromecastBridgeHelper
     private lateinit var networkToolsHelper: NetworkToolsHelper
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var exoPlayer: ExoPlayer? = null
+    @Volatile
+    private var nativeVideoActive: Boolean = false
+    @Volatile
+    private var nativeVideoUrl: String = ""
+    @Volatile
+    private var nativeVideoLastError: String? = null
+    @Volatile
+    private var nativeVideoEndedDispatched: Boolean = false
+    @Volatile
+    private var lastNativePlayerStateJson: String = "{}"
+    private var nativeProgressRunnable: Runnable? = null
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -203,7 +241,7 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightNavigationBars = false
         }
 
-        localProxyServer = LocalMediaProxyServer().apply { ensureStarted() }
+        localProxyServer = LocalMediaProxyServer(cacheDir).apply { ensureStarted() }
         chromecastHelper = ChromecastBridgeHelper(applicationContext)
         networkToolsHelper = NetworkToolsHelper(applicationContext)
 
@@ -214,6 +252,32 @@ class MainActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
+
+        nativeVideoContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        nativeAspectFrame = AspectRatioFrameLayout(this).apply {
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+        }
+        nativeTextureView = TextureView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        nativeAspectFrame.addView(nativeTextureView)
+        nativeVideoContainer.addView(nativeAspectFrame)
+        rootContainer.addView(nativeVideoContainer)
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#030818"))
@@ -398,12 +462,204 @@ class MainActivity : ComponentActivity() {
         webView.loadUrl("https://$APP_HOST/index.html")
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && nativeVideoActive) {
+            runCatching {
+                exoPlayer?.pause()
+                dispatchNativePlayerState()
+            }
+        }
+    }
+
     override fun onDestroy() {
+        runCatching { releaseNativeExoPlayer() }
         runCatching { localProxyServer.stop() }
         runCatching { chromecastHelper.destroy() }
         runCatching { networkToolsHelper.destroy() }
         runCatching { webView.destroy() }
         super.onDestroy()
+    }
+
+    private fun ensureExoPlayerOnMain(): ExoPlayer {
+        exoPlayer?.let { return it }
+        val created = ExoPlayer.Builder(this).build().apply {
+            setVideoTextureView(nativeTextureView)
+            addListener(object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) {
+                        val ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                        if (ratio > 0f && ratio.isFinite()) {
+                            nativeAspectFrame.setAspectRatio(ratio)
+                        }
+                    }
+                    dispatchNativePlayerState()
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    dispatchNativePlayerState()
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED && nativeVideoActive) {
+                        if (!nativeVideoEndedDispatched) {
+                            nativeVideoEndedDispatched = true
+                            dispatchNativePlayerState(ended = true)
+                        }
+                    } else {
+                        dispatchNativePlayerState()
+                    }
+                }
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    dispatchNativePlayerState()
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    nativeVideoLastError = error.localizedMessage
+                        ?.takeIf { it.isNotBlank() }
+                        ?: error.errorCodeName
+                    dispatchNativePlayerState(errorMessage = nativeVideoLastError)
+                }
+            })
+        }
+        exoPlayer = created
+        return created
+    }
+
+    private fun startNativeProgressLoop() {
+        stopNativeProgressLoop()
+        val task = object : Runnable {
+            override fun run() {
+                if (!nativeVideoActive || isDestroyed || isFinishing) return
+                dispatchNativePlayerState()
+                mainHandler.postDelayed(this, 450L)
+            }
+        }
+        nativeProgressRunnable = task
+        mainHandler.postDelayed(task, 450L)
+    }
+
+    private fun stopNativeProgressLoop() {
+        nativeProgressRunnable?.let { mainHandler.removeCallbacks(it) }
+        nativeProgressRunnable = null
+    }
+
+    private fun buildNativePlayerStateJsonObj(
+        ended: Boolean = false,
+        errorMessage: String? = nativeVideoLastError
+    ): JSONObject {
+        val player = exoPlayer
+        val durationMs = player?.duration ?: C.TIME_UNSET
+        val durationSec = if (durationMs != C.TIME_UNSET && durationMs > 0L) durationMs / 1000.0 else 0.0
+        val currentSec = if (player != null) maxOf(0L, player.currentPosition) / 1000.0 else 0.0
+        val state = player?.playbackState ?: Player.STATE_IDLE
+        val buffering = nativeVideoActive && (state == Player.STATE_BUFFERING || state == Player.STATE_IDLE) && errorMessage == null
+
+        val audioTracksJson = JSONArray()
+        val subtitleTracksJson = JSONArray()
+        player?.currentTracks?.groups?.forEachIndexed { groupIdx, group ->
+            when (group.type) {
+                C.TRACK_TYPE_AUDIO -> {
+                    for (trackIdx in 0 until group.length) {
+                        val fmt = group.getTrackFormat(trackIdx)
+                        val langName = fmt.language?.takeIf { it.isNotBlank() }?.let {
+                            runCatching { Locale(it).displayLanguage }.getOrDefault(it)
+                        }
+                        val label = fmt.label?.takeIf { it.isNotBlank() }
+                            ?: langName
+                            ?: "Tonspur ${audioTracksJson.length() + 1}"
+                        audioTracksJson.put(
+                            JSONObject()
+                                .put("groupIndex", groupIdx)
+                                .put("trackIndex", trackIdx)
+                                .put("label", label)
+                                .put("selected", group.isTrackSelected(trackIdx))
+                        )
+                    }
+                }
+                C.TRACK_TYPE_TEXT -> {
+                    for (trackIdx in 0 until group.length) {
+                        val fmt = group.getTrackFormat(trackIdx)
+                        val langName = fmt.language?.takeIf { it.isNotBlank() }?.let {
+                            runCatching { Locale(it).displayLanguage }.getOrDefault(it)
+                        }
+                        val label = fmt.label?.takeIf { it.isNotBlank() }
+                            ?: langName
+                            ?: "Untertitel ${subtitleTracksJson.length() + 1}"
+                        subtitleTracksJson.put(
+                            JSONObject()
+                                .put("groupIndex", groupIdx)
+                                .put("trackIndex", trackIdx)
+                                .put("label", label)
+                                .put("selected", group.isTrackSelected(trackIdx))
+                        )
+                    }
+                }
+            }
+        }
+
+        val obj = JSONObject()
+            .put("active", nativeVideoActive)
+            .put("url", nativeVideoUrl)
+            .put("isPlaying", player?.isPlaying == true)
+            .put("buffering", buffering)
+            .put("currentSec", currentSec)
+            .put("durationSec", durationSec)
+            .put("videoWidth", player?.videoSize?.width ?: 0)
+            .put("videoHeight", player?.videoSize?.height ?: 0)
+            .put("ended", ended)
+            .put("audioTracks", audioTracksJson)
+            .put("subtitleTracks", subtitleTracksJson)
+        if (!errorMessage.isNullOrBlank()) {
+            obj.put("error", errorMessage)
+        }
+        return obj
+    }
+
+    private fun dispatchNativePlayerState(
+        ended: Boolean = false,
+        errorMessage: String? = nativeVideoLastError
+    ) {
+        val payload = buildNativePlayerStateJsonObj(ended = ended, errorMessage = errorMessage).toString()
+        lastNativePlayerStateJson = payload
+        if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+            webView.post {
+                if (!isDestroyed && !isFinishing) {
+                    val js = "window.__entencenterNativePlayerState=$payload;window.dispatchEvent(new CustomEvent('entencenter-native-player-state',{detail:$payload}));"
+                    webView.evaluateJavascript(js, null)
+                }
+            }
+        }
+    }
+
+    private fun stopNativeVideoPlaybackInternal() {
+        nativeVideoActive = false
+        nativeVideoUrl = ""
+        nativeVideoLastError = null
+        nativeVideoEndedDispatched = false
+        stopNativeProgressLoop()
+        exoPlayer?.let { p ->
+            p.stop()
+            p.clearMediaItems()
+        }
+        if (::nativeVideoContainer.isInitialized) {
+            nativeVideoContainer.visibility = View.GONE
+        }
+        if (::webView.isInitialized) {
+            webView.setBackgroundColor(Color.parseColor("#030818"))
+        }
+        if (::rootContainer.isInitialized) {
+            rootContainer.setBackgroundColor(Color.parseColor("#030818"))
+        }
+        dispatchNativePlayerState()
+    }
+
+    private fun releaseNativeExoPlayer() {
+        stopNativeProgressLoop()
+        nativeVideoActive = false
+        exoPlayer?.release()
+        exoPlayer = null
     }
 
     private fun openBundledWebAsset(relativePath: String): WebResourceResponse? {
@@ -1273,6 +1529,169 @@ class MainActivity : ComponentActivity() {
                 cancelled = false
             )
             return true
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun hasNativeInAppPlayer(): Boolean = true
+
+        @Keep
+        @JavascriptInterface
+        fun getLocalMediaProxyBaseUrl(): String = localProxyServer.getLocalProxyBaseUrl()
+
+        @Keep
+        @JavascriptInterface
+        fun startNativeVideoPlayback(requestJson: String?): Boolean {
+            val req = try { JSONObject(requestJson ?: "{}") } catch (_: Exception) { JSONObject() }
+            val url = req.optString("url", "").trim()
+            if (url.isEmpty()) return false
+            val startSec = req.optDouble("startSec", 0.0).coerceAtLeast(0.0)
+            val playbackRate = req.optDouble("playbackRate", 1.0).toFloat().coerceIn(0.5f, 2.0f)
+            val muted = req.optBoolean("muted", false)
+            val volume = req.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
+
+            mainHandler.post {
+                if (isDestroyed || isFinishing) return@post
+                val player = ensureExoPlayerOnMain()
+                nativeVideoActive = true
+                nativeVideoUrl = url
+                nativeVideoLastError = null
+                nativeVideoEndedDispatched = false
+
+                nativeVideoContainer.visibility = View.VISIBLE
+                rootContainer.setBackgroundColor(Color.BLACK)
+                webView.setBackgroundColor(Color.TRANSPARENT)
+
+                val mediaItem = MediaItem.Builder().setUri(url).build()
+                player.setMediaItem(mediaItem)
+                player.playbackParameters = PlaybackParameters(playbackRate)
+                player.volume = if (muted) 0f else volume
+                player.prepare()
+                if (startSec > 0.5) {
+                    player.seekTo((startSec * 1000.0).toLong())
+                }
+                player.playWhenReady = true
+                startNativeProgressLoop()
+                dispatchNativePlayerState()
+            }
+            return true
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun controlNativeVideoPlayback(requestJson: String?): Boolean {
+            val req = try { JSONObject(requestJson ?: "{}") } catch (_: Exception) { JSONObject() }
+            val action = req.optString("action", "").trim().lowercase(Locale.US)
+            if (action.isEmpty()) return false
+
+            mainHandler.post {
+                if (isDestroyed || isFinishing) return@post
+                when (action) {
+                    "stop" -> stopNativeVideoPlaybackInternal()
+                    "play" -> {
+                        exoPlayer?.playWhenReady = true
+                        exoPlayer?.play()
+                        dispatchNativePlayerState()
+                    }
+                    "pause" -> {
+                        exoPlayer?.pause()
+                        dispatchNativePlayerState()
+                    }
+                    "seek" -> {
+                        val posSec = req.optDouble("positionSec", 0.0).coerceAtLeast(0.0)
+                        exoPlayer?.seekTo((posSec * 1000.0).toLong())
+                        dispatchNativePlayerState()
+                    }
+                    "rate" -> {
+                        val rate = req.optDouble("playbackRate", 1.0).toFloat().coerceIn(0.5f, 2.0f)
+                        exoPlayer?.playbackParameters = PlaybackParameters(rate)
+                    }
+                    "volume" -> {
+                        val muted = req.optBoolean("muted", false)
+                        val vol = req.optDouble("volume", 1.0).toFloat().coerceIn(0f, 1f)
+                        exoPlayer?.volume = if (muted) 0f else vol
+                    }
+                    "selectaudiotrack" -> {
+                        val groupIdx = req.optInt("groupIndex", -1)
+                        val trackIdx = req.optInt("trackIndex", -1)
+                        val p = exoPlayer ?: return@post
+                        val groups = p.currentTracks.groups
+                        if (groupIdx in 0 until groups.size) {
+                            val grp = groups[groupIdx]
+                            p.trackSelectionParameters = p.trackSelectionParameters
+                                .buildUpon()
+                                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                                .setOverrideForType(TrackSelectionOverride(grp.mediaTrackGroup, listOf(trackIdx.coerceAtLeast(0))))
+                                .build()
+                            dispatchNativePlayerState()
+                        }
+                    }
+                    "selectsubtitletrack" -> {
+                        val groupIdx = req.optInt("groupIndex", -1)
+                        val trackIdx = req.optInt("trackIndex", -1)
+                        val p = exoPlayer ?: return@post
+                        if (groupIdx < 0) {
+                            p.trackSelectionParameters = p.trackSelectionParameters
+                                .buildUpon()
+                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                .build()
+                            dispatchNativePlayerState()
+                        } else {
+                            val groups = p.currentTracks.groups
+                            if (groupIdx in 0 until groups.size) {
+                                val grp = groups[groupIdx]
+                                p.trackSelectionParameters = p.trackSelectionParameters
+                                    .buildUpon()
+                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                    .setOverrideForType(TrackSelectionOverride(grp.mediaTrackGroup, listOf(trackIdx.coerceAtLeast(0))))
+                                    .build()
+                                dispatchNativePlayerState()
+                            }
+                        }
+                    }
+                }
+            }
+            return true
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun getNativeVideoPlaybackState(): String = lastNativePlayerStateJson
+
+        @Keep
+        @JavascriptInterface
+        fun captureNativeVideoFrame(): String {
+            if (!nativeVideoActive || !::nativeTextureView.isInitialized) return ""
+            var bitmap: Bitmap? = null
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                bitmap = runCatching { nativeTextureView.bitmap }.getOrNull()
+                latch.countDown()
+            }
+            runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
+            val captured = bitmap ?: return ""
+            return try {
+                val maxW = 1920
+                val maxH = 1080
+                val scaled = if (captured.width > maxW || captured.height > maxH) {
+                    val scale = minOf(maxW.toFloat() / captured.width, maxH.toFloat() / captured.height)
+                    Bitmap.createScaledBitmap(
+                        captured,
+                        maxOf(1, (captured.width * scale).toInt()),
+                        maxOf(1, (captured.height * scale).toInt()),
+                        true
+                    )
+                } else {
+                    captured
+                }
+                val baos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                if (scaled !== captured) scaled.recycle()
+                captured.recycle()
+                "data:image/png;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            } catch (_: Exception) {
+                ""
+            }
         }
     }
 }

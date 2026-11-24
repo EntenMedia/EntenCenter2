@@ -557,3 +557,12 @@ html[data-custom-theme='design2'] .border-slate-700\/90 {
   contain-intrinsic-size: 210px 350px;
 }
 
+html[data-native-video='true'],
+html[data-native-video='true'] body,
+html[data-native-video='true'] #root,
+html[data-native-video='true'] #root > .min-h-screen {
+  background-color: transparent !important;
+  background-image: none !important;
+}
+
+

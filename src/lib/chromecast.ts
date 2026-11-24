@@ -4,6 +4,7 @@ import {
   cleanHostOnly,
   getEffectiveNasOrigin,
   inferMimeTypeFromPath,
+  isEphemeralLocalProxyUrl,
   isNativeAndroidShell,
   resolveNasUrl,
   resolvePlayableNasMediaUrl,
@@ -650,6 +651,9 @@ function resolveCastContentUrl(item: NasMediaItem): string {
 
   // 1. Direkte oder bereits aufgelöste Stream-URL bevorzugen
   let candidate = (item.mediaUrl || '').trim();
+  if (isEphemeralLocalProxyUrl(candidate)) {
+    candidate = '';
+  }
   if (!candidate) {
     const buf = readLocalOnboardingBuffer();
     const conn = buf?.nasConnection;
@@ -668,7 +672,8 @@ function resolveCastContentUrl(item: NasMediaItem): string {
             fritzPassword: conn.fritzPassword,
             useTls: Boolean(conn.useTls),
           },
-          token
+          token,
+          { preferLanHost: true }
         ) || '';
     }
   }

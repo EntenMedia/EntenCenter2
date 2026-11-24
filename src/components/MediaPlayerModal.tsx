@@ -50,7 +50,17 @@ import {
   subscribeCastState,
   syncChromecastPlayback,
 } from '../lib/chromecast';
-import { inferMimeTypeFromPath, openNativeExternalPlayer } from '../lib/nasClient';
+import {
+  captureNativeInAppVideoFrame,
+  controlNativeInAppVideoPlayback,
+  getNativeMediaProxyBaseUrl,
+  hasNativeInAppVideoPlayer,
+  inferMimeTypeFromPath,
+  NativeInAppPlayerState,
+  NativePlayerTrackOption,
+  openNativeExternalPlayer,
+  startNativeInAppVideoPlayback,
+} from '../lib/nasClient';
 import { LiveClockBadge } from './LiveClockBadge';
 
 export type PlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
@@ -317,6 +327,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [realMediaSec, setRealMediaSec] = useState(0);
   const [realMediaDurationSec, setRealMediaDurationSec] = useState(0);
   const [realMediaFallback, setRealMediaFallback] = useState(false);
+  const [playbackErrorDetail, setPlaybackErrorDetail] = useState<string | null>(null);
   const [transcodeMode, setTranscodeMode] = useState<'auto' | 'transcode'>('auto');
   const [transcodeStartSec, setTranscodeStartSec] = useState(0);
   const initialSeekAppliedRef = useRef<string | null>(null);
@@ -324,6 +335,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [imageProxyFailed, setImageProxyFailed] = useState(false);
   const [documentPreviewText, setDocumentPreviewText] = useState<string | null>(null);
   const [documentPreviewLoading, setDocumentPreviewLoading] = useState(false);
+
+  const nativePlayerAvailable = useMemo(() => hasNativeInAppVideoPlayer(), []);
+  const [nativeVideoActive, setNativeVideoActive] = useState(false);
+  const nativeVideoActiveRef = useRef(false);
+  nativeVideoActiveRef.current = nativeVideoActive;
+  const [nativeVideoTracks, setNativeVideoTracks] = useState<{
+    audio: NativePlayerTrackOption[];
+    subtitle: NativePlayerTrackOption[];
+  }>({ audio: [], subtitle: [] });
+  const triedNativeUrlsRef = useRef<Set<string>>(new Set());
+  const triedWebFallbackUrlsRef = useRef<Set<string>>(new Set());
+  const nativeOfflineUploadCacheRef = useRef<Map<string, string>>(new Map());
+  const videoHealthTimerRef = useRef<number | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   const mediaCandidates = useMemo(() => extractMediaPathCandidates(item), [item]);
   const cleanMime = (item.uploadedMimeType || '').split(';')[0].trim().toLowerCase();
@@ -547,12 +572,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     lastSmartHomeSeqRef.current = smartHomeState.commandSeq;
     if (smartHomeState.playbackState === 'PLAYING') {
       setIsPlaying(true);
+      if (nativeVideoActiveRef.current) controlNativeInAppVideoPlayback({ action: 'play' });
       if (isCastConnected) syncChromecastPlayback('play');
     } else if (
       smartHomeState.playbackState === 'PAUSED' ||
       smartHomeState.playbackState === 'IDLE'
     ) {
       setIsPlaying(false);
+      if (nativeVideoActiveRef.current) controlNativeInAppVideoPlayback({ action: 'pause' });
       if (isCastConnected) syncChromecastPlayback('pause');
     }
   }, [smartHomeState, isCastConnected]);
@@ -570,6 +597,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         (hasExtensionInCandidates(nextCandidates, REQUIRES_TRANSCODE_VIDEO_EXT_RE) ||
           hasExtensionInCandidates(nextCandidates, REQUIRES_TRANSCODE_AUDIO_EXT_RE))
     );
+    if (videoHealthTimerRef.current !== null) {
+      window.clearTimeout(videoHealthTimerRef.current);
+      videoHealthTimerRef.current = null;
+    }
+    if (nativeVideoActiveRef.current) {
+      controlNativeInAppVideoPlayback({ action: 'stop' });
+      setNativeVideoActive(false);
+    }
+    triedNativeUrlsRef.current.clear();
+    triedWebFallbackUrlsRef.current.clear();
+    setPlaybackErrorDetail(null);
+    setNativeVideoTracks({ audio: [], subtitle: [] });
     setIsPlaying(true);
     setCurrentMin(startAt);
     setSimulatedSec(startAt * 60);
@@ -593,14 +632,113 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const smartMuted = smartHomeState?.muted ?? false;
   const smartPlaybackRate = Math.max(0.5, Math.min(2, smartHomeState?.playbackRate ?? 1));
 
+  const startNativePlaybackForUrl = useCallback(
+    (targetUrl: string, resumeSec = 0) => {
+      if (!nativePlayerAvailable) return false;
+      const started = startNativeInAppVideoPlayback({
+        url: targetUrl,
+        startSec: resumeSec,
+        playbackRate: smartPlaybackRate,
+        muted: smartMuted || shouldMuteLocalForCast,
+        volume: Math.max(0, Math.min(1, smartVolume / 100)),
+        mimeType: mimeHint,
+      });
+      if (started) {
+        triedNativeUrlsRef.current.add(targetUrl);
+        setNativeVideoActive(true);
+        setRealMediaFallback(false);
+        setPlaybackErrorDetail(null);
+        setMediaBuffering(true);
+        setIsPlaying(true);
+      }
+      return started;
+    },
+    [
+      mimeHint,
+      nativePlayerAvailable,
+      shouldMuteLocalForCast,
+      smartMuted,
+      smartPlaybackRate,
+      smartVolume,
+    ]
+  );
+
+  useEffect(() => {
+    if (nativeVideoActive) {
+      document.documentElement.setAttribute('data-native-video', 'true');
+    } else {
+      document.documentElement.removeAttribute('data-native-video');
+    }
+    return () => {
+      document.documentElement.removeAttribute('data-native-video');
+    };
+  }, [nativeVideoActive]);
+
+  useEffect(() => {
+    return () => {
+      if (videoHealthTimerRef.current !== null) {
+        window.clearTimeout(videoHealthTimerRef.current);
+        videoHealthTimerRef.current = null;
+      }
+      document.documentElement.removeAttribute('data-native-video');
+      if (nativePlayerAvailable) {
+        controlNativeInAppVideoPlayback({ action: 'stop' });
+      }
+    };
+  }, [nativePlayerAvailable]);
+
+  useEffect(() => {
+    if (!isUploadedVideo || !activeMediaUrl || realMediaFallback) {
+      if (nativeVideoActiveRef.current) {
+        controlNativeInAppVideoPlayback({ action: 'stop' });
+        setNativeVideoActive(false);
+      }
+      return;
+    }
+
+    const canStartNativeDirect =
+      nativePlayerAvailable &&
+      !activeMediaUrl.startsWith('blob:') &&
+      !activeMediaUrl.startsWith('data:') &&
+      !triedNativeUrlsRef.current.has(activeMediaUrl);
+
+    if (canStartNativeDirect) {
+      const resumeSec = initialStartMinRef.current > 0 ? initialStartMinRef.current * 60 : 0;
+      startNativePlaybackForUrl(activeMediaUrl, resumeSec);
+      return;
+    }
+
+    if (nativeVideoActiveRef.current && !activeMediaUrl.startsWith('blob:')) {
+      controlNativeInAppVideoPlayback({ action: 'stop' });
+      setNativeVideoActive(false);
+    }
+  }, [
+    activeMediaUrl,
+    isUploadedVideo,
+    nativePlayerAvailable,
+    realMediaFallback,
+    retryNonce,
+    startNativePlaybackForUrl,
+  ]);
+
   // Lautstärke, Stummschaltung und Wiedergabegeschwindigkeit aus smartHomeState anwenden
   useEffect(() => {
+    if (nativeVideoActive) {
+      controlNativeInAppVideoPlayback({ action: 'rate', playbackRate: smartPlaybackRate });
+      controlNativeInAppVideoPlayback({
+        action: 'volume',
+        muted: smartMuted || shouldMuteLocalForCast,
+        volume: Math.max(0, Math.min(1, smartVolume / 100)),
+      });
+      return;
+    }
     const mediaEl = isUploadedVideo ? videoElRef.current : isUploadedAudio ? audioElRef.current : null;
     if (!mediaEl) return;
     mediaEl.playbackRate = smartPlaybackRate;
     mediaEl.muted = smartMuted || shouldMuteLocalForCast;
     mediaEl.volume = Math.max(0, Math.min(1, smartVolume / 100));
   }, [
+    nativeVideoActive,
     smartPlaybackRate,
     smartMuted,
     shouldMuteLocalForCast,
@@ -612,6 +750,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   // Play/Pause mit echtem HTML5 Video/Audio synchronisieren
   useEffect(() => {
+    if (nativeVideoActive) return;
     const mediaEl = isUploadedVideo ? videoElRef.current : isUploadedAudio ? audioElRef.current : null;
     if (!mediaEl) return;
     if (isPlaying) {
@@ -621,7 +760,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     } else {
       mediaEl.pause();
     }
-  }, [isPlaying, isUploadedVideo, isUploadedAudio, activeMediaUrl]);
+  }, [nativeVideoActive, isPlaying, isUploadedVideo, isUploadedAudio, activeMediaUrl]);
 
   // Wenn eine Chromecast-Sitzung aktiv ist, neuen Titel/Folge automatisch auf das Gerät laden
   useEffect(() => {
@@ -757,6 +896,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const handleTogglePlayPause = useCallback(() => {
     setIsPlaying((prev) => {
       const next = !prev;
+      if (nativeVideoActiveRef.current) {
+        controlNativeInAppVideoPlayback({ action: next ? 'play' : 'pause' });
+      }
       if (isCastConnected) {
         syncChromecastPlayback(next ? 'play' : 'pause');
       }
@@ -771,6 +913,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       const clampedSec = Math.max(0, Math.min(maxSec, Math.round(targetSec)));
       setRealMediaSec(clampedSec);
       setCurrentMin(Math.floor(clampedSec / 60));
+
+      if (nativeVideoActiveRef.current) {
+        if (commitTranscode) {
+          controlNativeInAppVideoPlayback({ action: 'seek', positionSec: clampedSec });
+        }
+        return clampedSec;
+      }
 
       const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
       if (isTranscodingActive) {
@@ -807,36 +956,228 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     ]
   );
 
-  const handleMediaPlaybackError = useCallback(() => {
-    if (canBackendTranscode && !isTranscodingActive) {
-      setMediaBuffering(true);
-      setRealMediaFallback(false);
-      setTranscodeMode('transcode');
+  const escalateBlobToNativeExoPlayer = useCallback(
+    async (blobUrl: string, resumeSec: number): Promise<boolean> => {
+      if (!nativePlayerAvailable) return false;
+      const cachedProxyUrl = nativeOfflineUploadCacheRef.current.get(blobUrl);
+      if (cachedProxyUrl && !triedNativeUrlsRef.current.has(cachedProxyUrl)) {
+        return startNativePlaybackForUrl(cachedProxyUrl, resumeSec);
+      }
+      const proxyBase = getNativeMediaProxyBaseUrl();
+      if (!proxyBase) return false;
+      try {
+        setMediaBuffering(true);
+        const resp = await fetch(blobUrl);
+        if (!resp.ok) return false;
+        const blob = await resp.blob();
+        const rawName =
+          item.uploadedFileName ||
+          item.nasPath.split('/').pop() ||
+          `${item.title || 'video'}.mp4`;
+        const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'offline_video.mp4';
+        const uploadRes = await fetch(
+          `${proxyBase}/offline-upload/${encodeURIComponent(safeName)}`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': blob.type || mimeHint || 'video/mp4',
+            },
+            body: blob,
+          }
+        );
+        const parsed = (await uploadRes.json()) as { ok?: boolean; url?: string };
+        if (parsed?.ok && parsed.url) {
+          nativeOfflineUploadCacheRef.current.set(blobUrl, parsed.url);
+          return startNativePlaybackForUrl(parsed.url, resumeSec);
+        }
+      } catch {
+        // Fallback unten
+      }
+      return false;
+    },
+    [item.nasPath, item.title, item.uploadedFileName, mimeHint, nativePlayerAvailable, startNativePlaybackForUrl]
+  );
+
+  const handleMediaPlaybackError = useCallback(
+    (overrideMessage?: string) => {
+      if (videoHealthTimerRef.current !== null) {
+        window.clearTimeout(videoHealthTimerRef.current);
+        videoHealthTimerRef.current = null;
+      }
+      const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
+      const errCode = mediaEl?.error?.code;
+      const mediaErrText =
+        overrideMessage ||
+        mediaEl?.error?.message ||
+        (errCode === 1
+          ? 'Ladevorgang abgebrochen (MEDIA_ERR_ABORTED)'
+          : errCode === 2
+            ? 'Netzwerk- oder Stream-Fehler (MEDIA_ERR_NETWORK)'
+            : errCode === 3
+              ? 'Video-Decoder-Fehler (MEDIA_ERR_DECODE)'
+              : errCode === 4
+                ? 'Stream oder MP4-Codec im Web-Decoder nicht unterstützt (MEDIA_ERR_SRC_NOT_SUPPORTED)'
+                : null);
+
       const resumeSec =
         realMediaSec > 5
           ? realMediaSec
           : initialStartMinRef.current > 0
             ? initialStartMinRef.current * 60
             : 0;
-      if (resumeSec > 0) {
-        setTranscodeStartSec(resumeSec);
+
+      if (
+        isUploadedVideo &&
+        nativePlayerAvailable &&
+        activeMediaUrl
+      ) {
+        if (activeMediaUrl.startsWith('blob:')) {
+          const cachedProxy = nativeOfflineUploadCacheRef.current.get(activeMediaUrl);
+          if (!cachedProxy || !triedNativeUrlsRef.current.has(cachedProxy)) {
+            void escalateBlobToNativeExoPlayer(activeMediaUrl, resumeSec).then((ok) => {
+              if (!ok) {
+                setMediaBuffering(false);
+                if (mediaErrText) setPlaybackErrorDetail(mediaErrText);
+                setRealMediaFallback(true);
+              }
+            });
+            return;
+          }
+        } else if (!triedNativeUrlsRef.current.has(activeMediaUrl)) {
+          if (startNativePlaybackForUrl(activeMediaUrl, resumeSec)) {
+            return;
+          }
+        }
       }
-      if (item.totalDurationMinutes > 0) {
-        setRealMediaDurationSec((prev) =>
-          prev > 0 ? prev : item.totalDurationMinutes * 60
-        );
+
+      if (canBackendTranscode && !isTranscodingActive) {
+        setMediaBuffering(true);
+        setRealMediaFallback(false);
+        setPlaybackErrorDetail(null);
+        setTranscodeMode('transcode');
+        if (resumeSec > 0) {
+          setTranscodeStartSec(resumeSec);
+        }
+        if (item.totalDurationMinutes > 0) {
+          setRealMediaDurationSec((prev) =>
+            prev > 0 ? prev : item.totalDurationMinutes * 60
+          );
+        }
+        return;
       }
-      return;
-    }
-    setMediaBuffering(false);
-    setRealMediaFallback(true);
-  }, [canBackendTranscode, isTranscodingActive, item.totalDurationMinutes, realMediaSec]);
+
+      if (mediaErrText) {
+        setPlaybackErrorDetail(mediaErrText);
+      }
+      setMediaBuffering(false);
+      setRealMediaFallback(true);
+    },
+    [
+      activeMediaUrl,
+      canBackendTranscode,
+      escalateBlobToNativeExoPlayer,
+      isTranscodingActive,
+      isUploadedVideo,
+      item.totalDurationMinutes,
+      nativePlayerAvailable,
+      realMediaSec,
+      startNativePlaybackForUrl,
+    ]
+  );
+
+  // Echtzeit-Events vom nativen Android ExoPlayer empfangen
+  useEffect(() => {
+    if (!nativePlayerAvailable) return;
+    const handleNativeState = (evt: Event) => {
+      const detail = (evt as CustomEvent<NativeInAppPlayerState>).detail;
+      if (!detail) return;
+      if (detail.error && nativeVideoActiveRef.current) {
+        const failedUrl = detail.url || activeMediaUrl || '';
+        controlNativeInAppVideoPlayback({ action: 'stop' });
+        setNativeVideoActive(false);
+        if (
+          failedUrl &&
+          !failedUrl.startsWith('blob:') &&
+          !failedUrl.includes('/offline-file/') &&
+          !triedWebFallbackUrlsRef.current.has(failedUrl)
+        ) {
+          triedWebFallbackUrlsRef.current.add(failedUrl);
+          setPlaybackErrorDetail(detail.error);
+          setMediaBuffering(true);
+          return;
+        }
+        setPlaybackErrorDetail(detail.error);
+        setMediaBuffering(false);
+        setRealMediaFallback(true);
+        return;
+      }
+
+      if (!detail.active) return;
+      setMediaBuffering(Boolean(detail.buffering));
+      if (!detail.buffering && !detail.ended) {
+        setIsPlaying(Boolean(detail.isPlaying));
+      }
+      if (Number.isFinite(detail.durationSec) && detail.durationSec > 0) {
+        setRealMediaDurationSec(Math.round(detail.durationSec));
+      }
+      if (Number.isFinite(detail.currentSec) && detail.currentSec >= 0) {
+        const sec = Math.floor(detail.currentSec);
+        setRealMediaSec(sec);
+        setCurrentMin(Math.floor(sec / 60));
+      }
+      if (Array.isArray(detail.audioTracks) || Array.isArray(detail.subtitleTracks)) {
+        setNativeVideoTracks({
+          audio: detail.audioTracks || [],
+          subtitle: detail.subtitleTracks || [],
+        });
+        const selAudio = detail.audioTracks?.find((t) => t.selected);
+        if (selAudio) setSelectedAudio(selAudio.label);
+        const selSub = detail.subtitleTracks?.find((t) => t.selected);
+        if (selSub) setSelectedSub(selSub.label);
+      }
+      if (detail.ended) {
+        if (autoFinishedPathRef.current === item.nasPath) return;
+        autoFinishedPathRef.current = item.nasPath;
+        setIsPlaying(false);
+        if (item.kind === 'series') {
+          void handleSaveProgress(item.totalDurationMinutes, true);
+        } else {
+          void handleSaveProgress(item.totalDurationMinutes, false);
+          if (autoPlayNext && queue.length > 0) {
+            onPlayNext();
+          } else {
+            onPlaybackEnded();
+          }
+        }
+      }
+    };
+
+    window.addEventListener('entencenter-native-player-state', handleNativeState);
+    return () => {
+      window.removeEventListener('entencenter-native-player-state', handleNativeState);
+    };
+  }, [
+    activeMediaUrl,
+    autoPlayNext,
+    handleSaveProgress,
+    item.kind,
+    item.nasPath,
+    item.totalDurationMinutes,
+    nativePlayerAvailable,
+    onPlaybackEnded,
+    onPlayNext,
+    queue.length,
+  ]);
 
   const handleSeekRelative = useCallback(
     (deltaSeconds: number) => {
       if (hasRealTimeMedia) {
         const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
-        const baseSec = mediaEl ? transcodeStartSec + mediaEl.currentTime : realMediaSec;
+        const baseSec = nativeVideoActiveRef.current
+          ? realMediaSec
+          : mediaEl
+            ? transcodeStartSec + mediaEl.currentTime
+            : realMediaSec;
         const nextSec = handleSeekAbsolute(baseSec + deltaSeconds, true);
         if (isCastConnected) {
           syncChromecastPlayback('seek', nextSec, true);
@@ -901,8 +1242,31 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         });
 
       let drawn = false;
+      if (nativeVideoActiveRef.current) {
+        const nativeFrameDataUrl = captureNativeInAppVideoFrame();
+        if (nativeFrameDataUrl) {
+          try {
+            const loadedFrame = await loadImageForCanvas(nativeFrameDataUrl);
+            const srcW = loadedFrame.naturalWidth || targetWidth;
+            const srcH = loadedFrame.naturalHeight || targetHeight;
+            const scale = Math.min(targetWidth / srcW, targetHeight / srcH);
+            const drawW = srcW * scale;
+            const drawH = srcH * scale;
+            ctx.drawImage(
+              loadedFrame,
+              (targetWidth - drawW) / 2,
+              (targetHeight - drawH) / 2,
+              drawW,
+              drawH
+            );
+            drawn = true;
+          } catch {
+            // Fallback unten
+          }
+        }
+      }
       const activeVideo = isUploadedVideo ? videoElRef.current : null;
-      if (activeVideo && activeVideo.videoWidth > 0 && activeVideo.videoHeight > 0) {
+      if (!drawn && activeVideo && activeVideo.videoWidth > 0 && activeVideo.videoHeight > 0) {
         const srcW = activeVideo.videoWidth;
         const srcH = activeVideo.videoHeight;
         const scale = Math.min(targetWidth / srcW, targetHeight / srcH);
@@ -1268,10 +1632,31 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     Math.round((elapsedActiveSec / Math.max(1, totalActiveSec)) * 100)
   );
 
+  const scheduleWebVideoHealthCheck = useCallback(
+    (videoEl: HTMLVideoElement) => {
+      if (videoHealthTimerRef.current !== null) {
+        window.clearTimeout(videoHealthTimerRef.current);
+      }
+      videoHealthTimerRef.current = window.setTimeout(() => {
+        if (
+          !nativeVideoActiveRef.current &&
+          !videoEl.paused &&
+          videoEl.readyState >= 1 &&
+          (videoEl.videoWidth === 0 || videoEl.videoHeight === 0)
+        ) {
+          handleMediaPlaybackError('Videospur wird vom Web-Decoder nicht dargestellt');
+        }
+      }, 1300);
+    },
+    [handleMediaPlaybackError]
+  );
+
   return (
     <div
       data-preserve-dark="true"
-      className="fixed inset-0 z-[100] bg-black text-white flex flex-col overflow-hidden select-none"
+      className={`fixed inset-0 z-[100] ${
+        nativeVideoActive ? 'bg-transparent' : 'bg-black'
+      } text-white flex flex-col overflow-hidden select-none`}
       role="dialog"
       aria-modal="true"
       aria-label={`Enten Player für ${item.title}`}
@@ -1281,88 +1666,99 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     >
       {/* Vollbild-Medienfläche ohne störende App-Anzeigen oder Werbung */}
       <div
-        className="relative flex-1 w-full h-full bg-black flex items-center justify-center overflow-hidden"
+        className={`relative flex-1 w-full h-full ${
+          nativeVideoActive ? 'bg-transparent' : 'bg-black'
+        } flex items-center justify-center overflow-hidden`}
         onClick={handleStageTap}
       >
         {isUploadedVideo && activeMediaUrl ? (
-          <video
-            key={activeMediaUrl}
-            ref={videoElRef}
-            src={activeMediaUrl}
-            poster={item.coverUrl || undefined}
-            autoPlay
-            playsInline
-            preload="metadata"
-            onLoadStart={() => setMediaBuffering(true)}
-            onWaiting={() => setMediaBuffering(true)}
-            onCanPlay={(e) => {
-              setMediaBuffering(false);
-              if (isPlaying && e.currentTarget.paused) {
-                void e.currentTarget.play().catch(() => {
-                  // Autoplay ggf. blockiert
-                });
-              }
-            }}
-            onPlaying={() => setMediaBuffering(false)}
-            onLoadedMetadata={(e) => {
-              setMediaBuffering(false);
-              const el = e.currentTarget;
-              const dur = el.duration;
-              if (isTranscodingActive) {
-                if (Number.isFinite(dur) && dur > 0 && transcodeStartSec === 0) {
-                  setRealMediaDurationSec(
-                    Math.max(Math.round(dur), Math.max(0, item.totalDurationMinutes * 60))
-                  );
-                } else if (item.totalDurationMinutes > 0) {
-                  setRealMediaDurationSec((prev) =>
-                    prev > 0 ? prev : item.totalDurationMinutes * 60
-                  );
+          nativeVideoActive ? (
+            <div className="w-full h-full pointer-events-none" aria-hidden="true" />
+          ) : (
+            <video
+              key={activeMediaUrl}
+              ref={videoElRef}
+              src={activeMediaUrl}
+              poster={item.coverUrl || undefined}
+              autoPlay
+              playsInline
+              preload="auto"
+              onLoadStart={() => setMediaBuffering(true)}
+              onWaiting={() => setMediaBuffering(true)}
+              onCanPlay={(e) => {
+                setMediaBuffering(false);
+                if (isPlaying && e.currentTarget.paused) {
+                  void e.currentTarget.play().catch(() => {
+                    // Autoplay ggf. blockiert
+                  });
                 }
-              } else {
-                if (Number.isFinite(dur) && dur > 0) {
-                  setRealMediaDurationSec(Math.round(dur));
-                }
-                const resumeSec = initialStartMinRef.current * 60;
-                if (
-                  resumeSec > 0 &&
-                  initialSeekAppliedRef.current !== activeMediaUrl &&
-                  (!Number.isFinite(dur) || dur <= 0 || resumeSec < dur - 5)
-                ) {
-                  initialSeekAppliedRef.current = activeMediaUrl;
-                  el.currentTime = resumeSec;
-                  setRealMediaSec(resumeSec);
-                }
-              }
-              el.playbackRate = smartPlaybackRate;
-              el.muted = smartMuted || shouldMuteLocalForCast;
-              el.volume = Math.max(0, Math.min(1, smartVolume / 100));
-            }}
-            onTimeUpdate={(e) => {
-              const t = e.currentTarget.currentTime;
-              if (Number.isFinite(t)) {
-                const absSec = transcodeStartSec + Math.floor(t);
-                setRealMediaSec(absSec);
-                setCurrentMin(Math.floor(absSec / 60));
-              }
-            }}
-            onEnded={() => {
-              if (autoFinishedPathRef.current === item.nasPath) return;
-              autoFinishedPathRef.current = item.nasPath;
-              setIsPlaying(false);
-              if (item.kind === 'series') {
-                void handleSaveProgress(item.totalDurationMinutes, true);
-              } else {
-                void handleSaveProgress(item.totalDurationMinutes, false);
-                if (autoPlayNext && queue.length > 0) {
-                  onPlayNext();
+              }}
+              onCanPlayThrough={() => setMediaBuffering(false)}
+              onPlaying={(e) => {
+                setMediaBuffering(false);
+                scheduleWebVideoHealthCheck(e.currentTarget);
+              }}
+              onLoadedMetadata={(e) => {
+                setMediaBuffering(false);
+                const el = e.currentTarget;
+                const dur = el.duration;
+                if (isTranscodingActive) {
+                  if (Number.isFinite(dur) && dur > 0 && transcodeStartSec === 0) {
+                    setRealMediaDurationSec(
+                      Math.max(Math.round(dur), Math.max(0, item.totalDurationMinutes * 60))
+                    );
+                  } else if (item.totalDurationMinutes > 0) {
+                    setRealMediaDurationSec((prev) =>
+                      prev > 0 ? prev : item.totalDurationMinutes * 60
+                    );
+                  }
                 } else {
-                  onPlaybackEnded();
+                  if (Number.isFinite(dur) && dur > 0) {
+                    setRealMediaDurationSec(Math.round(dur));
+                  }
+                  const resumeSec = initialStartMinRef.current * 60;
+                  if (
+                    resumeSec > 0 &&
+                    initialSeekAppliedRef.current !== activeMediaUrl &&
+                    (!Number.isFinite(dur) || dur <= 0 || resumeSec < dur - 5)
+                  ) {
+                    initialSeekAppliedRef.current = activeMediaUrl;
+                    el.currentTime = resumeSec;
+                    setRealMediaSec(resumeSec);
+                  }
                 }
-              }
-            }}
-            onError={handleMediaPlaybackError}
-            className="w-full h-full object-contain"
-          />
+                el.playbackRate = smartPlaybackRate;
+                el.muted = smartMuted || shouldMuteLocalForCast;
+                el.volume = Math.max(0, Math.min(1, smartVolume / 100));
+                scheduleWebVideoHealthCheck(el);
+              }}
+              onTimeUpdate={(e) => {
+                const t = e.currentTarget.currentTime;
+                if (Number.isFinite(t)) {
+                  const absSec = transcodeStartSec + Math.floor(t);
+                  setRealMediaSec(absSec);
+                  setCurrentMin(Math.floor(absSec / 60));
+                }
+              }}
+              onEnded={() => {
+                if (autoFinishedPathRef.current === item.nasPath) return;
+                autoFinishedPathRef.current = item.nasPath;
+                setIsPlaying(false);
+                if (item.kind === 'series') {
+                  void handleSaveProgress(item.totalDurationMinutes, true);
+                } else {
+                  void handleSaveProgress(item.totalDurationMinutes, false);
+                  if (autoPlayNext && queue.length > 0) {
+                    onPlayNext();
+                  } else {
+                    onPlaybackEnded();
+                  }
+                }
+              }}
+              onError={() => handleMediaPlaybackError()}
+              className="w-full h-full object-contain"
+            />
+          )
         ) : isUploadedAudio && activeMediaUrl ? (
           <div className="relative w-full h-full flex items-center justify-center p-6">
             <img
@@ -1461,18 +1857,38 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           >
             <p className="text-xs text-slate-200 leading-relaxed">
               Dieses Dateiformat ({item.fileFormat || mimeHint || 'NAS-Medium'}) nutzt einen Codec
-              oder Container (z. B. MKV/AVI/DTS/AC3/FLAC/OGG), den der integrierte Browser-Decoder
-              nicht direkt abspielt. Starte den Stream direkt in einem nativen Player (z. B. VLC /
-              MX Player) oder lade die Datei herunter.
+              oder Container, der aktuell nicht direkt dekodiert werden konnte. Du kannst die
+              Wiedergabe direkt im Enten Player erneut starten, den Stream im externen Player
+              öffnen oder die Datei herunterladen.
             </p>
+            {playbackErrorDetail && (
+              <p className="text-[11px] font-mono text-amber-300/90 break-words">
+                Ursache: {playbackErrorDetail}
+              </p>
+            )}
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
-                onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
+                onClick={() => {
+                  triedNativeUrlsRef.current.clear();
+                  triedWebFallbackUrlsRef.current.clear();
+                  setPlaybackErrorDetail(null);
+                  setRealMediaFallback(false);
+                  setMediaBuffering(true);
+                  setRetryNonce((prev) => prev + 1);
+                }}
                 className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
               >
-                <ExternalLink className="w-4 h-4" />
-                <span>In externem Player (z. B. VLC / MX) öffnen</span>
+                <RefreshCw className="w-4 h-4" />
+                <span>Im Player erneut versuchen</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
+              >
+                <ExternalLink className="w-4 h-4 text-amber-400" />
+                <span>Extern öffnen</span>
               </button>
               <a
                 href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
@@ -1556,7 +1972,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 onPlaybackEnded();
               }
             }}
-            onError={handleMediaPlaybackError}
+              onError={() => handleMediaPlaybackError()}
           />
         )}
 
@@ -2101,31 +2517,103 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   <label className="flex items-center gap-1.5 text-slate-200">
                     <Volume2 className="w-4 h-4 text-slate-400" />
                     <select
-                      value={selectedAudio}
-                      onChange={(e) => setSelectedAudio(e.target.value)}
+                      value={
+                        nativeVideoActive && nativeVideoTracks.audio.length > 0
+                          ? (() => {
+                              const found = nativeVideoTracks.audio.find((t) => t.selected) || nativeVideoTracks.audio[0];
+                              return `${found.groupIndex}:${found.trackIndex}`;
+                            })()
+                          : selectedAudio
+                      }
+                      onChange={(e) => {
+                        if (nativeVideoActive && nativeVideoTracks.audio.length > 0) {
+                          const [g, t] = e.target.value.split(':').map(Number);
+                          const matched = nativeVideoTracks.audio.find(
+                            (tr) => tr.groupIndex === g && tr.trackIndex === t
+                          );
+                          if (matched) setSelectedAudio(matched.label);
+                          controlNativeInAppVideoPlayback({
+                            action: 'selectaudiotrack',
+                            groupIndex: g,
+                            trackIndex: t,
+                          });
+                        } else {
+                          setSelectedAudio(e.target.value);
+                        }
+                      }}
                       className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
                     >
-                      {item.audioTracks.map((track) => (
-                        <option key={track} value={track}>
-                          {track}
-                        </option>
-                      ))}
+                      {nativeVideoActive && nativeVideoTracks.audio.length > 0
+                        ? nativeVideoTracks.audio.map((track) => (
+                            <option
+                              key={`${track.groupIndex}:${track.trackIndex}`}
+                              value={`${track.groupIndex}:${track.trackIndex}`}
+                            >
+                              {track.label}
+                            </option>
+                          ))
+                        : item.audioTracks.map((track) => (
+                            <option key={track} value={track}>
+                              {track}
+                            </option>
+                          ))}
                     </select>
                   </label>
 
                   <label className="flex items-center gap-1.5 text-slate-200">
                     <Subtitles className="w-4 h-4 text-slate-400" />
                     <select
-                      value={selectedSub}
-                      onChange={(e) => setSelectedSub(e.target.value)}
+                      value={
+                        nativeVideoActive && nativeVideoTracks.subtitle.length > 0
+                          ? (() => {
+                              const found = nativeVideoTracks.subtitle.find((t) => t.selected);
+                              return found ? `${found.groupIndex}:${found.trackIndex}` : 'Aus';
+                            })()
+                          : selectedSub
+                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (nativeVideoActive && nativeVideoTracks.subtitle.length > 0) {
+                          if (val === 'Aus') {
+                            setSelectedSub('Aus');
+                            controlNativeInAppVideoPlayback({
+                              action: 'selectsubtitletrack',
+                              groupIndex: -1,
+                              trackIndex: -1,
+                            });
+                          } else {
+                            const [g, t] = val.split(':').map(Number);
+                            const matched = nativeVideoTracks.subtitle.find(
+                              (tr) => tr.groupIndex === g && tr.trackIndex === t
+                            );
+                            if (matched) setSelectedSub(matched.label);
+                            controlNativeInAppVideoPlayback({
+                              action: 'selectsubtitletrack',
+                              groupIndex: g,
+                              trackIndex: t,
+                            });
+                          }
+                        } else {
+                          setSelectedSub(val);
+                        }
+                      }}
                       className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
                     >
                       <option value="Aus">Untertitel: Aus</option>
-                      {item.subtitles.map((sub) => (
-                        <option key={sub} value={sub}>
-                          {sub}
-                        </option>
-                      ))}
+                      {nativeVideoActive && nativeVideoTracks.subtitle.length > 0
+                        ? nativeVideoTracks.subtitle.map((sub) => (
+                            <option
+                              key={`${sub.groupIndex}:${sub.trackIndex}`}
+                              value={`${sub.groupIndex}:${sub.trackIndex}`}
+                            >
+                              {sub.label}
+                            </option>
+                          ))
+                        : item.subtitles.map((sub) => (
+                            <option key={sub} value={sub}>
+                              {sub}
+                            </option>
+                          ))}
                     </select>
                   </label>
                 </div>
@@ -2176,15 +2664,46 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                         <span>Tonspur</span>
                       </span>
                       <select
-                        value={selectedAudio}
-                        onChange={(e) => setSelectedAudio(e.target.value)}
+                        value={
+                          nativeVideoActive && nativeVideoTracks.audio.length > 0
+                            ? (() => {
+                                const found = nativeVideoTracks.audio.find((t) => t.selected) || nativeVideoTracks.audio[0];
+                                return `${found.groupIndex}:${found.trackIndex}`;
+                              })()
+                            : selectedAudio
+                        }
+                        onChange={(e) => {
+                          if (nativeVideoActive && nativeVideoTracks.audio.length > 0) {
+                            const [g, t] = e.target.value.split(':').map(Number);
+                            const matched = nativeVideoTracks.audio.find(
+                              (tr) => tr.groupIndex === g && tr.trackIndex === t
+                            );
+                            if (matched) setSelectedAudio(matched.label);
+                            controlNativeInAppVideoPlayback({
+                              action: 'selectaudiotrack',
+                              groupIndex: g,
+                              trackIndex: t,
+                            });
+                          } else {
+                            setSelectedAudio(e.target.value);
+                          }
+                        }}
                         className="w-full min-h-[44px] bg-[#121722] border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
                       >
-                        {item.audioTracks.map((track) => (
-                          <option key={track} value={track}>
-                            {track}
-                          </option>
-                        ))}
+                        {nativeVideoActive && nativeVideoTracks.audio.length > 0
+                          ? nativeVideoTracks.audio.map((track) => (
+                              <option
+                                key={`${track.groupIndex}:${track.trackIndex}`}
+                                value={`${track.groupIndex}:${track.trackIndex}`}
+                              >
+                                {track.label}
+                              </option>
+                            ))
+                          : item.audioTracks.map((track) => (
+                              <option key={track} value={track}>
+                                {track}
+                              </option>
+                            ))}
                       </select>
                     </label>
 
@@ -2194,16 +2713,57 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                         <span>Untertitel</span>
                       </span>
                       <select
-                        value={selectedSub}
-                        onChange={(e) => setSelectedSub(e.target.value)}
+                        value={
+                          nativeVideoActive && nativeVideoTracks.subtitle.length > 0
+                            ? (() => {
+                                const found = nativeVideoTracks.subtitle.find((t) => t.selected);
+                                return found ? `${found.groupIndex}:${found.trackIndex}` : 'Aus';
+                              })()
+                            : selectedSub
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (nativeVideoActive && nativeVideoTracks.subtitle.length > 0) {
+                            if (val === 'Aus') {
+                              setSelectedSub('Aus');
+                              controlNativeInAppVideoPlayback({
+                                action: 'selectsubtitletrack',
+                                groupIndex: -1,
+                                trackIndex: -1,
+                              });
+                            } else {
+                              const [g, t] = val.split(':').map(Number);
+                              const matched = nativeVideoTracks.subtitle.find(
+                                (tr) => tr.groupIndex === g && tr.trackIndex === t
+                              );
+                              if (matched) setSelectedSub(matched.label);
+                              controlNativeInAppVideoPlayback({
+                                action: 'selectsubtitletrack',
+                                groupIndex: g,
+                                trackIndex: t,
+                              });
+                            }
+                          } else {
+                            setSelectedSub(val);
+                          }
+                        }}
                         className="w-full min-h-[44px] bg-[#121722] border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
                       >
                         <option value="Aus">Untertitel: Aus</option>
-                        {item.subtitles.map((sub) => (
-                          <option key={sub} value={sub}>
-                            {sub}
-                          </option>
-                        ))}
+                        {nativeVideoActive && nativeVideoTracks.subtitle.length > 0
+                          ? nativeVideoTracks.subtitle.map((sub) => (
+                              <option
+                                key={`${sub.groupIndex}:${sub.trackIndex}`}
+                                value={`${sub.groupIndex}:${sub.trackIndex}`}
+                              >
+                                {sub.label}
+                              </option>
+                            ))
+                          : item.subtitles.map((sub) => (
+                              <option key={sub} value={sub}>
+                                {sub}
+                              </option>
+                            ))}
                       </select>
                     </label>
                   </div>

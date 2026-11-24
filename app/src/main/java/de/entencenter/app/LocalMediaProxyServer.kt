@@ -3,8 +3,11 @@ package de.entencenter.app
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -19,7 +22,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-class LocalMediaProxyServer {
+class LocalMediaProxyServer(private val cacheDir: File? = null) {
 
     private data class StreamEntry(
         val token: String,
@@ -28,7 +31,15 @@ class LocalMediaProxyServer {
         val targetPath: String,
         val mimeType: String,
         val allowLocalSelfSignedTls: Boolean,
-        val configureTrust: ((HttpURLConnection) -> Unit)?
+        val configureTrust: ((HttpURLConnection) -> Unit)?,
+        @Volatile var smbUnavailable: Boolean = false
+    )
+
+    private data class OfflineFileEntry(
+        val token: String,
+        val file: File,
+        val mimeType: String,
+        val createdAtMs: Long = System.currentTimeMillis()
     )
 
     private val running = AtomicBoolean(false)
@@ -37,6 +48,7 @@ class LocalMediaProxyServer {
     private var acceptThread: Thread? = null
     private val workerPool: ExecutorService = Executors.newCachedThreadPool()
     private val streamRegistry = ConcurrentHashMap<String, StreamEntry>()
+    private val offlineRegistry = ConcurrentHashMap<String, OfflineFileEntry>()
 
     @Synchronized
     fun ensureStarted(): Int {
@@ -71,6 +83,11 @@ class LocalMediaProxyServer {
         }
     }
 
+    fun getLocalProxyBaseUrl(): String {
+        val port = ensureStarted()
+        return if (port > 0) "http://127.0.0.1:$port" else ""
+    }
+
     fun stop() {
         running.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
@@ -78,6 +95,7 @@ class LocalMediaProxyServer {
         boundPort = 0
         try { workerPool.shutdownNow() } catch (_: Exception) {}
         streamRegistry.clear()
+        offlineRegistry.clear()
     }
 
     fun registerStreamUrl(
@@ -123,12 +141,14 @@ class LocalMediaProxyServer {
             configureTrust = configureTrust
         )
 
-        val lanHost = resolveLanIpv4Address() ?: "127.0.0.1"
         val encodedFileName = URLEncoder.encode(safeFileName, "UTF-8").replace("+", "%20")
-        val url = "http://$lanHost:$port/stream/$token/$encodedFileName"
+        val localUrl = "http://127.0.0.1:$port/stream/$token/$encodedFileName"
+        val lanHost = resolveLanIpv4Address() ?: "127.0.0.1"
+        val lanUrl = "http://$lanHost:$port/stream/$token/$encodedFileName"
         return JSONObject()
             .put("ok", true)
-            .put("url", url)
+            .put("url", localUrl)
+            .put("lanUrl", lanUrl)
             .put("mimeType", mimeType)
             .toString()
     }
@@ -146,16 +166,11 @@ class LocalMediaProxyServer {
             if (parts.size < 2) return
 
             val method = parts[0].uppercase(Locale.US)
-            if (method != "GET" && method != "HEAD" && method != "OPTIONS") {
-                sendSimpleResponse(output, 405, "Method Not Allowed", "text/plain", "Method Not Allowed")
-                return
-            }
-
             if (method == "OPTIONS") {
                 val resp = (
                     "HTTP/1.1 204 No Content\r\n" +
                         "Access-Control-Allow-Origin: *\r\n" +
-                        "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n" +
+                        "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n" +
                         "Access-Control-Allow-Headers: Range, Content-Type\r\n" +
                         "Connection: close\r\n\r\n"
                     ).toByteArray(Charsets.UTF_8)
@@ -164,8 +179,49 @@ class LocalMediaProxyServer {
                 return
             }
 
+            if (method != "GET" && method != "HEAD" && method != "POST") {
+                sendSimpleResponse(output, 405, "Method Not Allowed", "text/plain", "Method Not Allowed")
+                return
+            }
+
+            var rangeHeader: String? = null
+            var contentLengthHeader: Long? = null
+            for (i in 1 until lines.size) {
+                val line = lines[i]
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    val key = line.substring(0, colon).trim()
+                    val value = line.substring(colon + 1).trim()
+                    if (key.equals("Range", ignoreCase = true)) {
+                        rangeHeader = value
+                    } else if (key.equals("Content-Length", ignoreCase = true)) {
+                        contentLengthHeader = value.toLongOrNull()
+                    }
+                }
+            }
+
             val rawTarget = parts[1].substringBefore('?')
             val segments = rawTarget.trimStart('/').split('/')
+
+            if (segments.isNotEmpty() && segments[0] == "offline-upload" && method == "POST") {
+                val rawName = segments.getOrNull(1)?.let {
+                    try { URLDecoder.decode(it, "UTF-8") } catch (_: Exception) { it }
+                }?.ifBlank { "offline_media.mp4" } ?: "offline_media.mp4"
+                handleOfflineUpload(input, output, rawName, contentLengthHeader)
+                return
+            }
+
+            if (segments.size >= 2 && segments[0] == "offline-file" && (method == "GET" || method == "HEAD")) {
+                val token = try { URLDecoder.decode(segments[1], "UTF-8") } catch (_: Exception) { segments[1] }
+                handleOfflineFileStream(output, token, rangeHeader, method == "HEAD")
+                return
+            }
+
+            if (method == "POST") {
+                sendSimpleResponse(output, 405, "Method Not Allowed", "text/plain", "Method Not Allowed")
+                return
+            }
+
             if (segments.size < 2 || segments[0] != "stream") {
                 sendSimpleResponse(output, 404, "Not Found", "text/plain", "Not Found")
                 return
@@ -177,50 +233,41 @@ class LocalMediaProxyServer {
                 return
             }
 
-            var rangeHeader: String? = null
-            for (i in 1 until lines.size) {
-                val line = lines[i]
-                val colon = line.indexOf(':')
-                if (colon > 0) {
-                    val key = line.substring(0, colon).trim()
-                    if (key.equals("Range", ignoreCase = true)) {
-                        rangeHeader = line.substring(colon + 1).trim()
-                    }
-                }
-            }
-
             val (rangeStart, rangeEnd) = parseRangeHeader(rangeHeader)
             val isHead = method == "HEAD"
 
             var metadataSent = false
-            val smbErr = NasProtocolProbeHelper.statAndStreamSmbFileRange(
-                requestJson = entry.requestJson,
-                rangeStart = rangeStart,
-                rangeEnd = rangeEnd,
-                isHeadOnly = isHead,
-                allowLocalSelfSignedTls = entry.allowLocalSelfSignedTls,
-                configureTrust = entry.configureTrust,
-                onMetadata = { totalSize, startByte, endByte ->
-                    metadataSent = true
-                    writeStreamHeaders(
-                        output = output,
-                        mimeType = entry.mimeType,
-                        totalSize = totalSize,
-                        startByte = startByte,
-                        endByte = endByte,
-                        hasRange = rangeHeader != null
-                    )
-                    true
-                },
-                onChunk = { buffer, length ->
-                    try {
-                        output.write(buffer, 0, length)
+            var smbErr: String? = null
+            if (!entry.smbUnavailable) {
+                smbErr = NasProtocolProbeHelper.statAndStreamSmbFileRange(
+                    requestJson = entry.requestJson,
+                    rangeStart = rangeStart,
+                    rangeEnd = rangeEnd,
+                    isHeadOnly = isHead,
+                    allowLocalSelfSignedTls = entry.allowLocalSelfSignedTls,
+                    configureTrust = entry.configureTrust,
+                    onMetadata = { totalSize, startByte, endByte ->
+                        metadataSent = true
+                        writeStreamHeaders(
+                            output = output,
+                            mimeType = entry.mimeType,
+                            totalSize = totalSize,
+                            startByte = startByte,
+                            endByte = endByte,
+                            hasRange = rangeHeader != null
+                        )
                         true
-                    } catch (_: Exception) {
-                        false
+                    },
+                    onChunk = { buffer, length ->
+                        try {
+                            output.write(buffer, 0, length)
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
                     }
-                }
-            )
+                )
+            }
 
             if (metadataSent) {
                 try { output.flush() } catch (_: Exception) {}
@@ -238,14 +285,54 @@ class LocalMediaProxyServer {
             if (conn != null) {
                 try {
                     val code = conn.responseCode
-                    if (code in 200..299) {
+                    val respContentType = (conn.contentType ?: "").lowercase(Locale.US)
+                    val isInvalidErrorPayload =
+                        respContentType.startsWith("text/html") ||
+                            respContentType.startsWith("application/json")
+                    if (code in 200..299 && !isInvalidErrorPayload) {
+                        entry.smbUnavailable = true
                         val contentLen = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
                         val contentRange = conn.getHeaderField("Content-Range")
+                        val upstreamStream = if (isHead) null else conn.inputStream
+
+                        if (code == 200 && rangeStart != null && rangeStart > 0L) {
+                            if (contentLen > rangeStart) {
+                                val effEnd = (rangeEnd ?: (contentLen - 1L)).coerceIn(rangeStart, contentLen - 1L)
+                                val bytesToSend = effEnd - rangeStart + 1L
+                                val sb = StringBuilder()
+                                sb.append("HTTP/1.1 206 Partial Content\r\n")
+                                sb.append("Content-Type: ").append(entry.mimeType).append("\r\n")
+                                sb.append("Accept-Ranges: bytes\r\n")
+                                sb.append("Access-Control-Allow-Origin: *\r\n")
+                                sb.append("Content-Range: bytes ").append(rangeStart).append('-').append(effEnd).append('/').append(contentLen).append("\r\n")
+                                sb.append("Content-Length: ").append(bytesToSend).append("\r\n")
+                                sb.append("Connection: close\r\n\r\n")
+                                output.write(sb.toString().toByteArray(Charsets.UTF_8))
+                                if (!isHead && upstreamStream != null) {
+                                    if (skipExactBytes(upstreamStream, rangeStart)) {
+                                        copyExactBytes(upstreamStream, output, bytesToSend)
+                                    }
+                                }
+                                output.flush()
+                                return
+                            }
+                            if (contentLen in 0L..rangeStart) {
+                                sendSimpleResponse(
+                                    output,
+                                    416,
+                                    "Range Not Satisfiable",
+                                    "text/plain",
+                                    "Requested range exceeds content length"
+                                )
+                                return
+                            }
+                        }
+
                         val statusLine = if (code == 206) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
                         val sb = StringBuilder()
                         sb.append(statusLine).append("\r\n")
                         sb.append("Content-Type: ").append(entry.mimeType).append("\r\n")
-                        sb.append("Accept-Ranges: bytes\r\n")
+                        sb.append("Accept-Ranges: ").append(if (contentLen > 0L || code == 206) "bytes" else "none").append("\r\n")
                         sb.append("Access-Control-Allow-Origin: *\r\n")
                         if (!contentRange.isNullOrBlank()) {
                             sb.append("Content-Range: ").append(contentRange).append("\r\n")
@@ -255,11 +342,10 @@ class LocalMediaProxyServer {
                         }
                         sb.append("Connection: close\r\n\r\n")
                         output.write(sb.toString().toByteArray(Charsets.UTF_8))
-                        if (!isHead) {
+                        if (!isHead && upstreamStream != null) {
                             val buf = ByteArray(32768)
-                            val stream = conn.inputStream
                             while (true) {
-                                val read = stream.read(buf)
+                                val read = upstreamStream.read(buf)
                                 if (read <= 0) break
                                 output.write(buf, 0, read)
                             }
@@ -285,6 +371,163 @@ class LocalMediaProxyServer {
         }
     }
 
+    private fun handleOfflineUpload(
+        input: InputStream,
+        output: OutputStream,
+        rawFileName: String,
+        contentLength: Long?
+    ) {
+        val baseDir = cacheDir ?: run {
+            sendSimpleResponse(
+                output,
+                500,
+                "Internal Server Error",
+                "application/json",
+                JSONObject().put("ok", false).put("error", "Cache-Verzeichnis nicht verfügbar.").toString()
+            )
+            return
+        }
+        val len = contentLength ?: -1L
+        if (len <= 0L) {
+            sendSimpleResponse(
+                output,
+                400,
+                "Bad Request",
+                "application/json",
+                JSONObject().put("ok", false).put("error", "Content-Length erforderlich.").toString()
+            )
+            return
+        }
+
+        val offlineDir = File(baseDir, "offline_play").apply { mkdirs() }
+        pruneOldOfflineFiles(offlineDir)
+
+        val safeFileName = rawFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "media.mp4" }
+        val mimeType = inferMimeType(safeFileName)
+        val token = UUID.randomUUID().toString().replace("-", "")
+        val targetFile = File(offlineDir, "${token}_$safeFileName")
+
+        try {
+            FileOutputStream(targetFile).use { fos ->
+                copyExactBytes(input, fos, len)
+                fos.flush()
+            }
+            offlineRegistry[token] = OfflineFileEntry(
+                token = token,
+                file = targetFile,
+                mimeType = mimeType
+            )
+            val encodedFileName = URLEncoder.encode(safeFileName, "UTF-8").replace("+", "%20")
+            val port = ensureStarted()
+            val url = "http://127.0.0.1:$port/offline-file/$token/$encodedFileName"
+            sendSimpleResponse(
+                output,
+                200,
+                "OK",
+                "application/json",
+                JSONObject()
+                    .put("ok", true)
+                    .put("url", url)
+                    .put("mimeType", mimeType)
+                    .toString()
+            )
+        } catch (e: Exception) {
+            runCatching { targetFile.delete() }
+            sendSimpleResponse(
+                output,
+                500,
+                "Internal Server Error",
+                "application/json",
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", e.message ?: "Offline-Datei konnte nicht gepuffert werden.")
+                    .toString()
+            )
+        }
+    }
+
+    private fun handleOfflineFileStream(
+        output: OutputStream,
+        token: String,
+        rangeHeader: String?,
+        isHead: Boolean
+    ) {
+        val entry = offlineRegistry[token]
+        if (entry == null || !entry.file.exists()) {
+            sendSimpleResponse(output, 404, "Not Found", "text/plain", "Offline file not found")
+            return
+        }
+        val totalSize = entry.file.length()
+        val (rangeStart, rangeEnd) = parseRangeHeader(rangeHeader)
+        val startByte = if (totalSize <= 0L) 0L else (rangeStart ?: 0L).coerceIn(0L, totalSize - 1L)
+        val endByte = if (totalSize <= 0L) -1L else (rangeEnd ?: (totalSize - 1L)).coerceIn(startByte, totalSize - 1L)
+
+        writeStreamHeaders(
+            output = output,
+            mimeType = entry.mimeType,
+            totalSize = totalSize,
+            startByte = startByte,
+            endByte = endByte,
+            hasRange = rangeHeader != null
+        )
+
+        if (!isHead && totalSize > 0L && endByte >= startByte) {
+            RandomAccessFile(entry.file, "r").use { raf ->
+                raf.seek(startByte)
+                var remaining = endByte - startByte + 1L
+                val buf = ByteArray(32768)
+                while (remaining > 0L) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val read = raf.read(buf, 0, toRead)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                    remaining -= read
+                }
+            }
+        }
+        output.flush()
+    }
+
+    private fun pruneOldOfflineFiles(offlineDir: File) {
+        val now = System.currentTimeMillis()
+        val maxAgeMs = 4L * 60L * 60L * 1000L
+        offlineRegistry.entries.removeIf { (_, entry) ->
+            val expired = (now - entry.createdAtMs) > maxAgeMs || !entry.file.exists()
+            if (expired) runCatching { entry.file.delete() }
+            expired
+        }
+        val files = offlineDir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
+        if (files.size > 10) {
+            files.drop(10).forEach { f ->
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    private fun skipExactBytes(input: InputStream, bytesToSkip: Long): Boolean {
+        var remaining = bytesToSkip
+        val scratch = ByteArray(16384)
+        while (remaining > 0L) {
+            val chunk = minOf(scratch.size.toLong(), remaining).toInt()
+            val read = input.read(scratch, 0, chunk)
+            if (read <= 0) return false
+            remaining -= read
+        }
+        return true
+    }
+
+    private fun copyExactBytes(input: InputStream, output: OutputStream, bytesToCopy: Long) {
+        var remaining = bytesToCopy
+        val buf = ByteArray(32768)
+        while (remaining > 0L) {
+            val chunk = minOf(buf.size.toLong(), remaining).toInt()
+            val read = input.read(buf, 0, chunk)
+            if (read <= 0) break
+            output.write(buf, 0, read)
+            remaining -= read
+        }
+    }
+
     private fun writeStreamHeaders(
         output: OutputStream,
         mimeType: String,
@@ -300,7 +543,7 @@ class LocalMediaProxyServer {
         sb.append("Content-Type: ").append(mimeType).append("\r\n")
         sb.append("Accept-Ranges: bytes\r\n")
         sb.append("Access-Control-Allow-Origin: *\r\n")
-        sb.append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n")
+        sb.append("Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n")
         sb.append("Access-Control-Allow-Headers: Range, Content-Type\r\n")
         sb.append("Cache-Control: no-store\r\n")
         if (isPartial) {
@@ -323,6 +566,8 @@ class LocalMediaProxyServer {
             "HTTP/1.1 $status $reason\r\n" +
                 "Content-Type: $contentType; charset=utf-8\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
+                "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n" +
+                "Access-Control-Allow-Headers: Range, Content-Type\r\n" +
                 "Content-Length: ${bytes.size}\r\n" +
                 "Connection: close\r\n\r\n"
             ).toByteArray(Charsets.UTF_8)
