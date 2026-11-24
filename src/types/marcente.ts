@@ -1675,8 +1675,17 @@ export interface OfflineDownloadEntry {
     nasPath: string;
     fileSize: string;
     screenshotUrl?: string;
+    watched?: boolean;
   };
   mediaSnapshot: NasMediaItem;
+}
+
+export interface DeviceStorageConsentState {
+  granted: boolean;
+  grantedAt?: string;
+  storageMode: 'device_app_storage' | 'device_folder';
+  folderLabel: string;
+  persistedStorage?: boolean;
 }
 
 export interface OfflineDownloadProgress {

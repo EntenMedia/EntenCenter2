@@ -9,7 +9,9 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -41,7 +43,10 @@ import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HostnameVerifier
@@ -59,6 +64,11 @@ class MainActivity : ComponentActivity() {
         private const val KEY_ONBOARDING_BUFFER = "onboarding_buffer_v1"
         private const val KEY_SHARED_CERT_PEM = "shared_nas_cert_pem"
         private const val KEY_ALLOW_LOCAL_SELF_SIGNED_TLS = "allow_local_self_signed_tls"
+        private const val KEY_STORAGE_CONSENT_GRANTED = "device_storage_consent_granted"
+        private const val KEY_STORAGE_CONSENT_AT = "device_storage_consent_at"
+        private const val KEY_STORAGE_MODE = "device_storage_mode"
+        private const val KEY_STORAGE_TREE_URI = "device_storage_tree_uri"
+        private const val KEY_STORAGE_FOLDER_LABEL = "device_storage_folder_label"
         private const val APP_HOST = "app.entencenter.local"
     }
 
@@ -110,6 +120,74 @@ class MainActivity : ComponentActivity() {
             } else {
                 req.deny()
             }
+        }
+    }
+
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val anyGranted = results.values.any { it } || hasNativeStoragePermissions()
+        if (anyGranted) {
+            prefs().edit()
+                .putBoolean(KEY_STORAGE_CONSENT_GRANTED, true)
+                .putString(KEY_STORAGE_CONSENT_AT, nowIsoUtc())
+                .putString(KEY_STORAGE_MODE, "device_app_storage")
+                .putString(KEY_STORAGE_FOLDER_LABEL, "Gerätespeicher (App-Speicher & Medien)")
+                .apply()
+            dispatchStorageConsentToWebView(
+                message = "Gerätezugriff genehmigt.",
+                denied = false,
+                cancelled = false
+            )
+        } else {
+            prefs().edit()
+                .putBoolean(KEY_STORAGE_CONSENT_GRANTED, false)
+                .apply()
+            dispatchStorageConsentToWebView(
+                message = "Gerätezugriff wurde im Systemdialog nicht genehmigt.",
+                denied = true,
+                cancelled = false
+            )
+        }
+    }
+
+    private val storageFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            val tookRw = runCatching {
+                contentResolver.takePersistableUriPermission(treeUri, rwFlags)
+                true
+            }.getOrDefault(false)
+            if (!tookRw) {
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
+            val folderName = resolveTreeFolderDisplayName(treeUri)
+            val label = "Geräteordner: $folderName"
+            prefs().edit()
+                .putBoolean(KEY_STORAGE_CONSENT_GRANTED, true)
+                .putString(KEY_STORAGE_CONSENT_AT, nowIsoUtc())
+                .putString(KEY_STORAGE_MODE, "device_folder")
+                .putString(KEY_STORAGE_TREE_URI, treeUri.toString())
+                .putString(KEY_STORAGE_FOLDER_LABEL, label)
+                .apply()
+            dispatchStorageConsentToWebView(
+                message = "Speicherort „$label“ freigegeben.",
+                denied = false,
+                cancelled = false
+            )
+        } else {
+            dispatchStorageConsentToWebView(
+                message = "Ordnerauswahl abgebrochen.",
+                denied = false,
+                cancelled = true
+            )
         }
     }
 
@@ -413,6 +491,121 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun nowIsoUtc(): String =
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date())
+
+    private fun requiredStoragePermissions(): Array<String> = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_AUDIO,
+            Manifest.permission.READ_MEDIA_IMAGES
+        )
+        Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q -> arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        )
+        else -> arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        )
+    }
+
+    private fun hasNativeStoragePermissions(): Boolean =
+        requiredStoragePermissions().any { perm ->
+            ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        }
+
+    private fun resolveTreeFolderDisplayName(treeUri: Uri): String {
+        val treeDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        if (!treeDocId.isNullOrBlank()) {
+            val docUri = runCatching {
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+            }.getOrNull()
+            if (docUri != null) {
+                runCatching {
+                    contentResolver.query(
+                        docUri,
+                        arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                            if (idx >= 0) {
+                                val name = cursor.getString(idx)?.trim()
+                                if (!name.isNullOrEmpty()) return name
+                            }
+                        }
+                    }
+                }
+            }
+            val tail = treeDocId.substringAfterLast(':').substringAfterLast('/').trim()
+            if (tail.isNotEmpty()) return tail
+        }
+        return treeUri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')
+            ?.takeIf { it.isNotBlank() } ?: "Geräteordner"
+    }
+
+    private fun isPersistedTreeUriAccessible(rawUri: String): Boolean {
+        if (rawUri.isBlank()) return false
+        val parsed = runCatching { Uri.parse(rawUri) }.getOrNull() ?: return false
+        return contentResolver.persistedUriPermissions.any { perm ->
+            perm.uri == parsed && perm.isReadPermission
+        }
+    }
+
+    private fun buildStorageConsentJsonObj(
+        message: String? = null,
+        denied: Boolean = false,
+        cancelled: Boolean = false
+    ): JSONObject {
+        val p = prefs()
+        val storedGranted = p.getBoolean(KEY_STORAGE_CONSENT_GRANTED, false)
+        val mode = if (p.getString(KEY_STORAGE_MODE, "device_app_storage") == "device_folder") {
+            "device_folder"
+        } else {
+            "device_app_storage"
+        }
+        val treeUri = p.getString(KEY_STORAGE_TREE_URI, "") ?: ""
+        val nativeGranted = hasNativeStoragePermissions()
+        val folderAccessible = mode == "device_folder" && isPersistedTreeUriAccessible(treeUri)
+        val effectiveGranted = storedGranted && (mode == "device_app_storage" || folderAccessible)
+        val label = p.getString(KEY_STORAGE_FOLDER_LABEL, null)?.takeIf { it.isNotBlank() }
+            ?: if (effectiveGranted) "Gerätespeicher (App-Speicher & Medien)" else "Noch nicht freigegeben"
+        return JSONObject()
+            .put("granted", effectiveGranted)
+            .put("grantedAt", p.getString(KEY_STORAGE_CONSENT_AT, "") ?: "")
+            .put("storageMode", mode)
+            .put("folderLabel", label)
+            .put("persistedStorage", true)
+            .put("hasNativePermissions", nativeGranted)
+            .put("denied", denied)
+            .put("cancelled", cancelled)
+            .apply {
+                if (!message.isNullOrBlank()) {
+                    put("message", message)
+                }
+            }
+    }
+
+    private fun dispatchStorageConsentToWebView(
+        message: String? = null,
+        denied: Boolean = false,
+        cancelled: Boolean = false
+    ) {
+        val payload = buildStorageConsentJsonObj(message = message, denied = denied, cancelled = cancelled).toString()
+        if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+            webView.post {
+                if (!isDestroyed && !isFinishing) {
+                    val js = "window.__entencenterStorageConsent=$payload;window.dispatchEvent(new CustomEvent('entencenter-storage-consent',{detail:$payload}));"
+                    webView.evaluateJavascript(js, null)
+                }
+            }
+        }
+    }
 
     private fun getAllowSelfSignedFlag(): Boolean =
         prefs().getBoolean(KEY_ALLOW_LOCAL_SELF_SIGNED_TLS, true)
@@ -942,5 +1135,144 @@ class MainActivity : ComponentActivity() {
         @Keep
         @JavascriptInterface
         fun getChromecastSessionState(): String = chromecastHelper.getSessionStateJson()
+
+        @Keep
+        @JavascriptInterface
+        fun getDeviceStorageConsentState(): String =
+            buildStorageConsentJsonObj().toString()
+
+        @Keep
+        @JavascriptInterface
+        fun requestDeviceStorageAccess(): Boolean {
+            if (hasNativeStoragePermissions()) {
+                val existingMode = prefs().getString(KEY_STORAGE_MODE, "device_app_storage")
+                val existingLabel = prefs().getString(KEY_STORAGE_FOLDER_LABEL, null)
+                prefs().edit()
+                    .putBoolean(KEY_STORAGE_CONSENT_GRANTED, true)
+                    .putString(KEY_STORAGE_CONSENT_AT, nowIsoUtc())
+                    .putString(
+                        KEY_STORAGE_MODE,
+                        if (existingMode == "device_folder") "device_folder" else "device_app_storage"
+                    )
+                    .putString(
+                        KEY_STORAGE_FOLDER_LABEL,
+                        existingLabel?.takeIf { it.isNotBlank() }
+                            ?: "Gerätespeicher (App-Speicher & Medien)"
+                    )
+                    .apply()
+                dispatchStorageConsentToWebView(
+                    message = "Gerätezugriff für EntenCenter bestätigt.",
+                    denied = false,
+                    cancelled = false
+                )
+                return true
+            }
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) {
+                    storagePermissionLauncher.launch(requiredStoragePermissions())
+                }
+            }
+            return true
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun pickDeviceDownloadFolder(): Boolean {
+            runOnUiThread {
+                if (!isDestroyed && !isFinishing) {
+                    runCatching {
+                        storageFolderLauncher.launch(null)
+                    }.onFailure {
+                        dispatchStorageConsentToWebView(
+                            message = "System-Ordnerauswahl konnte nicht geöffnet werden.",
+                            denied = false,
+                            cancelled = true
+                        )
+                    }
+                }
+            }
+            return true
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun verifyDeviceStorageLocation(): String {
+            val p = prefs()
+            val mode = p.getString(KEY_STORAGE_MODE, "device_app_storage")
+            val rawTree = p.getString(KEY_STORAGE_TREE_URI, "") ?: ""
+            if (mode == "device_folder" && rawTree.isNotBlank()) {
+                val parsed = runCatching { Uri.parse(rawTree) }.getOrNull()
+                if (parsed != null && isPersistedTreeUriAccessible(rawTree)) {
+                    val folderName = resolveTreeFolderDisplayName(parsed)
+                    var fileCount = 0
+                    runCatching {
+                        val treeDocId = DocumentsContract.getTreeDocumentId(parsed)
+                        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(parsed, treeDocId)
+                        contentResolver.query(
+                            childrenUri,
+                            arrayOf(
+                                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                                DocumentsContract.Document.COLUMN_MIME_TYPE
+                            ),
+                            null,
+                            null,
+                            null
+                        )?.use { cursor ->
+                            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                            while (cursor.moveToNext()) {
+                                val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                                if (mime != DocumentsContract.Document.MIME_TYPE_DIR) {
+                                    fileCount += 1
+                                }
+                            }
+                        }
+                    }
+                    return JSONObject()
+                        .put("accessible", true)
+                        .put("fileCount", fileCount)
+                        .put("folderName", folderName)
+                        .toString()
+                }
+                return JSONObject()
+                    .put("accessible", false)
+                    .put("fileCount", 0)
+                    .put("folderName", JSONObject.NULL)
+                    .toString()
+            }
+            val granted = p.getBoolean(KEY_STORAGE_CONSENT_GRANTED, false)
+            return JSONObject()
+                .put("accessible", granted)
+                .put("fileCount", 0)
+                .put("folderName", JSONObject.NULL)
+                .toString()
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun revokeDeviceStorageAccess(): Boolean {
+            val rawTree = prefs().getString(KEY_STORAGE_TREE_URI, "") ?: ""
+            if (rawTree.isNotBlank()) {
+                runCatching {
+                    val uri = Uri.parse(rawTree)
+                    contentResolver.releasePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                }
+            }
+            prefs().edit()
+                .remove(KEY_STORAGE_CONSENT_GRANTED)
+                .remove(KEY_STORAGE_CONSENT_AT)
+                .remove(KEY_STORAGE_MODE)
+                .remove(KEY_STORAGE_TREE_URI)
+                .remove(KEY_STORAGE_FOLDER_LABEL)
+                .apply()
+            dispatchStorageConsentToWebView(
+                message = "Gerätezugriff widerrufen.",
+                denied = false,
+                cancelled = false
+            )
+            return true
+        }
     }
 }

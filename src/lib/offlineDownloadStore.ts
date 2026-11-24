@@ -1,4 +1,5 @@
 import {
+  DeviceStorageConsentState,
   NasMediaItem,
   NasSeriesEpisode,
   OfflineDownloadEntry,
@@ -7,13 +8,362 @@ import {
 import { inferMimeTypeFromPath } from './nasClient';
 
 const DB_NAME = 'entencenter_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_ENTRIES = 'entries';
 const STORE_BLOBS = 'blobs';
+const STORE_HANDLES = 'handles';
+const DEVICE_FOLDER_HANDLE_KEY = 'primary_device_folder';
+const STORAGE_CONSENT_KEY = 'entencenter_device_storage_consent_v1';
 
 interface StoredBlobRecord {
   downloadKey: string;
   blob: Blob;
+}
+
+interface StoredHandleRecord {
+  id: string;
+  handle: FileSystemDirectoryHandle;
+}
+
+interface DirectoryPickerWindow extends Window {
+  showDirectoryPicker?: (options?: {
+    id?: string;
+    mode?: 'read' | 'readwrite';
+    startIn?: string;
+  }) => Promise<FileSystemDirectoryHandle>;
+  EntenCenterAndroid?: {
+    isNativeApp?: () => boolean;
+    getDeviceStorageConsentState?: () => string;
+    requestDeviceStorageAccess?: () => boolean;
+    pickDeviceDownloadFolder?: () => boolean;
+    verifyDeviceStorageLocation?: () => string;
+    revokeDeviceStorageAccess?: () => boolean;
+  };
+}
+
+interface AndroidStorageConsentEventDetail {
+  granted?: boolean;
+  grantedAt?: string;
+  storageMode?: 'device_app_storage' | 'device_folder';
+  folderLabel?: string;
+  persistedStorage?: boolean;
+  hasNativePermissions?: boolean;
+  denied?: boolean;
+  cancelled?: boolean;
+  message?: string;
+}
+
+interface PermissionAwareDirectoryHandle extends FileSystemDirectoryHandle {
+  queryPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<PermissionState>;
+  requestPermission?: (descriptor?: { mode?: 'read' | 'readwrite' }) => Promise<PermissionState>;
+}
+
+const DEFAULT_CONSENT: DeviceStorageConsentState = {
+  granted: false,
+  storageMode: 'device_app_storage',
+  folderLabel: 'Noch nicht freigegeben',
+};
+
+function getAndroidStorageBridge() {
+  if (typeof window === 'undefined') return undefined;
+  const android = (window as DirectoryPickerWindow).EntenCenterAndroid;
+  if (!android?.isNativeApp?.()) return undefined;
+  if (
+    typeof android.getDeviceStorageConsentState !== 'function' &&
+    typeof android.requestDeviceStorageAccess !== 'function'
+  ) {
+    return undefined;
+  }
+  return android;
+}
+
+export function supportsDirectoryPicker(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof (window as DirectoryPickerWindow).showDirectoryPicker === 'function') {
+    return true;
+  }
+  return typeof getAndroidStorageBridge()?.pickDeviceDownloadFolder === 'function';
+}
+
+function normalizeConsentPayload(
+  parsed: Partial<DeviceStorageConsentState> | null | undefined
+): DeviceStorageConsentState {
+  if (!parsed) return DEFAULT_CONSENT;
+  return {
+    granted: Boolean(parsed.granted),
+    grantedAt: parsed.grantedAt || undefined,
+    storageMode: parsed.storageMode === 'device_folder' ? 'device_folder' : 'device_app_storage',
+    folderLabel:
+      typeof parsed.folderLabel === 'string' && parsed.folderLabel.trim().length > 0
+        ? parsed.folderLabel
+        : parsed.granted
+          ? 'Gerätespeicher (App-Cache)'
+          : 'Noch nicht freigegeben',
+    persistedStorage: parsed.persistedStorage,
+  };
+}
+
+export function getDeviceStorageConsent(): DeviceStorageConsentState {
+  if (typeof window === 'undefined') return DEFAULT_CONSENT;
+  const android = getAndroidStorageBridge();
+  if (android?.getDeviceStorageConsentState) {
+    try {
+      const nativeRaw = android.getDeviceStorageConsentState();
+      if (nativeRaw) {
+        const normalized = normalizeConsentPayload(
+          JSON.parse(nativeRaw) as Partial<DeviceStorageConsentState>
+        );
+        saveDeviceStorageConsent(normalized);
+        return normalized;
+      }
+    } catch {
+      // Fallback to localStorage below
+    }
+  }
+  try {
+    const raw = window.localStorage.getItem(STORAGE_CONSENT_KEY);
+    if (!raw) return DEFAULT_CONSENT;
+    return normalizeConsentPayload(JSON.parse(raw) as Partial<DeviceStorageConsentState>);
+  } catch {
+    return DEFAULT_CONSENT;
+  }
+}
+
+function saveDeviceStorageConsent(consent: DeviceStorageConsentState): DeviceStorageConsentState {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(STORAGE_CONSENT_KEY, JSON.stringify(consent));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return consent;
+}
+
+function waitForNativeStorageConsentEvent(
+  invokeNative: () => boolean
+): Promise<AndroidStorageConsentEventDetail> {
+  return new Promise((resolve, reject) => {
+    if (typeof window === 'undefined') {
+      reject(new Error('Kein Browser-Fenster verfügbar.'));
+      return;
+    }
+    let settled = false;
+    const cleanup = () => {
+      window.removeEventListener('entencenter-storage-consent', onConsentEvent as EventListener);
+      window.clearTimeout(timeoutId);
+    };
+    const onConsentEvent = (event: Event) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const detail = (event as CustomEvent<AndroidStorageConsentEventDetail>).detail ?? {};
+      resolve(detail);
+    };
+    const timeoutId = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(normalizeConsentPayload(getDeviceStorageConsent()));
+    }, 120000);
+
+    window.addEventListener('entencenter-storage-consent', onConsentEvent as EventListener);
+    let started = false;
+    try {
+      started = invokeNative();
+    } catch (err) {
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error('Gerätezugriff konnte nicht angefordert werden.'));
+      return;
+    }
+    if (!started) {
+      settled = true;
+      cleanup();
+      reject(new Error('Gerätezugriffsdialog konnte nicht gestartet werden.'));
+    }
+  });
+}
+
+async function requestPersistentBrowserStorage(): Promise<boolean> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+      return await navigator.storage.persist();
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export async function approveDeviceAppStorage(): Promise<DeviceStorageConsentState> {
+  const android = getAndroidStorageBridge();
+  if (android?.requestDeviceStorageAccess) {
+    const detail = await waitForNativeStorageConsentEvent(() =>
+      android.requestDeviceStorageAccess!()
+    );
+    const consent = saveDeviceStorageConsent(normalizeConsentPayload(detail));
+    if (detail.denied || !consent.granted) {
+      throw new Error(
+        detail.message || 'Der Zugriff auf den Gerätespeicher wurde im Systemdialog abgelehnt.'
+      );
+    }
+    return consent;
+  }
+
+  const persisted = await requestPersistentBrowserStorage();
+  return saveDeviceStorageConsent({
+    granted: true,
+    grantedAt: new Date().toISOString(),
+    storageMode: 'device_app_storage',
+    folderLabel: 'Gerätespeicher (App-Cache)',
+    persistedStorage: persisted,
+  });
+}
+
+export async function revokeDeviceStorageConsent(): Promise<DeviceStorageConsentState> {
+  const android = getAndroidStorageBridge();
+  if (android?.revokeDeviceStorageAccess) {
+    try {
+      android.revokeDeviceStorageAccess();
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    const db = await openOfflineDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_HANDLES, 'readwrite');
+      tx.objectStore(STORE_HANDLES).delete(DEVICE_FOLDER_HANDLE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
+  }
+  return saveDeviceStorageConsent(DEFAULT_CONSENT);
+}
+
+export async function pickAndAuthorizeDeviceFolder(): Promise<DeviceStorageConsentState> {
+  const android = getAndroidStorageBridge();
+  if (android?.pickDeviceDownloadFolder) {
+    const detail = await waitForNativeStorageConsentEvent(() =>
+      android.pickDeviceDownloadFolder!()
+    );
+    if (detail.cancelled) {
+      throw new Error(detail.message || 'Ordnerauswahl abgebrochen.');
+    }
+    const consent = saveDeviceStorageConsent(normalizeConsentPayload(detail));
+    if (!consent.granted) {
+      throw new Error(detail.message || 'Der Geräteordner wurde nicht freigegeben.');
+    }
+    return consent;
+  }
+
+  if (typeof (window as DirectoryPickerWindow).showDirectoryPicker !== 'function') {
+    return approveDeviceAppStorage();
+  }
+  const picker = (window as DirectoryPickerWindow).showDirectoryPicker!;
+  const handle = (await picker({
+    id: 'entencenter-downloads',
+    mode: 'readwrite',
+  })) as PermissionAwareDirectoryHandle;
+
+  if (handle.requestPermission) {
+    const perm = await handle.requestPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') {
+      throw new Error('Der Zugriff auf den gewählten Geräteordner wurde nicht genehmigt.');
+    }
+  }
+
+  const db = await openOfflineDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_HANDLES, 'readwrite');
+    tx.objectStore(STORE_HANDLES).put({
+      id: DEVICE_FOLDER_HANDLE_KEY,
+      handle,
+    } satisfies StoredHandleRecord);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () =>
+      reject(tx.error ?? new Error('Speicherordner-Freigabe konnte nicht gespeichert werden.'));
+  });
+
+  const persisted = await requestPersistentBrowserStorage();
+  return saveDeviceStorageConsent({
+    granted: true,
+    grantedAt: new Date().toISOString(),
+    storageMode: 'device_folder',
+    folderLabel: `Geräteordner: ${handle.name}`,
+    persistedStorage: persisted,
+  });
+}
+
+async function getSavedDirectoryHandle(): Promise<PermissionAwareDirectoryHandle | null> {
+  try {
+    const db = await openOfflineDb();
+    const record = await new Promise<StoredHandleRecord | undefined>((resolve) => {
+      const tx = db.transaction(STORE_HANDLES, 'readonly');
+      const req = tx.objectStore(STORE_HANDLES).get(DEVICE_FOLDER_HANDLE_KEY);
+      req.onsuccess = () => resolve(req.result as StoredHandleRecord | undefined);
+      req.onerror = () => resolve(undefined);
+    });
+    const handle = record?.handle as PermissionAwareDirectoryHandle | undefined;
+    if (!handle) return null;
+    if (handle.queryPermission) {
+      const perm = await handle.queryPermission({ mode: 'readwrite' });
+      if (perm !== 'granted') return null;
+    }
+    return handle;
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyAndSyncAuthorizedDeviceFolder(): Promise<{
+  accessible: boolean;
+  fileCount: number;
+  folderName: string | null;
+}> {
+  const android = getAndroidStorageBridge();
+  if (android?.verifyDeviceStorageLocation) {
+    try {
+      const raw = android.verifyDeviceStorageLocation();
+      const parsed = JSON.parse(raw) as {
+        accessible?: boolean;
+        fileCount?: number;
+        folderName?: string | null;
+      };
+      return {
+        accessible: Boolean(parsed.accessible),
+        fileCount: typeof parsed.fileCount === 'number' ? parsed.fileCount : 0,
+        folderName: typeof parsed.folderName === 'string' ? parsed.folderName : null,
+      };
+    } catch {
+      // Fallback below
+    }
+  }
+
+  const handle = await getSavedDirectoryHandle();
+  const handleWithValues = handle as
+    | (PermissionAwareDirectoryHandle & { values?: () => AsyncIterable<FileSystemHandle> })
+    | null;
+  if (!handleWithValues || typeof handleWithValues.values !== 'function') {
+    const consent = getDeviceStorageConsent();
+    return {
+      accessible: consent.granted,
+      fileCount: 0,
+      folderName: null,
+    };
+  }
+  let count = 0;
+  for await (const child of handleWithValues.values()) {
+    if (child.kind === 'file') count += 1;
+  }
+  return {
+    accessible: true,
+    fileCount: count,
+    folderName: handleWithValues.name,
+  };
 }
 
 export function makeOfflineDownloadKey(
@@ -73,6 +423,9 @@ function openOfflineDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_BLOBS)) {
         db.createObjectStore(STORE_BLOBS, { keyPath: 'downloadKey' });
+      }
+      if (!db.objectStoreNames.contains(STORE_HANDLES)) {
+        db.createObjectStore(STORE_HANDLES, { keyPath: 'id' });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -170,9 +523,23 @@ export async function getOfflineBlobUrl(
     getOfflineDownloadEntry(downloadKey),
     getOfflineDownloadBlob(downloadKey),
   ]);
-  if (!entry || !blob) return null;
-  const url = URL.createObjectURL(blob);
-  return { url, entry };
+  if (!entry) return null;
+  if (blob) {
+    const url = URL.createObjectURL(blob);
+    return { url, entry };
+  }
+  const dirHandle = await getSavedDirectoryHandle();
+  if (dirHandle && entry.fileName) {
+    try {
+      const fileHandle = await dirHandle.getFileHandle(entry.fileName);
+      const file = await fileHandle.getFile();
+      const url = URL.createObjectURL(file);
+      return { url, entry };
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export async function downloadMediaForOffline(options: {
@@ -258,10 +625,24 @@ export async function downloadMediaForOffline(options: {
   } else if (item.coverUrl && !item.coverUrl.startsWith('data:image/svg')) {
     try {
       storedBlob = await fetchBlobWithProgress(item.coverUrl, 'image/jpeg', () => {});
-      hasMediaBlob = false; // Cover-Vorschau ohne echte NAS-Video/Audio-Quelldatei
+      hasMediaBlob = false;
     } catch {
       storedBlob = null;
       hasMediaBlob = false;
+    }
+  }
+
+  if (storedBlob) {
+    const dirHandle = await getSavedDirectoryHandle();
+    if (dirHandle) {
+      try {
+        const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+        const writable = await fileHandle.createWritable();
+        await writable.write(storedBlob);
+        await writable.close();
+      } catch {
+        // Fallback bleibt in IndexedDB gespeichert
+      }
     }
   }
 
@@ -314,6 +695,7 @@ export async function downloadMediaForOffline(options: {
           nasPath: episode.nasPath,
           fileSize: episode.fileSize,
           screenshotUrl: episode.screenshotUrl,
+          watched: episode.watched,
         }
       : undefined,
     mediaSnapshot: snapshot,
@@ -336,7 +718,72 @@ export async function downloadMediaForOffline(options: {
   return entry;
 }
 
+export async function updateOfflineDownloadWatchedState(
+  mediaId: string,
+  scope: 'item' | 'episode',
+  watched: boolean,
+  episode?: { season: number; episode: number }
+): Promise<void> {
+  const all = await listOfflineDownloads();
+  const matching = all.filter((entry) => {
+    if (entry.mediaId !== mediaId) return false;
+    if (scope === 'episode' && episode) {
+      return (
+        entry.episode?.season === episode.season &&
+        entry.episode?.episode === episode.episode
+      );
+    }
+    return true;
+  });
+  if (matching.length === 0) return;
+
+  const nowIso = new Date().toISOString();
+  const db = await openOfflineDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_ENTRIES, 'readwrite');
+    const store = tx.objectStore(STORE_ENTRIES);
+    for (const entry of matching) {
+      const nextDuration = Math.max(1, entry.totalDurationMinutes || entry.mediaSnapshot.totalDurationMinutes || 60);
+      const updatedEpisode = entry.episode
+        ? {
+            ...entry.episode,
+            watched,
+          }
+        : undefined;
+      const updatedSnapshot: NasMediaItem = {
+        ...entry.mediaSnapshot,
+        watchedMinutes: watched ? nextDuration : 0,
+        lastWatchedAt: watched ? nowIso : null,
+        watchedWithoutDate: false,
+        episodes: entry.mediaSnapshot.episodes?.map((ep) => {
+          if (scope === 'episode' && episode) {
+            return ep.season === episode.season && ep.episode === episode.episode
+              ? { ...ep, watched }
+              : ep;
+          }
+          return { ...ep, watched };
+        }),
+      };
+      store.put({
+        ...entry,
+        episode: updatedEpisode,
+        mediaSnapshot: updatedSnapshot,
+      } satisfies OfflineDownloadEntry);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () =>
+      reject(tx.error ?? new Error('Gesehen-Status für Downloads konnte nicht gespeichert werden.'));
+  });
+}
+
 export async function deleteOfflineDownload(downloadKey: string): Promise<void> {
+  const entry = await getOfflineDownloadEntry(downloadKey).catch(() => undefined);
+  if (entry?.fileName) {
+    const dirHandle = await getSavedDirectoryHandle();
+    if (dirHandle) {
+      await dirHandle.removeEntry(entry.fileName).catch(() => null);
+    }
+  }
   const db = await openOfflineDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([STORE_ENTRIES, STORE_BLOBS], 'readwrite');
@@ -352,6 +799,14 @@ export async function deleteSeriesOfflineDownloads(mediaId: string): Promise<voi
   const all = await listOfflineDownloads();
   const matching = all.filter((entry) => entry.mediaId === mediaId);
   if (matching.length === 0) return;
+  const dirHandle = await getSavedDirectoryHandle();
+  if (dirHandle) {
+    for (const item of matching) {
+      if (item.fileName) {
+        await dirHandle.removeEntry(item.fileName).catch(() => null);
+      }
+    }
+  }
   const db = await openOfflineDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([STORE_ENTRIES, STORE_BLOBS], 'readwrite');
@@ -368,6 +823,15 @@ export async function deleteSeriesOfflineDownloads(mediaId: string): Promise<voi
 }
 
 export async function clearAllOfflineDownloads(): Promise<void> {
+  const all = await listOfflineDownloads().catch(() => []);
+  const dirHandle = await getSavedDirectoryHandle();
+  if (dirHandle) {
+    for (const item of all) {
+      if (item.fileName) {
+        await dirHandle.removeEntry(item.fileName).catch(() => null);
+      }
+    }
+  }
   const db = await openOfflineDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([STORE_ENTRIES, STORE_BLOBS], 'readwrite');

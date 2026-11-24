@@ -237,6 +237,11 @@ interface AndroidBridgeWindow extends Window {
     getChromecastConnectResult?: () => string;
     controlChromecastMedia?: (requestJson: string) => string;
     getChromecastSessionState?: () => string;
+    getDeviceStorageConsentState?: () => string;
+    requestDeviceStorageAccess?: () => boolean;
+    pickDeviceDownloadFolder?: () => boolean;
+    verifyDeviceStorageLocation?: () => string;
+    revokeDeviceStorageAccess?: () => boolean;
   };
 }
 
