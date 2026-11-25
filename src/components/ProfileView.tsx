@@ -57,6 +57,10 @@ import {
   Navigation,
   Sunrise,
   Sunset,
+  Battery,
+  BatteryCharging,
+  BatteryLow,
+  Zap,
 } from 'lucide-react';
 import {
   ALL_NAS_PROTOCOLS,
@@ -65,9 +69,12 @@ import {
   AutoThemeDayTarget,
   AutoThemeMode,
   AutoThemeNightTarget,
+  BatterySaverConfig,
+  BatterySaverMode,
   CustomThemePalette,
   CustomThemeSettings,
   DEFAULT_AUTO_THEME_CONFIG,
+  DEFAULT_BATTERY_SAVER_CONFIG,
   DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_DESIGN1_CUSTOM_PALETTE,
   DEFAULT_DESIGN2_CUSTOM_PALETTE,
@@ -88,6 +95,11 @@ import {
   ThemePresetId,
   UserPreferences,
 } from '../types/marcente';
+import {
+  type BatterySaverStatus,
+  normalizeBatterySaverConfig,
+  useBatterySaverRuntime,
+} from '../lib/batterySaver';
 import {
   browseNasDirectoryTree,
   cleanHostOnly,
@@ -204,6 +216,7 @@ interface ProfileViewProps {
   libraryItems?: NasMediaItem[];
   smartHomeState?: SmartHomeRemoteState | null;
   onSmartHomeStateChange?: (next: SmartHomeRemoteState) => void;
+  batterySaverStatus?: BatterySaverStatus;
 }
 
 const THEME_OPTIONS: Array<{
@@ -471,7 +484,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   libraryItems = [],
   smartHomeState = null,
   onSmartHomeStateChange,
+  batterySaverStatus,
 }) => {
+  const runtimeBatterySaver = useBatterySaverRuntime();
+  const effectiveBatterySaver = batterySaverStatus ?? runtimeBatterySaver;
   const [newUsername, setNewUsername] = useState(user.username);
   const [newDisplayName, setNewDisplayName] = useState(user.displayName);
   const [currentPassword, setCurrentPassword] = useState('');
@@ -597,6 +613,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     | 'homeOrder'
     | 'entenPlayer'
     | 'audio'
+    | 'batterySaver'
     | 'smartHome'
     | 'driveBackup'
     | 'nasSettings';
@@ -607,6 +624,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     homeOrder: false,
     entenPlayer: false,
     audio: false,
+    batterySaver: false,
     smartHome: false,
     driveBackup: false,
     nasSettings: false,
@@ -626,6 +644,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       homeOrder: nextState,
       entenPlayer: nextState,
       audio: nextState,
+      batterySaver: nextState,
       smartHome: nextState,
       driveBackup: nextState,
       nasSettings: nextState,
@@ -2084,6 +2103,27 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     preferences.theme
   );
   const autoThemeEval = evaluateAutoTheme(autoThemeConfig, new Date(), preferences.theme);
+
+  const batterySaverConfig: BatterySaverConfig = normalizeBatterySaverConfig(
+    preferences.batterySaver ?? DEFAULT_BATTERY_SAVER_CONFIG
+  );
+
+  const handleUpdateBatterySaver = (
+    patch: Partial<BatterySaverConfig>,
+    noticeText: string
+  ) => {
+    const nextConfig = normalizeBatterySaverConfig({
+      ...batterySaverConfig,
+      ...patch,
+    });
+    void persistPreferences(
+      {
+        ...preferences,
+        batterySaver: nextConfig,
+      },
+      noticeText
+    );
+  };
 
   const handleUpdateAutoTheme = (
     patch: Partial<AutoThemeConfig>,
@@ -4855,7 +4895,241 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         )}
       </section>
 
-      {/* Unterpunkt 4: Google Drive Profil-Backup */}
+      {/* Unterpunkt 4b: Energiesparmodus (Battery-Saver) */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('batterySaver')}
+          aria-expanded={openSections.batterySaver}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span
+              className={`w-9 h-9 rounded-xl bg-[#0B0E14] border flex items-center justify-center shrink-0 ${
+                effectiveBatterySaver.isActive
+                  ? 'border-amber-400/60 text-amber-400'
+                  : 'border-slate-800 text-amber-400'
+              }`}
+            >
+              {effectiveBatterySaver.telemetry.isCharging ? (
+                <BatteryCharging className="w-4 h-4" />
+              ) : effectiveBatterySaver.isActive ? (
+                <BatteryLow className="w-4 h-4" />
+              ) : (
+                <Battery className="w-4 h-4" />
+              )}
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Energiesparmodus
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
+                {batterySaverConfig.mode === 'always'
+                  ? 'Immer aktiv'
+                  : batterySaverConfig.mode === 'off'
+                    ? 'Ausgeschaltet'
+                    : `Automatisch ab ≤ ${batterySaverConfig.thresholdPercent}%`}
+                {effectiveBatterySaver.telemetry.levelPercent !== null
+                  ? ` · Akku ${effectiveBatterySaver.telemetry.levelPercent}%${
+                      effectiveBatterySaver.telemetry.isCharging ? ' (lädt)' : ''
+                    }`
+                  : ''}
+                {effectiveBatterySaver.isActive ? ' · Sparbetrieb aktiv' : ''}
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+              openSections.batterySaver ? 'rotate-180 text-amber-400' : ''
+            }`}
+          />
+        </button>
+
+        {openSections.batterySaver && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-4">
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Reduziert bei niedrigem Akkustand (oder aktivem System-Energiesparmodus) automatisch
+              die UI-Polling-Frequenz (Uhrzeit, NAS-Status-Pings, Slider &amp; Player-Fortschritt)
+              und pausiert automatische Hintergrund-Synchronisationen wie Auto-Scans und
+              Metadaten-Nachladungen.
+            </p>
+
+            {/* Aktueller Gerätestatus */}
+            <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs">
+                <Zap
+                  className={`w-4 h-4 shrink-0 ${
+                    effectiveBatterySaver.isActive ? 'text-amber-400' : 'text-emerald-400'
+                  }`}
+                />
+                <span className="text-slate-200 font-medium">
+                  {effectiveBatterySaver.isActive
+                    ? effectiveBatterySaver.reason === 'manual_always'
+                      ? 'Sparmodus manuell aktiviert'
+                      : effectiveBatterySaver.reason === 'os_power_save'
+                        ? 'Durch System-Energiesparmodus aktiviert'
+                        : `Durch niedrigen Akkustand (≤ ${batterySaverConfig.thresholdPercent}%) aktiviert`
+                    : batterySaverConfig.mode === 'off'
+                      ? 'Energiesparmodus deaktiviert'
+                      : 'Normalbetrieb · Akku im grünen Bereich'}
+                </span>
+              </div>
+              <span className="text-[11px] font-mono text-slate-300 tabular-nums">
+                {effectiveBatterySaver.telemetry.levelPercent !== null
+                  ? `${effectiveBatterySaver.telemetry.levelPercent}%${
+                      effectiveBatterySaver.telemetry.isCharging ? ' · Netzbetrieb' : ' · Akkubetrieb'
+                    }`
+                  : 'Akkustand: über Gerätesensor'}
+              </span>
+            </div>
+
+            {/* Modus-Auswahl */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {(
+                [
+                  {
+                    id: 'auto' as BatterySaverMode,
+                    label: 'Automatisch',
+                    desc: `Aktiv bei ≤ ${batterySaverConfig.thresholdPercent}% (ohne Ladekabel) oder System-Sparmodus`,
+                  },
+                  {
+                    id: 'always' as BatterySaverMode,
+                    label: 'Immer aktiv',
+                    desc: 'Reduziert Polling und pausiert Hintergrund-Sync dauerhaft',
+                  },
+                  {
+                    id: 'off' as BatterySaverMode,
+                    label: 'Aus',
+                    desc: 'Volle Aktualisierungsrate und alle Hintergrund-Syncs aktiv',
+                  },
+                ] as const
+              ).map((opt) => {
+                const active = batterySaverConfig.mode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={savingPrefs}
+                    onClick={() =>
+                      handleUpdateBatterySaver(
+                        { mode: opt.id },
+                        `Energiesparmodus auf „${opt.label}“ umgestellt.`
+                      )
+                    }
+                    aria-pressed={active}
+                    className={`p-4 rounded-xl border text-left transition-colors flex flex-col justify-between gap-2 ${
+                      active
+                        ? 'bg-amber-400/10 border-amber-400/70 text-white'
+                        : 'bg-[#0B0E14] border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">{opt.label}</span>
+                      {active && <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />}
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Akkuschwelle für Automatik */}
+            {batterySaverConfig.mode === 'auto' && (
+              <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-xs font-semibold text-white">
+                    Schwellenwert für niedrigen Akkustand
+                  </h4>
+                  <p className="text-[11px] text-slate-400">
+                    Aktiviert den Energiesparmodus automatisch, sobald der Akku diesen Wert
+                    unterschreitet.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[15, 20, 25, 30].map((pct) => {
+                    const active = batterySaverConfig.thresholdPercent === pct;
+                    return (
+                      <button
+                        key={pct}
+                        type="button"
+                        disabled={savingPrefs}
+                        onClick={() =>
+                          handleUpdateBatterySaver(
+                            { thresholdPercent: pct },
+                            `Akku-Schwellenwert auf ${pct}% gesetzt.`
+                          )
+                        }
+                        className={`px-3 py-1.5 rounded-lg border text-xs font-mono transition-colors ${
+                          active
+                            ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                            : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Einzelne Sparmaßnahmen */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex items-start gap-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={savingPrefs}
+                  checked={batterySaverConfig.reduceUiPolling}
+                  onChange={(e) =>
+                    handleUpdateBatterySaver(
+                      { reduceUiPolling: e.target.checked },
+                      e.target.checked
+                        ? 'Reduziertes UI-Polling im Energiesparmodus aktiviert.'
+                        : 'UI-Polling bleibt im Energiesparmodus unverändert.'
+                    )
+                  }
+                  className="mt-0.5 accent-amber-400 rounded"
+                />
+                <div className="space-y-0.5">
+                  <span className="block text-xs font-semibold text-white">
+                    UI-Polling reduzieren
+                  </span>
+                  <span className="block text-[11px] text-slate-400 leading-relaxed">
+                    Verlängert Abfrageintervalle für Status-Checks, Live-Uhr, Slider und Player.
+                  </span>
+                </div>
+              </label>
+
+              <label className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex items-start gap-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={savingPrefs}
+                  checked={batterySaverConfig.pauseBackgroundSync}
+                  onChange={(e) =>
+                    handleUpdateBatterySaver(
+                      { pauseBackgroundSync: e.target.checked },
+                      e.target.checked
+                        ? 'Hintergrund-Synchronisation wird bei niedrigem Akku pausiert.'
+                        : 'Hintergrund-Synchronisation läuft auch bei niedrigem Akku weiter.'
+                    )
+                  }
+                  className="mt-0.5 accent-amber-400 rounded"
+                />
+                <div className="space-y-0.5">
+                  <span className="block text-xs font-semibold text-white">
+                    Hintergrund-Sync pausieren
+                  </span>
+                  <span className="block text-[11px] text-slate-400 leading-relaxed">
+                    Pausiert automatische NAS-Scans, Puffer-Abgleich und Cover-Nachladungen.
+                  </span>
+                </div>
+              </label>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt 5: Google Drive Profil-Backup */}
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
         <button
           type="button"
@@ -5559,6 +5833,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   );
                 })}
               </div>
+
+                      {effectiveBatterySaver.pauseBackgroundSync && (
+                        <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-400/40 text-xs text-amber-200 flex items-center gap-2">
+                          <BatteryLow className="w-4 h-4 text-amber-400 shrink-0" />
+                          <span>
+                            Automatische Hintergrund-Scans sind durch den Energiesparmodus pausiert;
+                            ein manueller Scan ist weiterhin jederzeit möglich.
+                          </span>
+                        </div>
+                      )}
 
                       <div className="flex justify-end">
                         <button

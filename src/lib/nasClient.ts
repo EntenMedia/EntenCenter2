@@ -4317,7 +4317,7 @@ async function saveCatalogToIndexedDb(items: NasMediaItem[]): Promise<void> {
   try {
     await new Promise<void>((resolve) => {
       const tx = db.transaction(CATALOG_IDB_STORE, 'readwrite');
-      tx.objectStore(CATALOG_IDB_STORE).put(items, CATALOG_IDB_KEY);
+      tx.objectStore(CATALOG_IDB_STORE).put(stripEphemeralMediaUrlForCatalog(items), CATALOG_IDB_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
       tx.onabort = () => resolve();
@@ -4342,7 +4342,7 @@ export async function hydrateLocalBridgeCatalogFromIndexedDb(): Promise<NasMedia
       req.onerror = () => resolve(null);
     });
     if (raw && raw.length > 0) {
-      return groupAndNormalizeNasCatalog(raw).items;
+      return stripEphemeralMediaUrlForCatalog(groupAndNormalizeNasCatalog(raw).items);
     }
   } catch {
     // ignore
@@ -4358,7 +4358,7 @@ export function readLocalBridgeCatalog(): NasMediaItem[] {
     const raw = window.localStorage.getItem(LOCAL_BRIDGE_CATALOG_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as NasMediaItem[];
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? stripEphemeralMediaUrlForCatalog(parsed) : [];
   } catch {
     return [];
   }
@@ -4366,14 +4366,15 @@ export function readLocalBridgeCatalog(): NasMediaItem[] {
 
 export function saveLocalBridgeCatalog(items: NasMediaItem[]): void {
   if (typeof window === 'undefined') return;
+  const cleanItems = stripEphemeralMediaUrlForCatalog(items);
   // Vollen Katalog immer zusätzlich in IndexedDB ablegen (umgeht 5-MB-Limit bei 2-TB-Mediatheken)
-  void saveCatalogToIndexedDb(items);
+  void saveCatalogToIndexedDb(cleanItems);
   try {
-    window.localStorage.setItem(LOCAL_BRIDGE_CATALOG_KEY, JSON.stringify(items));
+    window.localStorage.setItem(LOCAL_BRIDGE_CATALOG_KEY, JSON.stringify(cleanItems));
   } catch {
     // Falls localStorage > 5 MB voll ist, zumindest gekürzte Fassung ablegen, damit Startseite sofort Daten hat (Vollbestand kommt aus IndexedDB)
     try {
-      const compact = items.slice(0, 1200).map((it) => {
+      const compact = cleanItems.slice(0, 1200).map((it) => {
         if (it.kind === 'series' && it.episodes && it.episodes.length > 80) {
           return { ...it, episodes: it.episodes.slice(0, 80) };
         }
@@ -4398,7 +4399,9 @@ export function upsertLocalBridgeCatalogItems(newItems: NasMediaItem[]): NasMedi
       byIdOrPath.set(key, item);
     }
   }
-  const merged = groupAndNormalizeNasCatalog(Array.from(byIdOrPath.values())).items;
+  const merged = stripEphemeralMediaUrlForCatalog(
+    groupAndNormalizeNasCatalog(Array.from(byIdOrPath.values())).items
+  );
   saveLocalBridgeCatalog(merged);
   return merged;
 }
@@ -4760,12 +4763,46 @@ export function inferMimeTypeFromPath(filePath: string): string {
 
 export function isEphemeralLocalProxyUrl(url?: string | null): boolean {
   if (!url) return false;
-  return /^https?:\/\/127\.0\.0\.1:\d+\//i.test(url.trim());
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\//i.test(trimmed)) {
+    return true;
+  }
+  if (/^\/(?:stream|offline-file|offline-upload)\//i.test(trimmed)) {
+    return true;
+  }
+  try {
+    const parsed = new URL(trimmed, 'http://localhost');
+    if (
+      /^\/(?:stream|offline-file|offline-upload)\//i.test(parsed.pathname) &&
+      (isLocalOrLanHost(parsed.hostname) || Boolean(parsed.port))
+    ) {
+      return true;
+    }
+  } catch {
+    // Ignorieren
+  }
+  return false;
+}
+
+export function isLiveLocalProxyUrl(url?: string | null): boolean {
+  if (!url || !isEphemeralLocalProxyUrl(url)) return false;
+  const liveBase = getNativeMediaProxyBaseUrl();
+  if (!liveBase) return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.origin === liveBase;
+  } catch {
+    return false;
+  }
 }
 
 export function stripEphemeralMediaUrlForCatalog(items: NasMediaItem[]): NasMediaItem[] {
   return items.map((item) => {
-    if (isEphemeralLocalProxyUrl(item.mediaUrl) || item.mediaUrl?.startsWith('/api/nas/storage/stream')) {
+    if (
+      isEphemeralLocalProxyUrl(item.mediaUrl) ||
+      item.mediaUrl?.includes('/api/nas/storage/stream')
+    ) {
       const rest = { ...item };
       delete rest.mediaUrl;
       return rest;
@@ -4778,7 +4815,7 @@ export function resolvePlayableNasMediaUrl(
   item: NasMediaItem,
   target?: NasFileBridgeTarget | null,
   authToken?: string | null,
-  options?: { preferLanHost?: boolean }
+  options?: { preferLanHost?: boolean; forceRefresh?: boolean }
 ): string | undefined {
   const appendTokenIfNasApiUrl = (rawUrl: string): string => {
     if (!authToken || authToken.startsWith('local-fallback-')) return rawUrl;
@@ -4800,8 +4837,65 @@ export function resolvePlayableNasMediaUrl(
     return existingUrl;
   }
 
+  const rawNasPath = (item.nasPath || '').trim();
+  const isPlaceholderDemoPath =
+    rawNasPath.startsWith('/mnt/nas/') && !item.id.startsWith('nas-scan-') && !item.uploadedFileName;
+
+  // Bei vorhandenem lokalem Android-Proxy-Ziel bevorzugt immer frischen Stream auf aktivem Port auflösen,
+  // insbesondere wenn forceRefresh aktiv ist oder eine veraltete LAN-/Loopback-Proxy-URL gespeichert war.
+  const effectivePass = target?.password || target?.secret || target?.fritzPassword || '';
+  if (
+    rawNasPath &&
+    !isPlaceholderDemoPath &&
+    isNativeAndroidShell() &&
+    target?.host &&
+    effectivePass &&
+    (options?.forceRefresh ||
+      !existingUrl ||
+      isEphemeralLocalProxyUrl(existingUrl) ||
+      existingUrl.includes('/api/nas/storage/stream'))
+  ) {
+    let cleanPath = rawNasPath.replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/');
+    if (!cleanPath.startsWith('/')) cleanPath = `/${cleanPath}`;
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.getLocalNasStreamUrl) {
+        const targetProto = target.protocol ?? 'fritz_upnp';
+        const safePort = sanitizeNasPortForProtocol(targetProto, target.port, target.useTls);
+        const raw = bridge.getLocalNasStreamUrl(
+          JSON.stringify({
+            protocol: targetProto,
+            host: cleanHostOnly(target.host),
+            port: safePort,
+            shareOrPath: target.shareOrPath ?? (targetProto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+            username: target.username?.trim() ?? '',
+            password: effectivePass,
+            secret: effectivePass,
+            domainOrWorkgroup: target.domainOrWorkgroup ?? '',
+            useTls: Boolean(target.useTls),
+            targetPath: cleanPath,
+          })
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as { ok?: boolean; url?: string; lanUrl?: string };
+          if (parsed?.ok) {
+            if (options?.preferLanHost && parsed.lanUrl) {
+              return parsed.lanUrl;
+            }
+            if (parsed.url) {
+              return parsed.url;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback unten
+    }
+  }
+
   const isNasApiMediaUrl =
     Boolean(existingUrl) &&
+    !options?.forceRefresh &&
     !isEphemeralLocalProxyUrl(existingUrl) &&
     !existingUrl.includes('/api/nas/storage/stream') &&
     (/\/api\/nas\//i.test(existingUrl) || existingUrl.startsWith('/uploads/'));
@@ -4812,6 +4906,7 @@ export function resolvePlayableNasMediaUrl(
 
   const isExternalUrl =
     Boolean(existingUrl) &&
+    !options?.forceRefresh &&
     /^https?:\/\//i.test(existingUrl) &&
     !isEphemeralLocalProxyUrl(existingUrl) &&
     !existingUrl.includes('/api/nas/storage/stream');
@@ -4820,9 +4915,8 @@ export function resolvePlayableNasMediaUrl(
     return existingUrl;
   }
 
-  const rawNasPath = (item.nasPath || '').trim();
   if (!rawNasPath) {
-    if (existingUrl && !isEphemeralLocalProxyUrl(existingUrl)) {
+    if (existingUrl && (!isEphemeralLocalProxyUrl(existingUrl) || isLiveLocalProxyUrl(existingUrl))) {
       return resolveNasUrl(appendTokenIfNasApiUrl(existingUrl));
     }
     return undefined;
@@ -4830,14 +4924,13 @@ export function resolvePlayableNasMediaUrl(
 
   // Offline/Demo-Platzhalterpfade unter /mnt/nas nicht als Live-NAS-Dateien auflösen,
   // außer es handelt sich um tatsächlich gescannte Einträge oder echte hochgeladene Dateien.
-  if (rawNasPath.startsWith('/mnt/nas/') && !item.id.startsWith('nas-scan-') && !item.uploadedFileName) {
+  if (isPlaceholderDemoPath) {
     return undefined;
   }
 
   let cleanPath = rawNasPath.replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/');
   if (!cleanPath.startsWith('/')) cleanPath = `/${cleanPath}`;
 
-  const effectivePass = target?.password || target?.secret || target?.fritzPassword || '';
   if (isNativeAndroidShell() && target?.host && effectivePass) {
     try {
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
@@ -4878,6 +4971,10 @@ export function resolvePlayableNasMediaUrl(
   if (authToken && !authToken.startsWith('local-fallback-')) {
     const baseStream = `/api/nas/storage/stream?mediaId=${encodeURIComponent(item.id)}&path=${encodeURIComponent(cleanPath)}&token=${encodeURIComponent(authToken)}`;
     return resolveNasUrl(baseStream);
+  }
+
+  if (existingUrl && isLiveLocalProxyUrl(existingUrl)) {
+    return existingUrl;
   }
 
   return undefined;

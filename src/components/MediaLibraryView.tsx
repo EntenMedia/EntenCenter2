@@ -153,6 +153,7 @@ interface MediaLibraryViewProps {
   onDownloadSeasonOffline?: (item: NasMediaItem, season: number) => void;
   onPlayOffline?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onDeleteOffline?: (downloadKey: string) => void;
+  batterySaverReducePolling?: boolean;
 }
 
 type MediaRowKey = Exclude<HomeRowKey, 'ask_duck' | 'recommendations' | 'duck_radar'>;
@@ -569,6 +570,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onDownloadSeasonOffline,
   onPlayOffline,
   onDeleteOffline,
+  batterySaverReducePolling = false,
 }) => {
   const displayInfo = useDeviceDisplay();
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
@@ -1521,12 +1523,13 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   useEffect(() => {
     if (isSliderPaused || recommendedEntries.length <= 1) return;
     let timer: number | null = null;
+    const intervalMs = batterySaverReducePolling ? 20000 : 5500;
 
     const startSlider = () => {
       if (timer !== null || document.visibilityState === 'hidden') return;
       timer = window.setInterval(() => {
         setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
-      }, 5500);
+      }, intervalMs);
     };
 
     const stopSlider = () => {
@@ -1550,7 +1553,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       stopSlider();
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [isSliderPaused, recommendedEntries.length]);
+  }, [isSliderPaused, recommendedEntries.length, batterySaverReducePolling]);
 
   const safeSlideIndex =
     recommendedEntries.length > 0 ? activeSlideIndex % recommendedEntries.length : 0;

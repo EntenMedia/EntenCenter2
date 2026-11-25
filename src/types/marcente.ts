@@ -613,6 +613,22 @@ export type CalendarNotificationMode =
 
 export type FilmNotificationMode = 'favorites' | 'all';
 
+export type BatterySaverMode = 'auto' | 'always' | 'off';
+
+export interface BatterySaverConfig {
+  mode: BatterySaverMode;
+  thresholdPercent: number;
+  reduceUiPolling: boolean;
+  pauseBackgroundSync: boolean;
+}
+
+export const DEFAULT_BATTERY_SAVER_CONFIG: BatterySaverConfig = {
+  mode: 'auto',
+  thresholdPercent: 20,
+  reduceUiPolling: true,
+  pauseBackgroundSync: true,
+};
+
 export interface UserPreferences {
   theme: ThemePresetId;
   customTheme?: CustomThemeSettings;
@@ -628,6 +644,7 @@ export interface UserPreferences {
   playerSeekForwardSec?: number;
   calendarNotificationMode?: CalendarNotificationMode;
   filmNotificationMode?: FilmNotificationMode;
+  batterySaver?: BatterySaverConfig;
 }
 
 export const DEFAULT_HOME_ROW_ORDER: HomeRowKey[] = [
@@ -661,6 +678,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerSeekForwardSec: 30,
   calendarNotificationMode: 'favorites_all',
   filmNotificationMode: 'favorites',
+  batterySaver: DEFAULT_BATTERY_SAVER_CONFIG,
 };
 
 export interface NasStorageStats {

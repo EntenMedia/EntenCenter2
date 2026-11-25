@@ -50,6 +50,7 @@ import {
   Eye,
   EyeOff,
   Power,
+  BatteryLow,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -66,6 +67,7 @@ import {
   CalendarRelease,
   DeepNetworkDiagnosticsResult,
   DEFAULT_AUTO_THEME_CONFIG,
+  DEFAULT_BATTERY_SAVER_CONFIG,
   DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_USER_PREFERENCES,
   DeviceStorageConsentState,
@@ -187,6 +189,12 @@ import {
 } from './lib/tmdbSecondaryMetadataFetcher';
 import { initDeviceDisplayListener } from './lib/deviceDisplay';
 import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
+import {
+  evaluateBatterySaverStatus,
+  normalizeBatterySaverConfig,
+  publishBatterySaverRuntime,
+  useDeviceBatteryTelemetry,
+} from './lib/batterySaver';
 import {
   clearLocalOnboardingBuffer,
   evaluateNasSetupCompleteness,
@@ -407,6 +415,9 @@ function readStoredPreferences(): UserPreferences {
         parsed.calendarNotificationMode ?? DEFAULT_USER_PREFERENCES.calendarNotificationMode,
       filmNotificationMode:
         parsed.filmNotificationMode ?? DEFAULT_USER_PREFERENCES.filmNotificationMode,
+      batterySaver: normalizeBatterySaverConfig(
+        parsed.batterySaver ?? DEFAULT_BATTERY_SAVER_CONFIG
+      ),
     };
   } catch {
     return DEFAULT_USER_PREFERENCES;
@@ -1373,6 +1384,24 @@ export default function App() {
   const [playbackQueue, setPlaybackQueue] = useState<PlaybackQueueItem[]>([]);
   const [savedCollections, setSavedCollections] = useState<NasSavedCollection[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(() => readStoredPreferences());
+  const batteryTelemetry = useDeviceBatteryTelemetry();
+  const batterySaverStatus = useMemo(
+    () =>
+      evaluateBatterySaverStatus(
+        preferences.batterySaver ?? DEFAULT_BATTERY_SAVER_CONFIG,
+        batteryTelemetry
+      ),
+    [preferences.batterySaver, batteryTelemetry]
+  );
+  const batterySaverReducePollingRef = useRef<boolean>(batterySaverStatus.reduceUiPolling);
+  batterySaverReducePollingRef.current = batterySaverStatus.reduceUiPolling;
+  const batterySaverPauseSyncRef = useRef<boolean>(batterySaverStatus.pauseBackgroundSync);
+  batterySaverPauseSyncRef.current = batterySaverStatus.pauseBackgroundSync;
+
+  useEffect(() => {
+    publishBatterySaverRuntime(batterySaverStatus);
+  }, [batterySaverStatus]);
+
   const [autoThemeNowMs, setAutoThemeNowMs] = useState<number>(() => Date.now());
   const [assistantAvatarUrl, setAssistantAvatarUrl] = useState<string>(
     DEFAULT_ASSISTANT_AVATAR_URL
@@ -1415,9 +1444,10 @@ export default function App() {
     const mode = preferences.autoTheme?.mode ?? 'off';
     if (mode === 'off') return;
     setAutoThemeNowMs(Date.now());
+    const checkMs = batterySaverStatus.reduceUiPolling ? 120000 : 30000;
     const timerId = window.setInterval(() => {
       setAutoThemeNowMs(Date.now());
-    }, 30000);
+    }, checkMs);
     const refreshNow = () => {
       if (document.visibilityState === 'visible') {
         setAutoThemeNowMs(Date.now());
@@ -1430,7 +1460,7 @@ export default function App() {
       window.removeEventListener('focus', refreshNow);
       document.removeEventListener('visibilitychange', refreshNow);
     };
-  }, [preferences.autoTheme?.mode]);
+  }, [preferences.autoTheme?.mode, batterySaverStatus.reduceUiPolling]);
 
   const autoThemeEvaluation = useMemo(
     () =>
@@ -1732,26 +1762,30 @@ export default function App() {
         setLoadingData(false);
 
         // Live-Internet-Daten (Filmstarts, Serienkalender & Inhaltsanreicherung) im Hintergrund laden
-        void fetchLiveSeriesCalendarBridge(initialBridgeItems, calMode)
-          .then((liveCal) => {
-            if (liveCal.releases.length > 0) {
-              applySeriesCalendarPayload(liveCal);
-            }
-          })
-          .catch(() => null);
-        setFilmStartsLoading(true);
-        void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
-          .then((liveFilms) => {
-            applyFilmStartsPayload(liveFilms);
-          })
-          .catch(() => null)
-          .finally(() => setFilmStartsLoading(false));
+        if (!batterySaverPauseSyncRef.current || cachedCal.releases.length === 0) {
+          void fetchLiveSeriesCalendarBridge(initialBridgeItems, calMode)
+            .then((liveCal) => {
+              if (liveCal.releases.length > 0) {
+                applySeriesCalendarPayload(liveCal);
+              }
+            })
+            .catch(() => null);
+        }
+        if (!batterySaverPauseSyncRef.current || !cachedFilms) {
+          setFilmStartsLoading(true);
+          void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
+            .then((liveFilms) => {
+              applyFilmStartsPayload(liveFilms);
+            })
+            .catch(() => null)
+            .finally(() => setFilmStartsLoading(false));
+        }
 
         const triggerBridgeCatalogEnrichment = (
           sourceItems: NasMediaItem[],
           backendRootPath: string
         ) => {
-          if (bridgeEnrichInFlightRef.current) return;
+          if (bridgeEnrichInFlightRef.current || batterySaverPauseSyncRef.current) return;
           const hasUnenriched = sourceItems.some(
             (it) =>
               it.kind !== 'image' &&
@@ -1766,6 +1800,7 @@ export default function App() {
             try {
               let workingCatalog = sourceItems;
               for (let batchIdx = 0; batchIdx < 12; batchIdx++) {
+                if (batterySaverPauseSyncRef.current) break;
                 const res = await enrichNasCatalogFromInternet(workingCatalog, 24);
                 if (res.enrichedCount > 0) {
                   workingCatalog = groupAndNormalizeNasCatalog(res.items).items;
@@ -2018,7 +2053,7 @@ export default function App() {
           setLibraryItems(mappedItems);
 
           // Sekundärer TMDB-Fetcher im Hintergrund für NAS-Einträge mit fehlenden deutschen Titeln/Inhaltsangaben
-          if (!autoSecondaryEnrichSessionRef.current) {
+          if (!autoSecondaryEnrichSessionRef.current && !batterySaverPauseSyncRef.current) {
             const incompleteItems = mappedItems.filter((it) => isInternalNasMetadataIncomplete(it));
             if (incompleteItems.length > 0) {
               autoSecondaryEnrichSessionRef.current = true;
@@ -2118,8 +2153,12 @@ export default function App() {
             setAssistantAvatarUrl(resolveAssistantAvatarSrc(syncData.assistantAvatarUrl));
           }
 
-          // Automatisches Scannen beim Start ausführen, falls aktiviert
-          if (!autoScannedSessionRef.current && syncData.syncMode !== 'manual') {
+          // Automatisches Scannen beim Start ausführen, falls aktiviert (im Energiesparmodus pausiert)
+          if (
+            !autoScannedSessionRef.current &&
+            syncData.syncMode !== 'manual' &&
+            !batterySaverPauseSyncRef.current
+          ) {
             const todayDate = new Date().toISOString().slice(0, 10);
             const lastDate = syncData.lastScanTimestamp
               ? syncData.lastScanTimestamp.slice(0, 10)
@@ -2604,17 +2643,26 @@ export default function App() {
         return;
       }
       let disposedBridge = false;
+      let bridgeTimer: number | null = null;
       const runCheck = () => {
         if (!disposedBridge && document.visibilityState !== 'hidden') {
           void probeBridgeStatusOnce(true);
         }
       };
+      const scheduleBridgeCheck = () => {
+        if (disposedBridge) return;
+        const intervalMs = batterySaverReducePollingRef.current ? 90000 : 25000;
+        bridgeTimer = window.setTimeout(() => {
+          runCheck();
+          scheduleBridgeCheck();
+        }, intervalMs);
+      };
       runCheck();
-      const timer = window.setInterval(runCheck, 25000);
+      scheduleBridgeCheck();
       document.addEventListener('visibilitychange', runCheck);
       return () => {
         disposedBridge = true;
-        window.clearInterval(timer);
+        if (bridgeTimer !== null) window.clearTimeout(bridgeTimer);
         document.removeEventListener('visibilitychange', runCheck);
       };
     }
@@ -2631,11 +2679,11 @@ export default function App() {
         reconnectTimer = null;
       }
       if (pingTimer !== null) {
-        window.clearInterval(pingTimer);
+        window.clearTimeout(pingTimer);
         pingTimer = null;
       }
       if (pollingTimer !== null) {
-        window.clearInterval(pollingTimer);
+        window.clearTimeout(pollingTimer);
         pollingTimer = null;
       }
     };
@@ -2645,11 +2693,19 @@ export default function App() {
       if (document.visibilityState !== 'hidden') {
         void pollNasStatusOnce(token);
       }
-      pollingTimer = window.setInterval(() => {
-        if (!disposed && document.visibilityState !== 'hidden') {
-          void pollNasStatusOnce(token);
-        }
-      }, 20000);
+      const scheduleNextPoll = () => {
+        if (disposed) return;
+        const pollMs = batterySaverReducePollingRef.current ? 75000 : 20000;
+        pollingTimer = window.setTimeout(() => {
+          pollingTimer = null;
+          if (disposed) return;
+          if (document.visibilityState !== 'hidden') {
+            void pollNasStatusOnce(token);
+          }
+          scheduleNextPoll();
+        }, pollMs);
+      };
+      scheduleNextPoll();
     };
 
     const connectWebSocket = () => {
@@ -2674,7 +2730,7 @@ export default function App() {
         }
         retryAttempt = 0;
         if (pollingTimer !== null) {
-          window.clearInterval(pollingTimer);
+          window.clearTimeout(pollingTimer);
           pollingTimer = null;
         }
         setNasTransport('websocket');
@@ -2689,9 +2745,19 @@ export default function App() {
           }
         };
 
+        const scheduleNextPing = () => {
+          if (disposed || socket.readyState !== WebSocket.OPEN) return;
+          const pingMs = batterySaverReducePollingRef.current ? 60000 : 25000;
+          pingTimer = window.setTimeout(() => {
+            pingTimer = null;
+            sendPing();
+            scheduleNextPing();
+          }, pingMs);
+        };
+
         sendPing();
-        if (pingTimer !== null) window.clearInterval(pingTimer);
-        pingTimer = window.setInterval(sendPing, 25000);
+        if (pingTimer !== null) window.clearTimeout(pingTimer);
+        scheduleNextPing();
       };
 
       socket.onmessage = (event) => {
@@ -2816,7 +2882,7 @@ export default function App() {
           wsRef.current = null;
         }
         if (pingTimer !== null) {
-          window.clearInterval(pingTimer);
+          window.clearTimeout(pingTimer);
           pingTimer = null;
         }
         if (disposed) return;
@@ -2824,7 +2890,9 @@ export default function App() {
         setNasConnStatus('reconnecting');
         startPollingFallback();
 
-        const delayMs = Math.min(30000, 3000 * Math.pow(2, retryAttempt));
+        const baseReconnect = batterySaverReducePollingRef.current ? 8000 : 3000;
+        const maxReconnect = batterySaverReducePollingRef.current ? 90000 : 30000;
+        const delayMs = Math.min(maxReconnect, baseReconnect * Math.pow(2, retryAttempt));
         retryAttempt += 1;
         reconnectTimer = window.setTimeout(() => {
           if (!disposed && document.visibilityState !== 'hidden') {
@@ -3563,7 +3631,16 @@ export default function App() {
 
   // Automatisierter Background-Check im lokalen Fallback-Modus (nur solange Daten noch nicht aufs NAS übertragen wurden)
   useEffect(() => {
-    if (!isFallbackMode || isSetupCompleted || !fallbackAutoCheck || !fallbackBuffer || isNasStorageSynced) return;
+    if (
+      !isFallbackMode ||
+      isSetupCompleted ||
+      !fallbackAutoCheck ||
+      !fallbackBuffer ||
+      isNasStorageSynced ||
+      batterySaverStatus.pauseBackgroundSync
+    ) {
+      return;
+    }
     const effectiveTarget = (fallbackServerInput.trim() || fallbackBuffer.serverUrl).trim();
     if (isNativeAndroidShell() && !effectiveTarget) {
       return;
@@ -3577,6 +3654,7 @@ export default function App() {
       window.clearInterval(timerId);
     };
   }, [
+    batterySaverStatus.pauseBackgroundSync,
     fallbackAutoCheck,
     fallbackBuffer,
     fallbackServerInput,
@@ -3586,6 +3664,39 @@ export default function App() {
     isNasStorageSynced,
     isSetupCompleted,
   ]);
+
+  // Nachholen eines aufgeschobenen Auto-Scans, sobald der Energiesparmodus Hintergrund-Sync wieder freigibt
+  useEffect(() => {
+    if (
+      !token ||
+      isLocalFallbackToken(token) ||
+      syncMode === 'manual' ||
+      autoScannedSessionRef.current ||
+      batterySaverStatus.pauseBackgroundSync
+    ) {
+      return;
+    }
+    const todayDate = new Date().toISOString().slice(0, 10);
+    const lastDate = lastScanTs ? lastScanTs.slice(0, 10) : null;
+    const shouldScan =
+      syncMode === 'every_start' || (syncMode === 'daily_first' && lastDate !== todayDate);
+    autoScannedSessionRef.current = true;
+    if (!shouldScan) return;
+    void fetch('/api/nas/sync/run', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { lastScanTimestamp?: string; alerts?: NasNotification[] } | null) => {
+        if (data?.lastScanTimestamp) {
+          setLastScanTs(data.lastScanTimestamp);
+        }
+        if (Array.isArray(data?.alerts)) {
+          setNotifications(data.alerts);
+        }
+      })
+      .catch(() => null);
+  }, [token, syncMode, lastScanTs, batterySaverStatus.pauseBackgroundSync]);
 
   const handleAuthenticated = (newToken: string, loggedInUser: NasUser) => {
     autoScannedSessionRef.current = false;
@@ -4054,8 +4165,10 @@ export default function App() {
   );
 
   const enrichPlayableItemWithStreamUrl = useCallback(
-    (rawItem: NasMediaItem): NasMediaItem => {
-      const resolvedUrl = resolvePlayableNasMediaUrl(rawItem, activeBridgeTarget, token);
+    (rawItem: NasMediaItem, forceRefresh = false): NasMediaItem => {
+      const resolvedUrl = resolvePlayableNasMediaUrl(rawItem, activeBridgeTarget, token, {
+        forceRefresh,
+      });
       const inferredMime =
         rawItem.uploadedMimeType ||
         (rawItem.nasPath ? inferMimeTypeFromPath(rawItem.nasPath) : undefined);
@@ -4323,7 +4436,7 @@ export default function App() {
         return;
       }
 
-      const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(item, episode));
+      const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(item, episode), true);
       if (playable.kind === 'music' && preferences.audioPlayerMode === 'external') {
         setCopiedAudioPath(false);
         setExternalAudioItem(playable);
@@ -4501,7 +4614,7 @@ export default function App() {
         return prev;
       }
       const [next, ...rest] = prev;
-      setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(next.media));
+      setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(next.media, true));
       return rest;
     });
   };
@@ -4510,7 +4623,7 @@ export default function App() {
     setPlaybackQueue((prev) => {
       const target = prev[index];
       if (!target) return prev;
-      setActivePlayerItem(enrichPlayableItemWithStreamUrl(target.media));
+      setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(target.media, true));
       return prev.filter((_, i) => i !== index);
     });
   };
@@ -4529,9 +4642,9 @@ export default function App() {
         .map((it) => {
           if (it.kind === 'series' && it.episodes?.length) {
             const nextUnwatched = it.episodes.find((ep) => !ep.watched) ?? it.episodes[0];
-            return enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(it, nextUnwatched));
+            return enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(it, nextUnwatched), true);
           }
-          return enrichPlayableItemWithStreamUrl(it);
+          return enrichPlayableItemWithStreamUrl(it, true);
         });
       if (playable.length === 0) return;
 
@@ -5285,13 +5398,18 @@ export default function App() {
               : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${cleanMerged.length} Titel abgeglichen${totalScannedBytesLabel}.`
           );
 
-          // Restliche Titel im Hintergrund weiter mit Covern & Serieninfos anreichern
-          if (enrichedScan.remainingCount > 0 && !bridgeEnrichInFlightRef.current) {
+          // Restliche Titel im Hintergrund weiter mit Covern & Serieninfos anreichern (im Sparmodus pausiert)
+          if (
+            enrichedScan.remainingCount > 0 &&
+            !bridgeEnrichInFlightRef.current &&
+            !batterySaverPauseSyncRef.current
+          ) {
             bridgeEnrichInFlightRef.current = true;
             void (async () => {
               try {
                 let working = cleanMerged;
                 for (let b = 0; b < 10; b++) {
+                  if (batterySaverPauseSyncRef.current) break;
                   const nextBatch = await enrichNasCatalogFromInternet(working, 24);
                   if (nextBatch.enrichedCount > 0) {
                     working = groupAndNormalizeNasCatalog(
@@ -6326,6 +6444,29 @@ export default function App() {
               </div>
             </div>
 
+            {batterySaverStatus.isActive && (
+              <button
+                type="button"
+                onClick={() => setSection('profile')}
+                title={`Energiesparmodus aktiv${
+                  batterySaverStatus.telemetry.levelPercent !== null
+                    ? ` (${batterySaverStatus.telemetry.levelPercent}%)`
+                    : ''
+                } · UI-Polling reduziert${
+                  batterySaverStatus.pauseBackgroundSync ? ' & Hintergrund-Sync pausiert' : ''
+                }`}
+                className="px-2.5 py-2 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-400/45 text-xs font-medium text-amber-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                <BatteryLow className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="hidden xl:inline">Sparmodus</span>
+                {batterySaverStatus.telemetry.levelPercent !== null && (
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {batterySaverStatus.telemetry.levelPercent}%
+                  </span>
+                )}
+              </button>
+            )}
+
             {playbackQueue.length > 0 && (
               <button
                 type="button"
@@ -7150,6 +7291,7 @@ export default function App() {
               onDownloadSeasonOffline={handleDownloadSeasonOffline}
               onPlayOffline={handlePlayOffline}
               onDeleteOffline={handleDeleteOffline}
+              batterySaverReducePolling={batterySaverStatus.reduceUiPolling}
             />
           )}
 
@@ -7293,6 +7435,7 @@ export default function App() {
                   lastSmartHomeSeqRef.current = next.commandSeq;
                   setSmartHomeState(next);
                 }}
+                batterySaverStatus={batterySaverStatus}
               />
             )}
 
@@ -7328,6 +7471,7 @@ export default function App() {
             controlsTimeoutSec={preferences.playerControlsTimeoutSec ?? 3}
             seekBackwardSec={preferences.playerSeekBackwardSec ?? 30}
             seekForwardSec={preferences.playerSeekForwardSec ?? 30}
+            batterySaverReducePolling={batterySaverStatus.reduceUiPolling}
             onClose={() => {
               setActivePlayerWithBlobCleanup(null);
               void syncActiveMediaToSmartHome(null, null, 'IDLE');
@@ -7340,6 +7484,9 @@ export default function App() {
             onRemoveFromQueue={handleRemoveFromQueue}
             onMoveQueueItem={handleMoveQueueItem}
             onClearQueue={handleClearQueue}
+            onRefreshMediaUrl={(targetItem) =>
+              enrichPlayableItemWithStreamUrl(targetItem, true).mediaUrl
+            }
           />
         </Suspense>
       )}
@@ -7486,6 +7633,18 @@ export default function App() {
                       >
                         .pem
                       </a>
+                    </span>
+                  </div>
+                )}
+                {batterySaverStatus.isActive && (
+                  <div className="flex items-center justify-between gap-2 text-amber-300 pt-1">
+                    <span className="flex items-center gap-1">
+                      <BatteryLow className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Energiesparmodus</span>
+                    </span>
+                    <span className="text-[11px] font-medium text-right">
+                      {batterySaverStatus.reduceUiPolling ? 'Polling reduziert' : 'Polling normal'}
+                      {batterySaverStatus.pauseBackgroundSync ? ' · Sync pausiert' : ''}
                     </span>
                   </div>
                 )}

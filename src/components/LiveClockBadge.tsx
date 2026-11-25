@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Clock } from 'lucide-react';
+import { useBatterySaverRuntime } from '../lib/batterySaver';
 
 interface LiveClockBadgeProps {
   variant?: 'header' | 'player';
@@ -14,10 +15,18 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
   remainingSeconds = null,
   className = '',
 }) => {
+  const batterySaver = useBatterySaverRuntime();
+  const reducePolling = batterySaver.reduceUiPolling;
   const [now, setNow] = useState<Date>(() => new Date());
 
   useEffect(() => {
-    const tickMs = variant === 'player' && sizeMode === 'mobile' ? 15000 : 1000;
+    const tickMs = reducePolling
+      ? variant === 'player' && sizeMode === 'mobile'
+        ? 30000
+        : 15000
+      : variant === 'player' && sizeMode === 'mobile'
+        ? 15000
+        : 1000;
     let intervalId: number | null = null;
 
     const startClock = () => {
@@ -49,7 +58,7 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
       stopClock();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [variant, sizeMode]);
+  }, [variant, sizeMode, reducePolling]);
 
   const hours = String(now.getHours()).padStart(2, '0');
   const minutes = String(now.getMinutes()).padStart(2, '0');
@@ -101,7 +110,7 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
         <Clock className={`${iconSize} text-amber-400 shrink-0`} />
         <span className="font-mono tabular-nums font-semibold tracking-tight">
           {hours}:{minutes}
-          {sizeMode !== 'mobile' && (
+          {sizeMode !== 'mobile' && !reducePolling && (
             <span className="text-slate-400 font-normal">:{seconds}</span>
           )}
         </span>
@@ -132,7 +141,9 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
       <Clock className="w-4 h-4 text-amber-400 shrink-0" />
       <span className="font-mono tabular-nums font-semibold tracking-tight">
         {hours}:{minutes}
-        <span className="hidden sm:inline text-slate-400 font-normal">:{seconds}</span>
+        {!reducePolling && (
+          <span className="hidden sm:inline text-slate-400 font-normal">:{seconds}</span>
+        )}
       </span>
       <span className="hidden md:inline text-slate-400">Uhr</span>
     </time>

@@ -347,6 +347,13 @@ interface CustomThemeSettingsRecord {
   design2: CustomThemePaletteRecord;
 }
 
+interface BatterySaverConfigRecord {
+  mode: 'auto' | 'always' | 'off';
+  thresholdPercent: number;
+  reduceUiPolling: boolean;
+  pauseBackgroundSync: boolean;
+}
+
 interface UserPreferencesRecord {
   theme: ThemePresetId;
   customTheme?: CustomThemeSettingsRecord;
@@ -362,6 +369,7 @@ interface UserPreferencesRecord {
   playerSeekForwardSec: number;
   calendarNotificationMode: CalendarNotificationMode;
   filmNotificationMode: FilmNotificationMode;
+  batterySaver?: BatterySaverConfigRecord;
 }
 
 const DEFAULT_DESIGN1_PALETTE: CustomThemePaletteRecord = {
@@ -515,6 +523,27 @@ const DEFAULT_HOME_ORDER: HomeRowKey[] = [
 
 const VALID_HOME_TOGGLE_KEYS = new Set<HomeToggleKey>(DEFAULT_HOME_ORDER);
 
+function sanitizeBatterySaverConfig(
+  raw?: Partial<BatterySaverConfigRecord> | null
+): BatterySaverConfigRecord {
+  const mode: 'auto' | 'always' | 'off' =
+    raw?.mode === 'always' || raw?.mode === 'off' || raw?.mode === 'auto' ? raw.mode : 'auto';
+  const rawThreshold =
+    typeof raw?.thresholdPercent === 'number'
+      ? raw.thresholdPercent
+      : Number(raw?.thresholdPercent);
+  const thresholdPercent =
+    Number.isFinite(rawThreshold) && rawThreshold >= 5 && rawThreshold <= 60
+      ? Math.round(rawThreshold)
+      : 20;
+  return {
+    mode,
+    thresholdPercent,
+    reduceUiPolling: raw?.reduceUiPolling !== false,
+    pauseBackgroundSync: raw?.pauseBackgroundSync !== false,
+  };
+}
+
 function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): UserPreferencesRecord {
   const theme: ThemePresetId =
     input?.theme && VALID_THEMES.has(input.theme) ? input.theme : 'cinema-amber';
@@ -621,6 +650,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerSeekForwardSec,
     calendarNotificationMode,
     filmNotificationMode,
+    batterySaver: sanitizeBatterySaverConfig(input?.batterySaver),
   };
 }
 
@@ -5175,6 +5205,8 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.filmNotificationMode !== undefined
         ? body.filmNotificationMode
         : existing?.filmNotificationMode,
+    batterySaver:
+      body.batterySaver !== undefined ? body.batterySaver : existing?.batterySaver,
   });
   store.users[username] = merged;
   writeJsonAtomic('preferences.json', store);
@@ -5193,6 +5225,7 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
     playerSeekForwardSec: merged.playerSeekForwardSec,
     calendarNotificationMode: merged.calendarNotificationMode,
     filmNotificationMode: merged.filmNotificationMode,
+    batterySaverMode: merged.batterySaver?.mode ?? 'auto',
   });
   if (body.calendarNotificationMode !== undefined) {
     syncCalendarAndAlerts(username);

@@ -47,7 +47,13 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
     private var boundPort: Int = 0
     private var acceptThread: Thread? = null
     private val workerPool: ExecutorService = Executors.newCachedThreadPool()
-    private val streamRegistry = ConcurrentHashMap<String, StreamEntry>()
+    private val streamRegistryLock = Any()
+    private val streamRegistry = object : LinkedHashMap<String, StreamEntry>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamEntry>?): Boolean {
+            return size > 2048
+        }
+    }
+    private val streamKeyToToken = HashMap<String, String>()
     private val offlineRegistry = ConcurrentHashMap<String, OfflineFileEntry>()
 
     @Synchronized
@@ -88,13 +94,39 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         return if (port > 0) "http://127.0.0.1:$port" else ""
     }
 
+    fun rewriteLocalProxyUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return trimmed
+        val port = ensureStarted()
+        if (port <= 0) return trimmed
+        val match = Regex("^https?://[^/]+(/(?:stream|offline-file)/([^/?#]+)[^#]*)$", RegexOption.IGNORE_CASE)
+            .find(trimmed) ?: return trimmed
+        val pathAndQuery = match.groupValues.getOrNull(1) ?: return trimmed
+        val token = try {
+            URLDecoder.decode(match.groupValues.getOrNull(2) ?: "", "UTF-8")
+        } catch (_: Exception) {
+            match.groupValues.getOrNull(2) ?: ""
+        }
+        val knownToken = synchronized(streamRegistryLock) {
+            streamRegistry.containsKey(token)
+        } || offlineRegistry.containsKey(token)
+        return if (knownToken) {
+            "http://127.0.0.1:$port$pathAndQuery"
+        } else {
+            trimmed
+        }
+    }
+
     fun stop() {
         running.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
         boundPort = 0
         try { workerPool.shutdownNow() } catch (_: Exception) {}
-        streamRegistry.clear()
+        synchronized(streamRegistryLock) {
+            streamRegistry.clear()
+            streamKeyToToken.clear()
+        }
         offlineRegistry.clear()
     }
 
@@ -121,25 +153,31 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         }
 
         val protocol = req.optString("protocol", "fritz_upnp").trim().lowercase(Locale.US)
+        val host = req.optString("host", "").trim().lowercase(Locale.US)
+        val targetPort = req.optInt("port", 0)
+        val shareOrPath = req.optString("shareOrPath", "").trim()
+        val username = req.optString("username", "").trim()
+        val dedupKey = "$protocol|$host|$targetPort|$shareOrPath|$username|$targetPath"
+
         val rawFileName = targetPath.substringAfterLast('/').ifBlank { "media.mp4" }
         val safeFileName = rawFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val mimeType = inferMimeType(rawFileName)
 
-        if (streamRegistry.size > 64) {
-            val oldest = streamRegistry.keys.firstOrNull()
-            if (oldest != null) streamRegistry.remove(oldest)
+        val token = synchronized(streamRegistryLock) {
+            val existingToken = streamKeyToToken[dedupKey]?.takeIf { streamRegistry.containsKey(it) }
+            val resolvedToken = existingToken ?: UUID.randomUUID().toString().replace("-", "")
+            streamRegistry[resolvedToken] = StreamEntry(
+                token = resolvedToken,
+                requestJson = requestJson,
+                protocol = protocol,
+                targetPath = targetPath,
+                mimeType = mimeType,
+                allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                configureTrust = configureTrust
+            )
+            streamKeyToToken[dedupKey] = resolvedToken
+            resolvedToken
         }
-
-        val token = UUID.randomUUID().toString().replace("-", "")
-        streamRegistry[token] = StreamEntry(
-            token = token,
-            requestJson = requestJson,
-            protocol = protocol,
-            targetPath = targetPath,
-            mimeType = mimeType,
-            allowLocalSelfSignedTls = allowLocalSelfSignedTls,
-            configureTrust = configureTrust
-        )
 
         val encodedFileName = URLEncoder.encode(safeFileName, "UTF-8").replace("+", "%20")
         val localUrl = "http://127.0.0.1:$port/stream/$token/$encodedFileName"
@@ -229,7 +267,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                 return
             }
             val token = try { URLDecoder.decode(segments[1], "UTF-8") } catch (_: Exception) { segments[1] }
-            val entry = streamRegistry[token]
+            val entry = synchronized(streamRegistryLock) { streamRegistry[token] }
             if (entry == null) {
                 sendSimpleResponse(output, 404, "Not Found", "text/plain", "Stream expired")
                 return
@@ -298,14 +336,25 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                     if (code in 200..299 && !isInvalidErrorPayload) {
                         val transientSmbTimeout = smbErr?.let {
                             it.contains("Timeout", ignoreCase = true) ||
+                                it.contains("timed out", ignoreCase = true) ||
                                 it.contains("Stream", ignoreCase = true) ||
                                 it.contains("reset", ignoreCase = true) ||
                                 it.contains("closed", ignoreCase = true) ||
                                 it.contains("Broken", ignoreCase = true) ||
                                 it.contains("EOF", ignoreCase = true) ||
-                                it.contains("Socket", ignoreCase = true)
+                                it.contains("Socket", ignoreCase = true) ||
+                                it.contains("ConnectException", ignoreCase = true) ||
+                                it.contains("Refused", ignoreCase = true)
                         } == true
-                        if (!transientSmbTimeout) {
+                        val definitiveSmbMissing = smbErr?.let {
+                            it.contains("OBJECT_NAME_NOT_FOUND", ignoreCase = true) ||
+                                it.contains("OBJECT_PATH_NOT_FOUND", ignoreCase = true) ||
+                                it.contains("BAD_NETWORK_NAME", ignoreCase = true) ||
+                                it.contains("STATUS_ACCESS_DENIED", ignoreCase = true) ||
+                                it.contains("LOGON_FAILURE", ignoreCase = true) ||
+                                it.contains("nicht gefunden", ignoreCase = true)
+                        } == true
+                        if (definitiveSmbMissing && !transientSmbTimeout) {
                             entry.smbUnavailable = true
                         }
                         val contentLen = conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L

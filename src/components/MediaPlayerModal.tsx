@@ -56,11 +56,15 @@ import {
   getNativeMediaProxyBaseUrl,
   hasNativeInAppVideoPlayer,
   inferMimeTypeFromPath,
+  isEphemeralLocalProxyUrl,
+  isLiveLocalProxyUrl,
   NativeInAppPlayerState,
   NativePlayerTrackOption,
   openNativeExternalPlayer,
+  resolvePlayableNasMediaUrl,
   startNativeInAppVideoPlayback,
 } from '../lib/nasClient';
+import { readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFallback';
 import { LiveClockBadge } from './LiveClockBadge';
 
@@ -257,10 +261,50 @@ interface MediaPlayerModalProps {
   onRemoveFromQueue: (queueId: string) => void;
   onMoveQueueItem: (queueId: string, direction: 'up' | 'down') => void;
   onClearQueue: () => void;
+  onRefreshMediaUrl?: (item: NasMediaItem) => Promise<string | undefined> | string | undefined;
   smartHomeState?: SmartHomeRemoteState | null;
   controlsTimeoutSec?: number;
   seekBackwardSec?: number;
   seekForwardSec?: number;
+  batterySaverReducePolling?: boolean;
+}
+
+function isConnectionOrStreamExpiredError(msg?: string | null): boolean {
+  if (!msg) return false;
+  return /ConnectException|Failed to connect|ECONNREFUSED|ERR_CONNECTION_REFUSED|Stream expired|HTTP 404|Failed to fetch|MEDIA_ERR_NETWORK|Socket|timed out/i.test(
+    msg
+  );
+}
+
+function resolveFallbackUrlFromBuffer(item: NasMediaItem, forceRefresh = false): string | undefined {
+  try {
+    const buf = readLocalOnboardingBuffer();
+    const conn = buf?.nasConnection;
+    const bridgeTarget =
+      conn?.host && (conn.fritzPassword || conn.secret)
+        ? {
+            protocol: conn.protocol,
+            host: conn.host,
+            port: conn.port,
+            shareOrPath: conn.shareOrPath,
+            username: conn.username,
+            password: conn.secret || conn.fritzPassword,
+            secret: conn.secret || conn.fritzPassword,
+            fritzPassword: conn.fritzPassword || conn.secret,
+            domainOrWorkgroup: conn.domainOrWorkgroup,
+            useTls: conn.useTls,
+          }
+        : null;
+    let storedToken: string | null = null;
+    try {
+      storedToken = window.localStorage.getItem('marcente_token');
+    } catch {
+      storedToken = null;
+    }
+    return resolvePlayableNasMediaUrl(item, bridgeTarget, storedToken, { forceRefresh });
+  } catch {
+    return undefined;
+  }
 }
 
 export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
@@ -276,10 +320,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   onRemoveFromQueue,
   onMoveQueueItem,
   onClearQueue,
+  onRefreshMediaUrl,
   smartHomeState = null,
   controlsTimeoutSec = 3,
   seekBackwardSec = 30,
   seekForwardSec = 30,
+  batterySaverReducePolling = false,
 }) => {
   const initialStartMin =
     item.watchedMinutes >= item.totalDurationMinutes ? 0 : item.watchedMinutes;
@@ -352,6 +398,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const triedMseUrlsRef = useRef<Set<string>>(new Set());
   const nativeErrorHandledForUrlRef = useRef<string | null>(null);
   const nativeErrorReasonRef = useRef<string | null>(null);
+  const autoUrlRefreshedRef = useRef<boolean>(false);
   const nativeOfflineUploadCacheRef = useRef<Map<string, string>>(new Map());
   const mseCleanupRef = useRef<(() => void) | null>(null);
   const [mseFallbackActive, setMseFallbackActive] = useState(false);
@@ -361,7 +408,24 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const videoHealthTimerRef = useRef<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
-  const mediaCandidates = useMemo(() => extractMediaPathCandidates(item), [item]);
+  const isStaleProxyUrl = (raw?: string | null): boolean => {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return false;
+    return isEphemeralLocalProxyUrl(trimmed) && !isLiveLocalProxyUrl(trimmed);
+  };
+
+  const [resolvedMediaUrl, setResolvedMediaUrl] = useState<string | undefined>(() => {
+    const raw = (item.mediaUrl || '').trim();
+    if (!raw || isStaleProxyUrl(raw)) return resolveFallbackUrlFromBuffer(item, true);
+    return raw;
+  });
+  const effectiveItemMediaUrl =
+    resolvedMediaUrl ?? (isStaleProxyUrl(item.mediaUrl) ? undefined : item.mediaUrl);
+
+  const mediaCandidates = useMemo(
+    () => extractMediaPathCandidates({ ...item, mediaUrl: effectiveItemMediaUrl }),
+    [item, effectiveItemMediaUrl]
+  );
   const cleanMime = (item.uploadedMimeType || '').split(';')[0].trim().toLowerCase();
   const isImageByExtOrMime = Boolean(
     cleanMime.startsWith('image/') || hasExtensionInCandidates(mediaCandidates, IMAGE_EXT_RE)
@@ -375,7 +439,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const mimeHint =
     cleanMime && cleanMime !== 'application/octet-stream'
       ? cleanMime
-      : inferMimeTypeFromPath(item.nasPath || item.uploadedFileName || item.mediaUrl || '');
+      : inferMimeTypeFromPath(item.nasPath || item.uploadedFileName || effectiveItemMediaUrl || '');
 
   const isTextDocumentByExtOrMime = Boolean(
     mimeHint.startsWith('text/') ||
@@ -387,7 +451,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     mimeHint === 'application/pdf' || hasExtensionInCandidates(mediaCandidates, PDF_EXT_RE)
   );
 
-  const canBackendTranscode = isBackendTranscodableUrl(item.mediaUrl);
+  const canBackendTranscode = isBackendTranscodableUrl(effectiveItemMediaUrl);
   const prefersImmediateTranscode = Boolean(
     canBackendTranscode &&
       (hasExtensionInCandidates(mediaCandidates, REQUIRES_TRANSCODE_VIDEO_EXT_RE) ||
@@ -403,12 +467,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const realMediaSecRef = useRef(realMediaSec);
   realMediaSecRef.current = realMediaSec;
   const activeMediaUrl = useMemo(() => {
-    if (!item.mediaUrl) return undefined;
+    if (!effectiveItemMediaUrl) return undefined;
     if (isTranscodingActive) {
-      return buildTranscodedStreamUrl(item.mediaUrl, transcodeStartSec);
+      return buildTranscodedStreamUrl(effectiveItemMediaUrl, transcodeStartSec);
     }
-    return item.mediaUrl;
-  }, [item.mediaUrl, isTranscodingActive, transcodeStartSec]);
+    return effectiveItemMediaUrl;
+  }, [effectiveItemMediaUrl, isTranscodingActive, transcodeStartSec]);
 
   const isUploadedVideo = Boolean(
     activeMediaUrl &&
@@ -434,19 +498,19 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       !isImageByExtOrMime &&
       !isVideoByExtOrMime &&
       !isAudioByExtOrMime &&
-      (item.mediaUrl || item.isOfflinePlayback)
+      (effectiveItemMediaUrl || item.isOfflinePlayback)
   );
   const hasRealTimeMedia = isUploadedVideo || isUploadedAudio;
 
   useEffect(() => {
     setDocumentPreviewText(null);
     setDocumentPreviewLoading(false);
-    if (item.kind !== 'other' || !item.mediaUrl || !isTextDocumentByExtOrMime) {
+    if (item.kind !== 'other' || !effectiveItemMediaUrl || !isTextDocumentByExtOrMime) {
       return;
     }
     let cancelled = false;
     setDocumentPreviewLoading(true);
-    void fetch(item.mediaUrl)
+    void fetch(effectiveItemMediaUrl)
       .then(async (res) => {
         if (!res.ok) throw new Error('Textvorschau nicht verfügbar');
         const text = await res.text();
@@ -463,12 +527,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [item.kind, item.mediaUrl, isTextDocumentByExtOrMime]);
+  }, [item.kind, effectiveItemMediaUrl, isTextDocumentByExtOrMime]);
 
   // Aktives Bild für Episode, NAS-Bilddatei oder Film bestimmen
   const activeFrameUrl = useMemo(() => {
-    if ((item.kind === 'image' || isImageByExtOrMime) && item.mediaUrl && !realMediaFallback && !imageProxyFailed) {
-      return item.mediaUrl;
+    if (
+      (item.kind === 'image' || isImageByExtOrMime) &&
+      effectiveItemMediaUrl &&
+      !realMediaFallback &&
+      !imageProxyFailed
+    ) {
+      return effectiveItemMediaUrl;
     }
     if (item.kind === 'series' && item.currentEpisode && item.episodes?.length) {
       const matchedEp = item.episodes.find(
@@ -601,6 +670,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
   }, [smartHomeState, isCastConnected]);
 
+  const refreshLiveStreamUrl = useCallback(
+    async (force = false): Promise<string | undefined> => {
+      let fresh: string | undefined;
+      if (onRefreshMediaUrl) {
+        try {
+          fresh = await onRefreshMediaUrl(item);
+        } catch {
+          fresh = undefined;
+        }
+      }
+      if (!fresh) {
+        fresh = resolveFallbackUrlFromBuffer(item, force);
+      }
+      if (fresh && fresh.trim()) {
+        const cleanFresh = fresh.trim();
+        setResolvedMediaUrl(cleanFresh);
+        return cleanFresh;
+      }
+      return undefined;
+    },
+    [item, onRefreshMediaUrl]
+  );
+
   // Wiedergabestatus sauber zurücksetzen, wenn Datei/Folge wechselt
   useEffect(() => {
     const mediaKey = `${item.id}::${item.nasPath}::${item.mediaUrl ?? ''}`;
@@ -632,6 +724,24 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     triedMseUrlsRef.current.clear();
     nativeErrorHandledForUrlRef.current = null;
     nativeErrorReasonRef.current = null;
+    autoUrlRefreshedRef.current = false;
+
+    const rawItemUrl = (item.mediaUrl || '').trim();
+    const isStaleLocalProxy =
+      Boolean(rawItemUrl) &&
+      isEphemeralLocalProxyUrl(rawItemUrl) &&
+      !isLiveLocalProxyUrl(rawItemUrl);
+
+    if (!rawItemUrl || isStaleLocalProxy) {
+      const immediateFresh = resolveFallbackUrlFromBuffer(item, true);
+      setResolvedMediaUrl(immediateFresh ?? undefined);
+      if (!immediateFresh && onRefreshMediaUrl) {
+        void refreshLiveStreamUrl(true);
+      }
+    } else {
+      setResolvedMediaUrl(rawItemUrl);
+    }
+
     setPlaybackErrorDetail(null);
     setNativeVideoTracks({ audio: [], subtitle: [] });
     setIsPlaying(true);
@@ -651,7 +761,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setSelectedSub('Aus');
     autoFinishedPathRef.current = null;
     setControlsVisible(true);
-  }, [item]);
+  }, [item, onRefreshMediaUrl, refreshLiveStreamUrl]);
 
   const smartVolume = Math.max(0, Math.min(100, smartHomeState?.volume ?? 70));
   const smartMuted = smartHomeState?.muted ?? false;
@@ -908,17 +1018,19 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   // Fortschrittstimer während Wiedergabe (nur für Katalog-Einträge ohne direkte HTML5-Zeitachse)
   useEffect(() => {
     if (!isPlaying || hasRealTimeMedia) return;
-    const intervalMs = Math.max(400, Math.round(1000 / Math.max(0.5, smartPlaybackRate)));
+    const baseMs = Math.max(400, Math.round(1000 / Math.max(0.5, smartPlaybackRate)));
+    const stepSeconds = batterySaverReducePolling ? 3 : 1;
+    const intervalMs = baseMs * stepSeconds;
     const timer = window.setInterval(() => {
       setSimulatedSec((prev) => {
         if (prev >= totalSimulatedSec) return totalSimulatedSec;
-        const next = Math.min(totalSimulatedSec, prev + 1);
+        const next = Math.min(totalSimulatedSec, prev + stepSeconds);
         setCurrentMin(Math.floor(next / 60));
         return next;
       });
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isPlaying, hasRealTimeMedia, totalSimulatedSec, smartPlaybackRate]);
+  }, [isPlaying, hasRealTimeMedia, totalSimulatedSec, smartPlaybackRate, batterySaverReducePolling]);
 
   // Bei Ende der Datei: Warteschlange fortsetzen oder automatisch zurück zur Startseite
   useEffect(() => {
@@ -1101,6 +1213,37 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     [item.nasPath, item.title, item.uploadedFileName, mimeHint, nativePlayerAvailable, startNativePlaybackForUrl]
   );
 
+  const tryRecoverWithFreshStreamUrl = useCallback(
+    async (errText?: string | null): Promise<boolean> => {
+      if (autoUrlRefreshedRef.current || !item.nasPath) return false;
+      if (activeMediaUrl && /^(blob:|data:)/i.test(activeMediaUrl)) return false;
+      const shouldRefresh =
+        isConnectionOrStreamExpiredError(errText) ||
+        (activeMediaUrl ? isEphemeralLocalProxyUrl(activeMediaUrl) && !isLiveLocalProxyUrl(activeMediaUrl) : true);
+      if (!shouldRefresh) return false;
+
+      autoUrlRefreshedRef.current = true;
+      const freshUrl = await refreshLiveStreamUrl(true);
+      if (!freshUrl || freshUrl === activeMediaUrl) {
+        return false;
+      }
+
+      if (activeMediaUrl) {
+        triedNativeUrlsRef.current.delete(activeMediaUrl);
+        triedWebFallbackUrlsRef.current.delete(activeMediaUrl);
+        triedMseUrlsRef.current.delete(activeMediaUrl);
+      }
+      nativeErrorHandledForUrlRef.current = null;
+      nativeErrorReasonRef.current = null;
+      setPlaybackErrorDetail(null);
+      setRealMediaFallback(false);
+      setMediaBuffering(true);
+      setRetryNonce((prev) => prev + 1);
+      return true;
+    },
+    [activeMediaUrl, item.nasPath, refreshLiveStreamUrl]
+  );
+
   const handleMediaPlaybackError = useCallback(
     (overrideMessage?: string) => {
       if (videoHealthTimerRef.current !== null) {
@@ -1134,6 +1277,43 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             [nativeErrorReasonRef.current, mediaErrText].filter((v): v is string => Boolean(v))
           )
         ).join(' · ') || null;
+
+      if (isUploadedVideo && isConnectionOrStreamExpiredError(combinedErrText) && !autoUrlRefreshedRef.current) {
+        void tryRecoverWithFreshStreamUrl(combinedErrText).then((recovered) => {
+          if (recovered) return;
+          const resumeAfter =
+            realMediaSecRef.current > 5
+              ? realMediaSecRef.current
+              : initialStartMinRef.current > 0
+                ? initialStartMinRef.current * 60
+                : 0;
+          if (
+            activeMediaUrl &&
+            !isTranscodingActive &&
+            !triedMseUrlsRef.current.has(activeMediaUrl) &&
+            canAttemptMp4MseFallback(activeMediaUrl, mimeHint, mediaCandidates)
+          ) {
+            triedMseUrlsRef.current.add(activeMediaUrl);
+            setMseWarningNotice(null);
+            setRealMediaFallback(false);
+            setMediaBuffering(true);
+            setMseFallbackActive(true);
+            return;
+          }
+          if (canBackendTranscode && !isTranscodingActive) {
+            setMediaBuffering(true);
+            setRealMediaFallback(false);
+            setPlaybackErrorDetail(null);
+            setTranscodeMode('transcode');
+            if (resumeAfter > 0) setTranscodeStartSec(resumeAfter);
+            return;
+          }
+          if (combinedErrText) setPlaybackErrorDetail(combinedErrText);
+          setMediaBuffering(false);
+          setRealMediaFallback(true);
+        });
+        return;
+      }
 
       const resumeSec =
         realMediaSec > 5
@@ -1215,6 +1395,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       nativePlayerAvailable,
       realMediaSec,
       startNativePlaybackForUrl,
+      tryRecoverWithFreshStreamUrl,
     ]
   );
 
@@ -1236,6 +1417,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         nativeVideoActiveRef.current = false;
         controlNativeInAppVideoPlayback({ action: 'stop' });
         setNativeVideoActive(false);
+
+        if (isConnectionOrStreamExpiredError(detail.error) && !autoUrlRefreshedRef.current) {
+          setMediaBuffering(true);
+          void tryRecoverWithFreshStreamUrl(detail.error).then((recovered) => {
+            if (recovered) return;
+            if (
+              failedUrl &&
+              !failedUrl.startsWith('blob:') &&
+              !failedUrl.includes('/offline-file/') &&
+              !triedWebFallbackUrlsRef.current.has(failedUrl)
+            ) {
+              triedWebFallbackUrlsRef.current.add(failedUrl);
+              setPlaybackErrorDetail(detail.error ?? null);
+              setMediaBuffering(true);
+              return;
+            }
+            setPlaybackErrorDetail(detail.error ?? null);
+            setMediaBuffering(false);
+            setRealMediaFallback(true);
+          });
+          return;
+        }
+
         if (
           failedUrl &&
           !failedUrl.startsWith('blob:') &&
@@ -1324,6 +1528,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     onPlaybackEnded,
     onPlayNext,
     queue.length,
+    tryRecoverWithFreshStreamUrl,
   ]);
 
   const handleSeekRelative = useCallback(
@@ -1803,10 +2008,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         ) {
           handleMediaPlaybackError('Videospur wird vom Web-Decoder nicht dargestellt');
         }
-      }, 1300);
+      }, 2400);
     },
     [handleMediaPlaybackError]
   );
+
+  const actionMediaUrl = activeMediaUrl || effectiveItemMediaUrl;
 
   return (
     <div
@@ -1833,7 +2040,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             <div className="w-full h-full pointer-events-none" aria-hidden="true" />
           ) : (
             <video
-              key={activeMediaUrl}
+              key={`${activeMediaUrl}::${mseFallbackActive ? 'mse' : 'direct'}::${retryNonce}`}
               ref={videoElRef}
               src={mseFallbackActive ? undefined : activeMediaUrl}
               poster={item.coverUrl || undefined}
@@ -1971,7 +2178,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
+                onClick={() => openNativeExternalPlayer(actionMediaUrl!, mimeHint, item.title)}
                 className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 transition-colors"
               >
                 <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
@@ -1986,7 +2193,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             alt={item.title}
             referrerPolicy="no-referrer"
             onError={() => {
-              if ((item.kind === 'image' || isImageByExtOrMime) && item.mediaUrl && !imageProxyFailed) {
+              if ((item.kind === 'image' || isImageByExtOrMime) && effectiveItemMediaUrl && !imageProxyFailed) {
                 setImageProxyFailed(true);
               }
             }}
@@ -2009,7 +2216,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           </div>
         )}
 
-        {item.mediaUrl && realMediaFallback && !isUploadedOtherFile && (
+        {actionMediaUrl && realMediaFallback && !isUploadedOtherFile && (
           <div
             onClick={(e) => e.stopPropagation()}
             className="absolute bottom-32 inset-x-4 max-w-lg mx-auto z-20 p-4 rounded-2xl bg-[#121722]/95 border border-amber-400/50 shadow-2xl text-center space-y-3"
@@ -2039,13 +2246,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   triedMseUrlsRef.current.clear();
                   nativeErrorHandledForUrlRef.current = null;
                   nativeErrorReasonRef.current = null;
+                  autoUrlRefreshedRef.current = false;
                   setPlaybackErrorDetail(null);
                   setTranscodeMode('auto');
                   setTranscodeStartSec(0);
                   setRealMediaFallback(false);
                   setMediaBuffering(true);
                   setIsPlaying(true);
-                  setRetryNonce((prev) => prev + 1);
+                  void refreshLiveStreamUrl(true).finally(() => {
+                    setRetryNonce((prev) => prev + 1);
+                  });
                 }}
                 className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors"
               >
@@ -2054,14 +2264,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
+                onClick={() => openNativeExternalPlayer(actionMediaUrl, mimeHint, item.title)}
                 className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
               >
                 <ExternalLink className="w-4 h-4 text-amber-400" />
                 <span>Extern öffnen</span>
               </button>
               <a
-                href={`${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`}
+                href={`${actionMediaUrl}${actionMediaUrl.includes('?') ? '&' : '?'}download=1`}
                 download={item.uploadedFileName || undefined}
                 className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors"
               >
@@ -2168,12 +2378,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   </p>
                 </div>
               </div>
-              {item.mediaUrl && (
+              {effectiveItemMediaUrl && (
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {!item.mediaUrl.startsWith('blob:') && (
+                  {!effectiveItemMediaUrl.startsWith('blob:') && (
                     <button
                       type="button"
-                      onClick={() => openNativeExternalPlayer(item.mediaUrl!, mimeHint, item.title)}
+                      onClick={() => openNativeExternalPlayer(effectiveItemMediaUrl, mimeHint, item.title)}
                       className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
@@ -2182,9 +2392,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   )}
                   <a
                     href={
-                      item.mediaUrl.startsWith('blob:')
-                        ? item.mediaUrl
-                        : `${item.mediaUrl}${item.mediaUrl.includes('?') ? '&' : '?'}download=1`
+                      effectiveItemMediaUrl.startsWith('blob:')
+                        ? effectiveItemMediaUrl
+                        : `${effectiveItemMediaUrl}${effectiveItemMediaUrl.includes('?') ? '&' : '?'}download=1`
                     }
                     download={item.uploadedFileName || item.title}
                     className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap"
@@ -2196,9 +2406,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               )}
             </div>
 
-            {item.mediaUrl && isPdfDocumentByExtOrMime ? (
+            {effectiveItemMediaUrl && isPdfDocumentByExtOrMime ? (
               <iframe
-                src={item.mediaUrl}
+                src={effectiveItemMediaUrl}
                 title={item.title}
                 className="w-full h-[54dvh] rounded-xl border border-slate-700 bg-white"
               />
@@ -2214,7 +2424,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             ) : (
               <div className="rounded-xl bg-[#0B0E14] border border-slate-800 p-4 text-xs text-slate-300 space-y-2">
                 {item.synopsis && <p className="leading-relaxed">{item.synopsis}</p>}
-                {!item.mediaUrl && (
+                {!effectiveItemMediaUrl && (
                   <p className="text-slate-400">
                     Offline-Metadaten sind auf diesem Gerät gespeichert. Sobald ein NAS-Stream oder
                     eine hochgeladene Dokumentdatei verknüpft ist, wird der Dateiinhalt hier direkt

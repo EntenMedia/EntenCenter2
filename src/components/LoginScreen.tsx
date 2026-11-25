@@ -81,6 +81,7 @@ import {
   syncSharedNasCertificate,
   upsertLocalBridgeCatalogItems,
 } from '../lib/nasClient';
+import { useBatterySaverRuntime } from '../lib/batterySaver';
 import {
   ALL_NAS_PROTOCOLS,
   AlternativePortScanResult,
@@ -118,6 +119,7 @@ const INITIAL_NAS_FORM: NasRegistrationConnectionPayload = {
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => {
   const nativeShell = useMemo(() => isNativeAndroidShell(), []);
+  const batterySaver = useBatterySaverRuntime();
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [bootstrap, setBootstrap] = useState<AuthBootstrapResponse | null>(null);
 
@@ -1875,7 +1877,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
 
   // Automatisierter Background-Check auf Schritt 3 des Setup-Assistenten
   useEffect(() => {
-    if (mode !== 'register' || wizardStep !== 3 || !wizardAutoCheck || !localBuffer) {
+    if (
+      mode !== 'register' ||
+      wizardStep !== 3 ||
+      !wizardAutoCheck ||
+      !localBuffer ||
+      batterySaver.pauseBackgroundSync
+    ) {
       return;
     }
     const targetUrl = (useCustomHomeNas ? homeNasInput.trim() : localBuffer.serverUrl).trim();
@@ -1891,6 +1899,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
       window.clearInterval(intervalId);
     };
   }, [
+    batterySaver.pauseBackgroundSync,
     handleWizardTestAndTransfer,
     homeNasInput,
     localBuffer,
@@ -3823,6 +3832,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onAuthenticated }) => 
                       />
                       <span>
                         Automatischer Background-Check (prüft alle 8 Sek. und löscht den lokalen Puffer nach erfolgreichem Übertrag automatisch)
+                        {batterySaver.pauseBackgroundSync && (
+                          <span className="block text-[11px] text-amber-300 mt-0.5">
+                            Wegen niedrigem Akkustand pausiert — manuelles Übertragen bleibt jederzeit möglich.
+                          </span>
+                        )}
                       </span>
                     </label>
                   </div>
