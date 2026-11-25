@@ -3311,7 +3311,8 @@ interface TvMazeShowWithSeasonsResp extends TvMazeShow {
 
 export async function fetchSeriesMissingSeasonsFromInternet(
   item: NasMediaItem,
-  calendarReleases: CalendarRelease[] = []
+  calendarReleases: CalendarRelease[] = [],
+  options?: { offlineOnly?: boolean }
 ): Promise<SeriesMissingSeasonInfo[]> {
   if (item.kind !== 'series') return [];
 
@@ -3330,7 +3331,13 @@ export async function fetchSeriesMissingSeasonsFromInternet(
   const todayIso = new Date().toISOString().slice(0, 10);
 
   let rawEntry = readCachedRawSeriesSeasons(seriesKey);
-  if (!rawEntry) {
+  if (!rawEntry && options?.offlineOnly) {
+    rawEntry = {
+      cachedAt: new Date().toISOString(),
+      sourceLabel: 'NAS-Katalog',
+      seasons: [],
+    };
+  } else if (!rawEntry) {
     const candidatesToTry = Array.from(
       new Set([cleanPrimary, cleanOriginal].map((s) => s.trim()).filter((s) => s.length >= 2))
     );

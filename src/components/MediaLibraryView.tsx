@@ -135,6 +135,8 @@ interface MediaLibraryViewProps {
     episode?: { season: number; episode: number },
     options?: MarkWatchedDateOptions
   ) => void;
+  isAdmin?: boolean;
+  onSelectExistingCover?: (mediaId: string, coverUrl: string) => Promise<void> | void;
   onUpdateMediaMetadata?: (mediaId: string, patch: Partial<NasMediaItem>) => Promise<void> | void;
   onEnrichMetadata?: () => void;
   enrichingMetadata?: boolean;
@@ -557,6 +559,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onToggleWatchlist,
   onAddToQueue,
   onMarkWatchedState,
+  isAdmin = false,
+  onSelectExistingCover,
   onUpdateMediaMetadata,
   onEnrichMetadata,
   enrichingMetadata = false,
@@ -942,7 +946,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     }
     let cancelled = false;
     setMissingSeasonsLoading(true);
-    void fetchSeriesMissingSeasonsFromInternet(selectedMedia, calendarReleases)
+    void fetchSeriesMissingSeasonsFromInternet(selectedMedia, calendarReleases, {
+      offlineOnly: !isAdmin,
+    })
       .then((res) => {
         if (cancelled) return;
         setMissingSeasons(res);
@@ -963,7 +969,17 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedMedia?.id, selectedMedia?.kind, selectedMedia?.episodes?.length, calendarReleases]);
+  }, [selectedMedia?.id, selectedMedia?.kind, selectedMedia?.episodes?.length, calendarReleases, isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin) {
+      setSelectionMode(false);
+      setSelectedBatchIds(new Set());
+      setManualSearchOpen(false);
+      setManualSearchResults([]);
+      setManualSearchFeedback(null);
+    }
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!selectedMediaId) {
@@ -988,6 +1004,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     setManualSearchQuery(defaultQuery);
 
     if (
+      isAdmin &&
       onUpdateMediaMetadata &&
       !autoAttemptedSecondaryIdsRef.current.has(selectedMedia.id) &&
       isInternalNasMetadataIncomplete(selectedMedia)
@@ -1348,7 +1365,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   };
 
   const handleLoadMoreCoversForSelected = async () => {
-    if (!selectedMedia || coverLoadingMore) return;
+    if (!isAdmin || !selectedMedia || coverLoadingMore) return;
     setCoverLoadingMore(true);
     try {
       const titleForLookup =
@@ -1368,18 +1385,31 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   };
 
   const handleSelectCoverForSelected = async (coverUrl: string) => {
-    if (!selectedMedia || !onUpdateMediaMetadata) return;
-    const mergedCandidates = Array.from(new Set([coverUrl, ...availableCoverOptions]));
-    await onUpdateMediaMetadata(selectedMedia.id, {
-      coverUrl,
-      customCoverUrl: coverUrl,
-      coverCandidates: mergedCandidates,
-    });
-    setCustomCoverUrlInput(coverUrl);
+    if (!selectedMedia) return;
+    if (!isAdmin) {
+      if (!availableCoverOptions.includes(coverUrl)) return;
+      if (onSelectExistingCover) {
+        await onSelectExistingCover(selectedMedia.id, coverUrl);
+      }
+      return;
+    }
+    if (onUpdateMediaMetadata) {
+      const mergedCandidates = Array.from(new Set([coverUrl, ...availableCoverOptions]));
+      await onUpdateMediaMetadata(selectedMedia.id, {
+        coverUrl,
+        customCoverUrl: coverUrl,
+        coverCandidates: mergedCandidates,
+      });
+      setCustomCoverUrlInput(coverUrl);
+      return;
+    }
+    if (onSelectExistingCover && availableCoverOptions.includes(coverUrl)) {
+      await onSelectExistingCover(selectedMedia.id, coverUrl);
+    }
   };
 
   const handleChangeKindForSelected = async (nextKind: MediaKind) => {
-    if (!selectedMedia || !onUpdateMediaMetadata || selectedMedia.kind === nextKind) return;
+    if (!isAdmin || !selectedMedia || !onUpdateMediaMetadata || selectedMedia.kind === nextKind) return;
     await onUpdateMediaMetadata(selectedMedia.id, {
       kind: nextKind,
       manualKindLock: true,
@@ -1399,7 +1429,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
   const handleRunManualOnlineSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!selectedMedia || manualSearchLoading) return;
+    if (!isAdmin || !selectedMedia || manualSearchLoading) return;
     const raw = manualSearchQuery.trim();
     if (raw.length < 2) {
       setManualSearchFeedback('Bitte mindestens 2 Zeichen für die Suche eingeben.');
@@ -1424,7 +1454,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   };
 
   const handleApplyManualOnlineCandidate = async (cand: MediaOnlineSearchCandidate) => {
-    if (!selectedMedia || !onUpdateMediaMetadata) return;
+    if (!isAdmin || !selectedMedia || !onUpdateMediaMetadata) return;
     const nextCover = cand.coverUrl || cand.coverCandidates[0] || selectedMedia.coverUrl;
     const mergedCovers = Array.from(
       new Set([
@@ -1921,7 +1951,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         nextUnwatched={nextUnwatched}
         isRecentlyQueued={recentlyQueuedKey === queuedKey}
         audioPlayerMode={audioPlayerMode}
-        selectionMode={selectionMode}
+        selectionMode={isAdmin && selectionMode}
         isSelected={selectedBatchIds.has(item.id)}
         onToggleSelect={toggleBatchSelect}
         onOpenDetail={setSelectedMediaId}
@@ -2070,6 +2100,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   }
 
   const handleToggleSelectionMode = () => {
+    if (!isAdmin) return;
     if (selectionMode) {
       setSelectionMode(false);
       setSelectedBatchIds(new Set());
@@ -2092,7 +2123,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   };
 
   const handleRunBatchMetadataRefresh = async () => {
-    if (!onBatchEnrichSelectedMetadata || selectedBatchIds.size === 0 || batchEnrichingMetadata) {
+    if (!isAdmin || !onBatchEnrichSelectedMetadata || selectedBatchIds.size === 0 || batchEnrichingMetadata) {
       return;
     }
     const selectedIds = Array.from(selectedBatchIds);
@@ -3470,9 +3501,10 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       {/* Steuerleiste: Rubrikenauswahl sowie Suche, Genre-Filter & Sortierung + Cover/Info-Abruf & NAS-Scan */}
       {(showHomeCategoryTabs ||
         showHomeFilterSearch ||
-        Boolean(onRunNasScan) ||
-        (onEnrichMetadata && items.length > 0) ||
-        (onBatchEnrichSelectedMetadata && items.length > 0)) && (
+        (isAdmin &&
+          (Boolean(onRunNasScan) ||
+            (onEnrichMetadata && items.length > 0) ||
+            (onBatchEnrichSelectedMetadata && items.length > 0)))) && (
         <div
           className={`flex flex-col md:flex-row md:items-center gap-4 pb-2 border-b border-slate-800/80 ${
             showHomeCategoryTabs ? 'justify-between' : 'md:justify-end'
@@ -3558,7 +3590,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </>
             )}
 
-            {onBatchEnrichSelectedMetadata && items.length > 0 && (
+            {isAdmin && onBatchEnrichSelectedMetadata && items.length > 0 && (
               <button
                 type="button"
                 onClick={handleToggleSelectionMode}
@@ -3575,7 +3607,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </button>
             )}
 
-            {onEnrichMetadata && items.length > 0 && (
+            {isAdmin && onEnrichMetadata && items.length > 0 && (
               <button
                 type="button"
                 onClick={onEnrichMetadata}
@@ -3589,7 +3621,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </button>
             )}
 
-            {onRunNasScan && (
+            {isAdmin && onRunNasScan && (
               <button
                 type="button"
                 onClick={onRunNasScan}
@@ -3608,9 +3640,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         </div>
       )}
 
-      {(selectionMode || batchRefreshFeedback) && (
+      {((isAdmin && selectionMode) || batchRefreshFeedback) && (
         <div className="space-y-3">
-          {selectionMode && (
+          {isAdmin && selectionMode && (
             <div className="p-3.5 sm:px-4 rounded-xl bg-[#121722] border border-amber-400/40 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 shadow-lg">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-400/15 border border-amber-400/40 text-xs font-semibold text-amber-300 tabular-nums">
@@ -4017,8 +4049,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       </div>
                     )}
 
-                    {/* Cover-Wahl & Manuelle Online-Suche für Filme/Serien */}
-                    {onUpdateMediaMetadata &&
+                    {/* Cover-Wahl (alle Nutzer für vorhandene NAS-Cover) & Manuelle Online-Suche (nur Admin) */}
+                    {(isAdmin ? Boolean(onUpdateMediaMetadata || onSelectExistingCover) : Boolean(onSelectExistingCover)) &&
                       (selectedMedia.kind === 'movie' ||
                         selectedMedia.kind === 'series' ||
                         selectedMedia.kind === 'video' ||
@@ -4045,7 +4077,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             </span>
                           </button>
 
-                          {selectedMedia.kind !== 'music' && (
+                          {isAdmin && onUpdateMediaMetadata && selectedMedia.kind !== 'music' && (
                             <button
                               type="button"
                               onClick={() => {
@@ -4070,25 +4102,30 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       )}
 
                     {/* Inline Cover-Wahl Panel */}
-                    {coverPickerOpen && onUpdateMediaMetadata && (
+                    {coverPickerOpen &&
+                      (isAdmin
+                        ? Boolean(onUpdateMediaMetadata || onSelectExistingCover)
+                        : Boolean(onSelectExistingCover)) && (
                       <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <p className="text-xs font-semibold text-white">
                             Cover-Auswahl ({availableCoverOptions.length} verfügbar)
                           </p>
-                          <button
-                            type="button"
-                            disabled={coverLoadingMore}
-                            onClick={() => void handleLoadMoreCoversForSelected()}
-                            className="px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-amber-300 flex items-center gap-1.5 disabled:opacity-60"
-                          >
-                            {coverLoadingMore ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <RefreshCw className="w-3 h-3" />
-                            )}
-                            <span>Weitere Cover laden</span>
-                          </button>
+                          {isAdmin && onUpdateMediaMetadata && (
+                            <button
+                              type="button"
+                              disabled={coverLoadingMore}
+                              onClick={() => void handleLoadMoreCoversForSelected()}
+                              className="px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-amber-300 flex items-center gap-1.5 disabled:opacity-60"
+                            >
+                              {coverLoadingMore ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-3 h-3" />
+                              )}
+                              <span>Weitere Cover laden</span>
+                            </button>
+                          )}
                         </div>
 
                         {availableCoverOptions.length > 0 ? (
@@ -4126,37 +4163,41 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                           </div>
                         ) : (
                           <p className="text-xs text-slate-400">
-                            Noch keine alternativen Cover geladen. Klicke auf „Weitere Cover laden“ oder nutze eine eigene Bild-URL.
+                            {isAdmin
+                              ? 'Noch keine alternativen Cover geladen. Klicke auf „Weitere Cover laden“ oder nutze eine eigene Bild-URL.'
+                              : 'Keine weiteren Cover auf dem NAS vorhanden. Nur der Administrator kann neue Cover laden.'}
                           </p>
                         )}
 
-                        <div className="flex flex-col sm:flex-row gap-2">
-                          <input
-                            type="url"
-                            value={customCoverUrlInput}
-                            onChange={(e) => setCustomCoverUrlInput(e.target.value)}
-                            placeholder="Eigene Cover-URL (https://...)"
-                            aria-label="Eigene Cover-URL"
-                            className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const trimmed = customCoverUrlInput.trim();
-                              if (trimmed) {
-                                void handleSelectCoverForSelected(trimmed);
-                              }
-                            }}
-                            className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold whitespace-nowrap shrink-0"
-                          >
-                            Cover übernehmen
-                          </button>
-                        </div>
+                        {isAdmin && onUpdateMediaMetadata && (
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="url"
+                              value={customCoverUrlInput}
+                              onChange={(e) => setCustomCoverUrlInput(e.target.value)}
+                              placeholder="Eigene Cover-URL (https://...)"
+                              aria-label="Eigene Cover-URL"
+                              className="flex-1 min-w-0 px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const trimmed = customCoverUrlInput.trim();
+                                if (trimmed) {
+                                  void handleSelectCoverForSelected(trimmed);
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold whitespace-nowrap shrink-0"
+                            >
+                              Cover übernehmen
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
 
-                    {/* Inline Manuelle Online-Suche für Filme & komplette Serientitel */}
-                    {manualSearchOpen && onUpdateMediaMetadata && (
+                    {/* Inline Manuelle Online-Suche für Filme & komplette Serientitel (nur Admin) */}
+                    {isAdmin && manualSearchOpen && onUpdateMediaMetadata && (
                       <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="space-y-0.5">
@@ -4287,7 +4328,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       </div>
                     )}
 
-                    {secondaryEnrichingId === selectedMedia.id && (
+                    {isAdmin && secondaryEnrichingId === selectedMedia.id && (
                       <div className="flex items-center gap-2 text-xs text-amber-300 bg-amber-950/25 border border-amber-500/30 rounded-lg px-3 py-2">
                         <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                         <span>Ergänze fehlende deutsche Titel &amp; Inhaltsangabe über TMDB…</span>

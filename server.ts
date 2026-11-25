@@ -2850,14 +2850,23 @@ function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryE
   const effectiveMime =
     item.uploadedMimeType ||
     (hasScannedNasSource && item.nasPath ? inferMimeType(item.nasPath) : undefined);
-  let customCoverUrl: string | undefined;
-  if (item.customCoverFileName && resolveSafeUploadPath(item.customCoverFileName)) {
-    customCoverUrl = `/api/nas/uploads/${encodeURIComponent(item.customCoverFileName)}`;
-  } else if (hasFile && item.kind === 'image' && item.uploadedFileName) {
-    customCoverUrl = `/api/nas/uploads/${encodeURIComponent(item.uploadedFileName)}`;
-  } else if (item.customCoverUrl) {
-    customCoverUrl = item.customCoverUrl;
-  }
+  const uploadedCoverUrl =
+    item.customCoverFileName && resolveSafeUploadPath(item.customCoverFileName)
+      ? `/api/nas/uploads/${encodeURIComponent(item.customCoverFileName)}`
+      : hasFile && item.kind === 'image' && item.uploadedFileName
+        ? `/api/nas/uploads/${encodeURIComponent(item.uploadedFileName)}`
+        : undefined;
+  const customCoverUrl = sanitizeSafeCoverUrl(item.customCoverUrl) ?? uploadedCoverUrl;
+  const mergedCoverCandidates = Array.from(
+    new Set([
+      ...(uploadedCoverUrl ? [uploadedCoverUrl] : []),
+      ...(Array.isArray(item.coverCandidates)
+        ? item.coverCandidates
+            .map((u) => sanitizeSafeCoverUrl(u))
+            .filter((u): u is string => Boolean(u))
+        : []),
+    ])
+  ).slice(0, 24);
 
   return {
     id: item.id,
@@ -2871,9 +2880,7 @@ function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryE
     coverKey: item.coverKey,
     ...(item.coverUrl ? { coverUrl: item.coverUrl } : {}),
     customCoverUrl,
-    ...(Array.isArray(item.coverCandidates) && item.coverCandidates.length > 0
-      ? { coverCandidates: item.coverCandidates }
-      : {}),
+    ...(mergedCoverCandidates.length > 0 ? { coverCandidates: mergedCoverCandidates } : {}),
     ...(item.manualKindLock ? { manualKindLock: true } : {}),
     mediaUrl,
     uploadedFileName: item.uploadedFileName,
@@ -5560,9 +5567,9 @@ app.get('/api/nas/admin/library', requireNasAuth, (req: AuthedRequest, res: Resp
   res.json({ items });
 });
 
-// Admin / NAS Write-Access: Add new NAS media items (metadata / manual NAS paths) and notify all users
+// Admin-Only: Add new NAS media items (metadata / manual NAS paths) and notify all users
 app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasWriteAccess(req, res);
+  const adminUser = requireNasAdmin(req, res);
   if (!adminUser) return;
 
   const body = (req.body ?? {}) as {
@@ -5927,9 +5934,9 @@ app.post(['/api/nas/upload', '/api/nas/library/upload'], requireNasAuth, (req: A
   req.pipe(writeStream);
 });
 
-// Admin / NAS Write-Access: Upload custom cover image for an existing NAS catalog item
+// Admin-Only: Upload custom cover image for an existing NAS catalog item
 app.post('/api/nas/library/items/:id/cover', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasWriteAccess(req, res);
+  const adminUser = requireNasAdmin(req, res);
   if (!adminUser) return;
 
   const targetId = req.params.id;
@@ -5995,7 +6002,18 @@ app.post('/api/nas/library/items/:id/cover', requireNasAuth, (req: AuthedRequest
       }
     }
 
+    const uploadedCoverPath = `/api/nas/uploads/${encodeURIComponent(storedCoverName)}`;
+    const oldCoverPath = oldCover ? `/api/nas/uploads/${encodeURIComponent(oldCover)}` : null;
+    const prevCandidates = Array.isArray(catalog[idx].coverCandidates)
+      ? catalog[idx].coverCandidates.filter((u) => Boolean(u && u !== oldCoverPath))
+      : [];
+
     catalog[idx].customCoverFileName = storedCoverName;
+    catalog[idx].customCoverUrl = uploadedCoverPath;
+    catalog[idx].coverUrl = uploadedCoverPath;
+    catalog[idx].coverCandidates = Array.from(
+      new Set([uploadedCoverPath, ...prevCandidates])
+    ).slice(0, 24);
     writeJsonAtomic('catalog.json', catalog);
     appendWal('NAS_COVER_UPLOADED', adminUser.username, {
       id: targetId,
@@ -6024,9 +6042,93 @@ function sanitizeSafeCoverUrl(raw?: unknown): string | undefined {
   return undefined;
 }
 
-// Persist metadata, German title/synopsis & online cover updates for a library item
+function normalizeExistingCoverKey(raw?: unknown): string | undefined {
+  const sanitized = sanitizeSafeCoverUrl(raw);
+  if (!sanitized) return undefined;
+  try {
+    const parsed = new URL(sanitized, 'http://localhost');
+    if (
+      parsed.pathname.startsWith('/api/nas/uploads/') ||
+      parsed.pathname.startsWith('/assets/')
+    ) {
+      parsed.searchParams.delete('token');
+      const qs = parsed.searchParams.toString();
+      return `${parsed.pathname}${qs ? `?${qs}` : ''}`;
+    }
+  } catch {
+    // Fallback auf sanitierten String
+  }
+  return sanitized;
+}
+
+// Authenticated users may choose ONLY among covers already stored on the NAS item
+app.post('/api/nas/library/items/:id/select-cover', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const targetId = req.params.id;
+  const body = (req.body ?? {}) as { coverUrl?: unknown };
+  const requestedKey = normalizeExistingCoverKey(body.coverUrl);
+  if (!requestedKey) {
+    res.status(400).json({ error: 'Bitte ein gültiges vorhandenes Cover auswählen.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const idx = catalog.findIndex((item) => item.id === targetId);
+  if (idx < 0) {
+    res.status(404).json({ error: 'NAS-Eintrag wurde nicht gefunden.' });
+    return;
+  }
+
+  const current = catalog[idx];
+  const existingOptions = new Map<string, string>();
+  const registerExisting = (raw?: string) => {
+    const sanitized = sanitizeSafeCoverUrl(raw);
+    const key = normalizeExistingCoverKey(sanitized);
+    if (sanitized && key && !existingOptions.has(key)) {
+      existingOptions.set(key, key.startsWith('/api/nas/uploads/') || key.startsWith('/assets/') ? key : sanitized);
+    }
+  };
+
+  registerExisting(current.customCoverUrl);
+  registerExisting(current.coverUrl);
+  if (current.customCoverFileName && resolveSafeUploadPath(current.customCoverFileName)) {
+    registerExisting(`/api/nas/uploads/${encodeURIComponent(current.customCoverFileName)}`);
+  }
+  if (current.kind === 'image' && current.uploadedFileName && resolveSafeUploadPath(current.uploadedFileName)) {
+    registerExisting(`/api/nas/uploads/${encodeURIComponent(current.uploadedFileName)}`);
+  }
+  for (const cand of current.coverCandidates ?? []) {
+    registerExisting(cand);
+  }
+
+  const matchedCoverUrl = existingOptions.get(requestedKey);
+  if (!matchedCoverUrl) {
+    res.status(403).json({
+      error: 'Normale Benutzer dürfen nur zwischen bereits auf dem NAS vorhandenen Covern wählen.',
+    });
+    return;
+  }
+
+  catalog[idx] = {
+    ...current,
+    coverUrl: matchedCoverUrl,
+    customCoverUrl: matchedCoverUrl,
+  };
+  writeJsonAtomic('catalog.json', catalog);
+  appendWal('NAS_COVER_SELECTED', username, {
+    id: targetId,
+    coverUrl: matchedCoverUrl,
+  });
+  broadcastNasStatus('nas:status');
+
+  res.json({
+    item: buildLibraryClientPayload(catalog[idx]),
+  });
+});
+
+// Admin-Only: Persist metadata, German title/synopsis & online cover updates for a library item
 app.patch('/api/nas/library/items/:id/metadata', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasWriteAccess(req, res);
+  const adminUser = requireNasAdmin(req, res);
   if (!adminUser) return;
 
   const targetId = req.params.id;
@@ -8979,6 +9081,8 @@ async function runSecondaryTmdbMetadataFetcherOnCatalog(options?: {
 }
 
 app.get('/api/nas/metadata/search', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   const kind = req.query.kind === 'series' ? 'series' : 'movie';
   const yearRaw = Number(req.query.year);
@@ -9083,6 +9187,8 @@ app.get('/api/nas/metadata/search', requireNasAuth, async (req: AuthedRequest, r
 });
 
 app.get('/api/nas/metadata/covers', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   const kind = req.query.kind === 'series' ? 'series' : 'movie';
   if (q.length < 2) {
@@ -9103,9 +9209,9 @@ app.get('/api/nas/metadata/covers', requireNasAuth, async (req: AuthedRequest, r
   });
 });
 
-// Secondary TMDB Metadata Fetcher: enriches incomplete or explicitly selected NAS catalog items with German titles & synopses
+// Admin-Only: Secondary TMDB Metadata Fetcher enriches incomplete or explicitly selected NAS catalog items with German titles & synopses
 app.post('/api/nas/metadata/enrich-catalog', requireNasAuth, async (req: AuthedRequest, res: Response) => {
-  const adminUser = requireNasWriteAccess(req, res);
+  const adminUser = requireNasAdmin(req, res);
   if (!adminUser) return;
 
   const body = (req.body ?? {}) as {
@@ -14422,7 +14528,9 @@ app.put('/api/nas/admin/assistant-avatar', requireNasAuth, (req: AuthedRequest, 
 });
 
 app.post('/api/nas/sync/mode', requireNasAuth, (req: AuthedRequest, res: Response) => {
-  const username = req.nasUsername!;
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
+  const username = adminUser.username;
   const { syncMode } = req.body as { syncMode?: NasSyncSettings['syncMode'] };
   if (!syncMode || !['manual', 'every_start', 'daily_first'].includes(syncMode)) {
     res.status(400).json({ error: 'Ungültiger Sync-Modus.' });
@@ -14440,7 +14548,9 @@ app.post('/api/nas/sync/mode', requireNasAuth, (req: AuthedRequest, res: Respons
 });
 
 app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Response) => {
-  const username = req.nasUsername!;
+  const adminUser = requireNasAdmin(req, res);
+  if (!adminUser) return;
+  const username = adminUser.username;
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
     lastScanTimestamp: null,

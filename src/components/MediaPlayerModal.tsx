@@ -582,8 +582,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, []);
 
   const isCastConnected = castSnapshot.castState === 'CONNECTED';
-  const shouldMuteLocalForCast =
+  const isLocalStoppedForCast =
     isCastConnected && castSnapshot.mode !== 'remote_playback';
+  const isLocalStoppedForCastRef = useRef(isLocalStoppedForCast);
+  isLocalStoppedForCastRef.current = isLocalStoppedForCast;
+  const wasLocalStoppedForCastRef = useRef(false);
+  const shouldMuteLocalForCast = isLocalStoppedForCast;
   const lastSmartHomeSeqRef = useRef<number>(smartHomeState?.commandSeq ?? 0);
 
   useEffect(() => {
@@ -658,17 +662,21 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     lastSmartHomeSeqRef.current = smartHomeState.commandSeq;
     if (smartHomeState.playbackState === 'PLAYING') {
       setIsPlaying(true);
-      if (nativeVideoActiveRef.current) controlNativeInAppVideoPlayback({ action: 'play' });
+      if (!isLocalStoppedForCast && nativeVideoActiveRef.current) {
+        controlNativeInAppVideoPlayback({ action: 'play' });
+      }
       if (isCastConnected) syncChromecastPlayback('play');
     } else if (
       smartHomeState.playbackState === 'PAUSED' ||
       smartHomeState.playbackState === 'IDLE'
     ) {
       setIsPlaying(false);
-      if (nativeVideoActiveRef.current) controlNativeInAppVideoPlayback({ action: 'pause' });
+      if (!isLocalStoppedForCast && nativeVideoActiveRef.current) {
+        controlNativeInAppVideoPlayback({ action: 'pause' });
+      }
       if (isCastConnected) syncChromecastPlayback('pause');
     }
-  }, [smartHomeState, isCastConnected]);
+  }, [smartHomeState, isCastConnected, isLocalStoppedForCast]);
 
   const refreshLiveStreamUrl = useCallback(
     async (force = false): Promise<string | undefined> => {
@@ -769,7 +777,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const startNativePlaybackForUrl = useCallback(
     (targetUrl: string, resumeSec = 0) => {
-      if (!nativePlayerAvailable) return false;
+      if (!nativePlayerAvailable || isLocalStoppedForCastRef.current) return false;
       nativeErrorHandledForUrlRef.current = null;
       const started = startNativeInAppVideoPlayback({
         url: targetUrl,
@@ -826,8 +834,63 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
   }, [nativePlayerAvailable]);
 
+  // Sobald Chromecast aktiv ist, interne Wiedergabe vollständig stoppen; bei Trennung sauber wieder freigeben
   useEffect(() => {
-    if (!mseFallbackActive || nativeVideoActive || !isUploadedVideo || !activeMediaUrl || realMediaFallback) {
+    const wasStopped = wasLocalStoppedForCastRef.current;
+    wasLocalStoppedForCastRef.current = isLocalStoppedForCast;
+
+    if (isLocalStoppedForCast) {
+      if (videoHealthTimerRef.current !== null) {
+        window.clearTimeout(videoHealthTimerRef.current);
+        videoHealthTimerRef.current = null;
+      }
+      if (nativeVideoActiveRef.current) {
+        nativeVideoActiveRef.current = false;
+        controlNativeInAppVideoPlayback({ action: 'stop' });
+        setNativeVideoActive(false);
+      }
+      if (mseFallbackActiveRef.current || mseCleanupRef.current) {
+        mseCleanupRef.current?.();
+        mseCleanupRef.current = null;
+        mseFallbackActiveRef.current = false;
+        setMseFallbackActive(false);
+      }
+      if (videoElRef.current && !videoElRef.current.paused) {
+        videoElRef.current.pause();
+      }
+      if (audioElRef.current && !audioElRef.current.paused) {
+        audioElRef.current.pause();
+      }
+      setMediaBuffering(false);
+      setPlaybackErrorDetail(null);
+      setRealMediaFallback(false);
+      if (!wasStopped) {
+        setIsPlaying(true);
+      }
+      return;
+    }
+
+    if (wasStopped && activeMediaUrl) {
+      if (nativeErrorHandledForUrlRef.current !== activeMediaUrl) {
+        triedNativeUrlsRef.current.delete(activeMediaUrl);
+      }
+      initialSeekAppliedRef.current = null;
+      if (isTranscodingActiveRef.current && realMediaSecRef.current > 0) {
+        setTranscodeStartSec(realMediaSecRef.current);
+      }
+      setRetryNonce((prev) => prev + 1);
+    }
+  }, [isLocalStoppedForCast, activeMediaUrl]);
+
+  useEffect(() => {
+    if (
+      isLocalStoppedForCast ||
+      !mseFallbackActive ||
+      nativeVideoActive ||
+      !isUploadedVideo ||
+      !activeMediaUrl ||
+      realMediaFallback
+    ) {
       mseCleanupRef.current?.();
       mseCleanupRef.current = null;
       return;
@@ -847,6 +910,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       videoEl,
       resumeSec,
       onReady: (info) => {
+        if (isLocalStoppedForCastRef.current) return;
         setMediaBuffering(false);
         setPlaybackErrorDetail(null);
         if (info.durationSec > 0) {
@@ -898,11 +962,19 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         mseCleanupRef.current = null;
       }
     };
-  }, [mseFallbackActive, nativeVideoActive, isUploadedVideo, activeMediaUrl, realMediaFallback]);
+  }, [
+    isLocalStoppedForCast,
+    mseFallbackActive,
+    nativeVideoActive,
+    isUploadedVideo,
+    activeMediaUrl,
+    realMediaFallback,
+  ]);
 
   useEffect(() => {
-    if (!isUploadedVideo || !activeMediaUrl || realMediaFallback) {
+    if (isLocalStoppedForCast || !isUploadedVideo || !activeMediaUrl || realMediaFallback) {
       if (nativeVideoActiveRef.current) {
+        nativeVideoActiveRef.current = false;
         controlNativeInAppVideoPlayback({ action: 'stop' });
         setNativeVideoActive(false);
       }
@@ -916,16 +988,23 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       !triedNativeUrlsRef.current.has(activeMediaUrl);
 
     if (canStartNativeDirect) {
-      const resumeSec = initialStartMinRef.current > 0 ? initialStartMinRef.current * 60 : 0;
+      const resumeSec =
+        realMediaSecRef.current > 0
+          ? realMediaSecRef.current
+          : initialStartMinRef.current > 0
+            ? initialStartMinRef.current * 60
+            : 0;
       startNativePlaybackForUrl(activeMediaUrl, resumeSec);
       return;
     }
 
     if (nativeVideoActiveRef.current && !activeMediaUrl.startsWith('blob:')) {
+      nativeVideoActiveRef.current = false;
       controlNativeInAppVideoPlayback({ action: 'stop' });
       setNativeVideoActive(false);
     }
   }, [
+    isLocalStoppedForCast,
     activeMediaUrl,
     isUploadedVideo,
     nativePlayerAvailable,
@@ -966,6 +1045,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (nativeVideoActive) return;
     const mediaEl = isUploadedVideo ? videoElRef.current : isUploadedAudio ? audioElRef.current : null;
     if (!mediaEl) return;
+    if (isLocalStoppedForCast) {
+      if (!mediaEl.paused) {
+        mediaEl.pause();
+      }
+      return;
+    }
     if (isPlaying) {
       void mediaEl.play().catch(() => {
         // Autoplay ggf. vom Browser blockiert — Nutzer kann Play drücken
@@ -973,7 +1058,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     } else {
       mediaEl.pause();
     }
-  }, [nativeVideoActive, isPlaying, isUploadedVideo, isUploadedAudio, activeMediaUrl]);
+  }, [
+    nativeVideoActive,
+    isLocalStoppedForCast,
+    isPlaying,
+    isUploadedVideo,
+    isUploadedAudio,
+    activeMediaUrl,
+  ]);
 
   // Wenn eine Chromecast-Sitzung aktiv ist, neuen Titel/Folge automatisch auf das Gerät laden
   useEffect(() => {
@@ -1015,22 +1107,41 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const totalSimulatedSec = Math.max(60, item.totalDurationMinutes * 60);
 
-  // Fortschrittstimer während Wiedergabe (nur für Katalog-Einträge ohne direkte HTML5-Zeitachse)
+  // Fortschrittstimer während Wiedergabe (für Katalog-Einträge ohne direkte Zeitachse sowie bei aktivem Chromecast)
   useEffect(() => {
-    if (!isPlaying || hasRealTimeMedia) return;
+    if (!isPlaying) return;
+    if (hasRealTimeMedia && !isLocalStoppedForCast) return;
     const baseMs = Math.max(400, Math.round(1000 / Math.max(0.5, smartPlaybackRate)));
     const stepSeconds = batterySaverReducePolling ? 3 : 1;
     const intervalMs = baseMs * stepSeconds;
     const timer = window.setInterval(() => {
-      setSimulatedSec((prev) => {
-        if (prev >= totalSimulatedSec) return totalSimulatedSec;
-        const next = Math.min(totalSimulatedSec, prev + stepSeconds);
-        setCurrentMin(Math.floor(next / 60));
-        return next;
-      });
+      if (hasRealTimeMedia && isLocalStoppedForCast) {
+        const maxCastSec = realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
+        setRealMediaSec((prev) => {
+          if (prev >= maxCastSec) return maxCastSec;
+          const next = Math.min(maxCastSec, prev + stepSeconds);
+          setCurrentMin(Math.floor(next / 60));
+          return next;
+        });
+      } else {
+        setSimulatedSec((prev) => {
+          if (prev >= totalSimulatedSec) return totalSimulatedSec;
+          const next = Math.min(totalSimulatedSec, prev + stepSeconds);
+          setCurrentMin(Math.floor(next / 60));
+          return next;
+        });
+      }
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isPlaying, hasRealTimeMedia, totalSimulatedSec, smartPlaybackRate, batterySaverReducePolling]);
+  }, [
+    isPlaying,
+    hasRealTimeMedia,
+    isLocalStoppedForCast,
+    realMediaDurationSec,
+    totalSimulatedSec,
+    smartPlaybackRate,
+    batterySaverReducePolling,
+  ]);
 
   // Bei Ende der Datei: Warteschlange fortsetzen oder automatisch zurück zur Startseite
   useEffect(() => {
@@ -1111,7 +1222,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const handleTogglePlayPause = useCallback(() => {
     setIsPlaying((prev) => {
       const next = !prev;
-      if (nativeVideoActiveRef.current) {
+      if (!isLocalStoppedForCast && nativeVideoActiveRef.current) {
         controlNativeInAppVideoPlayback({ action: next ? 'play' : 'pause' });
       }
       if (isCastConnected) {
@@ -1120,7 +1231,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       return next;
     });
     wakeControls();
-  }, [isCastConnected, wakeControls]);
+  }, [isCastConnected, isLocalStoppedForCast, wakeControls]);
 
   const handleSeekAbsolute = useCallback(
     (targetSec: number, commitTranscode = true) => {
@@ -1128,6 +1239,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       const clampedSec = Math.max(0, Math.min(maxSec, Math.round(targetSec)));
       setRealMediaSec(clampedSec);
       setCurrentMin(Math.floor(clampedSec / 60));
+
+      if (isLocalStoppedForCast) {
+        return clampedSec;
+      }
 
       if (nativeVideoActiveRef.current) {
         if (commitTranscode) {
@@ -1163,6 +1278,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       return clampedSec;
     },
     [
+      isLocalStoppedForCast,
       isTranscodingActive,
       isUploadedVideo,
       realMediaDurationSec,
@@ -1246,6 +1362,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const handleMediaPlaybackError = useCallback(
     (overrideMessage?: string) => {
+      if (isLocalStoppedForCastRef.current) return;
       if (videoHealthTimerRef.current !== null) {
         window.clearTimeout(videoHealthTimerRef.current);
         videoHealthTimerRef.current = null;
@@ -1403,6 +1520,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   useEffect(() => {
     if (!nativePlayerAvailable) return;
     const handleNativeState = (evt: Event) => {
+      if (isLocalStoppedForCastRef.current) return;
       const detail = (evt as CustomEvent<NativeInAppPlayerState>).detail;
       if (!detail) return;
       if (detail.error && nativeVideoActiveRef.current) {
@@ -1535,11 +1653,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     (deltaSeconds: number) => {
       if (hasRealTimeMedia) {
         const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
-        const baseSec = nativeVideoActiveRef.current
-          ? realMediaSec
-          : mediaEl
-            ? transcodeStartSec + mediaEl.currentTime
-            : realMediaSec;
+        const baseSec =
+          isLocalStoppedForCast || nativeVideoActiveRef.current
+            ? realMediaSec
+            : mediaEl
+              ? transcodeStartSec + mediaEl.currentTime
+              : realMediaSec;
         const nextSec = handleSeekAbsolute(baseSec + deltaSeconds, true);
         if (isCastConnected) {
           syncChromecastPlayback('seek', nextSec, true);
@@ -1561,6 +1680,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       hasRealTimeMedia,
       isUploadedVideo,
       isCastConnected,
+      isLocalStoppedForCast,
       transcodeStartSec,
       realMediaSec,
       simulatedSec,
@@ -1825,6 +1945,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         item,
         getCurrentCastPositionMinutes()
       );
+      if (result.ok) {
+        lastCastLoadedKeyRef.current = `${item.id}::${item.nasPath}::${item.mediaUrl ?? ''}`;
+      }
       setCastMessage(result.message);
       setCastSnapshot(readCastSnapshot());
     } finally {
@@ -1857,6 +1980,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         item,
         getCurrentCastPositionMinutes()
       );
+      if (result.ok) {
+        lastCastLoadedKeyRef.current = `${item.id}::${item.nasPath}::${item.mediaUrl ?? ''}`;
+      }
       setCastMessage(result.message);
       setCastSnapshot(readCastSnapshot());
     } finally {
@@ -1872,6 +1998,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         mediaElement: getActiveMediaElement(),
         manualHost: manualCastHost.trim() || undefined,
       });
+      if (result.ok) {
+        lastCastLoadedKeyRef.current = `${item.id}::${item.nasPath}::${item.mediaUrl ?? ''}`;
+      }
       setCastMessage(result.message);
       setCastSnapshot(readCastSnapshot());
     } finally {
@@ -1973,7 +2102,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const totalActiveSec =
     hasRealTimeMedia && realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
   const elapsedActiveSec =
-    hasRealTimeMedia && realMediaDurationSec > 0 ? realMediaSec : simulatedSec;
+    hasRealTimeMedia && (realMediaDurationSec > 0 || isLocalStoppedForCast)
+      ? realMediaSec
+      : simulatedSec;
+  const castScrubberDurationSec =
+    realMediaDurationSec > 0 ? realMediaDurationSec : isLocalStoppedForCast ? totalSimulatedSec : 0;
   const remainingRealSec =
     item.kind === 'image'
       ? null
@@ -2036,7 +2169,51 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         onClick={handleStageTap}
       >
         {isUploadedVideo && activeMediaUrl ? (
-          nativeVideoActive ? (
+          isLocalStoppedForCast ? (
+            <div className="relative w-full h-full flex items-center justify-center p-6">
+              <img
+                ref={mediaImgRef}
+                src={activeFrameUrl}
+                alt={item.title}
+                referrerPolicy="no-referrer"
+                className="absolute inset-0 w-full h-full object-cover opacity-25 blur-2xl scale-110 pointer-events-none"
+              />
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="relative z-10 w-full max-w-md rounded-2xl bg-[#121722]/90 backdrop-blur-md border border-slate-700/80 p-6 shadow-2xl flex flex-col items-center text-center gap-4"
+              >
+                <div className="w-36 h-48 sm:w-40 sm:h-56 rounded-2xl overflow-hidden border border-slate-700/80 shadow-xl bg-slate-900">
+                  <img
+                    src={activeFrameUrl}
+                    alt={item.title}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="space-y-1 max-w-full">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-amber-400/15 border border-amber-400/35 text-[11px] font-medium text-amber-300">
+                    <Cast className="w-3.5 h-3.5" />
+                    <span>
+                      Wiedergabe auf {castSnapshot.deviceName ?? 'Chromecast'}
+                    </span>
+                  </div>
+                  <h4 className="font-display text-lg font-bold text-white truncate px-2">
+                    {item.title}
+                  </h4>
+                  <p className="text-xs text-slate-300">
+                    Interne Wiedergabe gestoppt · Steuerung über Player-Leiste
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDisconnectChromecast}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#0B0E14] hover:bg-rose-950/50 border border-slate-700 hover:border-rose-700/60 text-xs font-semibold text-rose-300 transition-colors"
+                >
+                  <span>Chromecast trennen &amp; hier fortsetzen</span>
+                </button>
+              </div>
+            </div>
+          ) : nativeVideoActive ? (
             <div className="w-full h-full pointer-events-none" aria-hidden="true" />
           ) : (
             <video
@@ -2044,14 +2221,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               ref={videoElRef}
               src={mseFallbackActive ? undefined : activeMediaUrl}
               poster={item.coverUrl || undefined}
-              autoPlay
+              autoPlay={!isLocalStoppedForCast}
               playsInline
               preload="auto"
               onLoadStart={() => setMediaBuffering(true)}
               onWaiting={() => setMediaBuffering(true)}
               onCanPlay={(e) => {
                 setMediaBuffering(false);
-                if (isPlaying && e.currentTarget.paused) {
+                if (isPlaying && !isLocalStoppedForCastRef.current && e.currentTarget.paused) {
                   void e.currentTarget.play().catch(() => {
                     // Autoplay ggf. blockiert
                   });
@@ -2080,7 +2257,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   if (Number.isFinite(dur) && dur > 0) {
                     setRealMediaDurationSec(Math.round(dur));
                   }
-                  const resumeSec = initialStartMinRef.current * 60;
+                  const resumeSec =
+                    realMediaSecRef.current > 0
+                      ? realMediaSecRef.current
+                      : initialStartMinRef.current * 60;
                   if (
                     resumeSec > 0 &&
                     initialSeekAppliedRef.current !== activeMediaUrl &&
@@ -2282,18 +2462,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           </div>
         )}
 
-        {isUploadedAudio && activeMediaUrl && (
+        {isUploadedAudio && activeMediaUrl && !isLocalStoppedForCast && (
           <audio
-            key={activeMediaUrl}
+            key={`${activeMediaUrl}::${retryNonce}`}
             ref={audioElRef}
             src={activeMediaUrl}
-            autoPlay
+            autoPlay={!isLocalStoppedForCast}
             preload="metadata"
             onLoadStart={() => setMediaBuffering(true)}
             onWaiting={() => setMediaBuffering(true)}
             onCanPlay={(e) => {
               setMediaBuffering(false);
-              if (isPlaying && e.currentTarget.paused) {
+              if (isPlaying && !isLocalStoppedForCastRef.current && e.currentTarget.paused) {
                 void e.currentTarget.play().catch(() => {
                   // Autoplay ggf. blockiert
                 });
@@ -2318,7 +2498,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 if (Number.isFinite(dur) && dur > 0) {
                   setRealMediaDurationSec(Math.round(dur));
                 }
-                const resumeSec = initialStartMinRef.current * 60;
+                const resumeSec =
+                  realMediaSecRef.current > 0
+                    ? realMediaSecRef.current
+                    : initialStartMinRef.current * 60;
                 if (
                   resumeSec > 0 &&
                   initialSeekAppliedRef.current !== activeMediaUrl &&
@@ -2703,13 +2886,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         >
           {/* Scrubber / Fortschritt */}
           <div className="space-y-1.5">
-            {hasRealTimeMedia && realMediaDurationSec > 0 ? (
+            {hasRealTimeMedia && castScrubberDurationSec > 0 ? (
               <>
                 <input
                   type="range"
                   min={0}
-                  max={realMediaDurationSec}
-                  value={Math.min(realMediaSec, realMediaDurationSec)}
+                  max={castScrubberDurationSec}
+                  value={Math.min(realMediaSec, castScrubberDurationSec)}
                   onChange={(e) => {
                     const nextSec = Number(e.target.value);
                     handleSeekAbsolute(nextSec, false);
@@ -2735,8 +2918,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 >
                   <span>
                     {formatDurationClock(realMediaSec)} /{' '}
-                    {formatDurationClock(realMediaDurationSec)} (
-                    {Math.min(100, Math.round((realMediaSec / Math.max(1, realMediaDurationSec)) * 100))}
+                    {formatDurationClock(castScrubberDurationSec)} (
+                    {Math.min(100, Math.round((realMediaSec / Math.max(1, castScrubberDurationSec)) * 100))}
                     %)
                   </span>
                   <div className="flex items-center gap-3">

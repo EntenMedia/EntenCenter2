@@ -1397,6 +1397,8 @@ export default function App() {
   batterySaverReducePollingRef.current = batterySaverStatus.reduceUiPolling;
   const batterySaverPauseSyncRef = useRef<boolean>(batterySaverStatus.pauseBackgroundSync);
   batterySaverPauseSyncRef.current = batterySaverStatus.pauseBackgroundSync;
+  const userRoleRef = useRef<NasUser['role'] | null>(user?.role ?? null);
+  userRoleRef.current = user?.role ?? null;
 
   useEffect(() => {
     publishBatterySaverRuntime(batterySaverStatus);
@@ -1781,11 +1783,14 @@ export default function App() {
             .finally(() => setFilmStartsLoading(false));
         }
 
+        const currentBridgeRole = userRoleRef.current ?? buf?.user?.role ?? null;
+        const isBridgeAdmin = currentBridgeRole === 'admin';
+
         const triggerBridgeCatalogEnrichment = (
           sourceItems: NasMediaItem[],
           backendRootPath: string
         ) => {
-          if (bridgeEnrichInFlightRef.current || batterySaverPauseSyncRef.current) return;
+          if (!isBridgeAdmin || bridgeEnrichInFlightRef.current || batterySaverPauseSyncRef.current) return;
           const hasUnenriched = sourceItems.some(
             (it) =>
               it.kind !== 'image' &&
@@ -1892,7 +1897,14 @@ export default function App() {
               }
               let latestItems = initialBridgeItems;
               if (Array.isArray(discovered.catalog) && discovered.catalog.length > 0) {
-                const merged = upsertLocalBridgeCatalogItems(discovered.catalog);
+                const merged = !isBridgeAdmin
+                  ? stripEphemeralMediaUrlForCatalog(
+                      groupAndNormalizeNasCatalog(discovered.catalog).items
+                    )
+                  : upsertLocalBridgeCatalogItems(discovered.catalog);
+                if (!isBridgeAdmin) {
+                  saveLocalBridgeCatalog(merged);
+                }
                 latestItems = decorateBridgeItems(merged);
                 setLibraryItems(latestItems);
               }
@@ -2026,20 +2038,28 @@ export default function App() {
             const resolved = resolveNasUrl(rawUrl);
             return `${resolved}${resolved.includes('?') ? '&' : '?'}${tokenSuffix}`;
           };
+          const resolveCoverWithToken = (rawUrl?: string) => {
+            if (!rawUrl) return undefined;
+            if (rawUrl.startsWith('/assets/')) return rawUrl;
+            if (/^https?:\/\//i.test(rawUrl) && !rawUrl.includes('/api/nas/')) {
+              return rawUrl;
+            }
+            return withToken(rawUrl);
+          };
           const mappedItems: NasMediaItem[] = libData.items.map((item) => {
             const fallbackCover =
               MARCENTE_ASSETS[item.coverKey] ?? MARCENTE_ASSETS.posterDarkMatter;
-            const resolvedCustomCover = withToken(item.customCoverUrl);
-            const resolvedItemCover = item.coverUrl
-              ? /^https?:\/\//i.test(item.coverUrl)
-                ? item.coverUrl
-                : withToken(item.coverUrl)
-              : undefined;
+            const resolvedCustomCover = resolveCoverWithToken(item.customCoverUrl);
+            const resolvedItemCover = resolveCoverWithToken(item.coverUrl);
+            const resolvedCandidates = item.coverCandidates?.map(
+              (c) => resolveCoverWithToken(c) ?? c
+            );
             const resolvedCover = resolvedCustomCover ?? resolvedItemCover ?? fallbackCover;
             return {
               ...item,
               coverUrl: resolvedCover,
               customCoverUrl: resolvedCustomCover,
+              ...(resolvedCandidates ? { coverCandidates: resolvedCandidates } : {}),
               mediaUrl: withToken(item.mediaUrl),
               episodes: item.episodes?.map((ep) => ({
                 ...ep,
@@ -2052,8 +2072,12 @@ export default function App() {
           });
           setLibraryItems(mappedItems);
 
-          // Sekundärer TMDB-Fetcher im Hintergrund für NAS-Einträge mit fehlenden deutschen Titeln/Inhaltsangaben
-          if (!autoSecondaryEnrichSessionRef.current && !batterySaverPauseSyncRef.current) {
+          // Sekundärer TMDB-Fetcher im Hintergrund für NAS-Einträge (nur Admin)
+          if (
+            userRoleRef.current === 'admin' &&
+            !autoSecondaryEnrichSessionRef.current &&
+            !batterySaverPauseSyncRef.current
+          ) {
             const incompleteItems = mappedItems.filter((it) => isInternalNasMetadataIncomplete(it));
             if (incompleteItems.length > 0) {
               autoSecondaryEnrichSessionRef.current = true;
@@ -2070,16 +2094,22 @@ export default function App() {
                           u.coverKey && u.coverKey in MARCENTE_ASSETS
                             ? (u.coverKey as keyof typeof MARCENTE_ASSETS)
                             : 'posterDarkMatter';
+                        const nextCustom = resolveCoverWithToken(u.customCoverUrl);
+                        const nextItemCover = resolveCoverWithToken(u.coverUrl);
                         return [
                           u.id,
                           {
                             ...u,
+                            customCoverUrl: nextCustom,
                             coverUrl:
-                              withToken(u.customCoverUrl) ??
-                              (u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
-                                ? u.coverUrl
-                                : withToken(u.coverUrl)) ??
-                              MARCENTE_ASSETS[fallbackKey],
+                              nextCustom ?? nextItemCover ?? MARCENTE_ASSETS[fallbackKey],
+                            ...(u.coverCandidates
+                              ? {
+                                  coverCandidates: u.coverCandidates.map(
+                                    (c) => resolveCoverWithToken(c) ?? c
+                                  ),
+                                }
+                              : {}),
                             mediaUrl: withToken(u.mediaUrl),
                           },
                         ];
@@ -2153,8 +2183,9 @@ export default function App() {
             setAssistantAvatarUrl(resolveAssistantAvatarSrc(syncData.assistantAvatarUrl));
           }
 
-          // Automatisches Scannen beim Start ausführen, falls aktiviert (im Energiesparmodus pausiert)
+          // Automatisches Scannen beim Start ausführen, falls aktiviert (nur Admin & im Energiesparmodus pausiert)
           if (
+            userRoleRef.current === 'admin' &&
             !autoScannedSessionRef.current &&
             syncData.syncMode !== 'manual' &&
             !batterySaverPauseSyncRef.current
@@ -3665,10 +3696,11 @@ export default function App() {
     isSetupCompleted,
   ]);
 
-  // Nachholen eines aufgeschobenen Auto-Scans, sobald der Energiesparmodus Hintergrund-Sync wieder freigibt
+  // Nachholen eines aufgeschobenen Auto-Scans, sobald der Energiesparmodus Hintergrund-Sync wieder freigibt (nur Admin)
   useEffect(() => {
     if (
       !token ||
+      user?.role !== 'admin' ||
       isLocalFallbackToken(token) ||
       syncMode === 'manual' ||
       autoScannedSessionRef.current ||
@@ -3696,10 +3728,12 @@ export default function App() {
         }
       })
       .catch(() => null);
-  }, [token, syncMode, lastScanTs, batterySaverStatus.pauseBackgroundSync]);
+  }, [token, user?.role, syncMode, lastScanTs, batterySaverStatus.pauseBackgroundSync]);
 
   const handleAuthenticated = (newToken: string, loggedInUser: NasUser) => {
     autoScannedSessionRef.current = false;
+    autoSecondaryEnrichSessionRef.current = false;
+    userRoleRef.current = loggedInUser.role;
     try {
       window.sessionStorage.removeItem('entencenter_manual_logout');
     } catch {
@@ -3725,6 +3759,8 @@ export default function App() {
 
   const handleManualLogout = () => {
     autoScannedSessionRef.current = false;
+    autoSecondaryEnrichSessionRef.current = false;
+    userRoleRef.current = null;
     try {
       window.sessionStorage.setItem('entencenter_manual_logout', '1');
     } catch {
@@ -5154,7 +5190,7 @@ export default function App() {
   };
 
   const handleUpdateSyncMode = async (nextMode: SyncMode) => {
-    if (!token) return;
+    if (!token || userRoleRef.current !== 'admin') return;
     setSyncMode(nextMode);
     if (isLocalFallbackToken(token)) {
       try {
@@ -5188,7 +5224,7 @@ export default function App() {
   };
 
   const handleRunNasScan = async () => {
-    if (!token || scanningNas) return;
+    if (!token || scanningNas || userRoleRef.current !== 'admin') return;
     setScanningNas(true);
     try {
       if (isLocalFallbackToken(token)) {
@@ -5466,7 +5502,7 @@ export default function App() {
   };
 
   const handleEnrichLibraryMetadata = useCallback(async () => {
-    if (!token || enrichingMetadata) return;
+    if (!token || enrichingMetadata || userRoleRef.current !== 'admin') return;
     setEnrichingMetadata(true);
     try {
       if (isLocalFallbackToken(token)) {
@@ -5631,7 +5667,7 @@ export default function App() {
       const uniqueIds = Array.from(
         new Set(mediaIds.map((id) => id.trim()).filter(Boolean))
       );
-      if (!token || uniqueIds.length === 0 || batchEnrichingMetadata) {
+      if (!token || uniqueIds.length === 0 || batchEnrichingMetadata || userRoleRef.current !== 'admin') {
         return {
           enrichedCount: 0,
           checkedCount: 0,
@@ -5836,7 +5872,7 @@ export default function App() {
 
   const handleUpdateMediaMetadata = useCallback(
     async (mediaId: string, patch: Partial<NasMediaItem>) => {
-      if (!token) return;
+      if (!token || userRoleRef.current !== 'admin') return;
       const {
         episodes: _ignoreEps,
         nasPath: _ignoreNasPath,
@@ -5912,6 +5948,114 @@ export default function App() {
       activeBridgeTarget,
       authHeaders,
       savedCollections,
+    ]
+  );
+
+  const handleSelectExistingCover = useCallback(
+    async (mediaId: string, coverUrl: string) => {
+      if (!token) return;
+      const targetItem = libraryItems.find((it) => it.id === mediaId);
+      if (!targetItem) return;
+
+      const existingSet = new Set(
+        [
+          targetItem.customCoverUrl,
+          targetItem.coverUrl,
+          ...(targetItem.coverCandidates ?? []),
+        ].filter((u): u is string => Boolean(u && u.trim()))
+      );
+      if (!existingSet.has(coverUrl)) return;
+
+      if (isLocalFallbackToken(token)) {
+        const applyCover = (item: NasMediaItem): NasMediaItem =>
+          item.id === mediaId ? { ...item, coverUrl, customCoverUrl: coverUrl } : item;
+        const updatedCatalog = readLocalBridgeCatalog().map(applyCover);
+        const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+        saveLocalBridgeCatalog(cleanCatalog);
+        setLibraryItems((prev) => prev.map(applyCover));
+        if (activeBridgeTarget) {
+          const activeMount =
+            effectiveSyncedBackendPath ||
+            fallbackBuffer?.nasConnection?.backendPath ||
+            matchedProvisionedEntry?.backendPath ||
+            nasMountPath ||
+            '/EntenCenter-Backend';
+          const backendRoot = activeMount.replace(/\/+$/, '');
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: JSON.stringify(cleanCatalog, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return;
+      }
+
+      setLibraryItems((prev) =>
+        prev.map((it) => (it.id === mediaId ? { ...it, coverUrl, customCoverUrl: coverUrl } : it))
+      );
+
+      try {
+        const res = await fetch(
+          resolveNasUrl(`/api/nas/library/items/${encodeURIComponent(mediaId)}/select-cover`),
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...authHeaders,
+            },
+            body: JSON.stringify({ coverUrl }),
+          }
+        );
+        if (res.ok) {
+          const data = (await res.json().catch(() => null)) as { item?: NasMediaItem } | null;
+          if (data?.item) {
+            const tokenSuffix = `token=${encodeURIComponent(token)}`;
+            const withTok = (rawUrl?: string) => {
+              if (!rawUrl) return undefined;
+              const resolved = resolveNasUrl(rawUrl);
+              return `${resolved}${resolved.includes('?') ? '&' : '?'}${tokenSuffix}`;
+            };
+            const resolveCov = (rawUrl?: string) => {
+              if (!rawUrl) return undefined;
+              if (rawUrl.startsWith('/assets/')) return rawUrl;
+              if (/^https?:\/\//i.test(rawUrl) && !rawUrl.includes('/api/nas/')) return rawUrl;
+              return withTok(rawUrl);
+            };
+            const updatedServerItem: NasMediaItem = {
+              ...data.item,
+              customCoverUrl: resolveCov(data.item.customCoverUrl),
+              coverUrl:
+                resolveCov(data.item.customCoverUrl) ??
+                resolveCov(data.item.coverUrl) ??
+                coverUrl,
+              ...(data.item.coverCandidates
+                ? {
+                    coverCandidates: data.item.coverCandidates.map(
+                      (c) => resolveCov(c) ?? c
+                    ),
+                  }
+                : {}),
+              mediaUrl: withTok(data.item.mediaUrl),
+            };
+            setLibraryItems((prev) =>
+              prev.map((it) => (it.id === mediaId ? { ...it, ...updatedServerItem } : it))
+            );
+          }
+        }
+      } catch {
+        // Optimistische Auswahl beibehalten
+      }
+    },
+    [
+      token,
+      libraryItems,
+      activeBridgeTarget,
+      effectiveSyncedBackendPath,
+      fallbackBuffer?.nasConnection?.backendPath,
+      matchedProvisionedEntry?.backendPath,
+      nasMountPath,
+      authHeaders,
     ]
   );
 
@@ -7278,12 +7422,20 @@ export default function App() {
               onAddToQueue={handleAddToQueue}
               onPlayItem={handlePlayItem}
               onMarkWatchedState={handleMarkWatchedState}
-              onUpdateMediaMetadata={handleUpdateMediaMetadata}
-              onEnrichMetadata={handleEnrichLibraryMetadata}
+              isAdmin={user.role === 'admin'}
+              onSelectExistingCover={handleSelectExistingCover}
+              onUpdateMediaMetadata={
+                user.role === 'admin' ? handleUpdateMediaMetadata : undefined
+              }
+              onEnrichMetadata={
+                user.role === 'admin' ? handleEnrichLibraryMetadata : undefined
+              }
               enrichingMetadata={enrichingMetadata}
-              onBatchEnrichSelectedMetadata={handleBatchRefreshSelectedMetadata}
+              onBatchEnrichSelectedMetadata={
+                user.role === 'admin' ? handleBatchRefreshSelectedMetadata : undefined
+              }
               batchEnrichingMetadata={batchEnrichingMetadata}
-              onRunNasScan={handleRunNasScan}
+              onRunNasScan={user.role === 'admin' ? handleRunNasScan : undefined}
               scanningNas={scanningNas}
               offlineDownloads={offlineDownloadsMap}
               offlineProgressMap={offlineProgressMap}

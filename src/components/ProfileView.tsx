@@ -5559,11 +5559,22 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-slate-300 leading-relaxed">
-                        Klicke auf <span className="text-amber-300 font-semibold">Aktualisieren</span> oder{' '}
-                        <span className="text-amber-300 font-semibold">NAS jetzt scannen</span>, um die
-                        vollständige TB/GB-Kapazität deines FRITZ!NAS-Datenträgers unter{' '}
-                        <span className="font-mono text-emerald-300">{storage.mountPath}</span>{' '}
-                        abzurufen.
+                        {user.role === 'admin' ? (
+                          <>
+                            Klicke auf <span className="text-amber-300 font-semibold">Aktualisieren</span> oder{' '}
+                            <span className="text-amber-300 font-semibold">NAS jetzt scannen</span>, um die
+                            vollständige TB/GB-Kapazität deines FRITZ!NAS-Datenträgers unter{' '}
+                            <span className="font-mono text-emerald-300">{storage.mountPath}</span>{' '}
+                            abzurufen.
+                          </>
+                        ) : (
+                          <>
+                            Klicke auf <span className="text-amber-300 font-semibold">Aktualisieren</span>, um die
+                            erfasste NAS-Kapazität unter{' '}
+                            <span className="font-mono text-emerald-300">{storage.mountPath}</span>{' '}
+                            neu einzulesen.
+                          </>
+                        )}
                       </p>
                       <div className="grid grid-cols-3 gap-4 pt-1 text-xs">
                         <div>
@@ -5745,7 +5756,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 )}
               </div>
 
-              {/* NAS-Unterpunkt 2: Synchronisation & Scan */}
+              {/* NAS-Unterpunkt 2: Synchronisation & Scan (nur Admin) */}
+              {user.role === 'admin' && (
               <div>
                 <button
                   type="button"
@@ -5858,6 +5870,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     </div>
                   )}
                 </div>
+              )}
 
               {/* NAS-Unterpunkt 3: Anmeldung (gängigste NAS-Anmeldewege & Zugangsdaten) */}
               <div>
