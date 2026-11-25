@@ -37,6 +37,10 @@ import {
   SmartHomeRemoteState,
 } from '../types/marcente';
 import {
+  MISSING_MEDIA_COVER_URL,
+  resolveEffectiveMediaCoverUrl,
+} from '../data/coverAssets';
+import {
   CastStateSnapshot,
   DiscoveredCastDevice,
   connectChromecastDevice,
@@ -547,7 +551,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       );
       if (matchedEp?.screenshotUrl) return matchedEp.screenshotUrl;
     }
-    return item.coverUrl;
+    return resolveEffectiveMediaCoverUrl(item);
   }, [imageProxyFailed, isImageByExtOrMime, item, realMediaFallback]);
 
   // Automatische Live-Erkennung für TV, Tablet, Handy-App & Desktop
@@ -3560,9 +3564,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                               {idx + 1}.
                             </span>
                             <img
-                              src={entry.media.coverUrl}
+                              src={resolveEffectiveMediaCoverUrl(entry.media)}
                               alt={entry.media.title}
                               referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                if (
+                                  (entry.media.kind === 'movie' || entry.media.kind === 'series') &&
+                                  e.currentTarget.dataset.coverFallbackApplied !== '1'
+                                ) {
+                                  e.currentTarget.dataset.coverFallbackApplied = '1';
+                                  e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                                }
+                              }}
                               className="w-8 h-11 rounded object-cover border border-slate-800 shrink-0"
                             />
                             <div className="min-w-0">

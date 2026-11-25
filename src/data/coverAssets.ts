@@ -1,8 +1,12 @@
 export const DEFAULT_ASSISTANT_AVATAR_URL = '/assets/assistant_duck_avatar.jpg';
 
+export const MISSING_MEDIA_COVER_URL =
+  '/assets/aistudio/file_00000000e50c8210ba800f0fed21fa69_66b402e9.png';
+
 export const MARCENTE_ASSETS = {
   duckMascot: '/assets/marcente_duck_mascot_1794527516120.jpg',
   assistantDuckAvatar: '/assets/assistant_duck_avatar.jpg',
+  missingMediaCover: MISSING_MEDIA_COVER_URL,
   posterDarkMatter: '/assets/poster_dark_matter_1794527516073.jpg',
   posterCyberBerlin: '/assets/poster_cyber_berlin_1794527516776.jpg',
   posterNordicCrime: '/assets/poster_nordic_crime_1794527516622.jpg',
@@ -17,6 +21,73 @@ export const MARCENTE_ASSETS = {
   stillGrenzgrat: '/assets/still_grenzgrat_glacier_1794572325959.jpg',
   stillElbe: '/assets/still_elbe_harbor_1794572326134.jpg',
 } as const;
+
+export const DEMO_SEED_MEDIA_IDS = new Set([
+  'nas-dark-01',
+  'nas-nordic-02',
+  'nas-berlin-03',
+  'nas-alpen-04',
+  'nas-krypto-05',
+  'nas-bergwacht-06',
+  'nas-bunker-07',
+  'nas-leuchtturm-08',
+  'nas-elbe-09',
+  'nas-scificom-21',
+  'nas-scificom-22',
+  'nas-krimithrill-23',
+]);
+
+export function isLegacyPosterPlaceholderUrl(url?: string | null): boolean {
+  if (!url || !url.trim()) return false;
+  return /poster_dark_matter|poster_cyber_berlin|poster_nordic_crime|poster_alpine_doc/i.test(
+    url.trim()
+  );
+}
+
+export function resolveFallbackPosterForKind(kind?: string | null): string {
+  switch (kind) {
+    case 'image':
+      return MARCENTE_ASSETS.coverNasBilder;
+    case 'music':
+      return MARCENTE_ASSETS.coverNasMusik;
+    case 'video':
+      return MARCENTE_ASSETS.coverNasVideo;
+    case 'other':
+      return MARCENTE_ASSETS.coverNasSonstiges;
+    case 'movie':
+    case 'series':
+    default:
+      return MISSING_MEDIA_COVER_URL;
+  }
+}
+
+export function resolveEffectiveMediaCoverUrl(item: {
+  id?: string | null;
+  kind?: string | null;
+  coverUrl?: string | null;
+  customCoverUrl?: string | null;
+  coverKey?: string | null;
+}): string {
+  const custom = (item.customCoverUrl ?? '').trim();
+  if (custom) return custom;
+
+  const coverFromUrl = (item.coverUrl ?? '').trim();
+  const coverFromKey =
+    item.coverKey && item.coverKey in MARCENTE_ASSETS
+      ? MARCENTE_ASSETS[item.coverKey as keyof typeof MARCENTE_ASSETS]
+      : '';
+  const candidate = coverFromUrl || coverFromKey;
+
+  if (item.kind === 'movie' || item.kind === 'series' || !item.kind) {
+    if (!candidate) return MISSING_MEDIA_COVER_URL;
+    if (isLegacyPosterPlaceholderUrl(candidate) && !DEMO_SEED_MEDIA_IDS.has(item.id ?? '')) {
+      return MISSING_MEDIA_COVER_URL;
+    }
+    return candidate;
+  }
+
+  return candidate || resolveFallbackPosterForKind(item.kind);
+}
 
 export function resolveAssistantAvatarSrc(raw?: string | null): string {
   const trimmed = (raw ?? '').trim();

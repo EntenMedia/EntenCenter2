@@ -51,7 +51,11 @@ import {
   CheckSquare,
   AlertTriangle,
 } from 'lucide-react';
-import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
+import {
+  DEFAULT_ASSISTANT_AVATAR_URL,
+  MISSING_MEDIA_COVER_URL,
+  resolveEffectiveMediaCoverUrl,
+} from '../data/coverAssets';
 import { AssistantAvatarImage } from './AssistantAvatarImage';
 import {
   AskDuckCollectionType,
@@ -293,11 +297,20 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             className="relative aspect-[3/4] overflow-hidden bg-slate-900"
           >
             <img
-              src={item.customCoverUrl || item.coverUrl}
+              src={resolveEffectiveMediaCoverUrl(item)}
               alt={item.title}
               referrerPolicy="no-referrer"
               loading="lazy"
               decoding="async"
+              onError={(e) => {
+                if (
+                  (item.kind === 'movie' || item.kind === 'series') &&
+                  e.currentTarget.dataset.coverFallbackApplied !== '1'
+                ) {
+                  e.currentTarget.dataset.coverFallbackApplied = '1';
+                  e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                }
+              }}
               className={`w-full h-full object-cover transition-transform duration-300 ${
                 selectionMode && isSelected ? 'scale-[1.02] brightness-95' : 'group-hover:scale-[1.03]'
               }`}
@@ -2724,11 +2737,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         aria-label={`${mediaItem.title} Details öffnen`}
                       >
                         <img
-                          src={mediaItem.coverUrl}
+                          src={resolveEffectiveMediaCoverUrl(mediaItem)}
                           alt={mediaItem.title}
                           referrerPolicy="no-referrer"
                           loading="lazy"
                           decoding="async"
+                          onError={(e) => {
+                            if (
+                              (mediaItem.kind === 'movie' || mediaItem.kind === 'series') &&
+                              e.currentTarget.dataset.coverFallbackApplied !== '1'
+                            ) {
+                              e.currentTarget.dataset.coverFallbackApplied = '1';
+                              e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                            }
+                          }}
                           className="w-full h-full object-cover"
                         />
                       </button>
@@ -2983,10 +3005,16 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           >
           <img
             key={currentRecommendedEntry.item.id}
-            src={currentRecommendedEntry.item.coverUrl}
+            src={resolveEffectiveMediaCoverUrl(currentRecommendedEntry.item)}
             alt={currentRecommendedEntry.item.title}
             referrerPolicy="no-referrer"
             decoding="async"
+            onError={(e) => {
+              if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                e.currentTarget.dataset.coverFallbackApplied = '1';
+                e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+              }
+            }}
             className="absolute inset-0 w-full h-full object-cover object-center opacity-55 group-hover:scale-[1.02] transition-all duration-700"
           />
           <div className="absolute inset-0 bg-gradient-to-r from-[#0B0E14] via-[#0B0E14]/90 to-[#0B0E14]/25" />
@@ -3048,10 +3076,16 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               aria-label={`${currentRecommendedEntry.item.title} Details öffnen`}
             >
               <img
-                src={currentRecommendedEntry.item.coverUrl}
+                src={resolveEffectiveMediaCoverUrl(currentRecommendedEntry.item)}
                 alt={currentRecommendedEntry.item.title}
                 referrerPolicy="no-referrer"
                 decoding="async"
+                onError={(e) => {
+                  if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                    e.currentTarget.dataset.coverFallbackApplied = '1';
+                    e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                  }
+                }}
                 className="w-20 h-28 object-cover"
               />
             </button>
@@ -3301,16 +3335,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         key={`dr-start-${rel.id}`}
                         className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 hover:border-amber-400/50 transition-colors flex items-center gap-3"
                       >
-                        {rel.coverUrl && (
-                          <img
-                            src={rel.coverUrl}
-                            alt={rel.seriesTitle}
-                            referrerPolicy="no-referrer"
-                            loading="lazy"
-                            decoding="async"
-                            className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
-                          />
-                        )}
+                        <img
+                          src={rel.coverUrl || MISSING_MEDIA_COVER_URL}
+                          alt={rel.seriesTitle}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          decoding="async"
+                          onError={(e) => {
+                            if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                              e.currentTarget.dataset.coverFallbackApplied = '1';
+                              e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                            }
+                          }}
+                          className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
+                        />
                         <button
                           type="button"
                           onClick={onOpenCalendar}
@@ -3395,16 +3433,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         key={`dr-ep-${rel.id}`}
                         className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 hover:border-amber-400/50 transition-colors flex items-center gap-3"
                       >
-                        {rel.coverUrl && (
-                          <img
-                            src={rel.coverUrl}
-                            alt={rel.seriesTitle}
-                            referrerPolicy="no-referrer"
-                            loading="lazy"
-                            decoding="async"
-                            className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
-                          />
-                        )}
+                        <img
+                          src={rel.coverUrl || MISSING_MEDIA_COVER_URL}
+                          alt={rel.seriesTitle}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          decoding="async"
+                          onError={(e) => {
+                            if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                              e.currentTarget.dataset.coverFallbackApplied = '1';
+                              e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                            }
+                          }}
+                          className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
+                        />
                         <button
                           type="button"
                           onClick={onOpenCalendar}
@@ -3488,16 +3530,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         key={`dr-film-${film.id}`}
                         className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 hover:border-amber-400/50 transition-colors flex items-center gap-3"
                       >
-                        {thumbUrl && (
-                          <img
-                            src={thumbUrl}
-                            alt={film.title}
-                            referrerPolicy="no-referrer"
-                            loading="lazy"
-                            decoding="async"
-                            className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
-                          />
-                        )}
+                        <img
+                          src={thumbUrl || MISSING_MEDIA_COVER_URL}
+                          alt={film.title}
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          decoding="async"
+                          onError={(e) => {
+                            if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                              e.currentTarget.dataset.coverFallbackApplied = '1';
+                              e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                            }
+                          }}
+                          className="w-9 h-12 rounded object-cover shrink-0 border border-slate-800"
+                        />
                         <button
                           type="button"
                           onClick={() => onOpenFilmStarts?.()}
@@ -4078,10 +4124,19 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   } overflow-hidden bg-slate-900 shrink-0`}
                 >
                   <img
-                    src={selectedMedia.customCoverUrl || selectedMedia.coverUrl}
+                    src={resolveEffectiveMediaCoverUrl(selectedMedia)}
                     alt={selectedMedia.title}
                     referrerPolicy="no-referrer"
                     decoding="async"
+                    onError={(e) => {
+                      if (
+                        (selectedMedia.kind === 'movie' || selectedMedia.kind === 'series') &&
+                        e.currentTarget.dataset.coverFallbackApplied !== '1'
+                      ) {
+                        e.currentTarget.dataset.coverFallbackApplied = '1';
+                        e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                      }
+                    }}
                     className="w-full h-full object-cover"
                   />
                 </div>
@@ -4355,20 +4410,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                 className="p-2.5 rounded-lg bg-[#121722] border border-slate-800 flex items-start gap-3"
                               >
                                 <div className="w-12 h-16 rounded bg-slate-900 overflow-hidden shrink-0">
-                                  {cand.coverUrl ? (
-                                    <img
-                                      src={cand.coverUrl}
-                                      alt={cand.title}
-                                      referrerPolicy="no-referrer"
-                                      loading="lazy"
-                                      decoding="async"
-                                      className="w-full h-full object-cover"
-                                    />
-                                  ) : (
-                                    <div className="w-full h-full flex items-center justify-center text-slate-600">
-                                      <Film className="w-4 h-4" />
-                                    </div>
-                                  )}
+                                  <img
+                                    src={cand.coverUrl || MISSING_MEDIA_COVER_URL}
+                                    alt={cand.title}
+                                    referrerPolicy="no-referrer"
+                                    loading="lazy"
+                                    decoding="async"
+                                    onError={(e) => {
+                                      if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                                        e.currentTarget.dataset.coverFallbackApplied = '1';
+                                        e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                                      }
+                                    }}
+                                    className="w-full h-full object-cover"
+                                  />
                                 </div>
                                 <div className="flex-1 min-w-0 space-y-1">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4892,7 +4947,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       const isCurrent =
                         selectedMedia.currentEpisode?.season === ep.season &&
                         selectedMedia.currentEpisode?.episode === ep.episode;
-                      const stillSrc = ep.screenshotUrl ?? selectedMedia.coverUrl;
+                      const stillSrc = ep.screenshotUrl ?? resolveEffectiveMediaCoverUrl(selectedMedia);
                       const epDownloadKey = makeOfflineDownloadKey(selectedMedia.id, ep);
                       const epOfflineEntry = offlineDownloads[epDownloadKey];
                       const epOfflineProgress = offlineProgressMap[epDownloadKey];

@@ -233,7 +233,7 @@ export function isPlaceholderCoverUrl(url?: string | null): boolean {
   }
   const placeholderValues = new Set<string>(Object.values(MARCENTE_ASSETS));
   if (placeholderValues.has(trimmed)) return true;
-  return /\/assets\/|poster_dark_matter|poster_cyber_berlin|poster_nordic_crime|poster_alpine_doc|cover_nas_|duck_mascot/i.test(
+  return /\/assets\/|poster_dark_matter|poster_cyber_berlin|poster_nordic_crime|poster_alpine_doc|cover_nas_|duck_mascot|file_00000000e50c8210ba800f0fed21fa69_66b402e9/i.test(
     trimmed
   );
 }

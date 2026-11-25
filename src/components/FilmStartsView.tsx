@@ -29,7 +29,10 @@ import {
   FilmStartRelease,
   FskLevel,
 } from '../types/marcente';
-import { MARCENTE_ASSETS } from '../data/coverAssets';
+import {
+  MISSING_MEDIA_COVER_URL,
+  resolveEffectiveMediaCoverUrl,
+} from '../data/coverAssets';
 
 interface FilmStartsViewProps {
   releases: FilmStartRelease[];
@@ -192,9 +195,12 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
   };
 
   const getFallbackCover = (rel: FilmStartRelease): string =>
-    rel.coverUrl ??
-    MARCENTE_ASSETS[rel.coverKey as keyof typeof MARCENTE_ASSETS] ??
-    MARCENTE_ASSETS.posterDarkMatter;
+    resolveEffectiveMediaCoverUrl({
+      id: rel.id,
+      kind: 'movie',
+      coverUrl: rel.coverUrl,
+      coverKey: rel.coverKey,
+    });
 
   const activeNotifOption =
     FILM_NOTIFICATION_OPTIONS.find((opt) => opt.id === notificationMode) ??
@@ -560,9 +566,18 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                     loading="lazy"
                     decoding="async"
                     onError={(e) => {
+                      if (e.currentTarget.dataset.coverFallbackApplied === '2') return;
                       const fallback = getFallbackCover(rel);
-                      if (e.currentTarget.src !== fallback) {
+                      if (
+                        e.currentTarget.dataset.coverFallbackApplied !== '1' &&
+                        fallback &&
+                        e.currentTarget.src !== fallback
+                      ) {
+                        e.currentTarget.dataset.coverFallbackApplied = '1';
                         e.currentTarget.src = fallback;
+                      } else {
+                        e.currentTarget.dataset.coverFallbackApplied = '2';
+                        e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                       }
                     }}
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
@@ -740,9 +755,18 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                   referrerPolicy="no-referrer"
                   decoding="async"
                   onError={(e) => {
+                    if (e.currentTarget.dataset.coverFallbackApplied === '2') return;
                     const fallback = getFallbackCover(selectedFilm);
-                    if (e.currentTarget.src !== fallback) {
+                    if (
+                      e.currentTarget.dataset.coverFallbackApplied !== '1' &&
+                      fallback &&
+                      e.currentTarget.src !== fallback
+                    ) {
+                      e.currentTarget.dataset.coverFallbackApplied = '1';
                       e.currentTarget.src = fallback;
+                    } else {
+                      e.currentTarget.dataset.coverFallbackApplied = '2';
+                      e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                     }
                   }}
                   className="w-32 h-48 rounded-xl object-cover border border-slate-800 shrink-0 bg-[#0B0E14]"

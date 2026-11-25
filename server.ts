@@ -2562,12 +2562,12 @@ function inferCoverKeyForGenre(genre: string): string {
   return 'posterDarkMatter';
 }
 
-function inferCoverKeyForKind(kind: MediaKind, genre: string): string {
+function inferCoverKeyForKind(kind: MediaKind, _genre: string): string {
   if (kind === 'image') return 'coverNasBilder';
   if (kind === 'music') return 'coverNasMusik';
   if (kind === 'video') return 'coverNasVideo';
   if (kind === 'other') return 'coverNasSonstiges';
-  return inferCoverKeyForGenre(genre);
+  return 'missingMediaCover';
 }
 
 function formatBytesHuman(bytes: number): string {
@@ -2918,7 +2918,23 @@ function buildLibraryClientPayload(item: NasLibraryRecord, watch?: WatchHistoryE
     genre: item.genre,
     year: item.year,
     releaseDate: item.releaseDate,
-    coverKey: item.coverKey,
+    coverKey:
+      (item.kind === 'movie' || item.kind === 'series') &&
+      !item.coverUrl &&
+      !customCoverUrl &&
+      !item.id.startsWith('nas-dark-') &&
+      !item.id.startsWith('nas-nordic-') &&
+      !item.id.startsWith('nas-berlin-') &&
+      !item.id.startsWith('nas-alpen-') &&
+      !item.id.startsWith('nas-krypto-') &&
+      !item.id.startsWith('nas-bergwacht-') &&
+      !item.id.startsWith('nas-bunker-') &&
+      !item.id.startsWith('nas-leuchtturm-') &&
+      !item.id.startsWith('nas-elbe-') &&
+      !item.id.startsWith('nas-scificom-') &&
+      !item.id.startsWith('nas-krimithrill-')
+        ? 'missingMediaCover'
+        : item.coverKey,
     ...(item.coverUrl ? { coverUrl: item.coverUrl } : {}),
     customCoverUrl,
     ...(mergedCoverCandidates.length > 0 ? { coverCandidates: mergedCoverCandidates } : {}),
@@ -11766,7 +11782,7 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
           mediaType: w.mediaType,
           genre: w.genre,
           year: media?.year ?? w.year,
-          coverKey: media?.coverKey ?? w.coverKey ?? 'posterDarkMatter',
+          coverKey: media?.coverKey ?? w.coverKey ?? 'missingMediaCover',
           ...(resolvedCoverUrl ? { coverUrl: resolvedCoverUrl } : {}),
           watchedMinutes: w.watchedMinutes,
           episodesWatched: w.episodesWatched,

@@ -55,7 +55,10 @@ import {
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
   MARCENTE_ASSETS,
+  MISSING_MEDIA_COVER_URL,
   resolveAssistantAvatarSrc,
+  resolveEffectiveMediaCoverUrl,
+  resolveFallbackPosterForKind,
 } from './data/coverAssets';
 import {
   AdminBroadcastNotificationSummary,
@@ -654,7 +657,12 @@ function buildBridgeStatistics(
       mediaType: i.kind,
       genre: i.genre || 'Allgemein',
       year: i.year,
-      coverUrl: i.customCoverUrl || i.coverUrl,
+      coverUrl: resolveEffectiveMediaCoverUrl({
+        id: i.id,
+        kind: i.kind,
+        coverUrl: i.coverUrl,
+        customCoverUrl: i.customCoverUrl,
+      }),
       watchedMinutes: computeBridgeEffectiveWatchMinutes(i),
       episodesWatched: watchedEp,
       timestamp: isWithoutDate ? null : i.lastWatchedAt,
@@ -669,7 +677,11 @@ function buildBridgeStatistics(
     mediaType: h.mediaType,
     genre: h.genre || 'Allgemein',
     year: h.year,
-    coverUrl: h.coverUrl,
+    coverUrl: resolveEffectiveMediaCoverUrl({
+      id: h.mediaId,
+      kind: h.mediaType,
+      coverUrl: h.coverUrl,
+    }),
     watchedMinutes: Math.max(1, h.watchedMinutes || 42),
     episodesWatched: h.episodesWatched ?? (h.mediaType === 'series' ? 1 : 0),
     timestamp: h.watchedWithoutDate ? null : h.timestamp,
@@ -1626,10 +1638,12 @@ export default function App() {
     (list: CalendarRelease[]): CalendarRelease[] =>
       list.map((rel) => ({
         ...rel,
-        coverUrl:
-          rel.coverUrl ??
-          MARCENTE_ASSETS[rel.coverKey as keyof typeof MARCENTE_ASSETS] ??
-          MARCENTE_ASSETS.posterDarkMatter,
+        coverUrl: resolveEffectiveMediaCoverUrl({
+          id: rel.id,
+          kind: 'series',
+          coverUrl: rel.coverUrl,
+          coverKey: rel.coverKey,
+        }),
       })),
     []
   );
@@ -1660,10 +1674,12 @@ export default function App() {
     setFilmStarts(
       (data.releases ?? []).map((rel) => ({
         ...rel,
-        coverUrl:
-          rel.coverUrl ??
-          MARCENTE_ASSETS[rel.coverKey as keyof typeof MARCENTE_ASSETS] ??
-          MARCENTE_ASSETS.posterDarkMatter,
+        coverUrl: resolveEffectiveMediaCoverUrl({
+          id: rel.id,
+          kind: 'movie',
+          coverUrl: rel.coverUrl ?? rel.posterUrl,
+          coverKey: rel.coverKey,
+        }),
       }))
     );
     setFilmStartSources(data.sources ?? []);
@@ -1737,21 +1753,7 @@ export default function App() {
 
         const decorateBridgeItems = (items: NasMediaItem[]): NasMediaItem[] =>
           items.map((item) => {
-            const fallbackCover =
-              item.coverUrl ||
-              MARCENTE_ASSETS[
-                item.kind === 'series'
-                  ? 'posterCyberBerlin'
-                  : item.kind === 'image'
-                    ? 'coverNasBilder'
-                    : item.kind === 'music'
-                      ? 'coverNasMusik'
-                      : item.kind === 'video'
-                        ? 'coverNasVideo'
-                        : item.kind === 'other'
-                          ? 'coverNasSonstiges'
-                          : 'posterDarkMatter'
-              ];
+            const fallbackCover = resolveEffectiveMediaCoverUrl(item);
             const resolvedUrl = resolvePlayableNasMediaUrl(item, bridgeTargetForLoad, activeToken);
             const inferredMime =
               item.uploadedMimeType ||
@@ -2147,14 +2149,18 @@ export default function App() {
             return withToken(rawUrl);
           };
           const mappedItems: NasMediaItem[] = libData.items.map((item) => {
-            const fallbackCover =
-              MARCENTE_ASSETS[item.coverKey] ?? MARCENTE_ASSETS.posterDarkMatter;
             const resolvedCustomCover = resolveCoverWithToken(item.customCoverUrl);
             const resolvedItemCover = resolveCoverWithToken(item.coverUrl);
             const resolvedCandidates = item.coverCandidates?.map(
               (c) => resolveCoverWithToken(c) ?? c
             );
-            const resolvedCover = resolvedCustomCover ?? resolvedItemCover ?? fallbackCover;
+            const resolvedCover = resolveEffectiveMediaCoverUrl({
+              id: item.id,
+              kind: item.kind,
+              coverUrl: resolvedItemCover,
+              customCoverUrl: resolvedCustomCover,
+              coverKey: item.coverKey,
+            });
             return {
               ...item,
               coverUrl: resolvedCover,
@@ -2190,10 +2196,6 @@ export default function App() {
                   if (srvRes.updatedItems.length > 0) {
                     const updatedMap = new Map(
                       srvRes.updatedItems.map((u) => {
-                        const fallbackKey =
-                          u.coverKey && u.coverKey in MARCENTE_ASSETS
-                            ? (u.coverKey as keyof typeof MARCENTE_ASSETS)
-                            : 'posterDarkMatter';
                         const nextCustom = resolveCoverWithToken(u.customCoverUrl);
                         const nextItemCover = resolveCoverWithToken(u.coverUrl);
                         return [
@@ -2201,8 +2203,13 @@ export default function App() {
                           {
                             ...u,
                             customCoverUrl: nextCustom,
-                            coverUrl:
-                              nextCustom ?? nextItemCover ?? MARCENTE_ASSETS[fallbackKey],
+                            coverUrl: resolveEffectiveMediaCoverUrl({
+                              id: u.id,
+                              kind: u.kind,
+                              coverUrl: nextItemCover,
+                              customCoverUrl: nextCustom,
+                              coverKey: u.coverKey,
+                            }),
                             ...(u.coverCandidates
                               ? {
                                   coverCandidates: u.coverCandidates.map(
@@ -2242,10 +2249,12 @@ export default function App() {
             ...statData,
             historyItems: statData.historyItems.map((entry) => ({
               ...entry,
-              coverUrl:
-                entry.coverUrl ??
-                MARCENTE_ASSETS[entry.coverKey as keyof typeof MARCENTE_ASSETS] ??
-                MARCENTE_ASSETS.posterDarkMatter,
+              coverUrl: resolveEffectiveMediaCoverUrl({
+                id: entry.mediaId,
+                kind: entry.mediaType,
+                coverUrl: entry.coverUrl,
+                coverKey: entry.coverKey,
+              }),
             })),
           });
         }
@@ -5431,18 +5440,7 @@ export default function App() {
           for (const f of scanRes.files) {
             if (knownPaths.has(normalizeNasScanComparisonPath(f.path))) continue;
             const resolvedKind = classifyMediaKind(f.name, f.dirPath, f.inferredKind);
-            const coverKey: keyof typeof MARCENTE_ASSETS =
-              resolvedKind === 'series'
-                ? 'posterCyberBerlin'
-                : resolvedKind === 'image'
-                  ? 'coverNasBilder'
-                  : resolvedKind === 'music'
-                    ? 'coverNasMusik'
-                    : resolvedKind === 'video'
-                      ? 'coverNasVideo'
-                      : resolvedKind === 'other'
-                        ? 'coverNasSonstiges'
-                        : 'posterDarkMatter';
+            const fallbackCoverUrl = resolveFallbackPosterForKind(resolvedKind);
             const mimeType = inferMimeTypeFromPath(f.name);
             const baseItem: NasMediaItem = {
               id: `nas-scan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -5458,7 +5456,7 @@ export default function App() {
                       ? 'Video'
                       : 'Medien',
               year: new Date().getFullYear(),
-              coverUrl: MARCENTE_ASSETS[coverKey],
+              coverUrl: fallbackCoverUrl,
               synopsis: `Beim NAS-Ordnerscan in „${f.dirPath}“ entdeckt (${f.name}).`,
               codec: resolvedKind === 'image' ? 'Bild' : resolvedKind === 'music' ? 'Audio' : 'Video-Stream',
               audioTracks: resolvedKind === 'image' || resolvedKind === 'other' ? [] : ['Deutsch'],
@@ -5733,20 +5731,22 @@ export default function App() {
         };
         const updatedServerMap = new Map(
           serverEnrich.updatedItems.map((u) => {
-            const fallbackKey =
-              u.coverKey && u.coverKey in MARCENTE_ASSETS
-                ? (u.coverKey as keyof typeof MARCENTE_ASSETS)
-                : 'posterDarkMatter';
+            const nextCustom = withToken(u.customCoverUrl);
+            const nextItemCover =
+              u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
+                ? u.coverUrl
+                : withToken(u.coverUrl);
             return [
               u.id,
               {
                 ...u,
-                coverUrl:
-                  withToken(u.customCoverUrl) ??
-                  (u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
-                    ? u.coverUrl
-                    : withToken(u.coverUrl)) ??
-                  MARCENTE_ASSETS[fallbackKey],
+                coverUrl: resolveEffectiveMediaCoverUrl({
+                  id: u.id,
+                  kind: u.kind,
+                  coverUrl: nextItemCover,
+                  customCoverUrl: nextCustom,
+                  coverKey: u.coverKey,
+                }),
                 mediaUrl: withToken(u.mediaUrl),
               },
             ];
@@ -5917,20 +5917,22 @@ export default function App() {
             const updatedServerMap = new Map(
               serverEnrich.updatedItems.map((u) => {
                 serverUpdatedIds.add(u.id);
-                const fallbackKey =
-                  u.coverKey && u.coverKey in MARCENTE_ASSETS
-                    ? (u.coverKey as keyof typeof MARCENTE_ASSETS)
-                    : 'posterDarkMatter';
+                const nextCustom = withToken(u.customCoverUrl);
+                const nextItemCover =
+                  u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
+                    ? u.coverUrl
+                    : withToken(u.coverUrl);
                 return [
                   u.id,
                   {
                     ...u,
-                    coverUrl:
-                      withToken(u.customCoverUrl) ??
-                      (u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
-                        ? u.coverUrl
-                        : withToken(u.coverUrl)) ??
-                      MARCENTE_ASSETS[fallbackKey],
+                    coverUrl: resolveEffectiveMediaCoverUrl({
+                      id: u.id,
+                      kind: u.kind,
+                      coverUrl: nextItemCover,
+                      customCoverUrl: nextCustom,
+                      coverKey: u.coverKey,
+                    }),
                     mediaUrl: withToken(u.mediaUrl),
                   },
                 ];

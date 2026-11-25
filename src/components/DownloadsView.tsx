@@ -27,6 +27,10 @@ import {
   OfflineDownloadProgress,
 } from '../types/marcente';
 import { formatOfflineBytes, supportsDirectoryPicker } from '../lib/offlineDownloadStore';
+import {
+  MISSING_MEDIA_COVER_URL,
+  resolveEffectiveMediaCoverUrl,
+} from '../data/coverAssets';
 
 interface DownloadsViewProps {
   downloads: OfflineDownloadEntry[];
@@ -610,9 +614,19 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                               <div className="p-4 bg-[#0F141E] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
                                 <div className="flex items-center gap-3 min-w-0">
                                   <img
-                                    src={group.coverUrl}
+                                    src={resolveEffectiveMediaCoverUrl({
+                                      id: group.mediaId,
+                                      kind: 'series',
+                                      coverUrl: group.coverUrl,
+                                    })}
                                     alt={group.title}
                                     referrerPolicy="no-referrer"
+                                    onError={(e) => {
+                                      if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                                        e.currentTarget.dataset.coverFallbackApplied = '1';
+                                        e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                                      }
+                                    }}
                                     className="w-11 h-16 rounded-lg object-cover border border-slate-800 shrink-0 bg-slate-900"
                                   />
                                   <div className="min-w-0">
@@ -793,9 +807,22 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
                                 </div>
                               ) : (
                                 <img
-                                  src={entry.coverUrl}
+                                  src={resolveEffectiveMediaCoverUrl({
+                                    id: entry.mediaId,
+                                    kind: entry.kind,
+                                    coverUrl: entry.coverUrl,
+                                  })}
                                   alt={entry.title}
                                   referrerPolicy="no-referrer"
+                                  onError={(e) => {
+                                    if (
+                                      (entry.kind === 'movie' || entry.kind === 'series') &&
+                                      e.currentTarget.dataset.coverFallbackApplied !== '1'
+                                    ) {
+                                      e.currentTarget.dataset.coverFallbackApplied = '1';
+                                      e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                                    }
+                                  }}
                                   className="w-14 h-20 rounded-xl object-cover border border-slate-800 shrink-0 bg-slate-900"
                                 />
                               )}

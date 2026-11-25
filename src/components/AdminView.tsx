@@ -48,6 +48,7 @@ import {
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
   MARCENTE_ASSETS,
+  MISSING_MEDIA_COVER_URL,
   resolveAssistantAvatarSrc,
 } from '../data/coverAssets';
 import { AssistantAvatarImage } from './AssistantAvatarImage';
@@ -253,8 +254,6 @@ function inferKindFromBrowserFile(file: File): MediaKind {
 
 function getFallbackCoverForKind(kind: MediaKind): string {
   switch (kind) {
-    case 'series':
-      return MARCENTE_ASSETS.posterCyberBerlin;
     case 'image':
       return MARCENTE_ASSETS.coverNasBilder;
     case 'music':
@@ -263,9 +262,10 @@ function getFallbackCoverForKind(kind: MediaKind): string {
       return MARCENTE_ASSETS.coverNasVideo;
     case 'other':
       return MARCENTE_ASSETS.coverNasSonstiges;
+    case 'series':
     case 'movie':
     default:
-      return MARCENTE_ASSETS.posterDarkMatter;
+      return MISSING_MEDIA_COVER_URL;
   }
 }
 

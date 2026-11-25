@@ -1,4 +1,8 @@
-import { MARCENTE_ASSETS } from '../data/coverAssets';
+import {
+  DEMO_SEED_MEDIA_IDS,
+  MARCENTE_ASSETS,
+  MISSING_MEDIA_COVER_URL,
+} from '../data/coverAssets';
 import type { MediaKind, NasMediaItem, NasSeriesEpisode } from '../types/marcente';
 
 const IMAGE_EXT_REGEX = /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|avif|tiff|tif|svg)$/i;
@@ -296,7 +300,7 @@ function isCustomOrRealCover(url?: string | null): boolean {
   }
   const placeholderValues = new Set<string>(Object.values(MARCENTE_ASSETS));
   if (placeholderValues.has(trimmed)) return false;
-  return !/\/assets\/|poster_dark_matter|poster_cyber_berlin|poster_nordic_crime|poster_alpine_doc|cover_nas_|duck_mascot/i.test(
+  return !/\/assets\/|poster_dark_matter|poster_cyber_berlin|poster_nordic_crime|poster_alpine_doc|cover_nas_|duck_mascot|file_00000000e50c8210ba800f0fed21fa69_66b402e9/i.test(
     trimmed
   );
 }
@@ -336,11 +340,9 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
             changed = true;
             const nextCover =
               !item.customCoverUrl && !isCustomOrRealCover(item.coverUrl)
-                ? nextKind === 'series'
-                  ? MARCENTE_ASSETS.posterCyberBerlin
-                  : nextKind === 'movie'
-                    ? MARCENTE_ASSETS.posterDarkMatter
-                    : item.coverUrl
+                ? nextKind === 'series' || nextKind === 'movie'
+                  ? MISSING_MEDIA_COVER_URL
+                  : item.coverUrl
                 : item.coverUrl;
             const nextGenre =
               item.genre === 'Medien' || item.genre === 'Video'
@@ -559,8 +561,8 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
     const effectiveCover =
       bucket.baseItem.customCoverUrl ||
       (isCustomOrRealCover(bucket.baseItem.coverUrl) ? bucket.baseItem.coverUrl : coverCandidates[0]) ||
-      bucket.baseItem.coverUrl ||
-      MARCENTE_ASSETS.posterCyberBerlin;
+      (DEMO_SEED_MEDIA_IDS.has(bucket.baseItem.id) ? bucket.baseItem.coverUrl : undefined) ||
+      MISSING_MEDIA_COVER_URL;
 
     const firstFolder = getSeriesFolderContext(episodes[0].nasPath).seriesFolderPath;
     if (existingSeriesEntries.length > 0 && !existingSeriesEntries.some((s) => s.id === bucket.baseItem.id)) {

@@ -1,7 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { ArrowDownAZ, Calendar, Clock, Film, Play, RefreshCw, Sparkles, Tv } from 'lucide-react';
 import { DuckRecommendationData, WatchStatistics } from '../types/marcente';
-import { MARCENTE_ASSETS } from '../data/coverAssets';
+import {
+  MARCENTE_ASSETS,
+  MISSING_MEDIA_COVER_URL,
+  resolveEffectiveMediaCoverUrl,
+} from '../data/coverAssets';
 
 interface StatisticsViewProps {
   stats: WatchStatistics | null;
@@ -228,12 +232,21 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       : 'Ohne Datum als gesehen markiert';
 
     const rowKey = `${entry.mediaId}-${entry.timestamp ?? 'undated'}`;
-    const resolvedCoverUrl =
-      entry.coverUrl ||
-      (entry.coverKey
-        ? MARCENTE_ASSETS[entry.coverKey as keyof typeof MARCENTE_ASSETS]
-        : undefined);
-    const showCoverImage = Boolean(resolvedCoverUrl && !brokenCovers[rowKey]);
+    const isMovieOrSeries = entry.mediaType === 'movie' || entry.mediaType === 'series';
+    const resolvedCoverUrl = isMovieOrSeries
+      ? resolveEffectiveMediaCoverUrl({
+          id: entry.mediaId,
+          kind: entry.mediaType,
+          coverUrl: entry.coverUrl,
+          coverKey: entry.coverKey,
+        })
+      : entry.coverUrl ||
+        (entry.coverKey
+          ? MARCENTE_ASSETS[entry.coverKey as keyof typeof MARCENTE_ASSETS]
+          : undefined);
+    const activeCoverSrc =
+      brokenCovers[rowKey] && isMovieOrSeries ? MISSING_MEDIA_COVER_URL : resolvedCoverUrl;
+    const showCoverImage = Boolean(activeCoverSrc && (!brokenCovers[rowKey] || isMovieOrSeries));
 
     return (
       <div
@@ -245,7 +258,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           <div className="relative w-14 h-20 sm:w-16 sm:h-24 rounded-lg overflow-hidden bg-slate-900 border border-slate-800/90 shrink-0">
             {showCoverImage ? (
               <img
-                src={resolvedCoverUrl}
+                src={activeCoverSrc}
                 alt={entry.title}
                 referrerPolicy="no-referrer"
                 loading="lazy"

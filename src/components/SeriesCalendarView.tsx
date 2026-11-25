@@ -36,6 +36,7 @@ import {
   StreamingProviderDE,
 } from '../types/marcente';
 import { GERMAN_PROVIDER_GROUPS } from '../data/germanProviders';
+import { MISSING_MEDIA_COVER_URL } from '../data/coverAssets';
 
 export interface ManualSeriesInput {
   title: string;
@@ -807,20 +808,20 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                   className="flex items-start sm:items-center gap-4 min-w-0 text-left flex-1 group"
                 >
                   <div className="relative w-16 h-24 sm:w-20 sm:h-28 rounded-lg overflow-hidden bg-slate-900 border border-slate-800 group-hover:border-amber-400/70 shrink-0 transition-colors">
-                    {rel.coverUrl ? (
-                      <img
-                        src={rel.coverUrl}
-                        alt={rel.seriesTitle}
-                        referrerPolicy="no-referrer"
-                        loading="lazy"
-                        decoding="async"
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-slate-600">
-                        <Tv className="w-6 h-6" />
-                      </div>
-                    )}
+                    <img
+                      src={rel.coverUrl || MISSING_MEDIA_COVER_URL}
+                      alt={rel.seriesTitle}
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      decoding="async"
+                      onError={(e) => {
+                        if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                          e.currentTarget.dataset.coverFallbackApplied = '1';
+                          e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                        }
+                      }}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                    />
                   </div>
 
                   <div className="space-y-2 min-w-0 flex-1">
@@ -1076,19 +1077,19 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
             <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col sm:flex-row">
               {/* Großes Cover links im Pop-up */}
               <div className="w-28 sm:w-52 aspect-[3/4] sm:aspect-auto sm:min-h-[300px] mx-auto sm:mx-0 mt-4 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0 relative">
-                {selectedRelease.coverUrl ? (
-                  <img
-                    src={selectedRelease.coverUrl}
-                    alt={selectedRelease.seriesTitle}
-                    referrerPolicy="no-referrer"
-                    decoding="async"
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center text-slate-600">
-                    <Tv className="w-10 h-10" />
-                  </div>
-                )}
+                <img
+                  src={selectedRelease.coverUrl || MISSING_MEDIA_COVER_URL}
+                  alt={selectedRelease.seriesTitle}
+                  referrerPolicy="no-referrer"
+                  decoding="async"
+                  onError={(e) => {
+                    if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                      e.currentTarget.dataset.coverFallbackApplied = '1';
+                      e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                    }
+                  }}
+                  className="w-full h-full object-cover"
+                />
               </div>
 
               {/* Infos: Inhalt & Schauspieler */}
@@ -1410,20 +1411,20 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                   className="w-full text-left p-4 rounded-xl bg-[#0B0E14] hover:bg-slate-900/90 border border-slate-800 hover:border-amber-400/70 transition-colors flex flex-col sm:flex-row gap-4 group"
                 >
                   <div className="w-16 h-24 rounded-lg overflow-hidden bg-slate-900 border border-slate-800 shrink-0">
-                    {cand.coverUrl ? (
-                      <img
-                        src={cand.coverUrl}
-                        alt={cand.title}
-                        referrerPolicy="no-referrer"
-                        loading="lazy"
-                        decoding="async"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-slate-600">
-                        <Tv className="w-5 h-5" />
-                      </div>
-                    )}
+                    <img
+                      src={cand.coverUrl || MISSING_MEDIA_COVER_URL}
+                      alt={cand.title}
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      decoding="async"
+                      onError={(e) => {
+                        if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                          e.currentTarget.dataset.coverFallbackApplied = '1';
+                          e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                        }
+                      }}
+                      className="w-full h-full object-cover"
+                    />
                   </div>
 
                   <div className="flex-1 min-w-0 space-y-1.5">
