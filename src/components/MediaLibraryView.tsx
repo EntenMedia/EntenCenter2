@@ -594,7 +594,6 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const [batchAddingWatchlist, setBatchAddingWatchlist] = useState(false);
   const [isVoiceListening, setIsVoiceListening] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
-  const [gridVisibleLimit, setGridVisibleLimit] = useState(48);
   const [coverPickerOpen, setCoverPickerOpen] = useState(false);
   const [coverLoadingMore, setCoverLoadingMore] = useState(false);
   const [customCoverUrlInput, setCustomCoverUrlInput] = useState('');
@@ -646,10 +645,6 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     stop: () => void;
     abort?: () => void;
   } | null>(null);
-
-  useEffect(() => {
-    setGridVisibleLimit(48);
-  }, [selectedCategory, selectedGenre, searchQuery, sortOption]);
 
   useEffect(() => {
     if (homeResetSignal > 0) {
@@ -2050,7 +2045,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     }
     const idSet = new Set<string>();
     categoryRows.forEach((row) => {
-      row.rowItems.slice(0, 24).forEach((it) => idSet.add(it.id));
+      row.rowItems.forEach((it) => idSet.add(it.id));
     });
     return Array.from(idSet);
   }, [selectedCategory, focusedItems, categoryRows]);
@@ -3779,31 +3774,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       </div>
                     ) : (
                       <div className="flex gap-4 overflow-x-auto pb-3 snap-x">
-                        {row.rowItems
-                          .slice(0, 24)
-                          .map((item) =>
-                            renderPosterCard(
-                              item,
-                              true,
-                              row.key === 'continue' ? 'continue' : 'default'
-                            )
-                          )}
-                        {row.rowItems.length > 24 && (
-                          <button
-                            type="button"
-                            onClick={() => setSelectedCategory(row.key)}
-                            className="w-40 shrink-0 snap-start rounded-xl bg-[#121722] border border-slate-800/80 hover:border-amber-400/70 p-4 flex flex-col items-center justify-center gap-2 text-center transition-colors group"
-                          >
-                            <span className="w-11 h-11 rounded-full bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center group-hover:bg-amber-400 group-hover:text-slate-950 transition-colors">
-                              <ChevronRight className="w-5 h-5" />
-                            </span>
-                            <span className="text-xs font-semibold text-white">
-                              Alle {row.rowItems.length} Titel
-                            </span>
-                            <span className="text-[11px] text-amber-400">
-                              Kategorie öffnen
-                            </span>
-                          </button>
+                        {row.rowItems.map((item) =>
+                          renderPosterCard(
+                            item,
+                            true,
+                            row.key === 'continue' ? 'continue' : 'default'
+                          )
                         )}
                       </div>
                     )}
@@ -3883,35 +3859,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             ) : (
               <div className="space-y-5">
                 <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-5">
-                  {focusedItems
-                    .slice(0, gridVisibleLimit)
-                    .map((item) =>
-                      renderPosterCard(
-                        item,
-                        false,
-                        selectedCategory === 'continue' ? 'continue' : 'default'
-                      )
-                    )}
+                  {focusedItems.map((item) =>
+                    renderPosterCard(
+                      item,
+                      false,
+                      selectedCategory === 'continue' ? 'continue' : 'default'
+                    )
+                  )}
                 </div>
-                {focusedItems.length > gridVisibleLimit && (
-                  <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => setGridVisibleLimit((prev) => prev + 48)}
-                      className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors tabular-nums"
-                    >
-                      Weitere {Math.min(48, focusedItems.length - gridVisibleLimit)} Titel laden (
-                      {gridVisibleLimit} / {focusedItems.length})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setGridVisibleLimit(focusedItems.length)}
-                      className="px-4 py-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors tabular-nums"
-                    >
-                      Alle {focusedItems.length} anzeigen
-                    </button>
-                  </div>
-                )}
               </div>
             )}
           </div>
