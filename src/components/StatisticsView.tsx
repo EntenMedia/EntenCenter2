@@ -266,7 +266,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                 )}
               </div>
             )}
-            {onPlayMediaId && entry.mediaId && (
+            {onPlayMediaId && entry.mediaId && !entry.deletedFromNas && (
               <button
                 type="button"
                 onClick={() => onPlayMediaId(entry.mediaId)}
@@ -305,6 +305,12 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="tabular-nums">{entry.episodesWatched} Folgen</span>
+                </>
+              )}
+              {entry.deletedFromNas && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-slate-500">Nicht mehr auf dem NAS</span>
                 </>
               )}
             </div>

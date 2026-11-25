@@ -105,8 +105,10 @@ import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTa
 import {
   DEFAULT_ALTERNATIVE_PORTS,
   LOCAL_BUFFER_UPDATED_EVENT,
+  type BridgeWatchHistoryRecord,
   addLocalBridgeCollection,
   cleanHostOnly,
+  computeBridgeEffectiveWatchMinutes,
   deleteLocalBridgeCollection,
   discoverAndHydrateBackendFromNasBridge,
   fetchNasStorageStatsBridge,
@@ -118,10 +120,13 @@ import {
   getStoredSharedNasCertificate,
   hydrateLocalBridgeCatalogFromIndexedDb,
   inferMimeTypeFromPath,
+  isBridgeMediaItemWatched,
   isLocalOrLanHost,
   isNativeAndroidShell,
+  mergeBridgeWatchHistoryRecords,
   type NativeServerDiagnosis,
   normalizeNasBaseUrl,
+  normalizeNasScanComparisonPath,
   openNativeExternalPlayer,
   probeBridgeNasHealth,
   readAllLocalProvisionedBackends,
@@ -130,9 +135,13 @@ import {
   readLocalBridgeCollections,
   readLocalBridgeScanSettings,
   readLocalBridgeVolumeStats,
+  readLocalBridgeWatchHistory,
   readLocalProvisionedBackendForHost,
   readSavedNasMacAddress,
+  reconcileBridgeCatalogWithScan,
+  reconcileLocalBridgeCatalogWithRemote,
   refreshSharedNasCertificateFromNas,
+  removeBridgeWatchHistoryItem,
   resolveNasUrl,
   resolveNasWsUrl,
   resolvePlayableNasMediaUrl,
@@ -143,6 +152,7 @@ import {
   saveLocalBridgePathSettings,
   saveLocalBridgeScanSettings,
   saveLocalBridgeVolumeStats,
+  saveLocalBridgeWatchHistory,
   saveLocalProvisionedBackendFolder,
   saveNasMacAddress,
   sanitizeNasPortForProtocol,
@@ -152,6 +162,7 @@ import {
   setNasBaseUrl,
   setPreferredAlternativePort,
   stripEphemeralMediaUrlForCatalog,
+  syncBridgeWatchHistoryFromItems,
   upsertLocalBridgeCatalogItems,
   wakeNasFromSleep,
   writeFileToNasBridge,
@@ -559,49 +570,53 @@ function buildBridgeStorageStats(items: NasMediaItem[], mountPath: string): NasS
   };
 }
 
-function buildBridgeStatistics(items: NasMediaItem[]): WatchStatistics {
-  const isItemWatched = (i: NasMediaItem): boolean =>
-    Boolean(i.lastWatchedAt) ||
-    Boolean(i.watchedWithoutDate) ||
-    (i.watchedMinutes ?? 0) > 0 ||
-    (i.episodesWatchedCount ?? 0) > 0 ||
-    Boolean(i.episodes?.some((ep) => ep.watched));
-
-  const getEffectiveMinutes = (i: NasMediaItem): number => {
-    if (!isItemWatched(i)) return 0;
-    if (i.kind === 'series') {
-      const epCount =
-        i.episodes && i.episodes.length > 0
-          ? i.episodes.filter((ep) => ep.watched).length
-          : i.episodesWatchedCount ?? 0;
-      return Math.max(1, i.watchedMinutes || epCount * 42 || 42);
-    }
-    return Math.max(1, i.watchedMinutes || i.totalDurationMinutes || 60);
-  };
-
+function buildBridgeStatistics(
+  items: NasMediaItem[],
+  persistedHistory?: BridgeWatchHistoryRecord[]
+): WatchStatistics {
   const watchedItems = items.filter(
-    (i) => (i.kind === 'movie' || i.kind === 'series') && isItemWatched(i)
+    (i) => (i.kind === 'movie' || i.kind === 'series') && isBridgeMediaItemWatched(i)
   );
-  const totalMinutes = watchedItems.reduce((sum, i) => sum + getEffectiveMinutes(i), 0);
+  const activeIds = new Set(items.map((i) => i.id));
+  const activeTitleKeys = new Set(
+    items.map((i) => `${i.kind}:${i.title.trim().toLowerCase()}`)
+  );
+  const historyRecords = persistedHistory ?? readLocalBridgeWatchHistory();
+  const deletedWatchedRecords = historyRecords.filter(
+    (h) =>
+      (h.mediaType === 'movie' || h.mediaType === 'series') &&
+      !activeIds.has(h.mediaId) &&
+      !activeTitleKeys.has(`${h.mediaType}:${h.title.trim().toLowerCase()}`)
+  );
+
+  const activeTotalMinutes = watchedItems.reduce(
+    (sum, i) => sum + computeBridgeEffectiveWatchMinutes(i),
+    0
+  );
+  const deletedTotalMinutes = deletedWatchedRecords.reduce(
+    (sum, h) => sum + Math.max(1, h.watchedMinutes || 42),
+    0
+  );
+  const totalMinutes = activeTotalMinutes + deletedTotalMinutes;
   const totalHours = Math.round((totalMinutes / 60) * 10) / 10;
-  const completedTitles = watchedItems.filter((i) => {
-    if (i.kind === 'series') {
-      const totalEp = i.totalEpisodes ?? i.episodes?.length ?? 0;
-      const watchedEp =
-        i.episodes && i.episodes.length > 0
-          ? i.episodes.filter((ep) => ep.watched).length
-          : i.episodesWatchedCount ?? 0;
-      return totalEp > 0 && watchedEp >= totalEp;
-    }
-    const totalDur = Math.max(1, i.totalDurationMinutes || 60);
-    return Boolean(i.watchedWithoutDate) || (i.watchedMinutes ?? 0) >= totalDur * 0.82;
-  }).length;
+  const completedTitles =
+    watchedItems.filter((i) => {
+      if (i.kind === 'series') {
+        const totalEp = i.totalEpisodes ?? i.episodes?.length ?? 0;
+        const watchedEp =
+          i.episodes && i.episodes.length > 0
+            ? i.episodes.filter((ep) => ep.watched).length
+            : i.episodesWatchedCount ?? 0;
+        return totalEp > 0 && watchedEp >= totalEp;
+      }
+      const totalDur = Math.max(1, i.totalDurationMinutes || 60);
+      return Boolean(i.watchedWithoutDate) || (i.watchedMinutes ?? 0) >= totalDur * 0.82;
+    }).length + deletedWatchedRecords.length;
   const activeSeriesCount = watchedItems.filter((i) => i.kind === 'series').length;
 
   const genreMinutes = new Map<string, number>();
-  for (const i of watchedItems) {
-    const mins = getEffectiveMinutes(i);
-    const tokens = (i.genre || 'Allgemein')
+  const addGenreMinutes = (genreRaw: string | undefined, mins: number) => {
+    const tokens = (genreRaw || 'Allgemein')
       .split(/[&,\/]+/)
       .map((g) => g.trim())
       .filter(Boolean);
@@ -610,6 +625,12 @@ function buildBridgeStatistics(items: NasMediaItem[]): WatchStatistics {
     for (const g of list) {
       genreMinutes.set(g, (genreMinutes.get(g) ?? 0) + share);
     }
+  };
+  for (const i of watchedItems) {
+    addGenreMinutes(i.genre, computeBridgeEffectiveWatchMinutes(i));
+  }
+  for (const h of deletedWatchedRecords) {
+    addGenreMinutes(h.genre, Math.max(1, h.watchedMinutes || 42));
   }
   const genreTotal = Array.from(genreMinutes.values()).reduce((a, b) => a + b, 0) || 1;
   const genreBreakdown = Array.from(genreMinutes.entries())
@@ -620,34 +641,50 @@ function buildBridgeStatistics(items: NasMediaItem[]): WatchStatistics {
     }))
     .sort((a, b) => b.hours - a.hours);
 
-  const historyItems = [...watchedItems]
-    .sort((a, b) => {
-      const ta = a.lastWatchedAt ? Date.parse(a.lastWatchedAt) : Number.NaN;
-      const tb = b.lastWatchedAt ? Date.parse(b.lastWatchedAt) : Number.NaN;
-      if (!Number.isNaN(ta) && !Number.isNaN(tb)) return tb - ta;
-      if (!Number.isNaN(tb)) return 1;
-      if (!Number.isNaN(ta)) return -1;
-      return a.title.localeCompare(b.title, 'de');
-    })
-    .map((i) => {
-      const isWithoutDate = Boolean(i.watchedWithoutDate) || !i.lastWatchedAt;
-      const watchedEp =
-        i.episodes && i.episodes.length > 0
-          ? i.episodes.filter((ep) => ep.watched).length
-          : i.episodesWatchedCount ?? (i.kind === 'series' ? 1 : 0);
-      return {
-        mediaId: i.id,
-        title: i.title,
-        mediaType: i.kind,
-        genre: i.genre || 'Allgemein',
-        year: i.year,
-        coverUrl: i.coverUrl,
-        watchedMinutes: getEffectiveMinutes(i),
-        episodesWatched: watchedEp,
-        timestamp: isWithoutDate ? null : i.lastWatchedAt,
-        watchedWithoutDate: isWithoutDate,
-      };
-    });
+  const activeHistoryRows: WatchStatistics['historyItems'] = watchedItems.map((i) => {
+    const isWithoutDate = Boolean(i.watchedWithoutDate) || !i.lastWatchedAt;
+    const watchedEp =
+      i.episodes && i.episodes.length > 0
+        ? i.episodes.filter((ep) => ep.watched).length +
+          (i.watchedExternalSeasons?.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0) ?? 0)
+        : i.episodesWatchedCount ?? (i.kind === 'series' ? 1 : 0);
+    return {
+      mediaId: i.id,
+      title: i.title,
+      mediaType: i.kind,
+      genre: i.genre || 'Allgemein',
+      year: i.year,
+      coverUrl: i.customCoverUrl || i.coverUrl,
+      watchedMinutes: computeBridgeEffectiveWatchMinutes(i),
+      episodesWatched: watchedEp,
+      timestamp: isWithoutDate ? null : i.lastWatchedAt,
+      watchedWithoutDate: isWithoutDate,
+      deletedFromNas: false,
+    };
+  });
+
+  const deletedHistoryRows: WatchStatistics['historyItems'] = deletedWatchedRecords.map((h) => ({
+    mediaId: h.mediaId,
+    title: h.title,
+    mediaType: h.mediaType,
+    genre: h.genre || 'Allgemein',
+    year: h.year,
+    coverUrl: h.coverUrl,
+    watchedMinutes: Math.max(1, h.watchedMinutes || 42),
+    episodesWatched: h.episodesWatched ?? (h.mediaType === 'series' ? 1 : 0),
+    timestamp: h.watchedWithoutDate ? null : h.timestamp,
+    watchedWithoutDate: Boolean(h.watchedWithoutDate || !h.timestamp),
+    deletedFromNas: true,
+  }));
+
+  const historyItems = [...activeHistoryRows, ...deletedHistoryRows].sort((a, b) => {
+    const ta = a.timestamp ? Date.parse(a.timestamp) : Number.NaN;
+    const tb = b.timestamp ? Date.parse(b.timestamp) : Number.NaN;
+    if (!Number.isNaN(ta) && !Number.isNaN(tb)) return tb - ta;
+    if (!Number.isNaN(tb)) return 1;
+    if (!Number.isNaN(ta)) return -1;
+    return a.title.localeCompare(b.title, 'de');
+  });
 
   return {
     totals: {
@@ -1740,12 +1777,17 @@ export default function App() {
           provisionedForHost?.backendPath ||
           '/EntenCenter-Backend';
         const initialCollections = readLocalBridgeCollections();
+        const currentBridgeUsername = buf?.user?.username || 'admin';
+        const initialBridgeHistory = syncBridgeWatchHistoryFromItems(normalizedLocalCatalog, {
+          username: currentBridgeUsername,
+          markMissingAsDeleted: true,
+        });
         setLibraryItems(initialBridgeItems);
         setNasCatalogCount(initialBridgeItems.length);
         setNasMountPath(initialMountPath);
         setSavedCollections(initialCollections);
         setNasStorage(buildBridgeStorageStats(initialBridgeItems, initialMountPath));
-        setStatistics(buildBridgeStatistics(initialBridgeItems));
+        setStatistics(buildBridgeStatistics(initialBridgeItems, initialBridgeHistory));
         setRecommendations(buildBridgeRecommendations(initialBridgeItems, initialCollections));
         setSyncMode(readStoredBridgeSyncMode());
         const currentBridgeRole = userRoleRef.current ?? buf?.user?.role ?? null;
@@ -1910,23 +1952,45 @@ export default function App() {
                 saveLocalBridgePathSettings(discovered.pathSettings);
               }
               let latestItems = initialBridgeItems;
-              if (Array.isArray(discovered.catalog) && discovered.catalog.length > 0) {
-                const merged = !isBridgeAdmin
-                  ? stripEphemeralMediaUrlForCatalog(
-                      groupAndNormalizeNasCatalog(discovered.catalog).items
-                    )
-                  : upsertLocalBridgeCatalogItems(discovered.catalog);
-                if (!isBridgeAdmin) {
-                  saveLocalBridgeCatalog(merged);
-                }
-                latestItems = decorateBridgeItems(merged);
+              const hasRemoteCatalogFile =
+                Array.isArray(discovered.catalog) &&
+                (discovered.catalog.length > 0 ||
+                  discovered.verifiedFiles.some((vf) => vf.endsWith('/config/catalog.json')));
+              if (hasRemoteCatalogFile && discovered.catalog) {
+                const reconciled = reconcileLocalBridgeCatalogWithRemote(
+                  discovered.catalog,
+                  effectiveUsername
+                );
+                latestItems = decorateBridgeItems(reconciled);
                 setLibraryItems(latestItems);
               }
+              const safeBridgeUser =
+                effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+              const localHistorySynced = syncBridgeWatchHistoryFromItems(latestItems, {
+                username: effectiveUsername,
+                markMissingAsDeleted: true,
+              });
               setNasCatalogCount(latestItems.length);
               setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
-              setStatistics(buildBridgeStatistics(latestItems));
+              setStatistics(buildBridgeStatistics(latestItems, localHistorySynced));
               setRecommendations(buildBridgeRecommendations(latestItems, initialCollections));
               triggerBridgeCatalogEnrichment(latestItems, discovered.backendPath);
+              void readFileFromNasBridge({
+                ...bridgeTargetForLoad,
+                targetPath: `${discovered.backendPath}/config/watch-history-${safeBridgeUser}.json`,
+              })
+                .then((histRes) => {
+                  if (!histRes?.ok || !histRes.content) return;
+                  const remoteHist = JSON.parse(histRes.content) as BridgeWatchHistoryRecord[];
+                  if (Array.isArray(remoteHist)) {
+                    const mergedHist = saveLocalBridgeWatchHistory(
+                      mergeBridgeWatchHistoryRecords(localHistorySynced, remoteHist),
+                      effectiveUsername
+                    );
+                    setStatistics(buildBridgeStatistics(latestItems, mergedHist));
+                  }
+                })
+                .catch(() => null);
               void readFileFromNasBridge({
                 ...bridgeTargetForLoad,
                 targetPath: `${discovered.backendPath}/config/collections.json`,
@@ -2483,9 +2547,14 @@ export default function App() {
             preferredBackendPath: activeMount,
           }).catch(() => null);
           if (discovered?.found) {
+            const bridgeUser = fallbackBuffer?.user?.username || user?.username || 'admin';
+            const hasRemoteCatalogFile =
+              Array.isArray(discovered.catalog) &&
+              (discovered.catalog.length > 0 ||
+                discovered.verifiedFiles.some((vf) => vf.endsWith('/config/catalog.json')));
             const merged =
-              Array.isArray(discovered.catalog) && discovered.catalog.length > 0
-                ? upsertLocalBridgeCatalogItems(discovered.catalog)
+              hasRemoteCatalogFile && discovered.catalog
+                ? reconcileLocalBridgeCatalogWithRemote(discovered.catalog, bridgeUser)
                 : items;
             setNasStorage(buildBridgeStorageStats(merged, discovered.backendPath));
             setNasCatalogCount(merged.length);
@@ -3853,6 +3922,11 @@ export default function App() {
       });
       const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
       saveLocalBridgeCatalog(cleanCatalog);
+      const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
+      const updatedHistory = syncBridgeWatchHistoryFromItems(cleanCatalog, {
+        username: bridgeUsername,
+        markMissingAsDeleted: true,
+      });
       setLibraryItems((prev) =>
         prev.map((item) =>
           item.id === mediaId
@@ -3868,7 +3942,7 @@ export default function App() {
             : item
         )
       );
-      setStatistics(buildBridgeStatistics(updatedCatalog));
+      setStatistics(buildBridgeStatistics(updatedCatalog, updatedHistory));
       setRecommendations(buildBridgeRecommendations(updatedCatalog, savedCollections));
       setActivePlayerItem((prev) => {
         if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
@@ -3888,10 +3962,18 @@ export default function App() {
           /\/+$/,
           ''
         );
+        const safeBridgeUser =
+          bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
         void writeFileToNasBridge({
           ...activeBridgeTarget,
           targetPath: `${backendRoot}/config/catalog.json`,
           content: JSON.stringify(cleanCatalog, null, 2),
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+        void writeFileToNasBridge({
+          ...activeBridgeTarget,
+          targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+          content: JSON.stringify(updatedHistory, null, 2),
           contentType: 'application/json; charset=utf-8',
         }).catch(() => null);
         void writeFileToNasBridge({
@@ -4131,18 +4213,38 @@ export default function App() {
         const updatedCatalog = readLocalBridgeCatalog().map(applyWatchedUpdate);
         const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
         saveLocalBridgeCatalog(cleanCatalog);
+        const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
+        const updatedTargetItem = updatedCatalog.find((it) => it.id === mediaId);
+        const targetStillWatched = updatedTargetItem
+          ? isBridgeMediaItemWatched(updatedTargetItem)
+          : false;
+        if (!targetStillWatched) {
+          removeBridgeWatchHistoryItem(mediaId, bridgeUsername);
+        }
+        const updatedHistory = syncBridgeWatchHistoryFromItems(cleanCatalog, {
+          username: bridgeUsername,
+          markMissingAsDeleted: true,
+        });
         setLibraryItems((prev) => prev.map(applyWatchedUpdate));
-        setStatistics(buildBridgeStatistics(updatedCatalog));
+        setStatistics(buildBridgeStatistics(updatedCatalog, updatedHistory));
         setRecommendations(buildBridgeRecommendations(updatedCatalog, savedCollections));
         if (activeBridgeTarget) {
           const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
             /\/+$/,
             ''
           );
+          const safeBridgeUser =
+            bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
           void writeFileToNasBridge({
             ...activeBridgeTarget,
             targetPath: `${backendRoot}/config/catalog.json`,
             content: JSON.stringify(cleanCatalog, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+            content: JSON.stringify(updatedHistory, null, 2),
             contentType: 'application/json; charset=utf-8',
           }).catch(() => null);
         }
@@ -5312,18 +5414,22 @@ export default function App() {
               uploadedMimeType: inferredMime,
             };
           });
+          const bridgeUsername = currentBuf?.user?.username || user?.username || 'admin';
+          // Vor dem Abgleich alle bereits gesehenen Titel in der löschresistenten Historie sichern
+          syncBridgeWatchHistoryFromItems(existing, { username: bridgeUsername });
+
           const knownPaths = new Set<string>();
           for (const it of existing) {
-            if (it.nasPath) knownPaths.add(it.nasPath.toLowerCase());
+            if (it.nasPath) knownPaths.add(normalizeNasScanComparisonPath(it.nasPath));
             if (Array.isArray(it.episodes)) {
               for (const ep of it.episodes) {
-                if (ep.nasPath) knownPaths.add(ep.nasPath.toLowerCase());
+                if (ep.nasPath) knownPaths.add(normalizeNasScanComparisonPath(ep.nasPath));
               }
             }
           }
           const discoveredItems: NasMediaItem[] = [];
           for (const f of scanRes.files) {
-            if (knownPaths.has(f.path.toLowerCase())) continue;
+            if (knownPaths.has(normalizeNasScanComparisonPath(f.path))) continue;
             const resolvedKind = classifyMediaKind(f.name, f.dirPath, f.inferredKind);
             const coverKey: keyof typeof MARCENTE_ASSETS =
               resolvedKind === 'series'
@@ -5376,15 +5482,17 @@ export default function App() {
             };
             discoveredItems.push(baseItem);
           }
-          const groupedMerged = groupAndNormalizeNasCatalog(
-            stripEphemeralMediaUrlForCatalog(
-              discoveredItems.length > 0
-                ? upsertLocalBridgeCatalogItems([...existing, ...discoveredItems])
-                : existing
-            )
-          ).items;
-          const enrichedScan = await enrichNasCatalogFromInternet(groupedMerged, 36).catch(() => ({
-            items: groupedMerged,
+
+          const reconciledScan = reconcileBridgeCatalogWithScan({
+            existingItems: stripEphemeralMediaUrlForCatalog(existing),
+            discoveredItems,
+            scanFiles: scanRes.files,
+            scannedFolders: scanRes.scannedFolders,
+            scanMode: scanCfg.scanMode,
+            truncated: scanRes.truncated,
+          });
+          const enrichedScan = await enrichNasCatalogFromInternet(reconciledScan.items, 36).catch(() => ({
+            items: reconciledScan.items,
             enrichedCount: 0,
             remainingCount: 0,
           }));
@@ -5392,6 +5500,11 @@ export default function App() {
             stripEphemeralMediaUrlForCatalog(enrichedScan.items)
           ).items;
           saveLocalBridgeCatalog(cleanMerged);
+          const updatedHistory = syncBridgeWatchHistoryFromItems(cleanMerged, {
+            username: bridgeUsername,
+            markMissingAsDeleted: true,
+            removedItems: reconciledScan.removedItems,
+          });
           const playableList = cleanMerged.map((it) => ({
             ...it,
             mediaUrl: resolvePlayableNasMediaUrl(it, scanTarget, token) ?? it.mediaUrl,
@@ -5405,6 +5518,8 @@ export default function App() {
             conn?.backendPath ||
             '/EntenCenter-Backend'
           ).replace(/\/+$/, '');
+          const safeBridgeUser =
+            bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
           saveLocalBridgeVolumeStats({
             host: scanHost,
             volumeTotalBytes: scanRes.volumeTotalBytes ?? 0,
@@ -5424,6 +5539,12 @@ export default function App() {
           }).catch(() => null);
           await writeFileToNasBridge({
             ...scanTarget,
+            targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+            content: JSON.stringify(updatedHistory, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+          await writeFileToNasBridge({
+            ...scanTarget,
             targetPath: `${backendRoot}/wal/sync-wal.json`,
             content: JSON.stringify(
               {
@@ -5431,6 +5552,8 @@ export default function App() {
                 scannedAt: new Date().toISOString(),
                 scannedFolders: scanRes.scannedFolders,
                 discoveredCount: discoveredItems.length,
+                removedTitlesCount: reconciledScan.removedTitlesCount,
+                removedEpisodesCount: reconciledScan.removedEpisodesCount,
                 totalCatalogCount: cleanMerged.length,
                 scannedTotalBytes: scanRes.scannedTotalBytes ?? 0,
                 volumeTotalBytes: scanRes.volumeTotalBytes ?? 0,
@@ -5444,7 +5567,7 @@ export default function App() {
           setLastScanTs(new Date().toISOString());
           setNasCatalogCount(cleanMerged.length);
           setNasStorage(buildBridgeStorageStats(cleanMerged, `/${backendRoot.replace(/^\/+/, '')}`));
-          setStatistics(buildBridgeStatistics(cleanMerged));
+          setStatistics(buildBridgeStatistics(cleanMerged, updatedHistory));
           setRecommendations(buildBridgeRecommendations(cleanMerged, savedCollections));
 
           // Kalender & Filmstarts NAS-Abgleich aktualisieren
@@ -5463,11 +5586,20 @@ export default function App() {
             (scanRes.scannedTotalBytes ?? 0) > 1024 * 1024 * 1024
               ? ` (${((scanRes.scannedTotalBytes ?? 0) / (1024 * 1024 * 1024)).toFixed(1)} GB gesamt erfasst)`
               : '';
+          const removedSummaryParts: string[] = [];
+          if (reconciledScan.removedTitlesCount > 0) {
+            removedSummaryParts.push(`${reconciledScan.removedTitlesCount} gelöschte Titel entfernt`);
+          }
+          if (reconciledScan.removedEpisodesCount > 0) {
+            removedSummaryParts.push(`${reconciledScan.removedEpisodesCount} gelöschte Folgen entfernt`);
+          }
+          const removedNoticeSuffix =
+            removedSummaryParts.length > 0 ? ` · ${removedSummaryParts.join(', ')}` : '';
           setFallbackSyncError(null);
           setFallbackSyncNotice(
             discoveredItems.length > 0
-              ? `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${discoveredItems.length} neue Dateien erfasst (${cleanMerged.length} gruppierte Titel)${totalScannedBytesLabel}${enrichedScan.enrichedCount > 0 ? ` · ${enrichedScan.enrichedCount} Cover/Infos geladen` : ''}.`
-              : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${cleanMerged.length} Titel abgeglichen${totalScannedBytesLabel}.`
+              ? `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${discoveredItems.length} neue Dateien erfasst (${cleanMerged.length} gruppierte Titel)${removedNoticeSuffix}${totalScannedBytesLabel}${enrichedScan.enrichedCount > 0 ? ` · ${enrichedScan.enrichedCount} Cover/Infos geladen` : ''}.`
+              : `NAS gescannt (${scanRes.scannedFolders.length} Ordner): ${cleanMerged.length} Titel abgeglichen${removedNoticeSuffix}${totalScannedBytesLabel}.`
           );
 
           // Restliche Titel im Hintergrund weiter mit Covern & Serieninfos anreichern (im Sparmodus pausiert)

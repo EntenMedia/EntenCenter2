@@ -204,6 +204,10 @@ interface WatchHistoryEntry {
   watchedExternalSeasons?: WatchHistoryExternalSeason[];
   lastWatchedAt: string | null;
   watchedWithoutDate?: boolean;
+  year?: number;
+  coverKey?: string;
+  coverUrl?: string;
+  fsk?: FskLevel;
 }
 
 interface FavoritesStore {
@@ -6383,6 +6387,33 @@ app.delete('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, re
   }
 
   const nextCatalog = catalog.filter((item) => item.id !== targetId);
+  const historyBeforeDelete = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  let historyUpdatedOnDelete = false;
+  const targetCoverUrl =
+    sanitizeSafeCoverUrl(target.customCoverUrl) ?? sanitizeSafeCoverUrl(target.coverUrl);
+  for (const w of historyBeforeDelete.watches) {
+    if (w.mediaId === target.id || w.title.toLowerCase() === target.title.toLowerCase()) {
+      if (w.year === undefined) {
+        w.year = target.year;
+        historyUpdatedOnDelete = true;
+      }
+      if (!w.coverKey && target.coverKey) {
+        w.coverKey = target.coverKey;
+        historyUpdatedOnDelete = true;
+      }
+      if (!w.coverUrl && targetCoverUrl) {
+        w.coverUrl = targetCoverUrl;
+        historyUpdatedOnDelete = true;
+      }
+      if (w.fsk === undefined && target.fsk !== undefined) {
+        w.fsk = normalizeFskLimit(target.fsk, 0);
+        historyUpdatedOnDelete = true;
+      }
+    }
+  }
+  if (historyUpdatedOnDelete) {
+    writeJsonAtomic('history.json', historyBeforeDelete);
+  }
   writeJsonAtomic('catalog.json', nextCatalog, { allowEmptyOverwrite: true, allowShrink: true });
 
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
@@ -6812,6 +6843,10 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
   let entry = history.watches.find((w) => w.username === username && w.mediaId === mediaId);
 
+  const mediaCoverUrl =
+    sanitizeSafeCoverUrl(media.customCoverUrl) ?? sanitizeSafeCoverUrl(media.coverUrl);
+  const mediaFsk = normalizeFskLimit(media.fsk, 0);
+
   if (!entry) {
     const initialSeason = season ?? media.defaultSeason ?? 1;
     const initialEpisode = episode ?? media.defaultEpisode ?? 1;
@@ -6837,11 +6872,19 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       watchedEpisodeKeys: media.kind === 'series' ? Array.from(watchedSet) : undefined,
       lastWatchedAt: new Date().toISOString(),
       watchedWithoutDate: false,
+      year: media.year,
+      coverKey: media.coverKey,
+      coverUrl: mediaCoverUrl,
+      fsk: mediaFsk,
     };
     history.watches.push(entry);
   } else {
     const watchedSet = media.kind === 'series' ? getWatchedEpisodeSet(media, entry) : new Set<string>();
     entry.watchedMinutes = Math.min(media.totalDurationMinutes, Math.max(0, watchedMinutes));
+    entry.year = media.year;
+    entry.coverKey = media.coverKey;
+    if (mediaCoverUrl) entry.coverUrl = mediaCoverUrl;
+    entry.fsk = mediaFsk;
     if (season !== undefined && media.kind === 'series') {
       entry.currentSeason = season;
     }
@@ -6952,6 +6995,9 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
     (w) => w.username === username && w.mediaId === mediaId
   );
   const existingEntry = existingIdx >= 0 ? history.watches[existingIdx] : undefined;
+  const mediaCoverUrl =
+    sanitizeSafeCoverUrl(media.customCoverUrl) ?? sanitizeSafeCoverUrl(media.coverUrl);
+  const mediaFsk = normalizeFskLimit(media.fsk, 0);
 
   if (scope === 'item') {
     if (!watched) {
@@ -6970,6 +7016,10 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         episodesWatched: 1,
         lastWatchedAt: resolvedWatchedAt,
         watchedWithoutDate: isWithoutDate,
+        year: media.year,
+        coverKey: media.coverKey,
+        coverUrl: mediaCoverUrl,
+        fsk: mediaFsk,
       };
       if (existingIdx >= 0) {
         history.watches[existingIdx] = nextEntry;
@@ -6999,6 +7049,10 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         watchedExternalSeasons: existingEntry?.watchedExternalSeasons,
         lastWatchedAt: resolvedWatchedAt,
         watchedWithoutDate: isWithoutDate,
+        year: media.year,
+        coverKey: media.coverKey,
+        coverUrl: mediaCoverUrl,
+        fsk: mediaFsk,
       };
       if (existingIdx >= 0) {
         history.watches[existingIdx] = nextEntry;
@@ -7085,6 +7139,10 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         watchedExternalSeasons: nextExternalSeasons,
         lastWatchedAt: nextLastWatchedAt,
         watchedWithoutDate: nextWithoutDate,
+        year: media.year,
+        coverKey: media.coverKey,
+        coverUrl: mediaCoverUrl,
+        fsk: mediaFsk,
       };
       if (existingIdx >= 0) {
         history.watches[existingIdx] = nextEntry;
@@ -7155,6 +7213,10 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         watchedExternalSeasons: existingExternalSeasons,
         lastWatchedAt: nextLastWatchedAt,
         watchedWithoutDate: nextWithoutDate,
+        year: media.year,
+        coverKey: media.coverKey,
+        coverUrl: mediaCoverUrl,
+        fsk: mediaFsk,
       };
       if (existingIdx >= 0) {
         history.watches[existingIdx] = nextEntry;
@@ -7164,7 +7226,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
     }
   }
 
-  writeJsonAtomic('history.json', history);
+  writeJsonAtomic('history.json', history, { allowEmptyOverwrite: true, allowShrink: true });
   syncUserProfileDataSnapshot(username);
   if (watched) {
     recordUserAction(username, {
@@ -11597,16 +11659,21 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
   const username = req.nasUsername!;
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
   const userFskLimit = getUserFskLimit(username);
+  const fullCatalogById = new Map(catalog.map((c) => [c.id, c]));
+  const fullCatalogByTitle = new Map(catalog.map((c) => [c.title.toLowerCase(), c]));
   const allowedCatalog = catalog.filter((c) => normalizeFskLimit(c.fsk, 0) <= userFskLimit);
   const catalogById = new Map(allowedCatalog.map((c) => [c.id, c]));
   const catalogByTitle = new Map(allowedCatalog.map((c) => [c.title.toLowerCase(), c]));
 
   const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
-  const userWatches = history.watches.filter(
-    (w) =>
-      w.username === username &&
-      (catalogById.has(w.mediaId) || catalogByTitle.has(w.title.toLowerCase()))
-  );
+  const userWatches = history.watches.filter((w) => {
+    if (w.username !== username) return false;
+    const cat = fullCatalogById.get(w.mediaId) ?? fullCatalogByTitle.get(w.title.toLowerCase());
+    if (cat) {
+      return normalizeFskLimit(cat.fsk, 0) <= userFskLimit;
+    }
+    return normalizeFskLimit(w.fsk, 0) <= userFskLimit;
+  });
 
   const getWatchMinutes = (w: WatchHistoryEntry): number => {
     if (w.mediaType === 'series') {
@@ -11689,17 +11756,23 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
       .map((w) => {
         const media =
           catalogById.get(w.mediaId) ?? catalogByTitle.get(w.title.toLowerCase());
+        const resolvedCoverUrl =
+          sanitizeSafeCoverUrl(media?.customCoverUrl) ??
+          sanitizeSafeCoverUrl(media?.coverUrl) ??
+          w.coverUrl;
         return {
           mediaId: w.mediaId,
           title: w.title,
           mediaType: w.mediaType,
           genre: w.genre,
-          year: media?.year,
-          coverKey: media?.coverKey ?? 'posterDarkMatter',
+          year: media?.year ?? w.year,
+          coverKey: media?.coverKey ?? w.coverKey ?? 'posterDarkMatter',
+          ...(resolvedCoverUrl ? { coverUrl: resolvedCoverUrl } : {}),
           watchedMinutes: w.watchedMinutes,
           episodesWatched: w.episodesWatched,
           timestamp: w.lastWatchedAt ?? null,
           watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
+          deletedFromNas: !media,
         };
       }),
   });
@@ -11894,14 +11967,20 @@ function isMediaScanCandidateFile(fileName: string): boolean {
 
 function walkLocalDirectoriesForScan(
   roots: string[],
-  maxFiles = 400,
-  maxDepth = 4
-): Array<{ name: string; fullPath: string; sizeBytes: number; ext: string }> {
+  maxFiles = 25000,
+  maxDepth = 12
+): {
+  files: Array<{ name: string; fullPath: string; sizeBytes: number; ext: string }>;
+  scannedDirs: string[];
+  truncated: boolean;
+} {
   const results: Array<{ name: string; fullPath: string; sizeBytes: number; ext: string }> = [];
+  const scannedDirs: string[] = [];
   const visited = new Set<string>();
   const queue: Array<{ dir: string; depth: number }> = roots.map((dir) => ({ dir, depth: 0 }));
+  let truncated = false;
 
-  while (queue.length > 0 && results.length < maxFiles && visited.size < 250) {
+  while (queue.length > 0 && results.length < maxFiles && visited.size < 8000) {
     const next = queue.shift()!;
     const resolved = path.resolve(next.dir);
     if (visited.has(resolved)) continue;
@@ -11913,6 +11992,7 @@ function walkLocalDirectoriesForScan(
     } catch {
       continue;
     }
+    scannedDirs.push(resolved);
     for (const entry of entries) {
       const lower = entry.name.toLowerCase();
       if (lower.startsWith('.')) continue;
@@ -11921,7 +12001,11 @@ function walkLocalDirectoriesForScan(
         if (next.depth < maxDepth && !['wal', 'backups', 'profiles', 'config', 'node_modules'].includes(lower)) {
           queue.push({ dir: fullPath, depth: next.depth + 1 });
         }
-      } else if (entry.isFile() && isMediaScanCandidateFile(entry.name) && results.length < maxFiles) {
+      } else if (entry.isFile() && isMediaScanCandidateFile(entry.name)) {
+        if (results.length >= maxFiles) {
+          truncated = true;
+          continue;
+        }
         let sizeBytes = 0;
         try {
           sizeBytes = fs.statSync(fullPath).size;
@@ -11937,7 +12021,10 @@ function walkLocalDirectoriesForScan(
       }
     }
   }
-  return results;
+  if (queue.length > 0) {
+    truncated = true;
+  }
+  return { files: results, scannedDirs, truncated };
 }
 
 function getDefaultNasPathSettings(): StoredNasPathSettings {
@@ -14985,6 +15072,14 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
   const scannedFoldersSummary: string[] = [];
   let discoveredCount = 0;
 
+  const normalizeScanSubpath = (raw: string): string => {
+    let clean = raw.trim().replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/').replace(/\/+/g, '/');
+    if (!clean) return '';
+    if (!clean.startsWith('/')) clean = `/${clean}`;
+    if (clean.length > 1) clean = clean.replace(/\/+$/, '');
+    return clean.toLowerCase();
+  };
+
   // 1. Lokale / gemountete Ordner gemäß Scan-Konfiguration scannen
   const localRoots =
     scanConfig.scanMode === 'selected' && scanConfig.selectedFolders.length > 0
@@ -15005,10 +15100,14 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
           )
         );
 
+  let localScanResult: ReturnType<typeof walkLocalDirectoriesForScan> | null = null;
+  const foundLocalPathSet = new Set<string>();
+
   if (localRoots.length > 0) {
     scannedFoldersSummary.push(...localRoots);
-    const foundLocal = walkLocalDirectoriesForScan(localRoots);
-    for (const file of foundLocal) {
+    localScanResult = walkLocalDirectoriesForScan(localRoots);
+    for (const file of localScanResult.files) {
+      foundLocalPathSet.add(path.resolve(file.fullPath).toLowerCase());
       if (existingPaths.has(file.fullPath.toLowerCase())) continue;
       const mimeType = inferMimeType(file.name);
       const kind = inferMediaKindFromFile(file.name, mimeType);
@@ -15049,10 +15148,15 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
   // 2. Live-NAS (SMB2 / FRITZ!NAS) gemäß Admin-Scan-Ordnerkonfiguration scannen
   const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
   const activeConn = connStore.users[username] ?? Object.values(connStore.users).find((c) => Boolean(c?.host && (c.encryptedSecret || c.encryptedFritzSecret)));
+  let activeRemoteHostLower: string | null = null;
+  let remoteScanResult: Awaited<ReturnType<typeof scanSmbMediaFolders>> | null = null;
+  const foundRemoteSubpathSet = new Set<string>();
+
   if (activeConn?.host && (activeConn.encryptedSecret || activeConn.encryptedFritzSecret)) {
     const connHost = cleanHostInput(activeConn.host).hostname;
     const connSecret = decryptNasSecret(activeConn.encryptedSecret || activeConn.encryptedFritzSecret);
     if (connHost && connSecret) {
+      activeRemoteHostLower = connHost.toLowerCase();
       const remoteScan = await scanSmbMediaFolders({
         host: connHost,
         port: activeConn.protocol === 'smb' ? sanitizeSmbPort(activeConn.port) : 445,
@@ -15063,11 +15167,13 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
         scanMode: scanConfig.scanMode,
         folders: scanConfig.selectedFolders,
       }).catch(() => null);
+      remoteScanResult = remoteScan;
       if (remoteScan?.ok) {
         for (const sf of remoteScan.scannedFolders) {
           if (!scannedFoldersSummary.includes(sf)) scannedFoldersSummary.push(sf);
         }
         for (const f of remoteScan.files) {
+          foundRemoteSubpathSet.add(normalizeScanSubpath(f.path));
           const remoteRef = `smb://${connHost}${f.path}`;
           if (existingPaths.has(remoteRef.toLowerCase()) || existingPaths.has(f.path.toLowerCase())) continue;
           const cleanTitle = path.basename(f.name, path.extname(f.name)).replace(/[_-]+/g, ' ').trim() || f.name;
@@ -15127,8 +15233,107 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     }
   }
 
-  if (discoveredCount > 0) {
-    writeJsonAtomic('catalog.json', catalog);
+  // 3. Gelöschte NAS-Dateien aus dem aktiven Katalog entfernen (History bleibt erhalten)
+  const canPruneLocal = Boolean(
+    localScanResult && !localScanResult.truncated && localScanResult.scannedDirs.length > 0
+  );
+  const scannedLocalDirSet = new Set(
+    (localScanResult?.scannedDirs ?? []).map((d) => path.resolve(d).toLowerCase())
+  );
+  const canPruneRemote = Boolean(
+    activeRemoteHostLower &&
+      remoteScanResult?.ok &&
+      !remoteScanResult.truncated &&
+      remoteScanResult.scannedFolders.length > 0
+  );
+  const scannedRemoteFolderSet = new Set(
+    (remoteScanResult?.scannedFolders ?? []).map((sf) => normalizeScanSubpath(sf)).filter(Boolean)
+  );
+  const isRemoteSubpathScanned = (subpath: string): boolean => {
+    if (!subpath || scannedRemoteFolderSet.size === 0) return false;
+    if (scannedRemoteFolderSet.has('/')) return true;
+    for (const folder of scannedRemoteFolderSet) {
+      if (subpath === folder || subpath.startsWith(`${folder}/`)) return true;
+    }
+    return false;
+  };
+  const isLocalPathScanned = (rawLocalPath: string): boolean => {
+    if (!rawLocalPath || scannedLocalDirSet.size === 0) return false;
+    const resolved = path.resolve(rawLocalPath).toLowerCase();
+    for (const dir of scannedLocalDirSet) {
+      if (resolved === dir || resolved.startsWith(`${dir}${path.sep}`)) return true;
+    }
+    return false;
+  };
+
+  const removedRecords: NasLibraryRecord[] = [];
+  const nextCatalog = catalog.filter((record) => {
+    const rawPath = (record.nasPath || '').trim();
+    if (!rawPath) return true;
+    const smbMatch = /^smb:\/\/([^/]+)(\/.*)$/i.exec(rawPath);
+    if (smbMatch) {
+      if (!canPruneRemote || !activeRemoteHostLower) return true;
+      if (smbMatch[1].toLowerCase() !== activeRemoteHostLower) return true;
+      const rel = normalizeScanSubpath(smbMatch[2]);
+      if (!isRemoteSubpathScanned(rel)) return true;
+      if (!foundRemoteSubpathSet.has(rel)) {
+        removedRecords.push(record);
+        return false;
+      }
+      return true;
+    }
+    if (canPruneLocal && isLocalPathScanned(rawPath)) {
+      const resolvedLower = path.resolve(rawPath).toLowerCase();
+      if (!foundLocalPathSet.has(resolvedLower)) {
+        removedRecords.push(record);
+        return false;
+      }
+    }
+    return true;
+  });
+
+  if (removedRecords.length > 0) {
+    const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+    let historyChanged = false;
+    const removedById = new Map(removedRecords.map((r) => [r.id, r]));
+    const removedByTitle = new Map(removedRecords.map((r) => [r.title.toLowerCase(), r]));
+    for (const w of history.watches) {
+      const removed = removedById.get(w.mediaId) ?? removedByTitle.get(w.title.toLowerCase());
+      if (!removed) continue;
+      const snapCover =
+        sanitizeSafeCoverUrl(removed.customCoverUrl) ?? sanitizeSafeCoverUrl(removed.coverUrl);
+      if (w.year === undefined) {
+        w.year = removed.year;
+        historyChanged = true;
+      }
+      if (!w.coverKey && removed.coverKey) {
+        w.coverKey = removed.coverKey;
+        historyChanged = true;
+      }
+      if (!w.coverUrl && snapCover) {
+        w.coverUrl = snapCover;
+        historyChanged = true;
+      }
+      if (w.fsk === undefined && removed.fsk !== undefined) {
+        w.fsk = normalizeFskLimit(removed.fsk, 0);
+        historyChanged = true;
+      }
+    }
+    if (historyChanged) {
+      writeJsonAtomic('history.json', history);
+    }
+  }
+
+  if (discoveredCount > 0 || removedRecords.length > 0) {
+    writeJsonAtomic('catalog.json', nextCatalog, { allowEmptyOverwrite: true, allowShrink: true });
+    if (removedRecords.length > 0) {
+      const settingsForKnown = readJsonFile<NasSyncSettings>('settings.json', {
+        syncMode: 'manual',
+        lastScanTimestamp: null,
+      });
+      settingsForKnown.knownCatalogIds = nextCatalog.map((item) => item.id);
+      writeJsonAtomic('settings.json', settingsForKnown, { allowShrink: true });
+    }
   }
 
   // Sekundärer TMDB-Metadaten-Fetcher: fehlende deutsche Titel, Inhaltsangaben & Cover für neue/unvollständige NAS-Einträge laden
@@ -15164,6 +15369,7 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     lastScanTimestamp: updatedSettings.lastScanTimestamp,
     newlyAddedCount: newlyAdded.length,
     discoveredCount,
+    removedCount: removedRecords.length,
     secondaryEnrichedCount,
     scanMode: scanConfig.scanMode,
     scannedFolders: scannedFoldersSummary,
@@ -15174,6 +15380,8 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     alerts: [],
   });
   const userAlerts = notifStore.alerts.filter((a) => a.username === username);
+  const removedMsgPart =
+    removedRecords.length > 0 ? ` ${removedRecords.length} gelöschte Inhalte entfernt.` : '';
 
   res.json({
     ...updatedSettings,
@@ -15182,12 +15390,13 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     scanned: true,
     newlyAddedCount: newlyAdded.length,
     discoveredFilesCount: discoveredCount,
+    removedCount: removedRecords.length,
     secondaryEnrichedCount,
     alerts: userAlerts,
     message:
       newlyAdded.length > 0
-        ? `NAS gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}): ${newlyAdded.length} neue Inhalte erkannt${secondaryEnrichedCount > 0 ? `, ${secondaryEnrichedCount} mit deutschen TMDB-Infos ergänzt` : ''} und alle Benutzer benachrichtigt.`
-        : `NAS-Ordner gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}).${secondaryEnrichedCount > 0 ? ` ${secondaryEnrichedCount} Einträge mit deutschen Metadaten ergänzt.` : ' Keine neuen Inhalte hinzugekommen.'}`,
+        ? `NAS gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}): ${newlyAdded.length} neue Inhalte erkannt${secondaryEnrichedCount > 0 ? `, ${secondaryEnrichedCount} mit deutschen TMDB-Infos ergänzt` : ''} und alle Benutzer benachrichtigt.${removedMsgPart}`
+        : `NAS-Ordner gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}).${secondaryEnrichedCount > 0 ? ` ${secondaryEnrichedCount} Einträge mit deutschen Metadaten ergänzt.` : ' Keine neuen Inhalte hinzugekommen.'}${removedMsgPart}`,
   });
 });
 

@@ -100,11 +100,13 @@ import {
   readFileFromNasBridge,
   readLocalBridgeCatalog,
   readLocalBridgeScanSettings,
+  reconcileLocalBridgeCatalogWithRemote,
   resolvePlayableNasMediaUrl,
   sanitizeNasPortForProtocol,
   saveLocalBridgeCatalog,
   saveLocalBridgeScanSettings,
   stripEphemeralMediaUrlForCatalog,
+  syncBridgeWatchHistoryFromItems,
   uploadBinaryFileToNasBridge,
   upsertLocalBridgeCatalogItems,
   writeFileToNasBridge,
@@ -1069,7 +1071,10 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
             }
           }
           if (loadedRemoteCatalog) {
-            const merged = upsertLocalBridgeCatalogItems(loadedRemoteCatalog);
+            const merged = reconcileLocalBridgeCatalogWithRemote(
+              loadedRemoteCatalog,
+              user.username
+            );
             setAdminCatalog(withResolvedUrls(merged).map(mapNasMediaItemToAdminCatalogItem));
           }
         }
@@ -3066,8 +3071,16 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     setCatalogNotice(null);
     if (isLocalFallbackToken(token)) {
       try {
+        const beforeDelete = readLocalBridgeCatalog();
+        const deletedItem = beforeDelete.find((item) => item.id === itemId);
+        if (deletedItem) {
+          syncBridgeWatchHistoryFromItems(
+            beforeDelete.filter((item) => item.id !== itemId),
+            { username: user.username, markMissingAsDeleted: true, removedItems: [deletedItem] }
+          );
+        }
         const nextList = stripEphemeralMediaUrlForCatalog(
-          readLocalBridgeCatalog().filter((item) => item.id !== itemId)
+          beforeDelete.filter((item) => item.id !== itemId)
         );
         saveLocalBridgeCatalog(nextList);
         const target = resolveBridgeTargetForAdmin();

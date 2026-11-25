@@ -474,6 +474,7 @@ export interface WatchStatistics {
     episodesWatched: number;
     timestamp: string | null;
     watchedWithoutDate?: boolean;
+    deletedFromNas?: boolean;
   }>;
 }
 
