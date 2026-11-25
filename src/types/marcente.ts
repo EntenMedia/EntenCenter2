@@ -283,12 +283,66 @@ export const ADMIN_NOTIFICATION_TYPE_OPTIONS: Array<{
   },
 ];
 
+export type MediaErrorReason =
+  | 'faulty_audio'
+  | 'faulty_video'
+  | 'faulty_cover'
+  | 'faulty_synopsis'
+  | 'other';
+
+export const MEDIA_ERROR_REASON_OPTIONS: Array<{
+  id: MediaErrorReason;
+  label: string;
+}> = [
+  { id: 'faulty_audio', label: 'Fehlerhafter Ton' },
+  { id: 'faulty_video', label: 'Fehlerhaftes Bild' },
+  { id: 'faulty_cover', label: 'Fehlerhaftes Cover' },
+  { id: 'faulty_synopsis', label: 'Fehlerhafte Inhaltsangaben' },
+  { id: 'other', label: 'Sonstige Fehler' },
+];
+
+export interface MediaErrorReportPayload {
+  mediaId: string;
+  reason: MediaErrorReason;
+  customMessage?: string;
+  episode?: {
+    season: number;
+    episode: number;
+    title?: string;
+  };
+}
+
+export type MediaErrorReportStatus = 'open' | 'resolved';
+
+export interface AdminMediaErrorReport {
+  id: string;
+  mediaId: string;
+  mediaTitle: string;
+  mediaKind?: MediaKind;
+  episodeCode?: string;
+  episodeTitle?: string;
+  reason: MediaErrorReason;
+  reasonLabel: string;
+  customMessage?: string;
+  reportedBy: string;
+  reportedByDisplayName?: string;
+  createdAt: string;
+  status: MediaErrorReportStatus;
+  resolvedAt?: string;
+  resolvedBy?: string;
+}
+
 export interface NasNotification {
   id: string;
   username?: string;
   seriesTitle: string;
   info: string;
-  provider: StreamingProviderDE | 'EntenCenter NAS' | 'EntenCenter Admin' | string;
+  provider:
+    | StreamingProviderDE
+    | 'EntenCenter NAS'
+    | 'EntenCenter Admin'
+    | 'EntenCenter Fehlermeldung'
+    | string;
   releaseDate: string;
   releaseId: string;
   createdAt: string;
@@ -298,11 +352,25 @@ export interface NasNotification {
     | 'manual_favorite'
     | 'duck_nas_added'
     | 'film_favorite_start'
-    | 'admin_broadcast';
+    | 'admin_broadcast'
+    | 'media_error_report';
   messageType?: AdminNotificationMessageType;
   senderLabel?: string;
   categoryItems?: NasAddedCategoryGroup[];
   totalAddedCount?: number;
+  isErrorReport?: boolean;
+  errorCategory?: string;
+  errorReason?: MediaErrorReason;
+  errorStatus?: MediaErrorReportStatus;
+  customMessage?: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  reportedMediaId?: string;
+  reportedMediaTitle?: string;
+  reportedMediaKind?: MediaKind;
+  reportedEpisodeCode?: string;
+  reportedEpisodeTitle?: string;
+  reportedBy?: string;
 }
 
 export interface AdminBroadcastNotificationSummary {

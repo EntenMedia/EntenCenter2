@@ -1,23 +1,27 @@
-import type {
-  AdminBroadcastNotificationSummary,
-  AdminNotificationMessageType,
-  CalendarNotificationMode,
-  CalendarRelease,
-  FilmGroundSource,
-  FilmNotificationMode,
-  FilmStartRelease,
-  FilmStartsResponse,
-  FskLevel,
-  MediaKind,
-  MediaOnlineSearchCandidate,
-  NasMediaItem,
-  NasNotification,
-  SeriesCalendarResponse,
-  SeriesLookupCandidate,
-  SeriesMissingEpisodeInfo,
-  SeriesMissingSeasonInfo,
-  SeriesProductionStatus,
-  StreamingProviderDE,
+import {
+  MEDIA_ERROR_REASON_OPTIONS,
+  type AdminBroadcastNotificationSummary,
+  type AdminMediaErrorReport,
+  type AdminNotificationMessageType,
+  type CalendarNotificationMode,
+  type CalendarRelease,
+  type FilmGroundSource,
+  type FilmNotificationMode,
+  type FilmStartRelease,
+  type FilmStartsResponse,
+  type FskLevel,
+  type MediaErrorReason,
+  type MediaErrorReportStatus,
+  type MediaKind,
+  type MediaOnlineSearchCandidate,
+  type NasMediaItem,
+  type NasNotification,
+  type SeriesCalendarResponse,
+  type SeriesLookupCandidate,
+  type SeriesMissingEpisodeInfo,
+  type SeriesMissingSeasonInfo,
+  type SeriesProductionStatus,
+  type StreamingProviderDE,
 } from '../types/marcente';
 import { MARCENTE_ASSETS } from '../data/coverAssets';
 import { mapNetworkToGermanProvider } from '../data/germanProviders';
@@ -57,6 +61,7 @@ const BRIDGE_SERIES_PREFS_KEY = 'entencenter_bridge_series_prefs_v1';
 const BRIDGE_NOTIFICATIONS_KEY = 'entencenter_bridge_notifications_v1';
 const BRIDGE_ADMIN_BROADCASTS_KEY = 'entencenter_bridge_admin_broadcasts_v1';
 const BRIDGE_DISMISSED_BROADCASTS_KEY = 'entencenter_bridge_dismissed_broadcasts_v1';
+const BRIDGE_ADMIN_ERROR_REPORTS_KEY = 'entencenter_bridge_admin_error_reports_v1';
 
 interface FavoritePrefsStore {
   pinned: string[];
@@ -346,7 +351,10 @@ function recordDismissedBridgeBroadcastIds(ids: string[]): void {
 export function deleteBridgeNotification(notificationId: string): NasNotification[] {
   const current = readBridgeNotifications();
   const target = current.find((n) => n.id === notificationId);
-  if (target?.triggerType === 'admin_broadcast' && target.releaseId) {
+  if (
+    (target?.triggerType === 'admin_broadcast' || target?.triggerType === 'media_error_report') &&
+    target.releaseId
+  ) {
     recordDismissedBridgeBroadcastIds([target.releaseId]);
   }
   return saveBridgeNotifications(current.filter((n) => n.id !== notificationId));
@@ -354,7 +362,11 @@ export function deleteBridgeNotification(notificationId: string): NasNotificatio
 
 export function deleteAllBridgeNotifications(): NasNotification[] {
   const dismissedBroadcastIds = readBridgeNotifications()
-    .filter((n) => n.triggerType === 'admin_broadcast' && n.releaseId)
+    .filter(
+      (n) =>
+        (n.triggerType === 'admin_broadcast' || n.triggerType === 'media_error_report') &&
+        n.releaseId
+    )
     .map((n) => n.releaseId as string);
   recordDismissedBridgeBroadcastIds(dismissedBroadcastIds);
   return saveBridgeNotifications([]);
@@ -364,7 +376,12 @@ export function deleteBridgeNotificationsBatch(notificationIds: string[]): NasNo
   const del = new Set(notificationIds);
   const current = readBridgeNotifications();
   const dismissedBroadcastIds = current
-    .filter((n) => del.has(n.id) && n.triggerType === 'admin_broadcast' && n.releaseId)
+    .filter(
+      (n) =>
+        del.has(n.id) &&
+        (n.triggerType === 'admin_broadcast' || n.triggerType === 'media_error_report') &&
+        n.releaseId
+    )
     .map((n) => n.releaseId as string);
   recordDismissedBridgeBroadcastIds(dismissedBroadcastIds);
   return saveBridgeNotifications(current.filter((n) => !del.has(n.id)));
@@ -514,6 +531,172 @@ export function retractBridgeAdminBroadcast(broadcastId: string): {
     )
   );
   return { broadcasts: nextBroadcasts, alerts: nextAlerts };
+}
+
+export function readBridgeAdminErrorReports(): NasNotification[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(BRIDGE_ADMIN_ERROR_REPORTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? (parsed as NasNotification[]).sort((a, b) =>
+          (b.createdAt || '').localeCompare(a.createdAt || '')
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveBridgeAdminErrorReports(reports: NasNotification[]): NasNotification[] {
+  const deduped: NasNotification[] = [];
+  const seen = new Set<string>();
+  for (const r of reports) {
+    if (!r?.id || seen.has(r.id)) continue;
+    seen.add(r.id);
+    deduped.push(r);
+  }
+  const sorted = deduped
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+    .slice(0, 120);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(BRIDGE_ADMIN_ERROR_REPORTS_KEY, JSON.stringify(sorted));
+    } catch {
+      // ignore storage limits
+    }
+  }
+  return sorted;
+}
+
+export function applyBridgeErrorReportsToNotifications(
+  reports: NasNotification[]
+): NasNotification[] {
+  const dismissedIds = readDismissedBridgeBroadcastIds();
+  const existing = readBridgeNotifications();
+  const existingReportKeys = new Set(
+    existing
+      .filter((n) => n.triggerType === 'media_error_report')
+      .map((n) => n.releaseId || n.id)
+  );
+
+  const fresh: NasNotification[] = [];
+  for (const rep of reports) {
+    if (!rep?.id) continue;
+    const key = rep.releaseId || rep.id;
+    if (existingReportKeys.has(key) || dismissedIds.has(key)) continue;
+    fresh.push({
+      ...rep,
+      triggerType: 'media_error_report',
+      isErrorReport: true,
+    });
+  }
+
+  return saveBridgeNotifications([...fresh, ...existing]);
+}
+
+function inferErrorReasonCode(
+  explicitReason?: MediaErrorReason,
+  categoryLabel?: string
+): MediaErrorReason {
+  if (explicitReason) return explicitReason;
+  const norm = (categoryLabel || '').trim().toLowerCase();
+  if (norm.includes('ton')) return 'faulty_audio';
+  if (norm.includes('bild')) return 'faulty_video';
+  if (norm.includes('cover')) return 'faulty_cover';
+  if (norm.includes('inhalt')) return 'faulty_synopsis';
+  return 'other';
+}
+
+export function bridgeNotificationsToAdminErrorReports(
+  sourceNotifications?: NasNotification[]
+): AdminMediaErrorReport[] {
+  const reports = sourceNotifications ?? readBridgeAdminErrorReports();
+  return reports
+    .filter((rep) => Boolean(rep?.id))
+    .map((rep) => {
+      const infoLines = (rep.info || '').split('\n');
+      const categoryLine = infoLines.find(
+        (l) => l.startsWith('Kategorie: ') || l.startsWith('Fehlerart: ')
+      );
+      const parsedCategory = categoryLine
+        ? categoryLine.replace(/^(Kategorie|Fehlerart):\s*/, '').trim()
+        : undefined;
+      const reason = inferErrorReasonCode(rep.errorReason, rep.errorCategory || parsedCategory);
+      const reasonOption = MEDIA_ERROR_REASON_OPTIONS.find((opt) => opt.id === reason);
+      const reasonLabel =
+        rep.errorCategory || parsedCategory || reasonOption?.label || 'Sonstige Fehler';
+      const customLine = infoLines.find((l) => l.startsWith('Beschreibung: '));
+      const parsedCustom = customLine ? customLine.slice('Beschreibung: '.length).trim() : undefined;
+
+      return {
+        id: rep.releaseId || rep.id,
+        mediaId: rep.reportedMediaId || rep.id,
+        mediaTitle:
+          rep.reportedMediaTitle ||
+          rep.seriesTitle.replace(/^\[Fehlermeldung\]\s*/i, '').trim() ||
+          'Unbekanntes Medium',
+        ...(rep.reportedMediaKind ? { mediaKind: rep.reportedMediaKind } : {}),
+        ...(rep.reportedEpisodeCode ? { episodeCode: rep.reportedEpisodeCode } : {}),
+        ...(rep.reportedEpisodeTitle ? { episodeTitle: rep.reportedEpisodeTitle } : {}),
+        reason,
+        reasonLabel,
+        ...(rep.customMessage || parsedCustom
+          ? { customMessage: rep.customMessage || parsedCustom }
+          : {}),
+        reportedBy: rep.reportedBy || 'Benutzer',
+        createdAt: rep.createdAt || new Date().toISOString(),
+        status: rep.errorStatus === 'resolved' ? 'resolved' : 'open',
+        ...(rep.resolvedAt ? { resolvedAt: rep.resolvedAt } : {}),
+        ...(rep.resolvedBy ? { resolvedBy: rep.resolvedBy } : {}),
+      } satisfies AdminMediaErrorReport;
+    })
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+}
+
+export function updateBridgeAdminErrorReportStatus(
+  reportId: string,
+  status: MediaErrorReportStatus,
+  resolvedBy?: string
+): NasNotification[] {
+  const nowIso = new Date().toISOString();
+  const nextReports = readBridgeAdminErrorReports().map((rep) => {
+    if (rep.id !== reportId && rep.releaseId !== reportId) return rep;
+    return {
+      ...rep,
+      errorStatus: status,
+      read: status === 'resolved' ? true : rep.read,
+      ...(status === 'resolved'
+        ? { resolvedAt: nowIso, resolvedBy: resolvedBy || 'Admin' }
+        : { resolvedAt: undefined, resolvedBy: undefined }),
+    };
+  });
+  const saved = saveBridgeAdminErrorReports(nextReports);
+  const nextNotifications = readBridgeNotifications().map((n) => {
+    if (
+      (n.triggerType === 'media_error_report' || n.isErrorReport) &&
+      (n.releaseId === reportId || n.id === reportId)
+    ) {
+      return {
+        ...n,
+        errorStatus: status,
+        read: status === 'resolved' ? true : n.read,
+      };
+    }
+    return n;
+  });
+  saveBridgeNotifications(nextNotifications);
+  return saved;
+}
+
+export function deleteBridgeAdminErrorReport(reportId: string): NasNotification[] {
+  const nextReports = readBridgeAdminErrorReports().filter(
+    (rep) => rep.id !== reportId && rep.releaseId !== reportId
+  );
+  const saved = saveBridgeAdminErrorReports(nextReports);
+  deleteBridgeNotification(reportId);
+  return saved;
 }
 
 // ============================================================================

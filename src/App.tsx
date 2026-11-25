@@ -77,6 +77,8 @@ import {
   FilmStartRelease,
   FilmStartsResponse,
   MarkWatchedDateOptions,
+  MEDIA_ERROR_REASON_OPTIONS,
+  MediaErrorReportPayload,
   NasMediaItem,
   NasNotification,
   NasSavedCollection,
@@ -161,6 +163,7 @@ import {
 import {
   addManualSeriesBridge,
   applyBridgeAdminBroadcastsToNotifications,
+  applyBridgeErrorReportsToNotifications,
   deleteAllBridgeNotifications,
   deleteBridgeNotification,
   deleteBridgeNotificationsBatch,
@@ -171,10 +174,12 @@ import {
   isPlaceholderCoverUrl,
   markBridgeNotificationsRead,
   readBridgeAdminBroadcasts,
+  readBridgeAdminErrorReports,
   readBridgeNotifications,
   readCachedFilmstartsBridge,
   readCachedSeriesCalendarBridge,
   saveBridgeAdminBroadcasts,
+  saveBridgeAdminErrorReports,
   searchSeriesOnlineBridge,
   setMetadataSearchAuthToken,
   simulateFilmReleaseBridge,
@@ -1743,12 +1748,24 @@ export default function App() {
         setStatistics(buildBridgeStatistics(initialBridgeItems));
         setRecommendations(buildBridgeRecommendations(initialBridgeItems, initialCollections));
         setSyncMode(readStoredBridgeSyncMode());
+        const currentBridgeRole = userRoleRef.current ?? buf?.user?.role ?? null;
+        const isBridgeAdmin = currentBridgeRole === 'admin';
         const cachedAdminBroadcasts = readBridgeAdminBroadcasts();
-        if (cachedAdminBroadcasts.length > 0) {
-          setNotifications(applyBridgeAdminBroadcastsToNotifications(cachedAdminBroadcasts));
+        let nextBridgeNotifications =
+          cachedAdminBroadcasts.length > 0
+            ? applyBridgeAdminBroadcastsToNotifications(cachedAdminBroadcasts)
+            : readBridgeNotifications();
+        if (isBridgeAdmin) {
+          const cachedErrorReports = readBridgeAdminErrorReports();
+          if (cachedErrorReports.length > 0) {
+            nextBridgeNotifications = applyBridgeErrorReportsToNotifications(cachedErrorReports);
+          }
         } else {
-          setNotifications(readBridgeNotifications());
+          nextBridgeNotifications = nextBridgeNotifications.filter(
+            (n) => n.triggerType !== 'media_error_report' && !n.isErrorReport
+          );
         }
+        setNotifications(nextBridgeNotifications);
 
         const prefsNow = readStoredPreferences();
         const calMode = prefsNow.calendarNotificationMode ?? 'favorites_all';
@@ -1782,9 +1799,6 @@ export default function App() {
             .catch(() => null)
             .finally(() => setFilmStartsLoading(false));
         }
-
-        const currentBridgeRole = userRoleRef.current ?? buf?.user?.role ?? null;
-        const isBridgeAdmin = currentBridgeRole === 'admin';
 
         const triggerBridgeCatalogEnrichment = (
           sourceItems: NasMediaItem[],
@@ -1938,10 +1952,32 @@ export default function App() {
                   ) as AdminBroadcastNotificationSummary[];
                   if (Array.isArray(parsed)) {
                     const saved = saveBridgeAdminBroadcasts(parsed);
-                    setNotifications(applyBridgeAdminBroadcastsToNotifications(saved));
+                    const applied = applyBridgeAdminBroadcastsToNotifications(saved);
+                    setNotifications(
+                      isBridgeAdmin
+                        ? applied
+                        : applied.filter(
+                            (n) => n.triggerType !== 'media_error_report' && !n.isErrorReport
+                          )
+                    );
                   }
                 })
                 .catch(() => null);
+              if (isBridgeAdmin) {
+                void readFileFromNasBridge({
+                  ...bridgeTargetForLoad,
+                  targetPath: `${discovered.backendPath}/config/admin-error-reports.json`,
+                })
+                  .then((res) => {
+                    if (!res?.ok || !res.content) return;
+                    const parsed = JSON.parse(res.content) as NasNotification[];
+                    if (Array.isArray(parsed)) {
+                      const savedReports = saveBridgeAdminErrorReports(parsed);
+                      setNotifications(applyBridgeErrorReportsToNotifications(savedReports));
+                    }
+                  })
+                  .catch(() => null);
+              }
 
               const latestBuf = readLocalOnboardingBuffer();
               if (
@@ -6059,6 +6095,152 @@ export default function App() {
     ]
   );
 
+  const handleReportMediaError = useCallback(
+    async (payload: MediaErrorReportPayload) => {
+      if (!token) {
+        throw new Error('Bitte melde dich zuerst an, um einen Fehler zu melden.');
+      }
+      const option = MEDIA_ERROR_REASON_OPTIONS.find((opt) => opt.id === payload.reason);
+      if (!option) {
+        throw new Error('Bitte wähle eine gültige Fehlerkategorie aus.');
+      }
+      const cleanCustom = (payload.customMessage ?? '').trim();
+      if (payload.reason === 'other') {
+        if (!cleanCustom) {
+          throw new Error('Bitte beschreibe den Fehler (maximal 300 Zeichen).');
+        }
+        if (cleanCustom.length > 300) {
+          throw new Error('Die Fehlerbeschreibung darf maximal 300 Zeichen lang sein.');
+        }
+      }
+
+      const targetItem = libraryItems.find((it) => it.id === payload.mediaId);
+      const mediaTitle = targetItem?.title || payload.mediaId;
+      const episodeCode =
+        payload.episode && Number.isFinite(payload.episode.season) && Number.isFinite(payload.episode.episode)
+          ? `S${String(Math.max(1, Math.trunc(payload.episode.season))).padStart(2, '0')}E${String(
+              Math.max(1, Math.trunc(payload.episode.episode))
+            ).padStart(2, '0')}`
+          : undefined;
+      const episodeTitle = payload.episode?.title?.trim();
+      const reporter = user?.username || 'Benutzer';
+
+      if (isLocalFallbackToken(token)) {
+        const nowIso = new Date().toISOString();
+        const reportId = `err_report_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const titleTarget = episodeCode ? `${mediaTitle} (${episodeCode})` : mediaTitle;
+        const detailLines = [
+          `Kategorie: ${option.label}`,
+          episodeCode
+            ? `Folge: ${episodeCode}${episodeTitle ? ` – ${episodeTitle}` : ''}`
+            : `Medium: ${targetItem?.kind === 'series' ? 'Serie' : 'Film'}`,
+          `Gemeldet von: ${reporter}`,
+        ];
+        if (payload.reason === 'other' && cleanCustom) {
+          detailLines.push(`Beschreibung: ${cleanCustom}`);
+        }
+        const reportNotification: NasNotification = {
+          id: reportId,
+          seriesTitle: `[Fehlermeldung] ${titleTarget}`,
+          info: detailLines.join('\n'),
+          provider: 'EntenCenter Fehlermeldung',
+          senderLabel: `Fehlermeldung · ${reporter}`,
+          releaseDate: nowIso.slice(0, 10),
+          releaseId: reportId,
+          createdAt: nowIso,
+          read: false,
+          triggerType: 'media_error_report',
+          isErrorReport: true,
+          errorCategory: option.label,
+          errorReason: payload.reason,
+          errorStatus: 'open',
+          ...(payload.reason === 'other' && cleanCustom ? { customMessage: cleanCustom } : {}),
+          reportedMediaId: payload.mediaId,
+          reportedMediaTitle: mediaTitle,
+          ...(targetItem?.kind ? { reportedMediaKind: targetItem.kind } : {}),
+          ...(episodeCode ? { reportedEpisodeCode: episodeCode } : {}),
+          ...(episodeTitle ? { reportedEpisodeTitle: episodeTitle } : {}),
+          reportedBy: reporter,
+        };
+
+        const activeMount =
+          effectiveSyncedBackendPath ||
+          fallbackBuffer?.nasConnection?.backendPath ||
+          matchedProvisionedEntry?.backendPath ||
+          nasMountPath ||
+          '/EntenCenter-Backend';
+        const backendRoot = activeMount.replace(/\/+$/, '');
+        let mergedReports = [reportNotification, ...readBridgeAdminErrorReports()];
+
+        if (activeBridgeTarget) {
+          try {
+            const existingRes = await readFileFromNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/config/admin-error-reports.json`,
+            });
+            if (existingRes?.ok && existingRes.content) {
+              const parsed = JSON.parse(existingRes.content) as NasNotification[];
+              if (Array.isArray(parsed)) {
+                mergedReports = [reportNotification, ...parsed];
+              }
+            }
+          } catch {
+            // Lokal gespeicherten Stand als Fallback verwenden
+          }
+          const savedReports = saveBridgeAdminErrorReports(mergedReports);
+          await writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/admin-error-reports.json`,
+            content: JSON.stringify(savedReports, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          });
+        } else {
+          saveBridgeAdminErrorReports(mergedReports);
+        }
+
+        if (userRoleRef.current === 'admin') {
+          setNotifications(applyBridgeErrorReportsToNotifications([reportNotification]));
+        }
+        return;
+      }
+
+      const res = await fetch(resolveNasUrl('/api/nas/media/report-error'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          mediaId: payload.mediaId,
+          reason: payload.reason,
+          ...(payload.reason === 'other' ? { customMessage: cleanCustom } : {}),
+          ...(payload.episode ? { episode: payload.episode } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        error?: string;
+        alerts?: NasNotification[];
+      } | null;
+      if (!res.ok) {
+        throw new Error(data?.error || 'Fehlermeldung konnte nicht an den Admin gesendet werden.');
+      }
+      if (userRoleRef.current === 'admin' && Array.isArray(data?.alerts)) {
+        setNotifications(data.alerts);
+      }
+    },
+    [
+      token,
+      libraryItems,
+      user?.username,
+      activeBridgeTarget,
+      effectiveSyncedBackendPath,
+      fallbackBuffer?.nasConnection?.backendPath,
+      matchedProvisionedEntry?.backendPath,
+      nasMountPath,
+      authHeaders,
+    ]
+  );
+
   const handleOpenCalendarSection = useCallback(() => setSection('calendar'), []);
   const handleOpenFilmStartsSection = useCallback(() => setSection('filmstarts'), []);
   const handleOpenAssistantSection = useCallback(() => setSection('chat'), []);
@@ -6126,6 +6308,12 @@ export default function App() {
                 adminTab: 'notifications' as const,
                 label: 'Benachrichtigungen',
                 icon: Bell,
+              },
+              {
+                id: 'admin' as const,
+                adminTab: 'errorReports' as const,
+                label: 'Fehlermeldungen',
+                icon: AlertTriangle,
               },
               {
                 id: 'admin' as const,
@@ -6703,57 +6891,74 @@ export default function App() {
                 </p>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {notifications.map((n) => (
-                    <div
-                      key={n.id}
-                      className={`p-3.5 rounded-lg border flex items-start justify-between gap-3 ${
-                        n.read
-                          ? 'bg-[#0B0E14] border-slate-800/70 opacity-80'
-                          : 'bg-[#121722] border-amber-400/40'
-                      }`}
-                    >
-                      <div className="space-y-1.5 min-w-0 flex-1">
-                        <p className="text-xs font-semibold text-white truncate">
-                          {n.seriesTitle}
-                        </p>
-                        <p className="text-xs text-slate-300 whitespace-pre-line">{n.info}</p>
+                  {notifications.map((n) => {
+                    const isErrorNotif =
+                      n.triggerType === 'media_error_report' || Boolean(n.isErrorReport);
+                    return (
+                      <div
+                        key={n.id}
+                        className={`p-3.5 rounded-lg border flex items-start justify-between gap-3 ${
+                          isErrorNotif
+                            ? n.read
+                              ? 'bg-[#0B0E14] border-rose-500/35 opacity-85'
+                              : 'bg-rose-500/10 border-rose-500/50'
+                            : n.read
+                              ? 'bg-[#0B0E14] border-slate-800/70 opacity-80'
+                              : 'bg-[#121722] border-amber-400/40'
+                        }`}
+                      >
+                        <div className="space-y-1.5 min-w-0 flex-1">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {isErrorNotif && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/45 text-[10px] font-semibold uppercase tracking-wide text-rose-300 shrink-0">
+                                <AlertTriangle className="w-3 h-3 text-rose-400" />
+                                Fehlermeldung
+                              </span>
+                            )}
+                            <p className="text-xs font-semibold text-white truncate">
+                              {n.seriesTitle}
+                            </p>
+                          </div>
+                          <p className="text-xs text-slate-300 whitespace-pre-line">{n.info}</p>
 
-                        {n.triggerType === 'duck_nas_added' &&
-                          Array.isArray(n.categoryItems) &&
-                          n.categoryItems.length > 0 && (
-                            <div className="pt-1.5 mt-1 border-t border-slate-800/80 space-y-2">
-                              {n.categoryItems.map((group) => (
-                                <div key={group.kind} className="space-y-0.5">
-                                  <p className="text-[11px] font-semibold text-amber-300 tabular-nums">
-                                    {group.category} ({group.titles.length})
-                                  </p>
-                                  <ul className="text-xs text-slate-200 space-y-0.5 pl-3 list-disc marker:text-slate-500">
-                                    {group.titles.map((title, idx) => (
-                                      <li key={`${group.kind}-${idx}`}>{title}</li>
-                                    ))}
-                                  </ul>
-                                </div>
-                              ))}
-                            </div>
-                          )}
+                          {n.triggerType === 'duck_nas_added' &&
+                            Array.isArray(n.categoryItems) &&
+                            n.categoryItems.length > 0 && (
+                              <div className="pt-1.5 mt-1 border-t border-slate-800/80 space-y-2">
+                                {n.categoryItems.map((group) => (
+                                  <div key={group.kind} className="space-y-0.5">
+                                    <p className="text-[11px] font-semibold text-amber-300 tabular-nums">
+                                      {group.category} ({group.titles.length})
+                                    </p>
+                                    <ul className="text-xs text-slate-200 space-y-0.5 pl-3 list-disc marker:text-slate-500">
+                                      {group.titles.map((title, idx) => (
+                                        <li key={`${group.kind}-${idx}`}>{title}</li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
 
-                        <p className="text-[11px] text-slate-400">
-                          {n.senderLabel ?? n.provider} · {n.releaseDate} ·{' '}
-                          {n.triggerType === 'admin_broadcast'
-                            ? n.messageType === 'maintenance'
-                              ? 'Admin · Wartung'
-                              : n.messageType === 'new_content'
-                                ? 'Admin · Neue Inhalte'
-                                : 'Admin · Allgemein'
-                            : n.triggerType === 'duck_nas_added'
-                              ? 'Neue NAS-Inhalte'
-                              : n.triggerType === 'film_favorite_start'
-                                ? 'Filmstart-Favorit'
-                                : n.triggerType === 'auto_favorite'
-                                  ? 'Auto-Favorit'
-                                  : 'Manueller Favorit'}
-                        </p>
-                      </div>
+                          <p className="text-[11px] text-slate-400">
+                            {n.senderLabel ?? n.provider} · {n.releaseDate} ·{' '}
+                            {isErrorNotif
+                              ? 'Fehlermeldung'
+                              : n.triggerType === 'admin_broadcast'
+                                ? n.messageType === 'maintenance'
+                                  ? 'Admin · Wartung'
+                                  : n.messageType === 'new_content'
+                                    ? 'Admin · Neue Inhalte'
+                                    : 'Admin · Allgemein'
+                                : n.triggerType === 'duck_nas_added'
+                                  ? 'Neue NAS-Inhalte'
+                                  : n.triggerType === 'film_favorite_start'
+                                    ? 'Filmstart-Favorit'
+                                    : n.triggerType === 'auto_favorite'
+                                      ? 'Auto-Favorit'
+                                      : 'Manueller Favorit'}
+                          </p>
+                        </div>
 
                       <div className="flex flex-col items-end gap-2 shrink-0">
                         {!n.read && (
@@ -6776,7 +6981,8 @@ export default function App() {
                         </button>
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               )}
             </div>
@@ -7424,6 +7630,7 @@ export default function App() {
               onMarkWatchedState={handleMarkWatchedState}
               isAdmin={user.role === 'admin'}
               onSelectExistingCover={handleSelectExistingCover}
+              onReportMediaError={handleReportMediaError}
               onUpdateMediaMetadata={
                 user.role === 'admin' ? handleUpdateMediaMetadata : undefined
               }

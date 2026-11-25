@@ -49,6 +49,7 @@ import {
   Calendar,
   Download,
   CheckSquare,
+  AlertTriangle,
 } from 'lucide-react';
 import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
 import { AssistantAvatarImage } from './AssistantAvatarImage';
@@ -66,7 +67,10 @@ import {
   FskLevel,
   HomeRowKey,
   HomeToggleKey,
+  MEDIA_ERROR_REASON_OPTIONS,
   MarkWatchedDateOptions,
+  MediaErrorReason,
+  MediaErrorReportPayload,
   MediaKind,
   MediaOnlineSearchCandidate,
   NasMediaItem,
@@ -137,6 +141,7 @@ interface MediaLibraryViewProps {
   ) => void;
   isAdmin?: boolean;
   onSelectExistingCover?: (mediaId: string, coverUrl: string) => Promise<void> | void;
+  onReportMediaError?: (payload: MediaErrorReportPayload) => Promise<void>;
   onUpdateMediaMetadata?: (mediaId: string, patch: Partial<NasMediaItem>) => Promise<void> | void;
   onEnrichMetadata?: () => void;
   enrichingMetadata?: boolean;
@@ -561,6 +566,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onMarkWatchedState,
   isAdmin = false,
   onSelectExistingCover,
+  onReportMediaError,
   onUpdateMediaMetadata,
   onEnrichMetadata,
   enrichingMetadata = false,
@@ -647,6 +653,15 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     message: string;
     tone: 'success' | 'info' | 'error';
   } | null>(null);
+  const [errorReportTarget, setErrorReportTarget] = useState<{
+    item: NasMediaItem;
+    episode?: NasSeriesEpisode;
+  } | null>(null);
+  const [errorReportReason, setErrorReportReason] = useState<MediaErrorReason | null>(null);
+  const [errorReportCustomText, setErrorReportCustomText] = useState('');
+  const [errorReportSubmitting, setErrorReportSubmitting] = useState(false);
+  const [errorReportFormError, setErrorReportFormError] = useState<string | null>(null);
+  const [errorReportFeedback, setErrorReportFeedback] = useState<string | null>(null);
   const speechRecRef = React.useRef<{
     stop: () => void;
     abort?: () => void;
@@ -982,11 +997,13 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   }, [isAdmin]);
 
   useEffect(() => {
+    setErrorReportFeedback(null);
     if (!selectedMediaId) {
       setCoverPickerOpen(false);
       setManualSearchOpen(false);
       setManualSearchResults([]);
       setManualSearchFeedback(null);
+      setErrorReportTarget(null);
       return;
     }
     if (!selectedMedia) return;
@@ -1044,12 +1061,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   }, [selectedMediaId]);
 
   useEffect(() => {
-    if (!selectedMedia && !watchDateTarget) return;
+    if (!selectedMedia && !watchDateTarget && !errorReportTarget) return;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (watchDateTarget) {
+      if (errorReportTarget) {
+        setErrorReportTarget(null);
+      } else if (watchDateTarget) {
         setWatchDateTarget(null);
       } else {
         setSelectedMediaId(null);
@@ -1060,7 +1079,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [selectedMedia, watchDateTarget]);
+  }, [selectedMedia, watchDateTarget, errorReportTarget]);
 
   const normalizeWatchTitle = useCallback((raw: string): string => {
     return raw
@@ -1362,6 +1381,72 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     });
     setCustomWatchError(null);
     setWatchDateTarget(null);
+  };
+
+  const openErrorReportDialog = (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+    setErrorReportTarget({ item, episode });
+    setErrorReportReason(null);
+    setErrorReportCustomText('');
+    setErrorReportFormError(null);
+    setErrorReportFeedback(null);
+  };
+
+  const handleSubmitErrorReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!errorReportTarget || !onReportMediaError || errorReportSubmitting) return;
+    if (!errorReportReason) {
+      setErrorReportFormError('Bitte eine Fehlerart auswählen.');
+      return;
+    }
+    const cleanText = errorReportCustomText.trim();
+    if (errorReportReason === 'other') {
+      if (!cleanText) {
+        setErrorReportFormError('Hier bitte Fehler eintragen.');
+        return;
+      }
+      if (cleanText.length > 300) {
+        setErrorReportFormError('Die Fehlerbeschreibung darf maximal 300 Zeichen lang sein.');
+        return;
+      }
+    }
+
+    setErrorReportSubmitting(true);
+    setErrorReportFormError(null);
+    try {
+      await onReportMediaError({
+        mediaId: errorReportTarget.item.id,
+        reason: errorReportReason,
+        ...(errorReportReason === 'other' ? { customMessage: cleanText } : {}),
+        ...(errorReportTarget.episode
+          ? {
+              episode: {
+                season: errorReportTarget.episode.season,
+                episode: errorReportTarget.episode.episode,
+                title: errorReportTarget.episode.title,
+              },
+            }
+          : {}),
+      });
+      const epLabel = errorReportTarget.episode
+        ? ` (S${String(errorReportTarget.episode.season).padStart(2, '0')}E${String(
+            errorReportTarget.episode.episode
+          ).padStart(2, '0')})`
+        : '';
+      setErrorReportTarget(null);
+      setErrorReportReason(null);
+      setErrorReportCustomText('');
+      setErrorReportFeedback(
+        `Fehlermeldung zu „${errorReportTarget.item.title}“${epLabel} wurde an den Admin gesendet.`
+      );
+    } catch (err) {
+      setErrorReportFormError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Fehlermeldung konnte nicht gesendet werden.'
+      );
+    } finally {
+      setErrorReportSubmitting(false);
+    }
   };
 
   const handleLoadMoreCoversForSelected = async () => {
@@ -4601,6 +4686,18 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       );
                     })()}
 
+                    {selectedMedia.kind === 'movie' && onReportMediaError && (
+                      <button
+                        type="button"
+                        onClick={() => openErrorReportDialog(selectedMedia)}
+                        title="Fehler zu diesem Film melden"
+                        className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-rose-950/60 border border-slate-700 hover:border-rose-500/60 text-slate-200 hover:text-rose-200 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                        <span>Fehler</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => {
@@ -4629,6 +4726,25 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                     </button>
                   </div>
                 </div>
+                {errorReportFeedback && (
+                  <div
+                    role="status"
+                    className="text-xs text-emerald-200 bg-emerald-950/40 border border-emerald-500/40 rounded-lg px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>{errorReportFeedback}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setErrorReportFeedback(null)}
+                      aria-label="Hinweis schließen"
+                      className="text-emerald-300 hover:text-white shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
                 {(() => {
                   const targetEpisodeForMain =
                     selectedMedia.kind === 'series' && selectedMedia.episodes?.length
@@ -4974,6 +5090,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                   <span>Offline laden</span>
                                 </button>
                               )
+                            )}
+
+                            {onReportMediaError && (
+                              <button
+                                type="button"
+                                onClick={() => openErrorReportDialog(selectedMedia, ep)}
+                                title={`Fehler zu S${String(ep.season).padStart(2, '0')}E${String(
+                                  ep.episode
+                                ).padStart(2, '0')} melden`}
+                                className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-rose-950/60 border border-slate-700 hover:border-rose-500/60 text-slate-200 hover:text-rose-200 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              >
+                                <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                                <span>Fehler</span>
+                              </button>
                             )}
 
                             <button
@@ -5507,6 +5637,159 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           </div>
         );
       })()}
+
+      {/* Fehlermeldung-Dialog für Filme & einzelne Serienfolgen */}
+      {errorReportTarget && (
+        <div
+          className="fixed inset-0 z-[126] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          style={{
+            paddingTop: 'calc(0.5rem + var(--app-top-clearance, 0px))',
+            paddingBottom: 'calc(0.5rem + var(--app-bottom-clearance, 0px))',
+          }}
+          onClick={() => setErrorReportTarget(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="media-error-report-title"
+            className="w-full max-w-[min(32rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-rose-500/40 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="shrink-0 px-4 sm:px-5 py-3.5 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
+              <div className="min-w-0 flex items-center gap-2.5">
+                <span className="w-8 h-8 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-400 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold text-rose-300">
+                    Fehlermeldung an den Admin
+                  </p>
+                  <h4
+                    id="media-error-report-title"
+                    className="font-display text-sm font-bold text-white truncate"
+                  >
+                    {errorReportTarget.item.title}
+                    {errorReportTarget.episode
+                      ? ` · S${String(errorReportTarget.episode.season).padStart(2, '0')}E${String(
+                          errorReportTarget.episode.episode
+                        ).padStart(2, '0')}${
+                          errorReportTarget.episode.title
+                            ? ` – ${errorReportTarget.episode.title}`
+                            : ''
+                        }`
+                      : ''}
+                  </h4>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setErrorReportTarget(null)}
+                aria-label="Fehlermeldung schließen"
+                className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-400 hover:text-white shrink-0 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleSubmitErrorReport(e)}
+              className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4"
+            >
+              <div className="space-y-2">
+                <p className="text-xs font-medium text-slate-300">
+                  Welcher Fehler liegt vor?
+                </p>
+                <div className="space-y-2">
+                  {MEDIA_ERROR_REASON_OPTIONS.map((opt) => {
+                    const selected = errorReportReason === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setErrorReportReason(opt.id);
+                          setErrorReportFormError(null);
+                        }}
+                        className={`w-full px-3.5 py-2.5 rounded-xl border text-left text-xs sm:text-sm font-medium flex items-center justify-between gap-2 transition-colors ${
+                          selected
+                            ? 'bg-rose-500/15 border-rose-400 text-white'
+                            : 'bg-[#0B0E14] border-slate-800 text-slate-200 hover:border-slate-600'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {selected && <CheckCircle2 className="w-4 h-4 text-rose-400 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {errorReportReason === 'other' && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="media-error-custom-input"
+                      className="text-xs font-medium text-slate-300"
+                    >
+                      Fehlerbeschreibung
+                    </label>
+                    <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                      {errorReportCustomText.length}/300 Zeichen
+                    </span>
+                  </div>
+                  <textarea
+                    id="media-error-custom-input"
+                    value={errorReportCustomText}
+                    onChange={(e) => {
+                      setErrorReportCustomText(e.target.value.slice(0, 300));
+                      setErrorReportFormError(null);
+                    }}
+                    maxLength={300}
+                    rows={3}
+                    autoFocus
+                    placeholder="Hier bitte Fehler eintragen"
+                    className="w-full px-3 py-2.5 rounded-xl bg-[#0B0E14] border border-slate-700 text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-rose-400 resize-none"
+                  />
+                </div>
+              )}
+
+              {errorReportFormError && (
+                <p className="text-xs text-rose-400 font-medium">{errorReportFormError}</p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800/80">
+                <button
+                  type="button"
+                  onClick={() => setErrorReportTarget(null)}
+                  disabled={errorReportSubmitting}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-slate-300 hover:text-white text-xs font-medium transition-colors whitespace-nowrap"
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    errorReportSubmitting ||
+                    !errorReportReason ||
+                    (errorReportReason === 'other' && !errorReportCustomText.trim())
+                  }
+                  className="min-h-[40px] px-4 py-2 rounded-lg bg-rose-500 hover:bg-rose-400 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  {errorReportSubmitting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {errorReportSubmitting ? 'Sende Fehlermeldung…' : 'Fehlermeldung senden'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

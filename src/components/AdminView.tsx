@@ -54,15 +54,18 @@ import { AssistantAvatarImage } from './AssistantAvatarImage';
 import {
   ALL_NAS_PROTOCOLS,
   AdminBroadcastNotificationSummary,
+  AdminMediaErrorReport,
   AdminNasCatalogItem,
   CloudStorageProvider,
   EncryptedCloudVaultEnvelope,
   FSK_LEVELS,
   FskLevel,
+  MediaErrorReportStatus,
   MediaKind,
   NAS_PROTOCOL_CATALOG,
   NasBrowseTreeResult,
   NasMediaItem,
+  NasNotification,
   NasProtocolId,
   NasScanFolderMode,
   NasScanFolderSettings,
@@ -88,6 +91,7 @@ import { AdminNetworkConfigSection } from './AdminNetworkConfigSection';
 import { AdminNasPathSettings } from './AdminNasPathSettings';
 import { AdminTmdbSettingsSection } from './AdminTmdbSettingsSection';
 import { AdminBroadcastNotificationsSection } from './AdminBroadcastNotificationsSection';
+import { AdminErrorReportsSection } from './AdminErrorReportsSection';
 import { isLocalFallbackToken, readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import {
   browseNasDirectoryTree,
@@ -107,8 +111,14 @@ import {
 } from '../lib/nasClient';
 import {
   applyBridgeAdminBroadcastsToNotifications,
+  applyBridgeErrorReportsToNotifications,
+  bridgeNotificationsToAdminErrorReports,
+  deleteBridgeAdminErrorReport,
   readBridgeAdminBroadcasts,
+  readBridgeAdminErrorReports,
   saveBridgeAdminBroadcasts,
+  saveBridgeAdminErrorReports,
+  updateBridgeAdminErrorReportStatus,
 } from '../lib/internetMediaService';
 
 interface AdminProfileEntry {
@@ -133,6 +143,7 @@ const FSK_DESCRIPTIONS: Record<FskLevel, string> = {
 export type AdminSectionTab =
   | 'all'
   | 'notifications'
+  | 'errorReports'
   | 'assistant'
   | 'content'
   | 'profiles'
@@ -144,6 +155,7 @@ export type AdminSectionTab =
 
 type CollapsibleAdminSectionKey =
   | 'notifications'
+  | 'errorReports'
   | 'assistant'
   | 'profiles'
   | 'network'
@@ -158,6 +170,7 @@ type CollapsibleAdminSectionKey =
 
 const DEFAULT_COLLAPSED_SECTIONS: Record<CollapsibleAdminSectionKey, boolean> = {
   notifications: false,
+  errorReports: false,
   assistant: false,
   profiles: false,
   network: false,
@@ -377,6 +390,10 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     () => toggleSectionCollapse('notifications'),
     [toggleSectionCollapse]
   );
+  const toggleErrorReportsCollapse = useCallback(
+    () => toggleSectionCollapse('errorReports'),
+    [toggleSectionCollapse]
+  );
   const toggleNetworkCollapse = useCallback(
     () => toggleSectionCollapse('network'),
     [toggleSectionCollapse]
@@ -393,6 +410,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   const setAllSectionsCollapsed = (collapsed: boolean) => {
     setCollapsedSections({
       notifications: collapsed,
+      errorReports: collapsed,
       assistant: collapsed,
       profiles: collapsed,
       network: collapsed,
@@ -415,6 +433,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     }
     if (nextTab === 'notifications') {
       setCollapsedSections((prev) => ({ ...prev, notifications: false }));
+    } else if (nextTab === 'errorReports') {
+      setCollapsedSections((prev) => ({ ...prev, errorReports: false }));
     } else if (nextTab === 'assistant') {
       setCollapsedSections((prev) => ({ ...prev, assistant: false }));
     } else if (nextTab === 'profiles') {
@@ -445,6 +465,11 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     AdminBroadcastNotificationSummary[]
   >([]);
   const [loadingBroadcasts, setLoadingBroadcasts] = useState(true);
+
+  // Admin-Fehlermeldungen & Trend-Analyse
+  const [errorReports, setErrorReports] = useState<AdminMediaErrorReport[]>([]);
+  const [loadingErrorReports, setLoadingErrorReports] = useState(true);
+  const [errorReportsError, setErrorReportsError] = useState<string | null>(null);
 
   const [profiles, setProfiles] = useState<AdminProfileEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1341,6 +1366,169 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     }
   }, [resolveBridgeTargetForAdmin, token, user.role]);
 
+  const loadAdminErrorReports = useCallback(async () => {
+    if (user.role !== 'admin') {
+      setErrorReports([]);
+      setLoadingErrorReports(false);
+      return;
+    }
+    setErrorReportsError(null);
+    if (isLocalFallbackToken(token)) {
+      setLoadingErrorReports(true);
+      const localCached = readBridgeAdminErrorReports();
+      if (localCached.length > 0) {
+        setErrorReports(bridgeNotificationsToAdminErrorReports(localCached));
+      }
+      try {
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          const res = await readFileFromNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/admin-error-reports.json`,
+          }).catch(() => null);
+          if (res?.ok && res.content) {
+            const parsed = JSON.parse(res.content) as NasNotification[];
+            if (Array.isArray(parsed)) {
+              const saved = saveBridgeAdminErrorReports(parsed);
+              applyBridgeErrorReportsToNotifications(saved);
+              setErrorReports(bridgeNotificationsToAdminErrorReports(saved));
+            }
+          }
+        }
+      } catch {
+        setErrorReports(bridgeNotificationsToAdminErrorReports(localCached));
+      } finally {
+        setLoadingErrorReports(false);
+      }
+      return;
+    }
+    setLoadingErrorReports(true);
+    try {
+      const res = await fetch('/api/nas/admin/error-reports', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json().catch(() => null)) as {
+        reports?: AdminMediaErrorReport[];
+        error?: string;
+      } | null;
+      if (!res.ok) {
+        throw new Error(data?.error || 'Fehlermeldungen konnten nicht geladen werden.');
+      }
+      setErrorReports(Array.isArray(data?.reports) ? data.reports : []);
+    } catch (err) {
+      setErrorReportsError(
+        err instanceof Error ? err.message : 'Fehlermeldungen konnten nicht geladen werden.'
+      );
+    } finally {
+      setLoadingErrorReports(false);
+    }
+  }, [resolveBridgeTargetForAdmin, token, user.role]);
+
+  const handleUpdateErrorReportStatus = useCallback(
+    async (reportId: string, nextStatus: MediaErrorReportStatus) => {
+      if (isLocalFallbackToken(token)) {
+        const updatedNotifs = updateBridgeAdminErrorReportStatus(
+          reportId,
+          nextStatus,
+          user.displayName || user.username
+        );
+        setErrorReports(bridgeNotificationsToAdminErrorReports(updatedNotifs));
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          await writeFileToNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/admin-error-reports.json`,
+            content: JSON.stringify(updatedNotifs, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          });
+        }
+        onNotificationsBroadcastedRef.current?.();
+        return;
+      }
+
+      const res = await fetch(`/api/nas/admin/error-reports/${encodeURIComponent(reportId)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        reports?: AdminMediaErrorReport[];
+        error?: string;
+      } | null;
+      if (!res.ok) {
+        throw new Error(data?.error || 'Status konnte nicht aktualisiert werden.');
+      }
+      if (Array.isArray(data?.reports)) {
+        setErrorReports(data.reports);
+      }
+      onNotificationsBroadcastedRef.current?.();
+    },
+    [resolveBridgeTargetForAdmin, token, user.displayName, user.username]
+  );
+
+  const handleDeleteErrorReport = useCallback(
+    async (reportId: string) => {
+      if (isLocalFallbackToken(token)) {
+        const updatedNotifs = deleteBridgeAdminErrorReport(reportId);
+        setErrorReports(bridgeNotificationsToAdminErrorReports(updatedNotifs));
+        const target = resolveBridgeTargetForAdmin();
+        if (target.host && target.password) {
+          await writeFileToNasBridge({
+            protocol: target.protocol,
+            host: target.host,
+            port: target.port,
+            shareOrPath: target.shareOrPath,
+            username: target.username,
+            password: target.password,
+            fritzPassword: target.fritzPassword,
+            useTls: target.useTls,
+            targetPath: `${target.backendRoot}/config/admin-error-reports.json`,
+            content: JSON.stringify(updatedNotifs, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          });
+        }
+        onNotificationsBroadcastedRef.current?.();
+        return;
+      }
+
+      const res = await fetch(`/api/nas/admin/error-reports/${encodeURIComponent(reportId)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = (await res.json().catch(() => null)) as {
+        reports?: AdminMediaErrorReport[];
+        error?: string;
+      } | null;
+      if (!res.ok) {
+        throw new Error(data?.error || 'Fehlermeldung konnte nicht gelöscht werden.');
+      }
+      if (Array.isArray(data?.reports)) {
+        setErrorReports(data.reports);
+      }
+      onNotificationsBroadcastedRef.current?.();
+    },
+    [resolveBridgeTargetForAdmin, token]
+  );
+
   const initialLoadRunKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const loadKey = `${token}:${user.role}:${user.username}`;
@@ -1353,6 +1541,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     void loadScanFolderSettings();
     void loadAssistantAvatar();
     void loadAdminBroadcasts();
+    void loadAdminErrorReports();
   }, [
     token,
     user.role,
@@ -1364,6 +1553,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     loadScanFolderSettings,
     loadAssistantAvatar,
     loadAdminBroadcasts,
+    loadAdminErrorReports,
   ]);
 
   const handleBroadcastsChange = useCallback((nextBroadcasts: AdminBroadcastNotificationSummary[]) => {
@@ -3135,7 +3325,13 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     });
   }, [adminCatalog, catalogKindFilter, catalogSearch]);
 
+  const openErrorReportsCount = useMemo(
+    () => errorReports.filter((r) => r.status === 'open').length,
+    [errorReports]
+  );
+
   const showNotificationsSection = activeTab === 'all' || activeTab === 'notifications';
+  const showErrorReportsSection = activeTab === 'all' || activeTab === 'errorReports';
   const showAssistantSection = activeTab === 'all' || activeTab === 'assistant';
   const showContentSection = activeTab === 'all' || activeTab === 'content';
   const showProfilesSection = activeTab === 'all' || activeTab === 'profiles';
@@ -3239,6 +3435,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
               [
                 { id: 'all', label: 'Alle Bereiche' },
                 { id: 'notifications', label: `Benachrichtigungen (${broadcastHistory.length})` },
+                { id: 'errorReports', label: `Fehlermeldungen (${openErrorReportsCount})` },
                 { id: 'assistant', label: 'Enten-Assistent' },
                 { id: 'content', label: `NAS-Inhalte & Datei-Upload (${adminCatalog.length})` },
                 { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
@@ -3280,6 +3477,21 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
           onBroadcastsChange={handleBroadcastsChange}
           onNotificationsBroadcasted={notifyParentBroadcastsChanged}
           resolveBridgeTarget={resolveBridgeTargetForAdmin}
+        />
+      )}
+
+      {/* Fehlermeldungen & Trend-Analyse */}
+      {showErrorReportsSection && (
+        <AdminErrorReportsSection
+          reports={errorReports}
+          loading={loadingErrorReports}
+          errorMessage={errorReportsError}
+          collapsed={collapsedSections.errorReports}
+          onToggleCollapse={toggleErrorReportsCollapse}
+          onRefresh={loadAdminErrorReports}
+          onUpdateStatus={handleUpdateErrorReportStatus}
+          onDeleteReport={handleDeleteErrorReport}
+          onPlayMediaId={onPlayMediaId}
         />
       )}
 

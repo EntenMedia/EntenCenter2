@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   CheckCheck,
   CheckSquare,
@@ -20,6 +21,9 @@ interface NotificationsViewProps {
 type NotificationFilter = 'all' | 'unread' | 'read';
 
 function getTriggerLabel(n: NasNotification): string {
+  if (n.triggerType === 'media_error_report' || n.isErrorReport) {
+    return 'Fehlermeldung';
+  }
   switch (n.triggerType) {
     case 'admin_broadcast':
       if (n.messageType === 'maintenance') return 'Admin · Wartung';
@@ -356,15 +360,21 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         <div className="space-y-3">
           {filteredNotifications.map((n) => {
             const isSelected = selectedIds.has(n.id);
+            const isErrorNotif =
+              n.triggerType === 'media_error_report' || Boolean(n.isErrorReport);
             return (
               <div
                 key={n.id}
                 className={`p-4 rounded-xl border transition-colors flex flex-col sm:flex-row sm:items-start justify-between gap-4 ${
                   isSelected
                     ? 'bg-amber-400/5 border-amber-400/70'
-                    : n.read
-                      ? 'bg-[#121722] border-slate-800/80 opacity-85'
-                      : 'bg-[#121722] border-amber-400/40'
+                    : isErrorNotif
+                      ? n.read
+                        ? 'bg-rose-950/15 border-rose-500/35 opacity-90'
+                        : 'bg-rose-950/30 border-rose-500/60'
+                      : n.read
+                        ? 'bg-[#121722] border-slate-800/80 opacity-85'
+                        : 'bg-[#121722] border-amber-400/40'
                 }`}
               >
                 <div className="flex items-start gap-3.5 min-w-0 flex-1">
@@ -387,23 +397,34 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                   <div className="space-y-1.5 min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] tabular-nums">
                       {!n.read && (
-                        <span className="font-semibold text-amber-300">
+                        <span
+                          className={`font-semibold ${
+                            isErrorNotif ? 'text-rose-300' : 'text-amber-300'
+                          }`}
+                        >
                           Neu ·
                         </span>
                       )}
-                      <span
-                        className={
-                          n.triggerType === 'admin_broadcast'
-                            ? n.messageType === 'maintenance'
-                              ? 'font-semibold text-amber-300'
-                              : n.messageType === 'new_content'
-                                ? 'font-semibold text-emerald-300'
-                                : 'font-semibold text-sky-300'
-                            : 'font-medium text-slate-300'
-                        }
-                      >
-                        {getTriggerLabel(n)}
-                      </span>
+                      {isErrorNotif ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/50 text-rose-200 font-semibold">
+                          <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0" />
+                          <span>Fehlermeldung</span>
+                        </span>
+                      ) : (
+                        <span
+                          className={
+                            n.triggerType === 'admin_broadcast'
+                              ? n.messageType === 'maintenance'
+                                ? 'font-semibold text-amber-300'
+                                : n.messageType === 'new_content'
+                                  ? 'font-semibold text-emerald-300'
+                                  : 'font-semibold text-sky-300'
+                              : 'font-medium text-slate-300'
+                          }
+                        >
+                          {getTriggerLabel(n)}
+                        </span>
+                      )}
                       <span aria-hidden="true" className="text-slate-600">·</span>
                       <span className="text-slate-400">
                         {n.senderLabel ?? n.provider} · {n.releaseDate}

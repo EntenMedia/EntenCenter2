@@ -704,11 +704,48 @@ interface NotificationRecord {
     | 'manual_favorite'
     | 'duck_nas_added'
     | 'film_favorite_start'
-    | 'admin_broadcast';
+    | 'admin_broadcast'
+    | 'media_error_report';
   messageType?: AdminNotificationMessageType;
   senderLabel?: string;
   categoryItems?: NasAddedCategoryGroupRecord[];
   totalAddedCount?: number;
+  isErrorReport?: boolean;
+  errorCategory?: string;
+  errorReason?: 'faulty_audio' | 'faulty_video' | 'faulty_cover' | 'faulty_synopsis' | 'other';
+  errorStatus?: 'open' | 'resolved';
+  customMessage?: string;
+  reportedMediaId?: string;
+  reportedMediaTitle?: string;
+  reportedMediaKind?: NasLibraryRecord['kind'];
+  reportedEpisodeCode?: string;
+  reportedEpisodeTitle?: string;
+  reportedBy?: string;
+}
+
+type MediaErrorReasonCode =
+  | 'faulty_audio'
+  | 'faulty_video'
+  | 'faulty_cover'
+  | 'faulty_synopsis'
+  | 'other';
+
+interface AdminErrorReportRecord {
+  id: string;
+  mediaId: string;
+  mediaTitle: string;
+  mediaKind?: NasLibraryRecord['kind'];
+  episodeCode?: string;
+  episodeTitle?: string;
+  reason: MediaErrorReasonCode;
+  reasonLabel: string;
+  customMessage?: string;
+  reportedBy: string;
+  reportedByDisplayName?: string;
+  createdAt: string;
+  status: 'open' | 'resolved';
+  resolvedAt?: string;
+  resolvedBy?: string;
 }
 
 interface NotificationsStore {
@@ -11166,6 +11203,392 @@ app.delete(
       removedCount,
       broadcasts: buildAdminBroadcastHistory(store),
     });
+  }
+);
+
+const MEDIA_ERROR_REASON_LABELS: Record<MediaErrorReasonCode, string> = {
+  faulty_audio: 'Fehlerhafter Ton',
+  faulty_video: 'Fehlerhaftes Bild',
+  faulty_cover: 'Fehlerhaftes Cover',
+  faulty_synopsis: 'Fehlerhafte Inhaltsangaben',
+  other: 'Sonstige Fehler',
+};
+
+function resolveMediaErrorReasonFromLabel(
+  reason?: string,
+  categoryLabel?: string
+): MediaErrorReasonCode {
+  if (
+    reason === 'faulty_audio' ||
+    reason === 'faulty_video' ||
+    reason === 'faulty_cover' ||
+    reason === 'faulty_synopsis' ||
+    reason === 'other'
+  ) {
+    return reason;
+  }
+  const normalized = (categoryLabel || '').trim().toLowerCase();
+  if (normalized.includes('ton')) return 'faulty_audio';
+  if (normalized.includes('bild')) return 'faulty_video';
+  if (normalized.includes('cover')) return 'faulty_cover';
+  if (normalized.includes('inhalt')) return 'faulty_synopsis';
+  return 'other';
+}
+
+function loadMergedAdminErrorReports(): AdminErrorReportRecord[] {
+  const stored = readJsonFile<AdminErrorReportRecord[]>('error-reports.json', []);
+  const byId = new Map<string, AdminErrorReportRecord>();
+  for (const item of Array.isArray(stored) ? stored : []) {
+    if (!item || typeof item.id !== 'string' || !item.id) continue;
+    byId.set(item.id, {
+      ...item,
+      status: item.status === 'resolved' ? 'resolved' : 'open',
+      reason: resolveMediaErrorReasonFromLabel(item.reason, item.reasonLabel),
+      reasonLabel:
+        item.reasonLabel ||
+        MEDIA_ERROR_REASON_LABELS[resolveMediaErrorReasonFromLabel(item.reason, item.reasonLabel)],
+    });
+  }
+
+  // Merge any historical error report notifications that existed prior to error-reports.json
+  const notifStore = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+  let addedLegacy = false;
+  for (const alert of notifStore.alerts) {
+    if (alert.triggerType !== 'media_error_report' && !alert.isErrorReport) continue;
+    const reportId = (alert.releaseId || alert.id || '').trim();
+    if (!reportId || byId.has(reportId)) continue;
+    const reasonCode = resolveMediaErrorReasonFromLabel(alert.errorReason, alert.errorCategory);
+    const reasonLabel = alert.errorCategory || MEDIA_ERROR_REASON_LABELS[reasonCode];
+    const infoLines = (alert.info || '').split('\n');
+    const customLine = infoLines.find((line) => line.startsWith('Beschreibung: '));
+    const parsedCustom = customLine ? customLine.slice('Beschreibung: '.length).trim() : undefined;
+    byId.set(reportId, {
+      id: reportId,
+      mediaId: alert.reportedMediaId || reportId,
+      mediaTitle:
+        alert.reportedMediaTitle ||
+        alert.seriesTitle.replace(/^\[Fehlermeldung\]\s*/i, '').trim() ||
+        'Unbekanntes Medium',
+      ...(alert.reportedMediaKind ? { mediaKind: alert.reportedMediaKind } : {}),
+      ...(alert.reportedEpisodeCode ? { episodeCode: alert.reportedEpisodeCode } : {}),
+      ...(alert.reportedEpisodeTitle ? { episodeTitle: alert.reportedEpisodeTitle } : {}),
+      reason: reasonCode,
+      reasonLabel,
+      ...(alert.customMessage || parsedCustom
+        ? { customMessage: alert.customMessage || parsedCustom }
+        : {}),
+      reportedBy: alert.reportedBy || 'Benutzer',
+      createdAt: alert.createdAt || new Date().toISOString(),
+      status: alert.errorStatus === 'resolved' ? 'resolved' : 'open',
+    });
+    addedLegacy = true;
+  }
+
+  const sorted = Array.from(byId.values()).sort((a, b) =>
+    (b.createdAt || '').localeCompare(a.createdAt || '')
+  );
+  if (addedLegacy) {
+    writeJsonAtomic('error-reports.json', sorted);
+  }
+  return sorted;
+}
+
+// Authenticated users: Report media / episode error directly to all admins as a labeled Fehlermeldung notification
+app.post('/api/nas/media/report-error', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const reporterUsername = req.nasUsername!;
+  const body = (req.body ?? {}) as {
+    mediaId?: unknown;
+    reason?: unknown;
+    customMessage?: unknown;
+    episode?: unknown;
+  };
+
+  const mediaId = typeof body.mediaId === 'string' ? body.mediaId.trim() : '';
+  if (!mediaId || mediaId.length > 200) {
+    res.status(400).json({ error: 'Ungültige Medien-ID.' });
+    return;
+  }
+
+  const reasonRaw = typeof body.reason === 'string' ? body.reason.trim() : '';
+  if (
+    reasonRaw !== 'faulty_audio' &&
+    reasonRaw !== 'faulty_video' &&
+    reasonRaw !== 'faulty_cover' &&
+    reasonRaw !== 'faulty_synopsis' &&
+    reasonRaw !== 'other'
+  ) {
+    res.status(400).json({ error: 'Bitte eine gültige Fehlerursache auswählen.' });
+    return;
+  }
+
+  const cleanCustomMessage =
+    typeof body.customMessage === 'string' ? body.customMessage.trim() : '';
+  if (cleanCustomMessage.length > 300) {
+    res.status(400).json({ error: 'Die Fehlerbeschreibung darf maximal 300 Zeichen lang sein.' });
+    return;
+  }
+  if (reasonRaw === 'other' && cleanCustomMessage.length === 0) {
+    res.status(400).json({ error: 'Hier bitte Fehler eintragen (maximal 300 Zeichen).' });
+    return;
+  }
+
+  let episodeCode: string | undefined;
+  let episodeTitle: string | undefined;
+  if (body.episode && typeof body.episode === 'object') {
+    const epObj = body.episode as { season?: unknown; episode?: unknown; title?: unknown };
+    const seasonNum = Number(epObj.season);
+    const episodeNum = Number(epObj.episode);
+    if (
+      !Number.isInteger(seasonNum) ||
+      seasonNum <= 0 ||
+      seasonNum > 999 ||
+      !Number.isInteger(episodeNum) ||
+      episodeNum <= 0 ||
+      episodeNum > 9999
+    ) {
+      res.status(400).json({ error: 'Ungültige Episoden-Angabe.' });
+      return;
+    }
+    episodeCode = `S${String(seasonNum).padStart(2, '0')}E${String(episodeNum).padStart(2, '0')}`;
+    if (typeof epObj.title === 'string' && epObj.title.trim()) {
+      episodeTitle = epObj.title.trim().slice(0, 200);
+    }
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const targetMedia = catalog.find((item) => item.id === mediaId);
+  if (!targetMedia) {
+    res.status(404).json({ error: 'Medium auf dem NAS nicht gefunden.' });
+    return;
+  }
+
+  const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const reporterUser = users[reporterUsername];
+  const reporterDisplayName = reporterUser?.displayName || reporterUsername;
+  const adminUsers = Object.values(users).filter((u) => u.role === 'admin');
+  if (adminUsers.length === 0) {
+    res.status(404).json({ error: 'Kein Administrator-Konto für die Fehlermeldung gefunden.' });
+    return;
+  }
+
+  const reasonLabel = MEDIA_ERROR_REASON_LABELS[reasonRaw];
+  const nowIso = new Date().toISOString();
+  const dateStr = nowIso.slice(0, 10);
+  const reportId = `err_report_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+  const subjectLine = episodeCode
+    ? `[Fehlermeldung] ${targetMedia.title} · ${episodeCode}${episodeTitle ? ` – ${episodeTitle}` : ''}`
+    : `[Fehlermeldung] ${targetMedia.title}${targetMedia.year ? ` (${targetMedia.year})` : ''}`;
+
+  const infoLines = [
+    `Fehlerart: ${reasonLabel}`,
+    ...(reasonRaw === 'other' && cleanCustomMessage
+      ? [`Beschreibung: ${cleanCustomMessage}`]
+      : []),
+    `Medium: ${targetMedia.title}${episodeCode ? ` (${episodeCode}${episodeTitle ? ` – ${episodeTitle}` : ''})` : ''}`,
+    `Gemeldet von: ${reporterDisplayName} (${reporterUsername})`,
+  ];
+
+  const reportRecord: AdminErrorReportRecord = {
+    id: reportId,
+    mediaId: targetMedia.id,
+    mediaTitle: targetMedia.title,
+    mediaKind: targetMedia.kind,
+    ...(episodeCode ? { episodeCode } : {}),
+    ...(episodeTitle ? { episodeTitle } : {}),
+    reason: reasonRaw,
+    reasonLabel,
+    ...(reasonRaw === 'other' && cleanCustomMessage ? { customMessage: cleanCustomMessage } : {}),
+    reportedBy: reporterUsername,
+    reportedByDisplayName: reporterDisplayName,
+    createdAt: nowIso,
+    status: 'open',
+  };
+
+  const existingReports = loadMergedAdminErrorReports();
+  writeJsonAtomic('error-reports.json', [reportRecord, ...existingReports].slice(0, 500));
+
+  const store = readJsonFile<NotificationsStore>('notifications.json', {
+    alerts: [],
+    dismissedIds: {},
+  });
+
+  const adminAlerts: NotificationRecord[] = adminUsers.map((admin) => ({
+    id: `${reportId}_${admin.username}`,
+    username: admin.username,
+    seriesTitle: subjectLine,
+    info: infoLines.join('\n'),
+    provider: 'EntenCenter Fehlermeldung',
+    releaseDate: dateStr,
+    releaseId: reportId,
+    createdAt: nowIso,
+    read: false,
+    triggerType: 'media_error_report',
+    senderLabel: `Fehlermeldung · ${reporterDisplayName}`,
+    isErrorReport: true,
+    errorCategory: reasonLabel,
+    errorReason: reasonRaw,
+    errorStatus: 'open',
+    ...(reasonRaw === 'other' && cleanCustomMessage ? { customMessage: cleanCustomMessage } : {}),
+    reportedMediaId: targetMedia.id,
+    reportedMediaTitle: targetMedia.title,
+    reportedMediaKind: targetMedia.kind,
+    ...(episodeCode ? { reportedEpisodeCode: episodeCode } : {}),
+    ...(episodeTitle ? { reportedEpisodeTitle: episodeTitle } : {}),
+    reportedBy: reporterUsername,
+  }));
+
+  store.alerts = [...adminAlerts, ...store.alerts];
+  writeJsonAtomic('notifications.json', store);
+
+  appendWal('MEDIA_ERROR_REPORTED', reporterUsername, {
+    reportId,
+    mediaId: targetMedia.id,
+    title: targetMedia.title,
+    episodeCode,
+    reason: reasonRaw,
+    reasonLabel,
+    notifiedAdmins: adminUsers.map((a) => a.username),
+  });
+  broadcastNasStatus('nas:notifications_updated');
+
+  res.status(201).json({
+    ok: true,
+    reportId,
+    report: reportRecord,
+    notifiedAdmins: adminUsers.length,
+    alerts: store.alerts.filter((a) => a.username === reporterUsername),
+  });
+});
+
+// Admin Only: List all media error reports (supports admin dashboard filtering & trend analytics)
+app.get('/api/nas/admin/error-reports', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const reports = loadMergedAdminErrorReports();
+  res.json({ reports });
+});
+
+// Admin Only: Update status (open / resolved) for an error report
+app.patch(
+  '/api/nas/admin/error-reports/:id',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const actor = requireNasAdmin(req, res);
+    if (!actor) return;
+
+    const reportId = decodeURIComponent(String(req.params.id ?? '')).trim();
+    if (!reportId) {
+      res.status(400).json({ error: 'Fehlermeldungs-ID fehlt.' });
+      return;
+    }
+
+    const statusRaw = (req.body as { status?: unknown } | undefined)?.status;
+    if (statusRaw !== 'open' && statusRaw !== 'resolved') {
+      res.status(400).json({ error: 'Ungültiger Status (nur „open“ oder „resolved“ erlaubt).' });
+      return;
+    }
+
+    const reports = loadMergedAdminErrorReports();
+    const idx = reports.findIndex((r) => r.id === reportId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Fehlermeldung nicht gefunden.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated: AdminErrorReportRecord = {
+      ...reports[idx],
+      status: statusRaw,
+      ...(statusRaw === 'resolved'
+        ? { resolvedAt: nowIso, resolvedBy: actor.displayName || actor.username }
+        : { resolvedAt: undefined, resolvedBy: undefined }),
+    };
+    reports[idx] = updated;
+    writeJsonAtomic('error-reports.json', reports);
+
+    const store = readJsonFile<NotificationsStore>('notifications.json', {
+      alerts: [],
+      dismissedIds: {},
+    });
+    let alertsUpdated = false;
+    for (const alert of store.alerts) {
+      if (
+        (alert.triggerType === 'media_error_report' || alert.isErrorReport) &&
+        (alert.releaseId === reportId || alert.id === reportId)
+      ) {
+        alert.errorStatus = statusRaw;
+        if (statusRaw === 'resolved') {
+          alert.read = true;
+        }
+        alertsUpdated = true;
+      }
+    }
+    if (alertsUpdated) {
+      writeJsonAtomic('notifications.json', store);
+      broadcastNasStatus('nas:notifications_updated');
+    }
+
+    appendWal('ADMIN_ERROR_REPORT_STATUS_UPDATED', actor.username, {
+      reportId,
+      status: statusRaw,
+    });
+
+    res.json({ report: updated, reports });
+  }
+);
+
+// Admin Only: Delete a media error report
+app.delete(
+  '/api/nas/admin/error-reports/:id',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    const actor = requireNasAdmin(req, res);
+    if (!actor) return;
+
+    const reportId = decodeURIComponent(String(req.params.id ?? '')).trim();
+    if (!reportId) {
+      res.status(400).json({ error: 'Fehlermeldungs-ID fehlt.' });
+      return;
+    }
+
+    const reports = loadMergedAdminErrorReports();
+    const nextReports = reports.filter((r) => r.id !== reportId);
+    if (nextReports.length === reports.length) {
+      res.status(404).json({ error: 'Fehlermeldung nicht gefunden.' });
+      return;
+    }
+
+    writeJsonAtomic('error-reports.json', nextReports, {
+      allowEmptyOverwrite: true,
+      allowShrink: true,
+    });
+
+    const store = readJsonFile<NotificationsStore>('notifications.json', {
+      alerts: [],
+      dismissedIds: {},
+    });
+    const prevAlertsLen = store.alerts.length;
+    store.alerts = store.alerts.filter(
+      (alert) =>
+        !(
+          (alert.triggerType === 'media_error_report' || alert.isErrorReport) &&
+          (alert.releaseId === reportId || alert.id === reportId)
+        )
+    );
+    if (store.alerts.length !== prevAlertsLen) {
+      writeJsonAtomic('notifications.json', store, {
+        allowEmptyOverwrite: true,
+        allowShrink: true,
+      });
+      broadcastNasStatus('nas:notifications_updated');
+    }
+
+    appendWal('ADMIN_ERROR_REPORT_DELETED', actor.username, { reportId });
+
+    res.json({ reports: nextReports });
   }
 );
 
