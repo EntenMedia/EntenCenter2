@@ -49,7 +49,7 @@ const DEFAULT_CONFIG: FritzUpnpDiscoveryConfig = {
   updatedBy: null,
 };
 
-export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
+export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = React.memo(({
   token,
   collapsed,
   onToggleCollapse,
@@ -711,4 +711,4 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = ({
       ))}
     </div>
   );
-};
+});

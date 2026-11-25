@@ -255,7 +255,63 @@ interface AndroidBridgeWindow extends Window {
     controlNativeVideoPlayback?: (requestJson: string) => boolean;
     getNativeVideoPlaybackState?: () => string;
     captureNativeVideoFrame?: () => string;
+    startAsyncNasBridgeOp?: (callId: string, op: string, requestJson: string) => boolean;
   };
+  __entencenterResolveNasBridgeOp?: (callId: string, resultJson: string) => void;
+}
+
+const pendingAsyncNasBridgeOps = new Map<
+  string,
+  { resolve: (raw: string) => void; timer: number }
+>();
+let asyncNasBridgeSeq = 0;
+
+function ensureAsyncNasBridgeResolver(): void {
+  if (typeof window === 'undefined') return;
+  const win = window as AndroidBridgeWindow;
+  if (!win.__entencenterResolveNasBridgeOp) {
+    win.__entencenterResolveNasBridgeOp = (callId: string, resultJson: string) => {
+      const pending = pendingAsyncNasBridgeOps.get(callId);
+      if (!pending) return;
+      pendingAsyncNasBridgeOps.delete(callId);
+      window.clearTimeout(pending.timer);
+      pending.resolve(resultJson || '');
+    };
+  }
+}
+
+async function invokeAndroidNasBridgeOp(
+  op: 'readNasFile' | 'writeNasFile' | 'browseNasDirectories' | 'browseFritzNasDirectories',
+  payloadJson: string,
+  syncFallback: () => string | undefined
+): Promise<string> {
+  if (typeof window === 'undefined') return '';
+  const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+  if (bridge?.startAsyncNasBridgeOp) {
+    ensureAsyncNasBridgeResolver();
+    const callId = `nas_op_${++asyncNasBridgeSeq}_${Date.now()}`;
+    return await new Promise<string>((resolve) => {
+      const timer = window.setTimeout(() => {
+        pendingAsyncNasBridgeOps.delete(callId);
+        resolve(JSON.stringify({ ok: false, error: 'Zeitüberschreitung bei nativer NAS-Bridge-Abfrage.' }));
+      }, 35000);
+      pendingAsyncNasBridgeOps.set(callId, { resolve, timer });
+      try {
+        const accepted = bridge.startAsyncNasBridgeOp!(callId, op, payloadJson);
+        if (!accepted) {
+          pendingAsyncNasBridgeOps.delete(callId);
+          window.clearTimeout(timer);
+          resolve(syncFallback() || '');
+        }
+      } catch {
+        pendingAsyncNasBridgeOps.delete(callId);
+        window.clearTimeout(timer);
+        resolve(syncFallback() || '');
+      }
+    });
+  }
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+  return syncFallback() || '';
 }
 
 export function getPreferredAlternativePort(): number {
@@ -2911,15 +2967,21 @@ export async function browseNasDirectoryTree(request: {
         domainOrWorkgroup: request.domainOrWorkgroup ?? '',
         useTls: Boolean(request.useTls),
       });
-      const invokeNativeBrowse = () => {
-        const raw = bridge?.browseNasDirectories
-          ? bridge.browseNasDirectories(bridgePayload)
+      const invokeNativeBrowse = async () => {
+        const op = bridge?.browseNasDirectories
+          ? 'browseNasDirectories'
           : shouldUseNativeFritzBridge && bridge?.browseFritzNasDirectories
-            ? bridge.browseFritzNasDirectories(bridgePayload)
-            : '';
+            ? 'browseFritzNasDirectories'
+            : null;
+        if (!op) return null;
+        const raw = await invokeAndroidNasBridgeOp(op, bridgePayload, () =>
+          op === 'browseNasDirectories'
+            ? bridge?.browseNasDirectories?.(bridgePayload)
+            : bridge?.browseFritzNasDirectories?.(bridgePayload)
+        );
         return raw ? (JSON.parse(raw) as NasBrowseTreeResult) : null;
       };
-      let parsed = invokeNativeBrowse();
+      let parsed = await invokeNativeBrowse();
       const warnLower = (parsed?.warning ?? '').toLowerCase();
       if (
         parsed?.source === 'nas_template' &&
@@ -2935,7 +2997,7 @@ export async function browseNasDirectoryTree(request: {
           password: effectiveSmbPass || effectiveFritzPass,
           useTls: request.useTls,
         }).catch(() => null);
-        const retryParsed = invokeNativeBrowse();
+        const retryParsed = await invokeNativeBrowse();
         if (retryParsed && retryParsed.source !== 'nas_template') {
           parsed = retryParsed;
         }
@@ -4458,7 +4520,10 @@ export async function writeFileToNasBridge(
     try {
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
       if (bridge?.writeNasFile) {
-        const raw = bridge.writeNasFile(JSON.stringify(payload));
+        const serialized = JSON.stringify(payload);
+        const raw = await invokeAndroidNasBridgeOp('writeNasFile', serialized, () =>
+          bridge.writeNasFile?.(serialized)
+        );
         if (raw) {
           return JSON.parse(raw) as NasStorageWriteFileResult;
         }
@@ -4528,7 +4593,10 @@ export async function readFileFromNasBridge(
     try {
       const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
       if (bridge?.readNasFile) {
-        const raw = bridge.readNasFile(JSON.stringify(payload));
+        const serialized = JSON.stringify(payload);
+        const raw = await invokeAndroidNasBridgeOp('readNasFile', serialized, () =>
+          bridge.readNasFile?.(serialized)
+        );
         if (raw) return JSON.parse(raw) as NasStorageReadFileResult;
       }
     } catch (err) {

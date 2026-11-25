@@ -154,6 +154,8 @@ class MainActivity : ComponentActivity() {
 
     @Volatile
     private var lastInsetsJson: String = "{}"
+    private var pendingInsetsRunnable: Runnable? = null
+    private val nasBridgeIoExecutor = Executors.newFixedThreadPool(4)
 
     private val voiceRecognitionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -389,7 +391,14 @@ class MainActivity : ComponentActivity() {
                     WindowInsetsCompat.Type.displayCutout() or
                     WindowInsetsCompat.Type.ime()
             )
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            if (
+                view.paddingLeft != bars.left ||
+                view.paddingTop != bars.top ||
+                view.paddingRight != bars.right ||
+                view.paddingBottom != bars.bottom
+            ) {
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            }
             updateDisplayInsetsSnapshot(bars.top, bars.bottom, bars.left, bars.right)
             windowInsets
         }
@@ -565,6 +574,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        pendingInsetsRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingInsetsRunnable = null
+        runCatching { nasBridgeIoExecutor.shutdownNow() }
         runCatching { releaseNativeExoPlayer() }
         runCatching { localProxyServer.stop() }
         runCatching { chromecastHelper.destroy() }
@@ -1199,15 +1211,23 @@ class MainActivity : ComponentActivity() {
             .put("leftInsetDp", (leftPx / density).toInt())
             .put("rightInsetDp", (rightPx / density).toInt())
             .toString()
+        if (payload == lastInsetsJson) {
+            return
+        }
         lastInsetsJson = payload
 
         if (::webView.isInitialized && !isDestroyed && !isFinishing) {
-            webView.post {
-                if (!isDestroyed && !isFinishing) {
-                    val js = "window.__entencenterNativeInsets=$payload;window.dispatchEvent(new Event('entencenter-native-insets'));"
+            pendingInsetsRunnable?.let { mainHandler.removeCallbacks(it) }
+            val task = Runnable {
+                pendingInsetsRunnable = null
+                if (!isDestroyed && !isFinishing && ::webView.isInitialized) {
+                    val latest = lastInsetsJson
+                    val js = "window.__entencenterNativeInsets=$latest;window.dispatchEvent(new Event('entencenter-native-insets'));"
                     webView.evaluateJavascript(js, null)
                 }
             }
+            pendingInsetsRunnable = task
+            mainHandler.postDelayed(task, 50L)
         }
     }
 
@@ -1746,6 +1766,41 @@ class MainActivity : ComponentActivity() {
             } else {
                 NasProtocolProbeHelper.readSmbFileJson(raw, getAllowSelfSignedFlag(), ::configureHttpUrlConnectionTrust)
             }
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun startAsyncNasBridgeOp(callId: String?, op: String?, requestJson: String?): Boolean {
+            val cleanCallId = callId?.trim() ?: ""
+            val cleanOp = op?.trim() ?: ""
+            if (cleanCallId.isEmpty() || cleanOp.isEmpty()) return false
+            val raw = requestJson ?: "{}"
+            nasBridgeIoExecutor.execute {
+                val resultJson = try {
+                    when (cleanOp) {
+                        "readNasFile" -> readNasFile(raw)
+                        "writeNasFile" -> writeNasFile(raw)
+                        "browseNasDirectories" -> browseNasDirectories(raw)
+                        "browseFritzNasDirectories" -> browseFritzNasDirectories(raw)
+                        else -> JSONObject().put("ok", false).put("error", "Unbekannte Bridge-Operation: $cleanOp").toString()
+                    }
+                } catch (e: Exception) {
+                    JSONObject().put("ok", false).put("error", e.message ?: "Native Bridge-Fehler").toString()
+                }
+                if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+                    webView.post {
+                        if (!isDestroyed && !isFinishing && ::webView.isInitialized) {
+                            val idLit = JSONObject.quote(cleanCallId)
+                            val resLit = JSONObject.quote(resultJson)
+                            webView.evaluateJavascript(
+                                "window.__entencenterResolveNasBridgeOp&&window.__entencenterResolveNasBridgeOp($idLit,$resLit);",
+                                null
+                            )
+                        }
+                    }
+                }
+            }
+            return true
         }
 
         @Keep

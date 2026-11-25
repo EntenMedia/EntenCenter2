@@ -178,7 +178,7 @@ const PROFILE_PROTOCOL_OPTIONS: Array<{
   { id: 'fritz_upnp', label: 'FRITZ!Box UPnP / TR-064 / FRITZ!NAS', defaultPort: '49443', defaultTls: true },
 ];
 
-export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps> = ({
+export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps> = React.memo(({
   token,
   collapsed,
   onToggleCollapse,
@@ -2506,4 +2506,4 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
       )}
     </section>
   );
-};
+});

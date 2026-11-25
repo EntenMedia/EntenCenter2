@@ -50,7 +50,7 @@ const EMPTY_STATUS: AdminTmdbConfigStatus = {
   updatedBy: null,
 };
 
-export const AdminTmdbSettingsSection: React.FC<AdminTmdbSettingsSectionProps> = ({
+export const AdminTmdbSettingsSection: React.FC<AdminTmdbSettingsSectionProps> = React.memo(({
   token,
   username,
   collapsed,
@@ -732,4 +732,4 @@ export const AdminTmdbSettingsSection: React.FC<AdminTmdbSettingsSectionProps> =
       )}
     </section>
   );
-};
+});

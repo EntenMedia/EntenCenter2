@@ -4342,6 +4342,84 @@ export default function App() {
     ]
   );
 
+  const libraryItemsRef = useRef<NasMediaItem[]>(libraryItems);
+  libraryItemsRef.current = libraryItems;
+  const handlePlayItemRef = useRef(handlePlayItem);
+  handlePlayItemRef.current = handlePlayItem;
+
+  const handleAdminAssistantAvatarUpdated = useCallback((nextAvatarUrl: string) => {
+    setAssistantAvatarUrl(nextAvatarUrl);
+  }, []);
+
+  const handleAdminNotificationsBroadcasted = useCallback(() => {
+    if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      const nextAlerts = readBridgeNotifications();
+      setNotifications((prev) => {
+        if (
+          prev.length === nextAlerts.length &&
+          prev.every(
+            (item, idx) =>
+              item.id === nextAlerts[idx]?.id &&
+              item.read === nextAlerts[idx]?.read &&
+              item.createdAt === nextAlerts[idx]?.createdAt &&
+              item.info === nextAlerts[idx]?.info &&
+              item.seriesTitle === nextAlerts[idx]?.seriesTitle
+          )
+        ) {
+          return prev;
+        }
+        return nextAlerts;
+      });
+      return;
+    }
+    void fetch('/api/nas/notifications', {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { alerts?: NasNotification[] } | null) => {
+        if (data && Array.isArray(data.alerts)) {
+          const nextAlerts = data.alerts;
+          setNotifications((prev) => {
+            if (
+              prev.length === nextAlerts.length &&
+              prev.every(
+                (item, idx) =>
+                  item.id === nextAlerts[idx]?.id &&
+                  item.read === nextAlerts[idx]?.read &&
+                  item.createdAt === nextAlerts[idx]?.createdAt &&
+                  item.info === nextAlerts[idx]?.info &&
+                  item.seriesTitle === nextAlerts[idx]?.seriesTitle
+              )
+            ) {
+              return prev;
+            }
+            return nextAlerts;
+          });
+        }
+      })
+      .catch(() => {});
+  }, [token]);
+
+  const handleAdminProfileUpdated = useCallback(
+    (newToken: string, updatedUser: NasUser) => {
+      persistStoredSession(newToken, updatedUser);
+      setToken(newToken);
+      setUser(updatedUser);
+      void loadAllNasData(newToken);
+    },
+    [loadAllNasData]
+  );
+
+  const handleAdminNasItemsAdded = useCallback(() => {
+    if (token) void loadAllNasData(token);
+  }, [loadAllNasData, token]);
+
+  const handleAdminPlayMediaId = useCallback((mediaId: string) => {
+    const match = libraryItemsRef.current.find((item) => item.id === mediaId);
+    if (match) handlePlayItemRef.current(match);
+  }, []);
+
   const handleLaunchExternalM3u = (item: NasMediaItem) => {
     if (isNativeAndroidShell() && item.mediaUrl) {
       const mime =
@@ -7225,39 +7303,11 @@ export default function App() {
                 assistantAvatarUrl={assistantAvatarUrl}
                 activeTab={adminActiveTab}
                 onActiveTabChange={setAdminActiveTab}
-                onAssistantAvatarUpdated={(nextAvatarUrl) => {
-                  setAssistantAvatarUrl(nextAvatarUrl);
-                }}
-                onNotificationsBroadcasted={() => {
-                  if (!token) return;
-                  if (isLocalFallbackToken(token)) {
-                    setNotifications(readBridgeNotifications());
-                    return;
-                  }
-                  void fetch('/api/nas/notifications', {
-                    headers: { Authorization: `Bearer ${token}` },
-                  })
-                    .then((r) => (r.ok ? r.json() : null))
-                    .then((data: { alerts?: NasNotification[] } | null) => {
-                      if (data && Array.isArray(data.alerts)) {
-                        setNotifications(data.alerts);
-                      }
-                    })
-                    .catch(() => {});
-                }}
-                onProfileUpdated={(newToken, updatedUser) => {
-                  persistStoredSession(newToken, updatedUser);
-                  setToken(newToken);
-                  setUser(updatedUser);
-                  void loadAllNasData(newToken);
-                }}
-                onNasItemsAdded={() => {
-                  if (token) void loadAllNasData(token);
-                }}
-                onPlayMediaId={(mediaId) => {
-                  const match = libraryItems.find((item) => item.id === mediaId);
-                  if (match) handlePlayItem(match);
-                }}
+                onAssistantAvatarUpdated={handleAdminAssistantAvatarUpdated}
+                onNotificationsBroadcasted={handleAdminNotificationsBroadcasted}
+                onProfileUpdated={handleAdminProfileUpdated}
+                onNasItemsAdded={handleAdminNasItemsAdded}
+                onPlayMediaId={handleAdminPlayMediaId}
               />
             )}
 

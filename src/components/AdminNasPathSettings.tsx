@@ -65,7 +65,7 @@ const MEDIA_KIND_PATH_LABELS: Array<{ kind: MediaKind; label: string }> = [
   { kind: 'other', label: 'Dokumente / Sonstiges' },
 ];
 
-export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
+export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = React.memo(({
   token,
   onPathsSaved,
   collapsed,
@@ -579,4 +579,4 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = ({
       )}
     </section>
   );
-};
+});
