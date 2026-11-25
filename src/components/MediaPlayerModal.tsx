@@ -61,6 +61,7 @@ import {
   openNativeExternalPlayer,
   startNativeInAppVideoPlayback,
 } from '../lib/nasClient';
+import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFallback';
 import { LiveClockBadge } from './LiveClockBadge';
 
 export type PlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
@@ -285,6 +286,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const [deviceMode, setDeviceMode] = useState<PlayerDeviceMode>(() => detectPlayerDeviceMode());
   const [isPlaying, setIsPlaying] = useState(true);
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
   const [currentMin, setCurrentMin] = useState(initialStartMin);
   const [simulatedSec, setSimulatedSec] = useState(initialStartMin * 60);
   const [selectedAudio, setSelectedAudio] = useState(item.audioTracks[0] ?? 'Standard');
@@ -346,8 +349,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }>({ audio: [], subtitle: [] });
   const triedNativeUrlsRef = useRef<Set<string>>(new Set());
   const triedWebFallbackUrlsRef = useRef<Set<string>>(new Set());
+  const triedMseUrlsRef = useRef<Set<string>>(new Set());
   const nativeErrorHandledForUrlRef = useRef<string | null>(null);
+  const nativeErrorReasonRef = useRef<string | null>(null);
   const nativeOfflineUploadCacheRef = useRef<Map<string, string>>(new Map());
+  const mseCleanupRef = useRef<(() => void) | null>(null);
+  const [mseFallbackActive, setMseFallbackActive] = useState(false);
+  const mseFallbackActiveRef = useRef(false);
+  mseFallbackActiveRef.current = mseFallbackActive;
+  const [mseWarningNotice, setMseWarningNotice] = useState<string | null>(null);
   const videoHealthTimerRef = useRef<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -612,9 +622,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       controlNativeInAppVideoPlayback({ action: 'stop' });
       setNativeVideoActive(false);
     }
+    mseCleanupRef.current?.();
+    mseCleanupRef.current = null;
+    mseFallbackActiveRef.current = false;
+    setMseFallbackActive(false);
+    setMseWarningNotice(null);
     triedNativeUrlsRef.current.clear();
     triedWebFallbackUrlsRef.current.clear();
+    triedMseUrlsRef.current.clear();
     nativeErrorHandledForUrlRef.current = null;
+    nativeErrorReasonRef.current = null;
     setPlaybackErrorDetail(null);
     setNativeVideoTracks({ audio: [], subtitle: [] });
     setIsPlaying(true);
@@ -690,12 +707,88 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         window.clearTimeout(videoHealthTimerRef.current);
         videoHealthTimerRef.current = null;
       }
+      mseCleanupRef.current?.();
+      mseCleanupRef.current = null;
       document.documentElement.removeAttribute('data-native-video');
       if (nativePlayerAvailable) {
         controlNativeInAppVideoPlayback({ action: 'stop' });
       }
     };
   }, [nativePlayerAvailable]);
+
+  useEffect(() => {
+    if (!mseFallbackActive || nativeVideoActive || !isUploadedVideo || !activeMediaUrl || realMediaFallback) {
+      mseCleanupRef.current?.();
+      mseCleanupRef.current = null;
+      return;
+    }
+    const videoEl = videoElRef.current;
+    if (!videoEl) return;
+
+    const resumeSec =
+      realMediaSecRef.current > 5
+        ? realMediaSecRef.current
+        : initialStartMinRef.current > 0
+          ? initialStartMinRef.current * 60
+          : 0;
+    setMediaBuffering(true);
+    const { cleanup } = startMp4MsePlayback({
+      url: activeMediaUrl,
+      videoEl,
+      resumeSec,
+      onReady: (info) => {
+        setMediaBuffering(false);
+        setPlaybackErrorDetail(null);
+        if (info.durationSec > 0) {
+          setRealMediaDurationSec((prev) => (prev > 0 ? prev : info.durationSec));
+        }
+        if (isPlayingRef.current && videoEl.paused) {
+          void videoEl.play().catch(() => {
+            // Autoplay ggf. blockiert
+          });
+        }
+      },
+      onWarning: (msg) => {
+        setMseWarningNotice(msg);
+      },
+      onError: (mseErrMsg) => {
+        if (mseCleanupRef.current === cleanup) {
+          mseCleanupRef.current = null;
+        }
+        mseFallbackActiveRef.current = false;
+        setMseFallbackActive(false);
+        if (canBackendTranscodeRef.current && !isTranscodingActiveRef.current) {
+          const nextResume =
+            realMediaSecRef.current > 5
+              ? realMediaSecRef.current
+              : initialStartMinRef.current > 0
+                ? initialStartMinRef.current * 60
+                : 0;
+          setMediaBuffering(true);
+          setRealMediaFallback(false);
+          setPlaybackErrorDetail(null);
+          setTranscodeMode('transcode');
+          if (nextResume > 0) {
+            setTranscodeStartSec(nextResume);
+          }
+          return;
+        }
+        const combined = Array.from(
+          new Set([nativeErrorReasonRef.current, mseErrMsg].filter((v): v is string => Boolean(v)))
+        ).join(' · ');
+        setPlaybackErrorDetail(combined || mseErrMsg);
+        setMediaBuffering(false);
+        setRealMediaFallback(true);
+      },
+    });
+    mseCleanupRef.current = cleanup;
+    return () => {
+      cleanup();
+      if (mseCleanupRef.current === cleanup) {
+        mseCleanupRef.current = null;
+      }
+    };
+  }, [mseFallbackActive, nativeVideoActive, isUploadedVideo, activeMediaUrl, realMediaFallback]);
 
   useEffect(() => {
     if (!isUploadedVideo || !activeMediaUrl || realMediaFallback) {
@@ -1014,6 +1107,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         window.clearTimeout(videoHealthTimerRef.current);
         videoHealthTimerRef.current = null;
       }
+      if (mseFallbackActiveRef.current) {
+        mseCleanupRef.current?.();
+        mseCleanupRef.current = null;
+        mseFallbackActiveRef.current = false;
+        setMseFallbackActive(false);
+      }
       const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
       const errCode = mediaEl?.error?.code;
       const mediaErrText =
@@ -1028,6 +1127,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               : errCode === 4
                 ? 'Stream oder MP4-Codec im Web-Decoder nicht unterstützt (MEDIA_ERR_SRC_NOT_SUPPORTED)'
                 : null);
+
+      const combinedErrText =
+        Array.from(
+          new Set(
+            [nativeErrorReasonRef.current, mediaErrText].filter((v): v is string => Boolean(v))
+          )
+        ).join(' · ') || null;
 
       const resumeSec =
         realMediaSec > 5
@@ -1047,7 +1153,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             void escalateBlobToNativeExoPlayer(activeMediaUrl, resumeSec).then((ok) => {
               if (!ok) {
                 setMediaBuffering(false);
-                if (mediaErrText) setPlaybackErrorDetail(mediaErrText);
+                if (combinedErrText) setPlaybackErrorDetail(combinedErrText);
                 setRealMediaFallback(true);
               }
             });
@@ -1058,6 +1164,21 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             return;
           }
         }
+      }
+
+      if (
+        isUploadedVideo &&
+        activeMediaUrl &&
+        !isTranscodingActive &&
+        !triedMseUrlsRef.current.has(activeMediaUrl) &&
+        canAttemptMp4MseFallback(activeMediaUrl, mimeHint, mediaCandidates)
+      ) {
+        triedMseUrlsRef.current.add(activeMediaUrl);
+        setMseWarningNotice(null);
+        setRealMediaFallback(false);
+        setMediaBuffering(true);
+        setMseFallbackActive(true);
+        return;
       }
 
       if (canBackendTranscode && !isTranscodingActive) {
@@ -1076,8 +1197,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         return;
       }
 
-      if (mediaErrText) {
-        setPlaybackErrorDetail(mediaErrText);
+      if (combinedErrText) {
+        setPlaybackErrorDetail(combinedErrText);
       }
       setMediaBuffering(false);
       setRealMediaFallback(true);
@@ -1089,6 +1210,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       isTranscodingActive,
       isUploadedVideo,
       item.totalDurationMinutes,
+      mediaCandidates,
+      mimeHint,
       nativePlayerAvailable,
       realMediaSec,
       startNativePlaybackForUrl,
@@ -1109,6 +1232,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         if (failedUrl) {
           nativeErrorHandledForUrlRef.current = failedUrl;
         }
+        nativeErrorReasonRef.current = detail.error;
         nativeVideoActiveRef.current = false;
         controlNativeInAppVideoPlayback({ action: 'stop' });
         setNativeVideoActive(false);
@@ -1711,7 +1835,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             <video
               key={activeMediaUrl}
               ref={videoElRef}
-              src={activeMediaUrl}
+              src={mseFallbackActive ? undefined : activeMediaUrl}
               poster={item.coverUrl || undefined}
               autoPlay
               playsInline
@@ -1876,9 +2000,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           <div className="absolute top-20 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-xl bg-black/80 border border-amber-400/40 text-xs text-amber-200 pointer-events-none flex items-center gap-2">
             <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
             <span>
-              {isTranscodingActive
-                ? 'Live-Konvertierung für Player wird gepuffert…'
-                : 'NAS-Stream wird gepuffert…'}
+              {mseFallbackActive
+                ? 'MP4-Container wird per MSE vorbereitet…'
+                : isTranscodingActive
+                  ? 'Live-Konvertierung für Player wird gepuffert…'
+                  : 'NAS-Stream wird gepuffert…'}
             </span>
           </div>
         )}
@@ -1903,9 +2029,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  mseCleanupRef.current?.();
+                  mseCleanupRef.current = null;
+                  mseFallbackActiveRef.current = false;
+                  setMseFallbackActive(false);
+                  setMseWarningNotice(null);
                   triedNativeUrlsRef.current.clear();
                   triedWebFallbackUrlsRef.current.clear();
+                  triedMseUrlsRef.current.clear();
                   nativeErrorHandledForUrlRef.current = null;
+                  nativeErrorReasonRef.current = null;
                   setPlaybackErrorDetail(null);
                   setTranscodeMode('auto');
                   setTranscodeStartSec(0);
@@ -2256,6 +2389,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           {/* Lokale Screenshot-Rückmeldung, Offline-Status, Chromecast- oder Smart-Home-Hinweis nur im HUD */}
           {(item.isOfflinePlayback ||
             isTranscodingActive ||
+            mseFallbackActive ||
+            mseWarningNotice ||
             screenshotNotice ||
             screenshotError ||
             isCastConnected ||
@@ -2270,6 +2405,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 >
                   <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   <span>Offline vom Gerät</span>
+                </div>
+              )}
+              {mseFallbackActive && !realMediaFallback && (
+                <div
+                  role="status"
+                  className="px-3 py-1.5 rounded-lg bg-black/80 border border-amber-400/50 text-xs text-amber-200 flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>{mseWarningNotice || 'MP4-MSE-Remux aktiv'}</span>
                 </div>
               )}
               {isTranscodingActive && !realMediaFallback && (

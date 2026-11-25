@@ -42,8 +42,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -56,12 +58,15 @@ import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.webkit.WebViewAssetLoader
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -119,6 +124,13 @@ class MainActivity : ComponentActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var exoPlayer: ExoPlayer? = null
+    private var exoPreferSoftwareRenderers: Boolean = false
+    private var nativeSoftwareRetryAttempted: Boolean = false
+    private var nativeCurrentResumeSec: Double = 0.0
+    private var nativeCurrentRate: Float = 1.0f
+    private var nativeCurrentMuted: Boolean = false
+    private var nativeCurrentVolume: Float = 1.0f
+    private var nativeCurrentMimeType: String? = null
     @Volatile
     private var nativeVideoActive: Boolean = false
     @Volatile
@@ -645,7 +657,7 @@ class MainActivity : ComponentActivity() {
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         configureHttpUrlConnectionTrust(this)
                         connectTimeout = 15000
-                        readTimeout = 30000
+                        readTimeout = 45000
                         instanceFollowRedirects = false
                         useCaches = false
                         requestMethod = method
@@ -844,8 +856,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun ensureExoPlayerOnMain(): ExoPlayer {
-        exoPlayer?.let { return it }
+    private fun buildMediaItemForNativePlayback(url: String, mimeType: String?): MediaItem {
+        val builder = MediaItem.Builder().setUri(url)
+        val normalized = mimeType?.trim()?.lowercase(Locale.US)
+        // Progressive Formate (MP4/MKV/MOV/TS/AVI) bewusst per DefaultExtractorsFactory sniffen lassen;
+        // expliziten MIME-Typ nur für adaptive Streams setzen.
+        if (normalized in setOf(
+                MimeTypes.APPLICATION_M3U8,
+                "application/x-mpegurl",
+                MimeTypes.APPLICATION_MPD,
+                MimeTypes.APPLICATION_SS
+            )
+        ) {
+            builder.setMimeType(normalized)
+        }
+        return builder.build()
+    }
+
+    private fun ensureExoPlayerOnMain(preferSoftware: Boolean = exoPreferSoftwareRenderers): ExoPlayer {
+        val existing = exoPlayer
+        if (existing != null && exoPreferSoftwareRenderers == preferSoftware) {
+            return existing
+        }
+        if (existing != null) {
+            runCatching {
+                existing.stop()
+                existing.release()
+            }
+            exoPlayer = null
+        }
+        exoPreferSoftwareRenderers = preferSoftware
+
         val httpFactory = LanTrustHttpDataSourceFactory()
         val dataSourceFactory: DataSource.Factory = DefaultDataSource.Factory(this, httpFactory)
         val extractorsFactory = DefaultExtractorsFactory()
@@ -853,8 +894,35 @@ class MainActivity : ComponentActivity() {
             .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
 
-        val created = ExoPlayer.Builder(this)
+        val renderersFactory = NextRenderersFactory(this)
+            .setExtensionRendererMode(
+                if (preferSoftware) {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+                } else {
+                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                }
+            )
+            .setEnableDecoderFallback(true)
+
+        val trackSelector = DefaultTrackSelector(this).apply {
+            parameters = buildUponParameters()
+                .setExceedVideoConstraintsIfNecessary(true)
+                .setExceedAudioConstraintsIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(true)
+                .setTunnelingEnabled(false)
+                .build()
+        }
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        val created = ExoPlayer.Builder(this, renderersFactory)
+            .setTrackSelector(trackSelector)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
             .build().apply {
             setVideoTextureView(nativeTextureView)
             addListener(object : Player.Listener {
@@ -888,6 +956,30 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    if (nativeVideoActive && !exoPreferSoftwareRenderers && !nativeSoftwareRetryAttempted && nativeVideoUrl.isNotBlank()) {
+                        nativeSoftwareRetryAttempted = true
+                        val resumeAtMs = maxOf(0L, currentPosition).takeIf { it > 1000L }
+                            ?: (nativeCurrentResumeSec * 1000.0).toLong()
+                        val retryUrl = nativeVideoUrl
+                        val retryMime = nativeCurrentMimeType
+                        mainHandler.post {
+                            if (isDestroyed || isFinishing || !nativeVideoActive) return@post
+                            val swPlayer = ensureExoPlayerOnMain(preferSoftware = true)
+                            nativeVideoLastError = null
+                            nativeVideoErrorDispatched = false
+                            swPlayer.setMediaItem(buildMediaItemForNativePlayback(retryUrl, retryMime))
+                            swPlayer.playbackParameters = PlaybackParameters(nativeCurrentRate)
+                            swPlayer.volume = if (nativeCurrentMuted) 0f else nativeCurrentVolume
+                            swPlayer.prepare()
+                            if (resumeAtMs > 500L) {
+                                swPlayer.seekTo(resumeAtMs)
+                            }
+                            swPlayer.playWhenReady = true
+                            dispatchNativePlayerState()
+                        }
+                        return
+                    }
+
                     val chain = mutableListOf<String>()
                     var cur: Throwable? = error
                     var depth = 0
@@ -1954,7 +2046,14 @@ class MainActivity : ComponentActivity() {
 
             mainHandler.post {
                 if (isDestroyed || isFinishing) return@post
-                val player = ensureExoPlayerOnMain()
+                nativeSoftwareRetryAttempted = false
+                nativeCurrentResumeSec = startSec
+                nativeCurrentRate = playbackRate
+                nativeCurrentMuted = muted
+                nativeCurrentVolume = volume
+                nativeCurrentMimeType = safeMime
+
+                val player = ensureExoPlayerOnMain(preferSoftware = false)
                 nativeVideoActive = true
                 nativeVideoUrl = url
                 nativeVideoLastError = null
@@ -1965,11 +2064,7 @@ class MainActivity : ComponentActivity() {
                 rootContainer.setBackgroundColor(Color.BLACK)
                 webView.setBackgroundColor(Color.TRANSPARENT)
 
-                val itemBuilder = MediaItem.Builder().setUri(url)
-                if (safeMime != null) {
-                    itemBuilder.setMimeType(safeMime)
-                }
-                player.setMediaItem(itemBuilder.build())
+                player.setMediaItem(buildMediaItemForNativePlayback(url, safeMime))
                 player.playbackParameters = PlaybackParameters(playbackRate)
                 player.volume = if (muted) 0f else volume
                 player.prepare()

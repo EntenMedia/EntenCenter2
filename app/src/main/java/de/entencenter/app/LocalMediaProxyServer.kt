@@ -173,6 +173,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                         "Access-Control-Allow-Origin: *\r\n" +
                         "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n" +
                         "Access-Control-Allow-Headers: Range, Content-Type\r\n" +
+                        "Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type\r\n" +
                         "Connection: close\r\n\r\n"
                     ).toByteArray(Charsets.UTF_8)
                 output.write(resp)
@@ -297,7 +298,12 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                     if (code in 200..299 && !isInvalidErrorPayload) {
                         val transientSmbTimeout = smbErr?.let {
                             it.contains("Timeout", ignoreCase = true) ||
-                                it.contains("Stream", ignoreCase = true)
+                                it.contains("Stream", ignoreCase = true) ||
+                                it.contains("reset", ignoreCase = true) ||
+                                it.contains("closed", ignoreCase = true) ||
+                                it.contains("Broken", ignoreCase = true) ||
+                                it.contains("EOF", ignoreCase = true) ||
+                                it.contains("Socket", ignoreCase = true)
                         } == true
                         if (!transientSmbTimeout) {
                             entry.smbUnavailable = true
@@ -320,6 +326,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                                 sb.append("Content-Type: ").append(entry.mimeType).append("\r\n")
                                 sb.append("Accept-Ranges: bytes\r\n")
                                 sb.append("Access-Control-Allow-Origin: *\r\n")
+                                sb.append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type\r\n")
                                 sb.append("Content-Range: bytes ").append(reqStart).append('-').append(effEnd).append('/').append(contentLen).append("\r\n")
                                 sb.append("Content-Length: ").append(bytesToSend).append("\r\n")
                                 sb.append("Connection: close\r\n\r\n")
@@ -332,15 +339,27 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                                 output.flush()
                                 return
                             }
-                            if (reqStart > 0L) {
+                            if (reqStart > 8L * 1024L * 1024L) {
                                 sendSimpleResponse(
                                     output,
                                     416,
                                     "Range Not Satisfiable",
                                     "text/plain",
-                                    "Upstream FRITZ!NAS stream does not support arbitrary offset seeking without Content-Length"
+                                    "Upstream FRITZ!NAS stream does not support large offset seeking without Content-Length"
                                 )
                                 return
+                            }
+                            if (reqStart > 0L && !isHead && upstreamStream != null) {
+                                if (!skipExactBytes(upstreamStream, reqStart)) {
+                                    sendSimpleResponse(
+                                        output,
+                                        416,
+                                        "Range Not Satisfiable",
+                                        "text/plain",
+                                        "Requested byte offset exceeds FRITZ!NAS stream length"
+                                    )
+                                    return
+                                }
                             }
                         }
 
@@ -350,6 +369,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                         sb.append("Content-Type: ").append(entry.mimeType).append("\r\n")
                         sb.append("Accept-Ranges: ").append(if (contentLen > 0L || code == 206) "bytes" else "none").append("\r\n")
                         sb.append("Access-Control-Allow-Origin: *\r\n")
+                        sb.append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type\r\n")
                         if (!contentRange.isNullOrBlank()) {
                             sb.append("Content-Range: ").append(contentRange).append("\r\n")
                         }
@@ -475,6 +495,10 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         }
         val totalSize = entry.file.length()
         val (rangeStart, rangeEnd) = parseRangeHeader(rangeHeader)
+        if (rangeHeader != null && totalSize > 0L && rangeStart != null && rangeStart >= totalSize) {
+            sendRangeNotSatisfiable(output, totalSize)
+            return
+        }
         val startByte = if (totalSize <= 0L) 0L else (rangeStart ?: 0L).coerceIn(0L, totalSize - 1L)
         val endByte = if (totalSize <= 0L) -1L else (rangeEnd ?: (totalSize - 1L)).coerceIn(startByte, totalSize - 1L)
 
@@ -573,6 +597,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         sb.append("Access-Control-Allow-Origin: *\r\n")
         sb.append("Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n")
         sb.append("Access-Control-Allow-Headers: Range, Content-Type\r\n")
+        sb.append("Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type\r\n")
         sb.append("Cache-Control: no-store\r\n")
         if (isPartial) {
             sb.append("Content-Range: bytes ").append(startByte).append('-').append(endByte).append('/').append(totalSize).append("\r\n")
@@ -596,6 +621,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                 "Access-Control-Allow-Origin: *\r\n" +
                 "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n" +
                 "Access-Control-Allow-Headers: Range, Content-Type\r\n" +
+                "Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges, Content-Type\r\n" +
                 "Content-Length: ${bytes.size}\r\n" +
                 "Connection: close\r\n\r\n"
             ).toByteArray(Charsets.UTF_8)
