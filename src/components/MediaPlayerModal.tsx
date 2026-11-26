@@ -77,6 +77,7 @@ import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFall
 import { detectDisplayInsetsSnapshot } from '../lib/deviceDisplay';
 import { LiveClockBadge } from './LiveClockBadge';
 import { EntenPlayerSettingsPanel } from './EntenPlayerSettingsPanel';
+import { AudioNowPlayingVisualizer } from './AudioNowPlayingVisualizer';
 
 export type PlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
 
@@ -2857,17 +2858,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   {item.fileSize ? ` · ${item.fileSize}` : ''}
                 </p>
               </div>
-              <div className="flex items-end justify-center gap-1 h-5" aria-hidden="true">
-                {[0.55, 0.9, 0.45, 1, 0.7, 0.85, 0.4, 0.75].map((bar, idx) => (
-                  <span
-                    key={idx}
-                    style={{ height: isPlaying ? `${Math.round(bar * 100)}%` : '22%' }}
-                    className={`w-1.5 rounded-full bg-amber-400 transition-all duration-300 ${
-                      isPlaying ? 'animate-pulse' : 'opacity-45'
-                    }`}
-                  />
-                ))}
-              </div>
+              <AudioNowPlayingVisualizer
+                audioRef={audioElRef}
+                mediaUrl={activeMediaUrl}
+                isPlaying={isPlaying && !isLocalStoppedForCast}
+                muted={smartMuted || shouldMuteLocalForCast}
+                volume={smartVolume}
+                reducedFrameRate={batterySaverReducePolling}
+              />
               <button
                 type="button"
                 onClick={() => openNativeExternalPlayer(actionMediaUrl!, mimeHint, item.title)}
