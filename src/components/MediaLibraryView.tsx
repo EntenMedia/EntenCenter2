@@ -50,6 +50,7 @@ import {
   Download,
   CheckSquare,
   AlertTriangle,
+  Star,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -57,6 +58,7 @@ import {
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
 import { AssistantAvatarImage } from './AssistantAvatarImage';
+import { StarRatingControl } from './StarRatingControl';
 import {
   AskDuckCollectionType,
   AskDuckMode,
@@ -77,12 +79,15 @@ import {
   MediaErrorReportPayload,
   MediaKind,
   MediaOnlineSearchCandidate,
+  MediaStarRating,
   NasMediaItem,
   NasSavedCollection,
   NasSeriesEpisode,
   OfflineDownloadEntry,
   OfflineDownloadProgress,
   SeriesMissingSeasonInfo,
+  isMediaItemEligibleForRating,
+  normalizeMediaStarRating,
 } from '../types/marcente';
 import { useDeviceDisplay } from '../lib/deviceDisplay';
 import { parseSeriesEpisodeInfo } from '../lib/mediaGrouping';
@@ -146,6 +151,7 @@ interface MediaLibraryViewProps {
   ) => void;
   isAdmin?: boolean;
   onSelectExistingCover?: (mediaId: string, coverUrl: string) => Promise<void> | void;
+  onRateMedia?: (mediaId: string, rating: MediaStarRating | null) => Promise<void> | void;
   onReportMediaError?: (payload: MediaErrorReportPayload) => Promise<void>;
   onUpdateMediaMetadata?: (mediaId: string, patch: Partial<NasMediaItem>) => Promise<void> | void;
   onEnrichMetadata?: () => void;
@@ -539,6 +545,21 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                 {item.fileFormat ? ` · ${item.fileFormat}` : ''}
               </p>
             )}
+            {(item.kind === 'movie' || item.kind === 'series') &&
+              normalizeMediaStarRating(item.userRating) !== null && (
+                <p
+                  className={`mt-1.5 text-[11px] font-medium flex items-center gap-1 tabular-nums ${
+                    item.userRating === 0 ? 'text-rose-300' : 'text-amber-300'
+                  }`}
+                >
+                  <Star
+                    className={`w-3 h-3 shrink-0 ${
+                      (item.userRating ?? 0) > 0 ? 'fill-current text-amber-400' : 'text-rose-400'
+                    }`}
+                  />
+                  <span>Bewertung: {item.userRating}/3 Sterne</span>
+                </p>
+              )}
           </div>
         </div>
       </article>
@@ -582,6 +603,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onMarkWatchedState,
   isAdmin = false,
   onSelectExistingCover,
+  onRateMedia,
   onReportMediaError,
   onUpdateMediaMetadata,
   onEnrichMetadata,
@@ -3029,6 +3051,35 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           {recommendations?.duckSummary ??
             'Der Enten-Assistent wertet dein bisheriges NAS-Nutzungsverhalten sowie deine angeschauten Inhalte aus und empfiehlt dir darauf basierend passende Filme und Serien.'}
         </p>
+        {recommendations?.analysis &&
+          ((recommendations.analysis.narrativeThemes?.length ?? 0) > 0 ||
+            (recommendations.analysis.threeStarFavorites?.length ?? 0) > 0) && (
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              {recommendations.analysis.threeStarFavorites &&
+                recommendations.analysis.threeStarFavorites.length > 0 && (
+                  <span>
+                    3-Sterne-Favoriten:{' '}
+                    <span className="text-amber-300 font-medium">
+                      {recommendations.analysis.threeStarFavorites.slice(0, 3).join(', ')}
+                    </span>
+                  </span>
+                )}
+              {recommendations.analysis.threeStarFavorites &&
+                recommendations.analysis.threeStarFavorites.length > 0 &&
+                recommendations.analysis.narrativeThemes &&
+                recommendations.analysis.narrativeThemes.length > 0 &&
+                ' · '}
+              {recommendations.analysis.narrativeThemes &&
+                recommendations.analysis.narrativeThemes.length > 0 && (
+                  <span>
+                    Erkannte Handlungsthemen:{' '}
+                    <span className="text-slate-200">
+                      {recommendations.analysis.narrativeThemes.slice(0, 4).join(', ')}
+                    </span>
+                  </span>
+                )}
+            </p>
+          )}
       </div>
 
       {currentRecommendedEntry ? (
@@ -4517,6 +4568,18 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                     <p className="text-sm text-slate-200 leading-relaxed break-words [overflow-wrap:anywhere]">
                       {selectedMedia.synopsis}
                     </p>
+
+                    {(selectedMedia.kind === 'movie' || selectedMedia.kind === 'series') &&
+                      onRateMedia && (
+                        <StarRatingControl
+                          mediaId={selectedMedia.id}
+                          title={selectedMedia.title}
+                          kind={selectedMedia.kind}
+                          rating={selectedMedia.userRating}
+                          eligible={isMediaItemEligibleForRating(selectedMedia)}
+                          onChange={(nextRating) => onRateMedia(selectedMedia.id, nextRating)}
+                        />
+                      )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300 pt-1 min-w-0">
                     <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">

@@ -129,6 +129,67 @@ export interface NasMediaItem {
   originalTitle?: string;
   watchedWithoutDate?: boolean;
   isOfflinePlayback?: boolean;
+  userRating?: MediaStarRating | null;
+  userRatedAt?: string | null;
+}
+
+export type MediaStarRating = 0 | 1 | 2 | 3;
+
+export const STAR_RATING_WEIGHT_MULTIPLIERS: Record<MediaStarRating, number> = {
+  0: 0,
+  1: 1.1,
+  2: 2.2,
+  3: 3.5,
+};
+
+export function normalizeMediaStarRating(value: unknown): MediaStarRating | null {
+  if (value === 0 || value === 1 || value === 2 || value === 3) {
+    return value;
+  }
+  return null;
+}
+
+export function getStarRatingWeightMultiplier(rating?: MediaStarRating | number | null): number {
+  const normalized = normalizeMediaStarRating(rating);
+  if (normalized === null) return 1;
+  return STAR_RATING_WEIGHT_MULTIPLIERS[normalized];
+}
+
+export function isMediaItemEligibleForRating(
+  item:
+    | Pick<
+        NasMediaItem,
+        | 'kind'
+        | 'watchedMinutes'
+        | 'episodesWatchedCount'
+        | 'episodes'
+        | 'episodeWatches'
+        | 'watchedExternalSeasons'
+        | 'lastWatchedAt'
+        | 'watchedWithoutDate'
+      >
+    | null
+    | undefined
+): boolean {
+  if (!item) return false;
+  if (item.kind === 'series') {
+    return (
+      (item.episodesWatchedCount ?? 0) > 0 ||
+      Boolean(item.episodes?.some((ep) => Boolean(ep.watched))) ||
+      Boolean(item.episodeWatches && Object.keys(item.episodeWatches).length > 0) ||
+      Boolean(item.watchedExternalSeasons && item.watchedExternalSeasons.length > 0) ||
+      Boolean(item.lastWatchedAt) ||
+      Boolean(item.watchedWithoutDate)
+    );
+  }
+  if (item.kind === 'movie') {
+    return (
+      Boolean(item.lastWatchedAt) ||
+      Boolean(item.watchedWithoutDate) ||
+      (item.watchedMinutes ?? 0) > 0
+    );
+  }
+  return false;
 }
 
 export type WatchDateSelectionMode = 'now' | 'release' | 'custom' | 'without_date';
@@ -531,6 +592,8 @@ export interface WatchStatistics {
     seriesStatusDetail?: string;
     nasPath?: string;
     audioTracks?: string[];
+    userRating?: MediaStarRating | null;
+    userRatedAt?: string | null;
   }>;
 }
 
@@ -572,6 +635,10 @@ export interface DuckBehaviorAnalysis {
   viewingPattern: string;
   preferredTimeWindow: string;
   analysisHeadline: string;
+  ratedTitlesCount?: number;
+  threeStarFavorites?: string[];
+  zeroStarExcluded?: string[];
+  narrativeThemes?: string[];
 }
 
 export interface DuckRecommendationItem {

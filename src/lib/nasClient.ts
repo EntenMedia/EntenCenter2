@@ -15,6 +15,7 @@ import type {
   FskLevel,
   Http400DiagnosticDetail,
   MediaKind,
+  MediaStarRating,
   NasBridgeTmdbConfigPayload,
   NasBrowseTreeResult,
   NasConnectionScope,
@@ -38,6 +39,7 @@ import type {
   SeriesProductionStatus,
   UniversalNasProbeResponse,
 } from '../types/marcente';
+import { normalizeMediaStarRating } from '../types/marcente';
 import { classifyMediaKind, groupAndNormalizeNasCatalog } from './mediaGrouping';
 
 const NAS_BASE_URL_STORAGE_KEY = 'entencenter_nas_base_url';
@@ -4443,6 +4445,8 @@ export interface BridgeWatchHistoryRecord {
   seriesStatusDetail?: string;
   nasPath?: string;
   audioTracks?: string[];
+  userRating?: MediaStarRating | null;
+  userRatedAt?: string | null;
 }
 
 export function mergeEpisodeWatchMaps(
@@ -4547,6 +4551,12 @@ function buildBridgeHistoryRecordFromMediaItem(
     ...(item.seriesStatusDetail ? { seriesStatusDetail: item.seriesStatusDetail } : {}),
     ...(item.nasPath ? { nasPath: item.nasPath } : {}),
     ...(item.audioTracks && item.audioTracks.length > 0 ? { audioTracks: item.audioTracks } : {}),
+    ...(normalizeMediaStarRating(item.userRating) !== null
+      ? {
+          userRating: normalizeMediaStarRating(item.userRating),
+          userRatedAt: item.userRatedAt ?? new Date().toISOString(),
+        }
+      : { userRating: null, userRatedAt: null }),
   };
 }
 
@@ -4647,10 +4657,41 @@ export function mergeBridgeWatchHistoryRecords(
         watchedMinutes: Math.max(winner.watchedMinutes || 0, loser.watchedMinutes || 0),
         episodesWatched: Math.max(winner.episodesWatched || 0, loser.episodesWatched || 0),
         ...(mergedEpisodes ? { episodeWatches: mergedEpisodes } : {}),
+        userRating:
+          winner.userRating !== undefined
+            ? normalizeMediaStarRating(winner.userRating)
+            : normalizeMediaStarRating(loser.userRating),
+        userRatedAt:
+          winner.userRating !== undefined
+            ? (winner.userRatedAt ?? null)
+            : (loser.userRatedAt ?? null),
       });
     }
   }
   return Array.from(map.values());
+}
+
+export function applyBridgeHistoryRatingsToItems(
+  items: NasMediaItem[],
+  historyRecords: BridgeWatchHistoryRecord[]
+): NasMediaItem[] {
+  const byId = new Map(historyRecords.map((r) => [r.mediaId, r]));
+  return items.map((item) => {
+    const rec = byId.get(item.id);
+    if (!rec) return item;
+    const itemRatingTs = item.userRatedAt ? Date.parse(item.userRatedAt) : 0;
+    const recRatingTs = rec.userRatedAt ? Date.parse(rec.userRatedAt) : 0;
+    const itemHasRating = normalizeMediaStarRating(item.userRating) !== null;
+    const recHasRating = normalizeMediaStarRating(rec.userRating) !== null;
+    if (recHasRating && (!itemHasRating || recRatingTs > itemRatingTs)) {
+      return {
+        ...item,
+        userRating: normalizeMediaStarRating(rec.userRating),
+        userRatedAt: rec.userRatedAt ?? null,
+      };
+    }
+    return item;
+  });
 }
 
 export function syncBridgeWatchHistoryFromItems(
@@ -4990,11 +5031,23 @@ export function reconcileLocalBridgeCatalogWithRemote(
     const localTs = localMatch.lastWatchedAt ? Date.parse(localMatch.lastWatchedAt) : 0;
     const keepLocalWatch = localTs > remoteTs || (isBridgeMediaItemWatched(localMatch) && !isBridgeMediaItemWatched(remoteItem));
 
+    const mergedRating =
+      normalizeMediaStarRating(localMatch.userRating) !== null
+        ? normalizeMediaStarRating(localMatch.userRating)
+        : normalizeMediaStarRating(remoteItem.userRating);
+    const mergedRatedAt =
+      normalizeMediaStarRating(localMatch.userRating) !== null
+        ? (localMatch.userRatedAt ?? remoteItem.userRatedAt ?? null)
+        : (remoteItem.userRatedAt ?? null);
+
     return {
       ...remoteItem,
       inWatchlist: Boolean(remoteItem.inWatchlist || localMatch.inWatchlist),
       episodes: mergedEpisodes,
       ...(mergedEpisodeWatches ? { episodeWatches: mergedEpisodeWatches } : {}),
+      ...(mergedRating !== null
+        ? { userRating: mergedRating, userRatedAt: mergedRatedAt }
+        : {}),
       ...(keepLocalWatch
         ? {
             watchedMinutes: Math.max(remoteItem.watchedMinutes ?? 0, localMatch.watchedMinutes ?? 0),

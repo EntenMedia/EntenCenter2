@@ -19,12 +19,19 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { DuckRecommendationData, NasMediaItem, WatchStatistics } from '../types/marcente';
+import {
+  DuckRecommendationData,
+  MediaStarRating,
+  NasMediaItem,
+  WatchStatistics,
+  normalizeMediaStarRating,
+} from '../types/marcente';
 import {
   MARCENTE_ASSETS,
   MISSING_MEDIA_COVER_URL,
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
+import { StarRatingControl } from './StarRatingControl';
 
 type HistoryEntryItem = WatchStatistics['historyItems'][number];
 
@@ -35,6 +42,7 @@ interface StatisticsViewProps {
   recommendations?: DuckRecommendationData | null;
   recommendationsLoading?: boolean;
   onRefreshRecommendations?: () => void;
+  onRateMedia?: (mediaId: string, rating: MediaStarRating | null) => Promise<void> | void;
   onPlayMediaId?: (
     mediaId: string,
     episode?: { season: number; episode: number }
@@ -94,6 +102,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   recommendations = null,
   recommendationsLoading = false,
   onRefreshRecommendations,
+  onRateMedia,
   onPlayMediaId,
   onOpenInLibrary,
 }) => {
@@ -592,6 +601,40 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                   </p>
                 )}
               </div>
+
+              {(recommendations.analysis.threeStarFavorites?.length ||
+                recommendations.analysis.narrativeThemes?.length ||
+                recommendations.analysis.zeroStarExcluded?.length) && (
+                <div className="md:col-span-2 pt-2 mt-1 border-t border-slate-800/70 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
+                  {recommendations.analysis.threeStarFavorites &&
+                    recommendations.analysis.threeStarFavorites.length > 0 && (
+                      <p className="text-slate-400">
+                        3-Sterne-Favoriten (3,5×):{' '}
+                        <span className="text-amber-300 font-medium">
+                          {recommendations.analysis.threeStarFavorites.join(', ')}
+                        </span>
+                      </p>
+                    )}
+                  {recommendations.analysis.narrativeThemes &&
+                    recommendations.analysis.narrativeThemes.length > 0 && (
+                      <p className="text-slate-400">
+                        Themen aus Inhaltsangaben:{' '}
+                        <span className="text-slate-200 font-medium">
+                          {recommendations.analysis.narrativeThemes.join(' · ')}
+                        </span>
+                      </p>
+                    )}
+                  {recommendations.analysis.zeroStarExcluded &&
+                    recommendations.analysis.zeroStarExcluded.length > 0 && (
+                      <p className="text-slate-400">
+                        0-Sterne-Ausschluss (0×):{' '}
+                        <span className="text-rose-300">
+                          {recommendations.analysis.zeroStarExcluded.join(', ')}
+                        </span>
+                      </p>
+                    )}
+                </div>
+              )}
             </div>
           ) : (
             recommendations?.topGenres &&
@@ -1128,6 +1171,32 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                               Für diesen Verlaufseintrag liegt keine ausführliche Inhaltsangabe vor.
                             </span>
                           </p>
+                        )}
+
+                        {(kind === 'movie' || kind === 'series') && onRateMedia && (
+                          <StarRatingControl
+                            mediaId={liveItem?.id ?? selectedInfoEntry.mediaId}
+                            title={title}
+                            kind={kind}
+                            rating={normalizeMediaStarRating(
+                              liveItem?.userRating ?? selectedInfoEntry.userRating
+                            )}
+                            eligible
+                            onChange={async (nextRating) => {
+                              const targetMediaId = liveItem?.id ?? selectedInfoEntry.mediaId;
+                              await onRateMedia(targetMediaId, nextRating);
+                              setSelectedInfoEntry((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      userRating: nextRating,
+                                      userRatedAt:
+                                        nextRating !== null ? new Date().toISOString() : null,
+                                    }
+                                  : null
+                              );
+                            }}
+                          />
                         )}
 
                         {/* Details Grid */}

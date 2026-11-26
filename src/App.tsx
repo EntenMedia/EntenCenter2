@@ -85,6 +85,7 @@ import {
   MediaErrorReportPayload,
   MediaErrorReportStatus,
   MediaKind,
+  MediaStarRating,
   NasAddedCategoryEntry,
   NasConnectionConfig,
   NasMediaItem,
@@ -103,6 +104,9 @@ import {
   SyncMode,
   UserPreferences,
   WatchStatistics,
+  getStarRatingWeightMultiplier,
+  isMediaItemEligibleForRating,
+  normalizeMediaStarRating,
 } from './types/marcente';
 import { LoginScreen } from './components/LoginScreen';
 import { MediaLibraryView } from './components/MediaLibraryView';
@@ -116,6 +120,7 @@ import {
   LOCAL_BUFFER_UPDATED_EVENT,
   type BridgeWatchHistoryRecord,
   addLocalBridgeCollection,
+  applyBridgeHistoryRatingsToItems,
   cleanHostOnly,
   computeBridgeEffectiveWatchMinutes,
   deleteLocalBridgeCollection,
@@ -723,6 +728,8 @@ function buildBridgeStatistics(
       year: i.year,
       coverUrl: resolvedCover,
       deletedFromNas: false,
+      userRating: normalizeMediaStarRating(i.userRating),
+      userRatedAt: i.userRatedAt ?? null,
       ...buildSnapshot(i),
     };
 
@@ -805,6 +812,8 @@ function buildBridgeStatistics(
           coverUrl: h.coverUrl,
         }),
         deletedFromNas: true,
+        userRating: normalizeMediaStarRating(h.userRating),
+        userRatedAt: h.userRatedAt ?? null,
         ...buildSnapshot(h),
       };
       const epEntries =
@@ -880,6 +889,49 @@ function buildBridgeStatistics(
   };
 }
 
+const BRIDGE_SYNOPSIS_STOPWORDS = new Set([
+  'aber', 'alle', 'allem', 'allen', 'aller', 'alles', 'also', 'andere', 'anderen', 'anderer',
+  'auch', 'aufgrund', 'aus', 'bald', 'beide', 'beiden', 'beim', 'bereits', 'besonders', 'bisher',
+  'bleibt', 'damit', 'dann', 'daran', 'darauf', 'daraus', 'dass', 'dazu', 'dein', 'deine', 'deinen',
+  'dem', 'denen', 'denn', 'deren', 'deshalb', 'dessen', 'dich', 'dies', 'diese', 'diesem', 'diesen',
+  'dieser', 'dieses', 'doch', 'dort', 'durch', 'eben', 'eine', 'einem', 'einen', 'einer', 'eines',
+  'einige', 'einigen', 'einzelne', 'endlich', 'entdeckt', 'entdecken', 'erste', 'ersten', 'etwas',
+  'euch', 'euer', 'fast', 'film', 'filme', 'folge', 'folgen', 'führt', 'ganz', 'ganze', 'gegen',
+  'geht', 'gemeinsam', 'genau', 'gerät', 'geraten', 'geschichte', 'gibt', 'große', 'großen',
+  'großer', 'habe', 'haben', 'hatte', 'hatten', 'heute', 'hier', 'hinter', 'ihm', 'ihn', 'ihnen',
+  'ihr', 'ihre', 'ihrem', 'ihren', 'ihrer', 'ihres', 'immer', 'indem', 'innerhalb', 'jahre',
+  'jahren', 'jeder', 'jedes', 'jedoch', 'jetzt', 'junge', 'jungen', 'junger', 'kann', 'kaum',
+  'kein', 'keine', 'keinen', 'keiner', 'kommt', 'kommen', 'können', 'kurz', 'lange', 'leben',
+  'lebt', 'letzte', 'letzten', 'macht', 'machen', 'mann', 'mehr', 'mein', 'meine', 'meisten',
+  'mensch', 'menschen', 'mitten', 'muss', 'müssen', 'nach', 'nachdem', 'nächste', 'nächsten',
+  'nämlich', 'neue', 'neuen', 'neuer', 'neues', 'nicht', 'nichts', 'noch', 'nun', 'oder', 'ohne',
+  'plötzlich', 'rund', 'schon', 'sehr', 'sein', 'seine', 'seinem', 'seinen', 'seiner', 'seines',
+  'seit', 'selbst', 'serie', 'serien', 'sich', 'sicher', 'sieht', 'sind', 'sobald', 'sofort',
+  'sogar', 'soll', 'sollen', 'sollte', 'somit', 'sondern', 'sonst', 'sowie', 'später', 'staffel',
+  'stark', 'steht', 'stehen', 'stellt', 'tief', 'trotz', 'über', 'überall', 'umso', 'unter',
+  'viele', 'vielen', 'völlig', 'vom', 'von', 'vor', 'während', 'wann', 'waren', 'warum', 'weder',
+  'wegen', 'weil', 'weit', 'weiter', 'weitere', 'welche', 'welcher', 'welches', 'welt', 'wenig',
+  'wenn', 'werden', 'wieder', 'will', 'wird', 'wirklich', 'wobei', 'wohl', 'wollen', 'wollte',
+  'wurde', 'wurden', 'zeit', 'ziel', 'zurück', 'zusammen', 'zwei', 'zwischen', 'that', 'with',
+  'this', 'from', 'into', 'when', 'where', 'their', 'about', 'after', 'before', 'series', 'story',
+]);
+
+function extractBridgeSynopsisTokens(text: string | undefined): string[] {
+  if (!text) return [];
+  const raw = text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}-]+/gu, ' ')
+    .split(/\s+/)
+    .map((tok) => tok.trim())
+    .filter(
+      (tok) =>
+        tok.length >= 4 &&
+        !/^\d+$/.test(tok) &&
+        !BRIDGE_SYNOPSIS_STOPWORDS.has(tok)
+    );
+  return Array.from(new Set(raw)).slice(0, 32);
+}
+
 function buildBridgeRecommendations(
   items: NasMediaItem[],
   collections: NasSavedCollection[] = []
@@ -895,7 +947,9 @@ function buildBridgeRecommendations(
     Boolean(i.watchedWithoutDate) ||
     (i.watchedMinutes ?? 0) > 0 ||
     (i.episodesWatchedCount ?? 0) > 0 ||
-    Boolean(i.episodes?.some((ep) => ep.watched));
+    Boolean(i.episodes?.some((ep) => ep.watched)) ||
+    Boolean(i.episodeWatches && Object.keys(i.episodeWatches).length > 0) ||
+    Boolean(i.watchedExternalSeasons && i.watchedExternalSeasons.length > 0);
 
   const watchedItems = items
     .filter((i) => (i.kind === 'movie' || i.kind === 'series') && isItemWatched(i))
@@ -917,8 +971,19 @@ function buildBridgeRecommendations(
   const moodSourceTitle = new Map<string, string>();
   const creatorCastWeights = new Map<string, number>();
   const creatorCastSourceTitle = new Map<string, string>();
-  const activityHours: number[] = [];
+  const synopsisThemeWeights = new Map<string, number>();
+  const synopsisThemeLabel = new Map<string, string>();
+  const synopsisThemeSourceTitle = new Map<string, string>();
 
+  const dislikedGenreHits = new Map<string, number>();
+  const dislikedMoodHits = new Map<string, number>();
+  const dislikedSynopsisTokens = new Set<string>();
+  const zeroStarMediaIds = new Set<string>();
+  const zeroStarExcluded: string[] = [];
+  const threeStarFavorites: string[] = [];
+  let ratedTitlesCount = 0;
+
+  const activityHours: number[] = [];
   let totalWatchMinutes = 0;
   let completedTitlesCount = 0;
   let inProgressSeriesCount = 0;
@@ -926,10 +991,23 @@ function buildBridgeRecommendations(
   let movieWatchScore = 0;
 
   for (const w of watchedItems) {
+    const starRating = normalizeMediaStarRating(w.userRating);
+    const ratingMultiplier = getStarRatingWeightMultiplier(starRating);
+
+    if (starRating !== null) {
+      ratedTitlesCount += 1;
+      if (starRating === 3) threeStarFavorites.push(w.title);
+      else if (starRating === 0) {
+        zeroStarExcluded.push(w.title);
+        zeroStarMediaIds.add(w.id);
+      }
+    }
+
     const totalEp = w.totalEpisodes ?? w.episodes?.length ?? 0;
     const watchedEp =
       w.episodes && w.episodes.length > 0
-        ? w.episodes.filter((ep) => ep.watched).length
+        ? w.episodes.filter((ep) => ep.watched).length +
+          (w.watchedExternalSeasons?.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0) ?? 0)
         : w.episodesWatchedCount ?? 0;
     const totalDur = Math.max(1, w.totalDurationMinutes || 90);
 
@@ -980,18 +1058,57 @@ function buildBridgeRecommendations(
             ? 0.65
             : 0.95;
 
-    const weight = Math.round(engagementMinutes * recency * completionFactor);
+    const weight = Math.round(engagementMinutes * recency * completionFactor * ratingMultiplier);
+
+    const synopsisSource = [
+      w.synopsis ?? '',
+      ...Object.values(w.episodeWatches ?? {}).map(
+        (ep) => `${ep.episodeTitle ?? ''} ${ep.episodeSummary ?? ''}`
+      ),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const synopsisTokens = extractBridgeSynopsisTokens(synopsisSource);
+
+    if (starRating === 0) {
+      // 0 Sterne -> Gewichtung 0 (keine positive Übernahme in Profilpräferenzen)
+      for (const token of splitGenres(w.genre)) {
+        dislikedGenreHits.set(token, (dislikedGenreHits.get(token) ?? 0) + 1);
+      }
+      for (const mood of w.moodTags ?? []) {
+        dislikedMoodHits.set(mood, (dislikedMoodHits.get(mood) ?? 0) + 1);
+      }
+      for (const tok of synopsisTokens.slice(0, 12)) {
+        dislikedSynopsisTokens.add(tok);
+      }
+      continue;
+    }
+
     if (w.kind === 'series') seriesWatchScore += weight;
     else movieWatchScore += weight;
 
     for (const token of splitGenres(w.genre)) {
       genreWeights.set(token, (genreWeights.get(token) ?? 0) + weight);
-      if (!genreSourceTitle.has(token)) genreSourceTitle.set(token, w.title);
+      if (starRating === 3 || !genreSourceTitle.has(token)) {
+        genreSourceTitle.set(token, w.title);
+      }
+    }
+
+    for (const tok of synopsisTokens) {
+      synopsisThemeWeights.set(tok, (synopsisThemeWeights.get(tok) ?? 0) + Math.round(weight * 0.45));
+      if (!synopsisThemeLabel.has(tok)) {
+        synopsisThemeLabel.set(tok, tok.charAt(0).toUpperCase() + tok.slice(1));
+      }
+      if (starRating === 3 || !synopsisThemeSourceTitle.has(tok)) {
+        synopsisThemeSourceTitle.set(tok, w.title);
+      }
     }
 
     for (const mood of w.moodTags ?? []) {
       moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + Math.round(weight * 0.7));
-      if (!moodSourceTitle.has(mood)) moodSourceTitle.set(mood, w.title);
+      if (starRating === 3 || !moodSourceTitle.has(mood)) {
+        moodSourceTitle.set(mood, w.title);
+      }
     }
 
     const people = [
@@ -1001,11 +1118,14 @@ function buildBridgeRecommendations(
     ];
     for (const p of people) {
       creatorCastWeights.set(p, (creatorCastWeights.get(p) ?? 0) + Math.round(weight * 0.65));
-      if (!creatorCastSourceTitle.has(p)) creatorCastSourceTitle.set(p, w.title);
+      if (starRating === 3 || !creatorCastSourceTitle.has(p)) {
+        creatorCastSourceTitle.set(p, w.title);
+      }
     }
   }
 
   for (const wl of watchlistItems) {
+    if (zeroStarMediaIds.has(wl.id)) continue;
     for (const token of splitGenres(wl.genre)) {
       genreWeights.set(token, (genreWeights.get(token) ?? 0) + 55);
       if (!genreSourceTitle.has(token)) genreSourceTitle.set(token, `${wl.title} (Merkliste)`);
@@ -1013,6 +1133,12 @@ function buildBridgeRecommendations(
     for (const mood of wl.moodTags ?? []) {
       moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + 45);
       if (!moodSourceTitle.has(mood)) moodSourceTitle.set(mood, wl.title);
+    }
+    for (const tok of extractBridgeSynopsisTokens(wl.synopsis)) {
+      synopsisThemeWeights.set(tok, (synopsisThemeWeights.get(tok) ?? 0) + 25);
+      if (!synopsisThemeLabel.has(tok)) {
+        synopsisThemeLabel.set(tok, tok.charAt(0).toUpperCase() + tok.slice(1));
+      }
     }
     for (const p of [
       ...(wl.cast ?? []),
@@ -1027,7 +1153,7 @@ function buildBridgeRecommendations(
   for (const col of collections) {
     for (const mId of col.mediaIds) {
       const item = byId.get(mId);
-      if (!item) continue;
+      if (!item || zeroStarMediaIds.has(item.id)) continue;
       for (const token of splitGenres(item.genre)) {
         genreWeights.set(token, (genreWeights.get(token) ?? 0) + 35);
       }
@@ -1049,6 +1175,10 @@ function buildBridgeRecommendations(
     .sort((a, b) => b[1] - a[1])
     .slice(0, 3)
     .map(([c]) => c);
+  const narrativeThemes = Array.from(synopsisThemeWeights.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([tok]) => synopsisThemeLabel.get(tok) ?? tok);
 
   const recentWatchedTitles = watchedItems.slice(0, 4).map((w) => w.title);
   const totalWatchHours = Math.round((totalWatchMinutes / 60) * 10) / 10;
@@ -1082,7 +1212,9 @@ function buildBridgeRecommendations(
 
   const analysisHeadline =
     watchedItems.length > 0
-      ? `${watchedItems.length} geschaute Titel (${totalWatchHours} Std.) · ${viewingPattern}`
+      ? `${watchedItems.length} geschaute Titel (${totalWatchHours} Std.)${
+          ratedTitlesCount > 0 ? ` · ${ratedTitlesCount} bewertet` : ''
+        } · ${viewingPattern}`
       : `Merkliste (${watchlistItems.length}) & Katalog ausgewertet`;
 
   const watchedById = new Map(watchedItems.map((w) => [w.id, w]));
@@ -1095,20 +1227,50 @@ function buildBridgeRecommendations(
       const matchedTokens: string[] = [];
       const matchedSignals: string[] = [];
       let referenceWatchedTitle: string | null = null;
+      const itemStarRating = normalizeMediaStarRating(item.userRating);
 
       for (const token of splitGenres(item.genre)) {
         const w = genreWeights.get(token) ?? 0;
         if (w > 0) {
-          score += Math.min(85, Math.round(w / 9));
+          score += Math.min(95, Math.round(w / 10));
           matchedTokens.push(token);
           const srcTitle = genreSourceTitle.get(token);
           if (!referenceWatchedTitle && srcTitle && srcTitle !== item.title) {
             referenceWatchedTitle = srcTitle;
           }
+        } else if ((dislikedGenreHits.get(token) ?? 0) > 0) {
+          score -= 18;
         }
       }
       if (matchedTokens.length > 0) {
         matchedSignals.push(`Genre: ${matchedTokens.slice(0, 2).join(' & ')}`);
+      }
+
+      const itemSynopsisTokens = extractBridgeSynopsisTokens(item.synopsis);
+      const matchedSynopsisTokens = itemSynopsisTokens
+        .map((tok) => ({ tok, w: synopsisThemeWeights.get(tok) ?? 0 }))
+        .filter((entry) => entry.w > 0)
+        .sort((a, b) => b.w - a.w);
+      if (matchedSynopsisTokens.length > 0) {
+        const synopsisWeightSum = matchedSynopsisTokens.reduce((sum, e) => sum + e.w, 0);
+        score += Math.min(75, Math.round(synopsisWeightSum / 14) + matchedSynopsisTokens.length * 6);
+        const themeRef = synopsisThemeSourceTitle.get(matchedSynopsisTokens[0].tok);
+        if (!referenceWatchedTitle && themeRef && themeRef !== item.title) {
+          referenceWatchedTitle = themeRef;
+        }
+        matchedSignals.push(
+          `Handlungsthema: ${matchedSynopsisTokens
+            .slice(0, 2)
+            .map((e) => synopsisThemeLabel.get(e.tok) ?? e.tok)
+            .join(', ')}`
+        );
+      }
+
+      const dislikedOverlapCount = itemSynopsisTokens.filter((tok) =>
+        dislikedSynopsisTokens.has(tok)
+      ).length;
+      if (dislikedOverlapCount >= 2 && matchedSynopsisTokens.length === 0) {
+        score -= Math.min(40, dislikedOverlapCount * 10);
       }
 
       let moodHitCount = 0;
@@ -1122,10 +1284,12 @@ function buildBridgeRecommendations(
           if (!referenceWatchedTitle && moodSrc && moodSrc !== item.title) {
             referenceWatchedTitle = moodSrc;
           }
+        } else if ((dislikedMoodHits.get(mood) ?? 0) > 0) {
+          score -= 12;
         }
       }
       if (moodHitCount > 0) {
-        score += Math.min(45, moodHitCount * 16);
+        score += Math.min(48, moodHitCount * 16);
         matchedSignals.push(`Stimmung: ${matchedMoodLabels.slice(0, 2).join(', ')}`);
       }
 
@@ -1136,7 +1300,7 @@ function buildBridgeRecommendations(
       ];
       const matchedPeople = itemPeople.filter((p) => (creatorCastWeights.get(p) ?? 0) > 0);
       if (matchedPeople.length > 0) {
-        score += Math.min(45, matchedPeople.length * 22);
+        score += Math.min(52, matchedPeople.length * 22);
         const refFromPerson = creatorCastSourceTitle.get(matchedPeople[0]);
         if (refFromPerson && refFromPerson !== item.title) {
           referenceWatchedTitle = refFromPerson;
@@ -1163,13 +1327,16 @@ function buildBridgeRecommendations(
         totalEp > 0 &&
         watchedEp >= totalEp;
 
-      if (!watchedEntry) {
+      if (itemStarRating === 0) {
+        score -= 320;
+      } else if (!watchedEntry) {
         score += 65;
       } else if (item.kind === 'series' && totalEp > watchedEp) {
-        score += 28;
+        const ongoingBonus = itemStarRating === 3 ? 52 : itemStarRating === 2 ? 36 : 26;
+        score += ongoingBonus;
         matchedSignals.unshift(`Offene Folgen (${watchedEp}/${totalEp})`);
       } else if (isCompletedMovie || isCompletedSeries) {
-        score -= 130;
+        score -= itemStarRating === 3 ? 95 : 140;
       } else {
         score -= 15;
       }
@@ -1182,19 +1349,41 @@ function buildBridgeRecommendations(
         score += 8;
       }
 
-      let reason = `Empfehlung aus deinem NAS-Katalog (${item.genre})`;
+      const synopsisExcerpt = (item.synopsis || '').trim().replace(/\s+/g, ' ').slice(0, 115);
+      let reason = synopsisExcerpt
+        ? `Empfehlung aus deinem NAS-Katalog (${item.genre}): ${synopsisExcerpt}${
+            (item.synopsis?.length ?? 0) > 115 ? '…' : ''
+          }`
+        : `Empfehlung aus deinem NAS-Katalog (${item.genre})`;
+
       if (watchedEntry && item.kind === 'series' && totalEp > watchedEp) {
-        reason = `Weiterschauen: ${watchedEp} von ${totalEp} Folgen gesehen · passt zu deinem ${item.genre}-Verlauf`;
+        reason = `Weiterschauen (${watchedEp}/${totalEp} Folgen${
+          itemStarRating !== null ? `, mit ${itemStarRating}/3 Sternen bewertet` : ''
+        }): ${synopsisExcerpt || `passt ideal zu deinem ${item.genre}-Verlauf`}.`;
+      } else if (!watchedEntry && matchedSynopsisTokens.length > 0 && referenceWatchedTitle) {
+        const themeSample = matchedSynopsisTokens
+          .slice(0, 2)
+          .map((t) => synopsisThemeLabel.get(t.tok) ?? t.tok)
+          .join(' & ');
+        reason = `Greift inhaltlich Motive (${themeSample}) auf, die zu deinem gesehenen „${referenceWatchedTitle}“ passen – ${
+          synopsisExcerpt || item.genre
+        }.`;
       } else if (!watchedEntry && matchedPeople.length > 0 && referenceWatchedTitle) {
-        reason = `Neu für dich · Ähnliche Besetzung/Studio (${matchedPeople[0]}) wie beim gesehenen „${referenceWatchedTitle}“`;
+        reason = `Teilt Besetzung/Studio (${matchedPeople[0]}) mit deinem geschauten „${referenceWatchedTitle}“ und bietet ${item.genre}-Spannung.`;
       } else if (!watchedEntry && referenceWatchedTitle && matchedTokens.length > 0) {
-        reason = `Neu für dich · Ähnlich wie dein geschautes „${referenceWatchedTitle}“ (${matchedTokens.join(' & ')})`;
+        reason = `Ähnlich wie „${referenceWatchedTitle}“ (${matchedTokens.join(' & ')})${
+          synopsisExcerpt ? `: ${synopsisExcerpt}` : ''
+        }.`;
       } else if (!watchedEntry && watchlistIdSet.has(item.id)) {
-        reason = `Auf deiner Merkliste · Passt zu deinem ${topGenres[0] ?? item.genre}-Nutzungsprofil`;
+        reason = `Auf deiner Merkliste vorgemerkt – passt zu deinem ${topGenres[0] ?? item.genre}-Profil${
+          matchedMoodLabels.length > 0 ? ` (${matchedMoodLabels.slice(0, 2).join(' & ')})` : ''
+        }.`;
       } else if (!watchedEntry && matchedMoodLabels.length > 0) {
-        reason = `Neu für dich · Trifft deine bevorzugte Stimmung (${matchedMoodLabels.slice(0, 2).join(' & ')})`;
+        reason = `Trifft deine bevorzugte Stimmung (${matchedMoodLabels.slice(0, 2).join(' & ')}) mit ${item.genre}-Fokus.`;
       } else if (isCompletedMovie || isCompletedSeries) {
-        reason = `Rewatch-Tipp · Passt stark zu deinen ${item.genre}-Favoriten`;
+        reason = `Rewatch-Tipp${
+          itemStarRating === 3 ? ' (dein 3-Sterne-Favorit)' : ''
+        } · Passt stark zu deinen ${item.genre}-Vorlieben.`;
       }
 
       return {
@@ -1202,14 +1391,18 @@ function buildBridgeRecommendations(
         score,
         reason,
         matchedSignals: matchedSignals.slice(0, 3),
+        starRating: itemStarRating,
       };
     })
     .sort((a, b) => b.score - a.score);
 
-  const topSeries = allScored.filter((s) => s.item.kind === 'series').slice(0, 3);
-  const topMovies = allScored.filter((s) => s.item.kind === 'movie').slice(0, 3);
+  const nonDisliked = allScored.filter((s) => s.starRating !== 0);
+  const scoringPool = nonDisliked.length >= 6 ? nonDisliked : allScored;
+
+  const topSeries = scoringPool.filter((s) => s.item.kind === 'series').slice(0, 3);
+  const topMovies = scoringPool.filter((s) => s.item.kind === 'movie').slice(0, 3);
   const pickedIds = new Set([...topSeries, ...topMovies].map((s) => s.item.id));
-  const backfill = allScored.filter((s) => !pickedIds.has(s.item.id));
+  const backfill = scoringPool.filter((s) => !pickedIds.has(s.item.id));
 
   const combined: typeof allScored = [];
   for (let i = 0; i < 3; i++) {
@@ -1226,16 +1419,17 @@ function buildBridgeRecommendations(
   const movieCount = scored.filter((s) => s.item.kind === 'movie').length;
   const topGenresText = topGenres.length > 0 ? topGenres.join(', ') : 'deinen NAS-Bestand';
   const watchedPreviewText =
-    recentWatchedTitles.length > 0
-      ? recentWatchedTitles
-          .slice(0, 2)
-          .map((t) => `„${t}“`)
-          .join(' und ')
-      : 'deinem Katalogprofil';
+    threeStarFavorites.length > 0
+      ? threeStarFavorites.slice(0, 2).map((t) => `„${t}“ (3★)`).join(' und ')
+      : recentWatchedTitles.length > 0
+        ? recentWatchedTitles.slice(0, 2).map((t) => `„${t}“`).join(' und ')
+        : 'deinem Katalogprofil';
 
   const duckSummary =
     watchedItems.length > 0
-      ? `Quak! Ich habe deine ${watchedItems.length} geschauten Titel (u. a. ${watchedPreviewText}, ${totalWatchHours} Std. Wiedergabe) und dein Nutzungsverhalten (${viewingPattern}) ausgewertet. Auf Basis deiner Vorlieben für ${topGenresText} empfehle ich dir ${scored.length} passende Titel (${seriesCount} Serien & ${movieCount} Filme).`
+      ? `Quak! Ich habe deine ${watchedItems.length} geschauten Titel (u. a. ${watchedPreviewText}, ${totalWatchHours} Std. Wiedergabe${
+          ratedTitlesCount > 0 ? `, ${ratedTitlesCount} mit 0–3 Sternen bewertet` : ''
+        }), deren Inhaltsangaben und dein Nutzungsverhalten (${viewingPattern}) ausgewertet. Auf Basis deiner Vorlieben für ${topGenresText} empfehle ich dir ${scored.length} passende Titel (${seriesCount} Serien & ${movieCount} Filme).`
       : `Quak! Ich habe deinen NAS-Katalog und deine Merkliste (${watchlistItems.length} Titel) ausgewertet und empfehle dir ${scored.length} passende Titel (${seriesCount} Serien & ${movieCount} Filme).`;
 
   return {
@@ -1257,6 +1451,10 @@ function buildBridgeRecommendations(
       viewingPattern,
       preferredTimeWindow,
       analysisHeadline,
+      ratedTitlesCount,
+      threeStarFavorites: threeStarFavorites.slice(0, 5),
+      zeroStarExcluded: zeroStarExcluded.slice(0, 5),
+      narrativeThemes,
     },
     items: scored.map((s) => ({
       mediaId: s.item.id,
@@ -2297,7 +2495,17 @@ export default function App() {
                       mergeBridgeWatchHistoryRecords(localHistorySynced, remoteHist),
                       effectiveUsername
                     );
-                    setStatistics(buildBridgeStatistics(latestItems, mergedHist));
+                    const itemsWithRemoteRatings = applyBridgeHistoryRatingsToItems(
+                      latestItems,
+                      mergedHist
+                    );
+                    latestItems = itemsWithRemoteRatings;
+                    saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(itemsWithRemoteRatings));
+                    setLibraryItems(itemsWithRemoteRatings);
+                    setStatistics(buildBridgeStatistics(itemsWithRemoteRatings, mergedHist));
+                    setRecommendations(
+                      buildBridgeRecommendations(itemsWithRemoteRatings, savedCollections)
+                    );
                   }
                 })
                 .catch(() => null);
@@ -6849,6 +7057,159 @@ export default function App() {
     ]
   );
 
+  const handleRateMedia = useCallback(
+    async (mediaId: string, rating: MediaStarRating | null) => {
+      if (!token) return;
+      const targetItem = libraryItems.find((it) => it.id === mediaId);
+      const normalizedRating = normalizeMediaStarRating(rating);
+      if (normalizedRating !== null && targetItem && !isMediaItemEligibleForRating(targetItem)) {
+        return;
+      }
+
+      const ratedAt = normalizedRating !== null ? new Date().toISOString() : null;
+
+      if (isLocalFallbackToken(token)) {
+        const applyRating = (item: NasMediaItem): NasMediaItem =>
+          item.id === mediaId
+            ? {
+                ...item,
+                userRating: normalizedRating,
+                userRatedAt: ratedAt,
+              }
+            : item;
+
+        const baseCatalog = readLocalBridgeCatalog();
+        const updatedCatalog = baseCatalog.map(applyRating);
+        const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+        saveLocalBridgeCatalog(cleanCatalog);
+
+        const nextLiveItems = libraryItems.map(applyRating);
+        setLibraryItems(nextLiveItems);
+
+        const existingHist = readLocalBridgeWatchHistory(user?.username);
+        const histWithRating = existingHist.map((rec) =>
+          rec.mediaId === mediaId
+            ? {
+                ...rec,
+                userRating: normalizedRating,
+                userRatedAt: ratedAt,
+                updatedAt: new Date().toISOString(),
+              }
+            : rec
+        );
+        saveLocalBridgeWatchHistory(histWithRating, user?.username);
+        const syncedHistory = syncBridgeWatchHistoryFromItems(updatedCatalog, {
+          username: user?.username,
+        });
+
+        setStatistics(buildBridgeStatistics(nextLiveItems, syncedHistory));
+        setRecommendations(buildBridgeRecommendations(nextLiveItems, savedCollections));
+
+        if (activeBridgeTarget) {
+          const activeMount =
+            effectiveSyncedBackendPath ||
+            fallbackBuffer?.nasConnection?.backendPath ||
+            matchedProvisionedEntry?.backendPath ||
+            nasMountPath ||
+            '/EntenCenter-Backend';
+          const backendRoot = activeMount.replace(/\/+$/, '');
+          const safeBridgeUser =
+            (user?.username || 'admin').trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: JSON.stringify(cleanCatalog, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+            content: JSON.stringify(syncedHistory, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return;
+      }
+
+      setLibraryItems((prev) =>
+        prev.map((it) =>
+          it.id === mediaId ? { ...it, userRating: normalizedRating, userRatedAt: ratedAt } : it
+        )
+      );
+      setStatistics((prev) =>
+        prev
+          ? {
+              ...prev,
+              historyItems: prev.historyItems.map((h) =>
+                h.mediaId === mediaId
+                  ? { ...h, userRating: normalizedRating, userRatedAt: ratedAt }
+                  : h
+              ),
+            }
+          : prev
+      );
+
+      try {
+        const res = await fetch(
+          resolveNasUrl(`/api/nas/library/items/${encodeURIComponent(mediaId)}/rating`),
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...authHeaders,
+            },
+            body: JSON.stringify({ rating: normalizedRating }),
+          }
+        );
+        if (res.ok) {
+          const data = (await res.json().catch(() => null)) as {
+            userRating?: MediaStarRating | null;
+            userRatedAt?: string | null;
+          } | null;
+          if (data) {
+            const finalRating = normalizeMediaStarRating(data.userRating);
+            const finalRatedAt = data.userRatedAt ?? null;
+            setLibraryItems((prev) =>
+              prev.map((it) =>
+                it.id === mediaId
+                  ? { ...it, userRating: finalRating, userRatedAt: finalRatedAt }
+                  : it
+              )
+            );
+            setStatistics((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    historyItems: prev.historyItems.map((h) =>
+                      h.mediaId === mediaId
+                        ? { ...h, userRating: finalRating, userRatedAt: finalRatedAt }
+                        : h
+                    ),
+                  }
+                : prev
+            );
+          }
+          void refreshRecommendationsSilently();
+        }
+      } catch {
+        // Optimistische Bewertung bleibt erhalten
+      }
+    },
+    [
+      token,
+      libraryItems,
+      user?.username,
+      savedCollections,
+      activeBridgeTarget,
+      effectiveSyncedBackendPath,
+      fallbackBuffer?.nasConnection?.backendPath,
+      matchedProvisionedEntry?.backendPath,
+      nasMountPath,
+      authHeaders,
+      refreshRecommendationsSilently,
+    ]
+  );
+
   const handleReportMediaError = useCallback(
     async (payload: MediaErrorReportPayload) => {
       if (!token) {
@@ -8487,6 +8848,7 @@ export default function App() {
               onMarkWatchedState={handleMarkWatchedState}
               isAdmin={user.role === 'admin'}
               onSelectExistingCover={handleSelectExistingCover}
+              onRateMedia={handleRateMedia}
               onReportMediaError={handleReportMediaError}
               onUpdateMediaMetadata={
                 user.role === 'admin' ? handleUpdateMediaMetadata : undefined
@@ -8590,6 +8952,7 @@ export default function App() {
                 recommendations={recommendations}
                 recommendationsLoading={recommendationsLoading}
                 onRefreshRecommendations={handleRefreshRecommendations}
+                onRateMedia={handleRateMedia}
                 onPlayMediaId={(mediaId, episode) => {
                   const match = libraryItems.find((item) => item.id === mediaId);
                   if (!match) return;

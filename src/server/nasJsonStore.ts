@@ -24,6 +24,7 @@ const COMPACT_JSON_FILES = new Set([
   'catalog.json',
   'film_starts.json',
   'history.json',
+  'ratings.json',
   'behavior.json',
   'notifications.json',
   'calendar.json',
@@ -34,6 +35,7 @@ const PROTECTED_NON_EMPTY_STORES = new Set([
   'catalog.json',
   'settings.json',
   'history.json',
+  'ratings.json',
   'calendar.json',
   'favorites.json',
   'watchlist.json',
@@ -66,6 +68,8 @@ export function countJsonStoreRecords(filename: string, data: unknown): number |
       return isPlainObject(data) ? Object.keys(data).length : null;
     case 'history.json':
       return isPlainObject(data) && Array.isArray(data.watches) ? data.watches.length : null;
+    case 'ratings.json':
+      return isPlainObject(data) && Array.isArray(data.ratings) ? data.ratings.length : null;
     case 'calendar.json':
       return isPlainObject(data) && Array.isArray(data.releases) ? data.releases.length : null;
     case 'film_starts.json':

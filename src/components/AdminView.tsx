@@ -1440,12 +1440,12 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   const handleUpdateErrorReportStatus = useCallback(
     async (reportId: string, nextStatus: MediaErrorReportStatus) => {
       if (isLocalFallbackToken(token)) {
-        const updatedNotifs = updateBridgeAdminErrorReportStatus(
+        const updatedReports = updateBridgeAdminErrorReportStatus(
           reportId,
           nextStatus,
           user.displayName || user.username
         );
-        setErrorReports(bridgeNotificationsToAdminErrorReports(updatedNotifs));
+        setErrorReports(bridgeNotificationsToAdminErrorReports(updatedReports));
         const target = resolveBridgeTargetForAdmin();
         if (target.host && target.password) {
           await writeFileToNasBridge({
@@ -1458,7 +1458,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
             fritzPassword: target.fritzPassword,
             useTls: target.useTls,
             targetPath: `${target.backendRoot}/config/admin-error-reports.json`,
-            content: JSON.stringify(updatedNotifs, null, 2),
+            content: JSON.stringify(updatedReports, null, 2),
             contentType: 'application/json; charset=utf-8',
           });
         }
@@ -3343,7 +3343,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   }, [adminCatalog, catalogKindFilter, catalogSearch]);
 
   const openErrorReportsCount = useMemo(
-    () => errorReports.filter((r) => r.status === 'open').length,
+    () => errorReports.filter((r) => r.status === 'open' || r.status === 'in_progress').length,
     [errorReports]
   );
 
