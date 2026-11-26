@@ -778,13 +778,22 @@ interface CalendarStore {
   fetchMethod?: 'gemini-search' | 'live-web' | 'mixed' | 'cache';
 }
 
+interface NasAddedCategoryEntryRecord {
+  mediaId?: string;
+  title: string;
+  year?: number;
+}
+
 interface NasAddedCategoryGroupRecord {
   category: string;
   kind: MediaKind;
   titles: string[];
+  items?: NasAddedCategoryEntryRecord[];
 }
 
 type AdminNotificationMessageType = 'maintenance' | 'new_content' | 'general';
+
+type MediaErrorStatusCode = 'open' | 'in_progress' | 'resolved';
 
 interface NotificationRecord {
   id: string;
@@ -810,7 +819,11 @@ interface NotificationRecord {
   isErrorReport?: boolean;
   errorCategory?: string;
   errorReason?: 'faulty_audio' | 'faulty_video' | 'faulty_cover' | 'faulty_synopsis' | 'other';
-  errorStatus?: 'open' | 'resolved';
+  errorStatus?: MediaErrorStatusCode;
+  inProgressAt?: string;
+  inProgressBy?: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
   customMessage?: string;
   reportedMediaId?: string;
   reportedMediaTitle?: string;
@@ -840,7 +853,9 @@ interface AdminErrorReportRecord {
   reportedBy: string;
   reportedByDisplayName?: string;
   createdAt: string;
-  status: 'open' | 'resolved';
+  status: MediaErrorStatusCode;
+  inProgressAt?: string;
+  inProgressBy?: string;
   resolvedAt?: string;
   resolvedBy?: string;
 }
@@ -3384,8 +3399,8 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
 const NAS_CATEGORY_LABELS: Record<MediaKind, string> = {
   movie: 'Filme',
   series: 'Serien',
-  image: 'Bilder',
   music: 'Musik',
+  image: 'Bilder',
   video: 'Video',
   other: 'Sonstiges',
 };
@@ -3393,37 +3408,145 @@ const NAS_CATEGORY_LABELS: Record<MediaKind, string> = {
 const NAS_CATEGORY_ORDER: MediaKind[] = [
   'movie',
   'series',
-  'image',
   'music',
+  'image',
   'video',
   'other',
 ];
 
-function buildCategoryGroupsForItems(
-  items: NasLibraryRecord[]
-): NasAddedCategoryGroupRecord[] {
-  const byKind = new Map<MediaKind, string[]>();
-  for (const item of items) {
-    const list = byKind.get(item.kind) ?? [];
-    list.push(item.title);
-    byKind.set(item.kind, list);
+function extractGroupEntries(
+  group: NasAddedCategoryGroupRecord
+): NasAddedCategoryEntryRecord[] {
+  if (Array.isArray(group.items) && group.items.length > 0) {
+    return group.items
+      .filter((entry) => Boolean(entry?.title?.trim()))
+      .map((entry) => ({
+        ...(entry.mediaId ? { mediaId: entry.mediaId } : {}),
+        title: entry.title.trim(),
+        ...(typeof entry.year === 'number' && Number.isFinite(entry.year)
+          ? { year: entry.year }
+          : {}),
+      }));
   }
-  const groups: NasAddedCategoryGroupRecord[] = [];
-  for (const kind of NAS_CATEGORY_ORDER) {
-    const titles = byKind.get(kind);
-    if (titles && titles.length > 0) {
-      groups.push({
-        category: NAS_CATEGORY_LABELS[kind],
-        kind,
-        titles,
+  return (group.titles ?? [])
+    .filter((t) => typeof t === 'string' && t.trim().length > 0)
+    .map((t) => ({ title: t.trim() }));
+}
+
+function mergeAndSortCategoryGroups(
+  existingGroups: NasAddedCategoryGroupRecord[],
+  incomingItems: NasLibraryRecord[]
+): NasAddedCategoryGroupRecord[] {
+  const byKind = new Map<MediaKind, Map<string, NasAddedCategoryEntryRecord>>();
+
+  const upsertEntry = (kind: MediaKind, entry: NasAddedCategoryEntryRecord) => {
+    const cleanTitle = entry.title.trim();
+    if (!cleanTitle) return;
+    const kindMap = byKind.get(kind) ?? new Map<string, NasAddedCategoryEntryRecord>();
+    const dedupKey = cleanTitle.toLowerCase();
+    const prev = kindMap.get(dedupKey);
+    if (!prev) {
+      kindMap.set(dedupKey, {
+        ...(entry.mediaId ? { mediaId: entry.mediaId } : {}),
+        title: cleanTitle,
+        ...(typeof entry.year === 'number' && Number.isFinite(entry.year)
+          ? { year: entry.year }
+          : {}),
+      });
+    } else {
+      kindMap.set(dedupKey, {
+        mediaId: entry.mediaId || prev.mediaId,
+        title: prev.title,
+        year: entry.year ?? prev.year,
       });
     }
+    byKind.set(kind, kindMap);
+  };
+
+  for (const group of existingGroups) {
+    const kind: MediaKind = NAS_CATEGORY_ORDER.includes(group.kind) ? group.kind : 'other';
+    for (const entry of extractGroupEntries(group)) {
+      upsertEntry(kind, entry);
+    }
+  }
+
+  for (const item of incomingItems) {
+    const kind: MediaKind = NAS_CATEGORY_ORDER.includes(item.kind) ? item.kind : 'other';
+    upsertEntry(kind, {
+      mediaId: item.id,
+      title: item.title,
+      ...(typeof item.year === 'number' && Number.isFinite(item.year) ? { year: item.year } : {}),
+    });
+  }
+
+  const groups: NasAddedCategoryGroupRecord[] = [];
+  for (const kind of NAS_CATEGORY_ORDER) {
+    const kindMap = byKind.get(kind);
+    if (!kindMap || kindMap.size === 0) continue;
+    const sortedEntries = Array.from(kindMap.values()).sort((a, b) =>
+      a.title.localeCompare(b.title, 'de', { sensitivity: 'base', numeric: true })
+    );
+    groups.push({
+      category: NAS_CATEGORY_LABELS[kind],
+      kind,
+      titles: sortedEntries.map((e) => e.title),
+      items: sortedEntries,
+    });
   }
   return groups;
 }
 
+function countCategoryGroupTitles(groups: NasAddedCategoryGroupRecord[]): number {
+  return groups.reduce((sum, g) => sum + (g.items?.length ?? g.titles?.length ?? 0), 0);
+}
+
+function buildCategoryGroupsForItems(
+  items: NasLibraryRecord[]
+): NasAddedCategoryGroupRecord[] {
+  return mergeAndSortCategoryGroups([], items);
+}
+
+function consolidateUnreadDuckNasAlertsForUser(
+  store: NotificationsStore,
+  username: string
+): boolean {
+  const unreadDuckAlerts = store.alerts.filter(
+    (a) => a.username === username && !a.read && a.triggerType === 'duck_nas_added'
+  );
+  if (unreadDuckAlerts.length <= 1) return false;
+
+  const sortedByNewest = [...unreadDuckAlerts].sort((a, b) =>
+    (b.createdAt || '').localeCompare(a.createdAt || '')
+  );
+  const primary = sortedByNewest[0];
+  const mergedGroups = mergeAndSortCategoryGroups(
+    sortedByNewest.flatMap((a) => a.categoryItems ?? []),
+    []
+  );
+  const totalCount = countCategoryGroupTitles(mergedGroups);
+  primary.categoryItems = mergedGroups;
+  primary.totalAddedCount = totalCount;
+  primary.info =
+    totalCount === 1
+      ? 'Der Enten-Assistent hat 1 neuen Inhalt auf dem NAS gefunden und nach Kategorie aufgelistet.'
+      : `Der Enten-Assistent hat ${totalCount} neue Inhalte auf dem NAS gefunden und nach Kategorien aufgelistet.`;
+
+  const removeIds = new Set(sortedByNewest.slice(1).map((a) => a.id));
+  store.alerts = store.alerts.filter((a) => !(a.username === username && removeIds.has(a.id)));
+  return true;
+}
+
 function notifyAllUsersNewNasItems(addedItems: NasLibraryRecord[]): number {
   if (addedItems.length === 0) return 0;
+
+  const uniqueIncoming: NasLibraryRecord[] = [];
+  const seenIncomingIds = new Set<string>();
+  for (const item of addedItems) {
+    if (!item?.id || seenIncomingIds.has(item.id)) continue;
+    seenIncomingIds.add(item.id);
+    uniqueIncoming.push(item);
+  }
+  if (uniqueIncoming.length === 0) return 0;
 
   const users = readJsonFile<Record<string, StoredUser>>('users.json', {});
   const store = readJsonFile<NotificationsStore>('notifications.json', {
@@ -3438,34 +3561,61 @@ function notifyAllUsersNewNasItems(addedItems: NasLibraryRecord[]): number {
 
   for (const u of Object.values(users)) {
     const userFskLimit = normalizeFskLimit(u.fskLimit, 18);
-    const allowedItems = addedItems.filter(
+    const allowedItems = uniqueIncoming.filter(
       (item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit
     );
     if (allowedItems.length === 0) continue;
 
-    const categoryItems = buildCategoryGroupsForItems(allowedItems);
+    const existingUnreadDuckAlerts = store.alerts.filter(
+      (a) => a.username === u.username && !a.read && a.triggerType === 'duck_nas_added'
+    );
+    const existingGroups = existingUnreadDuckAlerts.flatMap((a) => a.categoryItems ?? []);
+    const mergedCategoryItems = mergeAndSortCategoryGroups(existingGroups, allowedItems);
+    const totalCount = countCategoryGroupTitles(mergedCategoryItems);
     const summaryText =
-      allowedItems.length === 1
+      totalCount === 1
         ? 'Der Enten-Assistent hat 1 neuen Inhalt auf dem NAS gefunden und nach Kategorie aufgelistet.'
-        : `Der Enten-Assistent hat ${allowedItems.length} neue Inhalte auf dem NAS gefunden und nach Kategorien aufgelistet.`;
+        : `Der Enten-Assistent hat ${totalCount} neue Inhalte auf dem NAS gefunden und nach Kategorien aufgelistet.`;
 
-    const alert: NotificationRecord = {
-      id: `duck_nas_${batchId}_${u.username}`,
-      username: u.username,
-      seriesTitle: 'Enten-Assistent · Neue NAS-Inhalte',
-      info: summaryText,
-      provider: 'EntenCenter NAS',
-      releaseDate: dateStr,
-      releaseId: `nas-batch-${batchId}`,
-      createdAt: nowIso,
-      read: false,
-      triggerType: 'duck_nas_added',
-      senderLabel: 'Enten-Assistent',
-      categoryItems,
-      totalAddedCount: allowedItems.length,
-    };
-
-    store.alerts.unshift(alert);
+    if (existingUnreadDuckAlerts.length > 0) {
+      const existingIds = new Set(existingUnreadDuckAlerts.map((a) => a.id));
+      store.alerts = store.alerts.filter(
+        (a) => !(a.username === u.username && existingIds.has(a.id))
+      );
+      const primary = existingUnreadDuckAlerts[0];
+      const updatedAlert: NotificationRecord = {
+        ...primary,
+        seriesTitle: 'Enten-Assistent · Neue NAS-Inhalte',
+        info: summaryText,
+        provider: 'EntenCenter NAS',
+        releaseDate: dateStr,
+        releaseId: `nas-batch-${batchId}`,
+        createdAt: nowIso,
+        read: false,
+        triggerType: 'duck_nas_added',
+        senderLabel: 'Enten-Assistent',
+        categoryItems: mergedCategoryItems,
+        totalAddedCount: totalCount,
+      };
+      store.alerts.unshift(updatedAlert);
+    } else {
+      const alert: NotificationRecord = {
+        id: `duck_nas_${batchId}_${u.username}`,
+        username: u.username,
+        seriesTitle: 'Enten-Assistent · Neue NAS-Inhalte',
+        info: summaryText,
+        provider: 'EntenCenter NAS',
+        releaseDate: dateStr,
+        releaseId: `nas-batch-${batchId}`,
+        createdAt: nowIso,
+        read: false,
+        triggerType: 'duck_nas_added',
+        senderLabel: 'Enten-Assistent',
+        categoryItems: mergedCategoryItems,
+        totalAddedCount: totalCount,
+      };
+      store.alerts.unshift(alert);
+    }
     notifiedCount += 1;
   }
 
@@ -3473,9 +3623,9 @@ function notifyAllUsersNewNasItems(addedItems: NasLibraryRecord[]): number {
     writeJsonAtomic('notifications.json', store);
     appendWal('DUCK_NAS_ADDED_NOTIFIED', 'duck-assistant', {
       batchId,
-      addedCount: addedItems.length,
+      addedCount: uniqueIncoming.length,
       notifiedUsers: notifiedCount,
-      titles: addedItems.map((i) => ({ title: i.title, kind: i.kind })),
+      titles: uniqueIncoming.map((i) => ({ id: i.id, title: i.title, kind: i.kind })),
     });
     broadcastNasStatus('nas:notifications_updated');
   }
@@ -11190,6 +11340,9 @@ app.get('/api/nas/notifications', requireNasAuth, (req: AuthedRequest, res: Resp
     alerts: [],
     dismissedIds: {},
   });
+  if (consolidateUnreadDuckNasAlertsForUser(store, username)) {
+    writeJsonAtomic('notifications.json', store, { allowShrink: true });
+  }
   res.json({ alerts: store.alerts.filter((a) => a.username === username) });
 });
 
@@ -11598,11 +11751,16 @@ function loadMergedAdminErrorReports(): AdminErrorReportRecord[] {
     if (!item || typeof item.id !== 'string' || !item.id) continue;
     byId.set(item.id, {
       ...item,
-      status: item.status === 'resolved' ? 'resolved' : 'open',
       reason: resolveMediaErrorReasonFromLabel(item.reason, item.reasonLabel),
       reasonLabel:
         item.reasonLabel ||
         MEDIA_ERROR_REASON_LABELS[resolveMediaErrorReasonFromLabel(item.reason, item.reasonLabel)],
+      status:
+        item.status === 'resolved'
+          ? 'resolved'
+          : item.status === 'in_progress'
+            ? 'in_progress'
+            : 'open',
     });
   }
 
@@ -11638,7 +11796,16 @@ function loadMergedAdminErrorReports(): AdminErrorReportRecord[] {
         : {}),
       reportedBy: alert.reportedBy || 'Benutzer',
       createdAt: alert.createdAt || new Date().toISOString(),
-      status: alert.errorStatus === 'resolved' ? 'resolved' : 'open',
+      status:
+        alert.errorStatus === 'resolved'
+          ? 'resolved'
+          : alert.errorStatus === 'in_progress'
+            ? 'in_progress'
+            : 'open',
+      ...(alert.inProgressAt ? { inProgressAt: alert.inProgressAt } : {}),
+      ...(alert.inProgressBy ? { inProgressBy: alert.inProgressBy } : {}),
+      ...(alert.resolvedAt ? { resolvedAt: alert.resolvedAt } : {}),
+      ...(alert.resolvedBy ? { resolvedBy: alert.resolvedBy } : {}),
     });
     addedLegacy = true;
   }
@@ -11772,22 +11939,19 @@ app.post('/api/nas/media/report-error', requireNasAuth, (req: AuthedRequest, res
     dismissedIds: {},
   });
 
-  const adminAlerts: NotificationRecord[] = adminUsers.map((admin) => ({
-    id: `${reportId}_${admin.username}`,
-    username: admin.username,
+  const baseReportAlert = {
     seriesTitle: subjectLine,
     info: infoLines.join('\n'),
     provider: 'EntenCenter Fehlermeldung',
     releaseDate: dateStr,
     releaseId: reportId,
     createdAt: nowIso,
-    read: false,
-    triggerType: 'media_error_report',
+    triggerType: 'media_error_report' as const,
     senderLabel: `Fehlermeldung · ${reporterDisplayName}`,
     isErrorReport: true,
     errorCategory: reasonLabel,
-    errorReason: reasonRaw,
-    errorStatus: 'open',
+    errorReason: reasonRaw as MediaErrorReasonCode,
+    errorStatus: 'open' as const,
     ...(reasonRaw === 'other' && cleanCustomMessage ? { customMessage: cleanCustomMessage } : {}),
     reportedMediaId: targetMedia.id,
     reportedMediaTitle: targetMedia.title,
@@ -11795,9 +11959,28 @@ app.post('/api/nas/media/report-error', requireNasAuth, (req: AuthedRequest, res
     ...(episodeCode ? { reportedEpisodeCode: episodeCode } : {}),
     ...(episodeTitle ? { reportedEpisodeTitle: episodeTitle } : {}),
     reportedBy: reporterUsername,
+  };
+
+  const adminAlerts: NotificationRecord[] = adminUsers.map((admin) => ({
+    ...baseReportAlert,
+    id: `${reportId}_${admin.username}`,
+    username: admin.username,
+    read: false,
   }));
 
-  store.alerts = [...adminAlerts, ...store.alerts];
+  const reporterTrackingAlert: NotificationRecord[] =
+    reporterUser && reporterUser.role !== 'admin'
+      ? [
+          {
+            ...baseReportAlert,
+            id: `${reportId}_${reporterUsername}`,
+            username: reporterUsername,
+            read: true,
+          },
+        ]
+      : [];
+
+  store.alerts = [...adminAlerts, ...reporterTrackingAlert, ...store.alerts];
   writeJsonAtomic('notifications.json', store);
 
   appendWal('MEDIA_ERROR_REPORTED', reporterUsername, {
@@ -11827,7 +12010,7 @@ app.get('/api/nas/admin/error-reports', requireNasAuth, (req: AuthedRequest, res
   res.json({ reports });
 });
 
-// Admin Only: Update status (open / resolved) for an error report
+// Admin Only: Update status (open / in_progress / resolved) for an error report
 app.patch(
   '/api/nas/admin/error-reports/:id',
   requireNasAuth,
@@ -11842,8 +12025,10 @@ app.patch(
     }
 
     const statusRaw = (req.body as { status?: unknown } | undefined)?.status;
-    if (statusRaw !== 'open' && statusRaw !== 'resolved') {
-      res.status(400).json({ error: 'Ungültiger Status (nur „open“ oder „resolved“ erlaubt).' });
+    if (statusRaw !== 'open' && statusRaw !== 'in_progress' && statusRaw !== 'resolved') {
+      res.status(400).json({
+        error: 'Ungültiger Status (nur „open“, „in_progress“ oder „resolved“ erlaubt).',
+      });
       return;
     }
 
@@ -11854,13 +12039,32 @@ app.patch(
       return;
     }
 
+    const actorName = actor.displayName || actor.username;
     const nowIso = new Date().toISOString();
+    const prev = reports[idx];
     const updated: AdminErrorReportRecord = {
-      ...reports[idx],
+      ...prev,
       status: statusRaw,
-      ...(statusRaw === 'resolved'
-        ? { resolvedAt: nowIso, resolvedBy: actor.displayName || actor.username }
-        : { resolvedAt: undefined, resolvedBy: undefined }),
+      ...(statusRaw === 'in_progress'
+        ? {
+            inProgressAt: prev.inProgressAt || nowIso,
+            inProgressBy: actorName,
+            resolvedAt: undefined,
+            resolvedBy: undefined,
+          }
+        : statusRaw === 'resolved'
+          ? {
+              inProgressAt: prev.inProgressAt,
+              inProgressBy: prev.inProgressBy,
+              resolvedAt: nowIso,
+              resolvedBy: actorName,
+            }
+          : {
+              inProgressAt: undefined,
+              inProgressBy: undefined,
+              resolvedAt: undefined,
+              resolvedBy: undefined,
+            }),
     };
     reports[idx] = updated;
     writeJsonAtomic('error-reports.json', reports);
@@ -11876,7 +12080,14 @@ app.patch(
         (alert.releaseId === reportId || alert.id === reportId)
       ) {
         alert.errorStatus = statusRaw;
-        if (statusRaw === 'resolved') {
+        alert.inProgressAt = updated.inProgressAt;
+        alert.inProgressBy = updated.inProgressBy;
+        alert.resolvedAt = updated.resolvedAt;
+        alert.resolvedBy = updated.resolvedBy;
+        if (alert.username === alert.reportedBy && alert.username !== actor.username) {
+          // Reporter über Fortschritt („In Bearbeitung“ / „Behoben“) informieren
+          alert.read = false;
+        } else if (statusRaw === 'resolved') {
           alert.read = true;
         }
         alertsUpdated = true;

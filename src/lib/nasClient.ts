@@ -4792,6 +4792,7 @@ export function reconcileBridgeCatalogWithScan(params: {
   removedItems: NasMediaItem[];
   removedTitlesCount: number;
   removedEpisodesCount: number;
+  addedFilePaths: string[];
 } {
   const {
     existingItems,
@@ -4920,11 +4921,20 @@ export function reconcileBridgeCatalogWithScan(params: {
     groupAndNormalizeNasCatalog([...survivingItems, ...newOnly]).items
   );
 
+  const addedFilePaths = Array.from(
+    new Set(
+      newOnly
+        .map((it) => normalizeNasScanComparisonPath(it.nasPath))
+        .filter(Boolean)
+    )
+  );
+
   return {
     items: combined,
     removedItems,
     removedTitlesCount: removedItems.length,
     removedEpisodesCount,
+    addedFilePaths,
   };
 }
 

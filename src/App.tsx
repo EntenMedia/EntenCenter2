@@ -83,6 +83,9 @@ import {
   MarkWatchedDateOptions,
   MEDIA_ERROR_REASON_OPTIONS,
   MediaErrorReportPayload,
+  MediaErrorReportStatus,
+  MediaKind,
+  NasAddedCategoryEntry,
   NasMediaItem,
   NasNotification,
   NasSavedCollection,
@@ -106,6 +109,7 @@ import type { ManualSeriesInput } from './components/SeriesCalendarView';
 import type { AdminSectionTab } from './components/AdminView';
 import { LiveClockBadge } from './components/LiveClockBadge';
 import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTable';
+import { ErrorStatusIndicator } from './components/ErrorStatusIndicator';
 import {
   DEFAULT_ALTERNATIVE_PORTS,
   LOCAL_BUFFER_UPDATED_EVENT,
@@ -180,6 +184,7 @@ import {
   addManualSeriesBridge,
   applyBridgeAdminBroadcastsToNotifications,
   applyBridgeErrorReportsToNotifications,
+  consolidateBridgeUnreadNasAddedNotifications,
   deleteAllBridgeNotifications,
   deleteBridgeNotification,
   deleteBridgeNotificationsBatch,
@@ -189,6 +194,7 @@ import {
   fetchLiveSeriesCalendarBridge,
   isPlaceholderCoverUrl,
   markBridgeNotificationsRead,
+  notifyBridgeNewNasItems,
   readBridgeAdminBroadcasts,
   readBridgeAdminErrorReports,
   readBridgeNotifications,
@@ -202,6 +208,7 @@ import {
   simulateSeriesReleaseBridge,
   toggleFilmFavoriteBridge,
   toggleSeriesFavoriteBridge,
+  updateBridgeAdminErrorReportStatus,
 } from './lib/internetMediaService';
 import {
   isInternalNasMetadataIncomplete,
@@ -1951,10 +1958,10 @@ export default function App() {
         const currentBridgeRole = userRoleRef.current ?? buf?.user?.role ?? null;
         const isBridgeAdmin = currentBridgeRole === 'admin';
         const cachedAdminBroadcasts = readBridgeAdminBroadcasts();
-        let nextBridgeNotifications =
-          cachedAdminBroadcasts.length > 0
-            ? applyBridgeAdminBroadcastsToNotifications(cachedAdminBroadcasts)
-            : readBridgeNotifications();
+        if (cachedAdminBroadcasts.length > 0) {
+          applyBridgeAdminBroadcastsToNotifications(cachedAdminBroadcasts);
+        }
+        let nextBridgeNotifications = consolidateBridgeUnreadNasAddedNotifications();
         if (isBridgeAdmin) {
           const cachedErrorReports = readBridgeAdminErrorReports();
           if (cachedErrorReports.length > 0) {
@@ -1962,7 +1969,9 @@ export default function App() {
           }
         } else {
           nextBridgeNotifications = nextBridgeNotifications.filter(
-            (n) => n.triggerType !== 'media_error_report' && !n.isErrorReport
+            (n) =>
+              (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
+              n.reportedBy === currentBridgeUsername
           );
         }
         setNotifications(nextBridgeNotifications);
@@ -2115,10 +2124,46 @@ export default function App() {
                 (discovered.catalog.length > 0 ||
                   discovered.verifiedFiles.some((vf) => vf.endsWith('/config/catalog.json')));
               if (hasRemoteCatalogFile && discovered.catalog) {
+                const prevIds = new Set(rawLocalCatalog.map((it) => it.id));
+                const prevPaths = new Set(
+                  rawLocalCatalog
+                    .flatMap((it) => [
+                      it.nasPath ? normalizeNasScanComparisonPath(it.nasPath) : '',
+                      ...(it.episodes ?? []).map((ep) =>
+                        ep.nasPath ? normalizeNasScanComparisonPath(ep.nasPath) : ''
+                      ),
+                    ])
+                    .filter(Boolean)
+                );
                 const reconciled = reconcileLocalBridgeCatalogWithRemote(
                   discovered.catalog,
                   effectiveUsername
                 );
+                if (rawLocalCatalog.length > 0) {
+                  const newlySyncedItems = reconciled.filter((it) => {
+                    if (prevIds.has(it.id)) return false;
+                    const ownPath = it.nasPath
+                      ? normalizeNasScanComparisonPath(it.nasPath)
+                      : '';
+                    if (ownPath && prevPaths.has(ownPath)) return false;
+                    return true;
+                  });
+                  if (newlySyncedItems.length > 0) {
+                    const updatedAlerts = notifyBridgeNewNasItems(
+                      newlySyncedItems,
+                      buf?.user?.fskLimit ?? 18
+                    );
+                    setNotifications(
+                      isBridgeAdmin
+                        ? updatedAlerts
+                        : updatedAlerts.filter(
+                            (n) =>
+                              (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
+                              n.reportedBy === effectiveUsername
+                          )
+                    );
+                  }
+                }
                 latestItems = decorateBridgeItems(reconciled);
                 setLibraryItems(latestItems);
               }
@@ -2179,27 +2224,40 @@ export default function App() {
                       isBridgeAdmin
                         ? applied
                         : applied.filter(
-                            (n) => n.triggerType !== 'media_error_report' && !n.isErrorReport
+                            (n) =>
+                              (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
+                              n.reportedBy === effectiveUsername
                           )
                     );
                   }
                 })
                 .catch(() => null);
-              if (isBridgeAdmin) {
-                void readFileFromNasBridge({
-                  ...bridgeTargetForLoad,
-                  targetPath: `${discovered.backendPath}/config/admin-error-reports.json`,
-                })
-                  .then((res) => {
-                    if (!res?.ok || !res.content) return;
-                    const parsed = JSON.parse(res.content) as NasNotification[];
-                    if (Array.isArray(parsed)) {
+              void readFileFromNasBridge({
+                ...bridgeTargetForLoad,
+                targetPath: `${discovered.backendPath}/config/admin-error-reports.json`,
+              })
+                .then((res) => {
+                  if (!res?.ok || !res.content) return;
+                  const parsed = JSON.parse(res.content) as NasNotification[];
+                  if (Array.isArray(parsed)) {
+                    if (isBridgeAdmin) {
                       const savedReports = saveBridgeAdminErrorReports(parsed);
                       setNotifications(applyBridgeErrorReportsToNotifications(savedReports));
+                    } else {
+                      const syncedOwn = applyBridgeErrorReportsToNotifications(parsed, {
+                        onlyReporterUsername: effectiveUsername,
+                      });
+                      setNotifications(
+                        syncedOwn.filter(
+                          (n) =>
+                            (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
+                            n.reportedBy === effectiveUsername
+                        )
+                      );
                     }
-                  })
-                  .catch(() => null);
-              }
+                  }
+                })
+                .catch(() => null);
 
               const latestBuf = readLocalOnboardingBuffer();
               if (
@@ -4976,8 +5034,38 @@ export default function App() {
   );
 
   const handleAdminNasItemsAdded = useCallback(() => {
-    if (token) void loadAllNasData(token);
+    if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      setNotifications(consolidateBridgeUnreadNasAddedNotifications());
+    }
+    void loadAllNasData(token);
   }, [loadAllNasData, token]);
+
+  const handleOpenMediaFromNotification = useCallback(
+    (target: { mediaId?: string; title: string; kind?: MediaKind }) => {
+      const normalizedTitle = target.title.trim().toLowerCase();
+      const match =
+        (target.mediaId ? libraryItemsRef.current.find((it) => it.id === target.mediaId) : undefined) ??
+        libraryItemsRef.current.find(
+          (it) =>
+            (!target.kind || it.kind === target.kind) &&
+            it.title.trim().toLowerCase() === normalizedTitle
+        ) ??
+        libraryItemsRef.current.find((it) => it.title.trim().toLowerCase() === normalizedTitle);
+
+      if (!match) {
+        setFallbackSyncNotice(
+          `„${target.title}“ ist aktuell nicht mehr im aktiven NAS-Katalog vorhanden.`
+        );
+        return;
+      }
+
+      setPendingLibraryDetail({ mediaId: match.id, nonce: Date.now() });
+      setSection('library');
+      setNotificationsOpen(false);
+    },
+    []
+  );
 
   const handleAdminPlayMediaId = useCallback((mediaId: string) => {
     const match = libraryItemsRef.current.find((item) => item.id === mediaId);
@@ -5771,6 +5859,29 @@ export default function App() {
             markMissingAsDeleted: true,
             removedItems: reconciledScan.removedItems,
           });
+          const existingIdsBeforeScan = new Set(existing.map((it) => it.id));
+          const addedPathSet = new Set(reconciledScan.addedFilePaths);
+          const newlyAddedGrouped =
+            addedPathSet.size > 0
+              ? cleanMerged.filter((it) => {
+                  if (!existingIdsBeforeScan.has(it.id)) return true;
+                  const mainPath = it.nasPath
+                    ? normalizeNasScanComparisonPath(it.nasPath)
+                    : '';
+                  if (mainPath && addedPathSet.has(mainPath)) return true;
+                  return (it.episodes ?? []).some(
+                    (ep) => ep.nasPath && addedPathSet.has(normalizeNasScanComparisonPath(ep.nasPath))
+                  );
+                })
+              : [];
+          if (newlyAddedGrouped.length > 0) {
+            const nextAlerts = notifyBridgeNewNasItems(
+              newlyAddedGrouped,
+              user?.fskLimit ?? 18
+            );
+            setNotifications(nextAlerts);
+          }
+
           const playableList = cleanMerged.map((it) => ({
             ...it,
             mediaUrl: resolvePlayableNasMediaUrl(it, scanTarget, token) ?? it.mediaUrl,
@@ -6600,9 +6711,16 @@ export default function App() {
           saveBridgeAdminErrorReports(mergedReports);
         }
 
-        if (userRoleRef.current === 'admin') {
-          setNotifications(applyBridgeErrorReportsToNotifications([reportNotification]));
-        }
+        const syncedAlerts = applyBridgeErrorReportsToNotifications([reportNotification]);
+        setNotifications(
+          userRoleRef.current === 'admin'
+            ? syncedAlerts
+            : syncedAlerts.filter(
+                (n) =>
+                  (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
+                  n.reportedBy === reporter
+              )
+        );
         return;
       }
 
@@ -6626,13 +6744,79 @@ export default function App() {
       if (!res.ok) {
         throw new Error(data?.error || 'Fehlermeldung konnte nicht an den Admin gesendet werden.');
       }
-      if (userRoleRef.current === 'admin' && Array.isArray(data?.alerts)) {
+      if (Array.isArray(data?.alerts)) {
         setNotifications(data.alerts);
       }
     },
     [
       token,
       libraryItems,
+      user?.username,
+      activeBridgeTarget,
+      effectiveSyncedBackendPath,
+      fallbackBuffer?.nasConnection?.backendPath,
+      matchedProvisionedEntry?.backendPath,
+      nasMountPath,
+      authHeaders,
+    ]
+  );
+
+  const handleUpdateErrorReportStatusFromNotification = useCallback(
+    async (reportId: string, nextStatus: MediaErrorReportStatus) => {
+      if (!token || userRoleRef.current !== 'admin') return;
+      if (isLocalFallbackToken(token)) {
+        const updatedReports = updateBridgeAdminErrorReportStatus(
+          reportId,
+          nextStatus,
+          user?.displayName || user?.username
+        );
+        setNotifications(applyBridgeErrorReportsToNotifications(updatedReports));
+        if (activeBridgeTarget) {
+          const backendRoot = (
+            effectiveSyncedBackendPath ||
+            fallbackBuffer?.nasConnection?.backendPath ||
+            matchedProvisionedEntry?.backendPath ||
+            nasMountPath ||
+            '/EntenCenter-Backend'
+          ).replace(/\/+$/, '');
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/admin-error-reports.json`,
+            content: JSON.stringify(updatedReports, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return;
+      }
+
+      const res = await fetch(
+        resolveNasUrl(`/api/nas/admin/error-reports/${encodeURIComponent(reportId)}`),
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders,
+          },
+          body: JSON.stringify({ status: nextStatus }),
+        }
+      );
+      if (res.ok) {
+        const notifRes = await fetch(resolveNasUrl('/api/nas/notifications'), {
+          headers: authHeaders,
+        });
+        if (notifRes.ok) {
+          const notifData = (await notifRes.json().catch(() => null)) as {
+            alerts?: NasNotification[];
+          } | null;
+          if (Array.isArray(notifData?.alerts)) {
+            setNotifications(notifData.alerts);
+          }
+        }
+      }
+    },
+    [
+      token,
+      user?.displayName,
       user?.username,
       activeBridgeTarget,
       effectiveSyncedBackendPath,
@@ -7323,22 +7507,46 @@ export default function App() {
                           </div>
                           <p className="text-xs text-slate-300 whitespace-pre-line">{n.info}</p>
 
+                          {isErrorNotif && (
+                            <ErrorStatusIndicator status={n.errorStatus ?? 'open'} compact />
+                          )}
+
                           {n.triggerType === 'duck_nas_added' &&
                             Array.isArray(n.categoryItems) &&
                             n.categoryItems.length > 0 && (
                               <div className="pt-1.5 mt-1 border-t border-slate-800/80 space-y-2">
-                                {n.categoryItems.map((group) => (
-                                  <div key={group.kind} className="space-y-0.5">
-                                    <p className="text-[11px] font-semibold text-amber-300 tabular-nums">
-                                      {group.category} ({group.titles.length})
-                                    </p>
-                                    <ul className="text-xs text-slate-200 space-y-0.5 pl-3 list-disc marker:text-slate-500">
-                                      {group.titles.map((title, idx) => (
-                                        <li key={`${group.kind}-${idx}`}>{title}</li>
-                                      ))}
-                                    </ul>
-                                  </div>
-                                ))}
+                                {n.categoryItems.map((group) => {
+                                  const entries: NasAddedCategoryEntry[] =
+                                    Array.isArray(group.items) && group.items.length > 0
+                                      ? group.items
+                                      : group.titles.map((title) => ({ title }));
+                                  return (
+                                    <div key={group.kind} className="space-y-0.5">
+                                      <p className="text-[11px] font-semibold text-amber-300 tabular-nums">
+                                        {group.category} ({entries.length})
+                                      </p>
+                                      <ul className="text-xs text-slate-200 space-y-0.5 pl-3 list-disc marker:text-slate-500">
+                                        {entries.map((entry, idx) => (
+                                          <li key={`${group.kind}-${entry.mediaId ?? idx}`}>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleOpenMediaFromNotification({
+                                                  mediaId: entry.mediaId,
+                                                  title: entry.title,
+                                                  kind: group.kind,
+                                                })
+                                              }
+                                              className="text-left text-slate-100 hover:text-amber-300 hover:underline transition-colors cursor-pointer"
+                                            >
+                                              {entry.title}
+                                            </button>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  );
+                                })}
                               </div>
                             )}
 
@@ -8156,10 +8364,13 @@ export default function App() {
             {section === 'notifications' && (
               <NotificationsView
                 notifications={notifications}
+                isAdmin={user.role === 'admin'}
                 onMarkRead={handleMarkNotificationsRead}
                 onDeleteSingle={handleDeleteNotification}
                 onDeleteBatch={handleDeleteNotificationsBatch}
                 onDeleteAll={handleDeleteAllNotifications}
+                onOpenMediaInfo={handleOpenMediaFromNotification}
+                onUpdateErrorStatus={handleUpdateErrorReportStatusFromNotification}
               />
             )}
 

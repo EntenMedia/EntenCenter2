@@ -14,6 +14,8 @@ import {
   type MediaErrorReportStatus,
   type MediaKind,
   type MediaOnlineSearchCandidate,
+  type NasAddedCategoryEntry,
+  type NasAddedCategoryGroup,
   type NasMediaItem,
   type NasNotification,
   type SeriesCalendarResponse,
@@ -426,6 +428,209 @@ function appendUniqueNotifications(incoming: NasNotification[]): NasNotification
   return saveBridgeNotifications([...fresh, ...existing]);
 }
 
+const BRIDGE_NAS_CATEGORY_LABELS: Record<MediaKind, string> = {
+  movie: 'Filme',
+  series: 'Serien',
+  music: 'Musik',
+  image: 'Bilder',
+  video: 'Video',
+  other: 'Sonstiges',
+};
+
+const BRIDGE_NAS_CATEGORY_ORDER: MediaKind[] = [
+  'movie',
+  'series',
+  'music',
+  'image',
+  'video',
+  'other',
+];
+
+function extractBridgeGroupEntries(group: NasAddedCategoryGroup): NasAddedCategoryEntry[] {
+  if (Array.isArray(group.items) && group.items.length > 0) {
+    return group.items
+      .filter((entry) => Boolean(entry?.title?.trim()))
+      .map((entry) => ({
+        ...(entry.mediaId ? { mediaId: entry.mediaId } : {}),
+        title: entry.title.trim(),
+        ...(typeof entry.year === 'number' && Number.isFinite(entry.year)
+          ? { year: entry.year }
+          : {}),
+      }));
+  }
+  return (group.titles ?? [])
+    .filter((t) => typeof t === 'string' && t.trim().length > 0)
+    .map((t) => ({ title: t.trim() }));
+}
+
+function mergeBridgeNasCategoryGroups(
+  existingGroups: NasAddedCategoryGroup[],
+  incomingItems: NasMediaItem[]
+): NasAddedCategoryGroup[] {
+  const byKind = new Map<MediaKind, Map<string, NasAddedCategoryEntry>>();
+
+  const upsert = (kind: MediaKind, entry: NasAddedCategoryEntry) => {
+    const cleanTitle = entry.title.trim();
+    if (!cleanTitle) return;
+    const map = byKind.get(kind) ?? new Map<string, NasAddedCategoryEntry>();
+    const key = cleanTitle.toLowerCase();
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, {
+        ...(entry.mediaId ? { mediaId: entry.mediaId } : {}),
+        title: cleanTitle,
+        ...(typeof entry.year === 'number' && Number.isFinite(entry.year)
+          ? { year: entry.year }
+          : {}),
+      });
+    } else {
+      map.set(key, {
+        mediaId: entry.mediaId || prev.mediaId,
+        title: prev.title,
+        year: entry.year ?? prev.year,
+      });
+    }
+    byKind.set(kind, map);
+  };
+
+  for (const g of existingGroups) {
+    const kind: MediaKind = BRIDGE_NAS_CATEGORY_ORDER.includes(g.kind) ? g.kind : 'other';
+    for (const entry of extractBridgeGroupEntries(g)) {
+      upsert(kind, entry);
+    }
+  }
+
+  for (const item of incomingItems) {
+    const kind: MediaKind = BRIDGE_NAS_CATEGORY_ORDER.includes(item.kind) ? item.kind : 'other';
+    upsert(kind, {
+      mediaId: item.id,
+      title: item.title,
+      ...(typeof item.year === 'number' && Number.isFinite(item.year)
+        ? { year: item.year }
+        : {}),
+    });
+  }
+
+  const groups: NasAddedCategoryGroup[] = [];
+  for (const kind of BRIDGE_NAS_CATEGORY_ORDER) {
+    const map = byKind.get(kind);
+    if (!map || map.size === 0) continue;
+    const sortedEntries = Array.from(map.values()).sort((a, b) =>
+      a.title.localeCompare(b.title, 'de', { sensitivity: 'base', numeric: true })
+    );
+    groups.push({
+      category: BRIDGE_NAS_CATEGORY_LABELS[kind],
+      kind,
+      titles: sortedEntries.map((e) => e.title),
+      items: sortedEntries,
+    });
+  }
+  return groups;
+}
+
+export function consolidateBridgeUnreadNasAddedNotifications(): NasNotification[] {
+  const existing = readBridgeNotifications();
+  const unreadDuck = existing.filter((n) => !n.read && n.triggerType === 'duck_nas_added');
+  if (unreadDuck.length <= 1) return existing;
+
+  const sortedByNewest = [...unreadDuck].sort((a, b) =>
+    (b.createdAt || '').localeCompare(a.createdAt || '')
+  );
+  const primary = sortedByNewest[0];
+  const mergedGroups = mergeBridgeNasCategoryGroups(
+    sortedByNewest.flatMap((n) => n.categoryItems ?? []),
+    []
+  );
+  const totalCount = mergedGroups.reduce(
+    (sum, g) => sum + (g.items?.length ?? g.titles.length),
+    0
+  );
+  const updatedPrimary: NasNotification = {
+    ...primary,
+    categoryItems: mergedGroups,
+    totalAddedCount: totalCount,
+    info:
+      totalCount === 1
+        ? 'Der Enten-Assistent hat 1 neuen Inhalt auf dem NAS gefunden und nach Kategorie aufgelistet.'
+        : `Der Enten-Assistent hat ${totalCount} neue Inhalte auf dem NAS gefunden und nach Kategorien aufgelistet.`,
+  };
+  const unreadIds = new Set(unreadDuck.map((n) => n.id));
+  const rest = existing.filter((n) => !unreadIds.has(n.id));
+  return saveBridgeNotifications([updatedPrimary, ...rest]);
+}
+
+export function notifyBridgeNewNasItems(
+  addedItems: NasMediaItem[],
+  userFskLimit: FskLevel = 18
+): NasNotification[] {
+  if (!Array.isArray(addedItems) || addedItems.length === 0) {
+    return readBridgeNotifications();
+  }
+  const uniqueItems: NasMediaItem[] = [];
+  const seenIds = new Set<string>();
+  for (const item of addedItems) {
+    if (!item?.id || seenIds.has(item.id)) continue;
+    if ((item.fsk ?? 0) > userFskLimit) continue;
+    seenIds.add(item.id);
+    uniqueItems.push(item);
+  }
+  if (uniqueItems.length === 0) {
+    return readBridgeNotifications();
+  }
+
+  const existing = readBridgeNotifications();
+  const existingUnreadDuck = existing.filter((n) => !n.read && n.triggerType === 'duck_nas_added');
+  const existingGroups = existingUnreadDuck.flatMap((n) => n.categoryItems ?? []);
+  const mergedGroups = mergeBridgeNasCategoryGroups(existingGroups, uniqueItems);
+  const totalCount = mergedGroups.reduce(
+    (sum, g) => sum + (g.items?.length ?? g.titles.length),
+    0
+  );
+
+  const nowIso = new Date().toISOString();
+  const dateStr = nowIso.slice(0, 10);
+  const batchId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const summaryText =
+    totalCount === 1
+      ? 'Der Enten-Assistent hat 1 neuen Inhalt auf dem NAS gefunden und nach Kategorie aufgelistet.'
+      : `Der Enten-Assistent hat ${totalCount} neue Inhalte auf dem NAS gefunden und nach Kategorien aufgelistet.`;
+
+  const unreadIds = new Set(existingUnreadDuck.map((n) => n.id));
+  const primary = existingUnreadDuck[0];
+  const nextAlert: NasNotification = primary
+    ? {
+        ...primary,
+        seriesTitle: 'Enten-Assistent · Neue NAS-Inhalte',
+        info: summaryText,
+        provider: 'EntenCenter NAS',
+        releaseDate: dateStr,
+        releaseId: `nas-batch-${batchId}`,
+        createdAt: nowIso,
+        read: false,
+        triggerType: 'duck_nas_added',
+        senderLabel: 'Enten-Assistent',
+        categoryItems: mergedGroups,
+        totalAddedCount: totalCount,
+      }
+    : {
+        id: `duck_nas_${batchId}`,
+        seriesTitle: 'Enten-Assistent · Neue NAS-Inhalte',
+        info: summaryText,
+        provider: 'EntenCenter NAS',
+        releaseDate: dateStr,
+        releaseId: `nas-batch-${batchId}`,
+        createdAt: nowIso,
+        read: false,
+        triggerType: 'duck_nas_added',
+        senderLabel: 'Enten-Assistent',
+        categoryItems: mergedGroups,
+        totalAddedCount: totalCount,
+      };
+
+  const remaining = existing.filter((n) => !unreadIds.has(n.id));
+  return saveBridgeNotifications([nextAlert, ...remaining]);
+}
+
 export function formatBridgeAdminBroadcast(
   messageType: AdminNotificationMessageType,
   rawTitle: string,
@@ -602,30 +807,74 @@ export function saveBridgeAdminErrorReports(reports: NasNotification[]): NasNoti
   return sorted;
 }
 
+export function normalizeMediaErrorReportStatus(raw?: unknown): MediaErrorReportStatus {
+  if (raw === 'resolved') return 'resolved';
+  if (raw === 'in_progress') return 'in_progress';
+  return 'open';
+}
+
 export function applyBridgeErrorReportsToNotifications(
-  reports: NasNotification[]
+  reports: NasNotification[],
+  options?: { onlyReporterUsername?: string }
 ): NasNotification[] {
   const dismissedIds = readDismissedBridgeBroadcastIds();
   const existing = readBridgeNotifications();
+  const reportByKey = new Map<string, NasNotification>();
+
+  for (const rep of reports) {
+    if (!rep?.id) continue;
+    if (
+      options?.onlyReporterUsername &&
+      rep.reportedBy !== options.onlyReporterUsername
+    ) {
+      continue;
+    }
+    const key = rep.releaseId || rep.id;
+    reportByKey.set(key, rep);
+  }
+
+  const updatedExisting = existing.map((n) => {
+    if (n.triggerType !== 'media_error_report' && !n.isErrorReport) return n;
+    const key = n.releaseId || n.id;
+    const matched = reportByKey.get(key);
+    if (!matched) return n;
+    const nextStatus = normalizeMediaErrorReportStatus(matched.errorStatus);
+    const prevStatus = normalizeMediaErrorReportStatus(n.errorStatus);
+    const statusChanged = nextStatus !== prevStatus;
+    return {
+      ...n,
+      errorStatus: nextStatus,
+      inProgressAt: matched.inProgressAt,
+      inProgressBy: matched.inProgressBy,
+      resolvedAt: matched.resolvedAt,
+      resolvedBy: matched.resolvedBy,
+      read:
+        options?.onlyReporterUsername && statusChanged
+          ? false
+          : nextStatus === 'resolved' && !options?.onlyReporterUsername
+            ? true
+            : n.read,
+    };
+  });
+
   const existingReportKeys = new Set(
-    existing
-      .filter((n) => n.triggerType === 'media_error_report')
+    updatedExisting
+      .filter((n) => n.triggerType === 'media_error_report' || n.isErrorReport)
       .map((n) => n.releaseId || n.id)
   );
 
   const fresh: NasNotification[] = [];
-  for (const rep of reports) {
-    if (!rep?.id) continue;
-    const key = rep.releaseId || rep.id;
+  for (const [key, rep] of reportByKey.entries()) {
     if (existingReportKeys.has(key) || dismissedIds.has(key)) continue;
     fresh.push({
       ...rep,
       triggerType: 'media_error_report',
       isErrorReport: true,
+      errorStatus: normalizeMediaErrorReportStatus(rep.errorStatus),
     });
   }
 
-  return saveBridgeNotifications([...fresh, ...existing]);
+  return saveBridgeNotifications([...fresh, ...updatedExisting]);
 }
 
 function inferErrorReasonCode(
@@ -679,7 +928,9 @@ export function bridgeNotificationsToAdminErrorReports(
           : {}),
         reportedBy: rep.reportedBy || 'Benutzer',
         createdAt: rep.createdAt || new Date().toISOString(),
-        status: rep.errorStatus === 'resolved' ? 'resolved' : 'open',
+        status: normalizeMediaErrorReportStatus(rep.errorStatus),
+        ...(rep.inProgressAt ? { inProgressAt: rep.inProgressAt } : {}),
+        ...(rep.inProgressBy ? { inProgressBy: rep.inProgressBy } : {}),
         ...(rep.resolvedAt ? { resolvedAt: rep.resolvedAt } : {}),
         ...(rep.resolvedBy ? { resolvedBy: rep.resolvedBy } : {}),
       } satisfies AdminMediaErrorReport;
@@ -690,18 +941,36 @@ export function bridgeNotificationsToAdminErrorReports(
 export function updateBridgeAdminErrorReportStatus(
   reportId: string,
   status: MediaErrorReportStatus,
-  resolvedBy?: string
+  actorName?: string
 ): NasNotification[] {
   const nowIso = new Date().toISOString();
+  const actor = actorName || 'Admin';
   const nextReports = readBridgeAdminErrorReports().map((rep) => {
     if (rep.id !== reportId && rep.releaseId !== reportId) return rep;
     return {
       ...rep,
       errorStatus: status,
       read: status === 'resolved' ? true : rep.read,
-      ...(status === 'resolved'
-        ? { resolvedAt: nowIso, resolvedBy: resolvedBy || 'Admin' }
-        : { resolvedAt: undefined, resolvedBy: undefined }),
+      ...(status === 'in_progress'
+        ? {
+            inProgressAt: rep.inProgressAt || nowIso,
+            inProgressBy: actor,
+            resolvedAt: undefined,
+            resolvedBy: undefined,
+          }
+        : status === 'resolved'
+          ? {
+              inProgressAt: rep.inProgressAt,
+              inProgressBy: rep.inProgressBy,
+              resolvedAt: nowIso,
+              resolvedBy: actor,
+            }
+          : {
+              inProgressAt: undefined,
+              inProgressBy: undefined,
+              resolvedAt: undefined,
+              resolvedBy: undefined,
+            }),
     };
   });
   const saved = saveBridgeAdminErrorReports(nextReports);
@@ -714,6 +983,26 @@ export function updateBridgeAdminErrorReportStatus(
         ...n,
         errorStatus: status,
         read: status === 'resolved' ? true : n.read,
+        ...(status === 'in_progress'
+          ? {
+              inProgressAt: n.inProgressAt || nowIso,
+              inProgressBy: actor,
+              resolvedAt: undefined,
+              resolvedBy: undefined,
+            }
+          : status === 'resolved'
+            ? {
+                inProgressAt: n.inProgressAt,
+                inProgressBy: n.inProgressBy,
+                resolvedAt: nowIso,
+                resolvedBy: actor,
+              }
+            : {
+                inProgressAt: undefined,
+                inProgressBy: undefined,
+                resolvedAt: undefined,
+                resolvedBy: undefined,
+              }),
       };
     }
     return n;

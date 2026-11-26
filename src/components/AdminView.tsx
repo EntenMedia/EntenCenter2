@@ -117,6 +117,7 @@ import {
   applyBridgeErrorReportsToNotifications,
   bridgeNotificationsToAdminErrorReports,
   deleteBridgeAdminErrorReport,
+  notifyBridgeNewNasItems,
   readBridgeAdminBroadcasts,
   readBridgeAdminErrorReports,
   saveBridgeAdminBroadcasts,
@@ -2872,6 +2873,9 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
           setUploadNotice(
             `${successCount} Datei(en) direkt auf ${bridgeTarget.host} (${bridgeTarget.shareOrPath}) übertragen und im NAS-Katalog gespeichert.`
           );
+        }
+        if (notifyAfterUpload) {
+          notifyBridgeNewNasItems(uploadedMediaItems, user.fskLimit ?? 18);
         }
         await loadAdminCatalog();
         onNasItemsAdded?.();
@@ -5965,6 +5969,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                           ? `${createdMediaItems.length} Inhalt(e) direkt in ${bridgeTarget.backendRoot}/config/catalog.json auf ${bridgeTarget.host} gespeichert.`
                           : `${createdMediaItems.length} Inhalt(e) im Storage-Bridge-Katalog gespeichert.`
                       );
+                      notifyBridgeNewNasItems(createdMediaItems, user.fskLimit ?? 18);
                       await loadAdminCatalog();
                       onNasItemsAdded?.();
                     } catch {

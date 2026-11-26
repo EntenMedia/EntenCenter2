@@ -253,10 +253,17 @@ export interface SeriesLookupCandidate {
   sourceLabel: string;
 }
 
+export interface NasAddedCategoryEntry {
+  mediaId?: string;
+  title: string;
+  year?: number;
+}
+
 export interface NasAddedCategoryGroup {
   category: string;
   kind: MediaKind;
   titles: string[];
+  items?: NasAddedCategoryEntry[];
 }
 
 export type AdminNotificationMessageType = 'maintenance' | 'new_content' | 'general';
@@ -327,7 +334,18 @@ export interface MediaErrorReportPayload {
   };
 }
 
-export type MediaErrorReportStatus = 'open' | 'resolved';
+export type MediaErrorReportStatus = 'open' | 'in_progress' | 'resolved';
+
+export const MEDIA_ERROR_STATUS_OPTIONS: Array<{
+  id: MediaErrorReportStatus;
+  label: string;
+  shortLabel: string;
+  step: number;
+}> = [
+  { id: 'open', label: 'Offen', shortLabel: 'Offen', step: 1 },
+  { id: 'in_progress', label: 'In Bearbeitung', shortLabel: 'In Bearbeitung', step: 2 },
+  { id: 'resolved', label: 'Behoben', shortLabel: 'Behoben', step: 3 },
+];
 
 export interface AdminMediaErrorReport {
   id: string;
@@ -343,6 +361,8 @@ export interface AdminMediaErrorReport {
   reportedByDisplayName?: string;
   createdAt: string;
   status: MediaErrorReportStatus;
+  inProgressAt?: string;
+  inProgressBy?: string;
   resolvedAt?: string;
   resolvedBy?: string;
 }
@@ -377,6 +397,8 @@ export interface NasNotification {
   errorCategory?: string;
   errorReason?: MediaErrorReason;
   errorStatus?: MediaErrorReportStatus;
+  inProgressAt?: string;
+  inProgressBy?: string;
   customMessage?: string;
   resolvedAt?: string;
   resolvedBy?: string;

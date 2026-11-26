@@ -8,14 +8,29 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { NasNotification } from '../types/marcente';
+import {
+  MediaErrorReportStatus,
+  MediaKind,
+  NasAddedCategoryEntry,
+  NasNotification,
+} from '../types/marcente';
+import {
+  ErrorStatusIndicator,
+  getMediaErrorStatusLabel,
+} from './ErrorStatusIndicator';
 
 interface NotificationsViewProps {
   notifications: NasNotification[];
+  isAdmin?: boolean;
   onMarkRead: (notificationId?: string) => Promise<void>;
   onDeleteSingle: (notificationId: string) => Promise<void>;
   onDeleteBatch: (notificationIds: string[]) => Promise<void>;
   onDeleteAll: () => Promise<void>;
+  onOpenMediaInfo?: (target: { mediaId?: string; title: string; kind?: MediaKind }) => void;
+  onUpdateErrorStatus?: (
+    reportId: string,
+    nextStatus: MediaErrorReportStatus
+  ) => Promise<void>;
 }
 
 type NotificationFilter = 'all' | 'unread' | 'read';
@@ -43,10 +58,13 @@ function getTriggerLabel(n: NasNotification): string {
 
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
   notifications,
+  isAdmin = false,
   onMarkRead,
   onDeleteSingle,
   onDeleteBatch,
   onDeleteAll,
+  onOpenMediaInfo,
+  onUpdateErrorStatus,
 }) => {
   const [filter, setFilter] = useState<NotificationFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -87,6 +105,11 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       if (filter === 'unread' && n.read) return false;
       if (filter === 'read' && !n.read) return false;
       if (q) {
+        const categorySearchParts = Array.isArray(n.categoryItems)
+          ? n.categoryItems.flatMap((g) => [g.category, ...(g.titles ?? [])])
+          : [];
+        const isError = n.triggerType === 'media_error_report' || Boolean(n.isErrorReport);
+        const statusText = isError ? getMediaErrorStatusLabel(n.errorStatus) : '';
         const hay = [
           n.seriesTitle,
           n.info,
@@ -94,6 +117,8 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           n.senderLabel ?? '',
           n.releaseDate,
           getTriggerLabel(n),
+          statusText,
+          ...categorySearchParts,
         ]
           .join(' ')
           .toLowerCase();
@@ -362,6 +387,19 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
             const isSelected = selectedIds.has(n.id);
             const isErrorNotif =
               n.triggerType === 'media_error_report' || Boolean(n.isErrorReport);
+            const errorStatus = n.errorStatus ?? 'open';
+            const errorCardClasses =
+              errorStatus === 'resolved'
+                ? n.read
+                  ? 'bg-emerald-950/15 border-emerald-500/35 opacity-90'
+                  : 'bg-emerald-950/25 border-emerald-500/55'
+                : errorStatus === 'in_progress'
+                  ? n.read
+                    ? 'bg-amber-950/15 border-amber-500/35 opacity-90'
+                    : 'bg-amber-950/25 border-amber-500/55'
+                  : n.read
+                    ? 'bg-rose-950/15 border-rose-500/35 opacity-90'
+                    : 'bg-rose-950/30 border-rose-500/60';
             return (
               <div
                 key={n.id}
@@ -369,9 +407,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                   isSelected
                     ? 'bg-amber-400/5 border-amber-400/70'
                     : isErrorNotif
-                      ? n.read
-                        ? 'bg-rose-950/15 border-rose-500/35 opacity-90'
-                        : 'bg-rose-950/30 border-rose-500/60'
+                      ? errorCardClasses
                       : n.read
                         ? 'bg-[#121722] border-slate-800/80 opacity-85'
                         : 'bg-[#121722] border-amber-400/40'
@@ -443,20 +479,64 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                       Array.isArray(n.categoryItems) &&
                       n.categoryItems.length > 0 && (
                         <div className="pt-2 mt-1 border-t border-slate-800/80 space-y-2">
-                          {n.categoryItems.map((group) => (
-                            <div key={group.kind} className="space-y-0.5">
-                              <p className="text-[11px] font-semibold text-amber-300 tabular-nums">
-                                {group.category} ({group.titles.length})
-                              </p>
-                              <ul className="text-xs text-slate-200 space-y-0.5 pl-4 list-disc marker:text-slate-500">
-                                {group.titles.map((title, idx) => (
-                                  <li key={`${group.kind}-${idx}`}>{title}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          ))}
+                          {n.categoryItems.map((group) => {
+                            const entries: NasAddedCategoryEntry[] =
+                              Array.isArray(group.items) && group.items.length > 0
+                                ? group.items
+                                : group.titles.map((title) => ({ title }));
+                            return (
+                              <div key={group.kind} className="space-y-0.5">
+                                <p className="text-[11px] font-semibold text-amber-300 tabular-nums">
+                                  {group.category} ({entries.length})
+                                </p>
+                                <ul className="text-xs text-slate-200 space-y-0.5 pl-4 list-disc marker:text-slate-500">
+                                  {entries.map((entry, idx) => (
+                                    <li key={`${group.kind}-${entry.mediaId ?? idx}`}>
+                                      {onOpenMediaInfo ? (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onOpenMediaInfo({
+                                              mediaId: entry.mediaId,
+                                              title: entry.title,
+                                              kind: group.kind,
+                                            })
+                                          }
+                                          className="text-left text-slate-100 hover:text-amber-300 hover:underline transition-colors cursor-pointer"
+                                        >
+                                          {entry.title}
+                                        </button>
+                                      ) : (
+                                        <span>{entry.title}</span>
+                                      )}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
+                    {isErrorNotif && (
+                      <ErrorStatusIndicator
+                        status={n.errorStatus ?? 'open'}
+                        inProgressBy={n.inProgressBy}
+                        resolvedBy={n.resolvedBy}
+                        resolvedAt={n.resolvedAt}
+                        busy={busy}
+                        onChangeStatus={
+                          isAdmin && onUpdateErrorStatus
+                            ? (nextStatus) => {
+                                const reportId = n.releaseId || n.id;
+                                setBusy(true);
+                                void onUpdateErrorStatus(reportId, nextStatus).finally(() =>
+                                  setBusy(false)
+                                );
+                              }
+                            : undefined
+                        }
+                      />
+                    )}
                   </div>
                 </div>
 

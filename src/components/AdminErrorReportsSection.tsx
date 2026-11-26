@@ -15,11 +15,13 @@ import {
   Trash2,
   TrendingDown,
   TrendingUp,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
   AdminMediaErrorReport,
   MEDIA_ERROR_REASON_OPTIONS,
+  MEDIA_ERROR_STATUS_OPTIONS,
   MediaErrorReason,
   MediaErrorReportStatus,
   MediaKind,
@@ -108,6 +110,10 @@ export const AdminErrorReportsSection: React.FC<AdminErrorReportsSectionProps> =
 
     const openCount = useMemo(
       () => reports.filter((r) => r.status === 'open').length,
+      [reports]
+    );
+    const inProgressCount = useMemo(
+      () => reports.filter((r) => r.status === 'in_progress').length,
       [reports]
     );
 
@@ -210,7 +216,7 @@ export const AdminErrorReportsSection: React.FC<AdminErrorReportsSectionProps> =
           map.set(key, bucket);
         }
         bucket.total += 1;
-        if (r.status === 'open') bucket.openCount += 1;
+        if (r.status !== 'resolved') bucket.openCount += 1;
         if (validTs >= cutoff7d) {
           bucket.recent7d += 1;
         } else if (validTs >= cutoff14d) {
@@ -336,9 +342,11 @@ export const AdminErrorReportsSection: React.FC<AdminErrorReportsSectionProps> =
       setSearchQuery('');
     };
 
-    const handleToggleStatus = async (report: AdminMediaErrorReport) => {
-      const nextStatus: MediaErrorReportStatus =
-        report.status === 'open' ? 'resolved' : 'open';
+    const handleSetStatus = async (
+      report: AdminMediaErrorReport,
+      nextStatus: MediaErrorReportStatus
+    ) => {
+      if (report.status === nextStatus) return;
       setBusyReportId(report.id);
       setActionError(null);
       try {
@@ -398,6 +406,16 @@ export const AdminErrorReportsSection: React.FC<AdminErrorReportsSectionProps> =
               <span className={openCount > 0 ? 'text-rose-300 font-semibold' : 'text-slate-300'}>
                 {openCount} offen
               </span>
+              {inProgressCount > 0 && (
+                <>
+                  <span className="text-slate-500 mx-1.5" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-amber-300 font-semibold">
+                    {inProgressCount} in Bearbeitung
+                  </span>
+                </>
+              )}
               <span className="text-slate-500 mx-1.5" aria-hidden="true">
                 ·
               </span>
@@ -424,13 +442,20 @@ export const AdminErrorReportsSection: React.FC<AdminErrorReportsSectionProps> =
             {/* Kennzahlen-Leiste */}
             <div className="grid grid-cols-2 lg:grid-cols-4 bg-[#0B0E14] border border-slate-800/80 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-slate-800/80">
               <div className="px-4 py-3.5">
-                <p className="text-xs text-slate-400">Offene Meldungen</p>
+                <p className="text-xs text-slate-400">Offen / In Bearbeitung</p>
                 <p
                   className={`font-display text-xl font-bold mt-1 tabular-nums ${
-                    openCount > 0 ? 'text-rose-300' : 'text-emerald-300'
+                    openCount > 0
+                      ? 'text-rose-300'
+                      : inProgressCount > 0
+                        ? 'text-amber-300'
+                        : 'text-emerald-300'
                   }`}
                 >
                   {openCount}
+                  <span className="text-sm font-medium text-amber-300 ml-1.5">
+                    / {inProgressCount}
+                  </span>
                 </p>
               </div>
               <div className="px-4 py-3.5">
@@ -750,7 +775,8 @@ export const AdminErrorReportsSection: React.FC<AdminErrorReportsSectionProps> =
                       [
                         { id: 'all', label: 'Alle' },
                         { id: 'open', label: 'Offen' },
-                        { id: 'resolved', label: 'Erledigt' },
+                        { id: 'in_progress', label: 'In Bearbeitung' },
+                        { id: 'resolved', label: 'Behoben' },
                       ] as Array<{ id: StatusFilter; label: string }>
                     ).map((opt) => (
                       <button
@@ -901,19 +927,34 @@ export const AdminErrorReportsSection: React.FC<AdminErrorReportsSectionProps> =
 
                             <td className="py-3 px-4 whitespace-nowrap">
                               <span
-                                className={`inline-flex items-center gap-1.5 font-medium ${
-                                  report.status === 'open'
-                                    ? 'text-rose-300'
-                                    : 'text-emerald-300'
+                                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-medium ${
+                                  report.status === 'resolved'
+                                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                    : report.status === 'in_progress'
+                                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                      : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
                                 }`}
                               >
-                                {report.status === 'open' ? (
-                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                {report.status === 'resolved' ? (
+                                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                ) : report.status === 'in_progress' ? (
+                                  <Wrench className="w-3 h-3 shrink-0" />
                                 ) : (
-                                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                  <AlertTriangle className="w-3 h-3 shrink-0" />
                                 )}
-                                <span>{report.status === 'open' ? 'Offen' : 'Erledigt'}</span>
+                                <span>
+                                  {report.status === 'resolved'
+                                    ? 'Behoben'
+                                    : report.status === 'in_progress'
+                                      ? 'In Bearbeitung'
+                                      : 'Offen'}
+                                </span>
                               </span>
+                              {report.status === 'in_progress' && report.inProgressAt && (
+                                <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                                  Seit {formatDateTimeCompact(report.inProgressAt)}
+                                </p>
+                              )}
                               {report.status === 'resolved' && report.resolvedAt && (
                                 <p className="text-[11px] text-slate-500 tabular-nums mt-0.5">
                                   {formatDateTimeCompact(report.resolvedAt)}
@@ -935,28 +976,39 @@ export const AdminErrorReportsSection: React.FC<AdminErrorReportsSectionProps> =
                                   </button>
                                 )}
 
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleToggleStatus(report)}
-                                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-50 ${
-                                    report.status === 'open'
-                                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-200'
-                                      : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'
-                                  }`}
+                                <div
+                                  role="group"
+                                  aria-label={`Status für ${report.mediaTitle}`}
+                                  className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[#121722] border border-slate-800"
                                 >
-                                  {report.status === 'open' ? (
-                                    <>
-                                      <Check className="w-3 h-3" />
-                                      <span>Erledigt</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <RotateCcw className="w-3 h-3" />
-                                      <span>Wieder öffnen</span>
-                                    </>
-                                  )}
-                                </button>
+                                  {MEDIA_ERROR_STATUS_OPTIONS.map((opt) => {
+                                    const active = report.status === opt.id;
+                                    const activeCls =
+                                      opt.id === 'resolved'
+                                        ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/45 font-semibold'
+                                        : opt.id === 'in_progress'
+                                          ? 'bg-amber-500/20 text-amber-200 border border-amber-500/45 font-semibold'
+                                          : 'bg-rose-500/20 text-rose-200 border border-rose-500/45 font-semibold';
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        disabled={isBusy || active}
+                                        onClick={() => void handleSetStatus(report, opt.id)}
+                                        className={`px-2 py-1 rounded-md text-[11px] inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-90 ${
+                                          active
+                                            ? activeCls
+                                            : 'text-slate-400 hover:text-white hover:bg-slate-800/70'
+                                        }`}
+                                      >
+                                        {opt.id === 'resolved' && <Check className="w-3 h-3" />}
+                                        {opt.id === 'in_progress' && <Wrench className="w-3 h-3" />}
+                                        {opt.id === 'open' && <RotateCcw className="w-3 h-3" />}
+                                        <span>{opt.label}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
 
                                 <button
                                   type="button"
