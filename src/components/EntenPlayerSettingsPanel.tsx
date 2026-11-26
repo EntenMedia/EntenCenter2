@@ -1,0 +1,631 @@
+import React from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  Monitor,
+  SkipBack,
+  SkipForward,
+  SlidersHorizontal,
+  Smartphone,
+  Sparkles,
+  Tablet,
+  Tv,
+  Volume2,
+} from 'lucide-react';
+import {
+  PlayerMobileEnhanceFilter,
+  PlayerTvUpscalingFilter,
+  UserPreferences,
+} from '../types/marcente';
+
+export type EntenPlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
+
+export const ENTEN_PLAYER_CONTROLS_TIMEOUT_PRESETS: Array<{ seconds: number; label: string }> = [
+  { seconds: 2, label: '2 Sek.' },
+  { seconds: 3, label: '3 Sek.' },
+  { seconds: 5, label: '5 Sek.' },
+  { seconds: 8, label: '8 Sek.' },
+  { seconds: 10, label: '10 Sek.' },
+  { seconds: 15, label: '15 Sek.' },
+  { seconds: 30, label: '30 Sek.' },
+  { seconds: 0, label: 'Dauerhaft' },
+];
+
+export const ENTEN_PLAYER_SEEK_STEP_PRESETS: Array<{
+  seconds: number;
+  label: string;
+  shortLabel: string;
+}> = [
+  { seconds: 10, label: '10 Sekunden', shortLabel: '10 Sek.' },
+  { seconds: 30, label: '30 Sekunden', shortLabel: '30 Sek.' },
+  { seconds: 60, label: '1 Minute', shortLabel: '1 Min.' },
+  { seconds: 120, label: '2 Minuten', shortLabel: '2 Min.' },
+  { seconds: 180, label: '3 Minuten', shortLabel: '3 Min.' },
+  { seconds: 300, label: '5 Minuten', shortLabel: '5 Min.' },
+  { seconds: 600, label: '10 Minuten', shortLabel: '10 Min.' },
+  { seconds: 900, label: '15 Minuten', shortLabel: '15 Min.' },
+  { seconds: 1200, label: '20 Minuten', shortLabel: '20 Min.' },
+  { seconds: 1800, label: '30 Minuten', shortLabel: '30 Min.' },
+];
+
+export function formatPlayerSeekDurationLabel(seconds: number): string {
+  const matched = ENTEN_PLAYER_SEEK_STEP_PRESETS.find((p) => p.seconds === seconds);
+  if (matched) return matched.shortLabel;
+  if (seconds < 60) return `${seconds} Sek.`;
+  const mins = Math.floor(seconds / 60);
+  const rem = seconds % 60;
+  return rem === 0 ? `${mins} Min.` : `${mins} Min. ${rem} Sek.`;
+}
+
+export interface PlayerSettingsAudioTrackOption {
+  value: string;
+  label: string;
+  selected: boolean;
+}
+
+interface EntenPlayerSettingsPanelProps {
+  preferences: UserPreferences;
+  deviceMode: EntenPlayerDeviceMode;
+  isAndroidTv: boolean;
+  isGoogleTv: boolean;
+  saving?: boolean;
+  notice?: string | null;
+  error?: string | null;
+  filterFallbackNotice?: string | null;
+  compact?: boolean;
+  audioTracks?: PlayerSettingsAudioTrackOption[];
+  activeAudioLabel?: string;
+  onSelectAudioTrack?: (value: string) => void;
+  onUpdateSettings: (patch: Partial<UserPreferences>, message: string) => void;
+}
+
+export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> = ({
+  preferences,
+  deviceMode,
+  isAndroidTv,
+  isGoogleTv,
+  saving = false,
+  notice = null,
+  error = null,
+  filterFallbackNotice = null,
+  compact = false,
+  audioTracks,
+  activeAudioLabel,
+  onSelectAudioTrack,
+  onUpdateSettings,
+}) => {
+  const currentControlsTimeoutSec =
+    typeof preferences.playerControlsTimeoutSec === 'number' &&
+    preferences.playerControlsTimeoutSec >= 0
+      ? preferences.playerControlsTimeoutSec
+      : 3;
+  const currentSeekBackwardSec =
+    typeof preferences.playerSeekBackwardSec === 'number' &&
+    preferences.playerSeekBackwardSec >= 5
+      ? preferences.playerSeekBackwardSec
+      : 30;
+  const currentSeekForwardSec =
+    typeof preferences.playerSeekForwardSec === 'number' &&
+    preferences.playerSeekForwardSec >= 5
+      ? preferences.playerSeekForwardSec
+      : 30;
+
+  // Standardmäßig strikt AUS — muss manuell aktiviert werden
+  const tvUpscalingEnabled = preferences.playerTvUpscalingEnabled === true;
+  const tvUpscalingFilter: PlayerTvUpscalingFilter =
+    preferences.playerTvUpscalingFilter === 'smooth' ||
+    preferences.playerTvUpscalingFilter === 'fallback'
+      ? preferences.playerTvUpscalingFilter
+      : 'sharpen';
+
+  const mobileEnhanceEnabled = preferences.playerMobileEnhanceEnabled === true;
+  const mobileEnhanceFilter: PlayerMobileEnhanceFilter =
+    preferences.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen';
+
+  const isTvDevice = deviceMode === 'tv';
+  const isMobileOrTablet = deviceMode === 'mobile' || deviceMode === 'tablet';
+
+  const deviceBannerText = isTvDevice
+    ? isGoogleTv
+      ? 'Google TV / Android TV erkannt — TV-Upscaling-Option verfügbar (Standard: Aus).'
+      : isAndroidTv
+        ? 'Android TV erkannt — TV-Upscaling-Option verfügbar (Standard: Aus).'
+        : 'Fernseher-Modus erkannt — TV-Upscaling-Option verfügbar (Standard: Aus).'
+    : deviceMode === 'tablet'
+      ? 'Tablet erkannt — Leichte, akkuschonende Bildverbesserung verfügbar (Standard: Aus).'
+      : deviceMode === 'mobile'
+        ? 'Smartphone erkannt — Leichte, akkuschonende Bildverbesserung verfügbar (Standard: Aus).'
+        : 'Desktop / Kino-Modus erkannt — Leichte Bildverbesserung verfügbar (TV-Upscaling erscheint auf Android TV / Google TV).';
+
+  const DeviceIcon =
+    deviceMode === 'tv'
+      ? Tv
+      : deviceMode === 'tablet'
+        ? Tablet
+        : deviceMode === 'mobile'
+          ? Smartphone
+          : Monitor;
+
+  return (
+    <div className={compact ? 'space-y-4' : 'space-y-5'}>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#0B0E14] border border-slate-800/90 text-xs">
+        <div className="flex items-center gap-2 min-w-0 text-slate-300">
+          <DeviceIcon className="w-4 h-4 text-amber-400 shrink-0" />
+          <span className="leading-snug">{deviceBannerText}</span>
+        </div>
+      </div>
+
+      {/* Tonspur- & Audioformat-Auswahl (im Videoplayer-Einstellungsmenü) */}
+      {audioTracks && audioTracks.length > 0 && onSelectAudioTrack && (
+        <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+              <div className="min-w-0">
+                <h4 className="text-xs sm:text-sm font-semibold text-white">
+                  Tonspur &amp; Audioformat
+                </h4>
+                <p className="text-[11px] text-slate-400">
+                  {audioTracks.length > 1
+                    ? `${audioTracks.length} Tonspuren verfügbar — Sprache oder Audioformat direkt auswählen.`
+                    : 'Aktuell vorhandene Tonspur dieser Mediendatei.'}
+                </p>
+              </div>
+            </div>
+            <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-700 text-xs font-semibold text-amber-300 truncate max-w-[220px]">
+              {activeAudioLabel || audioTracks.find((t) => t.selected)?.label || audioTracks[0].label}
+            </span>
+          </div>
+
+          <div className="space-y-2.5">
+            <select
+              aria-label="Tonspur im Einstellungsmenü auswählen"
+              disabled={audioTracks.length <= 1}
+              value={audioTracks.find((t) => t.selected)?.value ?? audioTracks[0].value}
+              onChange={(e) => onSelectAudioTrack(e.target.value)}
+              className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-[#121722] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400 disabled:opacity-75"
+            >
+              {audioTracks.map((track) => (
+                <option key={track.value} value={track.value}>
+                  {track.label}
+                </option>
+              ))}
+            </select>
+
+            {audioTracks.length > 1 && (
+              <div
+                role="radiogroup"
+                aria-label="Verfügbare Tonspuren"
+                className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+              >
+                {audioTracks.map((track) => (
+                  <button
+                    key={track.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={track.selected}
+                    onClick={() => onSelectAudioTrack(track.value)}
+                    className={`min-h-[40px] px-3 py-2 rounded-xl border text-left text-xs flex items-center justify-between gap-2 transition-colors ${
+                      track.selected
+                        ? 'bg-amber-400/15 border-amber-400 text-white font-semibold'
+                        : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <span className="truncate">{track.label}</span>
+                    {track.selected && (
+                      <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Bildverarbeitung / Upscaling (Standardmäßig Aus — manuelle Aktivierung) */}
+      {isTvDevice ? (
+        <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-xs sm:text-sm font-semibold text-white">
+                    Upscaling auf nächsthöhere Stufe
+                  </h4>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                      tvUpscalingEnabled
+                        ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
+                        : 'bg-[#121722] border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {tvUpscalingEnabled ? 'Aktiv (Manuell)' : 'Aus (Standard)'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                  Hebt die Wiedergabe auf Android TV / Google TV auf die nächsthöhere Stufe an
+                  (z. B. 720p → 1080p oder 1080p → 4K) mittels leichtem Schärfe- oder Glättungsfilter
+                  inkl. Rückfalloption.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={tvUpscalingEnabled}
+              disabled={saving}
+              onClick={() =>
+                onUpdateSettings(
+                  { playerTvUpscalingEnabled: !tvUpscalingEnabled },
+                  !tvUpscalingEnabled
+                    ? 'TV-Upscaling auf nächsthöhere Stufe manuell aktiviert.'
+                    : 'TV-Upscaling deaktiviert.'
+                )
+              }
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                tvUpscalingEnabled
+                  ? 'bg-amber-400 border-amber-300 text-slate-950'
+                  : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+            >
+              {tvUpscalingEnabled ? 'Ein · Ausschalten' : 'Aus · Einschalten'}
+            </button>
+          </div>
+
+          <div className="space-y-2 pt-1">
+            <p className="text-[11px] font-medium text-slate-300">
+              Upscaling-Filter (mit automatischer Rückfalloption)
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {[
+                {
+                  id: 'sharpen' as const,
+                  title: 'Schärfe-Filter',
+                  desc: 'Leichte Kontur- & Detailschärfung',
+                },
+                {
+                  id: 'smooth' as const,
+                  title: 'Glättungsfilter',
+                  desc: 'Sanfte Kompressions-Glättung',
+                },
+                {
+                  id: 'fallback' as const,
+                  title: 'Rückfalloption',
+                  desc: 'Sicherer Basis-Kontrastfilter',
+                },
+              ].map((opt) => {
+                const active = tvUpscalingFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      onUpdateSettings(
+                        { playerTvUpscalingFilter: opt.id },
+                        `TV-Upscaling-Filter auf „${opt.title}“ gesetzt.`
+                      )
+                    }
+                    className={`p-2.5 rounded-xl border text-left transition-colors ${
+                      active
+                        ? 'bg-amber-400/15 border-amber-400 text-white'
+                        : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">{opt.title}</p>
+                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {tvUpscalingEnabled && filterFallbackNotice && (
+            <div className="p-2.5 rounded-lg bg-[#121722] border border-amber-400/40 text-[11px] text-amber-200">
+              {filterFallbackNotice}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+              <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-xs sm:text-sm font-semibold text-white">
+                    Leichte Bildverbesserung
+                  </h4>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                      mobileEnhanceEnabled
+                        ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
+                        : 'bg-[#121722] border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {mobileEnhanceEnabled ? 'Aktiv (Manuell)' : 'Aus (Standard)'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                  {isMobileOrTablet
+                    ? 'Hebt Schärfe oder Kontrast auf Smartphones und Tablets nur dezent an — hardwarebeschleunigt, ohne Akku und Prozessor stark zu belasten.'
+                    : 'Hebt Schärfe oder Kontrast dezent an. Auf Android TV / Google TV steht an dieser Stelle das TV-Upscaling auf die nächsthöhere Stufe.'}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={mobileEnhanceEnabled}
+              disabled={saving}
+              onClick={() =>
+                onUpdateSettings(
+                  { playerMobileEnhanceEnabled: !mobileEnhanceEnabled },
+                  !mobileEnhanceEnabled
+                    ? 'Leichte Bildverbesserung manuell aktiviert.'
+                    : 'Leichte Bildverbesserung deaktiviert.'
+                )
+              }
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                mobileEnhanceEnabled
+                  ? 'bg-amber-400 border-amber-300 text-slate-950'
+                  : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+            >
+              {mobileEnhanceEnabled ? 'Ein · Ausschalten' : 'Aus · Einschalten'}
+            </button>
+          </div>
+
+          <div className="space-y-2 pt-1">
+            <p className="text-[11px] font-medium text-slate-300">
+              Art der leichten Bildverbesserung
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {[
+                {
+                  id: 'sharpen' as const,
+                  title: 'Dezente Schärfe',
+                  desc: 'Leichte Konturbetonung ohne CPU-Pixel-Schleifen',
+                },
+                {
+                  id: 'contrast' as const,
+                  title: 'Dezenter Kontrast',
+                  desc: 'Sanfte Kontrast- und Klarheitsanhebung (akku-schonend)',
+                },
+              ].map((opt) => {
+                const active = mobileEnhanceFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      onUpdateSettings(
+                        { playerMobileEnhanceFilter: opt.id },
+                        `Leichte Bildverbesserung auf „${opt.title}“ gesetzt.`
+                      )
+                    }
+                    className={`p-2.5 rounded-xl border text-left transition-colors ${
+                      active
+                        ? 'bg-amber-400/15 border-amber-400 text-white'
+                        : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">{opt.title}</p>
+                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {mobileEnhanceEnabled && filterFallbackNotice && (
+            <div className="p-2.5 rounded-lg bg-[#121722] border border-amber-400/40 text-[11px] text-amber-200">
+              {filterFallbackNotice}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Anzeigedauer der Bedienelemente */}
+      <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+            <div>
+              <h4 className="text-xs sm:text-sm font-semibold text-white">
+                Anzeigedauer der Bedienelemente
+              </h4>
+              <p className="text-[11px] text-slate-400">
+                Zeitspanne, bis sich Steuerung, Uhrzeit &amp; Endzeit im Enten Player bei
+                laufender Wiedergabe automatisch ausblenden.
+              </p>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-700 font-mono text-xs font-semibold text-amber-400 tabular-nums shrink-0">
+            {currentControlsTimeoutSec === 0
+              ? 'Immer sichtbar'
+              : `${currentControlsTimeoutSec} Sek.`}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {ENTEN_PLAYER_CONTROLS_TIMEOUT_PRESETS.map((preset) => {
+            const active = currentControlsTimeoutSec === preset.seconds;
+            return (
+              <button
+                key={preset.seconds}
+                type="button"
+                disabled={saving}
+                onClick={() =>
+                  onUpdateSettings(
+                    { playerControlsTimeoutSec: preset.seconds },
+                    preset.seconds === 0
+                      ? 'Bedienelemente im Enten Player bleiben jetzt dauerhaft sichtbar.'
+                      : `Anzeigedauer der Bedienelemente auf ${preset.seconds} Sekunden gesetzt.`
+                  )
+                }
+                className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                    : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                }`}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Sprungweite beim Vorspulen und Zurückspulen */}
+      <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="w-4 h-4 text-amber-400 shrink-0" />
+            <div>
+              <h4 className="text-xs sm:text-sm font-semibold text-white">
+                Sprungweite beim Vorspulen &amp; Zurückspulen
+              </h4>
+              <p className="text-[11px] text-slate-400">
+                Bestimmt den Zeitsprung für die Player-Buttons und die Pfeiltasten (Links /
+                Rechts).
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <p className="text-[11px] font-medium text-slate-300">
+            Schnellauswahl (für Vorspulen &amp; Zurückspulen gleichzeitig)
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {ENTEN_PLAYER_SEEK_STEP_PRESETS.map((step) => {
+              const active =
+                currentSeekBackwardSec === step.seconds &&
+                currentSeekForwardSec === step.seconds;
+              return (
+                <button
+                  key={step.seconds}
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    onUpdateSettings(
+                      {
+                        playerSeekBackwardSec: step.seconds,
+                        playerSeekForwardSec: step.seconds,
+                      },
+                      `Sprungweite für Vor- und Zurückspulen auf ${step.label} gesetzt.`
+                    )
+                  }
+                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                      : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  {step.shortLabel}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-2">
+            <label
+              htmlFor={compact ? 'player-modal-seek-back' : 'enten-player-seek-back'}
+              className="flex items-center justify-between gap-2 text-xs font-semibold text-white"
+            >
+              <span className="flex items-center gap-1.5">
+                <SkipBack className="w-3.5 h-3.5 text-amber-400" />
+                <span>Zurückspulen-Sprung</span>
+              </span>
+              <span className="font-mono text-amber-400 tabular-nums">
+                -{formatPlayerSeekDurationLabel(currentSeekBackwardSec)}
+              </span>
+            </label>
+            <select
+              id={compact ? 'player-modal-seek-back' : 'enten-player-seek-back'}
+              disabled={saving}
+              value={currentSeekBackwardSec}
+              onChange={(e) => {
+                const nextSec = Number(e.target.value);
+                onUpdateSettings(
+                  { playerSeekBackwardSec: nextSec },
+                  `Zurückspulen-Sprung auf ${formatPlayerSeekDurationLabel(nextSec)} gesetzt.`
+                );
+              }}
+              className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
+            >
+              {ENTEN_PLAYER_SEEK_STEP_PRESETS.map((step) => (
+                <option key={step.seconds} value={step.seconds}>
+                  -{step.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-2">
+            <label
+              htmlFor={compact ? 'player-modal-seek-forward' : 'enten-player-seek-forward'}
+              className="flex items-center justify-between gap-2 text-xs font-semibold text-white"
+            >
+              <span className="flex items-center gap-1.5">
+                <SkipForward className="w-3.5 h-3.5 text-amber-400" />
+                <span>Vorspulen-Sprung</span>
+              </span>
+              <span className="font-mono text-amber-400 tabular-nums">
+                +{formatPlayerSeekDurationLabel(currentSeekForwardSec)}
+              </span>
+            </label>
+            <select
+              id={compact ? 'player-modal-seek-forward' : 'enten-player-seek-forward'}
+              disabled={saving}
+              value={currentSeekForwardSec}
+              onChange={(e) => {
+                const nextSec = Number(e.target.value);
+                onUpdateSettings(
+                  { playerSeekForwardSec: nextSec },
+                  `Vorspulen-Sprung auf ${formatPlayerSeekDurationLabel(nextSec)} gesetzt.`
+                );
+              }}
+              className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
+            >
+              {ENTEN_PLAYER_SEEK_STEP_PRESETS.map((step) => (
+                <option key={step.seconds} value={step.seconds}>
+                  +{step.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
+        >
+          <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {notice && (
+        <div
+          role="status"
+          className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <span>{notice}</span>
+        </div>
+      )}
+    </div>
+  );
+};

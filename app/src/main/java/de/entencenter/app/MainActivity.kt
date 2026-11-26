@@ -2,6 +2,7 @@ package de.entencenter.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -1196,13 +1197,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun detectTvDeviceFlags(): Triple<Boolean, Boolean, Boolean> {
+        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        val uiModeTv = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+            (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
+        @Suppress("DEPRECATION")
+        val hasLeanback = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+        val hasGoogleTvFeature = packageManager.hasSystemFeature("com.google.android.tv") ||
+            runCatching {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo("com.google.android.apps.tv.launcherx", 0)
+                true
+            }.getOrDefault(false)
+        val modelAndDevice = "${Build.MANUFACTURER} ${Build.MODEL} ${Build.PRODUCT} ${Build.DEVICE}".lowercase(Locale.US)
+        val modelGoogleTv = modelAndDevice.contains("google tv") ||
+            modelAndDevice.contains("chromecast") ||
+            modelAndDevice.contains("sabrina") ||
+            modelAndDevice.contains("boreal") ||
+            modelAndDevice.contains("kirkwood")
+        val isTv = uiModeTv || hasLeanback || hasGoogleTvFeature || modelGoogleTv
+        val isGoogleTv = isTv && (hasGoogleTvFeature || modelGoogleTv)
+        val isAndroidTv = isTv
+        return Triple(isTv, isAndroidTv, isGoogleTv)
+    }
+
     private fun updateDisplayInsetsSnapshot(topPx: Int, bottomPx: Int, leftPx: Int, rightPx: Int) {
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val screenLayout = resources.configuration.screenLayout and Configuration.SCREENLAYOUT_SIZE_MASK
-        val isTablet = screenLayout >= Configuration.SCREENLAYOUT_SIZE_LARGE
+        val (isTv, isAndroidTv, isGoogleTv) = detectTvDeviceFlags()
+        val isTablet = !isTv && screenLayout >= Configuration.SCREENLAYOUT_SIZE_LARGE
         val isTouch = packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+        val deviceType = when {
+            isTv -> "tv"
+            isTablet -> "tablet"
+            else -> "phone"
+        }
         val payload = JSONObject()
             .put("isNativeApp", true)
+            .put("isTv", isTv)
+            .put("isAndroidTv", isAndroidTv)
+            .put("isGoogleTv", isGoogleTv)
+            .put("deviceType", deviceType)
             .put("isTablet", isTablet)
             .put("isTouch", isTouch)
             .put("nativeContainerPadded", true)
@@ -1477,6 +1513,10 @@ class MainActivity : ComponentActivity() {
         @Keep
         @JavascriptInterface
         fun getDisplayInsetsInfo(): String = lastInsetsJson
+
+        @Keep
+        @JavascriptInterface
+        fun isTvDevice(): Boolean = detectTvDeviceFlags().first
 
         @Keep
         @JavascriptInterface

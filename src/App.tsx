@@ -453,6 +453,15 @@ function readStoredPreferences(): UserPreferences {
         typeof parsed.playerSeekForwardSec === 'number' && parsed.playerSeekForwardSec >= 5
           ? parsed.playerSeekForwardSec
           : DEFAULT_USER_PREFERENCES.playerSeekForwardSec,
+      playerTvUpscalingEnabled: parsed.playerTvUpscalingEnabled === true,
+      playerTvUpscalingFilter:
+        parsed.playerTvUpscalingFilter === 'smooth' ||
+        parsed.playerTvUpscalingFilter === 'fallback'
+          ? parsed.playerTvUpscalingFilter
+          : 'sharpen',
+      playerMobileEnhanceEnabled: parsed.playerMobileEnhanceEnabled === true,
+      playerMobileEnhanceFilter:
+        parsed.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen',
       calendarNotificationMode:
         parsed.calendarNotificationMode ?? DEFAULT_USER_PREFERENCES.calendarNotificationMode,
       filmNotificationMode:
@@ -5987,6 +5996,50 @@ export default function App() {
     }
   };
 
+  const handleUpdateEntenPlayerPreferences = useCallback(
+    async (patch: Partial<UserPreferences>): Promise<boolean> => {
+      const updatedPrefs: UserPreferences = {
+        ...preferences,
+        ...patch,
+      };
+      persistStoredPreferences(updatedPrefs);
+      setPreferences(updatedPrefs);
+      if (!token) return true;
+      if (isLocalFallbackToken(token)) {
+        if (activeBridgeTarget && user?.username) {
+          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+            /\/+$/,
+            ''
+          );
+          void writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/preferences-${user.username}.json`,
+            content: JSON.stringify(updatedPrefs, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        return true;
+      }
+      try {
+        const res = await fetch('/api/nas/preferences', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify(updatedPrefs),
+        });
+        if (res.ok) {
+          const savedPrefs = (await res.json()) as UserPreferences;
+          persistStoredPreferences(savedPrefs);
+          setPreferences(savedPrefs);
+          return true;
+        }
+      } catch {
+        // Lokal bleibt aktiv, falls NAS kurzzeitig nicht erreichbar
+      }
+      return false;
+    },
+    [activeBridgeTarget, authHeaders, effectiveSyncedBackendPath, preferences, token, user?.username]
+  );
+
   const handleRefreshFilmStarts = async () => {
     if (!token || filmStartsRefreshing) return;
     setFilmStartsRefreshing(true);
@@ -9064,6 +9117,8 @@ export default function App() {
             queue={playbackQueue}
             libraryItems={libraryItems}
             smartHomeState={smartHomeState}
+            preferences={preferences}
+            onUpdatePreferences={handleUpdateEntenPlayerPreferences}
             controlsTimeoutSec={preferences.playerControlsTimeoutSec ?? 3}
             seekBackwardSec={preferences.playerSeekBackwardSec ?? 30}
             seekForwardSec={preferences.playerSeekForwardSec ?? 30}

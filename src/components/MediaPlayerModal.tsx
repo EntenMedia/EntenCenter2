@@ -29,12 +29,16 @@ import {
   VolumeX,
   RefreshCw,
   Loader2,
+  Settings,
+  Sparkles,
 } from 'lucide-react';
 import {
+  DEFAULT_USER_PREFERENCES,
   NasMediaItem,
   NasSeriesEpisode,
   PlaybackQueueItem,
   SmartHomeRemoteState,
+  UserPreferences,
 } from '../types/marcente';
 import {
   MISSING_MEDIA_COVER_URL,
@@ -70,60 +74,38 @@ import {
 } from '../lib/nasClient';
 import { readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFallback';
+import { detectDisplayInsetsSnapshot } from '../lib/deviceDisplay';
 import { LiveClockBadge } from './LiveClockBadge';
+import { EntenPlayerSettingsPanel } from './EntenPlayerSettingsPanel';
 
 export type PlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
 
-function detectPlayerDeviceMode(): PlayerDeviceMode {
-  if (typeof window === 'undefined') return 'desktop';
+export interface PlayerDeviceState {
+  deviceMode: PlayerDeviceMode;
+  isTv: boolean;
+  isAndroidTv: boolean;
+  isGoogleTv: boolean;
+  isSmartphone: boolean;
+  isTablet: boolean;
+}
 
-  const ua = window.navigator.userAgent || '';
-  const width = window.innerWidth;
-  const height = window.innerHeight;
-  const maxTouchPoints = window.navigator.maxTouchPoints || 0;
-  const coarsePointer =
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(pointer: coarse)').matches;
-  const isStandaloneApp =
-    (typeof window.matchMedia === 'function' &&
-      (window.matchMedia('(display-mode: standalone)').matches ||
-        window.matchMedia('(display-mode: fullscreen)').matches)) ||
-    Boolean((window.navigator as { standalone?: boolean }).standalone);
-
-  // 1. Smart TV / TV-Box / Spielkonsole / Big-Screen TV
-  const isTvUa =
-    /smart[- ]?tv|tizen|web0s|webos|android tv|googletv|bravia|appletv|aft[a-z0-9]|firetv|crkey|roku|xbox|playstation|kodi|viera|netcast|hbbtv/i.test(
-      ua
-    );
-  if (isTvUa) return 'tv';
-
-  // 2. Handy / Smartphone-App
-  const isMobileUa =
-    /iphone|ipod|android.*mobile|windows phone|blackberry|opera mini|iemobile/i.test(ua);
-  if (
-    isMobileUa ||
-    (width < 768 && (coarsePointer || isStandaloneApp || maxTouchPoints > 0 || width < 640))
-  ) {
-    return 'mobile';
-  }
-
-  // 3. Tablet (inkl. iPadOS, Android-Tablets & Touch-Displays 768–1280px)
-  const isIpadOs = /macintosh/i.test(ua) && maxTouchPoints > 1;
-  const isAndroidTablet = /android/i.test(ua) && !/mobile/i.test(ua);
-  const isTabletUa = /ipad|tablet|playbook|silk/i.test(ua) || isIpadOs || isAndroidTablet;
-  if (
-    isTabletUa ||
-    (coarsePointer && Math.max(width, height) >= 768 && Math.min(width, height) >= 600)
-  ) {
-    return 'tablet';
-  }
-
-  // Großes 16:9 Vollbild ohne Touch & ohne Mauszeiger -> TV-Präsentation
-  if (width >= 1920 && !coarsePointer && maxTouchPoints === 0 && Boolean(document.fullscreenElement)) {
-    return 'tv';
-  }
-
-  return 'desktop';
+function detectPlayerDeviceState(): PlayerDeviceState {
+  const snap = detectDisplayInsetsSnapshot();
+  const deviceMode: PlayerDeviceMode = snap.isTv
+    ? 'tv'
+    : snap.deviceForm === 'phone'
+      ? 'mobile'
+      : snap.deviceForm === 'tablet'
+        ? 'tablet'
+        : 'desktop';
+  return {
+    deviceMode,
+    isTv: snap.isTv,
+    isAndroidTv: snap.isAndroidTv,
+    isGoogleTv: snap.isGoogleTv,
+    isSmartphone: deviceMode === 'mobile',
+    isTablet: deviceMode === 'tablet',
+  };
 }
 
 const DEVICE_LABELS: Record<PlayerDeviceMode, string> = {
@@ -132,6 +114,89 @@ const DEVICE_LABELS: Record<PlayerDeviceMode, string> = {
   mobile: 'Handy-App',
   desktop: 'Kino-Modus',
 };
+
+interface HtmlAudioTrackOption {
+  index: number;
+  label: string;
+  language: string;
+  enabled: boolean;
+}
+
+interface VideoQualitySummary {
+  tierLabel: string | null;
+  dimensionsLabel: string | null;
+  nextUpscaleTier: string | null;
+}
+
+function formatAudioTrackLanguage(lang?: string | null): string {
+  const clean = (lang || '').trim().toLowerCase();
+  if (!clean) return '';
+  if (clean === 'de' || clean === 'deu' || clean === 'ger') return 'Deutsch';
+  if (clean === 'en' || clean === 'eng') return 'Englisch';
+  if (clean === 'fr' || clean === 'fra' || clean === 'fre') return 'Französisch';
+  if (clean === 'es' || clean === 'spa') return 'Spanisch';
+  if (clean === 'it' || clean === 'ita') return 'Italiano';
+  if (clean === 'ja' || clean === 'jpn') return 'Japanisch';
+  return clean.toUpperCase();
+}
+
+function resolveVideoQualitySummary(
+  dims: { width: number; height: number } | null,
+  item: NasMediaItem,
+  tvUpscalingActive: boolean
+): VideoQualitySummary {
+  const w = dims?.width ?? 0;
+  const h = dims?.height ?? 0;
+  const dimensionsLabel = w > 0 && h > 0 ? `${w}×${h}` : null;
+
+  let tierLabel: string | null = null;
+  let nextUpscaleTier: string | null = null;
+
+  if (w > 0 && h > 0) {
+    if (w >= 3800 || h >= 2000) {
+      tierLabel = '4K (2160p)';
+      nextUpscaleTier = tvUpscalingActive ? '4K + Feinzeichnung' : null;
+    } else if (w >= 2500 || h >= 1400) {
+      tierLabel = '1440p (QHD)';
+      nextUpscaleTier = tvUpscalingActive ? '4K (2160p)' : null;
+    } else if (w >= 1880 || h >= 1000) {
+      tierLabel = '1080p';
+      nextUpscaleTier = tvUpscalingActive ? '4K (2160p)' : null;
+    } else if (w >= 1240 || h >= 680) {
+      tierLabel = '720p';
+      nextUpscaleTier = tvUpscalingActive ? '1080p' : null;
+    } else {
+      tierLabel = h >= 540 ? '576p (SD)' : h >= 440 ? '480p (SD)' : `${h}p (SD)`;
+      nextUpscaleTier = tvUpscalingActive ? '720p' : null;
+    }
+  } else {
+    const hintText = `${item.codec || ''} ${item.fileFormat || ''} ${item.nasPath || ''} ${
+      item.uploadedFileName || ''
+    }`;
+    if (/2160p|\b4k\b|\buhd\b/i.test(hintText)) {
+      tierLabel = '4K (2160p)';
+      nextUpscaleTier = tvUpscalingActive ? '4K + Feinzeichnung' : null;
+    } else if (/1440p|\b2k\b|\bqhd\b/i.test(hintText)) {
+      tierLabel = '1440p';
+      nextUpscaleTier = tvUpscalingActive ? '4K (2160p)' : null;
+    } else if (/1080p|\bfull\s*hd\b|\bfhd\b/i.test(hintText)) {
+      tierLabel = '1080p';
+      nextUpscaleTier = tvUpscalingActive ? '4K (2160p)' : null;
+    } else if (/720p|\bhd\b/i.test(hintText)) {
+      tierLabel = '720p';
+      nextUpscaleTier = tvUpscalingActive ? '1080p' : null;
+    } else if (/576p|480p|\bsd\b/i.test(hintText)) {
+      tierLabel = 'SD';
+      nextUpscaleTier = tvUpscalingActive ? '720p' : null;
+    }
+  }
+
+  return {
+    tierLabel,
+    dimensionsLabel,
+    nextUpscaleTier,
+  };
+}
 
 function formatSeekBadge(seconds: number): string {
   const abs = Math.max(1, Math.round(Math.abs(seconds)));
@@ -227,9 +292,15 @@ function isBackendTranscodableUrl(url?: string | null): boolean {
   return /\/api\/nas\/(?:media\/[^/]+\/stream|storage\/stream)(?:[?#]|$)/i.test(trimmed);
 }
 
-function buildTranscodedStreamUrl(rawUrl: string, startSec: number): string {
+function buildTranscodedStreamUrl(
+  rawUrl: string,
+  startSec: number,
+  audioTrackIndex = 0
+): string {
   const trimmed = rawUrl.trim();
   const isRelative = trimmed.startsWith('/');
+  const safeAudioIdx =
+    Number.isFinite(audioTrackIndex) && audioTrackIndex > 0 ? Math.floor(audioTrackIndex) : 0;
   try {
     const parsed = new URL(trimmed, 'http://localhost');
     parsed.searchParams.delete('download');
@@ -239,12 +310,17 @@ function buildTranscodedStreamUrl(rawUrl: string, startSec: number): string {
     } else {
       parsed.searchParams.delete('start');
     }
+    if (safeAudioIdx > 0) {
+      parsed.searchParams.set('audioTrack', String(safeAudioIdx));
+    } else {
+      parsed.searchParams.delete('audioTrack');
+    }
     return isRelative ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString();
   } catch {
     const sep = trimmed.includes('?') ? '&' : '?';
-    return startSec > 0
-      ? `${trimmed}${sep}transcode=1&start=${Math.floor(startSec)}`
-      : `${trimmed}${sep}transcode=1`;
+    const startPart = startSec > 0 ? `&start=${Math.floor(startSec)}` : '';
+    const audioPart = safeAudioIdx > 0 ? `&audioTrack=${safeAudioIdx}` : '';
+    return `${trimmed}${sep}transcode=1${startPart}${audioPart}`;
   }
 }
 
@@ -267,6 +343,8 @@ interface MediaPlayerModalProps {
   onClearQueue: () => void;
   onRefreshMediaUrl?: (item: NasMediaItem) => Promise<string | undefined> | string | undefined;
   smartHomeState?: SmartHomeRemoteState | null;
+  preferences?: UserPreferences;
+  onUpdatePreferences?: (patch: Partial<UserPreferences>) => Promise<boolean> | void;
   controlsTimeoutSec?: number;
   seekBackwardSec?: number;
   seekForwardSec?: number;
@@ -326,26 +404,68 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   onClearQueue,
   onRefreshMediaUrl,
   smartHomeState = null,
-  controlsTimeoutSec = 3,
-  seekBackwardSec = 30,
-  seekForwardSec = 30,
+  preferences,
+  onUpdatePreferences,
+  controlsTimeoutSec: propControlsTimeoutSec = 3,
+  seekBackwardSec: propSeekBackwardSec = 30,
+  seekForwardSec: propSeekForwardSec = 30,
   batterySaverReducePolling = false,
 }) => {
   const initialStartMin =
     item.watchedMinutes >= item.totalDurationMinutes ? 0 : item.watchedMinutes;
 
-  const [deviceMode, setDeviceMode] = useState<PlayerDeviceMode>(() => detectPlayerDeviceMode());
+  const [playerDeviceState, setPlayerDeviceState] = useState<PlayerDeviceState>(() =>
+    detectPlayerDeviceState()
+  );
+  const deviceMode = playerDeviceState.deviceMode;
+
+  const [localPreferences, setLocalPreferences] = useState<UserPreferences>(() => ({
+    ...DEFAULT_USER_PREFERENCES,
+    ...(preferences ?? {}),
+    playerControlsTimeoutSec:
+      preferences?.playerControlsTimeoutSec ?? propControlsTimeoutSec,
+    playerSeekBackwardSec: preferences?.playerSeekBackwardSec ?? propSeekBackwardSec,
+    playerSeekForwardSec: preferences?.playerSeekForwardSec ?? propSeekForwardSec,
+    playerTvUpscalingEnabled: preferences?.playerTvUpscalingEnabled === true,
+    playerMobileEnhanceEnabled: preferences?.playerMobileEnhanceEnabled === true,
+  }));
+
+  useEffect(() => {
+    if (!preferences) return;
+    setLocalPreferences({
+      ...DEFAULT_USER_PREFERENCES,
+      ...preferences,
+      playerTvUpscalingEnabled: preferences.playerTvUpscalingEnabled === true,
+      playerMobileEnhanceEnabled: preferences.playerMobileEnhanceEnabled === true,
+    });
+  }, [preferences]);
+
+  const controlsTimeoutSec =
+    localPreferences.playerControlsTimeoutSec ?? propControlsTimeoutSec;
+  const seekBackwardSec = localPreferences.playerSeekBackwardSec ?? propSeekBackwardSec;
+  const seekForwardSec = localPreferences.playerSeekForwardSec ?? propSeekForwardSec;
+
+  const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+
   const [isPlaying, setIsPlaying] = useState(true);
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
   const [currentMin, setCurrentMin] = useState(initialStartMin);
   const [simulatedSec, setSimulatedSec] = useState(initialStartMin * 60);
   const [selectedAudio, setSelectedAudio] = useState(item.audioTracks[0] ?? 'Standard');
+  const [selectedAudioTrackIndex, setSelectedAudioTrackIndex] = useState(0);
+  const [htmlAudioTracks, setHtmlAudioTracks] = useState<HtmlAudioTrackOption[]>([]);
+  const [videoDimensions, setVideoDimensions] = useState<{ width: number; height: number } | null>(
+    null
+  );
   const [selectedSub, setSelectedSub] = useState('Aus');
   const [syncing, setSyncing] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
 
-  const [activeSheet, setActiveSheet] = useState<'none' | 'queue' | 'cast' | 'tracks'>('none');
+  const [activeSheet, setActiveSheet] = useState<
+    'none' | 'queue' | 'cast' | 'tracks' | 'settings'
+  >('none');
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(true);
   const [quickAddMediaId, setQuickAddMediaId] = useState<string>(
     libraryItems[0]?.id ?? ''
@@ -473,10 +593,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const activeMediaUrl = useMemo(() => {
     if (!effectiveItemMediaUrl) return undefined;
     if (isTranscodingActive) {
-      return buildTranscodedStreamUrl(effectiveItemMediaUrl, transcodeStartSec);
+      return buildTranscodedStreamUrl(
+        effectiveItemMediaUrl,
+        transcodeStartSec,
+        selectedAudioTrackIndex
+      );
     }
     return effectiveItemMediaUrl;
-  }, [effectiveItemMediaUrl, isTranscodingActive, transcodeStartSec]);
+  }, [effectiveItemMediaUrl, isTranscodingActive, transcodeStartSec, selectedAudioTrackIndex]);
 
   const isUploadedVideo = Boolean(
     activeMediaUrl &&
@@ -554,18 +678,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     return resolveEffectiveMediaCoverUrl(item);
   }, [imageProxyFailed, isImageByExtOrMime, item, realMediaFallback]);
 
-  // Automatische Live-Erkennung für TV, Tablet, Handy-App & Desktop
+  // Automatische Live-Erkennung für Android TV / Google TV, Tablet, Smartphone & Desktop
   useEffect(() => {
     const updateDevice = () => {
-      setDeviceMode(detectPlayerDeviceMode());
+      setPlayerDeviceState(detectPlayerDeviceState());
     };
     updateDevice();
     window.addEventListener('resize', updateDevice);
     window.addEventListener('orientationchange', updateDevice);
+    window.addEventListener('entencenter-native-insets', updateDevice);
     document.addEventListener('fullscreenchange', updateDevice);
     return () => {
       window.removeEventListener('resize', updateDevice);
       window.removeEventListener('orientationchange', updateDevice);
+      window.removeEventListener('entencenter-native-insets', updateDevice);
       document.removeEventListener('fullscreenchange', updateDevice);
     };
   }, []);
@@ -770,6 +896,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setMediaBuffering(false);
     setImageProxyFailed(false);
     setSelectedAudio(item.audioTracks[0] ?? 'Standard');
+    setSelectedAudioTrackIndex(0);
+    setHtmlAudioTracks([]);
+    setVideoDimensions(null);
     setSelectedSub('Aus');
     autoFinishedPathRef.current = null;
     setControlsVisible(true);
@@ -1603,6 +1732,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (Number.isFinite(detail.durationSec) && detail.durationSec > 0) {
         setRealMediaDurationSec(Math.round(detail.durationSec));
       }
+      if (Number.isFinite(detail.videoWidth) && Number.isFinite(detail.videoHeight) && detail.videoWidth > 0 && detail.videoHeight > 0) {
+        setVideoDimensions((prev) =>
+          prev && prev.width === detail.videoWidth && prev.height === detail.videoHeight
+            ? prev
+            : { width: detail.videoWidth, height: detail.videoHeight }
+        );
+      }
       if (Number.isFinite(detail.currentSec) && detail.currentSec >= 0) {
         const sec = Math.floor(detail.currentSec);
         setRealMediaSec(sec);
@@ -1613,8 +1749,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           audio: detail.audioTracks || [],
           subtitle: detail.subtitleTracks || [],
         });
-        const selAudio = detail.audioTracks?.find((t) => t.selected);
-        if (selAudio) setSelectedAudio(selAudio.label);
+        const selAudioIdx = detail.audioTracks?.findIndex((t) => t.selected) ?? -1;
+        if (selAudioIdx >= 0 && detail.audioTracks?.[selAudioIdx]) {
+          setSelectedAudio(detail.audioTracks[selAudioIdx].label);
+          setSelectedAudioTrackIndex(selAudioIdx);
+        }
         const selSub = detail.subtitleTracks?.find((t) => t.selected);
         if (selSub) setSelectedSub(selSub.label);
       }
@@ -2150,11 +2289,329 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     [handleMediaPlaybackError]
   );
 
+  const syncHtmlAudioTracksFromVideo = useCallback((videoEl: HTMLVideoElement | null) => {
+    if (!videoEl) return;
+    const rawList = (
+      videoEl as HTMLVideoElement & {
+        audioTracks?: {
+          length: number;
+          [idx: number]: {
+            label?: string;
+            language?: string;
+            kind?: string;
+            enabled: boolean;
+          };
+        };
+      }
+    ).audioTracks;
+    if (!rawList || rawList.length === 0) return;
+
+    const extracted: HtmlAudioTrackOption[] = [];
+    let enabledIdx = 0;
+    for (let i = 0; i < rawList.length; i += 1) {
+      const tr = rawList[i];
+      if (!tr) continue;
+      const langLabel = formatAudioTrackLanguage(tr.language);
+      const rawLabel = (tr.label || '').trim();
+      const label =
+        rawLabel ||
+        (langLabel ? `${langLabel} (Spur ${i + 1})` : `Tonspur ${i + 1}`);
+      if (tr.enabled) enabledIdx = extracted.length;
+      extracted.push({
+        index: i,
+        label,
+        language: tr.language || '',
+        enabled: Boolean(tr.enabled),
+      });
+    }
+    if (extracted.length > 0) {
+      setHtmlAudioTracks(extracted);
+      setSelectedAudio(extracted[enabledIdx]?.label ?? extracted[0].label);
+      setSelectedAudioTrackIndex(enabledIdx);
+    }
+  }, []);
+
+  const unifiedAudioTracks = useMemo(() => {
+    if (nativeVideoActive && nativeVideoTracks.audio.length > 0) {
+      return {
+        source: 'native' as const,
+        options: nativeVideoTracks.audio.map((track, idx) => ({
+          value: `${track.groupIndex}:${track.trackIndex}`,
+          label: track.label,
+          selected: Boolean(track.selected) || idx === 0,
+          index: idx,
+        })),
+      };
+    }
+    if (htmlAudioTracks.length > 0) {
+      return {
+        source: 'html' as const,
+        options: htmlAudioTracks.map((track) => ({
+          value: String(track.index),
+          label: track.label,
+          selected: track.enabled,
+          index: track.index,
+        })),
+      };
+    }
+    const cleanMetaTracks = Array.from(
+      new Set(
+        (item.audioTracks || [])
+          .map((t) => (t || '').trim())
+          .filter(Boolean)
+      )
+    );
+    const metaList =
+      cleanMetaTracks.length > 0
+        ? cleanMetaTracks
+        : item.kind === 'image' || item.kind === 'other'
+          ? []
+          : ['Standard'];
+    return {
+      source: 'metadata' as const,
+      options: metaList.map((label, idx) => ({
+        value: `${idx}::${label}`,
+        label,
+        selected: idx === selectedAudioTrackIndex,
+        index: idx,
+      })),
+    };
+  }, [
+    htmlAudioTracks,
+    item.audioTracks,
+    item.kind,
+    nativeVideoActive,
+    nativeVideoTracks.audio,
+    selectedAudioTrackIndex,
+  ]);
+
+  const activeAudioDisplayLabel = useMemo(() => {
+    if (unifiedAudioTracks.source === 'native') {
+      return (
+        unifiedAudioTracks.options.find((o) => o.selected)?.label ||
+        unifiedAudioTracks.options[0]?.label ||
+        selectedAudio
+      );
+    }
+    if (unifiedAudioTracks.source === 'html') {
+      return (
+        unifiedAudioTracks.options.find((o) => o.selected)?.label ||
+        unifiedAudioTracks.options[0]?.label ||
+        selectedAudio
+      );
+    }
+    return (
+      unifiedAudioTracks.options[selectedAudioTrackIndex]?.label ||
+      unifiedAudioTracks.options[0]?.label ||
+      selectedAudio
+    );
+  }, [selectedAudio, selectedAudioTrackIndex, unifiedAudioTracks]);
+
+  const totalAudioTrackCount = unifiedAudioTracks.options.length;
+  const activeAudioTrackOrdinal =
+    totalAudioTrackCount > 0
+      ? Math.max(0, unifiedAudioTracks.options.findIndex((o) => o.selected)) + 1
+      : 0;
+
+  const handleSelectUnifiedAudioTrack = useCallback(
+    (value: string) => {
+      if (unifiedAudioTracks.source === 'native') {
+        const [g, t] = value.split(':').map(Number);
+        const idx = nativeVideoTracks.audio.findIndex(
+          (tr) => tr.groupIndex === g && tr.trackIndex === t
+        );
+        const matched = idx >= 0 ? nativeVideoTracks.audio[idx] : undefined;
+        if (matched) {
+          setSelectedAudio(matched.label);
+          setSelectedAudioTrackIndex(idx);
+        }
+        controlNativeInAppVideoPlayback({
+          action: 'selectaudiotrack',
+          groupIndex: g,
+          trackIndex: t,
+        });
+        return;
+      }
+
+      if (unifiedAudioTracks.source === 'html') {
+        const targetIdx = Number(value);
+        const videoEl = videoElRef.current as
+          | (HTMLVideoElement & {
+              audioTracks?: {
+                length: number;
+                [idx: number]: { enabled: boolean };
+              };
+            })
+          | null;
+        if (videoEl?.audioTracks) {
+          for (let i = 0; i < videoEl.audioTracks.length; i += 1) {
+            if (videoEl.audioTracks[i]) {
+              videoEl.audioTracks[i].enabled = i === targetIdx;
+            }
+          }
+        }
+        setHtmlAudioTracks((prev) =>
+          prev.map((tr) => ({ ...tr, enabled: tr.index === targetIdx }))
+        );
+        const chosen = htmlAudioTracks.find((tr) => tr.index === targetIdx);
+        if (chosen) {
+          setSelectedAudio(chosen.label);
+          setSelectedAudioTrackIndex(targetIdx);
+        }
+        return;
+      }
+
+      const sepIdx = value.indexOf('::');
+      const nextIdx = sepIdx >= 0 ? Number(value.slice(0, sepIdx)) : 0;
+      const nextLabel = sepIdx >= 0 ? value.slice(sepIdx + 2) : value;
+      setSelectedAudio(nextLabel);
+      setSelectedAudioTrackIndex(Number.isFinite(nextIdx) && nextIdx >= 0 ? nextIdx : 0);
+
+      if (
+        canBackendTranscodeRef.current &&
+        unifiedAudioTracks.options.length > 1 &&
+        isUploadedVideo
+      ) {
+        const resumeAt = Math.max(0, Math.floor(realMediaSecRef.current));
+        if (resumeAt > 0) {
+          setTranscodeStartSec(resumeAt);
+        }
+        setTranscodeMode('transcode');
+        setMediaBuffering(true);
+        setRetryNonce((prev) => prev + 1);
+      }
+    },
+    [
+      htmlAudioTracks,
+      isUploadedVideo,
+      nativeVideoTracks.audio,
+      unifiedAudioTracks.options.length,
+      unifiedAudioTracks.source,
+    ]
+  );
+
+  const svgFilterSupported = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return (
+        typeof SVGFEConvolveMatrixElement !== 'undefined' &&
+        (typeof CSS === 'undefined' ||
+          typeof CSS.supports !== 'function' ||
+          CSS.supports('filter', 'url(#enten-player-tv-sharpen)'))
+      );
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const tvUpscalingActive =
+    deviceMode === 'tv' && localPreferences.playerTvUpscalingEnabled === true;
+  const mobileEnhanceActive =
+    deviceMode !== 'tv' && localPreferences.playerMobileEnhanceEnabled === true;
+
+  const pictureProcessingState = useMemo(() => {
+    if (tvUpscalingActive) {
+      const chosenFilter = localPreferences.playerTvUpscalingFilter ?? 'sharpen';
+      if (chosenFilter === 'fallback' || !svgFilterSupported || nativeVideoActive) {
+        return {
+          active: true,
+          filterCss: 'contrast(1.07) saturate(1.04)',
+          shortBadge: 'Upscaling (Basis-Fallback)',
+          fallbackNotice:
+            chosenFilter === 'fallback'
+              ? 'Rückfalloption aktiv: Sicherer Basis-Kontrastfilter wird verwendet.'
+              : nativeVideoActive
+                ? 'Nativer Android-TV-Player nutzt Hardware-Skalierung + Rückfalloption.'
+                : 'SVG-Filter auf diesem Gerät nicht verfügbar — sichere Rückfalloption aktiv.',
+        };
+      }
+      if (chosenFilter === 'smooth') {
+        return {
+          active: true,
+          filterCss: 'url(#enten-player-tv-smooth) contrast(1.02)',
+          shortBadge: 'Upscaling · Glättung',
+          fallbackNotice: null,
+        };
+      }
+      return {
+        active: true,
+        filterCss: 'url(#enten-player-tv-sharpen) contrast(1.03)',
+        shortBadge: 'Upscaling · Schärfe',
+        fallbackNotice: null,
+      };
+    }
+
+    if (mobileEnhanceActive) {
+      const mobileFilter = localPreferences.playerMobileEnhanceFilter ?? 'sharpen';
+      if (mobileFilter === 'contrast') {
+        return {
+          active: true,
+          filterCss: 'contrast(1.07) brightness(1.01) saturate(1.03)',
+          shortBadge: 'Bild + Kontrast',
+          fallbackNotice: null,
+        };
+      }
+      if (!batterySaverReducePolling && svgFilterSupported && !nativeVideoActive) {
+        return {
+          active: true,
+          filterCss: 'url(#enten-player-mobile-sharpen) contrast(1.02)',
+          shortBadge: 'Bild + Schärfe',
+          fallbackNotice: null,
+        };
+      }
+      return {
+        active: true,
+        filterCss: 'contrast(1.06) saturate(1.03)',
+        shortBadge: 'Bild + Schärfe (Spar-Fallback)',
+        fallbackNotice: batterySaverReducePolling
+          ? 'Akkuspar-Modus aktiv: ultraleichter CSS-Kontrastfilter statt Faltungsfilter.'
+          : null,
+      };
+    }
+
+    return {
+      active: false,
+      filterCss: undefined as string | undefined,
+      shortBadge: null as string | null,
+      fallbackNotice: null as string | null,
+    };
+  }, [
+    batterySaverReducePolling,
+    localPreferences.playerMobileEnhanceFilter,
+    localPreferences.playerTvUpscalingFilter,
+    mobileEnhanceActive,
+    nativeVideoActive,
+    svgFilterSupported,
+    tvUpscalingActive,
+  ]);
+
+  const videoQualitySummary = useMemo(
+    () => resolveVideoQualitySummary(videoDimensions, item, tvUpscalingActive),
+    [item, tvUpscalingActive, videoDimensions]
+  );
+
+  const handleUpdatePlayerSettingsInModal = useCallback(
+    (patch: Partial<UserPreferences>, message: string) => {
+      setLocalPreferences((prev) => ({ ...prev, ...patch }));
+      setSettingsNotice(message);
+      if (onUpdatePreferences) {
+        setSettingsSaving(true);
+        Promise.resolve(onUpdatePreferences(patch)).finally(() => {
+          setSettingsSaving(false);
+        });
+      }
+    },
+    [onUpdatePreferences]
+  );
+
   const actionMediaUrl = activeMediaUrl || effectiveItemMediaUrl;
 
   return (
     <div
       data-preserve-dark="true"
+      data-player-device={deviceMode}
+      data-player-android-tv={playerDeviceState.isAndroidTv ? 'true' : 'false'}
+      data-player-google-tv={playerDeviceState.isGoogleTv ? 'true' : 'false'}
       className={`fixed inset-0 z-[100] ${
         nativeVideoActive ? 'bg-transparent' : 'bg-black'
       } text-white flex flex-col overflow-hidden select-none`}
@@ -2165,6 +2622,35 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         if (!isTouchDevice) wakeControls();
       }}
     >
+      {/* Hardwarebeschleunigte SVG-Bildfilter (nur aktiv, wenn vom Benutzer manuell eingeschaltet) */}
+      <svg
+        aria-hidden="true"
+        width="0"
+        height="0"
+        className="absolute w-0 h-0 overflow-hidden pointer-events-none"
+      >
+        <defs>
+          <filter id="enten-player-tv-sharpen" colorInterpolationFilters="sRGB">
+            <feConvolveMatrix
+              order="3"
+              kernelMatrix="0 -0.22 0 -0.22 1.88 -0.22 0 -0.22 0"
+              preserveAlpha="true"
+            />
+          </filter>
+          <filter id="enten-player-tv-smooth" colorInterpolationFilters="sRGB">
+            <feGaussianBlur in="SourceGraphic" stdDeviation="0.45" result="blurred" />
+            <feBlend in="SourceGraphic" in2="blurred" mode="normal" />
+          </filter>
+          <filter id="enten-player-mobile-sharpen" colorInterpolationFilters="sRGB">
+            <feConvolveMatrix
+              order="3"
+              kernelMatrix="0 -0.12 0 -0.12 1.48 -0.12 0 -0.12 0"
+              preserveAlpha="true"
+            />
+          </filter>
+        </defs>
+      </svg>
+
       {/* Vollbild-Medienfläche ohne störende App-Anzeigen oder Werbung */}
       <div
         className={`relative flex-1 w-full h-full ${
@@ -2228,10 +2714,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               autoPlay={!isLocalStoppedForCast}
               playsInline
               preload="auto"
+              style={
+                pictureProcessingState.filterCss
+                  ? { filter: pictureProcessingState.filterCss }
+                  : undefined
+              }
               onLoadStart={() => setMediaBuffering(true)}
               onWaiting={() => setMediaBuffering(true)}
               onCanPlay={(e) => {
                 setMediaBuffering(false);
+                syncHtmlAudioTracksFromVideo(e.currentTarget);
                 if (isPlaying && !isLocalStoppedForCastRef.current && e.currentTarget.paused) {
                   void e.currentTarget.play().catch(() => {
                     // Autoplay ggf. blockiert
@@ -2241,11 +2733,27 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               onCanPlayThrough={() => setMediaBuffering(false)}
               onPlaying={(e) => {
                 setMediaBuffering(false);
+                if (e.currentTarget.videoWidth > 0 && e.currentTarget.videoHeight > 0) {
+                  setVideoDimensions({
+                    width: e.currentTarget.videoWidth,
+                    height: e.currentTarget.videoHeight,
+                  });
+                }
                 scheduleWebVideoHealthCheck(e.currentTarget);
+              }}
+              onResize={(e) => {
+                const el = e.currentTarget;
+                if (el.videoWidth > 0 && el.videoHeight > 0) {
+                  setVideoDimensions({ width: el.videoWidth, height: el.videoHeight });
+                }
               }}
               onLoadedMetadata={(e) => {
                 setMediaBuffering(false);
                 const el = e.currentTarget;
+                if (el.videoWidth > 0 && el.videoHeight > 0) {
+                  setVideoDimensions({ width: el.videoWidth, height: el.videoHeight });
+                }
+                syncHtmlAudioTracksFromVideo(el);
                 const dur = el.duration;
                 if (isTranscodingActive) {
                   if (Number.isFinite(dur) && dur > 0 && transcodeStartSec === 0) {
@@ -2675,11 +3183,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         >
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 text-slate-300 text-xs mb-0.5">
+              <div className="flex flex-wrap items-center gap-2 text-slate-300 text-xs mb-0.5">
                 <DeviceIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span className="font-semibold text-amber-300 shrink-0">Enten Player</span>
                 <span aria-hidden="true">·</span>
-                <span className="truncate">{DEVICE_LABELS[deviceMode]}</span>
+                <span className="truncate">
+                  {playerDeviceState.isGoogleTv
+                    ? 'Google TV'
+                    : playerDeviceState.isAndroidTv
+                      ? 'Android TV'
+                      : DEVICE_LABELS[deviceMode]}
+                </span>
                 {item.currentEpisode && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -2688,6 +3202,70 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                       {String(item.currentEpisode.episode).padStart(2, '0')}
                     </span>
                   </>
+                )}
+                {isUploadedVideo && videoQualitySummary.tierLabel && (
+                  <span
+                    title={
+                      videoQualitySummary.dimensionsLabel
+                        ? `Videoqualität: ${videoQualitySummary.tierLabel} (${videoQualitySummary.dimensionsLabel})`
+                        : `Videoqualität: ${videoQualitySummary.tierLabel}`
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/75 border border-slate-700 text-[11px] font-mono font-semibold text-white tabular-nums shrink-0"
+                  >
+                    <span>{videoQualitySummary.tierLabel}</span>
+                    {videoQualitySummary.nextUpscaleTier && (
+                      <span className="text-amber-300">→ {videoQualitySummary.nextUpscaleTier}</span>
+                    )}
+                  </span>
+                )}
+                {item.kind !== 'image' && item.kind !== 'other' && activeAudioDisplayLabel && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveSheet((prev) =>
+                        prev === 'tracks' ? 'none' : totalAudioTrackCount > 1 ? 'tracks' : 'settings'
+                      );
+                    }}
+                    title={
+                      totalAudioTrackCount > 1
+                        ? `Aktive Tonspur (${activeAudioTrackOrdinal} von ${totalAudioTrackCount}): ${activeAudioDisplayLabel} · Klicken zum Wechseln`
+                        : `Vorhandene Tonspur (1 von 1): ${activeAudioDisplayLabel}`
+                    }
+                    aria-label={`Tonspuren: ${activeAudioTrackOrdinal} von ${totalAudioTrackCount} aktiv, ${activeAudioDisplayLabel}`}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-black/80 border text-[11px] font-medium shrink-0 transition-colors ${
+                      totalAudioTrackCount > 1
+                        ? 'border-amber-400/55 text-slate-100 hover:bg-slate-900 cursor-pointer'
+                        : 'border-slate-700 text-slate-200 hover:bg-slate-900/70'
+                    }`}
+                  >
+                    <Volume2 className="w-3 h-3 text-amber-400 shrink-0" />
+                    <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-400/15 text-amber-300 border border-amber-400/30 tabular-nums shrink-0">
+                      {totalAudioTrackCount > 1
+                        ? `${activeAudioTrackOrdinal}/${totalAudioTrackCount} Tonspuren`
+                        : '1/1 Tonspur'}
+                    </span>
+                    <span className="truncate max-w-[170px] text-white">
+                      {activeAudioDisplayLabel}
+                    </span>
+                    {totalAudioTrackCount > 1 && (
+                      <span className="hidden sm:inline-flex items-center gap-0.5 pl-0.5" aria-hidden="true">
+                        {unifiedAudioTracks.options.slice(0, 6).map((tr) => (
+                          <span
+                            key={tr.value}
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              tr.selected ? 'bg-amber-400' : 'bg-slate-600'
+                            }`}
+                          />
+                        ))}
+                      </span>
+                    )}
+                  </button>
+                )}
+                {pictureProcessingState.active && pictureProcessingState.shortBadge && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-400/15 border border-amber-400/40 text-[11px] font-medium text-amber-200 shrink-0">
+                    <Sparkles className="w-3 h-3 text-amber-400 shrink-0" />
+                    <span>{pictureProcessingState.shortBadge}</span>
+                  </span>
                 )}
               </div>
               <h3
@@ -2711,6 +3289,25 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
                 remainingSeconds={remainingRealSec}
               />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsNotice(null);
+                  setActiveSheet((prev) => (prev === 'settings' ? 'none' : 'settings'));
+                }}
+                aria-expanded={activeSheet === 'settings'}
+                aria-label="Player-Einstellungen"
+                title="Einstellungen (Bild, Upscaling & Steuerung)"
+                className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                  activeSheet === 'settings'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                    : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                }`}
+              >
+                <Settings className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                <span className={isMobile ? 'sr-only' : 'hidden md:inline'}>Einstellungen</span>
+              </button>
 
               <button
                 type="button"
@@ -3089,54 +3686,53 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 >
                   <SlidersHorizontal className="w-4 h-4" />
                   <span>Ton &amp; UT</span>
+                  {totalAudioTrackCount > 0 && (
+                    <span
+                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                        activeSheet === 'tracks'
+                          ? 'bg-slate-950/15 text-slate-950'
+                          : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                      }`}
+                    >
+                      {activeAudioTrackOrdinal}/{totalAudioTrackCount}
+                    </span>
+                  )}
                 </button>
               ) : (
                 <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                  <label className="flex items-center gap-1.5 text-slate-200">
-                    <Volume2 className="w-4 h-4 text-slate-400" />
-                    <select
-                      value={
-                        nativeVideoActive && nativeVideoTracks.audio.length > 0
-                          ? (() => {
-                              const found = nativeVideoTracks.audio.find((t) => t.selected) || nativeVideoTracks.audio[0];
-                              return `${found.groupIndex}:${found.trackIndex}`;
-                            })()
-                          : selectedAudio
-                      }
-                      onChange={(e) => {
-                        if (nativeVideoActive && nativeVideoTracks.audio.length > 0) {
-                          const [g, t] = e.target.value.split(':').map(Number);
-                          const matched = nativeVideoTracks.audio.find(
-                            (tr) => tr.groupIndex === g && tr.trackIndex === t
-                          );
-                          if (matched) setSelectedAudio(matched.label);
-                          controlNativeInAppVideoPlayback({
-                            action: 'selectaudiotrack',
-                            groupIndex: g,
-                            trackIndex: t,
-                          });
-                        } else {
-                          setSelectedAudio(e.target.value);
+                  <div className="flex items-center gap-1.5 text-slate-200">
+                    <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    {totalAudioTrackCount > 0 && (
+                      <span
+                        title={`${totalAudioTrackCount} ${totalAudioTrackCount === 1 ? 'Tonspur' : 'Tonspuren'} verfügbar · Aktiv: ${activeAudioDisplayLabel}`}
+                        className="font-mono text-[11px] font-semibold px-2 py-1 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-300 tabular-nums shrink-0"
+                      >
+                        {activeAudioTrackOrdinal}/{totalAudioTrackCount}
+                      </span>
+                    )}
+                    {totalAudioTrackCount > 1 ? (
+                      <select
+                        aria-label="Tonspur auswählen"
+                        value={
+                          unifiedAudioTracks.options.find((o) => o.selected)?.value ??
+                          unifiedAudioTracks.options[0]?.value ??
+                          ''
                         }
-                      }}
-                      className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
-                    >
-                      {nativeVideoActive && nativeVideoTracks.audio.length > 0
-                        ? nativeVideoTracks.audio.map((track) => (
-                            <option
-                              key={`${track.groupIndex}:${track.trackIndex}`}
-                              value={`${track.groupIndex}:${track.trackIndex}`}
-                            >
-                              {track.label}
-                            </option>
-                          ))
-                        : item.audioTracks.map((track) => (
-                            <option key={track} value={track}>
-                              {track}
-                            </option>
-                          ))}
-                    </select>
-                  </label>
+                        onChange={(e) => handleSelectUnifiedAudioTrack(e.target.value)}
+                        className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
+                      >
+                        {unifiedAudioTracks.options.map((track) => (
+                          <option key={track.value} value={track.value}>
+                            {track.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="px-2.5 py-1.5 rounded-xl bg-black/75 border border-slate-800 text-xs text-slate-200">
+                        Ton: {activeAudioDisplayLabel}
+                      </span>
+                    )}
+                  </div>
 
                   <label className="flex items-center gap-1.5 text-slate-200">
                     <Subtitles className="w-4 h-4 text-slate-400" />
@@ -3199,7 +3795,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           </div>
         </div>
 
-        {/* Slide-Up Sheet / Drawer für Warteschlange, Chromecast oder Ton/Untertitel */}
+        {/* Slide-Up Sheet / Drawer für Einstellungen, Warteschlange, Chromecast oder Ton/Untertitel */}
         {activeSheet !== 'none' && (
           <div
             onClick={(e) => e.stopPropagation()}
@@ -3215,11 +3811,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               {/* Sheet Header */}
               <div className="flex items-center justify-between gap-3">
                 <h4 className="font-display text-sm sm:text-base font-semibold text-white">
-                  {activeSheet === 'cast'
-                    ? 'Google Chromecast / Cast-Gerät'
-                    : activeSheet === 'tracks'
-                      ? 'Tonspur, Untertitel & Folge'
-                      : `Wiedergabe-Warteschlange (${queue.length})`}
+                  {activeSheet === 'settings'
+                    ? 'Einstellung Enten Player'
+                    : activeSheet === 'cast'
+                      ? 'Google Chromecast / Cast-Gerät'
+                      : activeSheet === 'tracks'
+                        ? 'Tonspur, Untertitel & Folge'
+                        : `Wiedergabe-Warteschlange (${queue.length})`}
                 </h4>
                 <button
                   type="button"
@@ -3232,6 +3830,34 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 </button>
               </div>
 
+              {/* In-Player Einstellungsmenü (identisch zu Profil -> Einstellung Enten Player + Tonspurwahl) */}
+              {activeSheet === 'settings' && (
+                <EntenPlayerSettingsPanel
+                  preferences={localPreferences}
+                  deviceMode={deviceMode}
+                  isAndroidTv={playerDeviceState.isAndroidTv}
+                  isGoogleTv={playerDeviceState.isGoogleTv}
+                  saving={settingsSaving}
+                  notice={settingsNotice}
+                  filterFallbackNotice={pictureProcessingState.fallbackNotice}
+                  compact
+                  audioTracks={
+                    item.kind !== 'image' && item.kind !== 'other'
+                      ? unifiedAudioTracks.options
+                      : undefined
+                  }
+                  activeAudioLabel={activeAudioDisplayLabel}
+                  onSelectAudioTrack={(val) => {
+                    handleSelectUnifiedAudioTrack(val);
+                    const chosen = unifiedAudioTracks.options.find((o) => o.value === val);
+                    if (chosen) {
+                      setSettingsNotice(`Tonspur gewechselt: ${chosen.label}`);
+                    }
+                  }}
+                  onUpdateSettings={handleUpdatePlayerSettingsInModal}
+                />
+              )}
+
               {/* Ton & Untertitel Drawer (für Tablet & Handy-App) */}
               {activeSheet === 'tracks' && (
                 <div className="space-y-4">
@@ -3239,50 +3865,35 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     <label className="space-y-1.5 text-xs">
                       <span className="text-slate-300 flex items-center gap-1.5">
                         <Volume2 className="w-4 h-4 text-amber-400" />
-                        <span>Tonspur</span>
+                        <span>
+                          Tonspur
+                          {unifiedAudioTracks.options.length > 1
+                            ? ` (${unifiedAudioTracks.options.length} verfügbar)`
+                            : ''}
+                        </span>
                       </span>
-                      <select
-                        value={
-                          nativeVideoActive && nativeVideoTracks.audio.length > 0
-                            ? (() => {
-                                const found = nativeVideoTracks.audio.find((t) => t.selected) || nativeVideoTracks.audio[0];
-                                return `${found.groupIndex}:${found.trackIndex}`;
-                              })()
-                            : selectedAudio
-                        }
-                        onChange={(e) => {
-                          if (nativeVideoActive && nativeVideoTracks.audio.length > 0) {
-                            const [g, t] = e.target.value.split(':').map(Number);
-                            const matched = nativeVideoTracks.audio.find(
-                              (tr) => tr.groupIndex === g && tr.trackIndex === t
-                            );
-                            if (matched) setSelectedAudio(matched.label);
-                            controlNativeInAppVideoPlayback({
-                              action: 'selectaudiotrack',
-                              groupIndex: g,
-                              trackIndex: t,
-                            });
-                          } else {
-                            setSelectedAudio(e.target.value);
+                      {unifiedAudioTracks.options.length > 1 ? (
+                        <select
+                          aria-label="Tonspur auswählen"
+                          value={
+                            unifiedAudioTracks.options.find((o) => o.selected)?.value ??
+                            unifiedAudioTracks.options[0]?.value ??
+                            ''
                           }
-                        }}
-                        className="w-full min-h-[44px] bg-[#121722] border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
-                      >
-                        {nativeVideoActive && nativeVideoTracks.audio.length > 0
-                          ? nativeVideoTracks.audio.map((track) => (
-                              <option
-                                key={`${track.groupIndex}:${track.trackIndex}`}
-                                value={`${track.groupIndex}:${track.trackIndex}`}
-                              >
-                                {track.label}
-                              </option>
-                            ))
-                          : item.audioTracks.map((track) => (
-                              <option key={track} value={track}>
-                                {track}
-                              </option>
-                            ))}
-                      </select>
+                          onChange={(e) => handleSelectUnifiedAudioTrack(e.target.value)}
+                          className="w-full min-h-[44px] bg-[#121722] border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                        >
+                          {unifiedAudioTracks.options.map((track) => (
+                            <option key={track.value} value={track.value}>
+                              {track.label}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <div className="w-full min-h-[44px] bg-[#121722] border border-slate-800 rounded-xl px-3 py-2.5 text-xs text-slate-200 flex items-center">
+                          {activeAudioDisplayLabel}
+                        </div>
+                      )}
                     </label>
 
                     <label className="space-y-1.5 text-xs">

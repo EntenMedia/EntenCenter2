@@ -535,6 +535,10 @@ interface UserPreferencesRecord {
   playerControlsTimeoutSec: number;
   playerSeekBackwardSec: number;
   playerSeekForwardSec: number;
+  playerTvUpscalingEnabled?: boolean;
+  playerTvUpscalingFilter?: 'sharpen' | 'smooth' | 'fallback';
+  playerMobileEnhanceEnabled?: boolean;
+  playerMobileEnhanceFilter?: 'sharpen' | 'contrast';
   calendarNotificationMode: CalendarNotificationMode;
   filmNotificationMode: FilmNotificationMode;
   batterySaver?: BatterySaverConfigRecord;
@@ -803,6 +807,15 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   const filmNotificationMode: FilmNotificationMode =
     input?.filmNotificationMode === 'all' ? 'all' : 'favorites';
 
+  const playerTvUpscalingEnabled = input?.playerTvUpscalingEnabled === true;
+  const playerTvUpscalingFilter: 'sharpen' | 'smooth' | 'fallback' =
+    input?.playerTvUpscalingFilter === 'smooth' || input?.playerTvUpscalingFilter === 'fallback'
+      ? input.playerTvUpscalingFilter
+      : 'sharpen';
+  const playerMobileEnhanceEnabled = input?.playerMobileEnhanceEnabled === true;
+  const playerMobileEnhanceFilter: 'sharpen' | 'contrast' =
+    input?.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen';
+
   return {
     theme,
     customTheme: sanitizeCustomTheme(input?.customTheme),
@@ -816,6 +829,10 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerControlsTimeoutSec,
     playerSeekBackwardSec,
     playerSeekForwardSec,
+    playerTvUpscalingEnabled,
+    playerTvUpscalingFilter,
+    playerMobileEnhanceEnabled,
+    playerMobileEnhanceFilter,
     calendarNotificationMode,
     filmNotificationMode,
     batterySaver: sanitizeBatterySaverConfig(input?.batterySaver),
@@ -2937,15 +2954,23 @@ function parseTranscodeStartSeconds(rawStart: unknown): number {
   return Math.min(86400 * 7, Math.floor(parsed));
 }
 
+function parseTranscodeAudioTrackIndex(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.min(31, Math.floor(num));
+}
+
 function streamWithFfmpegTranscode(options: {
   inputSource: string;
   isAudio: boolean;
   startSec?: number;
+  audioTrackIndex?: number;
   bearerToken?: string | null;
   req: Request;
   res: Response;
 }): void {
-  const { inputSource, isAudio, startSec = 0, bearerToken, req, res } = options;
+  const { inputSource, isAudio, startSec = 0, audioTrackIndex = 0, bearerToken, req, res } = options;
+  const safeAudioIdx = parseTranscodeAudioTrackIndex(audioTrackIndex);
   const outputMime = isAudio ? 'audio/mpeg' : 'video/mp4';
 
   if (req.method === 'HEAD') {
@@ -2967,13 +2992,26 @@ function streamWithFfmpegTranscode(options: {
   args.push('-i', inputSource);
 
   if (isAudio) {
-    args.push('-vn', '-c:a', 'libmp3lame', '-b:a', '256k', '-ac', '2', '-f', 'mp3', 'pipe:1');
+    args.push(
+      '-vn',
+      '-map',
+      `0:a:${safeAudioIdx}?`,
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '256k',
+      '-ac',
+      '2',
+      '-f',
+      'mp3',
+      'pipe:1'
+    );
   } else {
     args.push(
       '-map',
       '0:v:0?',
       '-map',
-      '0:a:0?',
+      `0:a:${safeAudioIdx}?`,
       '-vf',
       'scale=trunc(iw/2)*2:trunc(ih/2)*2',
       '-c:v',
@@ -5626,6 +5664,22 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.playerSeekForwardSec !== undefined
         ? body.playerSeekForwardSec
         : existing?.playerSeekForwardSec,
+    playerTvUpscalingEnabled:
+      body.playerTvUpscalingEnabled !== undefined
+        ? body.playerTvUpscalingEnabled
+        : existing?.playerTvUpscalingEnabled,
+    playerTvUpscalingFilter:
+      body.playerTvUpscalingFilter !== undefined
+        ? body.playerTvUpscalingFilter
+        : existing?.playerTvUpscalingFilter,
+    playerMobileEnhanceEnabled:
+      body.playerMobileEnhanceEnabled !== undefined
+        ? body.playerMobileEnhanceEnabled
+        : existing?.playerMobileEnhanceEnabled,
+    playerMobileEnhanceFilter:
+      body.playerMobileEnhanceFilter !== undefined
+        ? body.playerMobileEnhanceFilter
+        : existing?.playerMobileEnhanceFilter,
     calendarNotificationMode:
       body.calendarNotificationMode !== undefined
         ? body.calendarNotificationMode
@@ -5652,6 +5706,10 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
     playerControlsTimeoutSec: merged.playerControlsTimeoutSec,
     playerSeekBackwardSec: merged.playerSeekBackwardSec,
     playerSeekForwardSec: merged.playerSeekForwardSec,
+    playerTvUpscalingEnabled: merged.playerTvUpscalingEnabled,
+    playerTvUpscalingFilter: merged.playerTvUpscalingFilter,
+    playerMobileEnhanceEnabled: merged.playerMobileEnhanceEnabled,
+    playerMobileEnhanceFilter: merged.playerMobileEnhanceFilter,
     calendarNotificationMode: merged.calendarNotificationMode,
     filmNotificationMode: merged.filmNotificationMode,
     batterySaverMode: merged.batterySaver?.mode ?? 'auto',
@@ -6988,10 +7046,12 @@ app.get('/api/nas/media/:id/stream', (req: Request, res: Response) => {
     const inferredKind = inferMediaKindFromFile(item.nasPath || item.uploadedFileName, mimeType);
     const isAudio = inferredKind === 'music' || mimeType.startsWith('audio/');
     const startSec = parseTranscodeStartSeconds(req.query.start);
+    const audioTrackIndex = parseTranscodeAudioTrackIndex(req.query.audioTrack);
     streamWithFfmpegTranscode({
       inputSource: path.resolve(filePath),
       isAudio,
       startSec,
+      audioTrackIndex,
       req,
       res,
     });
@@ -19099,6 +19159,7 @@ app.get('/api/nas/storage/stream', async (req: Request, res: Response) => {
     const inferredKind = inferMediaKindFromFile(resolvedNasPath, mimeType);
     const isAudio = inferredKind === 'music' || mimeType.startsWith('audio/');
     const startSec = parseTranscodeStartSeconds(req.query.start);
+    const audioTrackIndex = parseTranscodeAudioTrackIndex(req.query.audioTrack);
 
     // 1a. Lokal gemountete Datei direkt transkodieren
     if (!/^smb:\/\//i.test(resolvedNasPath) && fs.existsSync(resolvedNasPath) && fs.statSync(resolvedNasPath).isFile()) {
@@ -19106,6 +19167,7 @@ app.get('/api/nas/storage/stream', async (req: Request, res: Response) => {
         inputSource: path.resolve(resolvedNasPath),
         isAudio,
         startSec,
+        audioTrackIndex,
         req,
         res,
       });
@@ -19127,6 +19189,7 @@ app.get('/api/nas/storage/stream', async (req: Request, res: Response) => {
       inputSource: loopbackUrl,
       isAudio,
       startSec,
+      audioTrackIndex,
       bearerToken: loopbackToken,
       req,
       res,

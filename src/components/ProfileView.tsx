@@ -44,8 +44,6 @@ import {
   Pipette,
   LayoutGrid,
   Search,
-  SkipBack,
-  SkipForward,
   Wifi,
   Radar,
   FolderOpen,
@@ -138,6 +136,12 @@ import {
   normalizeAutoThemeConfig,
   requestDeviceCoordinates,
 } from '../lib/autoTheme';
+import { useDeviceDisplay } from '../lib/deviceDisplay';
+import {
+  EntenPlayerDeviceMode,
+  EntenPlayerSettingsPanel,
+  formatPlayerSeekDurationLabel,
+} from './EntenPlayerSettingsPanel';
 import { SmartHomeSection } from './SmartHomeSection';
 import {
   buildProfileBackupPayload,
@@ -2612,6 +2616,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     preferences.playerControlsTimeoutSec >= 0
       ? preferences.playerControlsTimeoutSec
       : 3;
+  const displayInfo = useDeviceDisplay();
+  const playerDeviceMode: EntenPlayerDeviceMode = displayInfo.isTv
+    ? 'tv'
+    : displayInfo.deviceForm === 'phone'
+      ? 'mobile'
+      : displayInfo.deviceForm === 'tablet'
+        ? 'tablet'
+        : 'desktop';
+
   const currentSeekBackwardSec =
     typeof preferences.playerSeekBackwardSec === 'number' &&
     preferences.playerSeekBackwardSec >= 5
@@ -2623,46 +2636,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ? preferences.playerSeekForwardSec
       : 30;
 
-  const CONTROLS_TIMEOUT_PRESETS: Array<{ seconds: number; label: string }> = [
-    { seconds: 2, label: '2 Sek.' },
-    { seconds: 3, label: '3 Sek.' },
-    { seconds: 5, label: '5 Sek.' },
-    { seconds: 8, label: '8 Sek.' },
-    { seconds: 10, label: '10 Sek.' },
-    { seconds: 15, label: '15 Sek.' },
-    { seconds: 30, label: '30 Sek.' },
-    { seconds: 0, label: 'Dauerhaft' },
-  ];
-
-  const SEEK_STEP_PRESETS: Array<{ seconds: number; label: string; shortLabel: string }> = [
-    { seconds: 10, label: '10 Sekunden', shortLabel: '10 Sek.' },
-    { seconds: 30, label: '30 Sekunden', shortLabel: '30 Sek.' },
-    { seconds: 60, label: '1 Minute', shortLabel: '1 Min.' },
-    { seconds: 120, label: '2 Minuten', shortLabel: '2 Min.' },
-    { seconds: 180, label: '3 Minuten', shortLabel: '3 Min.' },
-    { seconds: 300, label: '5 Minuten', shortLabel: '5 Min.' },
-    { seconds: 600, label: '10 Minuten', shortLabel: '10 Min.' },
-    { seconds: 900, label: '15 Minuten', shortLabel: '15 Min.' },
-    { seconds: 1200, label: '20 Minuten', shortLabel: '20 Min.' },
-    { seconds: 1800, label: '30 Minuten', shortLabel: '30 Min.' },
-  ];
-
-  const formatSeekDurationLabel = (seconds: number): string => {
-    const matched = SEEK_STEP_PRESETS.find((p) => p.seconds === seconds);
-    if (matched) return matched.shortLabel;
-    if (seconds < 60) return `${seconds} Sek.`;
-    const mins = Math.floor(seconds / 60);
-    const rem = seconds % 60;
-    return rem === 0 ? `${mins} Min.` : `${mins} Min. ${rem} Sek.`;
-  };
-
   const handleUpdateEntenPlayerSettings = (
-    patch: Partial<
-      Pick<
-        UserPreferences,
-        'playerControlsTimeoutSec' | 'playerSeekBackwardSec' | 'playerSeekForwardSec'
-      >
-    >,
+    patch: Partial<UserPreferences>,
     message: string
   ) => {
     void persistPreferences(
@@ -4601,8 +4576,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 {currentControlsTimeoutSec === 0
                   ? 'Dauerhaft'
                   : `${currentControlsTimeoutSec} Sek.`}{' '}
-                · Zurück: {formatSeekDurationLabel(currentSeekBackwardSec)} · Vor:{' '}
-                {formatSeekDurationLabel(currentSeekForwardSec)}
+                · Zurück: {formatPlayerSeekDurationLabel(currentSeekBackwardSec)} · Vor:{' '}
+                {formatPlayerSeekDurationLabel(currentSeekForwardSec)} ·{' '}
+                {playerDeviceMode === 'tv'
+                  ? `TV-Upscaling: ${preferences.playerTvUpscalingEnabled === true ? 'Ein' : 'Aus'}`
+                  : `Bildverbesserung: ${preferences.playerMobileEnhanceEnabled === true ? 'Ein' : 'Aus'}`}
               </p>
             </div>
           </div>
@@ -4616,206 +4594,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         {openSections.entenPlayer && (
           <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
             <p className="text-xs text-slate-400 leading-relaxed">
-              Lege fest, wie lange die Bedienelemente im Enten Player eingeblendet bleiben und
-              welche Sprungweite beim Vorspulen und Zurückspulen verwendet wird.
+              Lege fest, wie lange die Bedienelemente im Enten Player eingeblendet bleiben, welche
+              Sprungweite verwendet wird und ob optionale Bildverbesserungen oder TV-Upscaling
+              manuell aktiviert werden (standardmäßig alles aus).
             </p>
 
-            {/* Anzeigedauer der Bedienelemente */}
-            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-amber-400 shrink-0" />
-                  <div>
-                    <h4 className="text-xs sm:text-sm font-semibold text-white">
-                      Anzeigedauer der Bedienelemente
-                    </h4>
-                    <p className="text-[11px] text-slate-400">
-                      Zeitspanne, bis sich Steuerung, Uhrzeit &amp; Endzeit im Enten Player bei
-                      laufender Wiedergabe automatisch ausblenden.
-                    </p>
-                  </div>
-                </div>
-                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-700 font-mono text-xs font-semibold text-amber-400 tabular-nums shrink-0">
-                  {currentControlsTimeoutSec === 0
-                    ? 'Immer sichtbar'
-                    : `${currentControlsTimeoutSec} Sek.`}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap gap-2">
-                {CONTROLS_TIMEOUT_PRESETS.map((preset) => {
-                  const active = currentControlsTimeoutSec === preset.seconds;
-                  return (
-                    <button
-                      key={preset.seconds}
-                      type="button"
-                      disabled={savingPrefs}
-                      onClick={() =>
-                        handleUpdateEntenPlayerSettings(
-                          { playerControlsTimeoutSec: preset.seconds },
-                          preset.seconds === 0
-                            ? 'Bedienelemente im Enten Player bleiben jetzt dauerhaft sichtbar.'
-                            : `Anzeigedauer der Bedienelemente auf ${preset.seconds} Sekunden gesetzt.`
-                        )
-                      }
-                      className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
-                        active
-                          ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                          : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Sprungweite beim Vorspulen und Zurückspulen */}
-            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <SlidersHorizontal className="w-4 h-4 text-amber-400 shrink-0" />
-                  <div>
-                    <h4 className="text-xs sm:text-sm font-semibold text-white">
-                      Sprungweite beim Vorspulen &amp; Zurückspulen
-                    </h4>
-                    <p className="text-[11px] text-slate-400">
-                      Bestimmt den Zeitsprung für die Player-Buttons und die Pfeiltasten (Links /
-                      Rechts).
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Schnellwahl für beide Richtungen */}
-              <div className="space-y-2">
-                <p className="text-[11px] font-medium text-slate-300">
-                  Schnellauswahl (für Vorspulen &amp; Zurückspulen gleichzeitig)
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  {SEEK_STEP_PRESETS.map((step) => {
-                    const active =
-                      currentSeekBackwardSec === step.seconds &&
-                      currentSeekForwardSec === step.seconds;
-                    return (
-                      <button
-                        key={step.seconds}
-                        type="button"
-                        disabled={savingPrefs}
-                        onClick={() =>
-                          handleUpdateEntenPlayerSettings(
-                            {
-                              playerSeekBackwardSec: step.seconds,
-                              playerSeekForwardSec: step.seconds,
-                            },
-                            `Sprungweite für Vor- und Zurückspulen auf ${step.label} gesetzt.`
-                          )
-                        }
-                        className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
-                          active
-                            ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                            : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
-                        }`}
-                      >
-                        {step.shortLabel}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Individuelle Auswahl für Zurückspulen & Vorspulen */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-2">
-                  <label
-                    htmlFor="enten-player-seek-back"
-                    className="flex items-center justify-between gap-2 text-xs font-semibold text-white"
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <SkipBack className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Zurückspulen-Sprung</span>
-                    </span>
-                    <span className="font-mono text-amber-400 tabular-nums">
-                      -{formatSeekDurationLabel(currentSeekBackwardSec)}
-                    </span>
-                  </label>
-                  <select
-                    id="enten-player-seek-back"
-                    disabled={savingPrefs}
-                    value={currentSeekBackwardSec}
-                    onChange={(e) => {
-                      const nextSec = Number(e.target.value);
-                      handleUpdateEntenPlayerSettings(
-                        { playerSeekBackwardSec: nextSec },
-                        `Zurückspulen-Sprung auf ${formatSeekDurationLabel(nextSec)} gesetzt.`
-                      );
-                    }}
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
-                  >
-                    {SEEK_STEP_PRESETS.map((step) => (
-                      <option key={step.seconds} value={step.seconds}>
-                        -{step.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-2">
-                  <label
-                    htmlFor="enten-player-seek-forward"
-                    className="flex items-center justify-between gap-2 text-xs font-semibold text-white"
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <SkipForward className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Vorspulen-Sprung</span>
-                    </span>
-                    <span className="font-mono text-amber-400 tabular-nums">
-                      +{formatSeekDurationLabel(currentSeekForwardSec)}
-                    </span>
-                  </label>
-                  <select
-                    id="enten-player-seek-forward"
-                    disabled={savingPrefs}
-                    value={currentSeekForwardSec}
-                    onChange={(e) => {
-                      const nextSec = Number(e.target.value);
-                      handleUpdateEntenPlayerSettings(
-                        { playerSeekForwardSec: nextSec },
-                        `Vorspulen-Sprung auf ${formatSeekDurationLabel(nextSec)} gesetzt.`
-                      );
-                    }}
-                    className="w-full px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400"
-                  >
-                    {SEEK_STEP_PRESETS.map((step) => (
-                      <option key={step.seconds} value={step.seconds}>
-                        +{step.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            {prefsError && (
-              <div
-                role="alert"
-                className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
-              >
-                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                <span>{prefsError}</span>
-              </div>
-            )}
-
-            {prefsNotice && (
-              <div
-                role="status"
-                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
-              >
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                <span>{prefsNotice}</span>
-              </div>
-            )}
+            <EntenPlayerSettingsPanel
+              preferences={preferences}
+              deviceMode={playerDeviceMode}
+              isAndroidTv={displayInfo.isAndroidTv}
+              isGoogleTv={displayInfo.isGoogleTv}
+              saving={savingPrefs}
+              notice={prefsNotice}
+              error={prefsError}
+              onUpdateSettings={handleUpdateEntenPlayerSettings}
+            />
           </div>
         )}
       </section>

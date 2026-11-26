@@ -821,6 +821,9 @@ export const DEFAULT_BATTERY_SAVER_CONFIG: BatterySaverConfig = {
   pauseBackgroundSync: true,
 };
 
+export type PlayerTvUpscalingFilter = 'sharpen' | 'smooth' | 'fallback';
+export type PlayerMobileEnhanceFilter = 'sharpen' | 'contrast';
+
 export interface UserPreferences {
   theme: ThemePresetId;
   customTheme?: CustomThemeSettings;
@@ -834,6 +837,10 @@ export interface UserPreferences {
   playerControlsTimeoutSec?: number;
   playerSeekBackwardSec?: number;
   playerSeekForwardSec?: number;
+  playerTvUpscalingEnabled?: boolean;
+  playerTvUpscalingFilter?: PlayerTvUpscalingFilter;
+  playerMobileEnhanceEnabled?: boolean;
+  playerMobileEnhanceFilter?: PlayerMobileEnhanceFilter;
   calendarNotificationMode?: CalendarNotificationMode;
   filmNotificationMode?: FilmNotificationMode;
   batterySaver?: BatterySaverConfig;
@@ -868,6 +875,10 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerControlsTimeoutSec: 3,
   playerSeekBackwardSec: 30,
   playerSeekForwardSec: 30,
+  playerTvUpscalingEnabled: false,
+  playerTvUpscalingFilter: 'sharpen',
+  playerMobileEnhanceEnabled: false,
+  playerMobileEnhanceFilter: 'sharpen',
   calendarNotificationMode: 'favorites_all',
   filmNotificationMode: 'favorites',
   batterySaver: DEFAULT_BATTERY_SAVER_CONFIG,

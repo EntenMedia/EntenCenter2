@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-export type DeviceFormFactor = 'tablet' | 'phone' | 'desktop';
+export type DeviceFormFactor = 'tv' | 'tablet' | 'phone' | 'desktop';
 export type DisplayOrientation = 'portrait' | 'landscape';
 
 export interface DisplayInsetsSnapshot {
@@ -12,6 +12,9 @@ export interface DisplayInsetsSnapshot {
   isNarrowWidth: boolean;
   isNativeAndroid: boolean;
   isTouch: boolean;
+  isTv: boolean;
+  isAndroidTv: boolean;
+  isGoogleTv: boolean;
   nativeContainerPadded: boolean;
   topInsetDp: number;
   bottomInsetDp: number;
@@ -21,6 +24,10 @@ export interface DisplayInsetsSnapshot {
 
 interface NativeInsetsPayload {
   isNativeApp?: boolean;
+  isTv?: boolean;
+  isAndroidTv?: boolean;
+  isGoogleTv?: boolean;
+  deviceType?: 'tv' | 'tablet' | 'phone' | 'desktop';
   isTablet?: boolean;
   isTouch?: boolean;
   nativeContainerPadded?: boolean;
@@ -34,6 +41,7 @@ interface NativeBridgeWindow extends Window {
   __entencenterNativeInsets?: NativeInsetsPayload;
   EntenCenterAndroid?: {
     isNativeApp?: () => boolean;
+    isTvDevice?: () => boolean;
     getDisplayInsetsInfo?: () => string;
   };
 }
@@ -68,6 +76,9 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
       isNarrowWidth: false,
       isNativeAndroid: false,
       isTouch: false,
+      isTv: false,
+      isAndroidTv: false,
+      isGoogleTv: false,
       nativeContainerPadded: false,
       topInsetDp: 0,
       bottomInsetDp: 0,
@@ -82,28 +93,58 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
   const isCompactHeight = vh > 0 && vh < 620;
   const isNarrowWidth = vw > 0 && vw < 640;
 
-  const isNativeAndroid = Boolean((window as NativeBridgeWindow).EntenCenterAndroid?.isNativeApp?.());
+  const androidBridge = (window as NativeBridgeWindow).EntenCenterAndroid;
+  const isNativeAndroid = Boolean(androidBridge?.isNativeApp?.());
   const nativePayload = readNativeInsetsPayload();
   const nativeContainerPadded = Boolean(nativePayload?.nativeContainerPadded);
 
   const coarsePointer = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
   const maxTouchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0;
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+
+  const isGoogleTv =
+    Boolean(nativePayload?.isGoogleTv) ||
+    /googletv|google\s*tv|chromecast.*google\s*tv|sabrina|boreal|kirkwood/i.test(ua);
+  const isAndroidTv =
+    Boolean(nativePayload?.isAndroidTv) ||
+    isGoogleTv ||
+    /android\s*tv|adt-|shield|bravia|mibox|mitv|aft[a-z0-9]|fire\s*tv/i.test(ua) ||
+    (/android/i.test(ua) && /\btv\b|television|leanback/i.test(ua));
+  const isGenericSmartTvUa =
+    /smart[- ]?tv|tizen|web0s|webos|appletv|crkey|roku|xbox|playstation|kodi|viera|netcast|hbbtv/i.test(
+      ua
+    );
+  const isNativeBridgeTv =
+    Boolean(nativePayload?.isTv) ||
+    nativePayload?.deviceType === 'tv' ||
+    Boolean(androidBridge?.isTvDevice?.());
+  const isBigScreenFullscreenTv =
+    vw >= 1920 && !coarsePointer && maxTouchPoints === 0 && Boolean(document.fullscreenElement);
+
+  const isTv = isNativeBridgeTv || isGoogleTv || isAndroidTv || isGenericSmartTvUa || isBigScreenFullscreenTv;
+
   const isTouch =
-    Boolean(nativePayload?.isTouch) ||
-    isNativeAndroid ||
-    coarsePointer ||
-    maxTouchPoints > 0 ||
-    /android|iphone|ipad|ipod|tablet|mobile/i.test(ua);
+    !isTv &&
+    (Boolean(nativePayload?.isTouch) ||
+      isNativeAndroid ||
+      coarsePointer ||
+      maxTouchPoints > 0 ||
+      /android|iphone|ipad|ipod|tablet|mobile/i.test(ua));
 
   const shortSide = Math.min(vw, vh);
+  const isIpadOs = /macintosh/i.test(ua) && maxTouchPoints > 1;
   const isTabletHint =
-    Boolean(nativePayload?.isTablet) ||
-    /ipad|tablet|sm-t|xiaomi\s*pad|redmi\s*pad|mi\s*pad/i.test(ua) ||
-    (/android/i.test(ua) && !/mobile/i.test(ua));
+    !isTv &&
+    (Boolean(nativePayload?.isTablet) ||
+      nativePayload?.deviceType === 'tablet' ||
+      isIpadOs ||
+      /ipad|tablet|playbook|silk|sm-t|xiaomi\s*pad|redmi\s*pad|mi\s*pad/i.test(ua) ||
+      (/android/i.test(ua) && !/mobile/i.test(ua)));
 
   let deviceForm: DeviceFormFactor = 'desktop';
-  if (isTabletHint || (isTouch && shortSide >= 600)) {
+  if (isTv) {
+    deviceForm = 'tv';
+  } else if (isTabletHint || (isTouch && shortSide >= 600)) {
     deviceForm = 'tablet';
   } else if (isTouch || isNativeAndroid || (vw > 0 && vw < 768)) {
     deviceForm = 'phone';
@@ -118,6 +159,9 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
     isNarrowWidth,
     isNativeAndroid,
     isTouch,
+    isTv,
+    isAndroidTv,
+    isGoogleTv,
     nativeContainerPadded,
     topInsetDp: Number(nativePayload?.topInsetDp ?? 0) || 0,
     bottomInsetDp: Number(nativePayload?.bottomInsetDp ?? 0) || 0,
@@ -135,6 +179,9 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
   root.dataset.orientation = snapshot.orientation;
   root.dataset.compactHeight = snapshot.isCompactHeight ? 'true' : 'false';
   root.dataset.nativeShell = snapshot.isNativeAndroid ? 'android' : 'web';
+  root.dataset.isTv = snapshot.isTv ? 'true' : 'false';
+  root.dataset.androidTv = snapshot.isAndroidTv ? 'true' : 'false';
+  root.dataset.googleTv = snapshot.isGoogleTv ? 'true' : 'false';
 
   const isHandheldOrTablet = snapshot.deviceForm === 'tablet' || snapshot.deviceForm === 'phone';
   const safeEnvActive = isHandheldOrTablet && !snapshot.nativeContainerPadded;
@@ -238,7 +285,10 @@ export function useDeviceDisplay(): DisplayInsetsSnapshot {
           prev.viewportHeight === next.viewportHeight &&
           prev.isCompactHeight === next.isCompactHeight &&
           prev.isNarrowWidth === next.isNarrowWidth &&
-          prev.isNativeAndroid === next.isNativeAndroid
+          prev.isNativeAndroid === next.isNativeAndroid &&
+          prev.isTv === next.isTv &&
+          prev.isAndroidTv === next.isAndroidTv &&
+          prev.isGoogleTv === next.isGoogleTv
         ) {
           return prev;
         }
