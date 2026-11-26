@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDown,
   ArrowDownAZ,
+  ArrowUp,
   Ban,
   Building2,
   Calendar,
@@ -15,6 +17,7 @@ import {
   Play,
   RefreshCw,
   Sparkles,
+  Star,
   Tv,
   Users,
   X,
@@ -53,6 +56,25 @@ interface StatisticsViewProps {
 type TimeRange = 'week' | 'month' | 'year';
 type HistoryMediaFilter = 'all' | 'movie' | 'series';
 type HistorySortMode = 'date' | 'abc';
+type RatingMediaFilter = 'movie' | 'series';
+type RatingOrderMode = 'highest' | 'lowest';
+type RatingSortMode = 'date' | 'abc';
+
+interface RatedMediaEntry {
+  mediaId: string;
+  title: string;
+  originalTitle?: string;
+  mediaType: 'movie' | 'series';
+  genre: string;
+  year?: number;
+  coverUrl?: string;
+  coverKey?: string;
+  rating: MediaStarRating;
+  ratedAt: string | null;
+  deletedFromNas: boolean;
+  liveItem?: NasMediaItem;
+  historyFallback?: HistoryEntryItem;
+}
 type HistoryFilter =
   | 'month_0'
   | 'month_1'
@@ -111,6 +133,10 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const [selectedYear, setSelectedYear] = useState<number | 'all'>('all');
   const [mediaFilter, setMediaFilter] = useState<HistoryMediaFilter>('all');
   const [sortMode, setSortMode] = useState<HistorySortMode>('date');
+  const [ratingMediaFilter, setRatingMediaFilter] = useState<RatingMediaFilter>('movie');
+  const [ratingMediaFilterTouched, setRatingMediaFilterTouched] = useState(false);
+  const [ratingOrderMode, setRatingOrderMode] = useState<RatingOrderMode>('highest');
+  const [ratingSortMode, setRatingSortMode] = useState<RatingSortMode>('date');
   const [brokenCovers, setBrokenCovers] = useState<Record<string, boolean>>({});
   const [selectedInfoEntry, setSelectedInfoEntry] = useState<HistoryEntryItem | null>(null);
 
@@ -275,6 +301,166 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       return b[0] - a[0];
     });
   }, [filteredHistory]);
+
+  const ratedEntries = useMemo(() => {
+    const entries: RatedMediaEntry[] = [];
+    const seenIds = new Set<string>();
+    const seenTitleKeys = new Set<string>();
+
+    const historyByMediaId = new Map<string, HistoryEntryItem>();
+    const historyByTitleKey = new Map<string, HistoryEntryItem>();
+    for (const h of stats?.historyItems ?? []) {
+      if (h.mediaType !== 'movie' && h.mediaType !== 'series') continue;
+      if (!historyByMediaId.has(h.mediaId)) {
+        historyByMediaId.set(h.mediaId, h);
+      }
+      const tk = `${h.mediaType}:${h.title.trim().toLowerCase()}`;
+      if (!historyByTitleKey.has(tk)) {
+        historyByTitleKey.set(tk, h);
+      }
+    }
+
+    for (const item of libraryItems) {
+      if (item.kind !== 'movie' && item.kind !== 'series') continue;
+      const normalized = normalizeMediaStarRating(item.userRating);
+      if (normalized === null) continue;
+      const tk = `${item.kind}:${item.title.trim().toLowerCase()}`;
+      const matchedHist = historyByMediaId.get(item.id) ?? historyByTitleKey.get(tk);
+      seenIds.add(item.id);
+      seenTitleKeys.add(tk);
+      entries.push({
+        mediaId: item.id,
+        title: item.title,
+        originalTitle: item.originalTitle,
+        mediaType: item.kind,
+        genre: item.genre || 'Allgemein',
+        year: item.year,
+        coverUrl: item.customCoverUrl || item.coverUrl,
+        rating: normalized,
+        ratedAt: item.userRatedAt ?? matchedHist?.userRatedAt ?? null,
+        deletedFromNas: false,
+        liveItem: item,
+        historyFallback: matchedHist,
+      });
+    }
+
+    for (const h of stats?.historyItems ?? []) {
+      if (h.mediaType !== 'movie' && h.mediaType !== 'series') continue;
+      const normalized = normalizeMediaStarRating(h.userRating);
+      if (normalized === null) continue;
+      const tk = `${h.mediaType}:${h.title.trim().toLowerCase()}`;
+      if (seenIds.has(h.mediaId) || seenTitleKeys.has(tk)) continue;
+      seenIds.add(h.mediaId);
+      seenTitleKeys.add(tk);
+      entries.push({
+        mediaId: h.mediaId,
+        title: h.title,
+        originalTitle: h.originalTitle,
+        mediaType: h.mediaType,
+        genre: h.genre || 'Allgemein',
+        year: h.year,
+        coverUrl: h.coverUrl,
+        coverKey: h.coverKey,
+        rating: normalized,
+        ratedAt: h.userRatedAt ?? null,
+        deletedFromNas: Boolean(h.deletedFromNas),
+        historyFallback: h,
+      });
+    }
+
+    return entries;
+  }, [libraryItems, stats]);
+
+  const ratingTypeCounts = useMemo(() => {
+    let movie = 0;
+    let series = 0;
+    for (const item of ratedEntries) {
+      if (item.mediaType === 'movie') movie += 1;
+      else series += 1;
+    }
+    return { movie, series };
+  }, [ratedEntries]);
+
+  useEffect(() => {
+    if (!ratingMediaFilterTouched && ratingTypeCounts.movie === 0 && ratingTypeCounts.series > 0) {
+      setRatingMediaFilter('series');
+    }
+  }, [ratingMediaFilterTouched, ratingTypeCounts.movie, ratingTypeCounts.series]);
+
+  const filteredRatedEntries = useMemo(() => {
+    const filtered = ratedEntries.filter((entry) => entry.mediaType === ratingMediaFilter);
+    return [...filtered].sort((a, b) => {
+      const ratingDiff =
+        ratingOrderMode === 'highest' ? b.rating - a.rating : a.rating - b.rating;
+      if (ratingDiff !== 0) return ratingDiff;
+
+      if (ratingSortMode === 'abc') {
+        return a.title.localeCompare(b.title, 'de', {
+          sensitivity: 'base',
+          numeric: true,
+        });
+      }
+
+      const ta = parseWatchTimestamp(a.ratedAt)?.getTime() ?? Number.NaN;
+      const tb = parseWatchTimestamp(b.ratedAt)?.getTime() ?? Number.NaN;
+      if (!Number.isNaN(ta) && !Number.isNaN(tb) && tb !== ta) return tb - ta;
+      if (!Number.isNaN(tb) && Number.isNaN(ta)) return 1;
+      if (!Number.isNaN(ta) && Number.isNaN(tb)) return -1;
+      return a.title.localeCompare(b.title, 'de', {
+        sensitivity: 'base',
+        numeric: true,
+      });
+    });
+  }, [ratedEntries, ratingMediaFilter, ratingOrderMode, ratingSortMode]);
+
+  const ratingStarDistribution = useMemo(() => {
+    const dist: Record<MediaStarRating, number> = { 3: 0, 2: 0, 1: 0, 0: 0 };
+    for (const entry of filteredRatedEntries) {
+      dist[entry.rating] += 1;
+    }
+    return dist;
+  }, [filteredRatedEntries]);
+
+  const openRatedEntryInfo = (entry: RatedMediaEntry) => {
+    if (entry.historyFallback) {
+      setSelectedInfoEntry({
+        ...entry.historyFallback,
+        userRating: entry.rating,
+        userRatedAt: entry.ratedAt,
+      });
+      return;
+    }
+    const item = entry.liveItem;
+    setSelectedInfoEntry({
+      mediaId: entry.mediaId,
+      title: entry.title,
+      originalTitle: entry.originalTitle,
+      mediaType: entry.mediaType,
+      genre: entry.genre,
+      year: entry.year,
+      coverKey: entry.coverKey,
+      coverUrl: entry.coverUrl,
+      watchedMinutes: item?.watchedMinutes ?? 0,
+      episodesWatched: item?.episodesWatchedCount ?? (entry.mediaType === 'series' ? 1 : 0),
+      timestamp: item?.lastWatchedAt ?? null,
+      watchedWithoutDate: Boolean(item?.watchedWithoutDate || !item?.lastWatchedAt),
+      deletedFromNas: entry.deletedFromNas,
+      synopsis: item?.synopsis,
+      fsk: item?.fsk,
+      codec: item?.codec,
+      director: item?.director,
+      studio: item?.studio,
+      cast: item?.cast,
+      totalDurationMinutes: item?.totalDurationMinutes,
+      totalEpisodes: item?.totalEpisodes,
+      seriesStatus: item?.seriesStatus,
+      seriesStatusDetail: item?.seriesStatusDetail,
+      nasPath: item?.nasPath,
+      audioTracks: item?.audioTracks,
+      userRating: entry.rating,
+      userRatedAt: entry.ratedAt,
+    });
+  };
 
   if (loading || !stats) {
     return (
@@ -746,6 +932,325 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           </div>
         </section>
       </div>
+
+      {/* Sternenbewertungen: Filme & Serien, Reihenfolge & Sortierung */}
+      <section
+        aria-label="Sternenbewertungen"
+        className="bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden"
+      >
+        <div className="px-6 py-4 border-b border-slate-800/80 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+                <Star className="w-4 h-4 text-amber-400 fill-amber-400 shrink-0" />
+                <span>Sternenbewertungen</span>
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Vergebene Bewertungen (0 bis 3 Sterne) getrennt nach Filmen und Serien
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {([3, 2, 1, 0] as const).map((starVal) => (
+                <span
+                  key={starVal}
+                  className={`px-2 py-0.5 rounded border text-[11px] font-mono tabular-nums ${
+                    starVal === 0
+                      ? 'bg-rose-950/35 border-rose-500/35 text-rose-300'
+                      : 'bg-[#0B0E14] border-slate-800 text-amber-300'
+                  }`}
+                >
+                  {starVal}★: {ratingStarDistribution[starVal]}
+                </span>
+              ))}
+              <span className="text-xs font-mono tabular-nums text-slate-400 ml-1">
+                {filteredRatedEntries.length}{' '}
+                {ratingMediaFilter === 'movie'
+                  ? filteredRatedEntries.length === 1
+                    ? 'Film'
+                    : 'Filme'
+                  : filteredRatedEntries.length === 1
+                    ? 'Serie'
+                    : 'Serien'}
+              </span>
+            </div>
+          </div>
+
+          {/* Auswahl: Filme/Serien, Reihenfolge (Höchstbewertete / Schlechtbewerteste), Sortierung (Datum / ABC) */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {/* Auswahl zwischen Filmen und Serien */}
+            <div
+              role="group"
+              aria-label="Filme oder Serien bei Sternenbewertungen auswählen"
+              className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg w-fit"
+            >
+              {(
+                [
+                  { id: 'movie', label: 'Filme', count: ratingTypeCounts.movie, icon: Film },
+                  { id: 'series', label: 'Serien', count: ratingTypeCounts.series, icon: Tv },
+                ] as const
+              ).map((opt) => {
+                const active = ratingMediaFilter === opt.id;
+                const Icon = opt.icon;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setRatingMediaFilterTouched(true);
+                      setRatingMediaFilter(opt.id);
+                    }}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{opt.label}</span>
+                    <span
+                      className={`font-mono tabular-nums text-[11px] ${
+                        active ? 'text-slate-900' : 'text-slate-500'
+                      }`}
+                    >
+                      ({opt.count})
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              {/* Reihenfolge: Höchstbewertete zuerst / Schlechtbewerteste zuerst */}
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                <span>Reihenfolge:</span>
+                <div
+                  role="group"
+                  aria-label="Reihenfolge der Sternenbewertungen"
+                  className="flex items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={ratingOrderMode === 'highest'}
+                    onClick={() => setRatingOrderMode('highest')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      ratingOrderMode === 'highest'
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <ArrowDown className="w-3.5 h-3.5" />
+                    <span>Höchstbewertete zuerst</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={ratingOrderMode === 'lowest'}
+                    onClick={() => setRatingOrderMode('lowest')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      ratingOrderMode === 'lowest'
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <ArrowUp className="w-3.5 h-3.5" />
+                    <span>Schlechtbewerteste zuerst</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Filter / Sortierung: Nach Datum der Bewertung oder Nach ABC */}
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                <span>Sortierung:</span>
+                <div
+                  role="group"
+                  aria-label="Sternenbewertungen nach Datum der Bewertung oder ABC sortieren"
+                  className="flex items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={ratingSortMode === 'date'}
+                    onClick={() => setRatingSortMode('date')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      ratingSortMode === 'date'
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Datum der Bewertung</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={ratingSortMode === 'abc'}
+                    onClick={() => setRatingSortMode('abc')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                      ratingSortMode === 'abc'
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <ArrowDownAZ className="w-3.5 h-3.5" />
+                    <span>Nach ABC</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {filteredRatedEntries.length === 0 ? (
+          <div className="p-10 text-center text-xs text-slate-400">
+            Noch keine bewerteten {ratingMediaFilter === 'movie' ? 'Filme' : 'Serien'} vorhanden.
+            Gesehene Titel können auf ihrer Infokarte mit 0 bis 3 Sternen bewertet werden.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-800/70">
+            {filteredRatedEntries.map((entry) => {
+              const ratedDate = parseWatchTimestamp(entry.ratedAt);
+              const coverKey = `rating-${entry.mediaType}-${entry.mediaId}`;
+              const resolvedCover = resolveEffectiveMediaCoverUrl({
+                id: entry.mediaId,
+                kind: entry.mediaType,
+                coverUrl: entry.coverUrl,
+                coverKey: entry.coverKey,
+              });
+              const activeCover = brokenCovers[coverKey] ? MISSING_MEDIA_COVER_URL : resolvedCover;
+
+              return (
+                <div
+                  key={coverKey}
+                  className="px-4 sm:px-6 py-4 flex items-center justify-between gap-4 hover:bg-slate-900/40 transition-colors group"
+                >
+                  <div className="flex items-center gap-4 min-w-0">
+                    <div className="relative w-14 h-20 sm:w-16 sm:h-24 rounded-lg overflow-hidden bg-slate-900 border border-slate-800/90 shrink-0">
+                      <img
+                        src={activeCover}
+                        alt={entry.title}
+                        referrerPolicy="no-referrer"
+                        loading="lazy"
+                        decoding="async"
+                        onError={() =>
+                          setBrokenCovers((prev) =>
+                            prev[coverKey] ? prev : { ...prev, [coverKey]: true }
+                          )
+                        }
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                      {onPlayMediaId && !entry.deletedFromNas && entry.liveItem && (
+                        <button
+                          type="button"
+                          onClick={() => onPlayMediaId(entry.liveItem!.id)}
+                          aria-label={`${entry.title} abspielen`}
+                          className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity"
+                        >
+                          <span className="w-8 h-8 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow">
+                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => openRatedEntryInfo(entry)}
+                        className="text-left max-w-full block group/title focus:outline-none"
+                        title="Infokarte öffnen"
+                      >
+                        <span className="font-display text-sm sm:text-base font-semibold text-white group-hover/title:text-amber-300 group-hover/title:underline underline-offset-4 transition-colors block truncate">
+                          {entry.title}
+                        </span>
+                      </button>
+
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400 mt-1">
+                        <span className="inline-flex items-center gap-1 text-slate-300">
+                          {entry.mediaType === 'series' ? (
+                            <Tv className="w-3.5 h-3.5 text-amber-400" />
+                          ) : (
+                            <Film className="w-3.5 h-3.5 text-amber-400" />
+                          )}
+                          <span>{entry.mediaType === 'series' ? 'Serie' : 'Film'}</span>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{entry.genre}</span>
+                        {entry.year && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">{entry.year}</span>
+                          </>
+                        )}
+                        {entry.deletedFromNas && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-slate-500">Nicht mehr auf dem NAS</span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 mt-2">
+                        <span
+                          className="inline-flex items-center gap-0.5"
+                          aria-label={`${entry.rating} von 3 Sternen`}
+                        >
+                          {[1, 2, 3].map((starIndex) => {
+                            const filled = entry.rating >= starIndex;
+                            return (
+                              <Star
+                                key={starIndex}
+                                className={`w-4 h-4 ${
+                                  filled
+                                    ? 'text-amber-400 fill-amber-400'
+                                    : entry.rating === 0
+                                      ? 'text-rose-500/70'
+                                      : 'text-slate-600'
+                                }`}
+                              />
+                            );
+                          })}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-mono tabular-nums font-semibold border ${
+                            entry.rating === 0
+                              ? 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+                              : 'bg-amber-400/15 border-amber-400/35 text-amber-300'
+                          }`}
+                        >
+                          {entry.rating} / 3 Sterne
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="text-right shrink-0">
+                    <p className="text-[11px] text-slate-400">Bewertet am</p>
+                    {ratedDate ? (
+                      <>
+                        <p className="text-xs font-mono tabular-nums text-amber-300 font-semibold mt-0.5">
+                          {ratedDate.toLocaleDateString('de-DE', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            year: 'numeric',
+                          })}
+                        </p>
+                        <p className="text-[11px] font-mono tabular-nums text-slate-400">
+                          {ratedDate.toLocaleTimeString('de-DE', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}{' '}
+                          Uhr
+                        </p>
+                      </>
+                    ) : (
+                      <p className="text-xs font-mono text-slate-500 mt-0.5">Ohne Datum</p>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* Gesehen-Historie mit Cover-Anzeige & Monats-/Jahresauswahl */}
       <section className="bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden">
