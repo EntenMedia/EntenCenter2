@@ -458,3 +458,37 @@ export function updateVaultNasEntryStatus(
   writeRawVaultRecord({ ...rec, entries: updated });
   return updated;
 }
+
+export async function saveProtectedVaultSecret(secretKey: string, plaintext: string): Promise<void> {
+  if (typeof window === 'undefined' || !secretKey) return;
+  const rec = readRawVaultRecord();
+  const nextSecrets = { ...rec.secrets };
+
+  if (!plaintext) {
+    if (secretKey in nextSecrets) {
+      delete nextSecrets[secretKey];
+      writeRawVaultRecord({ ...rec, secrets: nextSecrets });
+    }
+    return;
+  }
+
+  if (isNativeAndroidShell()) {
+    nextSecrets[secretKey] = plaintext;
+    writeRawVaultRecord({ ...rec, secrets: nextSecrets });
+    return;
+  }
+
+  const encrypted = await encryptBrowserSecret(plaintext);
+  if (encrypted) {
+    nextSecrets[secretKey] = encrypted;
+    writeRawVaultRecord({ ...rec, secrets: nextSecrets });
+  }
+}
+
+export async function loadProtectedVaultSecret(secretKey: string): Promise<string> {
+  if (typeof window === 'undefined' || !secretKey) return '';
+  const rec = readRawVaultRecord();
+  const stored = rec.secrets[secretKey];
+  return decryptBrowserSecret(stored);
+}
+

@@ -37,6 +37,7 @@ import {
   encryptBrowserSecret,
   redactSensitiveText,
 } from './secureCredentialVault';
+import { saveActiveNasProfile } from './savedNasProfileStore';
 
 const BUFFER_STORAGE_KEY = 'entencenter_onboarding_buffer_v1';
 const INDEXED_DB_NAME = 'entencenter_ondevice_db';
@@ -928,6 +929,31 @@ export async function testAndTransferLocalBufferToNas(options: {
         directRes.user &&
         !isLocalFallbackToken(directRes.token)
       ) {
+        await saveActiveNasProfile({
+          authMode: 'server',
+          serverUrl: directHost,
+          connectionScope: directScope,
+          appUsername: directRes.user.username,
+          appDisplayName: directRes.user.displayName,
+          nasConnection: {
+            protocol: effectiveProtoForTest || 'smb',
+            host: directHost,
+            port: String(safeTestPort || ''),
+            shareOrPath:
+              effectiveNasConnForDirect?.backendPath ||
+              effectiveNasConnForDirect?.shareOrPath ||
+              provisionedEntry?.backendPath ||
+              '/',
+            username: bridgeEffectiveUser,
+            secret: bridgeEffectivePass,
+            fritzUsername: bridgeEffectiveUser,
+            fritzPassword: bridgeEffectivePass || undefined,
+            domainOrWorkgroup: effectiveNasConnForDirect?.domainOrWorkgroup,
+            useTls: effectiveNasConnForDirect?.useTls,
+            ftpsTlsMode: effectiveNasConnForDirect?.ftpsTlsMode,
+            backendPath: effectiveNasConnForDirect?.backendPath || provisionedEntry?.backendPath,
+          },
+        }).catch(() => null);
         await clearLocalOnboardingBuffer();
         return {
           ok: true,
@@ -1228,6 +1254,16 @@ export async function testAndTransferLocalBufferToNas(options: {
     if (reachableTarget) {
       setNasBaseUrl(reachableTarget);
     }
+
+    await saveActiveNasProfile({
+      authMode: 'server',
+      serverUrl: reachableTarget || options.buffer.serverUrl,
+      connectionScope: options.buffer.connectionScope,
+      appUsername: authData.user.username,
+      appDisplayName: authData.user.displayName,
+      nasConnection: cleanedNasConn ?? options.buffer.nasConnection,
+      syncedBackendPath: options.buffer.syncedBackendPath ?? cleanedNasConn?.backendPath ?? null,
+    }).catch(() => null);
 
     // Nach erfolgreichem Übertrag auf das NAS lokalen Initial-Puffer automatisch löschen
     await clearLocalOnboardingBuffer();

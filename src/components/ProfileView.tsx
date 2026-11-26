@@ -106,6 +106,7 @@ import {
   discoverAndHydrateBackendFromNasBridge,
   discoverLocalNasDevices,
   fritzBoxDirectLoginWithSession,
+  getNasBaseUrl,
   inferMimeTypeFromPath,
   isNativeAndroidShell,
   readAllLocalProvisionedBackends,
@@ -119,6 +120,7 @@ import {
   upsertLocalBridgeCatalogItems,
   writeFileToNasBridge,
 } from '../lib/nasClient';
+import { saveActiveNasProfile } from '../lib/savedNasProfileStore';
 import {
   evaluateNasSetupCompleteness,
   isConfirmedStorageBridge,
@@ -707,16 +709,29 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             : [...ALL_NAS_PROTOCOLS];
         setAllowedNasProtocols(allowedList);
         if (data.connection) {
-          if (!data.connection.host && !allowedList.includes(data.connection.protocol)) {
-            const firstMeta = NAS_PROTOCOL_OPTIONS.find((p) => p.id === allowedList[0]);
-            setNasConn({
-              ...data.connection,
-              protocol: allowedList[0],
-              port: firstMeta?.defaultPort ?? data.connection.port,
-              shareOrPath: firstMeta?.defaultPath ?? data.connection.shareOrPath,
+          const resolvedConn =
+            !data.connection.host && !allowedList.includes(data.connection.protocol)
+              ? {
+                  ...data.connection,
+                  protocol: allowedList[0],
+                  port:
+                    NAS_PROTOCOL_OPTIONS.find((p) => p.id === allowedList[0])?.defaultPort ??
+                    data.connection.port,
+                  shareOrPath:
+                    NAS_PROTOCOL_OPTIONS.find((p) => p.id === allowedList[0])?.defaultPath ??
+                    data.connection.shareOrPath,
+                }
+              : data.connection;
+          setNasConn(resolvedConn);
+          if (resolvedConn.host?.trim()) {
+            void saveActiveNasProfile({
+              authMode: 'server',
+              serverUrl: getNasBaseUrl(),
+              appUsername: user.username,
+              appDisplayName: user.displayName,
+              nasConnection: resolvedConn,
+              preserveExistingSecrets: true,
             });
-          } else {
-            setNasConn(data.connection);
           }
         }
       }
@@ -1275,6 +1290,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           nasConnection: nextConnPayload,
           updatedAt: new Date().toISOString(),
         });
+        void saveActiveNasProfile({
+          authMode: 'bridge',
+          serverUrl: currentBuf.serverUrl || getNasBaseUrl(),
+          appUsername: user.username,
+          appDisplayName: user.displayName,
+          nasConnection: nextConnPayload,
+          syncedBackendPath: backendRoot,
+          fritzHost: isFritzUpnp ? effectiveHost : undefined,
+          fritzUsername: nextConnPayload.username,
+          fritzPassword: nextFritzExtra || (isFritzUpnp ? nextSecret : undefined),
+          fritzUseTls: isFritzUpnp ? nextConnPayload.useTls : undefined,
+          clearSecrets: clearSecret,
+          preserveExistingSecrets: !clearSecret,
+        });
         setNasConn((prev) => ({
           ...prev,
           host: effectiveHost,
@@ -1374,7 +1403,33 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       if (Array.isArray(data.allowedProtocols) && data.allowedProtocols.length > 0) {
         setAllowedNasProtocols(data.allowedProtocols);
       }
+      const submittedSecret = clearSecret ? '' : nasConnSecret;
+      const submittedFritzSecret = clearSecret
+        ? ''
+        : !isFritzUpnp && nasFritzExtraSecret
+          ? nasFritzExtraSecret
+          : isFritzUpnp
+            ? nasConnSecret
+            : '';
       setNasConn(data.connection);
+      void saveActiveNasProfile({
+        authMode: 'server',
+        serverUrl: getNasBaseUrl(),
+        appUsername: user.username,
+        appDisplayName: user.displayName,
+        nasConnection: {
+          ...data.connection,
+          secret: submittedSecret,
+          fritzPassword: submittedFritzSecret || undefined,
+          fritzUsername: data.connection.username,
+        },
+        fritzHost: isFritzUpnp ? data.connection.host : undefined,
+        fritzUsername: data.connection.username,
+        fritzPassword: submittedFritzSecret || undefined,
+        fritzUseTls: isFritzUpnp ? data.connection.useTls : undefined,
+        clearSecrets: clearSecret,
+        preserveExistingSecrets: !clearSecret,
+      });
       setNasConnSecret('');
       setNasFritzExtraSecret('');
       setNasConnNotice(

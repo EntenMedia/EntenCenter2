@@ -86,6 +86,7 @@ import {
   MediaErrorReportStatus,
   MediaKind,
   NasAddedCategoryEntry,
+  NasConnectionConfig,
   NasMediaItem,
   NasNotification,
   NasSavedCollection,
@@ -125,6 +126,7 @@ import {
   fritzBoxDirectLoginWithSession,
   getAutoPortFallbackEnabled,
   getEffectiveNasOrigin,
+  getNasBaseUrl,
   getPreferredAlternativePort,
   getStoredSharedNasCertificate,
   hydrateLocalBridgeCatalogFromIndexedDb,
@@ -236,6 +238,13 @@ import {
   toNasUserFromBuffer,
   writeLocalOnboardingBuffer,
 } from './lib/localBufferStore';
+import {
+  hasExplicitLogoutFlag,
+  hasSavedNasConnectionData,
+  hydrateSavedNasProfile,
+  saveActiveNasProfile,
+  setExplicitLogoutFlag,
+} from './lib/savedNasProfileStore';
 import type {
   EncryptedCloudVaultEnvelope,
   LocalOnboardingBuffer,
@@ -1303,8 +1312,12 @@ function clearStoredSession(): void {
 }
 
 export default function App() {
-  // Dauerhafte Anmeldung: Sitzung oder lokaler Fallback-On-Device-Puffer bleibt erhalten
+  // Dauerhafte Anmeldung: Sitzung oder lokaler Fallback-On-Device-Puffer bleibt erhalten,
+  // außer der Nutzer hat sich explizit abgemeldet
   const [initialSession] = useState<StoredSession | null>(() => {
+    if (hasExplicitLogoutFlag()) {
+      return null;
+    }
     const stored = readStoredSession();
     if (stored) return stored;
     const localBuf = readLocalOnboardingBuffer();
@@ -1315,6 +1328,9 @@ export default function App() {
   });
   const [token, setToken] = useState<string | null>(initialSession?.token ?? null);
   const [user, setUser] = useState<NasUser | null>(initialSession?.user ?? null);
+  const activeServerNasConnectionRef = useRef<NasConnectionConfig | null>(null);
+  const justAuthenticatedLoginRef = useRef<boolean>(false);
+  const [nasLoginRedirectError, setNasLoginRedirectError] = useState<string | null>(null);
 
   useEffect(() => {
     setMetadataSearchAuthToken(token);
@@ -1497,14 +1513,28 @@ export default function App() {
   }, [effectiveBridgeHost]);
 
   useEffect(() => {
+    if (!token || !isLocalFallbackToken(token) || fallbackFritzPass) return;
+    let active = true;
+    void hydrateSavedNasProfile().then((saved) => {
+      if (!active || !saved) return;
+      const hydratedPass =
+        saved.nasConnection?.fritzPassword || saved.nasConnection?.secret || '';
+      if (hydratedPass) {
+        setFallbackFritzPass((prev) => prev || hydratedPass);
+      }
+      const hydratedUser = saved.nasConnection?.username || saved.fritzUsername || '';
+      if (hydratedUser) {
+        setFallbackFritzUser((prev) => prev || hydratedUser);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [token, fallbackFritzPass]);
+
+  useEffect(() => {
     if (token) return;
-    let manualLogout = false;
-    try {
-      manualLogout = window.sessionStorage.getItem('entencenter_manual_logout') === '1';
-    } catch {
-      manualLogout = false;
-    }
-    if (manualLogout) return;
+    if (hasExplicitLogoutFlag()) return;
     let active = true;
     void hydrateLocalOnboardingBufferFromIndexedDb().then((recovered) => {
       if (!active || !recovered) return;
@@ -1874,8 +1904,25 @@ export default function App() {
     [applyFilmStartsPayload]
   );
 
+  const abortToNasConfigLogin = useCallback((reasonMessage: string) => {
+    autoScannedSessionRef.current = false;
+    autoSecondaryEnrichSessionRef.current = false;
+    justAuthenticatedLoginRef.current = false;
+    userRoleRef.current = null;
+    setExplicitLogoutFlag(true);
+    clearStoredSession();
+    setToken(null);
+    setUser(null);
+    setNasConnStatus('offline');
+    setNasLoginRedirectError(reasonMessage);
+  }, []);
+
   const loadAllNasData = useCallback(
     async (activeToken: string) => {
+      const wasFreshLogin = justAuthenticatedLoginRef.current;
+      if (wasFreshLogin) {
+        justAuthenticatedLoginRef.current = false;
+      }
       if (isLocalFallbackToken(activeToken)) {
         const buf = readLocalOnboardingBuffer();
         const conn = buf?.nasConnection;
@@ -2097,11 +2144,71 @@ export default function App() {
             username: effectiveUsername,
             preferredBackendPath: preferredBackend,
           })
-            .then((discovered) => {
+            .then(async (discovered) => {
               if (!discovered.found) {
+                if (wasFreshLogin) {
+                  const health = await probeBridgeNasHealth({
+                    host: targetHost,
+                    port: bridgePort,
+                    scope: buf?.connectionScope === 'internet' ? 'internet' : 'lan',
+                  }).catch(() => null);
+                  const directCheck =
+                    bridgeProto === 'fritz_upnp' || Boolean(conn?.fritzPassword)
+                      ? await fritzBoxDirectLoginWithSession({
+                          host: targetHost,
+                          port: bridgePort,
+                          useTls: bridgeUseTls,
+                          username: bridgeTargetForLoad.username,
+                          password: bridgeTargetForLoad.password,
+                          allowLocalSelfSignedTls: true,
+                          forceRefresh: false,
+                          verifyBrowseTree: true,
+                        }).catch(() => null)
+                      : null;
+                  const reachableAndAuthed =
+                    directCheck !== null ? directCheck.ok : Boolean(health?.ok && health.status === 'online');
+                  if (!reachableAndAuthed) {
+                    abortToNasConfigLogin(
+                      directCheck?.requiresAuth && !directCheck.ok
+                        ? 'Die gespeicherten NAS-Anmeldeinformationen wurden abgelehnt. Bitte aktualisiere deine NAS-Daten und Anmeldedaten.'
+                        : `Mit den gespeicherten NAS-Daten konnte keine Verbindung zu „${targetHost}“ hergestellt werden. Bitte überprüfe Server-Adresse, NAS-Daten und Anmeldeinformationen.`
+                    );
+                    return;
+                  }
+                }
                 triggerBridgeCatalogEnrichment(initialBridgeItems, initialMountPath);
                 return;
               }
+              void saveActiveNasProfile({
+                authMode: 'bridge',
+                serverUrl: buf?.serverUrl || getNasBaseUrl(),
+                connectionScope: buf?.connectionScope,
+                appUsername: effectiveUsername,
+                appDisplayName: buf?.user?.displayName,
+                nasConnection: conn
+                  ? {
+                      ...conn,
+                      backendPath: discovered.backendPath,
+                      backendProvisioned: true,
+                      storageBridgeMode: true,
+                    }
+                  : {
+                      protocol: bridgeProto,
+                      host: targetHost,
+                      port: bridgePort,
+                      shareOrPath: bridgeTargetForLoad.shareOrPath,
+                      username: bridgeTargetForLoad.username,
+                      secret: pass,
+                      fritzUsername: bridgeTargetForLoad.username,
+                      fritzPassword: pass,
+                      useTls: bridgeUseTls,
+                      backendPath: discovered.backendPath,
+                      backendProvisioned: true,
+                      storageBridgeMode: true,
+                    },
+                syncedBackendPath: discovered.backendPath,
+                preserveExistingSecrets: true,
+              });
               setHydratedBackendPath(discovered.backendPath);
               setNasMountPath(discovered.backendPath);
               setBridgeHealthStatus('online');
@@ -2326,6 +2433,22 @@ export default function App() {
             })
             .catch(() => null);
         } else {
+          if (wasFreshLogin && hasSavedNasConnectionData()) {
+            const fallbackHost = targetHost || cleanHostOnly(getNasBaseUrl());
+            const health = fallbackHost
+              ? await probeBridgeNasHealth({
+                  host: fallbackHost,
+                  port: bridgePort,
+                  scope: buf?.connectionScope === 'internet' ? 'internet' : 'lan',
+                }).catch(() => null)
+              : null;
+            if (!health?.ok || health.status !== 'online' || !pass) {
+              abortToNasConfigLogin(
+                'Mit den gespeicherten NAS-Daten konnte keine Verbindung zum NAS hergestellt werden. Bitte überprüfe deine NAS-Daten und Anmeldeinformationen.'
+              );
+              return;
+            }
+          }
           triggerBridgeCatalogEnrichment(initialBridgeItems, initialMountPath);
         }
         return;
@@ -2334,7 +2457,7 @@ export default function App() {
       void loadFilmStarts(activeToken);
       const headers = { Authorization: `Bearer ${activeToken}` };
       try {
-        const [libRes, calRes, statRes, syncRes, recRes, prefRes, storageRes, colRes] =
+        const [libRes, calRes, statRes, syncRes, recRes, prefRes, storageRes, colRes, connRes] =
           await Promise.all([
             fetch('/api/nas/library', { headers }),
             fetch('/api/nas/calendar', { headers }),
@@ -2344,7 +2467,32 @@ export default function App() {
             fetch('/api/nas/preferences', { headers }),
             fetch('/api/nas/storage', { headers }),
             fetch('/api/nas/collections', { headers }),
+            fetch('/api/nas/connection', { headers }),
           ]);
+
+        if (wasFreshLogin && !libRes.ok && (libRes.status === 401 || libRes.status >= 500)) {
+          abortToNasConfigLogin(
+            libRes.status === 401
+              ? 'Anmeldung mit den gespeicherten NAS-Daten abgelehnt. Bitte NAS-Daten und Anmeldeinformationen neu eingeben.'
+              : 'Mit den gespeicherten NAS-Daten konnte keine stabile Verbindung zum NAS hergestellt werden. Bitte NAS-Daten und Anmeldeinformationen prüfen.'
+          );
+          return;
+        }
+
+        if (connRes.ok) {
+          const connPayload = (await connRes.json().catch(() => null)) as {
+            connection?: NasConnectionConfig;
+          } | null;
+          if (connPayload?.connection) {
+            activeServerNasConnectionRef.current = connPayload.connection;
+            void saveActiveNasProfile({
+              authMode: 'server',
+              serverUrl: getNasBaseUrl(),
+              nasConnection: connPayload.connection,
+              preserveExistingSecrets: true,
+            });
+          }
+        }
 
         if (libRes.ok) {
           const libData = (await libRes.json()) as { items: ServerLibraryItem[] };
@@ -2541,11 +2689,17 @@ export default function App() {
             }
           }
         }
+      } catch {
+        if (wasFreshLogin) {
+          abortToNasConfigLogin(
+            'Mit den gespeicherten NAS-Daten konnte keine Verbindung zum NAS hergestellt werden. Bitte NAS-Daten und Anmeldeinformationen überprüfen.'
+          );
+        }
       } finally {
         setLoadingData(false);
       }
     },
-    [loadFilmStarts]
+    [abortToNasConfigLogin, loadFilmStarts]
   );
 
   const refreshRecommendationsSilently = useCallback(async () => {
@@ -4062,13 +4216,11 @@ export default function App() {
     autoScannedSessionRef.current = false;
     autoSecondaryEnrichSessionRef.current = false;
     userRoleRef.current = loggedInUser.role;
-    try {
-      window.sessionStorage.removeItem('entencenter_manual_logout');
-    } catch {
-      // Speicherfehler ignorieren
-    }
+    justAuthenticatedLoginRef.current = true;
+    setNasLoginRedirectError(null);
+    setExplicitLogoutFlag(false);
+    const currentBuf = isLocalFallbackToken(newToken) ? readLocalOnboardingBuffer() : null;
     if (isLocalFallbackToken(newToken)) {
-      const currentBuf = readLocalOnboardingBuffer();
       setFallbackBuffer(currentBuf);
       setFallbackServerInput(currentBuf?.serverUrl ?? '');
       setFallbackAutoCheck(currentBuf?.autoBackgroundCheck ?? true);
@@ -4077,6 +4229,19 @@ export default function App() {
       setFallbackBuffer(null);
       setFallbackSyncError(null);
     }
+    void saveActiveNasProfile({
+      authMode: isLocalFallbackToken(newToken) ? 'bridge' : 'server',
+      serverUrl: currentBuf?.serverUrl || getNasBaseUrl(),
+      connectionScope: currentBuf?.connectionScope,
+      preferredAltPort: appPreferredAltPort,
+      autoPortFallback: appAutoPortFallback,
+      appUsername: loggedInUser.username,
+      appDisplayName: loggedInUser.displayName,
+      nasConnection: currentBuf?.nasConnection ?? activeServerNasConnectionRef.current ?? undefined,
+      syncedBackendPath: currentBuf?.syncedBackendPath ?? undefined,
+      nasMacAddress: nasMacInput.trim() || undefined,
+      preserveExistingSecrets: true,
+    });
     persistStoredSession(newToken, loggedInUser);
     setToken(newToken);
     setUser(loggedInUser);
@@ -4086,14 +4251,90 @@ export default function App() {
   };
 
   const handleManualLogout = () => {
+    const activeTokenNow = token;
+    const isBridgeSession = Boolean(activeTokenNow && isLocalFallbackToken(activeTokenNow));
+    const latestBuf = isBridgeSession ? readLocalOnboardingBuffer() : null;
+    const activeConn = latestBuf?.nasConnection ?? activeServerNasConnectionRef.current;
+    const activeHost =
+      cleanHostOnly(activeConn?.host) ||
+      effectiveBridgeHost ||
+      cleanHostOnly(fallbackServerInput) ||
+      cleanHostOnly(getNasBaseUrl());
+    const activeServerUrl =
+      fallbackServerInput.trim() || latestBuf?.serverUrl || getNasBaseUrl();
+    const effectivePass =
+      fallbackFritzPass ||
+      latestBuf?.nasConnection?.fritzPassword ||
+      latestBuf?.nasConnection?.secret ||
+      '';
+    const effectiveUser =
+      fallbackFritzUser.trim() ||
+      latestBuf?.nasConnection?.username ||
+      activeConn?.username ||
+      '';
+
+    void saveActiveNasProfile({
+      authMode: isBridgeSession ? 'bridge' : 'server',
+      serverUrl: activeServerUrl,
+      connectionScope: latestBuf?.connectionScope,
+      preferredAltPort: appPreferredAltPort,
+      autoPortFallback: appAutoPortFallback,
+      appUsername: user?.username || latestBuf?.user?.username,
+      appDisplayName: user?.displayName || latestBuf?.user?.displayName,
+      nasConnection: activeConn
+        ? {
+            ...activeConn,
+            host: activeConn.host || activeHost,
+            username: effectiveUser || activeConn.username,
+            secret:
+              ('secret' in activeConn ? activeConn.secret : '') || effectivePass,
+            fritzPassword:
+              ('fritzPassword' in activeConn ? activeConn.fritzPassword : undefined) ||
+              (fallbackFritzPass || undefined),
+            fritzUsername: effectiveUser || activeConn.username,
+            backendPath: effectiveSyncedBackendPath || activeConn.backendPath,
+            storageBridgeMode: isBridgeSession
+              ? true
+              : activeConn.storageBridgeMode,
+          }
+        : activeHost
+          ? {
+              protocol: matchedProvisionedEntry?.protocol ?? 'fritz_upnp',
+              host: activeHost,
+              port: matchedProvisionedEntry?.protocol === 'smb' ? '445' : '80',
+              shareOrPath:
+                matchedProvisionedEntry?.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/Medien',
+              username: effectiveUser,
+              secret: effectivePass,
+              fritzUsername: effectiveUser,
+              fritzPassword: effectivePass || undefined,
+              backendPath: effectiveSyncedBackendPath || undefined,
+              storageBridgeMode: isBridgeSession,
+            }
+          : undefined,
+      syncedBackendPath: effectiveSyncedBackendPath,
+      nasMacAddress:
+        nasMacInput.trim() ||
+        (activeHost ? readSavedNasMacAddress(activeHost) : '') ||
+        undefined,
+      fritzHost:
+        activeConn?.protocol === 'fritz_upnp' || fallbackFritzUser || fallbackFritzPass
+          ? activeConn?.host || activeHost
+          : undefined,
+      fritzUsername: effectiveUser || undefined,
+      fritzPassword: effectivePass || undefined,
+      fritzUseTls:
+        activeConn?.protocol === 'fritz_upnp' ? Boolean(activeConn.useTls) : undefined,
+      preserveExistingSecrets: true,
+    });
+
     autoScannedSessionRef.current = false;
     autoSecondaryEnrichSessionRef.current = false;
+    justAuthenticatedLoginRef.current = false;
+    activeServerNasConnectionRef.current = null;
     userRoleRef.current = null;
-    try {
-      window.sessionStorage.setItem('entencenter_manual_logout', '1');
-    } catch {
-      // Speicherfehler ignorieren
-    }
+    setExplicitLogoutFlag(true);
+    setNasLoginRedirectError(null);
     clearStoredSession();
     setToken(null);
     setUser(null);
@@ -6833,7 +7074,13 @@ export default function App() {
   const handleOpenProfileSection = useCallback(() => setSection('profile'), []);
 
   if (!token || !user) {
-    return <LoginScreen onAuthenticated={handleAuthenticated} />;
+    return (
+      <LoginScreen
+        onAuthenticated={handleAuthenticated}
+        initialNasFailureMessage={nasLoginRedirectError}
+        onClearNasFailureMessage={() => setNasLoginRedirectError(null)}
+      />
+    );
   }
 
   const unreadCount = notifications.filter((n) => !n.read).length;
