@@ -38,8 +38,22 @@ export interface NasSeriesEpisode {
   nasPath: string;
   fileSize: string;
   watched: boolean;
+  watchedAt?: string | null;
+  watchedWithoutDate?: boolean;
   screenshotKey?: string;
   screenshotUrl?: string;
+}
+
+export interface EpisodeWatchRecord {
+  season: number;
+  episode: number;
+  episodeTitle?: string;
+  episodeSummary?: string;
+  watchedMinutes: number;
+  watchedAt: string | null;
+  watchedWithoutDate?: boolean;
+  coverUrl?: string;
+  updatedAt?: string;
 }
 
 export interface SeriesWatchedExternalSeason {
@@ -88,6 +102,7 @@ export interface NasMediaItem {
   totalEpisodes?: number;
   currentEpisode?: EpisodeInfo;
   episodes?: NasSeriesEpisode[];
+  episodeWatches?: Record<string, EpisodeWatchRecord>;
   watchedExternalSeasons?: SeriesWatchedExternalSeason[];
   lastWatchedAt: string | null;
   addedAt?: string;
@@ -465,6 +480,7 @@ export interface WatchStatistics {
   historyItems: Array<{
     mediaId: string;
     title: string;
+    originalTitle?: string;
     mediaType: MediaKind;
     genre: string;
     year?: number;
@@ -472,9 +488,27 @@ export interface WatchStatistics {
     coverUrl?: string;
     watchedMinutes: number;
     episodesWatched: number;
+    seasonNumber?: number;
+    episodeNumber?: number;
+    episodeTitle?: string;
+    episodeSummary?: string;
+    isEpisodeEntry?: boolean;
     timestamp: string | null;
     watchedWithoutDate?: boolean;
     deletedFromNas?: boolean;
+    synopsis?: string;
+    fsk?: FskLevel;
+    codec?: string;
+    director?: string;
+    studio?: string;
+    cast?: string[];
+    totalDurationMinutes?: number;
+    totalEpisodes?: number;
+    seasons?: string[];
+    seriesStatus?: SeriesProductionStatus;
+    seriesStatusDetail?: string;
+    nasPath?: string;
+    audioTracks?: string[];
   }>;
 }
 

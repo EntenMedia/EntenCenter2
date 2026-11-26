@@ -37,6 +37,7 @@ import {
 } from '../types/marcente';
 import { GERMAN_PROVIDER_GROUPS } from '../data/germanProviders';
 import { MISSING_MEDIA_COVER_URL } from '../data/coverAssets';
+import { isWithinReleaseDisplayWindow } from '../lib/internetMediaService';
 
 export interface ManualSeriesInput {
   title: string;
@@ -165,9 +166,14 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   const [lookupCandidates, setLookupCandidates] = useState<SeriesLookupCandidate[]>([]);
   const [showLookupModal, setShowLookupModal] = useState(false);
 
+  const windowedReleases = useMemo(
+    () => releases.filter((rel) => isWithinReleaseDisplayWindow(rel.releaseDate)),
+    [releases]
+  );
+
   const selectedRelease = useMemo(
-    () => releases.find((r) => r.id === selectedReleaseId) ?? null,
-    [releases, selectedReleaseId]
+    () => windowedReleases.find((r) => r.id === selectedReleaseId) ?? null,
+    [windowedReleases, selectedReleaseId]
   );
 
   useEffect(() => {
@@ -183,7 +189,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   }, [selectedRelease, showLookupModal]);
 
   const filtered = useMemo(() => {
-    return releases.filter((rel) => {
+    return windowedReleases.filter((rel) => {
       if (tab === 'nas' && !rel.nasMatch.availableOnNas && !rel.nasMatch.matched) return false;
       if (tab === 'favorites' && !rel.favorite.isFavorite) return false;
       if (tab === 'available' && !rel.isAvailableNow) return false;
@@ -199,22 +205,24 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       }
       return true;
     });
-  }, [releases, tab, displayFilter, onlyFavorites, providerFilter]);
+  }, [windowedReleases, tab, displayFilter, onlyFavorites, providerFilter]);
 
   const stats = useMemo(() => {
-    const matched = releases.filter((r) => r.nasMatch.availableOnNas || r.nasMatch.matched).length;
-    const favorites = releases.filter((r) => r.favorite.isFavorite).length;
-    const available = releases.filter((r) => r.isAvailableNow).length;
-    return { total: releases.length, matched, favorites, available };
-  }, [releases]);
+    const matched = windowedReleases.filter(
+      (r) => r.nasMatch.availableOnNas || r.nasMatch.matched
+    ).length;
+    const favorites = windowedReleases.filter((r) => r.favorite.isFavorite).length;
+    const available = windowedReleases.filter((r) => r.isAvailableNow).length;
+    return { total: windowedReleases.length, matched, favorites, available };
+  }, [windowedReleases]);
 
   const providerCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const rel of releases) {
+    for (const rel of windowedReleases) {
       counts.set(rel.provider, (counts.get(rel.provider) ?? 0) + 1);
     }
     return counts;
-  }, [releases]);
+  }, [windowedReleases]);
 
   const handleAction = async (id: string, fn: () => Promise<void>) => {
     setBusyId(id);

@@ -1,19 +1,45 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowDownAZ, Calendar, Clock, Film, Play, RefreshCw, Sparkles, Tv } from 'lucide-react';
-import { DuckRecommendationData, WatchStatistics } from '../types/marcente';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowDownAZ,
+  Ban,
+  Building2,
+  Calendar,
+  CheckCircle2,
+  Clapperboard,
+  Clock,
+  ExternalLink,
+  Film,
+  FolderOpen,
+  HardDrive,
+  Info,
+  Play,
+  RefreshCw,
+  Sparkles,
+  Tv,
+  Users,
+  X,
+} from 'lucide-react';
+import { DuckRecommendationData, NasMediaItem, WatchStatistics } from '../types/marcente';
 import {
   MARCENTE_ASSETS,
   MISSING_MEDIA_COVER_URL,
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
 
+type HistoryEntryItem = WatchStatistics['historyItems'][number];
+
 interface StatisticsViewProps {
   stats: WatchStatistics | null;
   loading: boolean;
+  libraryItems?: NasMediaItem[];
   recommendations?: DuckRecommendationData | null;
   recommendationsLoading?: boolean;
   onRefreshRecommendations?: () => void;
-  onPlayMediaId?: (mediaId: string) => void;
+  onPlayMediaId?: (
+    mediaId: string,
+    episode?: { season: number; episode: number }
+  ) => void;
+  onOpenInLibrary?: (mediaId: string, season?: number) => void;
 }
 
 type TimeRange = 'week' | 'month' | 'year';
@@ -64,10 +90,12 @@ const parseWatchTimestamp = (ts: string | null | undefined): Date | null => {
 export const StatisticsView: React.FC<StatisticsViewProps> = ({
   stats,
   loading,
+  libraryItems = [],
   recommendations = null,
   recommendationsLoading = false,
   onRefreshRecommendations,
   onPlayMediaId,
+  onOpenInLibrary,
 }) => {
   const [range, setRange] = useState<TimeRange>('week');
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('by_year');
@@ -75,6 +103,36 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const [mediaFilter, setMediaFilter] = useState<HistoryMediaFilter>('all');
   const [sortMode, setSortMode] = useState<HistorySortMode>('date');
   const [brokenCovers, setBrokenCovers] = useState<Record<string, boolean>>({});
+  const [selectedInfoEntry, setSelectedInfoEntry] = useState<HistoryEntryItem | null>(null);
+
+  useEffect(() => {
+    if (!selectedInfoEntry) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedInfoEntry(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [selectedInfoEntry]);
+
+  const libraryById = useMemo(
+    () => new Map(libraryItems.map((item) => [item.id, item])),
+    [libraryItems]
+  );
+
+  const libraryByTitle = useMemo(
+    () =>
+      new Map(
+        libraryItems.map((item) => [`${item.kind}:${item.title.trim().toLowerCase()}`, item])
+      ),
+    [libraryItems]
+  );
 
   const availableYears = useMemo(() => {
     if (!stats) return [] as number[];
@@ -169,16 +227,27 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           numeric: true,
         });
         if (titleCmp !== 0) return titleCmp;
+        const sA = a.seasonNumber ?? 0;
+        const sB = b.seasonNumber ?? 0;
+        if (sA !== sB) return sA - sB;
+        const eA = a.episodeNumber ?? 0;
+        const eB = b.episodeNumber ?? 0;
+        if (eA !== eB) return eA - eB;
       }
       const ta = parseWatchTimestamp(a.timestamp)?.getTime() ?? Number.NaN;
       const tb = parseWatchTimestamp(b.timestamp)?.getTime() ?? Number.NaN;
       if (!Number.isNaN(ta) && !Number.isNaN(tb) && tb !== ta) return tb - ta;
       if (!Number.isNaN(tb) && Number.isNaN(ta)) return 1;
       if (!Number.isNaN(ta) && Number.isNaN(tb)) return -1;
-      return a.title.localeCompare(b.title, 'de', {
+      const titleCmp = a.title.localeCompare(b.title, 'de', {
         sensitivity: 'base',
         numeric: true,
       });
+      if (titleCmp !== 0) return titleCmp;
+      const sA = a.seasonNumber ?? 0;
+      const sB = b.seasonNumber ?? 0;
+      if (sA !== sB) return sB - sA;
+      return (b.episodeNumber ?? 0) - (a.episodeNumber ?? 0);
     });
   }, [timeFilteredHistory, mediaFilter, sortMode]);
 
@@ -231,13 +300,23 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         })
       : 'Ohne Datum als gesehen markiert';
 
-    const rowKey = `${entry.mediaId}-${entry.timestamp ?? 'undated'}`;
+    const hasEpisodeCoords =
+      entry.isEpisodeEntry &&
+      entry.seasonNumber !== undefined &&
+      entry.episodeNumber !== undefined;
+    const epCode = hasEpisodeCoords
+      ? `S${String(entry.seasonNumber).padStart(2, '0')}E${String(entry.episodeNumber).padStart(2, '0')}`
+      : null;
+    const rowKey = `${entry.mediaId}-${epCode ?? 'series'}-${entry.timestamp ?? 'undated'}`;
     const isMovieOrSeries = entry.mediaType === 'movie' || entry.mediaType === 'series';
+    const liveItem =
+      libraryById.get(entry.mediaId) ??
+      libraryByTitle.get(`${entry.mediaType}:${entry.title.trim().toLowerCase()}`);
     const resolvedCoverUrl = isMovieOrSeries
       ? resolveEffectiveMediaCoverUrl({
           id: entry.mediaId,
           kind: entry.mediaType,
-          coverUrl: entry.coverUrl,
+          coverUrl: liveItem?.customCoverUrl || liveItem?.coverUrl || entry.coverUrl,
           coverKey: entry.coverKey,
         })
       : entry.coverUrl ||
@@ -259,7 +338,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             {showCoverImage ? (
               <img
                 src={activeCoverSrc}
-                alt={entry.title}
+                alt={epCode ? `${entry.title} ${epCode}` : entry.title}
                 referrerPolicy="no-referrer"
                 loading="lazy"
                 decoding="async"
@@ -279,11 +358,22 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                 )}
               </div>
             )}
-            {onPlayMediaId && entry.mediaId && !entry.deletedFromNas && (
+            {onPlayMediaId && entry.mediaId && !entry.deletedFromNas && liveItem && (
               <button
                 type="button"
-                onClick={() => onPlayMediaId(entry.mediaId)}
-                aria-label={`${entry.title} abspielen`}
+                onClick={() =>
+                  onPlayMediaId(
+                    liveItem.id,
+                    hasEpisodeCoords
+                      ? { season: entry.seasonNumber!, episode: entry.episodeNumber! }
+                      : undefined
+                  )
+                }
+                aria-label={
+                  epCode
+                    ? `${entry.title} ${epCode} abspielen`
+                    : `${entry.title} abspielen`
+                }
                 className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity"
               >
                 <span className="w-8 h-8 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow">
@@ -294,9 +384,27 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           </div>
 
           <div className="min-w-0">
-            <p className="font-display text-sm sm:text-base font-semibold text-white truncate">
-              {entry.title}
-            </p>
+            <button
+              type="button"
+              onClick={() => setSelectedInfoEntry(entry)}
+              className="text-left max-w-full block group/title focus:outline-none"
+              title="Infokarte öffnen"
+            >
+              <span className="font-display text-sm sm:text-base font-semibold text-white group-hover/title:text-amber-300 group-hover/title:underline underline-offset-4 transition-colors block truncate">
+                {entry.title}
+              </span>
+              {epCode && (
+                <span className="mt-0.5 inline-flex items-center gap-1.5 text-xs font-medium text-amber-300 group-hover/title:text-amber-200 max-w-full">
+                  <span className="px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-400/30 font-mono text-[11px] font-semibold text-amber-300 shrink-0 tabular-nums">
+                    {epCode}
+                  </span>
+                  {entry.episodeTitle && (
+                    <span className="truncate text-slate-200">{entry.episodeTitle}</span>
+                  )}
+                </span>
+              )}
+            </button>
+
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400 mt-1">
               <span className="inline-flex items-center gap-1 text-slate-300">
                 {entry.mediaType === 'series' ? (
@@ -304,23 +412,29 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                 ) : (
                   <Film className="w-3.5 h-3.5 text-amber-400" />
                 )}
-                <span>{entry.mediaType === 'series' ? 'Serie' : 'Film'}</span>
+                <span>
+                  {entry.mediaType === 'series'
+                    ? epCode
+                      ? 'Serie · Folge'
+                      : 'Serie'
+                    : 'Film'}
+                </span>
               </span>
               <span aria-hidden="true">·</span>
               <span>{entry.genre}</span>
-              {entry.year && (
+              {(liveItem?.year ?? entry.year) && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">{entry.year}</span>
+                  <span className="tabular-nums">{liveItem?.year ?? entry.year}</span>
                 </>
               )}
-              {entry.mediaType === 'series' && (
+              {entry.mediaType === 'series' && !epCode && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="tabular-nums">{entry.episodesWatched} Folgen</span>
                 </>
               )}
-              {entry.deletedFromNas && (
+              {entry.deletedFromNas && !liveItem && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="text-slate-500">Nicht mehr auf dem NAS</span>
@@ -769,6 +883,368 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* Infokarte-Modal beim Klick auf einen Titel in der History */}
+      {selectedInfoEntry &&
+        (() => {
+          const liveItem =
+            libraryById.get(selectedInfoEntry.mediaId) ??
+            libraryByTitle.get(
+              `${selectedInfoEntry.mediaType}:${selectedInfoEntry.title.trim().toLowerCase()}`
+            );
+          const kind = liveItem?.kind ?? selectedInfoEntry.mediaType;
+          const title = liveItem?.title ?? selectedInfoEntry.title;
+          const originalTitle = liveItem?.originalTitle ?? selectedInfoEntry.originalTitle;
+          const genre = liveItem?.genre ?? selectedInfoEntry.genre;
+          const year = liveItem?.year ?? selectedInfoEntry.year;
+          const fsk = liveItem?.fsk ?? selectedInfoEntry.fsk;
+          const seriesStatus = liveItem?.seriesStatus ?? selectedInfoEntry.seriesStatus;
+          const seriesStatusDetail =
+            liveItem?.seriesStatusDetail ?? selectedInfoEntry.seriesStatusDetail;
+          const synopsis = liveItem?.synopsis || selectedInfoEntry.synopsis;
+          const codec = liveItem?.codec || selectedInfoEntry.codec;
+          const audioTracks = liveItem?.audioTracks?.length
+            ? liveItem.audioTracks
+            : selectedInfoEntry.audioTracks;
+          const studio = liveItem?.studio || selectedInfoEntry.studio;
+          const director = liveItem?.director || selectedInfoEntry.director;
+          const cast = liveItem?.cast?.length ? liveItem.cast : selectedInfoEntry.cast;
+          const nasPath = liveItem?.nasPath || selectedInfoEntry.nasPath;
+          const totalDuration =
+            liveItem?.totalDurationMinutes ?? selectedInfoEntry.totalDurationMinutes;
+          const matchedLiveEp =
+            liveItem?.episodes &&
+            selectedInfoEntry.seasonNumber !== undefined &&
+            selectedInfoEntry.episodeNumber !== undefined
+              ? liveItem.episodes.find(
+                  (ep) =>
+                    ep.season === selectedInfoEntry.seasonNumber &&
+                    ep.episode === selectedInfoEntry.episodeNumber
+                )
+              : undefined;
+          const hasEpisodeInfo =
+            selectedInfoEntry.isEpisodeEntry &&
+            selectedInfoEntry.seasonNumber !== undefined &&
+            selectedInfoEntry.episodeNumber !== undefined;
+          const epCode = hasEpisodeInfo
+            ? `S${String(selectedInfoEntry.seasonNumber).padStart(2, '0')}E${String(
+                selectedInfoEntry.episodeNumber
+              ).padStart(2, '0')}`
+            : null;
+          const episodeTitle =
+            matchedLiveEp?.title || selectedInfoEntry.episodeTitle;
+          const episodeSummary =
+            matchedLiveEp?.summary || selectedInfoEntry.episodeSummary;
+          const watchedDate = parseWatchTimestamp(selectedInfoEntry.timestamp);
+          const isDeletedFromNas = Boolean(selectedInfoEntry.deletedFromNas && !liveItem);
+          const coverUrl = resolveEffectiveMediaCoverUrl({
+            id: selectedInfoEntry.mediaId,
+            kind,
+            coverUrl:
+              liveItem?.customCoverUrl || liveItem?.coverUrl || selectedInfoEntry.coverUrl,
+            coverKey: selectedInfoEntry.coverKey,
+          });
+          const modalCoverKey = `modal-${selectedInfoEntry.mediaId}-${epCode ?? 'all'}`;
+          const activeModalCover =
+            brokenCovers[modalCoverKey] && (kind === 'movie' || kind === 'series')
+              ? MISSING_MEDIA_COVER_URL
+              : coverUrl;
+
+          return (
+            <div
+              className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))]"
+              onClick={() => setSelectedInfoEntry(null)}
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="history-infocard-title"
+                className="w-full max-w-[min(52rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {/* Kopfzeile */}
+                <div className="shrink-0 px-4 sm:px-6 py-3 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-medium text-amber-400 truncate tabular-nums">
+                      {kind === 'series' ? 'Serie' : kind === 'movie' ? 'Film' : 'Medium'}
+                      {year ? ` · ${year}` : ''}
+                      {genre ? ` · ${genre}` : ''}
+                      {(kind === 'movie' || kind === 'series') &&
+                        fsk !== undefined &&
+                        ` · FSK ${fsk}`}
+                      {kind === 'series' && seriesStatus && (
+                        <>
+                          {' · '}
+                          <span
+                            className={
+                              seriesStatus === 'canceled'
+                                ? 'text-rose-400 font-semibold'
+                                : seriesStatus === 'ended'
+                                  ? 'text-sky-300 font-semibold'
+                                  : 'text-emerald-400 font-semibold'
+                            }
+                          >
+                            {seriesStatus === 'canceled'
+                              ? 'Serie eingestellt'
+                              : seriesStatus === 'ended'
+                                ? 'Serie beendet'
+                                : 'Laufende Serie'}
+                          </span>
+                        </>
+                      )}
+                    </p>
+                    <h3
+                      id="history-infocard-title"
+                      className="font-display text-base sm:text-xl font-bold text-white truncate"
+                    >
+                      {title}
+                    </h3>
+                    {originalTitle &&
+                      originalTitle.trim().toLowerCase() !== title.trim().toLowerCase() && (
+                        <p className="text-xs text-slate-400 truncate mt-0.5">
+                          Originaltitel: {originalTitle}
+                        </p>
+                      )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedInfoEntry(null)}
+                    aria-label="Infokarte schließen"
+                    className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-400 hover:text-white shrink-0 transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Inhalt */}
+                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+                  <div className="flex flex-col sm:flex-row border-b border-slate-800/80">
+                    <div className="w-32 sm:w-44 aspect-[3/4] sm:aspect-auto sm:min-h-[230px] mx-auto sm:mx-0 mt-4 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0">
+                      <img
+                        src={activeModalCover}
+                        alt={title}
+                        referrerPolicy="no-referrer"
+                        decoding="async"
+                        onError={() =>
+                          setBrokenCovers((prev) =>
+                            prev[modalCoverKey] ? prev : { ...prev, [modalCoverKey]: true }
+                          )
+                        }
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+
+                    <div className="flex-1 p-4 sm:p-6 flex flex-col justify-between gap-4 min-w-0">
+                      <div className="space-y-3">
+                        {/* Angeschaute Folge (falls Einzelfolgen-Eintrag) */}
+                        {epCode && (
+                          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
+                                <Tv className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  Gesehene Folge: {epCode}
+                                  {episodeTitle ? ` · ${episodeTitle}` : ''}
+                                </span>
+                              </span>
+                              <span className="text-[11px] font-mono tabular-nums text-amber-200">
+                                {selectedInfoEntry.watchedMinutes} Min.
+                              </span>
+                            </div>
+                            {episodeSummary && (
+                              <p className="text-xs text-slate-200 leading-relaxed">
+                                {episodeSummary}
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Status des Serientitels */}
+                        {kind === 'series' && seriesStatus && (
+                          <div
+                            className={`p-3 rounded-lg border flex items-start gap-2.5 ${
+                              seriesStatus === 'canceled'
+                                ? 'border-rose-500/45 bg-rose-950/35 text-rose-100'
+                                : seriesStatus === 'ended'
+                                  ? 'border-sky-500/45 bg-sky-950/35 text-sky-100'
+                                  : 'border-emerald-500/35 bg-emerald-950/25 text-emerald-100'
+                            }`}
+                          >
+                            {seriesStatus === 'canceled' ? (
+                              <Ban className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                            ) : seriesStatus === 'ended' ? (
+                              <CheckCircle2 className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <Tv className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                            )}
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold">
+                                {seriesStatus === 'canceled'
+                                  ? 'Serienstatus: Eingestellt'
+                                  : seriesStatus === 'ended'
+                                    ? 'Serienstatus: Beendet'
+                                    : 'Serienstatus: Laufend'}
+                              </p>
+                              {seriesStatusDetail && (
+                                <p className="text-xs text-slate-200/90 mt-0.5">
+                                  {seriesStatusDetail}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Gesehen-Zeitpunkt */}
+                        <div className="p-2.5 rounded-lg bg-emerald-950/25 border border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="text-emerald-300 font-medium flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {watchedDate
+                                ? `Angeschaut am ${watchedDate.toLocaleDateString('de-DE', {
+                                    day: '2-digit',
+                                    month: '2-digit',
+                                    year: 'numeric',
+                                  })} um ${watchedDate.toLocaleTimeString('de-DE', {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })} Uhr`
+                                : 'Ohne Datum als gesehen markiert'}
+                            </span>
+                          </span>
+                          <span className="font-mono tabular-nums text-emerald-200">
+                            {selectedInfoEntry.watchedMinutes} Min.
+                          </span>
+                        </div>
+
+                        {/* Inhaltsangabe */}
+                        {synopsis ? (
+                          <p className="text-sm text-slate-200 leading-relaxed">{synopsis}</p>
+                        ) : (
+                          <p className="text-xs text-slate-400 flex items-center gap-1.5 italic">
+                            <Info className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            <span>
+                              Für diesen Verlaufseintrag liegt keine ausführliche Inhaltsangabe vor.
+                            </span>
+                          </p>
+                        )}
+
+                        {/* Details Grid */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300 pt-1">
+                          {codec && (
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                              <span className="text-slate-500 block">Format / Codec</span>
+                              <span className="font-mono text-slate-200">{codec}</span>
+                            </div>
+                          )}
+                          {(audioTracks?.length || totalDuration) && (
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                              <span className="text-slate-500 block">
+                                {audioTracks?.length ? 'Tonspuren' : 'Laufzeit'}
+                              </span>
+                              <span className="truncate block text-slate-200">
+                                {audioTracks?.length
+                                  ? audioTracks.join(', ')
+                                  : `${totalDuration} Min.`}
+                              </span>
+                            </div>
+                          )}
+                          {director && (
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                              <span className="text-slate-500 flex items-center gap-1">
+                                <Clapperboard className="w-3 h-3 text-amber-400" />
+                                <span>Regie / Schöpfer</span>
+                              </span>
+                              <span className="truncate block text-slate-200">{director}</span>
+                            </div>
+                          )}
+                          {studio && (
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                              <span className="text-slate-500 flex items-center gap-1">
+                                <Building2 className="w-3 h-3 text-amber-400" />
+                                <span>Produktionsstudio</span>
+                              </span>
+                              <span className="truncate block text-slate-200">{studio}</span>
+                            </div>
+                          )}
+                          {cast && cast.length > 0 && (
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 sm:col-span-2">
+                              <span className="text-slate-500 flex items-center gap-1">
+                                <Users className="w-3 h-3 text-amber-400" />
+                                <span>Besetzung / Mitwirkende</span>
+                              </span>
+                              <span className="block text-slate-200">{cast.join(', ')}</span>
+                            </div>
+                          )}
+                        </div>
+
+                        {nasPath && (
+                          <p className="text-xs text-slate-400 flex items-center gap-1.5 font-mono truncate">
+                            <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <span className="truncate">
+                              {kind === 'series' ? nasPath.replace(/\/[^/]+$/, '/') : nasPath}
+                            </span>
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70">
+                        <span className="text-xs text-slate-400 flex items-center gap-1.5">
+                          <HardDrive className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          {isDeletedFromNas
+                            ? 'Nicht mehr auf dem NAS (Verlaufs-Schnappschuss)'
+                            : liveItem?.kind === 'series'
+                              ? `${liveItem.episodes?.length ?? liveItem.totalEpisodes ?? 0} Folgen auf dem NAS verfügbar`
+                              : totalDuration
+                                ? `Laufzeit: ${totalDuration} Min.`
+                                : 'Auf dem NAS verfügbar'}
+                        </span>
+
+                        {!isDeletedFromNas && liveItem && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            {onPlayMediaId && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const targetEp = hasEpisodeInfo
+                                    ? {
+                                        season: selectedInfoEntry.seasonNumber!,
+                                        episode: selectedInfoEntry.episodeNumber!,
+                                      }
+                                    : undefined;
+                                  setSelectedInfoEntry(null);
+                                  onPlayMediaId(liveItem.id, targetEp);
+                                }}
+                                className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              >
+                                <Play className="w-3.5 h-3.5 fill-current" />
+                                <span>{epCode ? `${epCode} abspielen` : 'Abspielen'}</span>
+                              </button>
+                            )}
+                            {onOpenInLibrary && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const targetId = liveItem.id;
+                                  const targetSeason = selectedInfoEntry.seasonNumber;
+                                  setSelectedInfoEntry(null);
+                                  onOpenInLibrary(targetId, targetSeason);
+                                }}
+                                className="px-3.5 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                                <span>In Bibliothek öffnen</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
     </div>
   );
 };

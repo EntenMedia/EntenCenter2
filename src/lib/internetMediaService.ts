@@ -238,6 +238,38 @@ export function isPlaceholderCoverUrl(url?: string | null): boolean {
   );
 }
 
+export const RELEASE_DISPLAY_LOOKBACK_DAYS = 7;
+
+function formatLocalIsoDate(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function getTodayLocalIsoDate(): string {
+  return formatLocalIsoDate(new Date());
+}
+
+export function getCalendarFilmMinDateIso(
+  daysBack: number = RELEASE_DISPLAY_LOOKBACK_DAYS
+): string {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - Math.max(0, daysBack));
+  return formatLocalIsoDate(d);
+}
+
+export function isWithinReleaseDisplayWindow(
+  releaseDate?: string | null,
+  daysBack: number = RELEASE_DISPLAY_LOOKBACK_DAYS
+): boolean {
+  if (!releaseDate) return false;
+  const normalized = releaseDate.trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return false;
+  return normalized >= getCalendarFilmMinDateIso(daysBack);
+}
+
 function parseGermanDateToIso(raw?: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -899,41 +931,55 @@ function applyFilmPrefsAndAlerts(
   const pinnedSet = new Set(prefs.pinned.map(normalizeTitleKey));
   const mutedSet = new Set(prefs.muted.map(normalizeTitleKey));
   const newAlerts: NasNotification[] = [];
+  const todayIso = getTodayLocalIsoDate();
 
-  const updated = rawReleases.map((rel) => {
-    const key = normalizeTitleKey(rel.title);
-    const isMuted = mutedSet.has(key);
-    const isFav = !isMuted && pinnedSet.has(key);
-    const nasMatch = matchFilmOnNas(rel.title, libraryItems);
+  const updated = rawReleases
+    .filter((rel) => isWithinReleaseDisplayWindow(rel.releaseDate))
+    .map((rel) => {
+      const key = normalizeTitleKey(rel.title);
+      const isMuted = mutedSet.has(key);
+      const isFav = !isMuted && pinnedSet.has(key);
+      const nasMatch = matchFilmOnNas(rel.title, libraryItems);
+      const isReleasedNow = rel.releaseDate.slice(0, 10) <= todayIso;
 
-    if (rel.isReleasedNow && !isMuted && (notificationMode === 'all' || isFav)) {
-      newAlerts.push({
-        id: `film-alert-${rel.id}`,
-        seriesTitle: rel.title,
-        info: `${rel.channel} (${rel.region}) gestartet · ${rel.providerOrDistributor}`,
-        provider: rel.providerOrDistributor || 'Filmstarts',
-        releaseDate: rel.releaseDate,
-        releaseId: rel.id,
-        createdAt: new Date().toISOString(),
-        read: false,
-        triggerType: 'film_favorite_start',
-      });
-    }
+      if (isReleasedNow && !isMuted && (notificationMode === 'all' || isFav)) {
+        newAlerts.push({
+          id: `film-alert-${rel.id}`,
+          seriesTitle: rel.title,
+          info: `${rel.channel} (${rel.region}) gestartet · ${rel.providerOrDistributor}`,
+          provider: rel.providerOrDistributor || 'Filmstarts',
+          releaseDate: rel.releaseDate,
+          releaseId: rel.id,
+          createdAt: new Date().toISOString(),
+          read: false,
+          triggerType: 'film_favorite_start',
+        });
+      }
 
-    return {
-      ...rel,
-      nasMatch,
-      favorite: {
-        isFavorite: isFav,
-        source: isFav ? ('manual' as const) : ('none' as const),
-        reason: isFav
-          ? 'Als Film-Favorit vorgemerkt'
-          : isMuted
-            ? 'Benachrichtigungen für diesen Titel stummgeschaltet'
-            : 'Nicht favorisiert',
-      },
-    };
-  });
+      return {
+        ...rel,
+        isReleasedNow,
+        nasMatch,
+        favorite: {
+          isFavorite: isFav,
+          source: isFav ? ('manual' as const) : ('none' as const),
+          reason: isFav
+            ? 'Als Film-Favorit vorgemerkt'
+            : isMuted
+              ? 'Benachrichtigungen für diesen Titel stummgeschaltet'
+              : 'Nicht favorisiert',
+        },
+      };
+    })
+    .sort((a, b) => {
+      const aUpcoming = a.releaseDate >= todayIso;
+      const bUpcoming = b.releaseDate >= todayIso;
+      if (aUpcoming && !bUpcoming) return -1;
+      if (!aUpcoming && bUpcoming) return 1;
+      return aUpcoming
+        ? a.releaseDate.localeCompare(b.releaseDate)
+        : b.releaseDate.localeCompare(a.releaseDate);
+    });
 
   const alerts = newAlerts.length > 0 ? appendUniqueNotifications(newAlerts) : readBridgeNotifications();
   return { releases: updated, alerts };
@@ -1057,6 +1103,7 @@ export async function fetchLiveFilmstartsBridge(
       if (!title) continue;
       const k = normalizeTitleKey(title);
       const rawDate = entry['im:releaseDate']?.label?.slice(0, 10) || todayIso;
+      if (!isWithinReleaseDisplayWindow(rawDate)) continue;
       const imgs = entry['im:image'] ?? [];
       const bestImg = upscaleArtworkUrl(imgs[imgs.length - 1]?.label);
       const genre = entry.category?.attributes?.label || 'Spielfilm';
@@ -1102,9 +1149,17 @@ export async function fetchLiveFilmstartsBridge(
   mergeItunesEntries(itunesDe, 'DE', 'iTunes Store Charts (DE)');
   mergeItunesEntries(itunesAt, 'AT', 'iTunes Store Charts (AT)');
 
-  const list = Array.from(byKey.values()).sort((a, b) =>
-    b.releaseDate.localeCompare(a.releaseDate)
-  );
+  const list = Array.from(byKey.values())
+    .filter((item) => isWithinReleaseDisplayWindow(item.releaseDate))
+    .sort((a, b) => {
+      const aUpcoming = a.releaseDate >= todayIso;
+      const bUpcoming = b.releaseDate >= todayIso;
+      if (aUpcoming && !bUpcoming) return -1;
+      if (!aUpcoming && bUpcoming) return 1;
+      return aUpcoming
+        ? a.releaseDate.localeCompare(b.releaseDate)
+        : b.releaseDate.localeCompare(a.releaseDate);
+    });
 
   if (list.length === 0) {
     const cached = readCachedFilmstartsBridge(libraryItems, notificationMode);
@@ -1248,6 +1303,20 @@ interface TvMazeShow {
   webChannel?: { name?: string };
   _embedded?: {
     cast?: Array<{ person?: { name?: string } }>;
+    nextepisode?: {
+      season?: number;
+      number?: number;
+      name?: string;
+      airdate?: string;
+      summary?: string;
+    };
+    previousepisode?: {
+      season?: number;
+      number?: number;
+      name?: string;
+      airdate?: string;
+      summary?: string;
+    };
   };
 }
 
@@ -1337,54 +1406,68 @@ function applySeriesPrefsAndAlerts(
   const pinnedSet = new Set(prefs.pinned.map(normalizeTitleKey));
   const mutedSet = new Set(prefs.muted.map(normalizeTitleKey));
   const newAlerts: NasNotification[] = [];
+  const todayIso = getTodayLocalIsoDate();
 
-  const updated = rawReleases.map((rel) => {
-    const key = normalizeTitleKey(rel.seriesTitle);
-    const nasMatch = matchSeriesOnNas(rel.seriesTitle, libraryItems);
-    const isMuted = mutedSet.has(key);
-    const isManualFav = pinnedSet.has(key);
-    const isAutoFav = !isManualFav && nasMatch.availableOnNas;
-    const isFav = !isMuted && (isManualFav || isAutoFav);
+  const updated = rawReleases
+    .filter((rel) => isWithinReleaseDisplayWindow(rel.releaseDate))
+    .map((rel) => {
+      const key = normalizeTitleKey(rel.seriesTitle);
+      const nasMatch = matchSeriesOnNas(rel.seriesTitle, libraryItems);
+      const isMuted = mutedSet.has(key);
+      const isManualFav = pinnedSet.has(key);
+      const isAutoFav = !isManualFav && nasMatch.availableOnNas;
+      const isFav = !isMuted && (isManualFav || isAutoFav);
+      const isAvailableNow = rel.releaseDate.slice(0, 10) <= todayIso;
 
-    const isNewSeries = rel.seasonNumber === 1 && rel.episodeNumber <= 1;
-    const modeMatchesScope =
-      mode === 'all' ||
-      (mode === 'all_new_series' && isNewSeries) ||
-      (mode === 'all_new_episodes' && !isNewSeries) ||
-      (mode === 'favorites_all' && isFav) ||
-      (mode === 'favorites_new_series' && isFav && isNewSeries) ||
-      (mode === 'favorites_new_episodes' && isFav && !isNewSeries);
+      const isNewSeries = rel.seasonNumber === 1 && rel.episodeNumber <= 1;
+      const modeMatchesScope =
+        mode === 'all' ||
+        (mode === 'all_new_series' && isNewSeries) ||
+        (mode === 'all_new_episodes' && !isNewSeries) ||
+        (mode === 'favorites_all' && isFav) ||
+        (mode === 'favorites_new_series' && isFav && isNewSeries) ||
+        (mode === 'favorites_new_episodes' && isFav && !isNewSeries);
 
-    if (rel.isAvailableNow && !isMuted && modeMatchesScope) {
-      newAlerts.push({
-        id: `series-alert-${rel.id}`,
-        seriesTitle: rel.seriesTitle,
-        info: `S${String(rel.seasonNumber).padStart(2, '0')}E${String(rel.episodeNumber).padStart(2, '0')} · ${rel.episodeTitle}`,
-        provider: rel.provider,
-        releaseDate: rel.releaseDate,
-        releaseId: rel.id,
-        createdAt: new Date().toISOString(),
-        read: false,
-        triggerType: isManualFav ? 'manual_favorite' : 'auto_favorite',
-      });
-    }
+      if (isAvailableNow && !isMuted && modeMatchesScope) {
+        newAlerts.push({
+          id: `series-alert-${rel.id}`,
+          seriesTitle: rel.seriesTitle,
+          info: `S${String(rel.seasonNumber).padStart(2, '0')}E${String(rel.episodeNumber).padStart(2, '0')} · ${rel.episodeTitle}`,
+          provider: rel.provider,
+          releaseDate: rel.releaseDate,
+          releaseId: rel.id,
+          createdAt: new Date().toISOString(),
+          read: false,
+          triggerType: isManualFav ? 'manual_favorite' : 'auto_favorite',
+        });
+      }
 
-    return {
-      ...rel,
-      nasMatch,
-      favorite: {
-        isFavorite: isFav,
-        source: isManualFav ? ('manual' as const) : isAutoFav ? ('auto' as const) : ('none' as const),
-        reason: isMuted
-          ? 'Benachrichtigungen deaktiviert'
-          : isManualFav
-            ? 'Manuell als Serien-Favorit markiert'
-            : isAutoFav
-              ? 'Automatisch favorisiert (Serie auf NAS vorhanden)'
-              : 'Nicht favorisiert',
-      },
-    };
-  });
+      return {
+        ...rel,
+        isAvailableNow,
+        nasMatch,
+        favorite: {
+          isFavorite: isFav,
+          source: isManualFav ? ('manual' as const) : isAutoFav ? ('auto' as const) : ('none' as const),
+          reason: isMuted
+            ? 'Benachrichtigungen deaktiviert'
+            : isManualFav
+              ? 'Manuell als Serien-Favorit markiert'
+              : isAutoFav
+                ? 'Automatisch favorisiert (Serie auf NAS vorhanden)'
+                : 'Nicht favorisiert',
+        },
+      };
+    })
+    .sort((a, b) => {
+      const aUpcoming = a.releaseDate >= todayIso;
+      const bUpcoming = b.releaseDate >= todayIso;
+      if (aUpcoming && !bUpcoming) return -1;
+      if (!aUpcoming && bUpcoming) return 1;
+      return aUpcoming
+        ? a.releaseDate.localeCompare(b.releaseDate)
+        : b.releaseDate.localeCompare(a.releaseDate);
+    });
 
   const alerts = newAlerts.length > 0 ? appendUniqueNotifications(newAlerts) : readBridgeNotifications();
   return { releases: updated, alerts };
@@ -1490,6 +1573,7 @@ export async function fetchLiveSeriesCalendarBridge(
     const seasonNumber = Math.max(1, Number(ep.season ?? 1));
     const episodeNumber = Math.max(1, Number(ep.number ?? 1));
     const releaseDate = (ep.airdate || todayIso).slice(0, 10);
+    if (!isWithinReleaseDisplayWindow(releaseDate)) continue;
     const id = `tvmaze-${show?.id ?? normalizeTitleKey(title)}-s${seasonNumber}e${episodeNumber}`;
     if (byKey.has(id)) continue;
 
@@ -1550,30 +1634,54 @@ export async function fetchLiveSeriesCalendarBridge(
   await Promise.allSettled(
     nasSeriesTitles.map(async (seriesName) => {
       const hit = await fetchExternalJson<TvMazeShow>(
-        `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(seriesName)}`,
+        `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(seriesName)}&embed[]=nextepisode&embed[]=previousepisode`,
         6000
       );
       if (!hit?.name) return;
-      const id = `tvmaze-nas-${hit.id}`;
+      const nextEp = hit._embedded?.nextepisode;
+      const prevEp = hit._embedded?.previousepisode;
+      const chosenEp =
+        nextEp?.airdate && isWithinReleaseDisplayWindow(nextEp.airdate)
+          ? nextEp
+          : prevEp?.airdate && isWithinReleaseDisplayWindow(prevEp.airdate)
+            ? prevEp
+            : null;
+      const candidateReleaseDate = (
+        chosenEp?.airdate ||
+        (hit.premiered && isWithinReleaseDisplayWindow(hit.premiered) ? hit.premiered : '')
+      ).slice(0, 10);
+      if (!isWithinReleaseDisplayWindow(candidateReleaseDate)) return;
+
+      const seasonNumber = Math.max(1, Number(chosenEp?.season ?? 1));
+      const episodeNumber = Math.max(1, Number(chosenEp?.number ?? 1));
+      const id = chosenEp
+        ? `tvmaze-nas-${hit.id}-s${seasonNumber}e${episodeNumber}`
+        : `tvmaze-nas-${hit.id}`;
       if (byKey.has(id)) return;
       const isWeb = Boolean(hit.webChannel?.name);
       const netName = hit.webChannel?.name || hit.network?.name || '';
+      const provider = mapNetworkToProviderDE(netName, isWeb);
+      const episodeTitle =
+        chosenEp?.name?.trim() || (chosenEp ? `Folge ${episodeNumber}` : 'Serienstart (DE)');
       byKey.set(id, {
         id,
         tmdbId: hit.id,
         seriesTitle: hit.name,
-        seasonNumber: 1,
-        episodeNumber: 1,
-        episodeTitle: 'NAS-Serie (Serien-Info)',
-        releaseDate: (hit.premiered || todayIso).slice(0, 10),
+        seasonNumber,
+        episodeNumber,
+        episodeTitle,
+        releaseDate: candidateReleaseDate,
         region: 'DE',
-        provider: mapNetworkToProviderDE(netName, isWeb),
+        provider,
         genre: hit.genres?.slice(0, 2).join(', ') || 'Serie',
         coverUrl: upscaleArtworkUrl(hit.image?.original || hit.image?.medium),
-        synopsis: stripHtmlTags(hit.summary) || `${hit.name} auf deinem NAS.`,
+        synopsis:
+          stripHtmlTags(chosenEp?.summary) ||
+          stripHtmlTags(hit.summary) ||
+          `${hit.name} auf deinem NAS.`,
         cast: [],
-        isSeasonPremiere: false,
-        isAvailableNow: true,
+        isSeasonPremiere: episodeNumber === 1,
+        isAvailableNow: candidateReleaseDate <= todayIso,
         fsk: 12,
         seriesStatus: mapTvMazeStatus(hit.status),
         nasMatch: {
@@ -1592,9 +1700,17 @@ export async function fetchLiveSeriesCalendarBridge(
     })
   );
 
-  const rawList = Array.from(byKey.values()).sort((a, b) =>
-    a.releaseDate.localeCompare(b.releaseDate)
-  );
+  const rawList = Array.from(byKey.values())
+    .filter((item) => isWithinReleaseDisplayWindow(item.releaseDate))
+    .sort((a, b) => {
+      const aUpcoming = a.releaseDate >= todayIso;
+      const bUpcoming = b.releaseDate >= todayIso;
+      if (aUpcoming && !bUpcoming) return -1;
+      if (!aUpcoming && bUpcoming) return 1;
+      return aUpcoming
+        ? a.releaseDate.localeCompare(b.releaseDate)
+        : b.releaseDate.localeCompare(a.releaseDate);
+    });
   const sources: FilmGroundSource[] = [
     {
       title: 'TVMaze Deutschland TV-Programm (Free-TV & Pay-TV)',

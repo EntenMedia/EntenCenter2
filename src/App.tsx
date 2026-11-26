@@ -75,6 +75,7 @@ import {
   DEFAULT_USER_PREFERENCES,
   DeviceStorageConsentState,
   DuckRecommendationData,
+  EpisodeWatchRecord,
   FilmGroundSource,
   FilmNotificationMode,
   FilmStartRelease,
@@ -115,6 +116,7 @@ import {
   deleteLocalBridgeCollection,
   discoverAndHydrateBackendFromNasBridge,
   fetchNasStorageStatsBridge,
+  formatEpisodeWatchKey,
   fritzBoxChallengeLoginNative,
   fritzBoxDirectLoginWithSession,
   getAutoPortFallbackEnabled,
@@ -644,58 +646,206 @@ function buildBridgeStatistics(
     }))
     .sort((a, b) => b.hours - a.hours);
 
-  const activeHistoryRows: WatchStatistics['historyItems'] = watchedItems.map((i) => {
+  const historyById = new Map<string, BridgeWatchHistoryRecord>(
+    historyRecords.map((h) => [h.mediaId, h])
+  );
+  const buildSnapshot = (
+    src: Pick<
+      NasMediaItem | BridgeWatchHistoryRecord,
+      | 'originalTitle'
+      | 'synopsis'
+      | 'fsk'
+      | 'codec'
+      | 'director'
+      | 'studio'
+      | 'cast'
+      | 'totalDurationMinutes'
+      | 'totalEpisodes'
+      | 'seasons'
+      | 'seriesStatus'
+      | 'seriesStatusDetail'
+      | 'nasPath'
+      | 'audioTracks'
+    >
+  ) => ({
+    ...(src.originalTitle ? { originalTitle: src.originalTitle } : {}),
+    ...(src.synopsis ? { synopsis: src.synopsis } : {}),
+    ...(src.fsk !== undefined ? { fsk: src.fsk } : {}),
+    ...(src.codec ? { codec: src.codec } : {}),
+    ...(src.director ? { director: src.director } : {}),
+    ...(src.studio ? { studio: src.studio } : {}),
+    ...(src.cast && src.cast.length > 0 ? { cast: src.cast } : {}),
+    ...(src.totalDurationMinutes ? { totalDurationMinutes: src.totalDurationMinutes } : {}),
+    ...(src.totalEpisodes !== undefined ? { totalEpisodes: src.totalEpisodes } : {}),
+    ...(src.seasons && src.seasons.length > 0 ? { seasons: src.seasons } : {}),
+    ...(src.seriesStatus ? { seriesStatus: src.seriesStatus } : {}),
+    ...(src.seriesStatusDetail ? { seriesStatusDetail: src.seriesStatusDetail } : {}),
+    ...(src.nasPath ? { nasPath: src.nasPath } : {}),
+    ...(src.audioTracks && src.audioTracks.length > 0 ? { audioTracks: src.audioTracks } : {}),
+  });
+
+  const activeHistoryRows: WatchStatistics['historyItems'] = watchedItems.flatMap((i) => {
     const isWithoutDate = Boolean(i.watchedWithoutDate) || !i.lastWatchedAt;
+    const nasWatchedEps = i.episodes?.filter((ep) => ep.watched) ?? [];
+    const extEpTotal =
+      i.watchedExternalSeasons?.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0) ?? 0;
     const watchedEp =
       i.episodes && i.episodes.length > 0
-        ? i.episodes.filter((ep) => ep.watched).length +
-          (i.watchedExternalSeasons?.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0) ?? 0)
+        ? nasWatchedEps.length + extEpTotal
         : i.episodesWatchedCount ?? (i.kind === 'series' ? 1 : 0);
-    return {
+    const resolvedCover = resolveEffectiveMediaCoverUrl({
+      id: i.id,
+      kind: i.kind,
+      coverUrl: i.coverUrl,
+      customCoverUrl: i.customCoverUrl,
+    });
+    const baseRow = {
       mediaId: i.id,
       title: i.title,
       mediaType: i.kind,
       genre: i.genre || 'Allgemein',
       year: i.year,
-      coverUrl: resolveEffectiveMediaCoverUrl({
-        id: i.id,
-        kind: i.kind,
-        coverUrl: i.coverUrl,
-        customCoverUrl: i.customCoverUrl,
-      }),
-      watchedMinutes: computeBridgeEffectiveWatchMinutes(i),
-      episodesWatched: watchedEp,
-      timestamp: isWithoutDate ? null : i.lastWatchedAt,
-      watchedWithoutDate: isWithoutDate,
+      coverUrl: resolvedCover,
       deletedFromNas: false,
+      ...buildSnapshot(i),
     };
+
+    const persistedRec = historyById.get(i.id);
+    const rawEpMap: Record<string, EpisodeWatchRecord> = {
+      ...(persistedRec?.episodeWatches ?? {}),
+      ...(i.episodeWatches ?? {}),
+    };
+    const epStatusMap = new Map(
+      (i.episodes ?? []).map((ep) => [formatEpisodeWatchKey(ep.season, ep.episode), ep])
+    );
+    const individualEntries = Object.entries(rawEpMap)
+      .filter(([k]) => {
+        const matched = epStatusMap.get(k);
+        return !matched || matched.watched;
+      })
+      .map(([, epRec]) => epRec);
+
+    if (i.kind === 'series' && individualEntries.length > 0) {
+      const epRows: WatchStatistics['historyItems'] = individualEntries.map((epRec) => {
+        const epKey = formatEpisodeWatchKey(epRec.season, epRec.episode);
+        const epMeta = epStatusMap.get(epKey);
+        return {
+          ...baseRow,
+          watchedMinutes: Math.max(1, epRec.watchedMinutes || epMeta?.durationMinutes || 42),
+          episodesWatched: 1,
+          seasonNumber: epRec.season,
+          episodeNumber: epRec.episode,
+          episodeTitle: epRec.episodeTitle || epMeta?.title || `Folge ${epRec.episode}`,
+          ...(epRec.episodeSummary || epMeta?.summary
+            ? { episodeSummary: epRec.episodeSummary || epMeta?.summary }
+            : {}),
+          isEpisodeEntry: true,
+          timestamp: epRec.watchedWithoutDate ? null : epRec.watchedAt,
+          watchedWithoutDate: Boolean(epRec.watchedWithoutDate || !epRec.watchedAt),
+        };
+      });
+      const coveredKeys = new Set(
+        individualEntries.map((epRec) => formatEpisodeWatchKey(epRec.season, epRec.episode))
+      );
+      const remainingBulkEps =
+        nasWatchedEps.filter((ep) => !coveredKeys.has(formatEpisodeWatchKey(ep.season, ep.episode)))
+          .length + extEpTotal;
+      if (remainingBulkEps > 0) {
+        const epSumMin = individualEntries.reduce((s, r) => s + (r.watchedMinutes || 42), 0);
+        epRows.push({
+          ...baseRow,
+          watchedMinutes: Math.max(1, computeBridgeEffectiveWatchMinutes(i) - epSumMin),
+          episodesWatched: remainingBulkEps,
+          isEpisodeEntry: false,
+          timestamp: isWithoutDate ? null : i.lastWatchedAt,
+          watchedWithoutDate: isWithoutDate,
+        });
+      }
+      return epRows;
+    }
+
+    return [
+      {
+        ...baseRow,
+        watchedMinutes: computeBridgeEffectiveWatchMinutes(i),
+        episodesWatched: watchedEp,
+        timestamp: isWithoutDate ? null : i.lastWatchedAt,
+        watchedWithoutDate: isWithoutDate,
+      },
+    ];
   });
 
-  const deletedHistoryRows: WatchStatistics['historyItems'] = deletedWatchedRecords.map((h) => ({
-    mediaId: h.mediaId,
-    title: h.title,
-    mediaType: h.mediaType,
-    genre: h.genre || 'Allgemein',
-    year: h.year,
-    coverUrl: resolveEffectiveMediaCoverUrl({
-      id: h.mediaId,
-      kind: h.mediaType,
-      coverUrl: h.coverUrl,
-    }),
-    watchedMinutes: Math.max(1, h.watchedMinutes || 42),
-    episodesWatched: h.episodesWatched ?? (h.mediaType === 'series' ? 1 : 0),
-    timestamp: h.watchedWithoutDate ? null : h.timestamp,
-    watchedWithoutDate: Boolean(h.watchedWithoutDate || !h.timestamp),
-    deletedFromNas: true,
-  }));
+  const deletedHistoryRows: WatchStatistics['historyItems'] = deletedWatchedRecords.flatMap(
+    (h) => {
+      const baseDeleted = {
+        mediaId: h.mediaId,
+        title: h.title,
+        mediaType: h.mediaType,
+        genre: h.genre || 'Allgemein',
+        year: h.year,
+        coverUrl: resolveEffectiveMediaCoverUrl({
+          id: h.mediaId,
+          kind: h.mediaType,
+          coverUrl: h.coverUrl,
+        }),
+        deletedFromNas: true,
+        ...buildSnapshot(h),
+      };
+      const epEntries =
+        h.mediaType === 'series' && h.episodeWatches
+          ? Object.values(h.episodeWatches)
+          : [];
+      if (h.mediaType === 'series' && epEntries.length > 0) {
+        const epRows: WatchStatistics['historyItems'] = epEntries.map((epRec) => ({
+          ...baseDeleted,
+          watchedMinutes: Math.max(1, epRec.watchedMinutes || 42),
+          episodesWatched: 1,
+          seasonNumber: epRec.season,
+          episodeNumber: epRec.episode,
+          episodeTitle: epRec.episodeTitle || `Folge ${epRec.episode}`,
+          ...(epRec.episodeSummary ? { episodeSummary: epRec.episodeSummary } : {}),
+          isEpisodeEntry: true,
+          timestamp: epRec.watchedWithoutDate ? null : epRec.watchedAt,
+          watchedWithoutDate: Boolean(epRec.watchedWithoutDate || !epRec.watchedAt),
+        }));
+        const remainingBulk = Math.max(0, (h.episodesWatched ?? 0) - epEntries.length);
+        if (remainingBulk > 0) {
+          const epSumMin = epEntries.reduce((s, r) => s + (r.watchedMinutes || 42), 0);
+          epRows.push({
+            ...baseDeleted,
+            watchedMinutes: Math.max(1, (h.watchedMinutes || 42) - epSumMin),
+            episodesWatched: remainingBulk,
+            isEpisodeEntry: false,
+            timestamp: h.watchedWithoutDate ? null : h.timestamp,
+            watchedWithoutDate: Boolean(h.watchedWithoutDate || !h.timestamp),
+          });
+        }
+        return epRows;
+      }
+      return [
+        {
+          ...baseDeleted,
+          watchedMinutes: Math.max(1, h.watchedMinutes || 42),
+          episodesWatched: h.episodesWatched ?? (h.mediaType === 'series' ? 1 : 0),
+          timestamp: h.watchedWithoutDate ? null : h.timestamp,
+          watchedWithoutDate: Boolean(h.watchedWithoutDate || !h.timestamp),
+        },
+      ];
+    }
+  );
 
   const historyItems = [...activeHistoryRows, ...deletedHistoryRows].sort((a, b) => {
     const ta = a.timestamp ? Date.parse(a.timestamp) : Number.NaN;
     const tb = b.timestamp ? Date.parse(b.timestamp) : Number.NaN;
-    if (!Number.isNaN(ta) && !Number.isNaN(tb)) return tb - ta;
-    if (!Number.isNaN(tb)) return 1;
-    if (!Number.isNaN(ta)) return -1;
-    return a.title.localeCompare(b.title, 'de');
+    if (!Number.isNaN(ta) && !Number.isNaN(tb) && tb !== ta) return tb - ta;
+    if (!Number.isNaN(tb) && Number.isNaN(ta)) return 1;
+    if (!Number.isNaN(ta) && Number.isNaN(tb)) return -1;
+    const titleCmp = a.title.localeCompare(b.title, 'de');
+    if (titleCmp !== 0) return titleCmp;
+    const sA = a.seasonNumber ?? 0;
+    const sB = b.seasonNumber ?? 0;
+    if (sA !== sB) return sB - sA;
+    return (b.episodeNumber ?? 0) - (a.episodeNumber ?? 0);
   });
 
   return {
@@ -1579,6 +1729,12 @@ export default function App() {
     });
     return () => window.cancelAnimationFrame(rafId);
   }, [section, homeResetSignal, scrollViewportToTop]);
+
+  const [pendingLibraryDetail, setPendingLibraryDetail] = useState<{
+    mediaId: string;
+    season?: number;
+    nonce: number;
+  } | null>(null);
 
   const navigateToSection = useCallback(
     (targetSection: SectionId, closeMobile = false) => {
@@ -3912,23 +4068,83 @@ export default function App() {
     const syncedNasPath = syncedItem?.nasPath;
     if (isLocalFallbackToken(token)) {
       const nowIso = new Date().toISOString();
-      const updatedCatalog = readLocalBridgeCatalog().map((item) => {
+      const applyProgressUpdate = (item: NasMediaItem): NasMediaItem => {
         if (item.id !== mediaId) return item;
-        const nextEpCount = incrementEpisode
-          ? (item.episodesWatchedCount ?? 0) + 1
-          : item.episodesWatchedCount;
+        if (item.kind === 'series') {
+          const playedS = activeEp?.season ?? item.currentEpisode?.season ?? 1;
+          const playedE = activeEp?.episode ?? item.currentEpisode?.episode ?? 1;
+          const epKey = formatEpisodeWatchKey(playedS, playedE);
+          const matchedEp = item.episodes?.find(
+            (ep) => ep.season === playedS && ep.episode === playedE
+          );
+          const epDuration = activeEp?.durationMinutes || matchedEp?.durationMinutes || item.totalDurationMinutes || 42;
+          const epCompleted = incrementEpisode || watchedMinutes >= Math.max(1, epDuration - 5);
+          const nextEpisodes =
+            item.episodes && item.episodes.length > 0
+              ? item.episodes.map((ep) =>
+                  ep.season === playedS && ep.episode === playedE && epCompleted
+                    ? { ...ep, watched: true, watchedAt: nowIso, watchedWithoutDate: false }
+                    : ep
+                )
+              : item.episodes;
+          const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
+            ...(item.episodeWatches ?? {}),
+            ...(incrementEpisode || watchedMinutes > 0
+              ? {
+                  [epKey]: {
+                    season: playedS,
+                    episode: playedE,
+                    episodeTitle: activeEp?.title || matchedEp?.title || `Folge ${playedE}`,
+                    episodeSummary: matchedEp?.summary,
+                    watchedMinutes: Math.max(1, watchedMinutes || epDuration),
+                    watchedAt: nowIso,
+                    watchedWithoutDate: false,
+                    updatedAt: nowIso,
+                  },
+                }
+              : {}),
+          };
+          const nasWatchedCount = nextEpisodes
+            ? nextEpisodes.filter((ep) => ep.watched).length
+            : incrementEpisode
+              ? (item.episodesWatchedCount ?? 0) + 1
+              : item.episodesWatchedCount;
+          const extCount =
+            item.watchedExternalSeasons?.reduce((s, ex) => s + Math.max(1, ex.episodeCount), 0) ?? 0;
+          const nextUnwatched = nextEpisodes?.find((ep) => !ep.watched);
+          const nextCurEp = incrementEpisode
+            ? nextUnwatched
+              ? {
+                  season: nextUnwatched.season,
+                  episode: nextUnwatched.episode,
+                  title: nextUnwatched.title,
+                  durationMinutes: nextUnwatched.durationMinutes,
+                }
+              : item.currentEpisode
+                ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
+                : undefined
+            : item.currentEpisode;
+          return {
+            ...item,
+            episodes: nextEpisodes,
+            ...(Object.keys(nextEpisodeWatches).length > 0
+              ? { episodeWatches: nextEpisodeWatches }
+              : {}),
+            watchedMinutes,
+            episodesWatchedCount: nasWatchedCount + extCount,
+            lastWatchedAt: nowIso,
+            watchedWithoutDate: false,
+            currentEpisode: nextCurEp,
+          };
+        }
         return {
           ...item,
           watchedMinutes,
-          episodesWatchedCount: nextEpCount,
           lastWatchedAt: nowIso,
           watchedWithoutDate: false,
-          currentEpisode:
-            incrementEpisode && item.currentEpisode
-              ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
-              : item.currentEpisode,
         };
-      });
+      };
+      const updatedCatalog = readLocalBridgeCatalog().map(applyProgressUpdate);
       const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
       saveLocalBridgeCatalog(cleanCatalog);
       const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
@@ -3936,21 +4152,7 @@ export default function App() {
         username: bridgeUsername,
         markMissingAsDeleted: true,
       });
-      setLibraryItems((prev) =>
-        prev.map((item) =>
-          item.id === mediaId
-            ? {
-                ...item,
-                watchedMinutes,
-                episodesWatchedCount: incrementEpisode
-                  ? (item.episodesWatchedCount ?? 0) + 1
-                  : item.episodesWatchedCount,
-                lastWatchedAt: nowIso,
-                watchedWithoutDate: false,
-              }
-            : item
-        )
-      );
+      setLibraryItems((prev) => prev.map(applyProgressUpdate));
       setStatistics(buildBridgeStatistics(updatedCatalog, updatedHistory));
       setRecommendations(buildBridgeRecommendations(updatedCatalog, savedCollections));
       setActivePlayerItem((prev) => {
@@ -4063,11 +4265,38 @@ export default function App() {
         const applyWatchedUpdate = (item: NasMediaItem): NasMediaItem => {
           if (item.id !== mediaId) return item;
           if (scope === 'episode' && episode && item.episodes && item.episodes.length > 0) {
+            const epKey = formatEpisodeWatchKey(episode.season, episode.episode);
+            const targetEp = item.episodes.find(
+              (ep) => ep.season === episode.season && ep.episode === episode.episode
+            );
             const nextEpisodes = item.episodes.map((ep) =>
               ep.season === episode.season && ep.episode === episode.episode
-                ? { ...ep, watched }
+                ? {
+                    ...ep,
+                    watched,
+                    ...(watched
+                      ? { watchedAt: resolvedIso, watchedWithoutDate: isWithoutDate }
+                      : { watchedAt: undefined, watchedWithoutDate: undefined }),
+                  }
                 : ep
             );
+            const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
+              ...(item.episodeWatches ?? {}),
+            };
+            if (watched && targetEp) {
+              nextEpisodeWatches[epKey] = {
+                season: episode.season,
+                episode: episode.episode,
+                episodeTitle: targetEp.title,
+                episodeSummary: targetEp.summary,
+                watchedMinutes: Math.max(1, targetEp.durationMinutes || item.totalDurationMinutes || 42),
+                watchedAt: resolvedIso,
+                watchedWithoutDate: isWithoutDate,
+                updatedAt: new Date().toISOString(),
+              };
+            } else {
+              delete nextEpisodeWatches[epKey];
+            }
             const nasWatchedCount = nextEpisodes.filter((ep) => Boolean(ep.watched)).length;
             const extSeasons = item.watchedExternalSeasons ?? [];
             const extWatchedCount = extSeasons.reduce(
@@ -4082,19 +4311,30 @@ export default function App() {
                 ? Math.max(1, Math.round((nasWatchedCount / nextEpisodes.length) * totalMin))
                 : 0;
             const nextMinutes = nasMinutes + extWatchedCount * 42;
-            const nextLastWatchedAt = watched
+            let nextLastWatchedAt = watched
               ? resolvedIso
               : totalWatchedCount > 0
                 ? item.lastWatchedAt
                 : null;
+            if (!watched && totalWatchedCount > 0) {
+              const remainingDates = Object.values(nextEpisodeWatches)
+                .map((ew) => ew.watchedAt)
+                .filter((ts): ts is string => Boolean(ts))
+                .sort((a, b) => Date.parse(b) - Date.parse(a));
+              if (remainingDates.length > 0) {
+                nextLastWatchedAt = remainingDates[0];
+              }
+            }
             const nextWithoutDate = watched
               ? isWithoutDate
               : totalWatchedCount > 0
-                ? Boolean(item.watchedWithoutDate && !item.lastWatchedAt)
+                ? Boolean(item.watchedWithoutDate && !nextLastWatchedAt)
                 : false;
             return {
               ...item,
               episodes: nextEpisodes,
+              episodeWatches:
+                Object.keys(nextEpisodeWatches).length > 0 ? nextEpisodeWatches : undefined,
               episodesWatchedCount: totalWatchedCount,
               totalEpisodes: nextEpisodes.length,
               watchedMinutes: nextMinutes,
@@ -4117,9 +4357,28 @@ export default function App() {
             const nextEpisodes =
               currentEpisodes.length > 0
                 ? currentEpisodes.map((ep) =>
-                    ep.season === resolvedSeason ? { ...ep, watched } : ep
+                    ep.season === resolvedSeason
+                      ? {
+                          ...ep,
+                          watched,
+                          ...(watched
+                            ? {}
+                            : { watchedAt: undefined, watchedWithoutDate: undefined }),
+                        }
+                      : ep
                   )
                 : currentEpisodes;
+
+            const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
+              ...(item.episodeWatches ?? {}),
+            };
+            if (!watched) {
+              for (const [k, rec] of Object.entries(nextEpisodeWatches)) {
+                if (rec.season === resolvedSeason) {
+                  delete nextEpisodeWatches[k];
+                }
+              }
+            }
 
             let nextExtSeasons = [...(item.watchedExternalSeasons ?? [])];
             if (watched) {
@@ -4176,6 +4435,8 @@ export default function App() {
             return {
               ...item,
               episodes: nextEpisodes,
+              episodeWatches:
+                Object.keys(nextEpisodeWatches).length > 0 ? nextEpisodeWatches : undefined,
               watchedExternalSeasons: nextExtSeasons,
               episodesWatchedCount: totalWatchedCount,
               totalEpisodes: nextEpisodes.length,
@@ -4196,7 +4457,13 @@ export default function App() {
           const nextMinutes = watched ? Math.max(1, item.totalDurationMinutes || 60) : 0;
           const nextEpisodes =
             item.episodes && item.episodes.length > 0
-              ? item.episodes.map((ep) => ({ ...ep, watched }))
+              ? item.episodes.map((ep) => ({
+                  ...ep,
+                  watched,
+                  ...(watched
+                    ? {}
+                    : { watchedAt: undefined, watchedWithoutDate: undefined }),
+                }))
               : item.episodes;
           const nextExtSeasons = watched ? item.watchedExternalSeasons : [];
           const extCount = (nextExtSeasons ?? []).reduce(
@@ -4209,6 +4476,7 @@ export default function App() {
             lastWatchedAt: watched ? resolvedIso : null,
             watchedWithoutDate: watched ? isWithoutDate : false,
             episodes: nextEpisodes,
+            ...(watched ? {} : { episodeWatches: undefined }),
             watchedExternalSeasons: nextExtSeasons,
             episodesWatchedCount:
               item.kind === 'series'
@@ -7785,6 +8053,8 @@ export default function App() {
               onPlayOffline={handlePlayOffline}
               onDeleteOffline={handleDeleteOffline}
               batterySaverReducePolling={batterySaverStatus.reduceUiPolling}
+              pendingDetailRequest={pendingLibraryDetail}
+              onConsumePendingDetailRequest={() => setPendingLibraryDetail(null)}
             />
           )}
 
@@ -7861,12 +8131,24 @@ export default function App() {
               <StatisticsView
                 stats={statistics}
                 loading={loadingData}
+                libraryItems={libraryItems}
                 recommendations={recommendations}
                 recommendationsLoading={recommendationsLoading}
                 onRefreshRecommendations={handleRefreshRecommendations}
-                onPlayMediaId={(mediaId) => {
+                onPlayMediaId={(mediaId, episode) => {
                   const match = libraryItems.find((item) => item.id === mediaId);
-                  if (match) handlePlayItem(match);
+                  if (!match) return;
+                  const targetEp =
+                    episode && match.episodes?.length
+                      ? match.episodes.find(
+                          (ep) => ep.season === episode.season && ep.episode === episode.episode
+                        )
+                      : undefined;
+                  handlePlayItem(match, targetEp);
+                }}
+                onOpenInLibrary={(mediaId, season) => {
+                  setPendingLibraryDetail({ mediaId, season, nonce: Date.now() });
+                  setSection('library');
                 }}
               />
             )}

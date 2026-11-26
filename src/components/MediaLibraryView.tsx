@@ -91,6 +91,7 @@ import {
   cleanMediaTitleForLookup,
   fetchExtraCoverCandidatesForMedia,
   fetchSeriesMissingSeasonsFromInternet,
+  isWithinReleaseDisplayWindow,
   searchMediaMetadataOnline,
 } from '../lib/internetMediaService';
 import {
@@ -165,6 +166,8 @@ interface MediaLibraryViewProps {
   onPlayOffline?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onDeleteOffline?: (downloadKey: string) => void;
   batterySaverReducePolling?: boolean;
+  pendingDetailRequest?: { mediaId: string; season?: number; nonce: number } | null;
+  onConsumePendingDetailRequest?: () => void;
 }
 
 type MediaRowKey = Exclude<HomeRowKey, 'ask_duck' | 'recommendations' | 'duck_radar'>;
@@ -594,8 +597,11 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   onPlayOffline,
   onDeleteOffline,
   batterySaverReducePolling = false,
+  pendingDetailRequest = null,
+  onConsumePendingDetailRequest,
 }) => {
   const displayInfo = useDeviceDisplay();
+  const preferredSeasonForMediaRef = useRef<{ mediaId: string; season: number } | null>(null);
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
   const [duckRadarIndex, setDuckRadarIndex] = useState(0);
   const [selectedCategory, setSelectedCategory] = useState<CategoryKey>('all');
@@ -957,7 +963,37 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   }, [selectedMedia]);
 
   useEffect(() => {
+    if (!pendingDetailRequest?.mediaId) return;
+    const match = items.find((i) => i.id === pendingDetailRequest.mediaId);
+    if (!match) return;
+    if (
+      typeof pendingDetailRequest.season === 'number' &&
+      pendingDetailRequest.season >= 1
+    ) {
+      preferredSeasonForMediaRef.current = {
+        mediaId: match.id,
+        season: pendingDetailRequest.season,
+      };
+      setActiveSeason(pendingDetailRequest.season);
+    } else {
+      preferredSeasonForMediaRef.current = null;
+    }
+    setSelectedMediaId(match.id);
+    onConsumePendingDetailRequest?.();
+  }, [pendingDetailRequest, items, onConsumePendingDetailRequest]);
+
+  useEffect(() => {
     if (!selectedMedia) return;
+    const pref = preferredSeasonForMediaRef.current;
+    if (
+      pref &&
+      pref.mediaId === selectedMedia.id &&
+      (availableSeasons.length === 0 || availableSeasons.includes(pref.season))
+    ) {
+      setActiveSeason(pref.season);
+      preferredSeasonForMediaRef.current = null;
+      return;
+    }
     if (selectedMedia.currentEpisode) {
       setActiveSeason(selectedMedia.currentEpisode.season);
     } else if (availableSeasons.length > 0) {
@@ -1715,6 +1751,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     if (seriesOnlyNewEpisodes) return [];
     return calendarReleases
       .filter((rel) => {
+        if (!isWithinReleaseDisplayWindow(rel.releaseDate)) return false;
         if ((rel.fsk ?? 0) > userFskLimit) return false;
         if (seriesFavoritesOnly && !rel.favorite.isFavorite) return false;
         if (seriesOnlyNewSeries) {
@@ -1729,6 +1766,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     if (seriesOnlyNewSeries) return [];
     return calendarReleases
       .filter((rel) => {
+        if (!isWithinReleaseDisplayWindow(rel.releaseDate)) return false;
         if ((rel.fsk ?? 0) > userFskLimit) return false;
         if (seriesFavoritesOnly && !rel.favorite.isFavorite) return false;
         if (seriesOnlyNewEpisodes) {
@@ -1743,6 +1781,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     () =>
       filmStarts
         .filter((rel) => {
+          if (!isWithinReleaseDisplayWindow(rel.releaseDate)) return false;
           if ((rel.fsk ?? 0) > userFskLimit) return false;
           if (filmFavoritesOnly && !rel.favorite.isFavorite) return false;
           return true;

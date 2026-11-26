@@ -33,6 +33,7 @@ import {
   MISSING_MEDIA_COVER_URL,
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
+import { isWithinReleaseDisplayWindow } from '../lib/internetMediaService';
 
 interface FilmStartsViewProps {
   releases: FilmStartRelease[];
@@ -122,9 +123,14 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
   const [selectedFilmId, setSelectedFilmId] = useState<string | null>(null);
   const [showSources, setShowSources] = useState(false);
 
+  const windowedReleases = useMemo(
+    () => releases.filter((rel) => isWithinReleaseDisplayWindow(rel.releaseDate)),
+    [releases]
+  );
+
   const selectedFilm = useMemo(
-    () => releases.find((r) => r.id === selectedFilmId) ?? null,
-    [releases, selectedFilmId]
+    () => windowedReleases.find((r) => r.id === selectedFilmId) ?? null,
+    [windowedReleases, selectedFilmId]
   );
 
   useEffect(() => {
@@ -137,24 +143,24 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
   }, [selectedFilm]);
 
   const stats = useMemo(() => {
-    const deCount = releases.filter((r) => r.region === 'DE' || r.region === 'DE/AT').length;
-    const atCount = releases.filter((r) => r.region === 'AT' || r.region === 'DE/AT').length;
-    const onNasCount = releases.filter((r) => r.nasMatch.availableOnNas).length;
-    const favCount = releases.filter((r) => r.favorite.isFavorite).length;
-    const releasedCount = releases.filter((r) => r.isReleasedNow).length;
+    const deCount = windowedReleases.filter((r) => r.region === 'DE' || r.region === 'DE/AT').length;
+    const atCount = windowedReleases.filter((r) => r.region === 'AT' || r.region === 'DE/AT').length;
+    const onNasCount = windowedReleases.filter((r) => r.nasMatch.availableOnNas).length;
+    const favCount = windowedReleases.filter((r) => r.favorite.isFavorite).length;
+    const releasedCount = windowedReleases.filter((r) => r.isReleasedNow).length;
     return {
-      total: releases.length,
+      total: windowedReleases.length,
       deCount,
       atCount,
       onNasCount,
       favCount,
       releasedCount,
     };
-  }, [releases]);
+  }, [windowedReleases]);
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return releases.filter((rel) => {
+    return windowedReleases.filter((rel) => {
       if (tab === 'de' && rel.region !== 'DE' && rel.region !== 'DE/AT') return false;
       if (tab === 'at' && rel.region !== 'AT' && rel.region !== 'DE/AT') return false;
       if (tab === 'nas' && !rel.nasMatch.availableOnNas) return false;
@@ -183,7 +189,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
       }
       return true;
     });
-  }, [releases, tab, onlyFavorites, channelFilter, searchQuery]);
+  }, [windowedReleases, tab, onlyFavorites, channelFilter, searchQuery]);
 
   const handleAction = async (id: string, fn: () => Promise<void>) => {
     setBusyId(id);
