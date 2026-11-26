@@ -7,6 +7,8 @@ import {
   Building2,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clapperboard,
   Clock,
   ExternalLink,
@@ -137,6 +139,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const [ratingMediaFilterTouched, setRatingMediaFilterTouched] = useState(false);
   const [ratingOrderMode, setRatingOrderMode] = useState<RatingOrderMode>('highest');
   const [ratingSortMode, setRatingSortMode] = useState<RatingSortMode>('date');
+  const [ratingsSectionOpen, setRatingsSectionOpen] = useState(false);
+  const [historySectionOpen, setHistorySectionOpen] = useState(false);
   const [brokenCovers, setBrokenCovers] = useState<Record<string, boolean>>({});
   const [selectedInfoEntry, setSelectedInfoEntry] = useState<HistoryEntryItem | null>(null);
 
@@ -933,51 +937,76 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         </section>
       </div>
 
-      {/* Sternenbewertungen: Filme & Serien, Reihenfolge & Sortierung */}
+      {/* Sternenbewertungen: Filme & Serien, Reihenfolge & Sortierung (auf- und zuklappbar) */}
       <section
         aria-label="Sternenbewertungen"
         className="bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden"
       >
-        <div className="px-6 py-4 border-b border-slate-800/80 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
-                <Star className="w-4 h-4 text-amber-400 fill-amber-400 shrink-0" />
-                <span>Sternenbewertungen</span>
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Vergebene Bewertungen (0 bis 3 Sterne) getrennt nach Filmen und Serien
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {([3, 2, 1, 0] as const).map((starVal) => (
-                <span
-                  key={starVal}
-                  className={`px-2 py-0.5 rounded border text-[11px] font-mono tabular-nums ${
-                    starVal === 0
-                      ? 'bg-rose-950/35 border-rose-500/35 text-rose-300'
-                      : 'bg-[#0B0E14] border-slate-800 text-amber-300'
-                  }`}
-                >
-                  {starVal}★: {ratingStarDistribution[starVal]}
-                </span>
-              ))}
-              <span className="text-xs font-mono tabular-nums text-slate-400 ml-1">
-                {filteredRatedEntries.length}{' '}
-                {ratingMediaFilter === 'movie'
-                  ? filteredRatedEntries.length === 1
-                    ? 'Film'
-                    : 'Filme'
-                  : filteredRatedEntries.length === 1
-                    ? 'Serie'
-                    : 'Serien'}
-              </span>
-            </div>
+        <button
+          type="button"
+          aria-expanded={ratingsSectionOpen}
+          onClick={() => setRatingsSectionOpen((prev) => !prev)}
+          className="w-full px-6 py-4 flex flex-wrap items-center justify-between gap-3 text-left hover:bg-slate-900/50 transition-colors"
+        >
+          <div className="min-w-0">
+            <h3 className="font-display text-base font-semibold text-white flex items-center gap-2">
+              <Star className="w-4 h-4 text-amber-400 fill-amber-400 shrink-0" />
+              <span>Sternenbewertungen</span>
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Vergebene Bewertungen (0 bis 3 Sterne) getrennt nach Filmen und Serien
+            </p>
           </div>
 
-          {/* Auswahl: Filme/Serien, Reihenfolge (Höchstbewertete / Schlechtbewerteste), Sortierung (Datum / ABC) */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span className="px-2 py-0.5 rounded border bg-[#0B0E14] border-slate-800 text-[11px] font-mono tabular-nums text-amber-300">
+              {ratingTypeCounts.movie} Filme · {ratingTypeCounts.series} Serien
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-xs text-slate-400 ml-1">
+              <span className="hidden sm:inline">
+                {ratingsSectionOpen ? 'Zuklappen' : 'Aufklappen'}
+              </span>
+              {ratingsSectionOpen ? (
+                <ChevronUp className="w-4 h-4 text-slate-300" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-300" />
+              )}
+            </span>
+          </div>
+        </button>
+
+        {ratingsSectionOpen && (
+          <div className="border-t border-slate-800/80">
+            <div className="px-6 py-4 border-b border-slate-800/80 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {([3, 2, 1, 0] as const).map((starVal) => (
+                    <span
+                      key={starVal}
+                      className={`px-2 py-0.5 rounded border text-[11px] font-mono tabular-nums ${
+                        starVal === 0
+                          ? 'bg-rose-950/35 border-rose-500/35 text-rose-300'
+                          : 'bg-[#0B0E14] border-slate-800 text-amber-300'
+                      }`}
+                    >
+                      {starVal}★: {ratingStarDistribution[starVal]}
+                    </span>
+                  ))}
+                </div>
+                <span className="text-xs font-mono tabular-nums text-slate-400">
+                  {filteredRatedEntries.length}{' '}
+                  {ratingMediaFilter === 'movie'
+                    ? filteredRatedEntries.length === 1
+                      ? 'Film'
+                      : 'Filme'
+                    : filteredRatedEntries.length === 1
+                      ? 'Serie'
+                      : 'Serien'}
+                </span>
+              </div>
+
+              {/* Auswahl: Filme/Serien, Reihenfolge (Höchstbewertete / Schlechtbewerteste), Sortierung (Datum / ABC) */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
             {/* Auswahl zwischen Filmen und Serien */}
             <div
               role="group"
@@ -1250,26 +1279,50 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             })}
           </div>
         )}
+          </div>
+        )}
       </section>
 
-      {/* Gesehen-Historie mit Cover-Anzeige & Monats-/Jahresauswahl */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-800/80 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="font-display text-base font-semibold text-white">
-                Gesehen-Historie mit Covern (löschresistentes NAS-Protokoll)
-              </h3>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Unveränderlicher Verlauf aus{' '}
-                <code className="font-mono text-amber-300">/mnt/nas/.entencenter/history.json</code>
-              </p>
-            </div>
-            <span className="text-xs font-mono tabular-nums text-slate-400">
+      {/* Gesehen-Historie mit Cover-Anzeige & Monats-/Jahresauswahl (auf- und zuklappbar) */}
+      <section
+        aria-label="Gesehen-Historie mit Covern"
+        className="bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden"
+      >
+        <button
+          type="button"
+          aria-expanded={historySectionOpen}
+          onClick={() => setHistorySectionOpen((prev) => !prev)}
+          className="w-full px-6 py-4 flex flex-wrap items-center justify-between gap-3 text-left hover:bg-slate-900/50 transition-colors"
+        >
+          <div className="min-w-0">
+            <h3 className="font-display text-base font-semibold text-white">
+              Gesehen-Historie mit Covern (löschresistentes NAS-Protokoll)
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Unveränderlicher Verlauf aus{' '}
+              <code className="font-mono text-amber-300">/mnt/nas/.entencenter/history.json</code>
+            </p>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="px-2 py-0.5 rounded border bg-[#0B0E14] border-slate-800 text-[11px] font-mono tabular-nums text-slate-300">
               {filteredHistory.length} Einträge
             </span>
+            <span className="inline-flex items-center gap-1.5 text-xs text-slate-400">
+              <span className="hidden sm:inline">
+                {historySectionOpen ? 'Zuklappen' : 'Aufklappen'}
+              </span>
+              {historySectionOpen ? (
+                <ChevronUp className="w-4 h-4 text-slate-300" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-slate-300" />
+              )}
+            </span>
           </div>
+        </button>
 
+        {historySectionOpen && (
+          <div className="border-t border-slate-800/80">
+            <div className="px-6 py-4 border-b border-slate-800/80 space-y-4">
           {/* Filterpunkte (Alle / Filme / Serien) & Sortierung (Datum / ABC) */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div
@@ -1428,6 +1481,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
         ) : (
           <div className="divide-y divide-slate-800/70">
             {filteredHistory.map(renderHistoryRow)}
+          </div>
+        )}
           </div>
         )}
       </section>
