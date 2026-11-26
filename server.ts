@@ -498,6 +498,8 @@ const VALID_CALENDAR_NOTIFICATION_MODES = new Set<CalendarNotificationMode>([
   'all_new_episodes',
 ]);
 
+type CalendarNotificationScope = 'favorites' | 'all';
+
 type FilmNotificationMode = 'favorites' | 'all';
 
 interface CustomThemePaletteRecord {
@@ -539,6 +541,8 @@ interface UserPreferencesRecord {
   playerTvUpscalingFilter?: 'sharpen' | 'smooth' | 'fallback';
   playerMobileEnhanceEnabled?: boolean;
   playerMobileEnhanceFilter?: 'sharpen' | 'contrast';
+  calendarSeriesStartsScope: CalendarNotificationScope;
+  calendarNewEpisodesScope: CalendarNotificationScope;
   calendarNotificationMode: CalendarNotificationMode;
   filmNotificationMode: FilmNotificationMode;
   batterySaver?: BatterySaverConfigRecord;
@@ -798,11 +802,34 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
       ? Math.max(5, Math.min(3600, Math.round(rawForward)))
       : 30;
 
-  const calendarNotificationMode: CalendarNotificationMode =
+  const legacyMode: CalendarNotificationMode =
     input?.calendarNotificationMode &&
     VALID_CALENDAR_NOTIFICATION_MODES.has(input.calendarNotificationMode)
       ? input.calendarNotificationMode
       : 'favorites_all';
+
+  const calendarSeriesStartsScope: CalendarNotificationScope =
+    input?.calendarSeriesStartsScope === 'all' || input?.calendarSeriesStartsScope === 'favorites'
+      ? input.calendarSeriesStartsScope
+      : legacyMode === 'all' || legacyMode === 'all_new_series'
+        ? 'all'
+        : 'favorites';
+
+  const calendarNewEpisodesScope: CalendarNotificationScope =
+    input?.calendarNewEpisodesScope === 'all' || input?.calendarNewEpisodesScope === 'favorites'
+      ? input.calendarNewEpisodesScope
+      : legacyMode === 'all' || legacyMode === 'all_new_episodes'
+        ? 'all'
+        : 'favorites';
+
+  const calendarNotificationMode: CalendarNotificationMode =
+    calendarSeriesStartsScope === 'all' && calendarNewEpisodesScope === 'all'
+      ? 'all'
+      : calendarSeriesStartsScope === 'all' && calendarNewEpisodesScope === 'favorites'
+        ? 'all_new_series'
+        : calendarSeriesStartsScope === 'favorites' && calendarNewEpisodesScope === 'all'
+          ? 'all_new_episodes'
+          : 'favorites_all';
 
   const filmNotificationMode: FilmNotificationMode =
     input?.filmNotificationMode === 'all' ? 'all' : 'favorites';
@@ -833,6 +860,8 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerTvUpscalingFilter,
     playerMobileEnhanceEnabled,
     playerMobileEnhanceFilter,
+    calendarSeriesStartsScope,
+    calendarNewEpisodesScope,
     calendarNotificationMode,
     filmNotificationMode,
     batterySaver: sanitizeBatterySaverConfig(input?.batterySaver),
@@ -3391,7 +3420,8 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
 
   const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
   const userPrefs = sanitizePreferences(prefsStore.users[username]);
-  const calNotifMode = userPrefs.calendarNotificationMode;
+  const seriesStartsScope = userPrefs.calendarSeriesStartsScope;
+  const newEpisodesScope = userPrefs.calendarNewEpisodesScope;
 
   const enrichedReleases = allowedReleases.map((rel) => {
     const nasEntry = watchedSeriesMap.get(rel.title.toLowerCase());
@@ -3409,30 +3439,10 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
           : 'none';
 
     const isAvailableNow = rel.releaseDate <= todayStr;
-    const isNewSeries = rel.season === 1 && rel.episode === 1;
-    const isNewEpisode = !isNewSeries;
-
-    let shouldNotifyByRule = false;
-    switch (calNotifMode) {
-      case 'favorites_all':
-        shouldNotifyByRule = isFavorite;
-        break;
-      case 'favorites_new_series':
-        shouldNotifyByRule = isFavorite && isNewSeries;
-        break;
-      case 'favorites_new_episodes':
-        shouldNotifyByRule = isFavorite && isNewEpisode;
-        break;
-      case 'all':
-        shouldNotifyByRule = !isMuted;
-        break;
-      case 'all_new_series':
-        shouldNotifyByRule = !isMuted && isNewSeries;
-        break;
-      case 'all_new_episodes':
-        shouldNotifyByRule = !isMuted && isNewEpisode;
-        break;
-    }
+    const isSeriesOrSeasonStart = Boolean(rel.isSeasonPremiere || rel.episode <= 1);
+    const isNewSeries = rel.season === 1 && rel.episode <= 1;
+    const activeScope = isSeriesOrSeasonStart ? seriesStartsScope : newEpisodesScope;
+    const shouldNotifyByRule = activeScope === 'all' ? !isMuted : isFavorite;
 
     if (shouldNotifyByRule && isAvailableNow) {
       const alertId = `${username}_${rel.title}_S${rel.season}E${rel.episode}`;
@@ -3444,7 +3454,9 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
           seriesTitle: rel.title,
           info: isNewSeries
             ? `Neue Serie · Staffel ${rel.season}, Folge ${rel.episode} ("${rel.episodeTitle}") jetzt verfügbar`
-            : `Neue Folge · Staffel ${rel.season}, Folge ${rel.episode} ("${rel.episodeTitle}") jetzt verfügbar`,
+            : isSeriesOrSeasonStart
+              ? `Staffelstart · Staffel ${rel.season}, Folge ${rel.episode} ("${rel.episodeTitle}") jetzt verfügbar`
+              : `Neue Folge · Staffel ${rel.season}, Folge ${rel.episode} ("${rel.episodeTitle}") jetzt verfügbar`,
           provider: rel.provider,
           releaseDate: rel.releaseDate,
           releaseId: rel.id,
@@ -5680,6 +5692,14 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.playerMobileEnhanceFilter !== undefined
         ? body.playerMobileEnhanceFilter
         : existing?.playerMobileEnhanceFilter,
+    calendarSeriesStartsScope:
+      body.calendarSeriesStartsScope !== undefined
+        ? body.calendarSeriesStartsScope
+        : existing?.calendarSeriesStartsScope,
+    calendarNewEpisodesScope:
+      body.calendarNewEpisodesScope !== undefined
+        ? body.calendarNewEpisodesScope
+        : existing?.calendarNewEpisodesScope,
     calendarNotificationMode:
       body.calendarNotificationMode !== undefined
         ? body.calendarNotificationMode
@@ -5710,11 +5730,17 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
     playerTvUpscalingFilter: merged.playerTvUpscalingFilter,
     playerMobileEnhanceEnabled: merged.playerMobileEnhanceEnabled,
     playerMobileEnhanceFilter: merged.playerMobileEnhanceFilter,
+    calendarSeriesStartsScope: merged.calendarSeriesStartsScope,
+    calendarNewEpisodesScope: merged.calendarNewEpisodesScope,
     calendarNotificationMode: merged.calendarNotificationMode,
     filmNotificationMode: merged.filmNotificationMode,
     batterySaverMode: merged.batterySaver?.mode ?? 'auto',
   });
-  if (body.calendarNotificationMode !== undefined) {
+  if (
+    body.calendarSeriesStartsScope !== undefined ||
+    body.calendarNewEpisodesScope !== undefined ||
+    body.calendarNotificationMode !== undefined
+  ) {
     syncCalendarAndAlerts(username);
   }
   if (body.filmNotificationMode !== undefined) {

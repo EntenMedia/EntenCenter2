@@ -26,7 +26,8 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import {
-  CalendarNotificationMode,
+  CalendarNotificationScope,
+  CalendarNotificationSettings,
   CalendarRelease,
   FilmGroundSource,
   FskLevel,
@@ -63,8 +64,9 @@ interface SeriesCalendarViewProps {
   fetchWarning?: string | null;
   refreshing?: boolean;
   userFskLimit?: FskLevel;
-  notificationMode: CalendarNotificationMode;
-  onUpdateNotificationMode: (mode: CalendarNotificationMode) => Promise<void>;
+  seriesStartsScope: CalendarNotificationScope;
+  newEpisodesScope: CalendarNotificationScope;
+  onUpdateNotificationScopes: (settings: CalendarNotificationSettings) => Promise<void>;
   onRefreshFromInternet?: () => Promise<void>;
   onToggleFavorite: (seriesTitle: string, action: 'pin' | 'mute' | 'auto') => Promise<void>;
   onSimulateReleaseNow: (releaseId: string) => Promise<void>;
@@ -74,42 +76,10 @@ interface SeriesCalendarViewProps {
   onPlayNasMediaId: (mediaId: string) => void;
 }
 
-const CALENDAR_NOTIFICATION_OPTIONS: Array<{
-  id: CalendarNotificationMode;
-  label: string;
-  description: string;
-}> = [
-  {
-    id: 'favorites_all',
-    label: 'Nur für Favoriten',
-    description: 'Neue Serien und neue Folgen deiner favorisierten Serien',
-  },
-  {
-    id: 'favorites_new_series',
-    label: 'Nur für Favoriten neue Serien',
-    description: 'Nur Serien-Neustarts (Staffel 1, Folge 1) deiner Favoriten',
-  },
-  {
-    id: 'favorites_new_episodes',
-    label: 'Nur für Favoriten neue Folgen',
-    description: 'Nur neue Folgen & neue Staffeln deiner Favoriten',
-  },
-  {
-    id: 'all',
-    label: 'Alle',
-    description: 'Alle neuen Serien und neuen Folgen im Serienkalender',
-  },
-  {
-    id: 'all_new_series',
-    label: 'Alle nur neue Serien',
-    description: 'Alle Serien-Neustarts (Staffel 1, Folge 1) im Serienkalender',
-  },
-  {
-    id: 'all_new_episodes',
-    label: 'Alle nur neue Folgen',
-    description: 'Alle neuen Folgen & neuen Staffeln im Serienkalender',
-  },
-];
+const SCOPE_CHOICE_LABELS: Record<CalendarNotificationScope, string> = {
+  favorites: 'Nur für Favoriten',
+  all: 'Für alle',
+};
 
 type CalendarTab = 'all' | 'nas' | 'favorites' | 'available';
 type CalendarDisplayFilter = 'all' | 'new_series' | 'new_seasons' | 'new_episodes';
@@ -135,8 +105,9 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   fetchWarning = null,
   refreshing = false,
   userFskLimit = 18,
-  notificationMode,
-  onUpdateNotificationMode,
+  seriesStartsScope,
+  newEpisodesScope,
+  onUpdateNotificationScopes,
   onRefreshFromInternet,
   onToggleFavorite,
   onSimulateReleaseNow,
@@ -316,19 +287,80 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
     }
   };
 
-  const activeNotifOption =
-    CALENDAR_NOTIFICATION_OPTIONS.find((opt) => opt.id === notificationMode) ??
-    CALENDAR_NOTIFICATION_OPTIONS[0];
-
-  const handleSelectNotifMode = async (mode: CalendarNotificationMode) => {
-    if (savingNotifMode || mode === notificationMode) return;
+  const handleSelectSeriesStartsScope = async (nextScope: CalendarNotificationScope) => {
+    if (savingNotifMode || nextScope === seriesStartsScope) return;
     setSavingNotifMode(true);
     try {
-      await onUpdateNotificationMode(mode);
+      await onUpdateNotificationScopes({
+        seriesStartsScope: nextScope,
+        newEpisodesScope,
+      });
     } finally {
       setSavingNotifMode(false);
     }
   };
+
+  const handleSelectNewEpisodesScope = async (nextScope: CalendarNotificationScope) => {
+    if (savingNotifMode || nextScope === newEpisodesScope) return;
+    setSavingNotifMode(true);
+    try {
+      await onUpdateNotificationScopes({
+        seriesStartsScope,
+        newEpisodesScope: nextScope,
+      });
+    } finally {
+      setSavingNotifMode(false);
+    }
+  };
+
+  const notificationGroups: Array<{
+    key: string;
+    title: string;
+    currentScope: CalendarNotificationScope;
+    onSelect: (scope: CalendarNotificationScope) => Promise<void>;
+    options: Array<{
+      scope: CalendarNotificationScope;
+      label: string;
+      description: string;
+    }>;
+  }> = [
+    {
+      key: 'series_starts',
+      title: '1. Serien-Neustarts und Staffelstarts',
+      currentScope: seriesStartsScope,
+      onSelect: handleSelectSeriesStartsScope,
+      options: [
+        {
+          scope: 'favorites',
+          label: 'Nur für Favoriten',
+          description: 'Nur für Favoriten eine Benachrichtigung erhalten',
+        },
+        {
+          scope: 'all',
+          label: 'Für alle',
+          description: 'Für alle Serien-Neustarts und Staffelstarts eine Benachrichtigung erhalten',
+        },
+      ],
+    },
+    {
+      key: 'new_episodes',
+      title: '2. Neue Folgen',
+      currentScope: newEpisodesScope,
+      onSelect: handleSelectNewEpisodesScope,
+      options: [
+        {
+          scope: 'favorites',
+          label: 'Nur für Favoriten',
+          description: 'Nur für Favoriten eine Benachrichtigung erhalten',
+        },
+        {
+          scope: 'all',
+          label: 'Für alle',
+          description: 'Für alle neuen Folgen eine Benachrichtigung erhalten',
+        },
+      ],
+    },
+  ];
 
   return (
     <div className="space-y-6">
@@ -350,11 +382,14 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                   Benachrichtigungseinstellungen
                 </span>
                 <span className="px-2 py-0.5 rounded bg-amber-400/15 border border-amber-400/35 text-[11px] font-medium text-amber-300">
-                  {activeNotifOption.label}
+                  1. Neustarts &amp; Staffelstarts: {SCOPE_CHOICE_LABELS[seriesStartsScope]}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-amber-400/15 border border-amber-400/35 text-[11px] font-medium text-amber-300">
+                  2. Neue Folgen: {SCOPE_CHOICE_LABELS[newEpisodesScope]}
                 </span>
               </div>
               <p className="text-xs text-slate-400 truncate mt-0.5">
-                Festlegen, für welche Serien und Folgen Benachrichtigungen erstellt werden
+                Für beide Bereiche getrennt festlegen, worüber du eine Benachrichtigung erhältst
               </p>
             </div>
           </div>
@@ -372,10 +407,10 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
         </button>
 
         {notifSettingsOpen && (
-          <div className="px-4 pb-4 pt-3 border-t border-slate-800/80 space-y-3 bg-[#0F141E]/60">
+          <div className="px-4 pb-4 pt-3 border-t border-slate-800/80 space-y-4 bg-[#0F141E]/60">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs text-slate-300 font-medium">
-                Benachrichtigungen erhalten für:
+                Separate Auswahl für Serien-Neustarts/Staffelstarts und neue Folgen:
               </p>
               {savingNotifMode && (
                 <span className="text-[11px] text-amber-300 flex items-center gap-1.5">
@@ -385,51 +420,65 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
               )}
             </div>
 
-            <div
-              role="radiogroup"
-              aria-label="Benachrichtigungseinstellungen für den Serienkalender"
-              className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5"
-            >
-              {CALENDAR_NOTIFICATION_OPTIONS.map((option) => {
-                const isSelected = notificationMode === option.id;
-                return (
-                  <button
-                    key={option.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={isSelected}
-                    disabled={savingNotifMode}
-                    onClick={() => void handleSelectNotifMode(option.id)}
-                    className={`p-3 rounded-lg border text-left transition-colors flex items-start gap-2.5 disabled:opacity-70 ${
-                      isSelected
-                        ? 'bg-amber-400/15 border-amber-400/70 text-white'
-                        : 'bg-[#121722] border-slate-800/90 text-slate-300 hover:border-slate-700 hover:text-white'
-                    }`}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {notificationGroups.map((group) => (
+                <div
+                  key={group.key}
+                  className="p-3.5 rounded-xl bg-[#121722] border border-slate-800/90 space-y-2.5"
+                >
+                  <p className="font-display text-xs font-semibold text-white">
+                    {group.title}
+                  </p>
+                  <div
+                    role="radiogroup"
+                    aria-label={group.title}
+                    className="grid grid-cols-1 sm:grid-cols-2 gap-2"
                   >
-                    <span
-                      className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
-                        isSelected
-                          ? 'border-amber-400 bg-amber-400'
-                          : 'border-slate-600 bg-[#0B0E14]'
-                      }`}
-                    >
-                      {isSelected && <Check className="w-2.5 h-2.5 text-slate-950 stroke-[3]" />}
-                    </span>
-                    <span className="min-w-0">
-                      <span
-                        className={`block text-xs font-semibold ${
-                          isSelected ? 'text-amber-300' : 'text-white'
-                        }`}
-                      >
-                        {option.label}
-                      </span>
-                      <span className="block text-[11px] text-slate-400 mt-0.5">
-                        {option.description}
-                      </span>
-                    </span>
-                  </button>
-                );
-              })}
+                    {group.options.map((option) => {
+                      const isSelected = group.currentScope === option.scope;
+                      return (
+                        <button
+                          key={option.scope}
+                          type="button"
+                          role="radio"
+                          aria-checked={isSelected}
+                          disabled={savingNotifMode}
+                          onClick={() => void group.onSelect(option.scope)}
+                          className={`p-3 rounded-lg border text-left transition-colors flex items-start gap-2.5 disabled:opacity-70 ${
+                            isSelected
+                              ? 'bg-amber-400/15 border-amber-400/70 text-white'
+                              : 'bg-[#0B0E14] border-slate-800/90 text-slate-300 hover:border-slate-700 hover:text-white'
+                          }`}
+                        >
+                          <span
+                            className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                              isSelected
+                                ? 'border-amber-400 bg-amber-400'
+                                : 'border-slate-600 bg-[#0B0E14]'
+                            }`}
+                          >
+                            {isSelected && (
+                              <Check className="w-2.5 h-2.5 text-slate-950 stroke-[3]" />
+                            )}
+                          </span>
+                          <span className="min-w-0">
+                            <span
+                              className={`block text-xs font-semibold ${
+                                isSelected ? 'text-amber-300' : 'text-white'
+                              }`}
+                            >
+                              {option.label}
+                            </span>
+                            <span className="block text-[11px] text-slate-400 mt-0.5">
+                              {option.description}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}

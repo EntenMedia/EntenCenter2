@@ -803,6 +803,13 @@ export type CalendarNotificationMode =
   | 'all_new_series'
   | 'all_new_episodes';
 
+export type CalendarNotificationScope = 'favorites' | 'all';
+
+export interface CalendarNotificationSettings {
+  seriesStartsScope: CalendarNotificationScope;
+  newEpisodesScope: CalendarNotificationScope;
+}
+
 export type FilmNotificationMode = 'favorites' | 'all';
 
 export type BatterySaverMode = 'auto' | 'always' | 'off';
@@ -841,9 +848,50 @@ export interface UserPreferences {
   playerTvUpscalingFilter?: PlayerTvUpscalingFilter;
   playerMobileEnhanceEnabled?: boolean;
   playerMobileEnhanceFilter?: PlayerMobileEnhanceFilter;
+  calendarSeriesStartsScope?: CalendarNotificationScope;
+  calendarNewEpisodesScope?: CalendarNotificationScope;
   calendarNotificationMode?: CalendarNotificationMode;
   filmNotificationMode?: FilmNotificationMode;
   batterySaver?: BatterySaverConfig;
+}
+
+export function resolveCalendarNotificationSettings(
+  prefs?: Pick<
+    UserPreferences,
+    'calendarSeriesStartsScope' | 'calendarNewEpisodesScope' | 'calendarNotificationMode'
+  > | null
+): CalendarNotificationSettings {
+  const legacy = prefs?.calendarNotificationMode;
+  const legacyStarts: CalendarNotificationScope =
+    legacy === 'all' || legacy === 'all_new_series' ? 'all' : 'favorites';
+  const legacyEpisodes: CalendarNotificationScope =
+    legacy === 'all' || legacy === 'all_new_episodes' ? 'all' : 'favorites';
+
+  return {
+    seriesStartsScope:
+      prefs?.calendarSeriesStartsScope === 'all' || prefs?.calendarSeriesStartsScope === 'favorites'
+        ? prefs.calendarSeriesStartsScope
+        : legacyStarts,
+    newEpisodesScope:
+      prefs?.calendarNewEpisodesScope === 'all' || prefs?.calendarNewEpisodesScope === 'favorites'
+        ? prefs.calendarNewEpisodesScope
+        : legacyEpisodes,
+  };
+}
+
+export function toLegacyCalendarNotificationMode(
+  settings: CalendarNotificationSettings
+): CalendarNotificationMode {
+  if (settings.seriesStartsScope === 'all' && settings.newEpisodesScope === 'all') {
+    return 'all';
+  }
+  if (settings.seriesStartsScope === 'all' && settings.newEpisodesScope === 'favorites') {
+    return 'all_new_series';
+  }
+  if (settings.seriesStartsScope === 'favorites' && settings.newEpisodesScope === 'all') {
+    return 'all_new_episodes';
+  }
+  return 'favorites_all';
 }
 
 export const DEFAULT_HOME_ROW_ORDER: HomeRowKey[] = [
@@ -879,6 +927,8 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerTvUpscalingFilter: 'sharpen',
   playerMobileEnhanceEnabled: false,
   playerMobileEnhanceFilter: 'sharpen',
+  calendarSeriesStartsScope: 'favorites',
+  calendarNewEpisodesScope: 'favorites',
   calendarNotificationMode: 'favorites_all',
   filmNotificationMode: 'favorites',
   batterySaver: DEFAULT_BATTERY_SAVER_CONFIG,

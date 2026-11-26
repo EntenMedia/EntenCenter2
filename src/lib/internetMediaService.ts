@@ -1,9 +1,11 @@
 import {
   MEDIA_ERROR_REASON_OPTIONS,
+  resolveCalendarNotificationSettings,
   type AdminBroadcastNotificationSummary,
   type AdminMediaErrorReport,
   type AdminNotificationMessageType,
   type CalendarNotificationMode,
+  type CalendarNotificationSettings,
   type CalendarRelease,
   type FilmGroundSource,
   type FilmNotificationMode,
@@ -1686,11 +1688,30 @@ function matchSeriesOnNas(seriesTitle: string, libraryItems: NasMediaItem[]): Ca
   };
 }
 
+const DEFAULT_CALENDAR_SCOPES: CalendarNotificationSettings = {
+  seriesStartsScope: 'favorites',
+  newEpisodesScope: 'favorites',
+};
+
+function normalizeCalendarScopes(
+  modeOrSettings?: CalendarNotificationSettings | CalendarNotificationMode
+): CalendarNotificationSettings {
+  if (!modeOrSettings) return DEFAULT_CALENDAR_SCOPES;
+  if (typeof modeOrSettings === 'string') {
+    return resolveCalendarNotificationSettings({ calendarNotificationMode: modeOrSettings });
+  }
+  return {
+    seriesStartsScope: modeOrSettings.seriesStartsScope === 'all' ? 'all' : 'favorites',
+    newEpisodesScope: modeOrSettings.newEpisodesScope === 'all' ? 'all' : 'favorites',
+  };
+}
+
 function applySeriesPrefsAndAlerts(
   rawReleases: CalendarRelease[],
   libraryItems: NasMediaItem[],
-  mode: CalendarNotificationMode
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
 ): { releases: CalendarRelease[]; alerts: NasNotification[] } {
+  const scopes = normalizeCalendarScopes(modeOrSettings);
   const prefs = readFavoritePrefs(BRIDGE_SERIES_PREFS_KEY);
   const pinnedSet = new Set(prefs.pinned.map(normalizeTitleKey));
   const mutedSet = new Set(prefs.muted.map(normalizeTitleKey));
@@ -1708,20 +1729,20 @@ function applySeriesPrefsAndAlerts(
       const isFav = !isMuted && (isManualFav || isAutoFav);
       const isAvailableNow = rel.releaseDate.slice(0, 10) <= todayIso;
 
+      const isSeriesOrSeasonStart = Boolean(rel.isSeasonPremiere || rel.episodeNumber <= 1);
       const isNewSeries = rel.seasonNumber === 1 && rel.episodeNumber <= 1;
-      const modeMatchesScope =
-        mode === 'all' ||
-        (mode === 'all_new_series' && isNewSeries) ||
-        (mode === 'all_new_episodes' && !isNewSeries) ||
-        (mode === 'favorites_all' && isFav) ||
-        (mode === 'favorites_new_series' && isFav && isNewSeries) ||
-        (mode === 'favorites_new_episodes' && isFav && !isNewSeries);
+      const activeScope = isSeriesOrSeasonStart ? scopes.seriesStartsScope : scopes.newEpisodesScope;
+      const modeMatchesScope = activeScope === 'all' ? true : isFav;
 
       if (isAvailableNow && !isMuted && modeMatchesScope) {
         newAlerts.push({
           id: `series-alert-${rel.id}`,
           seriesTitle: rel.seriesTitle,
-          info: `S${String(rel.seasonNumber).padStart(2, '0')}E${String(rel.episodeNumber).padStart(2, '0')} · ${rel.episodeTitle}`,
+          info: isNewSeries
+            ? `Neue Serie · S${String(rel.seasonNumber).padStart(2, '0')}E${String(rel.episodeNumber).padStart(2, '0')} · ${rel.episodeTitle}`
+            : isSeriesOrSeasonStart
+              ? `Staffelstart · S${String(rel.seasonNumber).padStart(2, '0')}E${String(rel.episodeNumber).padStart(2, '0')} · ${rel.episodeTitle}`
+              : `Neue Folge · S${String(rel.seasonNumber).padStart(2, '0')}E${String(rel.episodeNumber).padStart(2, '0')} · ${rel.episodeTitle}`,
           provider: rel.provider,
           releaseDate: rel.releaseDate,
           releaseId: rel.id,
@@ -1764,7 +1785,7 @@ function applySeriesPrefsAndAlerts(
 
 export function readCachedSeriesCalendarBridge(
   libraryItems: NasMediaItem[],
-  mode: CalendarNotificationMode = 'favorites_all'
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode = DEFAULT_CALENDAR_SCOPES
 ): SeriesCalendarResponse {
   const manual = readManualSeriesBridge();
   let cachedList: CalendarRelease[] = [];
@@ -1800,7 +1821,11 @@ export function readCachedSeriesCalendarBridge(
   for (const item of [...manual, ...cachedList]) {
     if (item?.id && !merged.has(item.id)) merged.set(item.id, item);
   }
-  const applied = applySeriesPrefsAndAlerts(Array.from(merged.values()), libraryItems, mode);
+  const applied = applySeriesPrefsAndAlerts(
+    Array.from(merged.values()),
+    libraryItems,
+    modeOrSettings
+  );
   return {
     ...applied,
     sources,
@@ -1812,7 +1837,7 @@ export function readCachedSeriesCalendarBridge(
 
 export async function fetchLiveSeriesCalendarBridge(
   libraryItems: NasMediaItem[],
-  mode: CalendarNotificationMode = 'favorites_all'
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode = DEFAULT_CALENDAR_SCOPES
 ): Promise<SeriesCalendarResponse> {
   const todayDate = new Date();
   const todayIso = todayDate.toISOString().slice(0, 10);
@@ -2028,14 +2053,14 @@ export async function fetchLiveSeriesCalendarBridge(
     }
   }
   if (rawList.length === 0) {
-    const cached = readCachedSeriesCalendarBridge(libraryItems, mode);
+    const cached = readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
     return {
       ...cached,
       fetchWarning:
         'Serienkalender konnte aktuell nicht aus dem Internet geladen werden (Internetzugriff prüfen).',
     };
   }
-  const applied = applySeriesPrefsAndAlerts(rawList, libraryItems, mode);
+  const applied = applySeriesPrefsAndAlerts(rawList, libraryItems, modeOrSettings);
   return {
     ...applied,
     sources,
@@ -2196,7 +2221,7 @@ export function addManualSeriesBridge(
     fsk?: FskLevel;
   },
   libraryItems: NasMediaItem[],
-  mode: CalendarNotificationMode
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
 ): { releases: CalendarRelease[]; alerts: NasNotification[] } {
   const cleanTitle = input.title.trim();
   const id = `manual-${Date.now()}-${normalizeTitleKey(cleanTitle).replace(/\s+/g, '-').slice(0, 20)}`;
@@ -2241,23 +2266,23 @@ export function addManualSeriesBridge(
 
   const manualList = readManualSeriesBridge();
   saveManualSeriesBridge([entry, ...manualList]);
-  return readCachedSeriesCalendarBridge(libraryItems, mode);
+  return readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
 }
 
 export function deleteManualSeriesBridge(
   releaseId: string,
   libraryItems: NasMediaItem[],
-  mode: CalendarNotificationMode
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
 ): { releases: CalendarRelease[]; alerts: NasNotification[] } {
   saveManualSeriesBridge(readManualSeriesBridge().filter((r) => r.id !== releaseId));
-  return readCachedSeriesCalendarBridge(libraryItems, mode);
+  return readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
 }
 
 export function toggleSeriesFavoriteBridge(
   seriesTitle: string,
   action: 'pin' | 'mute' | 'auto',
   libraryItems: NasMediaItem[],
-  mode: CalendarNotificationMode
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
 ): { releases: CalendarRelease[]; alerts: NasNotification[] } {
   const key = normalizeTitleKey(seriesTitle);
   const prefs = readFavoritePrefs(BRIDGE_SERIES_PREFS_KEY);
@@ -2277,15 +2302,15 @@ export function toggleSeriesFavoriteBridge(
     pinned: Array.from(pinned),
     muted: Array.from(muted),
   });
-  return readCachedSeriesCalendarBridge(libraryItems, mode);
+  return readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
 }
 
 export function simulateSeriesReleaseBridge(
   releaseId: string,
   libraryItems: NasMediaItem[],
-  mode: CalendarNotificationMode
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
 ): { releases: CalendarRelease[]; alerts: NasNotification[] } {
-  const cur = readCachedSeriesCalendarBridge(libraryItems, mode);
+  const cur = readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
   const target = cur.releases.find((r) => r.id === releaseId);
   if (!target) return cur;
 
@@ -2299,18 +2324,27 @@ export function simulateSeriesReleaseBridge(
       // ignore
     }
   }
-  const alert: NasNotification = {
-    id: `series-sim-${releaseId}-${Date.now()}`,
-    seriesTitle: target.seriesTitle,
-    info: `Neue Folge verfügbar: S${String(target.seasonNumber).padStart(2, '0')}E${String(target.episodeNumber).padStart(2, '0')} · ${target.episodeTitle}`,
-    provider: target.provider,
-    releaseDate: target.releaseDate,
-    releaseId: target.id,
-    createdAt: new Date().toISOString(),
-    read: false,
-    triggerType: 'manual_favorite',
-  };
-  const alerts = appendUniqueNotifications([alert]);
+  const scopes = normalizeCalendarScopes(modeOrSettings);
+  const isSeriesOrSeasonStart = Boolean(target.isSeasonPremiere || target.episodeNumber <= 1);
+  const activeScope = isSeriesOrSeasonStart ? scopes.seriesStartsScope : scopes.newEpisodesScope;
+  const shouldEmit =
+    target.favorite.source !== 'none' ||
+    (activeScope === 'all' && target.favorite.reason !== 'Benachrichtigungen deaktiviert');
+  const alerts = shouldEmit
+    ? appendUniqueNotifications([
+        {
+          id: `series-sim-${releaseId}-${Date.now()}`,
+          seriesTitle: target.seriesTitle,
+          info: `${isSeriesOrSeasonStart ? 'Staffel-/Serienstart' : 'Neue Folge'} verfügbar: S${String(target.seasonNumber).padStart(2, '0')}E${String(target.episodeNumber).padStart(2, '0')} · ${target.episodeTitle}`,
+          provider: target.provider,
+          releaseDate: target.releaseDate,
+          releaseId: target.id,
+          createdAt: new Date().toISOString(),
+          read: false,
+          triggerType: target.favorite.source === 'manual' ? 'manual_favorite' : 'auto_favorite',
+        },
+      ])
+    : cur.alerts;
   return { releases: updated, alerts };
 }
 

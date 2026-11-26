@@ -66,7 +66,7 @@ import {
   AskDuckCollectionType,
   AskDuckMode,
   AskDuckResponse,
-  CalendarNotificationMode,
+  CalendarNotificationSettings,
   CalendarRelease,
   DeepNetworkDiagnosticsResult,
   DEFAULT_AUTO_THEME_CONFIG,
@@ -98,10 +98,12 @@ import {
   OfflineDownloadEntry,
   OfflineDownloadProgress,
   PlaybackQueueItem,
+  resolveCalendarNotificationSettings,
   SeriesCalendarResponse,
   SeriesLookupCandidate,
   SmartHomeRemoteState,
   SyncMode,
+  toLegacyCalendarNotificationMode,
   UserPreferences,
   WatchStatistics,
   getStarRatingWeightMultiplier,
@@ -462,8 +464,11 @@ function readStoredPreferences(): UserPreferences {
       playerMobileEnhanceEnabled: parsed.playerMobileEnhanceEnabled === true,
       playerMobileEnhanceFilter:
         parsed.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen',
-      calendarNotificationMode:
-        parsed.calendarNotificationMode ?? DEFAULT_USER_PREFERENCES.calendarNotificationMode,
+      calendarSeriesStartsScope: resolveCalendarNotificationSettings(parsed).seriesStartsScope,
+      calendarNewEpisodesScope: resolveCalendarNotificationSettings(parsed).newEpisodesScope,
+      calendarNotificationMode: toLegacyCalendarNotificationMode(
+        resolveCalendarNotificationSettings(parsed)
+      ),
       filmNotificationMode:
         parsed.filmNotificationMode ?? DEFAULT_USER_PREFERENCES.filmNotificationMode,
       batterySaver: normalizeBatterySaverConfig(
@@ -2231,9 +2236,9 @@ export default function App() {
         setNotifications(nextBridgeNotifications);
 
         const prefsNow = readStoredPreferences();
-        const calMode = prefsNow.calendarNotificationMode ?? 'favorites_all';
+        const calScopes = resolveCalendarNotificationSettings(prefsNow);
         const filmMode = prefsNow.filmNotificationMode ?? 'favorites';
-        const cachedCal = readCachedSeriesCalendarBridge(initialBridgeItems, calMode);
+        const cachedCal = readCachedSeriesCalendarBridge(initialBridgeItems, calScopes);
         if (cachedCal.releases.length > 0) {
           applySeriesCalendarPayload(cachedCal);
         }
@@ -2245,7 +2250,7 @@ export default function App() {
 
         // Live-Internet-Daten (Filmstarts, Serienkalender & Inhaltsanreicherung) im Hintergrund laden
         if (!batterySaverPauseSyncRef.current || cachedCal.releases.length === 0) {
-          void fetchLiveSeriesCalendarBridge(initialBridgeItems, calMode)
+          void fetchLiveSeriesCalendarBridge(initialBridgeItems, calScopes)
             .then((liveCal) => {
               if (liveCal.releases.length > 0) {
                 applySeriesCalendarPayload(liveCal);
@@ -5804,7 +5809,7 @@ export default function App() {
       if (isLocalFallbackToken(token)) {
         const data = await fetchLiveSeriesCalendarBridge(
           libraryItems,
-          preferences.calendarNotificationMode ?? 'favorites_all'
+          resolveCalendarNotificationSettings(preferences)
         );
         applySeriesCalendarPayload(data);
         return;
@@ -5839,7 +5844,7 @@ export default function App() {
         seriesTitle,
         action,
         libraryItems,
-        preferences.calendarNotificationMode ?? 'favorites_all'
+        resolveCalendarNotificationSettings(preferences)
       );
       applySeriesCalendarPayload(next);
       return;
@@ -5861,7 +5866,7 @@ export default function App() {
       const next = simulateSeriesReleaseBridge(
         releaseId,
         libraryItems,
-        preferences.calendarNotificationMode ?? 'favorites_all'
+        resolveCalendarNotificationSettings(preferences)
       );
       applySeriesCalendarPayload(next);
       setNotificationsOpen(true);
@@ -5903,7 +5908,7 @@ export default function App() {
       const next = addManualSeriesBridge(
         input,
         libraryItems,
-        preferences.calendarNotificationMode ?? 'favorites_all'
+        resolveCalendarNotificationSettings(preferences)
       );
       applySeriesCalendarPayload(next);
       return;
@@ -5925,7 +5930,7 @@ export default function App() {
       const next = deleteManualSeriesBridge(
         releaseId,
         libraryItems,
-        preferences.calendarNotificationMode ?? 'favorites_all'
+        resolveCalendarNotificationSettings(preferences)
       );
       applySeriesCalendarPayload(next);
       return;
@@ -5940,20 +5945,32 @@ export default function App() {
     }
   };
 
-  const handleUpdateCalendarNotificationMode = async (mode: CalendarNotificationMode) => {
+  const handleUpdateCalendarNotificationScopes = async (
+    nextScopes: CalendarNotificationSettings
+  ) => {
     if (!token) return;
+    const legacyMode = toLegacyCalendarNotificationMode(nextScopes);
     if (isLocalFallbackToken(token)) {
-      const updatedPrefs = { ...preferences, calendarNotificationMode: mode };
+      const updatedPrefs: UserPreferences = {
+        ...preferences,
+        calendarSeriesStartsScope: nextScopes.seriesStartsScope,
+        calendarNewEpisodesScope: nextScopes.newEpisodesScope,
+        calendarNotificationMode: legacyMode,
+      };
       persistStoredPreferences(updatedPrefs);
       setPreferences(updatedPrefs);
-      const next = readCachedSeriesCalendarBridge(libraryItems, mode);
+      const next = readCachedSeriesCalendarBridge(libraryItems, nextScopes);
       applySeriesCalendarPayload(next);
       return;
     }
     const res = await fetch('/api/nas/preferences', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...authHeaders },
-      body: JSON.stringify({ calendarNotificationMode: mode }),
+      body: JSON.stringify({
+        calendarSeriesStartsScope: nextScopes.seriesStartsScope,
+        calendarNewEpisodesScope: nextScopes.newEpisodesScope,
+        calendarNotificationMode: legacyMode,
+      }),
     });
     if (res.ok) {
       const savedPrefs = (await res.json()) as UserPreferences;
@@ -6452,7 +6469,7 @@ export default function App() {
           // Kalender & Filmstarts NAS-Abgleich aktualisieren
           const nextCal = readCachedSeriesCalendarBridge(
             playableList,
-            preferences.calendarNotificationMode ?? 'favorites_all'
+            resolveCalendarNotificationSettings(preferences)
           );
           if (nextCal.releases.length > 0) applySeriesCalendarPayload(nextCal);
           const nextFilms = readCachedFilmstartsBridge(
@@ -8874,6 +8891,13 @@ export default function App() {
               calendarReleases={calendarReleases}
               filmStarts={filmStarts}
               calendarNotificationMode={preferences.calendarNotificationMode ?? 'favorites_all'}
+              calendarSeriesStartsScope={
+                resolveCalendarNotificationSettings(preferences).seriesStartsScope
+              }
+              calendarNewEpisodesScope={
+                resolveCalendarNotificationSettings(preferences).newEpisodesScope
+              }
+              onUpdateCalendarNotificationScopes={handleUpdateCalendarNotificationScopes}
               filmNotificationMode={preferences.filmNotificationMode ?? 'favorites'}
               homeSectionOrder={preferences.homeSectionOrder}
               hiddenHomeSections={preferences.hiddenHomeSections ?? []}
@@ -8960,8 +8984,13 @@ export default function App() {
                 fetchWarning={calendarWarning}
                 refreshing={calendarRefreshing}
                 userFskLimit={user.fskLimit ?? 18}
-                notificationMode={preferences.calendarNotificationMode ?? 'favorites_all'}
-                onUpdateNotificationMode={handleUpdateCalendarNotificationMode}
+                seriesStartsScope={
+                  resolveCalendarNotificationSettings(preferences).seriesStartsScope
+                }
+                newEpisodesScope={
+                  resolveCalendarNotificationSettings(preferences).newEpisodesScope
+                }
+                onUpdateNotificationScopes={handleUpdateCalendarNotificationScopes}
                 onRefreshFromInternet={handleRefreshSeriesCalendar}
                 onToggleFavorite={handleToggleFavorite}
                 onSimulateReleaseNow={handleSimulateReleaseNow}

@@ -65,6 +65,8 @@ import {
   AskDuckResponse,
   AudioPlayerMode,
   CalendarNotificationMode,
+  CalendarNotificationScope,
+  CalendarNotificationSettings,
   CalendarRelease,
   DEFAULT_HOME_ROW_ORDER,
   DuckRecommendationData,
@@ -88,6 +90,7 @@ import {
   SeriesMissingSeasonInfo,
   isMediaItemEligibleForRating,
   normalizeMediaStarRating,
+  resolveCalendarNotificationSettings,
 } from '../types/marcente';
 import { useDeviceDisplay } from '../lib/deviceDisplay';
 import { parseSeriesEpisodeInfo } from '../lib/mediaGrouping';
@@ -112,6 +115,9 @@ interface MediaLibraryViewProps {
   calendarReleases: CalendarRelease[];
   filmStarts?: FilmStartRelease[];
   calendarNotificationMode?: CalendarNotificationMode;
+  calendarSeriesStartsScope?: CalendarNotificationScope;
+  calendarNewEpisodesScope?: CalendarNotificationScope;
+  onUpdateCalendarNotificationScopes?: (settings: CalendarNotificationSettings) => Promise<void>;
   filmNotificationMode?: FilmNotificationMode;
   homeSectionOrder?: HomeRowKey[];
   hiddenHomeSections?: HomeToggleKey[];
@@ -576,6 +582,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   calendarReleases,
   filmStarts = [],
   calendarNotificationMode = 'favorites_all',
+  calendarSeriesStartsScope,
+  calendarNewEpisodesScope,
+  onUpdateCalendarNotificationScopes,
   filmNotificationMode = 'favorites',
   homeSectionOrder = DEFAULT_HOME_ROW_ORDER,
   hiddenHomeSections = [],
@@ -626,6 +635,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const preferredSeasonForMediaRef = useRef<{ mediaId: string; season: number } | null>(null);
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
   const [duckRadarIndex, setDuckRadarIndex] = useState(0);
+  const [savingRadarNotif, setSavingRadarNotif] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<CategoryKey>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [sortOption, setSortOption] = useState<SortOption>('alpha_asc');
@@ -1757,47 +1767,61 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
   };
 
-  const seriesFavoritesOnly =
-    calendarNotificationMode === 'favorites_all' ||
-    calendarNotificationMode === 'favorites_new_series' ||
-    calendarNotificationMode === 'favorites_new_episodes';
-  const seriesOnlyNewSeries =
-    calendarNotificationMode === 'favorites_new_series' ||
-    calendarNotificationMode === 'all_new_series';
-  const seriesOnlyNewEpisodes =
-    calendarNotificationMode === 'favorites_new_episodes' ||
-    calendarNotificationMode === 'all_new_episodes';
+  const resolvedRadarScopes = useMemo(
+    () =>
+      resolveCalendarNotificationSettings({
+        calendarSeriesStartsScope,
+        calendarNewEpisodesScope,
+        calendarNotificationMode,
+      }),
+    [calendarSeriesStartsScope, calendarNewEpisodesScope, calendarNotificationMode]
+  );
+  const seriesStartsFavoritesOnly = resolvedRadarScopes.seriesStartsScope === 'favorites';
+  const newEpisodesFavoritesOnly = resolvedRadarScopes.newEpisodesScope === 'favorites';
   const filmFavoritesOnly = filmNotificationMode === 'favorites';
 
+  const handleUpdateRadarScope = async (
+    key: 'seriesStartsScope' | 'newEpisodesScope',
+    nextScope: CalendarNotificationScope
+  ) => {
+    if (!onUpdateCalendarNotificationScopes || savingRadarNotif) return;
+    if (resolvedRadarScopes[key] === nextScope) return;
+    setSavingRadarNotif(true);
+    try {
+      await onUpdateCalendarNotificationScopes({
+        ...resolvedRadarScopes,
+        [key]: nextScope,
+      });
+    } finally {
+      setSavingRadarNotif(false);
+    }
+  };
+
   const duckRadarSeriesStarts = useMemo(() => {
-    if (seriesOnlyNewEpisodes) return [];
     return calendarReleases
       .filter((rel) => {
         if (!isWithinReleaseDisplayWindow(rel.releaseDate)) return false;
         if ((rel.fsk ?? 0) > userFskLimit) return false;
-        if (seriesFavoritesOnly && !rel.favorite.isFavorite) return false;
-        if (seriesOnlyNewSeries) {
-          return rel.seasonNumber === 1 && rel.episodeNumber === 1;
-        }
-        return rel.isSeasonPremiere || !rel.isAvailableNow;
+        const isStart = Boolean(rel.isSeasonPremiere || rel.episodeNumber <= 1);
+        if (!isStart) return false;
+        if (seriesStartsFavoritesOnly && !rel.favorite.isFavorite) return false;
+        return true;
       })
       .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate));
-  }, [calendarReleases, userFskLimit, seriesFavoritesOnly, seriesOnlyNewSeries, seriesOnlyNewEpisodes]);
+  }, [calendarReleases, userFskLimit, seriesStartsFavoritesOnly]);
 
   const duckRadarNewEpisodes = useMemo(() => {
-    if (seriesOnlyNewSeries) return [];
     return calendarReleases
       .filter((rel) => {
         if (!isWithinReleaseDisplayWindow(rel.releaseDate)) return false;
         if ((rel.fsk ?? 0) > userFskLimit) return false;
-        if (seriesFavoritesOnly && !rel.favorite.isFavorite) return false;
-        if (seriesOnlyNewEpisodes) {
-          return !(rel.seasonNumber === 1 && rel.episodeNumber === 1) && rel.isAvailableNow;
-        }
-        return rel.isAvailableNow;
+        const isStart = Boolean(rel.isSeasonPremiere || rel.episodeNumber <= 1);
+        if (isStart || !rel.isAvailableNow) return false;
+        if (newEpisodesFavoritesOnly && !rel.favorite.isFavorite) return false;
+        return true;
       })
       .sort((a, b) => b.releaseDate.localeCompare(a.releaseDate));
-  }, [calendarReleases, userFskLimit, seriesFavoritesOnly, seriesOnlyNewSeries, seriesOnlyNewEpisodes]);
+  }, [calendarReleases, userFskLimit, newEpisodesFavoritesOnly]);
 
   const duckRadarFilmStarts = useMemo(
     () =>
@@ -3285,15 +3309,10 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   );
 
   const renderDuckRadarSection = () => {
-    const seriesNotifLabelMap: Record<CalendarNotificationMode, string> = {
-      favorites_all: 'Nur für Favoriten',
-      favorites_new_series: 'Nur für Favoriten neue Serien',
-      favorites_new_episodes: 'Nur für Favoriten neue Folgen',
-      all: 'Alle',
-      all_new_series: 'Alle nur neue Serien',
-      all_new_episodes: 'Alle nur neue Folgen',
-    };
-    const seriesNotifLabel = seriesNotifLabelMap[calendarNotificationMode];
+    const seriesStartsScopeLabel =
+      resolvedRadarScopes.seriesStartsScope === 'all' ? 'Für alle' : 'Nur für Favoriten';
+    const newEpisodesScopeLabel =
+      resolvedRadarScopes.newEpisodesScope === 'all' ? 'Für alle' : 'Nur für Favoriten';
     const filmNotifLabel = filmFavoritesOnly ? 'Nur für Favoriten' : 'Alle';
 
     const radarCardTabs = [
@@ -3319,7 +3338,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 Enten-Radar
               </h2>
               <span className="px-2 py-0.5 rounded bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
-                Serien: <strong className="text-amber-300 font-medium">{seriesNotifLabel}</strong>
+                1. Neustarts &amp; Staffelstarts:{' '}
+                <strong className="text-amber-300 font-medium">{seriesStartsScopeLabel}</strong>
+              </span>
+              <span className="px-2 py-0.5 rounded bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                2. Neue Folgen:{' '}
+                <strong className="text-amber-300 font-medium">{newEpisodesScopeLabel}</strong>
               </span>
               <span className="px-2 py-0.5 rounded bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
                 Filmstarts: <strong className="text-amber-300 font-medium">{filmNotifLabel}</strong>
@@ -3366,6 +3390,99 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           </div>
         </div>
 
+        {/* Benachrichtigungseinstellungen direkt beim Punkt Serienkalender & Filmstarts Enten-Radar */}
+        <div className="rounded-xl bg-[#121722] border border-slate-800/90 p-3.5 sm:p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Bell className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="text-xs font-semibold text-white">
+                Benachrichtigungseinstellungen (Serienkalender)
+              </span>
+            </div>
+            {savingRadarNotif && (
+              <span className="text-[11px] text-amber-300">Speichere Auswahl...</span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white">
+                  1. Serien-Neustarts und Staffelstarts
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  {resolvedRadarScopes.seriesStartsScope === 'favorites'
+                    ? 'Nur für Favoriten eine Benachrichtigung erhalten'
+                    : 'Für alle eine Benachrichtigung erhalten'}
+                </p>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="1. Serien-Neustarts und Staffelstarts"
+                className="flex items-center gap-1 p-1 rounded-lg bg-[#121722] border border-slate-800 shrink-0"
+              >
+                {(['favorites', 'all'] as const).map((scopeOpt) => {
+                  const selected = resolvedRadarScopes.seriesStartsScope === scopeOpt;
+                  return (
+                    <button
+                      key={scopeOpt}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={savingRadarNotif || !onUpdateCalendarNotificationScopes}
+                      onClick={() => void handleUpdateRadarScope('seriesStartsScope', scopeOpt)}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        selected
+                          ? 'bg-amber-400 text-slate-950 font-semibold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {scopeOpt === 'favorites' ? 'Nur für Favoriten' : 'Für alle'}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white">2. Neue Folgen</p>
+                <p className="text-[11px] text-slate-400">
+                  {resolvedRadarScopes.newEpisodesScope === 'favorites'
+                    ? 'Nur für Favoriten eine Benachrichtigung erhalten'
+                    : 'Für alle eine Benachrichtigung erhalten'}
+                </p>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="2. Neue Folgen"
+                className="flex items-center gap-1 p-1 rounded-lg bg-[#121722] border border-slate-800 shrink-0"
+              >
+                {(['favorites', 'all'] as const).map((scopeOpt) => {
+                  const selected = resolvedRadarScopes.newEpisodesScope === scopeOpt;
+                  return (
+                    <button
+                      key={scopeOpt}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={savingRadarNotif || !onUpdateCalendarNotificationScopes}
+                      onClick={() => void handleUpdateRadarScope('newEpisodesScope', scopeOpt)}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        selected
+                          ? 'bg-amber-400 text-slate-950 font-semibold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {scopeOpt === 'favorites' ? 'Nur für Favoriten' : 'Für alle'}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+
         {/* Horizontaler Slider mit den drei Enten-Radar-Karten */}
         <div
           ref={duckRadarTrackRef}
@@ -3408,11 +3525,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
               {duckRadarSeriesStarts.length === 0 ? (
                 <p className="text-xs text-slate-400 py-4">
-                  {seriesOnlyNewEpisodes
-                    ? `Ausgeblendet durch Benachrichtigungseinstellung („${seriesNotifLabel}“).`
-                    : seriesFavoritesOnly
-                      ? 'Aktuell keine favorisierten Serienstarts im Serienkalender.'
-                      : 'Aktuell keine Serienstarts im Serienkalender eingetragen.'}
+                  {seriesStartsFavoritesOnly
+                    ? 'Aktuell keine favorisierten Serien-Neustarts oder Staffelstarts im Serienkalender.'
+                    : 'Aktuell keine Serien-Neustarts oder Staffelstarts im Serienkalender eingetragen.'}
                 </p>
               ) : (
                 <div className="space-y-2">
@@ -3506,11 +3621,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
               {duckRadarNewEpisodes.length === 0 ? (
                 <p className="text-xs text-slate-400 py-4">
-                  {seriesOnlyNewSeries
-                    ? `Ausgeblendet durch Benachrichtigungseinstellung („${seriesNotifLabel}“).`
-                    : seriesFavoritesOnly
-                      ? 'Aktuell keine neuen Folgen deiner favorisierten Serien verfügbar.'
-                      : 'Aktuell keine neuen Folgen im Serienkalender verfügbar.'}
+                  {newEpisodesFavoritesOnly
+                    ? 'Aktuell keine neuen Folgen deiner favorisierten Serien verfügbar.'
+                    : 'Aktuell keine neuen Folgen im Serienkalender verfügbar.'}
                 </p>
               ) : (
                 <div className="space-y-2">
