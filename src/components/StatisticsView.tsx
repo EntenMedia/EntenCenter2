@@ -952,19 +952,19 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
           return (
             <div
-              className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))]"
+              className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))] overflow-hidden"
               onClick={() => setSelectedInfoEntry(null)}
             >
               <div
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby="history-infocard-title"
-                className="w-full max-w-[min(52rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+                className="w-full max-w-[min(52rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(52rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
                 onClick={(e) => e.stopPropagation()}
               >
                 {/* Kopfzeile */}
-                <div className="shrink-0 px-4 sm:px-6 py-3 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
-                  <div className="min-w-0">
+                <div className="shrink-0 px-3.5 sm:px-6 py-3 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3 min-w-0">
+                  <div className="min-w-0 flex-1">
                     <p className="text-[11px] font-medium text-amber-400 truncate tabular-nums">
                       {kind === 'series' ? 'Serie' : kind === 'movie' ? 'Film' : 'Medium'}
                       {year ? ` · ${year}` : ''}
@@ -1017,9 +1017,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                 </div>
 
                 {/* Inhalt */}
-                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-                  <div className="flex flex-col sm:flex-row border-b border-slate-800/80">
-                    <div className="w-32 sm:w-44 aspect-[3/4] sm:aspect-auto sm:min-h-[230px] mx-auto sm:mx-0 mt-4 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0">
+                <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain">
+                  <div className="flex flex-col sm:flex-row border-b border-slate-800/80 min-w-0 w-full">
+                    <div className="w-28 sm:w-44 max-w-[55vw] aspect-[3/4] sm:aspect-auto sm:min-h-[230px] mx-auto sm:mx-0 mt-3.5 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0">
                       <img
                         src={activeModalCover}
                         alt={title}
@@ -1034,8 +1034,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                       />
                     </div>
 
-                    <div className="flex-1 p-4 sm:p-6 flex flex-col justify-between gap-4 min-w-0">
-                      <div className="space-y-3">
+                    <div className="flex-1 p-3.5 sm:p-6 flex flex-col justify-between gap-4 min-w-0 max-w-full">
+                      <div className="space-y-3 min-w-0 w-full">
                         {/* Angeschaute Folge (falls Einzelfolgen-Eintrag) */}
                         {epCode && (
                           <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 space-y-1">
@@ -1118,7 +1118,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
                         {/* Inhaltsangabe */}
                         {synopsis ? (
-                          <p className="text-sm text-slate-200 leading-relaxed">{synopsis}</p>
+                          <p className="text-sm text-slate-200 leading-relaxed break-words [overflow-wrap:anywhere]">
+                            {synopsis}
+                          </p>
                         ) : (
                           <p className="text-xs text-slate-400 flex items-center gap-1.5 italic">
                             <Info className="w-3.5 h-3.5 text-slate-500 shrink-0" />
@@ -1129,19 +1131,21 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                         )}
 
                         {/* Details Grid */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300 pt-1">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300 pt-1 min-w-0">
                           {codec && (
-                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                               <span className="text-slate-500 block">Format / Codec</span>
-                              <span className="font-mono text-slate-200">{codec}</span>
+                              <span className="font-mono text-slate-200 block break-words [overflow-wrap:anywhere]">
+                                {codec}
+                              </span>
                             </div>
                           )}
                           {(audioTracks?.length || totalDuration) && (
-                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                               <span className="text-slate-500 block">
                                 {audioTracks?.length ? 'Tonspuren' : 'Laufzeit'}
                               </span>
-                              <span className="truncate block text-slate-200">
+                              <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
                                 {audioTracks?.length
                                   ? audioTracks.join(', ')
                                   : `${totalDuration} Min.`}
@@ -1149,58 +1153,66 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                             </div>
                           )}
                           {director && (
-                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                               <span className="text-slate-500 flex items-center gap-1">
-                                <Clapperboard className="w-3 h-3 text-amber-400" />
+                                <Clapperboard className="w-3 h-3 text-amber-400 shrink-0" />
                                 <span>Regie / Schöpfer</span>
                               </span>
-                              <span className="truncate block text-slate-200">{director}</span>
+                              <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
+                                {director}
+                              </span>
                             </div>
                           )}
                           {studio && (
-                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                               <span className="text-slate-500 flex items-center gap-1">
-                                <Building2 className="w-3 h-3 text-amber-400" />
+                                <Building2 className="w-3 h-3 text-amber-400 shrink-0" />
                                 <span>Produktionsstudio</span>
                               </span>
-                              <span className="truncate block text-slate-200">{studio}</span>
+                              <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
+                                {studio}
+                              </span>
                             </div>
                           )}
                           {cast && cast.length > 0 && (
-                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 sm:col-span-2">
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 sm:col-span-2 min-w-0 overflow-hidden">
                               <span className="text-slate-500 flex items-center gap-1">
-                                <Users className="w-3 h-3 text-amber-400" />
+                                <Users className="w-3 h-3 text-amber-400 shrink-0" />
                                 <span>Besetzung / Mitwirkende</span>
                               </span>
-                              <span className="block text-slate-200">{cast.join(', ')}</span>
+                              <span className="block text-slate-200 break-words [overflow-wrap:anywhere]">
+                                {cast.join(', ')}
+                              </span>
                             </div>
                           )}
                         </div>
 
                         {nasPath && (
-                          <p className="text-xs text-slate-400 flex items-center gap-1.5 font-mono truncate">
+                          <p className="text-xs text-slate-400 flex items-center gap-1.5 font-mono min-w-0 max-w-full overflow-hidden">
                             <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            <span className="truncate">
+                            <span className="truncate min-w-0 flex-1">
                               {kind === 'series' ? nasPath.replace(/\/[^/]+$/, '/') : nasPath}
                             </span>
                           </p>
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70">
-                        <span className="text-xs text-slate-400 flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70 min-w-0 max-w-full">
+                        <span className="text-xs text-slate-400 flex items-center gap-1.5 min-w-0">
                           <HardDrive className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          {isDeletedFromNas
-                            ? 'Nicht mehr auf dem NAS (Verlaufs-Schnappschuss)'
-                            : liveItem?.kind === 'series'
-                              ? `${liveItem.episodes?.length ?? liveItem.totalEpisodes ?? 0} Folgen auf dem NAS verfügbar`
-                              : totalDuration
-                                ? `Laufzeit: ${totalDuration} Min.`
-                                : 'Auf dem NAS verfügbar'}
+                          <span>
+                            {isDeletedFromNas
+                              ? 'Nicht mehr auf dem NAS (Verlaufs-Schnappschuss)'
+                              : liveItem?.kind === 'series'
+                                ? `${liveItem.episodes?.length ?? liveItem.totalEpisodes ?? 0} Folgen auf dem NAS verfügbar`
+                                : totalDuration
+                                  ? `Laufzeit: ${totalDuration} Min.`
+                                  : 'Auf dem NAS verfügbar'}
+                          </span>
                         </span>
 
                         {!isDeletedFromNas && liveItem && (
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                             {onPlayMediaId && (
                               <button
                                 type="button"
@@ -1214,9 +1226,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                                   setSelectedInfoEntry(null);
                                   onPlayMediaId(liveItem.id, targetEp);
                                 }}
-                                className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                                className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                               >
-                                <Play className="w-3.5 h-3.5 fill-current" />
+                                <Play className="w-3.5 h-3.5 fill-current shrink-0" />
                                 <span>{epCode ? `${epCode} abspielen` : 'Abspielen'}</span>
                               </button>
                             )}
@@ -1229,9 +1241,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                                   setSelectedInfoEntry(null);
                                   onOpenInLibrary(targetId, targetSeason);
                                 }}
-                                className="px-3.5 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                                className="px-3.5 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                               >
-                                <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                                <ExternalLink className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                 <span>In Bibliothek öffnen</span>
                               </button>
                             )}

@@ -723,14 +723,14 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
       {/* Detail-Modal */}
       {selectedFilm && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
           role="dialog"
           aria-modal="true"
           aria-labelledby="filmstart-detail-title"
           onClick={() => setSelectedFilmId(null)}
         >
           <div
-            className="w-full max-w-[min(42rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+            className="w-full max-w-[min(42rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(42rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-4 shrink-0">
@@ -753,8 +753,8 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
               </button>
             </div>
 
-            <div className="p-4 sm:p-6 flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-5">
-              <div className="flex flex-col sm:flex-row gap-5">
+            <div className="p-3.5 sm:p-6 flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain space-y-5">
+              <div className="flex flex-col sm:flex-row gap-4 sm:gap-5 min-w-0">
                 <img
                   src={selectedFilm.posterUrl || getFallbackCover(selectedFilm)}
                   alt={`Poster von ${selectedFilm.title}`}
@@ -775,15 +775,15 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                       e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                     }
                   }}
-                  className="w-32 h-48 rounded-xl object-cover border border-slate-800 shrink-0 bg-[#0B0E14]"
+                  className="w-28 sm:w-32 h-42 sm:h-48 mx-auto sm:mx-0 rounded-xl object-cover border border-slate-800 shrink-0 bg-[#0B0E14]"
                 />
 
-                <div className="flex-1 space-y-3 text-xs">
-                  <div className="flex flex-wrap items-center gap-2">
+                <div className="flex-1 min-w-0 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="px-2.5 py-1 rounded bg-slate-800 text-slate-200 font-medium">
                       {getRegionLabel(selectedFilm.region)}
                     </span>
-                    <span className="px-2.5 py-1 rounded bg-[#0B0E14] border border-slate-800 text-amber-300">
+                    <span className="px-2.5 py-1 rounded bg-[#0B0E14] border border-slate-800 text-amber-300 max-w-full break-words">
                       {selectedFilm.channel} · {selectedFilm.providerOrDistributor}
                     </span>
                     {typeof selectedFilm.fsk === 'number' && (
@@ -793,10 +793,10 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                     )}
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800/80">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0">
+                    <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                       <p className="text-slate-400">Startdatum Deutschland (DE)</p>
-                      <p className="text-sm font-semibold text-white tabular-nums mt-0.5">
+                      <p className="text-sm font-semibold text-white tabular-nums mt-0.5 break-words">
                         {selectedFilm.releaseDateDE
                           ? formatDeDate(selectedFilm.releaseDateDE)
                           : selectedFilm.region === 'AT'
@@ -804,9 +804,9 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                             : formatDeDate(selectedFilm.releaseDate)}
                       </p>
                     </div>
-                    <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800/80">
+                    <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                       <p className="text-slate-400">Startdatum Österreich (AT)</p>
-                      <p className="text-sm font-semibold text-white tabular-nums mt-0.5">
+                      <p className="text-sm font-semibold text-white tabular-nums mt-0.5 break-words">
                         {selectedFilm.releaseDateAT
                           ? formatDeDate(selectedFilm.releaseDateAT)
                           : selectedFilm.region === 'DE'
@@ -864,12 +864,14 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 min-w-0">
                 <p className="text-xs font-semibold text-slate-300">Handlung &amp; Infos</p>
-                <p className="text-sm text-slate-200 leading-relaxed">{selectedFilm.synopsis}</p>
-                <p className="text-xs text-slate-400">Genre: {selectedFilm.genre}</p>
+                <p className="text-sm text-slate-200 leading-relaxed break-words [overflow-wrap:anywhere]">
+                  {selectedFilm.synopsis}
+                </p>
+                <p className="text-xs text-slate-400 break-words">Genre: {selectedFilm.genre}</p>
                 {selectedFilm.director && (
-                  <p className="text-xs text-slate-400">Regie: {selectedFilm.director}</p>
+                  <p className="text-xs text-slate-400 break-words">Regie: {selectedFilm.director}</p>
                 )}
               </div>
 

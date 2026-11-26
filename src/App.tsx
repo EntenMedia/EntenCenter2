@@ -8480,7 +8480,7 @@ export default function App() {
       {/* Echtzeit-NAS-Verbindungsstatus & Netzwerkanalyse (Viewport-gesichertes Modal außerhalb des sticky Headers) */}
       {nasStatusMenuOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/65 flex items-start sm:items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/65 flex items-start sm:items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
           role="dialog"
           aria-modal="true"
           aria-label="NAS-Verbindung in Echtzeit"
@@ -8490,9 +8490,9 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
             className={`w-full ${
               nasDeepDiagResult || nasDeepDiagLoading || nasDeepDiagError
-                ? 'max-w-[min(44rem,calc(100vw-1rem))]'
-                : 'max-w-[min(24rem,calc(100vw-1rem))]'
-            } max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/90 rounded-2xl shadow-2xl overflow-hidden flex flex-col`}
+                ? 'max-w-[min(44rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))]'
+                : 'max-w-[min(24rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))]'
+            } max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/90 rounded-2xl shadow-2xl overflow-hidden flex flex-col box-border`}
           >
             <div className="px-4 py-3 border-b border-slate-800 bg-[#0F141E] flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
@@ -9161,22 +9161,22 @@ export default function App() {
       {/* Externer Audio-Player Dialog (wenn in Profil → Audio „Externer Player“ gewählt ist) */}
       {externalAudioItem && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
           role="dialog"
           aria-modal="true"
           aria-labelledby="external-audio-title"
           onClick={() => setExternalAudioItem(null)}
         >
           <div
-            className="w-full max-w-[min(32rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-y-auto overscroll-contain shadow-2xl"
+            className="w-full max-w-[min(32rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
+            <div className="shrink-0 px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3 min-w-0">
+              <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <span className="w-8 h-8 rounded-lg bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
                   <Headphones className="w-4 h-4" />
                 </span>
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <p className="text-[11px] font-medium text-amber-400 truncate">
                     Externer Audio-Player aktiv
                   </p>
@@ -9198,8 +9198,8 @@ export default function App() {
               </button>
             </div>
 
-            <div className="p-5 space-y-4">
-              <div className="flex items-center gap-4">
+            <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain p-4 sm:p-5 space-y-4">
+              <div className="flex items-center gap-4 min-w-0">
                 <img
                   src={externalAudioItem.coverUrl}
                   alt={externalAudioItem.title}
@@ -9208,7 +9208,7 @@ export default function App() {
                   decoding="async"
                   className="w-16 h-20 rounded-xl object-cover border border-slate-800 shrink-0"
                 />
-                <div className="min-w-0 space-y-1 text-xs">
+                <div className="min-w-0 flex-1 space-y-1 text-xs">
                   <p className="text-slate-200 font-medium truncate">
                     {externalAudioItem.genre} · {externalAudioItem.year}
                   </p>
@@ -9222,10 +9222,10 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-1.5">
+              <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-1.5 min-w-0">
                 <p className="text-[11px] text-slate-400">NAS-Audiodatei</p>
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-mono text-amber-300 truncate">
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <p className="text-xs font-mono text-amber-300 truncate min-w-0 flex-1">
                     {externalAudioItem.nasPath}
                   </p>
                   <button
@@ -9248,13 +9248,13 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="flex flex-col sm:flex-row gap-2.5">
+              <div className="flex flex-col sm:flex-row gap-2.5 min-w-0">
                 <button
                   type="button"
                   onClick={() => handleLaunchExternalM3u(externalAudioItem)}
-                  className="flex-1 px-4 py-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                  className="flex-1 px-4 py-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-2 transition-colors max-w-full whitespace-normal text-center sm:whitespace-nowrap"
                 >
-                  <Download className="w-4 h-4" />
+                  <Download className="w-4 h-4 shrink-0" />
                   <span>In externem Player öffnen (.m3u)</span>
                 </button>
                 <button
@@ -9264,14 +9264,14 @@ export default function App() {
                     setExternalAudioItem(null);
                     setActivePlayerItem(enrichPlayableItemWithStreamUrl(fallback));
                   }}
-                  className="px-4 py-2.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  className="px-4 py-2.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 transition-colors max-w-full whitespace-normal text-center sm:whitespace-nowrap"
                 >
-                  <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                  <ExternalLink className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   <span>Intern abspielen</span>
                 </button>
               </div>
 
-              <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-3 text-[11px] text-slate-400">
+              <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                 <span>Einstellung aktiv: Profil → Audio → Externer Player</span>
                 <button
                   type="button"
@@ -9387,12 +9387,12 @@ export default function App() {
 
       {storagePermissionPrompt.open && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
           role="dialog"
           aria-modal="true"
           aria-labelledby="storage-consent-dialog-title"
         >
-          <div className="w-full max-w-lg rounded-2xl bg-[#121722] border border-amber-400/50 shadow-2xl p-6 space-y-4">
+          <div className="w-full max-w-[min(32rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] overflow-y-auto overflow-x-hidden overscroll-contain rounded-2xl bg-[#121722] border border-amber-400/50 shadow-2xl p-4 sm:p-6 space-y-4 box-border">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">

@@ -276,11 +276,11 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
 
     return (
       <article
-        className={`mc-card-perf group bg-[#121722] border rounded-xl overflow-hidden flex flex-col justify-between transition-colors ${
+        className={`mc-card-perf group bg-[#121722] border rounded-xl overflow-hidden flex flex-col justify-between transition-colors min-w-0 max-w-full ${
           selectionMode && isSelected
             ? 'border-amber-400 ring-2 ring-amber-400/60'
             : 'border-slate-800/80 hover:border-amber-400/60'
-        } ${compactWidth ? 'w-48 sm:w-56 shrink-0 snap-start' : 'w-full'}`}
+        } ${compactWidth ? 'w-44 sm:w-56 max-w-[75vw] shrink-0 snap-start' : 'w-full'}`}
       >
         <div
           role="button"
@@ -482,22 +482,22 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             )}
           </div>
 
-          <div className="p-3.5">
+          <div className="p-3 sm:p-3.5 min-w-0">
             <h3 className="font-display text-sm font-semibold text-white group-hover:text-amber-300 transition-colors truncate">
               {item.title}
             </h3>
-            <div className="flex items-center gap-1.5 text-xs text-slate-400 mt-1">
-              <span>{getCardKindLabel(item.kind)}</span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">{item.year}</span>
+            <div className="flex items-center gap-1.5 text-xs text-slate-400 mt-1 min-w-0 overflow-hidden">
+              <span className="shrink-0">{getCardKindLabel(item.kind)}</span>
+              <span aria-hidden="true" className="shrink-0">·</span>
+              <span className="tabular-nums shrink-0">{item.year}</span>
               {(item.kind === 'movie' || item.kind === 'series') && item.fsk !== undefined && (
                 <>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums text-slate-300">FSK {item.fsk}</span>
+                  <span aria-hidden="true" className="shrink-0">·</span>
+                  <span className="tabular-nums text-slate-300 shrink-0">FSK {item.fsk}</span>
                 </>
               )}
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{item.genre}</span>
+              <span aria-hidden="true" className="shrink-0">·</span>
+              <span className="truncate min-w-0">{item.genre}</span>
             </div>
 
             {mode === 'continue' && nextUnwatched ? (
@@ -3996,8 +3996,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         )
       ) : (
         /* Fokus-Ansicht einer einzelnen Kategorie: Links Icon-Buttons + Rechts komplettes Cover-Grid */
-        <div className="flex flex-row gap-3 sm:gap-6 items-start">
-          <aside className="w-24 sm:w-32 shrink-0 bg-[#121722] border border-slate-800/80 rounded-xl p-2 space-y-2 sticky top-[calc(5.25rem+var(--app-top-clearance,0px))]">
+        <div className="flex flex-row gap-2.5 sm:gap-6 items-start min-w-0">
+          <aside className="w-20 sm:w-32 shrink-0 bg-[#121722] border border-slate-800/80 rounded-xl p-1.5 sm:p-2 space-y-2 sticky top-[calc(5.25rem+var(--app-top-clearance,0px))]">
             {categoryRows.map((row) => {
               const Icon = row.icon;
               const active = selectedCategory === row.key;
@@ -4063,7 +4063,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </div>
             ) : (
               <div className="space-y-5">
-                <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-5">
+                <div className="grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-5">
                   {focusedItems.map((item) =>
                     renderPosterCard(
                       item,
@@ -4081,19 +4081,19 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       {/* Serien- / Medien-Menü: Informationen, Cover-Wahl, manuelle Suche & alle Folgen */}
       {selectedMedia && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))] overflow-hidden"
           onClick={() => setSelectedMediaId(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="library-detail-title"
-            className="w-full max-w-[min(56rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+            className="w-full max-w-[min(56rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(56rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Feste Kopfzeile des Detailfensters (bleibt beim Scrollen erreichbar) */}
-            <div className="shrink-0 px-4 sm:px-6 py-3 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
-              <div className="min-w-0">
+            <div className="shrink-0 px-3.5 sm:px-6 py-3 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3 min-w-0">
+              <div className="min-w-0 flex-1">
                 <p className="text-[11px] font-medium text-amber-400 truncate tabular-nums">
                   {getMediaDetailBadge(selectedMedia.kind)} · {selectedMedia.year} ·{' '}
                   {selectedMedia.genre}
@@ -4146,20 +4146,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             </div>
 
             {/* Einheitlich scrollbarer Modal-Inhalt (Info-Bereich + Cover-Wahl + Manuelle Suche + alle Folgen) */}
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
+            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain">
               {/* Oberer Info-Bereich mit Cover & Serien-/Filminfos */}
               <div
                 className={`flex ${
-                  displayInfo.isCompactHeight
+                  displayInfo.isCompactHeight && !displayInfo.isNarrowWidth
                     ? 'flex-row'
                     : 'flex-col sm:flex-row'
-                } border-b border-slate-800/80`}
+                } border-b border-slate-800/80 min-w-0 w-full`}
               >
                 <div
                   className={`${
-                    displayInfo.isCompactHeight
+                    displayInfo.isCompactHeight && !displayInfo.isNarrowWidth
                       ? 'w-28 sm:w-36 aspect-[3/4] m-3 rounded-xl'
-                      : 'w-32 sm:w-44 aspect-[3/4] sm:aspect-auto sm:min-h-[230px] mx-auto sm:mx-0 mt-4 sm:mt-0 rounded-xl sm:rounded-none'
+                      : 'w-28 sm:w-44 max-w-[55vw] aspect-[3/4] sm:aspect-auto sm:min-h-[230px] mx-auto sm:mx-0 mt-3.5 sm:mt-0 rounded-xl sm:rounded-none'
                   } overflow-hidden bg-slate-900 shrink-0`}
                 >
                   <img
@@ -4180,8 +4180,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   />
                 </div>
 
-                <div className="flex-1 p-4 sm:p-6 flex flex-col justify-between gap-4 min-w-0">
-                  <div className="space-y-3">
+                <div className="flex-1 p-3.5 sm:p-6 flex flex-col justify-between gap-4 min-w-0 max-w-full">
+                  <div className="space-y-3 min-w-0 w-full">
                     {selectedMedia.kind === 'series' && selectedMedia.seriesStatus && (
                       <div
                         role="status"
@@ -4234,20 +4234,20 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         selectedMedia.kind === 'series' ||
                         selectedMedia.kind === 'video' ||
                         selectedMedia.kind === 'music') && (
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                           <button
                             type="button"
                             onClick={() => {
                               setCoverPickerOpen((v) => !v);
                               setManualSearchOpen(false);
                             }}
-                            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                            className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap ${
                               coverPickerOpen
                                 ? 'bg-amber-400 border-amber-400 text-slate-950 font-semibold'
                                 : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:border-amber-400/60 hover:text-amber-300'
                             }`}
                           >
-                            <Images className="w-3.5 h-3.5" />
+                            <Images className="w-3.5 h-3.5 shrink-0" />
                             <span>
                               Cover wählen
                               {availableCoverOptions.length > 1
@@ -4263,13 +4263,13 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                 setManualSearchOpen((v) => !v);
                                 setCoverPickerOpen(false);
                               }}
-                              className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                              className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap ${
                                 manualSearchOpen
                                   ? 'bg-amber-400 border-amber-400 text-slate-950 font-semibold'
                                   : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:border-amber-400/60 hover:text-amber-300'
                               }`}
                             >
-                              <Globe className="w-3.5 h-3.5" />
+                              <Globe className="w-3.5 h-3.5 shrink-0" />
                               <span>
                                 {selectedMedia.kind === 'series'
                                   ? 'Serien-Infos manuell suchen'
@@ -4285,8 +4285,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       (isAdmin
                         ? Boolean(onUpdateMediaMetadata || onSelectExistingCover)
                         : Boolean(onSelectExistingCover)) && (
-                      <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3 min-w-0 max-w-full overflow-hidden">
+                        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
                           <p className="text-xs font-semibold text-white">
                             Cover-Auswahl ({availableCoverOptions.length} verfügbar)
                           </p>
@@ -4377,19 +4377,19 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
                     {/* Inline Manuelle Online-Suche für Filme & komplette Serientitel (nur Admin) */}
                     {isAdmin && manualSearchOpen && onUpdateMediaMetadata && (
-                      <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="space-y-0.5">
-                            <p className="text-xs font-semibold text-white">
+                      <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-3 min-w-0 max-w-full overflow-hidden">
+                        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+                          <div className="space-y-0.5 min-w-0">
+                            <p className="text-xs font-semibold text-white break-words">
                               Informationen &amp; Cover manuell online suchen (TMDB, iTunes DE, TVMaze &amp; Wikipedia DE)
                             </p>
                             {selectedMedia.kind === 'series' && (
-                              <p className="text-[11px] text-amber-300">
+                              <p className="text-[11px] text-amber-300 break-words">
                                 Bei Serien wird ausschließlich nach dem kompletten Serientitel gesucht — alle Folgen bleiben gruppiert erhalten.
                               </p>
                             )}
                           </div>
-                          <div className="flex items-center gap-1 bg-[#121722] border border-slate-800 rounded-lg p-0.5">
+                          <div className="flex flex-wrap items-center gap-1 bg-[#121722] border border-slate-800 rounded-lg p-0.5 max-w-full">
                             {(['movie', 'series', 'video'] as const).map((k) => (
                               <button
                                 key={k}
@@ -4514,52 +4514,56 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       </div>
                     )}
 
-                    <p className="text-sm text-slate-200 leading-relaxed">
+                    <p className="text-sm text-slate-200 leading-relaxed break-words [overflow-wrap:anywhere]">
                       {selectedMedia.synopsis}
                     </p>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300 pt-1">
-                    <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300 pt-1 min-w-0">
+                    <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                       <span className="text-slate-500 block">Format / Codec</span>
-                      <span className="font-mono text-slate-200">{selectedMedia.codec}</span>
+                      <span className="font-mono text-slate-200 block break-words [overflow-wrap:anywhere]">
+                        {selectedMedia.codec}
+                      </span>
                     </div>
-                    <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                    <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                       <span className="text-slate-500 block">
                         {selectedMedia.kind === 'image' || selectedMedia.kind === 'other'
                           ? 'Dateigröße auf NAS'
                           : 'Tonspuren'}
                       </span>
-                      <span className="truncate block">
+                      <span className="break-words [overflow-wrap:anywhere] block">
                         {selectedMedia.kind === 'image' || selectedMedia.kind === 'other'
                           ? selectedMedia.fileSize ?? 'Auf NAS gespeichert'
                           : selectedMedia.audioTracks.join(', ')}
                       </span>
                     </div>
                     {selectedMedia.studio && (
-                      <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                      <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                         <span className="text-slate-500 flex items-center gap-1">
-                          <Building2 className="w-3 h-3 text-amber-400" />
+                          <Building2 className="w-3 h-3 text-amber-400 shrink-0" />
                           <span>Produktionsstudio</span>
                         </span>
-                        <span className="truncate block text-slate-200">{selectedMedia.studio}</span>
+                        <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
+                          {selectedMedia.studio}
+                        </span>
                       </div>
                     )}
                     {selectedMedia.cast && selectedMedia.cast.length > 0 && (
-                      <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
+                      <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                         <span className="text-slate-500 flex items-center gap-1">
-                          <Users className="w-3 h-3 text-amber-400" />
+                          <Users className="w-3 h-3 text-amber-400 shrink-0" />
                           <span>Besetzung / Mitwirkende</span>
                         </span>
-                        <span className="truncate block text-slate-200">
+                        <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
                           {selectedMedia.cast.join(', ')}
                         </span>
                       </div>
                     )}
                   </div>
 
-                  <p className="text-xs text-slate-400 flex items-center gap-1.5 font-mono truncate">
+                  <p className="text-xs text-slate-400 flex items-center gap-1.5 font-mono min-w-0 max-w-full overflow-hidden">
                     <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span className="truncate">
+                    <span className="truncate min-w-0 flex-1">
                       {selectedMedia.kind === 'series'
                         ? selectedMedia.nasPath.replace(/\/[^/]+$/, '/')
                         : selectedMedia.nasPath}
@@ -4567,8 +4571,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70">
-                  <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70 min-w-0 max-w-full">
+                  <div className="space-y-1 min-w-0 max-w-full">
                     <span className="text-xs text-slate-400 flex items-center gap-1.5">
                       <HardDrive className="w-3.5 h-3.5 text-amber-400" />
                       {selectedMedia.kind === 'series'
@@ -4596,7 +4600,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       </p>
                     )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                     {selectedMedia.kind !== 'image' &&
                       selectedMedia.kind !== 'other' &&
                       (Boolean(selectedMedia.lastWatchedAt) ||
@@ -4607,14 +4611,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         <button
                           type="button"
                           onClick={() => requestMarkWatchedState(selectedMedia.id, 'item', false)}
-                          className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-amber-400/60 text-slate-200 hover:text-amber-300 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-amber-400/60 text-slate-200 hover:text-amber-300 text-xs font-medium flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                           title={
                             selectedMedia.kind === 'series'
                               ? 'Alle Folgen dieser Serie als ungesehen markieren'
                               : 'Als ungesehen markieren'
                           }
                         >
-                          <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                          <EyeOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                           <span>
                             {selectedMedia.kind === 'series'
                               ? 'Serie als ungesehen'
@@ -4634,14 +4638,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         <button
                           type="button"
                           onClick={() => requestMarkWatchedState(selectedMedia.id, 'item', true)}
-                          className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-emerald-400/60 text-slate-200 hover:text-emerald-300 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-emerald-400/60 text-slate-200 hover:text-emerald-300 text-xs font-medium flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                           title={
                             selectedMedia.kind === 'series'
                               ? 'Alle Folgen dieser Serie als gesehen markieren'
                               : 'Als gesehen markieren'
                           }
                         >
-                          <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                          <Eye className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                           <span>
                             {selectedMedia.kind === 'series'
                               ? 'Serie als gesehen'
@@ -4654,12 +4658,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       <button
                         type="button"
                         onClick={() => triggerQueueAdd(selectedMedia)}
-                        className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-amber-400/60 text-slate-200 hover:text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-amber-400/60 text-slate-200 hover:text-white text-xs font-medium flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                       >
                         {recentlyQueuedKey === selectedMedia.id ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                         ) : (
-                          <ListPlus className="w-3.5 h-3.5 text-amber-400" />
+                          <ListPlus className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                         )}
                         <span>
                           {recentlyQueuedKey === selectedMedia.id
@@ -4673,14 +4677,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         type="button"
                         onClick={() => onToggleWatchlist(selectedMedia.id)}
                         aria-pressed={Boolean(selectedMedia.inWatchlist)}
-                        className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                        className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap ${
                           selectedMedia.inWatchlist
                             ? 'bg-amber-400/15 border-amber-400/60 text-amber-300 hover:bg-amber-400/25'
                             : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:border-amber-400/60 hover:text-white'
                         }`}
                       >
                         <Bookmark
-                          className={`w-3.5 h-3.5 ${selectedMedia.inWatchlist ? 'fill-current text-amber-400' : ''}`}
+                          className={`w-3.5 h-3.5 shrink-0 ${selectedMedia.inWatchlist ? 'fill-current text-amber-400' : ''}`}
                         />
                         <span>
                           {selectedMedia.inWatchlist ? 'Auf Watchlist' : 'Zur Watchlist'}
@@ -4711,9 +4715,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                           <button
                             type="button"
                             disabled
-                            className="px-3 py-2 rounded-lg bg-sky-500/15 border border-sky-400/50 text-sky-200 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap tabular-nums"
+                            className="px-3 py-2 rounded-lg bg-sky-500/15 border border-sky-400/50 text-sky-200 text-xs font-medium flex items-center gap-1.5 max-w-full whitespace-normal text-left sm:whitespace-nowrap tabular-nums"
                           >
-                            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
                             <span>
                               Lädt
                               {typeof mainOfflineProgress.percent === 'number'
@@ -4728,7 +4732,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
                       if (mainOfflineEntry) {
                         return (
-                          <div className="inline-flex items-center gap-1">
+                          <div className="inline-flex flex-wrap items-center gap-1 max-w-full">
                             <button
                               type="button"
                               onClick={() => {
@@ -4740,9 +4744,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                   onPlayItem(target, targetEpisodeForMain);
                                 }
                               }}
-                              className="px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/50 text-emerald-200 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              className="px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/50 text-emerald-200 text-xs font-semibold flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                             >
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                               <span>
                                 {selectedMedia.kind === 'series'
                                   ? 'Folge offline ansehen'
@@ -4755,7 +4759,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                 onClick={() => onDeleteOffline(mainOfflineKey)}
                                 title="Heruntergeladene Offline-Datei vom Gerät löschen"
                                 aria-label="Offline-Download löschen"
-                                className="p-2 rounded-lg bg-[#0B0E14] hover:bg-rose-950/70 border border-slate-700 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 transition-colors"
+                                className="p-2 rounded-lg bg-[#0B0E14] hover:bg-rose-950/70 border border-slate-700 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 transition-colors shrink-0"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -4768,9 +4772,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         <button
                           type="button"
                           onClick={() => onDownloadOffline(selectedMedia, targetEpisodeForMain)}
-                          className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-sky-400/60 text-slate-200 hover:text-sky-200 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-sky-400/60 text-slate-200 hover:text-sky-200 text-xs font-medium flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                         >
-                          <Download className="w-3.5 h-3.5 text-sky-400" />
+                          <Download className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                           <span>
                             {selectedMedia.kind === 'series'
                               ? 'Aktuelle Folge offline speichern'
@@ -4785,9 +4789,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         type="button"
                         onClick={() => openErrorReportDialog(selectedMedia)}
                         title="Fehler zu diesem Film melden"
-                        className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-rose-950/60 border border-slate-700 hover:border-rose-500/60 text-slate-200 hover:text-rose-200 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-rose-950/60 border border-slate-700 hover:border-rose-500/60 text-slate-200 hover:text-rose-200 text-xs font-medium flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                       >
-                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                         <span>Fehler</span>
                       </button>
                     )}
@@ -4799,9 +4803,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                         setSelectedMediaId(null);
                         onPlayItem(target);
                       }}
-                      className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                      className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                     >
-                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <Play className="w-3.5 h-3.5 fill-current shrink-0" />
                       <span>
                         {selectedMedia.kind === 'series'
                           ? 'Aktuelle Folge fortsetzen'
@@ -4864,7 +4868,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
             {/* Folgen-Liste für Serien auf dem NAS + Nicht verfügbare Staffeln */}
             {selectedMedia.kind === 'series' && (
-              <div className="p-5 sm:p-6 space-y-6">
+              <div className="p-3.5 sm:p-6 space-y-6 min-w-0 max-w-full">
                 {(selectedMedia.episodes?.length ?? 0) > 0 && (() => {
                   const activeSeasonEpisodes = (selectedMedia.episodes ?? []).filter(
                     (ep) => ep.season === activeSeason
@@ -4875,9 +4879,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                     (ms) => ms.season === activeSeason
                   );
                   return (
-                    <div className="space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="space-y-4 min-w-0">
+                      <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2.5 min-w-0 max-w-full">
                           <h4 className="font-display text-sm font-semibold text-white">
                             Verfügbare Folgen auf dem NAS
                           </h4>
@@ -4901,9 +4905,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                   }
                                 )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-emerald-400/60 text-xs font-medium text-slate-200 hover:text-emerald-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-emerald-400/60 text-xs font-medium text-slate-200 hover:text-emerald-300 flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                             >
-                              <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                              <Eye className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                               <span>Staffel {activeSeason} als gesehen</span>
                             </button>
                           )}
@@ -4926,9 +4930,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                   }
                                 )
                               }
-                              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-amber-400/60 text-xs font-medium text-slate-300 hover:text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-amber-400/60 text-xs font-medium text-slate-300 hover:text-amber-300 flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                             >
-                              <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                              <EyeOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                               <span>Staffel {activeSeason} als ungesehen</span>
                             </button>
                           )}
@@ -4936,15 +4940,15 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                             <button
                               type="button"
                               onClick={() => onDownloadSeasonOffline(selectedMedia, activeSeason)}
-                              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-sky-400/60 text-xs font-medium text-sky-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-sky-400/60 text-xs font-medium text-sky-200 flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
                             >
-                              <Download className="w-3.5 h-3.5 text-sky-400" />
+                              <Download className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                               <span>Staffel {activeSeason} offline laden</span>
                             </button>
                           )}
                         </div>
                         {availableSeasons.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg">
+                          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg max-w-full">
                             {availableSeasons.map((seasonNum) => {
                               const sEps = (selectedMedia.episodes ?? []).filter(
                                 (e) => e.season === seasonNum
@@ -4993,9 +4997,9 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       return (
                         <div
                           key={`S${ep.season}E${ep.episode}`}
-                          className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-slate-900/50 transition-colors"
+                          className="p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-slate-900/50 transition-colors min-w-0"
                         >
-                          <div className="flex flex-col sm:flex-row gap-4 min-w-0 flex-1">
+                          <div className="flex flex-col sm:flex-row gap-3.5 sm:gap-4 min-w-0 flex-1">
                             {/* 16:9 Episoden-Screenshot */}
                             <button
                               type="button"
@@ -5033,12 +5037,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
                             {/* Titel, Status & Kurzinformation */}
                             <div className="min-w-0 flex-1 space-y-1.5">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums">
+                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                <span className="font-mono text-xs font-semibold text-amber-400 tabular-nums shrink-0">
                                   S{String(ep.season).padStart(2, '0')}E
                                   {String(ep.episode).padStart(2, '0')}
                                 </span>
-                                <span className="text-sm font-semibold text-white">
+                                <span className="text-sm font-semibold text-white break-words [overflow-wrap:anywhere]">
                                   {ep.title}
                                 </span>
                                 {ep.watched && (
@@ -5062,21 +5066,21 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                                 )}
                               </div>
 
-                              <p className="text-xs text-slate-300 leading-relaxed line-clamp-2">
+                              <p className="text-xs text-slate-300 leading-relaxed line-clamp-2 break-words [overflow-wrap:anywhere]">
                                 {ep.summary}
                               </p>
 
-                              <p className="text-[11px] font-mono text-slate-500 truncate tabular-nums">
+                              <p className="text-[11px] font-mono text-slate-500 truncate min-w-0 max-w-full block tabular-nums">
                                 {ep.durationMinutes} Min. · {ep.fileSize} · {ep.nasPath}
                               </p>
                               {epOfflineProgress?.status === 'error' && epOfflineProgress.error && (
-                                <p className="text-[11px] text-rose-300">{epOfflineProgress.error}</p>
+                                <p className="text-[11px] text-rose-300 break-words">{epOfflineProgress.error}</p>
                               )}
                             </div>
                           </div>
 
                           {/* Aktionen pro Folge */}
-                          <div className="flex flex-wrap items-center gap-2 shrink-0 self-start lg:self-center">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full lg:shrink-0 self-start lg:self-center">
                             <button
                               type="button"
                               onClick={() =>
@@ -5222,13 +5226,13 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                 })()}
 
                 {/* Nicht verfügbare Folgen / Staffeln auf dem NAS */}
-                <div className="pt-2 border-t border-slate-800/80 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="space-y-0.5">
+                <div className="pt-2 border-t border-slate-800/80 space-y-4 min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-3 min-w-0">
+                    <div className="space-y-0.5 min-w-0">
                       <h4 className="font-display text-sm font-semibold text-white flex items-center gap-2">
                         <span>Nicht verfügbare Folgen auf dem NAS</span>
                         {missingSeasonsLoading && (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
                         )}
                       </h4>
                       <p className="text-[11px] text-slate-400">
@@ -5236,7 +5240,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       </p>
                     </div>
                     {missingSeasons.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg">
+                      <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B0E14] border border-slate-800 rounded-lg max-w-full">
                         {missingSeasons.map((ms) => {
                           const extRec = selectedMedia.watchedExternalSeasons?.find(
                             (w) => w.season === ms.season
@@ -5304,14 +5308,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       42;
 
                     return (
-                      <div className="space-y-3">
-                        <div className="rounded-xl border border-slate-800/80 bg-[#0B0E14] p-4 flex flex-wrap items-center justify-between gap-3">
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-sm font-semibold text-white">
+                      <div className="space-y-3 min-w-0">
+                        <div className="rounded-xl border border-slate-800/80 bg-[#0B0E14] p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3 min-w-0">
+                          <div className="space-y-1 min-w-0 max-w-full">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <span className="text-sm font-semibold text-white break-words">
                                 {curMissing.name || `Staffel ${curMissing.season}`}
                               </span>
-                              <span className="px-2 py-0.5 rounded bg-slate-800/90 border border-slate-700 text-[11px] font-medium text-slate-300">
+                              <span className="px-2 py-0.5 rounded bg-slate-800/90 border border-slate-700 text-[11px] font-medium text-slate-300 max-w-full">
                                 {curMissing.isCompletelyMissingFromNas
                                   ? 'Komplette Staffel nicht auf NAS'
                                   : `Teilweise nicht auf NAS · ${curMissing.missingEpisodeCount} Folgen fehlen`}
@@ -5471,14 +5475,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
         return (
           <div
-            className="fixed inset-0 z-[60] bg-black/80 flex items-center justify-center px-3 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
+            className="fixed inset-0 z-[60] bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
             onClick={() => setWatchDateTarget(null)}
           >
             <div
               role="dialog"
               aria-modal="true"
               aria-labelledby="watch-date-dialog-title"
-              className="w-full max-w-[min(28rem,calc(100vw-1.5rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/85 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+              className="w-full max-w-[min(28rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/85 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="shrink-0 px-4 sm:px-5 py-3.5 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
@@ -5529,7 +5533,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               </div>
 
               {watchDateTarget.step === 'choose' ? (
-                <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-3">
+                <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain p-4 sm:p-5 space-y-3">
                   <p className="text-xs text-slate-300">
                     Wann möchtest du{' '}
                     <span className="font-semibold text-white">
@@ -5638,14 +5642,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               ) : (
                 <form
                   onSubmit={handleConfirmWatchCustomDate}
-                  className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4"
+                  className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain p-4 sm:p-5 space-y-4"
                 >
                   <p className="text-xs text-slate-300">
                     Gib das gewünschte Datum und die Uhrzeit für den Sehverlauf an.
                   </p>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <label className="space-y-1.5 block">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 min-w-0">
+                    <label className="space-y-1.5 block min-w-0">
                       <span className="text-xs font-medium text-slate-300 block">Datum</span>
                       <input
                         type="date"
@@ -5659,7 +5663,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                       />
                     </label>
 
-                    <label className="space-y-1.5 block">
+                    <label className="space-y-1.5 block min-w-0">
                       <span className="text-xs font-medium text-slate-300 block">Uhrzeit</span>
                       <input
                         type="time"
@@ -5680,7 +5684,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                   <div className="space-y-2.5 pt-1">
                     <button
                       type="submit"
-                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-normal text-center sm:whitespace-nowrap"
                     >
                       <Check className="w-4 h-4 shrink-0" />
                       <span>Mit Datum &amp; Uhrzeit als gesehen markieren</span>
@@ -5695,7 +5699,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
                     <button
                       type="button"
                       onClick={handleConfirmWatchWithoutDate}
-                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-emerald-400/60 text-slate-200 hover:text-emerald-300 text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-emerald-400/60 text-slate-200 hover:text-emerald-300 text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-colors whitespace-normal text-center sm:whitespace-nowrap"
                     >
                       <Eye className="w-4 h-4 text-emerald-400 shrink-0" />
                       <span>Ohne Datum als gesehen markieren</span>
@@ -5735,18 +5739,14 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
       {/* Fehlermeldung-Dialog für Filme & einzelne Serienfolgen */}
       {errorReportTarget && (
         <div
-          className="fixed inset-0 z-[126] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
-          style={{
-            paddingTop: 'calc(0.5rem + var(--app-top-clearance, 0px))',
-            paddingBottom: 'calc(0.5rem + var(--app-bottom-clearance, 0px))',
-          }}
+          className="fixed inset-0 z-[126] bg-black/80 backdrop-blur-sm flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))] overflow-hidden"
           onClick={() => setErrorReportTarget(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="media-error-report-title"
-            className="w-full max-w-[min(32rem,calc(100vw-1rem))] max-h-[calc(100dvh-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-rose-500/40 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+            className="w-full max-w-[min(32rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-rose-500/40 rounded-2xl shadow-2xl overflow-hidden flex flex-col box-border"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="shrink-0 px-4 sm:px-5 py-3.5 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
@@ -5787,7 +5787,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
             <form
               onSubmit={(e) => void handleSubmitErrorReport(e)}
-              className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4"
+              className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain p-4 sm:p-5 space-y-4"
             >
               <div className="space-y-2">
                 <p className="text-xs font-medium text-slate-300">

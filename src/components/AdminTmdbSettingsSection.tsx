@@ -643,22 +643,22 @@ export const AdminTmdbSettingsSection: React.FC<AdminTmdbSettingsSectionProps> =
 
       {infoModalOpen && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center px-3 sm:px-4 pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(1rem+var(--app-top-clearance,0px))] pb-[calc(1rem+var(--app-bottom-clearance,0px))] overflow-hidden"
           role="dialog"
           aria-modal="true"
           aria-labelledby="tmdb-api-info-card-title"
           onClick={() => setInfoModalOpen(false)}
         >
           <div
-            className="w-full max-w-lg max-h-[calc(100dvh-2rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] flex flex-col bg-[#121722] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden"
+            className="w-full max-w-[min(32rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(32rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-2rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] flex flex-col bg-[#121722] border border-slate-700/80 rounded-2xl shadow-2xl overflow-hidden box-border"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
-              <div className="flex items-center gap-3 min-w-0">
+            <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0 min-w-0">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
                 <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
                   <Info className="w-4 h-4" />
                 </span>
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <h4
                     id="tmdb-api-info-card-title"
                     className="font-display text-sm sm:text-base font-semibold text-white truncate"
@@ -681,7 +681,7 @@ export const AdminTmdbSettingsSection: React.FC<AdminTmdbSettingsSectionProps> =
               </button>
             </div>
 
-            <div className="p-5 overflow-y-auto space-y-4 text-xs sm:text-sm text-slate-200 leading-relaxed">
+            <div className="p-4 sm:p-5 flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain space-y-4 text-xs sm:text-sm text-slate-200 leading-relaxed">
               <p className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800/80 text-slate-200">
                 Der API-Schlüssel von The Movie Database (TMDB) ist für nicht-kommerzielle Projekte
                 kostenlos, solange die Nutzungsbedingungen eingehalten und die Quelle genannt

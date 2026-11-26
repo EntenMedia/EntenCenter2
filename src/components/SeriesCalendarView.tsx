@@ -1072,19 +1072,19 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       {/* Serien-Detail Pop-up (Cover, Inhalt & Schauspieler) */}
       {selectedRelease && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
           onClick={() => setSelectedReleaseId(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="series-popup-title"
-            className="w-full max-w-[min(42rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+            className="w-full max-w-[min(42rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(42rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col sm:flex-row">
+            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain flex flex-col sm:flex-row">
               {/* Großes Cover links im Pop-up */}
-              <div className="w-28 sm:w-52 aspect-[3/4] sm:aspect-auto sm:min-h-[300px] mx-auto sm:mx-0 mt-4 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0 relative">
+              <div className="w-28 sm:w-52 max-w-[55vw] aspect-[3/4] sm:aspect-auto sm:min-h-[300px] mx-auto sm:mx-0 mt-4 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0 relative">
                 <img
                   src={selectedRelease.coverUrl || MISSING_MEDIA_COVER_URL}
                   alt={selectedRelease.seriesTitle}
@@ -1110,11 +1110,11 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                       </p>
                       <h3
                         id="series-popup-title"
-                        className="font-display text-2xl font-bold text-white mt-1"
+                        className="font-display text-xl sm:text-2xl font-bold text-white mt-1 break-words [overflow-wrap:anywhere]"
                       >
                         {selectedRelease.seriesTitle}
                       </h3>
-                      <p className="text-xs text-slate-400 mt-1 tabular-nums">
+                      <p className="text-xs text-slate-400 mt-1 tabular-nums break-words">
                         Staffel {selectedRelease.seasonNumber}, Folge{' '}
                         {selectedRelease.episodeNumber} — {selectedRelease.episodeTitle} ·{' '}
                         {selectedRelease.genre}
@@ -1197,23 +1197,23 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                     </div>
                   )}
 
-                  <div>
+                  <div className="min-w-0">
                     <h4 className="text-xs font-semibold text-slate-300 mb-1.5">Inhalt</h4>
-                    <p className="text-sm text-slate-200 leading-relaxed">
+                    <p className="text-sm text-slate-200 leading-relaxed break-words [overflow-wrap:anywhere]">
                       {selectedRelease.synopsis}
                     </p>
                   </div>
 
-                  <div>
+                  <div className="min-w-0">
                     <h4 className="text-xs font-semibold text-slate-300 mb-2 flex items-center gap-1.5">
-                      <Users className="w-3.5 h-3.5 text-amber-400" />
+                      <Users className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                       <span>Schauspieler</span>
                     </h4>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
                       {selectedRelease.cast.map((actor) => (
                         <div
                           key={actor}
-                          className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800/80 text-xs text-slate-200 truncate"
+                          className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800/80 text-xs text-slate-200 truncate min-w-0"
                         >
                           {actor}
                         </div>
@@ -1276,8 +1276,8 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                         )}
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
-                      <div className="p-2.5 rounded-lg bg-[#0B0E14]/90 border border-slate-800/80">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs min-w-0">
+                      <div className="p-2.5 rounded-lg bg-[#0B0E14]/90 border border-slate-800/80 min-w-0">
                         <p className="text-[11px] text-slate-400">Serie</p>
                         <p
                           className={`font-semibold mt-0.5 ${
@@ -1376,24 +1376,24 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       {/* Auswahlfenster bei mehreren Online-Serientreffern */}
       {showLookupModal && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
           role="dialog"
           aria-modal="true"
           aria-labelledby="series-lookup-modal-title"
           onClick={() => setShowLookupModal(false)}
         >
           <div
-            className="w-full max-w-[min(48rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col"
+            className="w-full max-w-[min(48rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(48rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-6 py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-4">
-              <div className="min-w-0">
+            <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3 shrink-0 min-w-0">
+              <div className="min-w-0 flex-1">
                 <h3
                   id="series-lookup-modal-title"
-                  className="font-display text-lg font-semibold text-white flex items-center gap-2"
+                  className="font-display text-base sm:text-lg font-semibold text-white flex items-center gap-2"
                 >
                   <Globe className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>Mehrere Serien gefunden — bitte auswählen</span>
+                  <span className="truncate">Mehrere Serien gefunden — bitte auswählen</span>
                 </h3>
                 <p className="text-xs text-slate-400 mt-0.5 truncate">
                   Suchbegriff: „{newTitle.trim()}“ · {lookupCandidates.length} Treffer im Netz
@@ -1409,7 +1409,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
               </button>
             </div>
 
-            <div className="p-5 overflow-y-auto space-y-3">
+            <div className="p-3.5 sm:p-5 flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain space-y-3">
               {lookupCandidates.map((cand) => (
                 <button
                   key={cand.id}
