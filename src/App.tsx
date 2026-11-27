@@ -2232,6 +2232,138 @@ export default function App() {
   const [smartHomeState, setSmartHomeState] = useState<SmartHomeRemoteState | null>(null);
   const lastSmartHomeSeqRef = useRef<number | null>(null);
 
+  const lastQuickJumpAtRef = useRef(0);
+  const quickJumpLongPressTriggeredRef = useRef(false);
+
+  const triggerQuickJumpHome = useCallback(() => {
+    const now = Date.now();
+    if (now - lastQuickJumpAtRef.current < 300) {
+      return;
+    }
+    lastQuickJumpAtRef.current = now;
+
+    setActivePlayerItem(null);
+    setExternalAudioItem(null);
+    setProvisionDialogOpen(false);
+    setStoragePermissionPrompt({ open: false, pendingAction: null });
+    setMobileMenuOpen(false);
+    setNotificationsOpen(false);
+    setNasStatusMenuOpen(false);
+    setSection('library');
+    setHomeResetSignal((n) => n + 1);
+    scrollViewportToTop();
+
+    if (displayInfo.isTv) {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          const entenRoot = document.querySelector<HTMLElement>('[data-ententheke-root="true"]');
+          if (!entenRoot) return;
+          const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          const sidebar = document.querySelector<HTMLElement>('aside[data-app-sidebar="desktop"]');
+          if (!active || active === document.body || (!entenRoot.contains(active) && !sidebar?.contains(active))) {
+            const first = pickInitialSpatialElement(getSpatialFocusables(entenRoot));
+            if (first) {
+              focusSpatialElement(first, true);
+            }
+          }
+        });
+      });
+    }
+  }, [displayInfo.isTv, scrollViewportToTop]);
+
+  // Android TV 'Quick Jump' gesture: native long-press Back event + Web/HID Back key hold fallback
+  useEffect(() => {
+    if (!token || !user) return;
+
+    const handleNativeQuickJump = () => {
+      triggerQuickJumpHome();
+    };
+
+    let holdTimer: number | null = null;
+    let trackedKey: string | null = null;
+
+    const clearHoldTimer = () => {
+      if (holdTimer !== null) {
+        window.clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+      trackedKey = null;
+    };
+
+    const isBackLongPressCandidate = (e: KeyboardEvent): boolean => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return false;
+      if (e.key === 'GoBack' || e.key === 'BrowserBack') return true;
+      if (displayInfo.isTv && e.key === 'Escape') {
+        const active = document.activeElement as HTMLElement | null;
+        const tag = active?.tagName?.toLowerCase();
+        const isEditable =
+          tag === 'input' ||
+          tag === 'textarea' ||
+          tag === 'select' ||
+          Boolean(active?.isContentEditable);
+        return !isEditable;
+      }
+      return false;
+    };
+
+    const handleBackHoldKeyDown = (e: KeyboardEvent) => {
+      if (!isBackLongPressCandidate(e)) return;
+
+      if (quickJumpLongPressTriggeredRef.current && trackedKey === e.key) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        return;
+      }
+
+      if (!e.repeat) {
+        clearHoldTimer();
+        quickJumpLongPressTriggeredRef.current = false;
+        trackedKey = e.key;
+        holdTimer = window.setTimeout(() => {
+          holdTimer = null;
+          quickJumpLongPressTriggeredRef.current = true;
+          triggerQuickJumpHome();
+        }, 520);
+      }
+    };
+
+    const handleBackHoldKeyUp = (e: KeyboardEvent) => {
+      const wasTracked = trackedKey === e.key;
+      const wasTriggered = quickJumpLongPressTriggeredRef.current;
+      if (wasTracked || isBackLongPressCandidate(e)) {
+        clearHoldTimer();
+      }
+      if (wasTriggered && (wasTracked || isBackLongPressCandidate(e))) {
+        quickJumpLongPressTriggeredRef.current = false;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+      }
+    };
+
+    const resetHoldState = () => {
+      clearHoldTimer();
+      quickJumpLongPressTriggeredRef.current = false;
+    };
+
+    window.addEventListener('entencenter-quick-jump-home', handleNativeQuickJump);
+    window.addEventListener('keydown', handleBackHoldKeyDown, { capture: true });
+    window.addEventListener('keyup', handleBackHoldKeyUp, { capture: true });
+    window.addEventListener('blur', resetHoldState);
+    document.addEventListener('visibilitychange', resetHoldState);
+
+    return () => {
+      clearHoldTimer();
+      quickJumpLongPressTriggeredRef.current = false;
+      window.removeEventListener('entencenter-quick-jump-home', handleNativeQuickJump);
+      window.removeEventListener('keydown', handleBackHoldKeyDown, { capture: true });
+      window.removeEventListener('keyup', handleBackHoldKeyUp, { capture: true });
+      window.removeEventListener('blur', resetHoldState);
+      document.removeEventListener('visibilitychange', resetHoldState);
+    };
+  }, [token, user, displayInfo.isTv, triggerQuickJumpHome]);
+
   // App-wide D-Pad & keyboard navigation across Sidebar, Header, Modals, and all sub-views
   useEffect(() => {
     if (!token || !user || activePlayerItem) return;
@@ -8100,8 +8232,9 @@ export default function App() {
     },
   ];
 
-  const renderNavItems = (isMobile: boolean) =>
-    navItems.map((item) => {
+  const renderNavItems = (isMobile: boolean) => {
+    const iconOnly = !isMobile && displayInfo.isTv;
+    return navItems.map((item) => {
       const Icon = item.icon;
       if ('children' in item) {
         const hasActiveChild = item.children.some((child) => child.id === section);
@@ -8125,8 +8258,14 @@ export default function App() {
             <button
               type="button"
               aria-expanded={isOpen}
+              aria-label={item.label}
+              title={item.label}
               onClick={toggleOpen}
-              className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors whitespace-nowrap ${
+              className={`relative w-full ${
+                iconOnly
+                  ? 'h-11 px-2 rounded-xl flex items-center justify-center'
+                  : 'px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 whitespace-nowrap'
+              } transition-colors ${
                 hasActiveChild
                   ? 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
                   : isMobile
@@ -8134,19 +8273,38 @@ export default function App() {
                     : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
               }`}
             >
-              <span className="flex items-center gap-3 min-w-0">
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{item.label}</span>
-              </span>
-              {isOpen ? (
-                <ChevronDown className="w-4 h-4 shrink-0 opacity-80" />
+              {iconOnly ? (
+                <>
+                  <Icon className="w-5 h-5 shrink-0" />
+                  {isOpen ? (
+                    <ChevronDown className="w-3 h-3 absolute right-1 bottom-1 opacity-75 pointer-events-none" />
+                  ) : (
+                    <ChevronRight className="w-3 h-3 absolute right-1 bottom-1 opacity-75 pointer-events-none" />
+                  )}
+                </>
               ) : (
-                <ChevronRight className="w-4 h-4 shrink-0 opacity-80" />
+                <>
+                  <span className="flex items-center gap-3 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </span>
+                  {isOpen ? (
+                    <ChevronDown className="w-4 h-4 shrink-0 opacity-80" />
+                  ) : (
+                    <ChevronRight className="w-4 h-4 shrink-0 opacity-80" />
+                  )}
+                </>
               )}
             </button>
 
             {isOpen && (
-              <div className="pl-3 ml-3.5 border-l border-slate-800/90 space-y-1">
+              <div
+                className={
+                  iconOnly
+                    ? 'mx-0.5 p-1 rounded-xl bg-slate-900/65 border border-slate-800/80 space-y-1'
+                    : 'pl-3 ml-3.5 border-l border-slate-800/90 space-y-1'
+                }
+              >
                 {item.children.map((child) => {
                   const ChildIcon = child.icon;
                   const childActive =
@@ -8157,13 +8315,19 @@ export default function App() {
                       key={`${child.id}-${child.adminTab ?? child.label}`}
                       type="button"
                       aria-current={childActive ? 'page' : undefined}
+                      aria-label={child.label}
+                      title={child.label}
                       onClick={() => {
                         if (child.adminTab !== undefined) {
                           setAdminActiveTab(child.adminTab);
                         }
                         navigateToSection(child.id, isMobile);
                       }}
-                      className={`w-full px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 transition-colors whitespace-nowrap ${
+                      className={`w-full ${
+                        iconOnly
+                          ? 'h-9 px-1.5 rounded-lg flex items-center justify-center'
+                          : 'px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 whitespace-nowrap'
+                      } transition-colors ${
                         childActive
                           ? 'bg-amber-400 text-slate-950 font-semibold'
                           : isMobile
@@ -8172,7 +8336,7 @@ export default function App() {
                       }`}
                     >
                       <ChildIcon className="w-4 h-4 shrink-0" />
-                      <span>{child.label}</span>
+                      {!iconOnly && <span>{child.label}</span>}
                     </button>
                   );
                 })}
@@ -8188,8 +8352,18 @@ export default function App() {
           key={item.id}
           type="button"
           aria-current={active ? 'page' : undefined}
+          aria-label={
+            typeof item.badge === 'number' && item.badge > 0
+              ? `${item.label} (${item.badge})`
+              : item.label
+          }
+          title={item.label}
           onClick={() => navigateToSection(item.id, isMobile)}
-          className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors whitespace-nowrap ${
+          className={`relative w-full ${
+            iconOnly
+              ? 'h-11 px-2 rounded-xl flex items-center justify-center'
+              : 'px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 whitespace-nowrap'
+          } transition-colors ${
             active
               ? 'bg-amber-400 text-slate-950 font-semibold'
               : isMobile
@@ -8197,17 +8371,29 @@ export default function App() {
                 : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
           }`}
         >
-          <span className="flex items-center gap-3 min-w-0">
-            <Icon className="w-4 h-4 shrink-0" />
-            <span>{item.label}</span>
-          </span>
+          {iconOnly ? (
+            <Icon className="w-5 h-5 shrink-0" />
+          ) : (
+            <span className="flex items-center gap-3 min-w-0">
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{item.label}</span>
+            </span>
+          )}
           {typeof item.badge === 'number' && item.badge > 0 && (
             <span
-              className={`px-1.5 py-0.5 rounded text-[11px] font-semibold tabular-nums ${
-                active
-                  ? 'bg-slate-950/20 text-slate-950'
-                  : 'bg-amber-400/20 text-amber-300'
-              }`}
+              className={
+                iconOnly
+                  ? `absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full text-[10px] leading-none flex items-center justify-center font-bold tabular-nums pointer-events-none ${
+                      active
+                        ? 'bg-slate-950 text-amber-300'
+                        : 'bg-amber-400 text-slate-950'
+                    }`
+                  : `px-1.5 py-0.5 rounded text-[11px] font-semibold tabular-nums ${
+                      active
+                        ? 'bg-slate-950/20 text-slate-950'
+                        : 'bg-amber-400/20 text-amber-300'
+                    }`
+              }
             >
               {item.badge}
             </span>
@@ -8215,6 +8401,7 @@ export default function App() {
         </button>
       );
     });
+  };
 
   const meta = SECTION_META[section];
 
@@ -8227,25 +8414,30 @@ export default function App() {
       }
     >
       <div className={activePlayerItem ? 'hidden' : 'contents'}>
-      {/* Desktop / Android TV Sidebar (always visible on TV even at 960x540 DP) */}
+      {/* Desktop / Android TV Sidebar (compact icon-only rail on Android/Google TV) */}
       <aside
         data-app-sidebar="desktop"
         className={`${
           displayInfo.isTv
-            ? 'flex w-56 lg:w-64 flex-col fixed inset-y-0 left-0 pl-[var(--app-tv-overscan-x,0px)] pt-[var(--app-tv-overscan-y,0px)]'
+            ? 'flex w-[calc(4.5rem+var(--app-tv-overscan-x,0px))] flex-col fixed inset-y-0 left-0 pl-[var(--app-tv-overscan-x,0px)] pt-[var(--app-tv-overscan-y,0px)]'
             : 'hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0'
         } bg-[#0F141E] border-r border-slate-800/80 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]`}
       >
         <div
           className={`${
             displayInfo.isTv && displayInfo.tvScaleTier === 'compact' ? 'min-h-12' : 'min-h-16'
-          } px-5 pt-[calc(0.35rem+var(--app-top-clearance,0px))] pb-2 flex items-center border-b border-slate-800/80`}
+          } ${
+            displayInfo.isTv ? 'px-2 justify-center' : 'px-5'
+          } pt-[calc(0.35rem+var(--app-top-clearance,0px))] pb-2 flex items-center border-b border-slate-800/80`}
         >
           <button
             type="button"
             onClick={() => navigateToSection('library')}
             title="Zur EntenTheke (Startseite)"
-            className="flex items-center gap-3 text-left rounded-lg py-1 -mx-1 px-1 hover:bg-slate-800/50 transition-colors"
+            aria-label="Zur EntenTheke (Startseite)"
+            className={`flex items-center ${
+              displayInfo.isTv ? 'justify-center p-1.5' : 'gap-3 text-left py-1 -mx-1 px-1'
+            } rounded-lg hover:bg-slate-800/50 transition-colors`}
           >
             <img
               src={MARCENTE_ASSETS.duckMascot}
@@ -8254,15 +8446,17 @@ export default function App() {
               decoding="async"
               className="w-9 h-9 rounded-lg object-cover border border-slate-700 shrink-0"
             />
-            <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
-              EntenCenter
-            </span>
+            {!displayInfo.isTv && (
+              <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
+                EntenCenter
+              </span>
+            )}
           </button>
         </div>
 
         <nav
-          className={`flex-1 px-3 ${
-            displayInfo.isTv && displayInfo.tvScaleTier === 'compact' ? 'py-2.5 space-y-0.5' : 'py-5 space-y-1'
+          className={`flex-1 ${displayInfo.isTv ? 'px-2' : 'px-3'} ${
+            displayInfo.isTv && displayInfo.tvScaleTier === 'compact' ? 'py-2.5 space-y-1' : 'py-5 space-y-1'
           } overflow-y-auto`}
           aria-label="Hauptnavigation"
         >
@@ -8270,13 +8464,24 @@ export default function App() {
         </nav>
 
         {/* Benutzer & manuelle Abmeldung */}
-        <div className="p-4 border-t border-slate-800/80">
-          <div className="flex items-center justify-between gap-2">
+        <div className={`${displayInfo.isTv ? 'p-2.5' : 'p-4'} border-t border-slate-800/80`}>
+          <div
+            className={
+              displayInfo.isTv
+                ? 'flex flex-col items-center gap-2'
+                : 'flex items-center justify-between gap-2'
+            }
+          >
             <button
               type="button"
               onClick={() => setSection('profile')}
-              title="Profil & Zugangsdaten bearbeiten"
-              className="min-w-0 flex items-center gap-2.5 text-left rounded-lg px-2 py-1 -mx-2 hover:bg-slate-800/60 transition-colors"
+              title={`${user.displayName} (@${user.username}) · Profil`}
+              aria-label={`Profil von ${user.displayName} bearbeiten`}
+              className={`${
+                displayInfo.isTv
+                  ? 'p-1.5 rounded-xl flex items-center justify-center'
+                  : 'min-w-0 flex items-center gap-2.5 text-left rounded-lg px-2 py-1 -mx-2'
+              } hover:bg-slate-800/60 transition-colors`}
             >
               {user.avatarUrl ? (
                 <img
@@ -8295,13 +8500,15 @@ export default function App() {
                   {(user.displayName || user.username).slice(0, 1).toUpperCase()}
                 </span>
               )}
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-white truncate">{user.displayName}</p>
-                <p className="text-[11px] text-slate-400 truncate tabular-nums">
-                  @{user.username}
-                  {(user.fskLimit ?? 18) < 18 ? ` · FSK ${user.fskLimit}` : ''} · Profil
-                </p>
-              </div>
+              {!displayInfo.isTv && (
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-white truncate">{user.displayName}</p>
+                  <p className="text-[11px] text-slate-400 truncate tabular-nums">
+                    @{user.username}
+                    {(user.fskLimit ?? 18) < 18 ? ` · FSK ${user.fskLimit}` : ''} · Profil
+                  </p>
+                </div>
+              )}
             </button>
             <button
               type="button"
@@ -8400,7 +8607,13 @@ export default function App() {
       )}
 
       {/* Hauptbereich */}
-      <div className={`flex-1 ${displayInfo.isTv ? 'pl-56 lg:pl-64' : 'lg:pl-64'} flex flex-col min-w-0`}>
+      <div
+        className={`flex-1 ${
+          displayInfo.isTv
+            ? 'pl-[calc(4.5rem+var(--app-tv-overscan-x,0px))]'
+            : 'lg:pl-64'
+        } flex flex-col min-w-0`}
+      >
         {/* Top Bar (strikt 3 Zonen; auf TV nicht sticky, damit Scroll-Rubriken oben niemals verdeckt werden) */}
         <header
           data-app-header="true"

@@ -803,8 +803,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     if (homeResetSignal > 0) {
       setSelectedCategory('all');
       setSelectedMediaId(null);
+      setActiveMissingSeason(null);
+      setCoverPickerOpen(false);
+      setManualSearchOpen(false);
+      setWatchDateTarget(null);
+      setErrorReportTarget(null);
+      setShowAskDuckInfo(false);
       setSearchQuery('');
       setSelectedGenre('all');
+      setSortOption('alpha_asc');
       setSelectionMode(false);
       setSelectedBatchIds(new Set());
       setBatchRefreshFeedback(null);

@@ -24,6 +24,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.TextureView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
@@ -167,6 +168,9 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var lastInsetsJson: String = "{}"
     private var pendingInsetsRunnable: Runnable? = null
+    private var backKeyDownTracking: Boolean = false
+    private var backLongPressTriggered: Boolean = false
+    private var backLongPressRunnable: Runnable? = null
     private val nasBridgeIoExecutor = Executors.newFixedThreadPool(4)
 
     private val voiceRecognitionLauncher = registerForActivityResult(
@@ -596,6 +600,10 @@ class MainActivity : ComponentActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (backLongPressTriggered) {
+                    backLongPressTriggered = false
+                    return
+                }
                 if (handleBackStopAndReleasePlayer()) {
                     return
                 }
@@ -610,6 +618,28 @@ class MainActivity : ComponentActivity() {
 
         updateDisplayInsetsSnapshot(0, 0, 0, 0)
         webView.loadUrl("https://$APP_HOST/index.html")
+    }
+
+    private fun cancelBackLongPressTimer() {
+        backLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        backLongPressRunnable = null
+    }
+
+    private fun triggerQuickJumpToEntenTheke() {
+        cancelBackLongPressTimer()
+        if (customView != null) {
+            hideCustomView()
+        }
+        if (nativeVideoActive || webMediaPlayerOpen || exoPlayer != null) {
+            webMediaPlayerOpen = false
+            stopNativeVideoPlaybackInternal(releaseInstance = true)
+        }
+        if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+            val js =
+                "try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.srcObject=null;m.removeAttribute('src');m.querySelectorAll('source').forEach(function(s){s.remove();});m.load();}catch(e){}});}catch(e){}" +
+                    "window.dispatchEvent(new CustomEvent('entencenter-quick-jump-home',{detail:{source:'android-tv-back-long-press'}}));"
+            webView.evaluateJavascript(js, null)
+        }
     }
 
     private fun handleBackStopAndReleasePlayer(): Boolean {
@@ -632,14 +662,65 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val isTvDevice = detectTvDeviceFlags().first
+        val isTvBackKey =
+            event.keyCode == KeyEvent.KEYCODE_BACK ||
+                (isTvDevice && event.keyCode == KeyEvent.KEYCODE_ESCAPE)
+
+        if (isTvBackKey && isTvDevice) {
+            val longPressTimeoutMs = ViewConfiguration.get(this).longPressTimeout.toLong().coerceIn(450L, 650L)
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount == 0) {
+                    cancelBackLongPressTimer()
+                    backKeyDownTracking = true
+                    backLongPressTriggered = false
+                    val runnable = Runnable {
+                        if (backKeyDownTracking && !backLongPressTriggered && !isDestroyed && !isFinishing) {
+                            backLongPressTriggered = true
+                            triggerQuickJumpToEntenTheke()
+                        }
+                    }
+                    backLongPressRunnable = runnable
+                    mainHandler.postDelayed(runnable, longPressTimeoutMs)
+                    if (handleBackStopAndReleasePlayer()) {
+                        return true
+                    }
+                } else {
+                    if (backLongPressTriggered) {
+                        return true
+                    }
+                    if (
+                        backKeyDownTracking &&
+                        (event.isLongPress || (event.eventTime - event.downTime) >= longPressTimeoutMs)
+                    ) {
+                        backLongPressTriggered = true
+                        triggerQuickJumpToEntenTheke()
+                        return true
+                    }
+                }
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                val wasLongPress = backLongPressTriggered
+                cancelBackLongPressTimer()
+                backKeyDownTracking = false
+                backLongPressTriggered = false
+                if (wasLongPress) {
+                    return true
+                }
+            }
+        } else if (
+            event.action == KeyEvent.ACTION_DOWN &&
+            event.repeatCount == 0 &&
+            (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_ESCAPE)
+        ) {
+            if (handleBackStopAndReleasePlayer()) {
+                return true
+            }
+        }
+
         if (
             event.action == KeyEvent.ACTION_DOWN &&
             event.repeatCount == 0 &&
-            (
-                event.keyCode == KeyEvent.KEYCODE_BACK ||
-                    event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
-                    event.keyCode == KeyEvent.KEYCODE_MEDIA_STOP
-                )
+            event.keyCode == KeyEvent.KEYCODE_MEDIA_STOP
         ) {
             if (handleBackStopAndReleasePlayer()) {
                 return true
@@ -719,6 +800,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        cancelBackLongPressTimer()
+        backKeyDownTracking = false
+        backLongPressTriggered = false
         if (!isChangingConfigurations) {
             if (isFinishing) {
                 webMediaPlayerOpen = false
@@ -765,6 +849,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        cancelBackLongPressTimer()
+        backKeyDownTracking = false
+        backLongPressTriggered = false
         pendingInsetsRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingInsetsRunnable = null
         webMediaPlayerOpen = false
