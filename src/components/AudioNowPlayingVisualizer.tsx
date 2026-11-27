@@ -86,6 +86,7 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
   const dotRef = useRef<HTMLSpanElement | null>(null);
   const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const smoothedBarsRef = useRef<number[]>(Array.from({ length: BAR_COUNT }, () => 0.14));
+  const lastBarHeightsRef = useRef<number[]>(Array.from({ length: BAR_COUNT }, () => -1));
   const [signalMode, setSignalMode] = useState<'paused' | 'live' | 'spectrum'>(() =>
     isPlaying ? 'spectrum' : 'paused'
   );
@@ -95,7 +96,7 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
     let cancelled = false;
     let zeroSignalFrames = 0;
     let lastDrawMs = 0;
-    const minFrameIntervalMs = reducedFrameRate ? 55 : 16;
+    const minFrameIntervalMs = reducedFrameRate ? 66 : 33;
 
     const resetToIdle = () => {
       for (let i = 0; i < BAR_COUNT; i += 1) {
@@ -105,6 +106,7 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
           barEl.style.height = '14%';
           barEl.style.opacity = '0.45';
         }
+        lastBarHeightsRef.current[i] = 14;
       }
       if (containerRef.current) {
         containerRef.current.style.boxShadow = '';
@@ -210,8 +212,15 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
     window.addEventListener('pointerdown', handleUserGestureResume, { passive: true });
     window.addEventListener('keydown', handleUserGestureResume, { passive: true });
 
+    let lastBoxShadow = '';
+    let lastBorderColor = '';
+    let lastDotTransform = '';
+
     const renderFrame = (nowMs: number) => {
-      if (cancelled) return;
+      if (cancelled || document.visibilityState === 'hidden') {
+        rafId = null;
+        return;
+      }
       rafId = window.requestAnimationFrame(renderFrame);
       if (nowMs - lastDrawMs < minFrameIntervalMs) {
         return;
@@ -302,34 +311,69 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
         const barEl = barRefs.current[i];
         if (!barEl) continue;
         const val = smoothedBarsRef.current[i];
-        barEl.style.height = `${Math.round(val * 100)}%`;
-        barEl.style.opacity = `${(0.45 + val * 0.55).toFixed(2)}`;
+        const nextPct = Math.round(val * 100);
+        if (lastBarHeightsRef.current[i] !== nextPct) {
+          lastBarHeightsRef.current[i] = nextPct;
+          barEl.style.height = `${nextPct}%`;
+          barEl.style.opacity = `${(0.45 + val * 0.55).toFixed(2)}`;
+        }
       }
 
       if (containerRef.current) {
         const glowAlpha = Math.min(0.38, bassEnergy * 0.42).toFixed(2);
         const borderAlpha = (0.24 + bassEnergy * 0.52).toFixed(2);
-        containerRef.current.style.boxShadow =
+        const nextShadow =
           bassEnergy > 0.05
             ? `0 0 ${Math.round(12 + bassEnergy * 22)}px rgba(251, 191, 36, ${glowAlpha})`
             : '';
-        containerRef.current.style.borderColor =
-          bassEnergy > 0.05 ? `rgba(251, 191, 36, ${borderAlpha})` : '';
+        const nextBorder = bassEnergy > 0.05 ? `rgba(251, 191, 36, ${borderAlpha})` : '';
+        if (lastBoxShadow !== nextShadow) {
+          lastBoxShadow = nextShadow;
+          containerRef.current.style.boxShadow = nextShadow;
+        }
+        if (lastBorderColor !== nextBorder) {
+          lastBorderColor = nextBorder;
+          containerRef.current.style.borderColor = nextBorder;
+        }
       }
 
       if (dotRef.current) {
         const scale = 1 + bassEnergy * 0.45;
-        dotRef.current.style.transform = `scale(${scale.toFixed(2)})`;
+        const nextTransform = `scale(${scale.toFixed(2)})`;
+        if (lastDotTransform !== nextTransform) {
+          lastDotTransform = nextTransform;
+          dotRef.current.style.transform = nextTransform;
+        }
       }
     };
 
-    rafId = window.requestAnimationFrame(renderFrame);
+    const startRafIfVisible = () => {
+      if (!cancelled && rafId === null && document.visibilityState !== 'hidden') {
+        rafId = window.requestAnimationFrame(renderFrame);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+      } else {
+        lastDrawMs = 0;
+        startRafIfVisible();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    startRafIfVisible();
 
     return () => {
       cancelled = true;
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
       }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pointerdown', handleUserGestureResume);
       window.removeEventListener('keydown', handleUserGestureResume);
     };

@@ -19,7 +19,10 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class LocalMediaProxyServer(private val cacheDir: File? = null) {
@@ -46,7 +49,19 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
     private var serverSocket: ServerSocket? = null
     private var boundPort: Int = 0
     private var acceptThread: Thread? = null
-    private val workerPool: ExecutorService = Executors.newCachedThreadPool()
+    private val workerPool: ExecutorService = ThreadPoolExecutor(
+        4,
+        24,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(128),
+        ThreadFactory { runnable ->
+            Thread(runnable, "EntenMediaProxyWorker").apply { isDaemon = true }
+        },
+        ThreadPoolExecutor.CallerRunsPolicy()
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
     private val streamRegistryLock = Any()
     private val streamRegistry = object : LinkedHashMap<String, StreamEntry>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamEntry>?): Boolean {
@@ -80,6 +95,12 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                 isDaemon = true
                 name = "EntenMediaProxyAccept"
                 start()
+            }
+            if (cacheDir != null) {
+                val offlineDir = File(cacheDir, "offline_play")
+                if (offlineDir.exists()) {
+                    workerPool.execute { pruneOldOfflineFiles(offlineDir) }
+                }
             }
             boundPort
         } catch (_: Exception) {
@@ -126,6 +147,9 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         synchronized(streamRegistryLock) {
             streamRegistry.clear()
             streamKeyToToken.clear()
+        }
+        offlineRegistry.values.forEach { entry ->
+            runCatching { entry.file.delete() }
         }
         offlineRegistry.clear()
     }

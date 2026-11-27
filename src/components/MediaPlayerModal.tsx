@@ -466,6 +466,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [selectedSub, setSelectedSub] = useState('Aus');
   const [syncing, setSyncing] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const controlsVisibleRef = useRef(true);
+  controlsVisibleRef.current = controlsVisible;
+  const lastWakeMsRef = useRef(0);
 
   const [activeSheet, setActiveSheet] = useState<
     'none' | 'queue' | 'cast' | 'tracks' | 'settings'
@@ -536,6 +539,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const videoHealthTimerRef = useRef<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const isStoppingOrClosingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const lastReportedSecRef = useRef<number>(-1);
+  const lastReportedMinRef = useRef<number>(-1);
+  const lastNativeTracksKeyRef = useRef<string>('');
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const playerHistoryTokenRef = useRef(
@@ -543,6 +550,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   );
   const closedByPopstateRef = useRef(false);
   const ignoringOwnHistoryBackRef = useRef(false);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const updatePlaybackClock = useCallback((absSecRaw: number) => {
+    const absSec = Math.max(0, Math.floor(absSecRaw));
+    if (lastReportedSecRef.current !== absSec) {
+      lastReportedSecRef.current = absSec;
+      setRealMediaSec(absSec);
+    }
+    const nextMin = Math.floor(absSec / 60);
+    if (lastReportedMinRef.current !== nextMin) {
+      lastReportedMinRef.current = nextMin;
+      setCurrentMin(nextMin);
+    }
+  }, []);
 
   const pauseAllInternalPlayback = useCallback(() => {
     if (isLocalStoppedForCastRef.current) return;
@@ -849,19 +876,27 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     manualCastHost,
   ]);
 
-  // Auto-Hide Timer für die Enten Player-Steuerung anhand Profil-Einstellung
-  const wakeControls = useCallback(() => {
-    setControlsVisible(true);
-    if (hideControlsTimerRef.current !== null) {
-      window.clearTimeout(hideControlsTimerRef.current);
-      hideControlsTimerRef.current = null;
-    }
-    if (controlsTimeoutSec > 0 && isPlaying && activeSheet === 'none') {
-      hideControlsTimerRef.current = window.setTimeout(() => {
-        setControlsVisible(false);
-      }, Math.max(1, controlsTimeoutSec) * 1000);
-    }
-  }, [isPlaying, activeSheet, controlsTimeoutSec]);
+  // Auto-Hide Timer für die Enten Player-Steuerung anhand Profil-Einstellung (gedrosselt bei Mausbewegung)
+  const wakeControls = useCallback(
+    (force = false) => {
+      const nowMs = Date.now();
+      if (!force && controlsVisibleRef.current && nowMs - lastWakeMsRef.current < 450) {
+        return;
+      }
+      lastWakeMsRef.current = nowMs;
+      setControlsVisible((prev) => (prev ? prev : true));
+      if (hideControlsTimerRef.current !== null) {
+        window.clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
+      }
+      if (controlsTimeoutSec > 0 && isPlaying && activeSheet === 'none') {
+        hideControlsTimerRef.current = window.setTimeout(() => {
+          setControlsVisible(false);
+        }, Math.max(1, controlsTimeoutSec) * 1000);
+      }
+    },
+    [isPlaying, activeSheet, controlsTimeoutSec]
+  );
 
   useEffect(() => {
     if (controlsTimeoutSec <= 0 || !isPlaying || activeSheet !== 'none') {
@@ -872,7 +907,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }
       return;
     }
-    wakeControls();
+    wakeControls(true);
     return () => {
       if (hideControlsTimerRef.current !== null) {
         window.clearTimeout(hideControlsTimerRef.current);
@@ -929,6 +964,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }
       if (!fresh) {
         fresh = resolveFallbackUrlFromBuffer(item, force);
+      }
+      if (!isMountedRef.current || isStoppingOrClosingRef.current) {
+        return undefined;
       }
       if (fresh && fresh.trim()) {
         const cleanFresh = fresh.trim();
@@ -992,6 +1030,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setPlaybackErrorDetail(null);
     setNativeVideoTracks({ audio: [], subtitle: [] });
     setIsPlaying(true);
+    lastReportedSecRef.current = startAt * 60;
+    lastReportedMinRef.current = startAt;
+    lastNativeTracksKeyRef.current = '';
     setCurrentMin(startAt);
     setSimulatedSec(startAt * 60);
     setRealMediaSec(startAt * 60);
@@ -1449,19 +1490,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     const stepSeconds = batterySaverReducePolling ? 3 : 1;
     const intervalMs = baseMs * stepSeconds;
     const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       if (hasRealTimeMedia && isLocalStoppedForCast) {
         const maxCastSec = realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
         setRealMediaSec((prev) => {
           if (prev >= maxCastSec) return maxCastSec;
           const next = Math.min(maxCastSec, prev + stepSeconds);
-          setCurrentMin(Math.floor(next / 60));
+          lastReportedSecRef.current = next;
+          const nextMin = Math.floor(next / 60);
+          if (lastReportedMinRef.current !== nextMin) {
+            lastReportedMinRef.current = nextMin;
+            setCurrentMin(nextMin);
+          }
           return next;
         });
       } else {
         setSimulatedSec((prev) => {
           if (prev >= totalSimulatedSec) return totalSimulatedSec;
           const next = Math.min(totalSimulatedSec, prev + stepSeconds);
-          setCurrentMin(Math.floor(next / 60));
+          const nextMin = Math.floor(next / 60);
+          if (lastReportedMinRef.current !== nextMin) {
+            lastReportedMinRef.current = nextMin;
+            setCurrentMin(nextMin);
+          }
           return next;
         });
       }
@@ -1571,8 +1622,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     (targetSec: number, commitTranscode = true) => {
       const maxSec = realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
       const clampedSec = Math.max(0, Math.min(maxSec, Math.round(targetSec)));
-      setRealMediaSec(clampedSec);
-      setCurrentMin(Math.floor(clampedSec / 60));
+      updatePlaybackClock(clampedSec);
 
       if (isLocalStoppedForCast) {
         return clampedSec;
@@ -1941,22 +1991,30 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         );
       }
       if (Number.isFinite(detail.currentSec) && detail.currentSec >= 0) {
-        const sec = Math.floor(detail.currentSec);
-        setRealMediaSec(sec);
-        setCurrentMin(Math.floor(sec / 60));
+        updatePlaybackClock(detail.currentSec);
       }
       if (Array.isArray(detail.audioTracks) || Array.isArray(detail.subtitleTracks)) {
-        setNativeVideoTracks({
-          audio: detail.audioTracks || [],
-          subtitle: detail.subtitleTracks || [],
-        });
-        const selAudioIdx = detail.audioTracks?.findIndex((t) => t.selected) ?? -1;
-        if (selAudioIdx >= 0 && detail.audioTracks?.[selAudioIdx]) {
-          setSelectedAudio(detail.audioTracks[selAudioIdx].label);
-          setSelectedAudioTrackIndex(selAudioIdx);
+        const nextAudio = detail.audioTracks || [];
+        const nextSubs = detail.subtitleTracks || [];
+        const tracksKey = `${nextAudio
+          .map((t) => `${t.groupIndex}:${t.trackIndex}:${t.selected ? 1 : 0}:${t.label}`)
+          .join('|')}||${nextSubs
+          .map((t) => `${t.groupIndex}:${t.trackIndex}:${t.selected ? 1 : 0}:${t.label}`)
+          .join('|')}`;
+        if (lastNativeTracksKeyRef.current !== tracksKey) {
+          lastNativeTracksKeyRef.current = tracksKey;
+          setNativeVideoTracks({
+            audio: nextAudio,
+            subtitle: nextSubs,
+          });
+          const selAudioIdx = nextAudio.findIndex((t) => t.selected);
+          if (selAudioIdx >= 0 && nextAudio[selAudioIdx]) {
+            setSelectedAudio(nextAudio[selAudioIdx].label);
+            setSelectedAudioTrackIndex(selAudioIdx);
+          }
+          const selSub = nextSubs.find((t) => t.selected);
+          if (selSub) setSelectedSub(selSub.label);
         }
-        const selSub = detail.subtitleTracks?.find((t) => t.selected);
-        if (selSub) setSelectedSub(selSub.label);
       }
       if (detail.ended) {
         if (autoFinishedPathRef.current === item.nasPath) return;
@@ -1991,6 +2049,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     onPlayNext,
     queue.length,
     tryRecoverWithFreshStreamUrl,
+    updatePlaybackClock,
   ]);
 
   const handleSeekRelative = useCallback(
@@ -2991,7 +3050,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   ) {
                     initialSeekAppliedRef.current = activeMediaUrl;
                     el.currentTime = resumeSec;
-                    setRealMediaSec(resumeSec);
+                    updatePlaybackClock(resumeSec);
                   }
                 }
                 el.playbackRate = smartPlaybackRate;
@@ -3002,9 +3061,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               onTimeUpdate={(e) => {
                 const t = e.currentTarget.currentTime;
                 if (Number.isFinite(t)) {
-                  const absSec = transcodeStartSec + Math.floor(t);
-                  setRealMediaSec(absSec);
-                  setCurrentMin(Math.floor(absSec / 60));
+                  updatePlaybackClock(transcodeStartSec + Math.floor(t));
                 }
               }}
               onEnded={() => {
@@ -3229,7 +3286,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 ) {
                   initialSeekAppliedRef.current = activeMediaUrl;
                   el.currentTime = resumeSec;
-                  setRealMediaSec(resumeSec);
+                  updatePlaybackClock(resumeSec);
                 }
               }
               el.playbackRate = smartPlaybackRate;
@@ -3239,9 +3296,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             onTimeUpdate={(e) => {
               const t = e.currentTarget.currentTime;
               if (Number.isFinite(t)) {
-                const absSec = transcodeStartSec + Math.floor(t);
-                setRealMediaSec(absSec);
-                setCurrentMin(Math.floor(absSec / 60));
+                updatePlaybackClock(transcodeStartSec + Math.floor(t));
               }
             }}
             onEnded={() => {

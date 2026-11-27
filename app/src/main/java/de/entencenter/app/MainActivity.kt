@@ -3,6 +3,7 @@ package de.entencenter.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.UiModeManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -59,6 +60,7 @@ import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -146,6 +148,10 @@ class MainActivity : ComponentActivity() {
     private var nativeVideoEndedDispatched: Boolean = false
     @Volatile
     private var lastNativePlayerStateJson: String = "{}"
+    @Volatile
+    private var cachedAudioTracksJson: JSONArray = JSONArray()
+    @Volatile
+    private var cachedSubtitleTracksJson: JSONArray = JSONArray()
     private var nativeProgressRunnable: Runnable? = null
 
     private var customView: View? = null
@@ -680,6 +686,22 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            mainHandler.post {
+                if (!isDestroyed && !isFinishing) {
+                    if (::webView.isInitialized) {
+                        runCatching { webView.clearCache(false) }
+                    }
+                    if (!nativeVideoActive && exoPlayer != null) {
+                        runCatching { releaseNativeExoPlayer() }
+                    }
+                }
+            }
+        }
+    }
+
     private inner class LanTrustHttpDataSourceFactory : HttpDataSource.Factory {
         private val defaultProps = mutableMapOf<String, String>()
 
@@ -1025,8 +1047,16 @@ class MainActivity : ComponentActivity() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(12_000, 40_000, 1_500, 3_000)
+            .setTargetBufferBytes(28 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .setBackBuffer(10_000, false)
+            .build()
+
         val created = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(trackSelector)
+            .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
@@ -1044,21 +1074,33 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (isPlaying || playbackState == Player.STATE_BUFFERING) {
+                        startNativeProgressLoop()
+                    } else {
+                        stopNativeProgressLoop()
+                    }
                     dispatchNativePlayerState()
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_ENDED && nativeVideoActive) {
+                        stopNativeProgressLoop()
                         if (!nativeVideoEndedDispatched) {
                             nativeVideoEndedDispatched = true
                             dispatchNativePlayerState(ended = true)
                         }
                     } else if (nativeVideoActive && !(playbackState == Player.STATE_IDLE && nativeVideoErrorDispatched)) {
+                        if (playbackState == Player.STATE_BUFFERING || isPlaying) {
+                            startNativeProgressLoop()
+                        } else {
+                            stopNativeProgressLoop()
+                        }
                         dispatchNativePlayerState()
                     }
                 }
 
                 override fun onTracksChanged(tracks: Tracks) {
+                    refreshCachedTracksJson(tracks)
                     dispatchNativePlayerState()
                 }
 
@@ -1111,10 +1153,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startNativeProgressLoop() {
-        stopNativeProgressLoop()
+        val player = exoPlayer
+        val shouldPoll = nativeVideoActive &&
+            !isDestroyed &&
+            !isFinishing &&
+            player != null &&
+            (player.isPlaying || player.playbackState == Player.STATE_BUFFERING)
+        if (!shouldPoll) {
+            stopNativeProgressLoop()
+            return
+        }
+        if (nativeProgressRunnable != null) return
         val task = object : Runnable {
             override fun run() {
-                if (!nativeVideoActive || isDestroyed || isFinishing) return
+                val p = exoPlayer
+                if (!nativeVideoActive || isDestroyed || isFinishing || p == null ||
+                    (!p.isPlaying && p.playbackState != Player.STATE_BUFFERING)
+                ) {
+                    nativeProgressRunnable = null
+                    return
+                }
                 dispatchNativePlayerState()
                 mainHandler.postDelayed(this, 450L)
             }
@@ -1128,20 +1186,10 @@ class MainActivity : ComponentActivity() {
         nativeProgressRunnable = null
     }
 
-    private fun buildNativePlayerStateJsonObj(
-        ended: Boolean = false,
-        errorMessage: String? = nativeVideoLastError
-    ): JSONObject {
-        val player = exoPlayer
-        val durationMs = player?.duration ?: C.TIME_UNSET
-        val durationSec = if (durationMs != C.TIME_UNSET && durationMs > 0L) durationMs / 1000.0 else 0.0
-        val currentSec = if (player != null) maxOf(0L, player.currentPosition) / 1000.0 else 0.0
-        val state = player?.playbackState ?: Player.STATE_IDLE
-        val buffering = nativeVideoActive && (state == Player.STATE_BUFFERING || state == Player.STATE_IDLE) && errorMessage == null
-
+    private fun refreshCachedTracksJson(tracks: Tracks? = exoPlayer?.currentTracks) {
         val audioTracksJson = JSONArray()
         val subtitleTracksJson = JSONArray()
-        player?.currentTracks?.groups?.forEachIndexed { groupIdx, group ->
+        tracks?.groups?.forEachIndexed { groupIdx, group ->
             when (group.type) {
                 C.TRACK_TYPE_AUDIO -> {
                     for (trackIdx in 0 until group.length) {
@@ -1181,6 +1229,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        cachedAudioTracksJson = audioTracksJson
+        cachedSubtitleTracksJson = subtitleTracksJson
+    }
+
+    private fun buildNativePlayerStateJsonObj(
+        ended: Boolean = false,
+        errorMessage: String? = nativeVideoLastError
+    ): JSONObject {
+        val player = exoPlayer
+        val durationMs = player?.duration ?: C.TIME_UNSET
+        val durationSec = if (durationMs != C.TIME_UNSET && durationMs > 0L) durationMs / 1000.0 else 0.0
+        val currentSec = if (player != null) maxOf(0L, player.currentPosition) / 1000.0 else 0.0
+        val state = player?.playbackState ?: Player.STATE_IDLE
+        val buffering = nativeVideoActive && (state == Player.STATE_BUFFERING || state == Player.STATE_IDLE) && errorMessage == null
 
         val obj = JSONObject()
             .put("active", nativeVideoActive)
@@ -1192,8 +1254,8 @@ class MainActivity : ComponentActivity() {
             .put("videoWidth", player?.videoSize?.width ?: 0)
             .put("videoHeight", player?.videoSize?.height ?: 0)
             .put("ended", ended)
-            .put("audioTracks", audioTracksJson)
-            .put("subtitleTracks", subtitleTracksJson)
+            .put("audioTracks", cachedAudioTracksJson)
+            .put("subtitleTracks", cachedSubtitleTracksJson)
         if (!errorMessage.isNullOrBlank()) {
             obj.put("error", errorMessage)
         }
@@ -1222,6 +1284,8 @@ class MainActivity : ComponentActivity() {
         nativeVideoLastError = null
         nativeVideoErrorDispatched = false
         nativeVideoEndedDispatched = false
+        cachedAudioTracksJson = JSONArray()
+        cachedSubtitleTracksJson = JSONArray()
         stopNativeProgressLoop()
         exoPlayer?.let { p ->
             p.stop()
@@ -1243,6 +1307,8 @@ class MainActivity : ComponentActivity() {
         stopNativeProgressLoop()
         nativeVideoActive = false
         nativeVideoUrl = ""
+        cachedAudioTracksJson = JSONArray()
+        cachedSubtitleTracksJson = JSONArray()
         exoPlayer?.let { p ->
             runCatching {
                 p.playWhenReady = false
@@ -2259,6 +2325,8 @@ class MainActivity : ComponentActivity() {
                 nativeVideoLastError = null
                 nativeVideoErrorDispatched = false
                 nativeVideoEndedDispatched = false
+                cachedAudioTracksJson = JSONArray()
+                cachedSubtitleTracksJson = JSONArray()
 
                 nativeVideoContainer.visibility = View.VISIBLE
                 rootContainer.setBackgroundColor(Color.BLACK)

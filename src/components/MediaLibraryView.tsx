@@ -2097,6 +2097,18 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     });
   }, []);
 
+  const handleCardMarkWatchedState = useCallback(
+    (
+      mediaId: string,
+      scope: 'item' | 'episode',
+      watched: boolean,
+      episode?: { season: number; episode: number }
+    ) => {
+      requestMarkWatchedState(mediaId, scope, watched, episode);
+    },
+    [requestMarkWatchedState]
+  );
+
   const renderPosterCard = (
     item: NasMediaItem,
     compactWidth = false,
@@ -2122,118 +2134,140 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         onPlayItem={onPlayItem}
         onToggleWatchlist={onToggleWatchlist}
         onQueueAdd={triggerQueueAdd}
-        onMarkWatchedState={(mediaId, scope, watched, episode) =>
-          requestMarkWatchedState(mediaId, scope, watched, episode)
-        }
+        onMarkWatchedState={handleCardMarkWatchedState}
       />
     );
   };
 
-  const rowMap: Record<
-    MediaRowKey,
-    {
-      key: MediaRowKey;
-      label: string;
-      shortLabel: string;
-      subtitle: string;
-      icon: React.ComponentType<{ className?: string }>;
-      rowItems: NasMediaItem[];
-    }
-  > = {
-    movie: {
-      key: 'movie',
-      label: 'Filme',
-      shortLabel: 'Filme',
-      subtitle: 'Kino & Dokus vom NAS',
-      icon: Film,
-      rowItems: movies,
-    },
-    series: {
-      key: 'series',
-      label: 'Serien',
-      shortLabel: 'Serien',
-      subtitle: 'Staffeln & Episoden',
-      icon: Tv,
-      rowItems: series,
-    },
-    continue: {
-      key: 'continue',
-      label: 'Serie fortsetzen',
-      shortLabel: 'Serie fortsetzen',
-      subtitle: 'Direkt zur nächsten ungesehenen Folge',
-      icon: PlayCircle,
-      rowItems: continueSeries,
-    },
-    recent: {
-      key: 'recent',
-      label: 'Zuletzt angesehen',
-      shortLabel: 'Zuletzt',
-      subtitle: 'Verlauf vom NAS',
-      icon: Clock,
-      rowItems: recentlyWatched,
-    },
-    watchlist: {
-      key: 'watchlist',
-      label: 'Watchlist',
-      shortLabel: 'Watchlist',
-      subtitle: 'Für später vorgemerkt',
-      icon: Bookmark,
-      rowItems: watchlistItems,
-    },
-    recently_added: {
-      key: 'recently_added',
-      label: 'Zuletzt hinzugefügt',
-      shortLabel: 'Hinzugefügt',
-      subtitle: 'Neu auf dem NAS eingelesen',
-      icon: PlusCircle,
-      rowItems: recentlyAdded,
-    },
-    image: {
-      key: 'image',
-      label: 'Bilder',
-      shortLabel: 'Bilder',
-      subtitle: 'Alle Bilddateien vom NAS',
-      icon: ImageIcon,
-      rowItems: images,
-    },
-    music: {
-      key: 'music',
-      label: 'Musik',
-      shortLabel: 'Musik',
-      subtitle: 'MP3, FLAC & Audiodateien',
-      icon: Music,
-      rowItems: musicItems,
-    },
-    video: {
-      key: 'video',
-      label: 'Video',
-      shortLabel: 'Video',
-      subtitle: 'Clips & Aufnahmen (ohne Filme/Serien)',
-      icon: Video,
-      rowItems: standaloneVideos,
-    },
-    other: {
-      key: 'other',
-      label: 'Sonstiges',
-      shortLabel: 'Sonstiges',
-      subtitle: 'PDFs, Dokumente & Archive',
-      icon: FileText,
-      rowItems: otherFiles,
-    },
-  };
+  const rowMap = useMemo<
+    Record<
+      MediaRowKey,
+      {
+        key: MediaRowKey;
+        label: string;
+        shortLabel: string;
+        subtitle: string;
+        icon: React.ComponentType<{ className?: string }>;
+        rowItems: NasMediaItem[];
+      }
+    >
+  >(
+    () => ({
+      movie: {
+        key: 'movie',
+        label: 'Filme',
+        shortLabel: 'Filme',
+        subtitle: 'Kino & Dokus vom NAS',
+        icon: Film,
+        rowItems: movies,
+      },
+      series: {
+        key: 'series',
+        label: 'Serien',
+        shortLabel: 'Serien',
+        subtitle: 'Staffeln & Episoden',
+        icon: Tv,
+        rowItems: series,
+      },
+      continue: {
+        key: 'continue',
+        label: 'Serie fortsetzen',
+        shortLabel: 'Serie fortsetzen',
+        subtitle: 'Direkt zur nächsten ungesehenen Folge',
+        icon: PlayCircle,
+        rowItems: continueSeries,
+      },
+      recent: {
+        key: 'recent',
+        label: 'Zuletzt angesehen',
+        shortLabel: 'Zuletzt',
+        subtitle: 'Verlauf vom NAS',
+        icon: Clock,
+        rowItems: recentlyWatched,
+      },
+      watchlist: {
+        key: 'watchlist',
+        label: 'Watchlist',
+        shortLabel: 'Watchlist',
+        subtitle: 'Für später vorgemerkt',
+        icon: Bookmark,
+        rowItems: watchlistItems,
+      },
+      recently_added: {
+        key: 'recently_added',
+        label: 'Zuletzt hinzugefügt',
+        shortLabel: 'Hinzugefügt',
+        subtitle: 'Neu auf dem NAS eingelesen',
+        icon: PlusCircle,
+        rowItems: recentlyAdded,
+      },
+      image: {
+        key: 'image',
+        label: 'Bilder',
+        shortLabel: 'Bilder',
+        subtitle: 'Alle Bilddateien vom NAS',
+        icon: ImageIcon,
+        rowItems: images,
+      },
+      music: {
+        key: 'music',
+        label: 'Musik',
+        shortLabel: 'Musik',
+        subtitle: 'MP3, FLAC & Audiodateien',
+        icon: Music,
+        rowItems: musicItems,
+      },
+      video: {
+        key: 'video',
+        label: 'Video',
+        shortLabel: 'Video',
+        subtitle: 'Clips & Aufnahmen (ohne Filme/Serien)',
+        icon: Video,
+        rowItems: standaloneVideos,
+      },
+      other: {
+        key: 'other',
+        label: 'Sonstiges',
+        shortLabel: 'Sonstiges',
+        subtitle: 'PDFs, Dokumente & Archive',
+        icon: FileText,
+        rowItems: otherFiles,
+      },
+    }),
+    [
+      movies,
+      series,
+      continueSeries,
+      recentlyWatched,
+      watchlistItems,
+      recentlyAdded,
+      images,
+      musicItems,
+      standaloneVideos,
+      otherFiles,
+    ]
+  );
 
-  const categoryRows = normalizedOrder
-    .filter(
-      (key): key is MediaRowKey =>
-        key !== 'ask_duck' && key !== 'recommendations' && key !== 'duck_radar'
-    )
-    .map((key) => rowMap[key])
-    .filter((row) => !hiddenSet.has(row.key));
+  const categoryRows = useMemo(
+    () =>
+      normalizedOrder
+        .filter(
+          (key): key is MediaRowKey =>
+            key !== 'ask_duck' && key !== 'recommendations' && key !== 'duck_radar'
+        )
+        .map((key) => rowMap[key])
+        .filter((row) => !hiddenSet.has(row.key)),
+    [normalizedOrder, rowMap, hiddenSet]
+  );
 
-  const visibleHomeSections = normalizedOrder.filter(
-    (key) =>
-      !hiddenSet.has(key) &&
-      (duckAssistantEnabled || (key !== 'ask_duck' && key !== 'recommendations'))
+  const visibleHomeSections = useMemo(
+    () =>
+      normalizedOrder.filter(
+        (key) =>
+          !hiddenSet.has(key) &&
+          (duckAssistantEnabled || (key !== 'ask_duck' && key !== 'recommendations'))
+      ),
+    [normalizedOrder, hiddenSet, duckAssistantEnabled]
   );
 
   const visibleSelectableIds = useMemo(() => {

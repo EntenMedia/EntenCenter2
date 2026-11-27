@@ -19,7 +19,8 @@ export interface StartMp4MseOptions {
 const PROBE_CHUNK_BYTES = 512 * 1024;
 const STREAM_CHUNK_BYTES = 1536 * 1024;
 const MAX_LINEAR_NON_FASTSTART_BYTES = 32 * 1024 * 1024;
-const MAX_QUEUE_PENDING_BYTES = 12 * 1024 * 1024;
+const MAX_QUEUE_PENDING_BYTES = 8 * 1024 * 1024;
+const MSE_BACK_BUFFER_SECONDS = 35;
 
 interface TrackBufferQueue {
   sb: SourceBuffer;
@@ -168,6 +169,25 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
   const pumpQueue = (q: TrackBufferQueue) => {
     if (disposed || mediaSource.readyState !== 'open') return;
     if (q.sb.updating) return;
+
+    const currentSec = videoEl.currentTime;
+    if (
+      Number.isFinite(currentSec) &&
+      currentSec > MSE_BACK_BUFFER_SECONDS + 12 &&
+      q.sb.buffered.length > 0
+    ) {
+      try {
+        const bufferedStart = q.sb.buffered.start(0);
+        const pruneEnd = Math.floor(currentSec - MSE_BACK_BUFFER_SECONDS);
+        if (pruneEnd > bufferedStart + 8) {
+          q.sb.remove(0, pruneEnd);
+          return;
+        }
+      } catch {
+        // Best-effort Bereinigung
+      }
+    }
+
     const next = q.pending.shift();
     if (!next) {
       wakeDrainWaiters();

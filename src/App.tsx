@@ -8,7 +8,6 @@ import {
   Film,
   CalendarDays,
   BarChart3,
-  Code2,
   MessageSquare,
   ScanSearch,
   Bell,
@@ -117,6 +116,7 @@ import type { AdminSectionTab } from './components/AdminView';
 import { LiveClockBadge } from './components/LiveClockBadge';
 import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTable';
 import { ErrorStatusIndicator } from './components/ErrorStatusIndicator';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import {
   DEFAULT_ALTERNATIVE_PORTS,
   LOCAL_BUFFER_UPDATED_EVENT,
@@ -292,9 +292,6 @@ const FilmStartsView = lazy(() =>
 const StatisticsView = lazy(() =>
   import('./components/StatisticsView').then((m) => ({ default: m.StatisticsView }))
 );
-const CodeStudioView = lazy(() =>
-  import('./components/CodeStudioView').then((m) => ({ default: m.CodeStudioView }))
-);
 const GeminiAssistantView = lazy(() =>
   import('./components/GeminiAssistantView').then((m) => ({ default: m.GeminiAssistantView }))
 );
@@ -333,7 +330,6 @@ type SectionId =
   | 'filmstarts'
   | 'statistics'
   | 'notifications'
-  | 'code'
   | 'chat'
   | 'vision'
   | 'profile'
@@ -370,10 +366,6 @@ const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
   notifications: {
     title: 'Benachrichtigungen',
     subtitle: 'Benachrichtigungen verwalten, einzeln oder mehrfach markieren und löschen',
-  },
-  code: {
-    title: 'Kotlin & Python Code-Studio',
-    subtitle: 'Produktionsreife Module für Android TV, Smartphone/Tablet & FastAPI NAS-Backend',
   },
   chat: {
     title: 'Enten Assistent',
@@ -1900,22 +1892,42 @@ export default function App() {
   useEffect(() => {
     const mode = preferences.autoTheme?.mode ?? 'off';
     if (mode === 'off') return;
-    setAutoThemeNowMs(Date.now());
     const checkMs = batterySaverStatus.reduceUiPolling ? 120000 : 30000;
-    const timerId = window.setInterval(() => {
+    let timerId: number | null = null;
+
+    const startAutoThemeTimer = () => {
+      if (timerId !== null || document.visibilityState === 'hidden') return;
       setAutoThemeNowMs(Date.now());
-    }, checkMs);
-    const refreshNow = () => {
-      if (document.visibilityState === 'visible') {
-        setAutoThemeNowMs(Date.now());
+      timerId = window.setInterval(() => {
+        if (document.visibilityState !== 'hidden') {
+          setAutoThemeNowMs(Date.now());
+        }
+      }, checkMs);
+    };
+
+    const stopAutoThemeTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
       }
     };
-    window.addEventListener('focus', refreshNow);
-    document.addEventListener('visibilitychange', refreshNow);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'hidden') {
+        stopAutoThemeTimer();
+      } else {
+        setAutoThemeNowMs(Date.now());
+        startAutoThemeTimer();
+      }
+    };
+
+    startAutoThemeTimer();
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     return () => {
-      window.clearInterval(timerId);
-      window.removeEventListener('focus', refreshNow);
-      document.removeEventListener('visibilitychange', refreshNow);
+      stopAutoThemeTimer();
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, [preferences.autoTheme?.mode, batterySaverStatus.reduceUiPolling]);
 
@@ -7564,7 +7576,6 @@ export default function App() {
       icon: Bell,
       badge: unreadCount > 0 ? unreadCount : undefined,
     },
-    { id: 'code', label: 'Code-Studio', icon: Code2 },
     { id: 'chat', label: 'Enten-Assistent', icon: MessageSquare },
     { id: 'vision', label: 'Bild-Scanner', icon: ScanSearch },
     { id: 'profile', label: 'Profil', icon: UserCog },
@@ -9075,8 +9086,6 @@ export default function App() {
               />
             )}
 
-            {section === 'code' && <CodeStudioView />}
-
             {section === 'chat' && (
               <GeminiAssistantView
                 key="chat"
@@ -9149,35 +9158,46 @@ export default function App() {
 
       {/* Integrierter Enten Player mit Warteschlange & Smart Home Sync */}
       {activePlayerItem && (
-        <Suspense fallback={null}>
-          <MediaPlayerModal
-            item={activePlayerItem}
-            queue={playbackQueue}
-            libraryItems={libraryItems}
-            smartHomeState={smartHomeState}
-            preferences={preferences}
-            onUpdatePreferences={handleUpdateEntenPlayerPreferences}
-            controlsTimeoutSec={preferences.playerControlsTimeoutSec ?? 3}
-            seekBackwardSec={preferences.playerSeekBackwardSec ?? 30}
-            seekForwardSec={preferences.playerSeekForwardSec ?? 30}
-            batterySaverReducePolling={batterySaverStatus.reduceUiPolling}
-            onClose={() => {
-              setActivePlayerWithBlobCleanup(null);
-              void syncActiveMediaToSmartHome(null, null, 'IDLE');
-            }}
-            onPlaybackEnded={handlePlaybackEnded}
-            onSyncProgress={handleSyncProgress}
-            onPlayNext={handlePlayNextInQueue}
-            onPlayQueueIndex={handlePlayQueueIndex}
-            onAddToQueue={handleAddToQueue}
-            onRemoveFromQueue={handleRemoveFromQueue}
-            onMoveQueueItem={handleMoveQueueItem}
-            onClearQueue={handleClearQueue}
-            onRefreshMediaUrl={(targetItem) =>
-              enrichPlayableItemWithStreamUrl(targetItem, true).mediaUrl
-            }
-          />
-        </Suspense>
+        <AppErrorBoundary
+          compact
+          fallbackTitle="Player-Wiedergabe unterbrochen"
+          fallbackDescription="Der interne Player ist auf einen unerwarteten Fehler gestoßen. Du kannst den Player sicher schließen und die Mediathek weiter nutzen."
+          resetLabel="Player schließen"
+          onReset={() => {
+            setActivePlayerWithBlobCleanup(null);
+            void syncActiveMediaToSmartHome(null, null, 'IDLE');
+          }}
+        >
+          <Suspense fallback={null}>
+            <MediaPlayerModal
+              item={activePlayerItem}
+              queue={playbackQueue}
+              libraryItems={libraryItems}
+              smartHomeState={smartHomeState}
+              preferences={preferences}
+              onUpdatePreferences={handleUpdateEntenPlayerPreferences}
+              controlsTimeoutSec={preferences.playerControlsTimeoutSec ?? 3}
+              seekBackwardSec={preferences.playerSeekBackwardSec ?? 30}
+              seekForwardSec={preferences.playerSeekForwardSec ?? 30}
+              batterySaverReducePolling={batterySaverStatus.reduceUiPolling}
+              onClose={() => {
+                setActivePlayerWithBlobCleanup(null);
+                void syncActiveMediaToSmartHome(null, null, 'IDLE');
+              }}
+              onPlaybackEnded={handlePlaybackEnded}
+              onSyncProgress={handleSyncProgress}
+              onPlayNext={handlePlayNextInQueue}
+              onPlayQueueIndex={handlePlayQueueIndex}
+              onAddToQueue={handleAddToQueue}
+              onRemoveFromQueue={handleRemoveFromQueue}
+              onMoveQueueItem={handleMoveQueueItem}
+              onClearQueue={handleClearQueue}
+              onRefreshMediaUrl={(targetItem) =>
+                enrichPlayableItemWithStreamUrl(targetItem, true).mediaUrl
+              }
+            />
+          </Suspense>
+        </AppErrorBoundary>
       )}
 
       {/* Echtzeit-NAS-Verbindungsstatus & Netzwerkanalyse (Viewport-gesichertes Modal außerhalb des sticky Headers) */}

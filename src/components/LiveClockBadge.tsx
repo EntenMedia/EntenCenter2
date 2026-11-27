@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Clock } from 'lucide-react';
 import { useBatterySaverRuntime } from '../lib/batterySaver';
 
@@ -63,12 +63,18 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
   const hours = String(now.getHours()).padStart(2, '0');
   const minutes = String(now.getMinutes()).padStart(2, '0');
   const seconds = String(now.getSeconds()).padStart(2, '0');
-  const fullDateLabel = now.toLocaleDateString('de-DE', {
-    weekday: 'long',
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-  });
+  const dayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  const fullDateLabel = useMemo(
+    () =>
+      new Date(now.getFullYear(), now.getMonth(), now.getDate()).toLocaleDateString('de-DE', {
+        weekday: 'long',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [dayKey]
+  );
   const timeText = `${hours}:${minutes}:${seconds}`;
 
   const endTimeText =
