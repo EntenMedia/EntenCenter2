@@ -116,6 +116,22 @@ import {
   isInternalNasMetadataIncomplete,
 } from '../lib/tmdbSecondaryMetadataFetcher';
 
+export type EntenDpadDirection = SpatialDirection | 'enter';
+
+export interface EntenDpadActivityDetail {
+  direction: EntenDpadDirection;
+  moved: boolean;
+}
+
+function emitEntenDpadActivity(direction: EntenDpadDirection, moved: boolean): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent<EntenDpadActivityDetail>('entencenter-dpad-activity', {
+      detail: { direction, moved },
+    })
+  );
+}
+
 interface MediaLibraryViewProps {
   items: NasMediaItem[];
   loading: boolean;
@@ -312,6 +328,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ' || e.key === 'Select') {
               e.preventDefault();
+              if (e.key === 'Enter' || e.key === 'Select') {
+                emitEntenDpadActivity('enter', true);
+              }
               handleCardOpen();
             }
           }}
@@ -1276,6 +1295,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           if (first) {
             e.preventDefault();
             focusSpatialElement(first);
+            emitEntenDpadActivity('right', true);
           }
         }
         return;
@@ -1291,6 +1311,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         if (nextTarget) {
           e.preventDefault();
           focusSpatialElement(nextTarget);
+          emitEntenDpadActivity(direction, true);
           return;
         }
         // Boundary transitions when in main browse view (not inside an open modal)
@@ -1301,6 +1322,8 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             if (sidebarTarget) {
               e.preventDefault();
               focusSpatialElement(sidebarTarget);
+              emitEntenDpadActivity('left', true);
+              return;
             }
           } else if (direction === 'up') {
             const header = document.querySelector<HTMLElement>('header[data-app-header="true"]');
@@ -1308,9 +1331,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             if (headerTarget) {
               e.preventDefault();
               focusSpatialElement(headerTarget);
+              emitEntenDpadActivity('up', true);
+              return;
             }
           }
         }
+        emitEntenDpadActivity(direction, false);
         return;
       }
 
@@ -1319,10 +1345,12 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         if (first) {
           e.preventDefault();
           focusSpatialElement(first);
+          emitEntenDpadActivity('enter', true);
         }
         return;
       }
 
+      emitEntenDpadActivity('enter', true);
       if (e.key === 'Select') {
         e.preventDefault();
         activeEl.click();

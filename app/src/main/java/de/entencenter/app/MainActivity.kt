@@ -20,6 +20,7 @@ import android.provider.DocumentsContract
 import android.speech.RecognizerIntent
 import android.util.Base64
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.TextureView
 import android.view.View
@@ -436,7 +437,13 @@ class MainActivity : ComponentActivity() {
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
-            userAgentString = "$userAgentString EntenCenterAndroid/1.0"
+            val (uaIsTv, _, uaIsGoogleTv) = detectTvDeviceFlags()
+            val tvUaSuffix = when {
+                uaIsGoogleTv -> " EntenCenterAndroidTV/1.0 AndroidTV GoogleTV"
+                uaIsTv -> " EntenCenterAndroidTV/1.0 AndroidTV"
+                else -> ""
+            }
+            userAgentString = "$userAgentString EntenCenterAndroid/1.0$tvUaSuffix"
         }
 
         webView.addJavascriptInterface(EntenCenterAndroidBridge(), "EntenCenterAndroid")
@@ -484,6 +491,15 @@ class MainActivity : ComponentActivity() {
                     handler?.proceed()
                 } else {
                     handler?.cancel()
+                }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (!isDestroyed && !isFinishing && view != null && lastInsetsJson != "{}") {
+                    val latest = lastInsetsJson
+                    val js = "window.__entencenterNativeInsets=$latest;window.dispatchEvent(new Event('entencenter-native-insets'));"
+                    view.evaluateJavascript(js, null)
                 }
             }
         }
@@ -1447,26 +1463,70 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateDisplayInsetsSnapshot(0, 0, 0, 0)
+    }
+
     private fun detectTvDeviceFlags(): Triple<Boolean, Boolean, Boolean> {
         val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
         val uiModeTv = uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
             (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION
         @Suppress("DEPRECATION")
         val hasLeanback = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
-            packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+            packageManager.hasSystemFeature("android.software.leanback_only") ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
+            packageManager.hasSystemFeature("android.hardware.type.television")
         val hasGoogleTvFeature = packageManager.hasSystemFeature("com.google.android.tv") ||
             runCatching {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo("com.google.android.apps.tv.launcherx", 0)
                 true
             }.getOrDefault(false)
-        val modelAndDevice = "${Build.MANUFACTURER} ${Build.MODEL} ${Build.PRODUCT} ${Build.DEVICE}".lowercase(Locale.US)
+        val hasAndroidTvLauncher = runCatching {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo("com.google.android.tvlauncher", 0)
+            true
+        }.getOrDefault(false) || runCatching {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo("com.google.android.leanbacklauncher", 0)
+            true
+        }.getOrDefault(false)
+
+        val modelAndDevice =
+            "${Build.MANUFACTURER} ${Build.MODEL} ${Build.PRODUCT} ${Build.DEVICE} ${Build.HARDWARE}".lowercase(Locale.US)
         val modelGoogleTv = modelAndDevice.contains("google tv") ||
             modelAndDevice.contains("chromecast") ||
             modelAndDevice.contains("sabrina") ||
             modelAndDevice.contains("boreal") ||
             modelAndDevice.contains("kirkwood")
-        val isTv = uiModeTv || hasLeanback || hasGoogleTvFeature || modelGoogleTv
+        val modelAndroidTv = modelAndDevice.contains("android tv") ||
+            modelAndDevice.contains("shield") ||
+            modelAndDevice.contains("bravia") ||
+            modelAndDevice.contains("mibox") ||
+            modelAndDevice.contains("mitv") ||
+            modelAndDevice.contains("firetv") ||
+            modelAndDevice.contains("aft") ||
+            modelAndDevice.contains("dynalink") ||
+            modelAndDevice.contains("onn") ||
+            modelAndDevice.contains("tvbox")
+
+        val hasTouchscreen = packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val hasDpadInput = runCatching {
+            InputDevice.getDeviceIds().any { id ->
+                val dev = InputDevice.getDevice(id) ?: return@any false
+                !dev.isVirtual && (dev.sources and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD
+            }
+        }.getOrDefault(false)
+
+        val isTv = uiModeTv ||
+            hasLeanback ||
+            hasGoogleTvFeature ||
+            hasAndroidTvLauncher ||
+            modelGoogleTv ||
+            modelAndroidTv ||
+            (!hasTouchscreen && (isLandscape || hasDpadInput))
         val isGoogleTv = isTv && (hasGoogleTvFeature || modelGoogleTv)
         val isAndroidTv = isTv
         return Triple(isTv, isAndroidTv, isGoogleTv)

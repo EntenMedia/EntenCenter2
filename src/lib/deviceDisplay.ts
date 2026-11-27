@@ -104,12 +104,14 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
 
   const isGoogleTv =
     Boolean(nativePayload?.isGoogleTv) ||
-    /googletv|google\s*tv|chromecast.*google\s*tv|sabrina|boreal|kirkwood/i.test(ua);
+    /google\s*tv|chromecast.*google\s*tv|sabrina|boreal|kirkwood/i.test(ua);
   const isAndroidTv =
     Boolean(nativePayload?.isAndroidTv) ||
     isGoogleTv ||
-    /android\s*tv|adt-|shield|bravia|mibox|mitv|aft[a-z0-9]|fire\s*tv/i.test(ua) ||
-    (/android/i.test(ua) && /\btv\b|television|leanback/i.test(ua));
+    /android\s*tv|adt-|shield|bravia|mibox|mitv|aft[a-z0-9]|fire\s*tv|entencenterandroidtv/i.test(ua) ||
+    (/android/i.test(ua) && /android\s*tv|leanback|\btv\b|television/i.test(ua)) ||
+    (isNativeAndroid && nativePayload?.isTouch === false) ||
+    (/android/i.test(ua) && !/mobile/i.test(ua) && !coarsePointer && maxTouchPoints === 0 && vw >= 900 && vw >= vh);
   const isGenericSmartTvUa =
     /smart[- ]?tv|tizen|web0s|webos|appletv|crkey|roku|xbox|playstation|kodi|viera|netcast|hbbtv/i.test(
       ua
