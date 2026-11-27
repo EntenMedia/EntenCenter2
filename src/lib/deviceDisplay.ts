@@ -2,12 +2,19 @@ import { useEffect, useState } from 'react';
 
 export type DeviceFormFactor = 'tv' | 'tablet' | 'phone' | 'desktop';
 export type DisplayOrientation = 'portrait' | 'landscape';
+export type TvScaleTier = 'compact' | 'standard' | 'large';
 
 export interface DisplayInsetsSnapshot {
   deviceForm: DeviceFormFactor;
   orientation: DisplayOrientation;
   viewportWidth: number;
   viewportHeight: number;
+  density: number;
+  screenWidthPx: number;
+  screenHeightPx: number;
+  screenWidthDp: number;
+  screenHeightDp: number;
+  tvScaleTier: TvScaleTier;
   isCompactHeight: boolean;
   isNarrowWidth: boolean;
   isNativeAndroid: boolean;
@@ -31,6 +38,11 @@ interface NativeInsetsPayload {
   isTablet?: boolean;
   isTouch?: boolean;
   nativeContainerPadded?: boolean;
+  density?: number;
+  screenWidthPx?: number;
+  screenHeightPx?: number;
+  screenWidthDp?: number;
+  screenHeightDp?: number;
   topInsetDp?: number;
   bottomInsetDp?: number;
   leftInsetDp?: number;
@@ -72,6 +84,12 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
       orientation: 'landscape',
       viewportWidth: 1280,
       viewportHeight: 800,
+      density: 1,
+      screenWidthPx: 1280,
+      screenHeightPx: 800,
+      screenWidthDp: 1280,
+      screenHeightDp: 800,
+      tvScaleTier: 'large',
       isCompactHeight: false,
       isNarrowWidth: false,
       isNativeAndroid: false,
@@ -97,6 +115,18 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
   const isNativeAndroid = Boolean(androidBridge?.isNativeApp?.());
   const nativePayload = readNativeInsetsPayload();
   const nativeContainerPadded = Boolean(nativePayload?.nativeContainerPadded);
+
+  const dpr = Math.max(1, Number(nativePayload?.density || window.devicePixelRatio || 1));
+  const screenWidthDp = Math.max(0, Math.round(Number(nativePayload?.screenWidthDp || vw || 0)));
+  const screenHeightDp = Math.max(0, Math.round(Number(nativePayload?.screenHeightDp || vh || 0)));
+  const screenWidthPx = Math.max(
+    0,
+    Math.round(Number(nativePayload?.screenWidthPx || (screenWidthDp > 0 ? screenWidthDp * dpr : 0)))
+  );
+  const screenHeightPx = Math.max(
+    0,
+    Math.round(Number(nativePayload?.screenHeightPx || (screenHeightDp > 0 ? screenHeightDp * dpr : 0)))
+  );
 
   const coarsePointer = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
   const maxTouchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0;
@@ -152,11 +182,25 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
     deviceForm = 'phone';
   }
 
+  const effectiveTvHeight = vh > 0 ? vh : screenHeightDp || 720;
+  let tvScaleTier: TvScaleTier = 'large';
+  if (effectiveTvHeight <= 620) {
+    tvScaleTier = 'compact';
+  } else if (effectiveTvHeight < 900) {
+    tvScaleTier = 'standard';
+  }
+
   return {
     deviceForm,
     orientation,
     viewportWidth: vw,
     viewportHeight: vh,
+    density: dpr,
+    screenWidthPx,
+    screenHeightPx,
+    screenWidthDp,
+    screenHeightDp,
+    tvScaleTier,
     isCompactHeight,
     isNarrowWidth,
     isNativeAndroid,
@@ -184,6 +228,7 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
   root.dataset.isTv = snapshot.isTv ? 'true' : 'false';
   root.dataset.androidTv = snapshot.isAndroidTv ? 'true' : 'false';
   root.dataset.googleTv = snapshot.isGoogleTv ? 'true' : 'false';
+  root.dataset.tvTier = snapshot.isTv ? snapshot.tvScaleTier : 'none';
 
   const isHandheldOrTablet = snapshot.deviceForm === 'tablet' || snapshot.deviceForm === 'phone';
   const safeEnvActive = isHandheldOrTablet && !snapshot.nativeContainerPadded;
@@ -209,13 +254,44 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
 
   // Zusätzlicher Abstand oben & unten für Tablet & Smartphone, damit Header & Modals
   // in Hoch- und Querformat nie von Statusleisten oder Navigationsleisten verdeckt werden.
-  // Auf Android TV / Google TV schützen wir zudem gegen Bildschirm-Overscan an allen Rändern.
-  const tvOverscanX = snapshot.isTv ? '24px' : '0px';
-  const tvOverscanY = snapshot.isTv ? '14px' : '0px';
+  // Auf Android TV / Google TV wird das Layout automatisch an die erkannte Bildschirmgröße angepasst.
+  const tvOverscanX = snapshot.isTv
+    ? snapshot.tvScaleTier === 'compact'
+      ? '14px'
+      : snapshot.tvScaleTier === 'standard'
+        ? '20px'
+        : '24px'
+    : '0px';
+  const tvOverscanY = snapshot.isTv
+    ? snapshot.tvScaleTier === 'compact'
+      ? '8px'
+      : snapshot.tvScaleTier === 'standard'
+        ? '12px'
+        : '14px'
+    : '0px';
   root.style.setProperty('--app-tv-overscan-x', tvOverscanX);
   root.style.setProperty('--app-tv-overscan-y', tvOverscanY);
 
-  const topClearance = snapshot.isTv && snapshot.topInsetDp === 0 ? '12px' : '0px';
+  if (snapshot.isTv) {
+    const effH = snapshot.viewportHeight > 0 ? snapshot.viewportHeight : snapshot.screenHeightDp || 720;
+    const footerReserve = snapshot.tvScaleTier === 'compact' ? 78 : 96;
+    const targetCardRatio = snapshot.tvScaleTier === 'compact' ? 0.52 : snapshot.tvScaleTier === 'standard' ? 0.45 : 0.40;
+    const targetCardH = Math.max(228, Math.min(390, Math.round(effH * targetCardRatio)));
+    const posterH = Math.max(170, targetCardH - footerReserve);
+    const adaptiveCardW = Math.max(134, Math.min(224, Math.round(posterH * 0.75)));
+    root.style.setProperty('--app-tv-card-w', `${adaptiveCardW}px`);
+    root.style.setProperty('--app-sticky-header-h', '0px');
+  } else {
+    root.style.setProperty('--app-tv-card-w', '14rem');
+    root.style.setProperty('--app-sticky-header-h', '4.5rem');
+  }
+
+  const topClearance =
+    snapshot.isTv && snapshot.topInsetDp === 0
+      ? snapshot.tvScaleTier === 'compact'
+        ? '6px'
+        : '10px'
+      : '0px';
   const headerOffset =
     snapshot.deviceForm === 'tablet'
       ? snapshot.isCompactHeight
@@ -236,7 +312,9 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
           ? '12px'
           : '18px'
         : snapshot.isTv && snapshot.bottomInsetDp === 0
-          ? '16px'
+          ? snapshot.tvScaleTier === 'compact'
+            ? '8px'
+            : '14px'
           : '0px';
   root.style.setProperty('--app-top-clearance', topClearance);
   root.style.setProperty('--app-header-offset', headerOffset);
@@ -295,6 +373,9 @@ export function useDeviceDisplay(): DisplayInsetsSnapshot {
           prev.orientation === next.orientation &&
           prev.viewportWidth === next.viewportWidth &&
           prev.viewportHeight === next.viewportHeight &&
+          prev.tvScaleTier === next.tvScaleTier &&
+          prev.screenWidthDp === next.screenWidthDp &&
+          prev.screenHeightDp === next.screenHeightDp &&
           prev.isCompactHeight === next.isCompactHeight &&
           prev.isNarrowWidth === next.isNarrowWidth &&
           prev.isNativeAndroid === next.isNativeAndroid &&

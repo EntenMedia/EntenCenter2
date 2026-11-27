@@ -123,8 +123,13 @@ export interface EntenDpadActivityDetail {
   moved: boolean;
 }
 
-function emitEntenDpadActivity(direction: EntenDpadDirection, moved: boolean): void {
+function emitEntenDpadActivity(
+  direction: EntenDpadDirection,
+  moved: boolean,
+  isRepeat = false
+): void {
   if (typeof window === 'undefined') return;
+  if (isRepeat && moved) return;
   window.dispatchEvent(
     new CustomEvent<EntenDpadActivityDetail>('entencenter-dpad-activity', {
       detail: { direction, moved },
@@ -248,6 +253,8 @@ const getCardKindLabel = (kind: MediaKind): string => {
 interface MediaPosterCardProps {
   item: NasMediaItem;
   compactWidth: boolean;
+  isTvLayout?: boolean;
+  compactTv?: boolean;
   mode: 'default' | 'continue';
   nextUnwatched?: NasSeriesEpisode;
   isRecentlyQueued: boolean;
@@ -272,6 +279,8 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
   ({
     item,
     compactWidth,
+    isTvLayout = false,
+    compactTv = false,
     mode,
     nextUnwatched,
     isRecentlyQueued,
@@ -317,7 +326,13 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
           selectionMode && isSelected
             ? 'border-amber-400 ring-2 ring-amber-400/60'
             : 'border-slate-800/80 hover:border-amber-400/60'
-        } ${compactWidth ? 'w-44 sm:w-56 max-w-[75vw] shrink-0 snap-start' : 'w-full'}`}
+        } ${
+          compactWidth
+            ? isTvLayout
+              ? 'w-[var(--app-tv-card-w,11rem)] shrink-0 snap-start'
+              : 'w-44 sm:w-56 max-w-[75vw] shrink-0 snap-start'
+            : 'w-full'
+        }`}
       >
         <div
           role="button"
@@ -392,7 +407,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                 }}
                 aria-label={`${item.title} zur Warteschlange hinzufügen`}
                 title="Zur Warteschlange hinzufügen"
-                className={`absolute top-3 left-3 w-9 h-9 rounded-full flex items-center justify-center border transition-colors shadow-md ${
+                className={`absolute ${
+                  compactTv ? 'top-2 left-2 w-8 h-8' : 'top-3 left-3 w-9 h-9'
+                } rounded-full flex items-center justify-center border transition-colors shadow-md ${
                   isRecentlyQueued
                     ? 'bg-emerald-500 border-emerald-400 text-slate-950'
                     : 'bg-black/75 border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60'
@@ -424,7 +441,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                   ? 'Von Watchlist entfernen'
                   : 'Auf Watchlist setzen (später ansehen)'
               }
-              className={`absolute top-3 right-3 w-9 h-9 rounded-full flex items-center justify-center border transition-colors shadow-md ${
+              className={`absolute ${
+                compactTv ? 'top-2 right-2 w-8 h-8' : 'top-3 right-3 w-9 h-9'
+              } rounded-full flex items-center justify-center border transition-colors shadow-md ${
                 item.inWatchlist
                   ? 'bg-amber-400 border-amber-300 text-slate-950 hover:bg-amber-300'
                   : 'bg-black/75 border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60'
@@ -452,7 +471,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                     ? 'Ganze Serie als ungesehen markieren'
                     : 'Als ungesehen markieren'
                 }
-                className="absolute bottom-3.5 left-3 w-9 h-9 rounded-full bg-black/75 border border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60 flex items-center justify-center shadow-md transition-colors"
+                className={`absolute ${
+                  compactTv ? 'bottom-2.5 left-2 w-8 h-8' : 'bottom-3.5 left-3 w-9 h-9'
+                } rounded-full bg-black/75 border border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60 flex items-center justify-center shadow-md transition-colors`}
               >
                 <EyeOff className="w-4 h-4" />
               </button>
@@ -471,7 +492,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                       ? 'Ganze Serie als gesehen markieren'
                       : 'Als gesehen markieren'
                   }
-                  className="absolute bottom-3.5 left-3 w-9 h-9 rounded-full bg-black/75 border border-white/15 text-slate-200 hover:text-emerald-300 hover:border-emerald-400/60 flex items-center justify-center shadow-md transition-colors"
+                  className={`absolute ${
+                    compactTv ? 'bottom-2.5 left-2 w-8 h-8' : 'bottom-3.5 left-3 w-9 h-9'
+                  } rounded-full bg-black/75 border border-white/15 text-slate-200 hover:text-emerald-300 hover:border-emerald-400/60 flex items-center justify-center shadow-md transition-colors`}
                 >
                   <Eye className="w-4 h-4" />
                 </button>
@@ -500,7 +523,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                     ? 'Im externen Audio-Player öffnen'
                     : 'Abspielen'
                 }
-                className="absolute bottom-3.5 right-3.5 w-10 h-10 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shadow-lg transition-transform duration-200 group-hover:scale-105"
+                className={`absolute ${
+                  compactTv ? 'bottom-2.5 right-2.5 w-9 h-9' : 'bottom-3.5 right-3.5 w-10 h-10'
+                } rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shadow-lg transition-transform duration-200 group-hover:scale-105`}
               >
                 <Play className="w-4 h-4 fill-current ml-0.5" />
               </button>
@@ -514,7 +539,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                 }}
                 aria-label={`${item.title} öffnen`}
                 title="Datei auf dem NAS ansehen"
-                className="absolute bottom-3.5 right-3.5 w-10 h-10 rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shadow-lg transition-transform duration-200 group-hover:scale-105"
+                className={`absolute ${
+                  compactTv ? 'bottom-2.5 right-2.5 w-9 h-9' : 'bottom-3.5 right-3.5 w-10 h-10'
+                } rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center shadow-lg transition-transform duration-200 group-hover:scale-105`}
               >
                 <Eye className="w-4 h-4" />
               </button>
@@ -529,11 +556,19 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             )}
           </div>
 
-          <div className="p-3 sm:p-3.5 min-w-0">
-            <h3 className="font-display text-sm font-semibold text-white group-hover:text-amber-300 transition-colors truncate">
+          <div className={`${compactTv ? 'p-2.5' : 'p-3 sm:p-3.5'} min-w-0`}>
+            <h3
+              className={`font-display ${
+                compactTv ? 'text-xs sm:text-sm' : 'text-sm'
+              } font-semibold text-white group-hover:text-amber-300 transition-colors truncate`}
+            >
               {item.title}
             </h3>
-            <div className="flex items-center gap-1.5 text-xs text-slate-400 mt-1 min-w-0 overflow-hidden">
+            <div
+              className={`flex items-center gap-1.5 ${
+                compactTv ? 'text-[11px] mt-0.5' : 'text-xs mt-1'
+              } text-slate-400 min-w-0 overflow-hidden`}
+            >
               <span className="shrink-0">{getCardKindLabel(item.kind)}</span>
               <span aria-hidden="true" className="shrink-0">·</span>
               <span className="tabular-nums shrink-0">{item.year}</span>
@@ -548,8 +583,12 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             </div>
 
             {mode === 'continue' && nextUnwatched ? (
-              <div className="mt-2 flex items-center justify-between gap-2">
-                <p className="text-xs text-amber-300 font-medium truncate tabular-nums">
+              <div className={`${compactTv ? 'mt-1' : 'mt-2'} flex items-center justify-between gap-2`}>
+                <p
+                  className={`${
+                    compactTv ? 'text-[11px]' : 'text-xs'
+                  } text-amber-300 font-medium truncate tabular-nums`}
+                >
                   Folge S{String(nextUnwatched.season).padStart(2, '0')}E
                   {String(nextUnwatched.episode).padStart(2, '0')} · {nextUnwatched.title}
                 </p>
@@ -666,6 +705,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   onConsumePendingDetailRequest,
 }) => {
   const displayInfo = useDeviceDisplay();
+  const isCompactTv = displayInfo.isTv && displayInfo.tvScaleTier === 'compact';
+  const [tvRowLimits, setTvRowLimits] = useState<Partial<Record<MediaRowKey, number>>>({});
+  const expandTvRowLimit = useCallback((rowKey: MediaRowKey, minNeeded: number) => {
+    setTvRowLimits((prev) => {
+      const current = prev[rowKey] ?? 24;
+      if (minNeeded <= current) return prev;
+      return { ...prev, [rowKey]: Math.max(current + 24, minNeeded) };
+    });
+  }, []);
   const preferredSeasonForMediaRef = useRef<{ mediaId: string; season: number } | null>(null);
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
   const [duckRadarIndex, setDuckRadarIndex] = useState(0);
@@ -1292,7 +1340,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           if (first) {
             e.preventDefault();
             focusSpatialElement(first, e.repeat);
-            emitEntenDpadActivity('right', true);
+            emitEntenDpadActivity('right', true, e.repeat);
           }
         }
         return;
@@ -1308,7 +1356,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         if (nextTarget) {
           e.preventDefault();
           focusSpatialElement(nextTarget, e.repeat);
-          emitEntenDpadActivity(direction, true);
+          emitEntenDpadActivity(direction, true, e.repeat);
           return;
         }
         // Boundary transitions when in main browse view (not inside an open modal)
@@ -1319,7 +1367,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             if (sidebarTarget) {
               e.preventDefault();
               focusSpatialElement(sidebarTarget, e.repeat);
-              emitEntenDpadActivity('left', true);
+              emitEntenDpadActivity('left', true, e.repeat);
               return;
             }
           } else if (direction === 'up') {
@@ -1328,12 +1376,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             if (headerTarget) {
               e.preventDefault();
               focusSpatialElement(headerTarget, e.repeat);
-              emitEntenDpadActivity('up', true);
+              emitEntenDpadActivity('up', true, e.repeat);
               return;
             }
           }
         }
-        emitEntenDpadActivity(direction, false);
+        emitEntenDpadActivity(direction, false, e.repeat);
         return;
       }
 
@@ -1342,12 +1390,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         if (first) {
           e.preventDefault();
           focusSpatialElement(first, e.repeat);
-          emitEntenDpadActivity('enter', true);
+          emitEntenDpadActivity('enter', true, e.repeat);
         }
         return;
       }
 
-      emitEntenDpadActivity('enter', true);
+      emitEntenDpadActivity('enter', true, e.repeat);
       if (e.key === 'Select') {
         e.preventDefault();
         activeEl.click();
@@ -2344,6 +2392,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         key={`${mode}-${item.id}`}
         item={item}
         compactWidth={compactWidth}
+        isTvLayout={displayInfo.isTv}
+        compactTv={isCompactTv}
         mode={mode}
         nextUnwatched={nextUnwatched}
         isRecentlyQueued={recentlyQueuedKey === queuedKey}
@@ -2699,8 +2749,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     return (
       <section
         key="ask_duck"
+        data-dp-home-section="true"
         aria-label="Frag die Ente"
-        className="rounded-2xl border border-slate-800/80 bg-[#121722] p-6 sm:p-8 space-y-5"
+        className={`rounded-2xl border border-slate-800/80 bg-[#121722] ${
+          isCompactTv ? 'p-4 space-y-3.5' : 'p-6 sm:p-8 space-y-5'
+        }`}
       >
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
@@ -3260,7 +3313,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const renderRecommendationsSection = () => (
     <section
       key="recommendations"
-      className="rounded-2xl border border-slate-800/80 bg-[#121722] p-6 sm:p-8 flex flex-col justify-between gap-5"
+      data-dp-home-section="true"
+      className={`rounded-2xl border border-slate-800/80 bg-[#121722] ${
+        isCompactTv ? 'p-4 gap-3.5' : 'p-6 sm:p-8 gap-5'
+      } flex flex-col justify-between`}
     >
       <div className="space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -3560,8 +3616,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     return (
       <section
         key="duck_radar"
+        data-dp-home-section="true"
         aria-label="Enten-Radar Slider"
-        className="rounded-2xl border border-slate-800/80 bg-[#0F141E] p-6 sm:p-8 space-y-5"
+        className={`rounded-2xl border border-slate-800/80 bg-[#0F141E] ${
+          isCompactTv ? 'p-4 space-y-3.5' : 'p-6 sm:p-8 space-y-5'
+        }`}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -3959,7 +4018,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   };
 
   return (
-    <div ref={libraryRootRef} data-ententheke-root="true" className="space-y-8">
+    <div
+      ref={libraryRootRef}
+      data-ententheke-root="true"
+      className={isCompactTv ? 'space-y-4' : displayInfo.isTv ? 'space-y-5' : 'space-y-8'}
+    >
       {userFskLimit < 18 && (
         <div
           role="status"
@@ -3983,7 +4046,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             (onEnrichMetadata && items.length > 0) ||
             (onBatchEnrichSelectedMetadata && items.length > 0)))) && (
         <div
-          className={`flex flex-col md:flex-row md:items-center gap-4 pb-2 border-b border-slate-800/80 ${
+          data-dp-home-controls="true"
+          className={`flex flex-col md:flex-row md:items-center ${
+            isCompactTv ? 'gap-2.5 pb-1.5' : 'gap-4 pb-2'
+          } border-b border-slate-800/80 ${
             showHomeCategoryTabs ? 'justify-between' : 'md:justify-end'
           }`}
         >
@@ -4235,7 +4301,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             )}
           </div>
         ) : (
-          <div className="space-y-8">
+          <div
+            className={
+              isCompactTv ? 'space-y-4' : displayInfo.isTv ? 'space-y-5' : 'space-y-8'
+            }
+          >
             {visibleHomeSections.map((sectionKey) => {
               if (sectionKey === 'ask_duck') {
                 return renderAskDuckSection();
@@ -4248,21 +4318,40 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               }
               const row = rowMap[sectionKey];
               const Icon = row.icon;
+              const rowLimit = displayInfo.isTv ? (tvRowLimits[row.key] ?? 24) : row.rowItems.length;
+              const visibleRowItems =
+                displayInfo.isTv && row.rowItems.length > rowLimit
+                  ? row.rowItems.slice(0, rowLimit)
+                  : row.rowItems;
               return (
                 <section
                   key={row.key}
-                  className="flex flex-row gap-3 sm:gap-5 items-stretch pb-8 border-b border-slate-800/60 last:border-b-0"
+                  data-dp-home-section="true"
+                  className={`flex flex-row items-stretch border-b border-slate-800/60 last:border-b-0 ${
+                    isCompactTv
+                      ? 'gap-2.5 pb-4'
+                      : displayInfo.isTv
+                        ? 'gap-4 pb-5'
+                        : 'gap-3 sm:gap-5 pb-8'
+                  }`}
                 >
                   {/* Linker Icon-Button direkt neben den Covern */}
                   <button
                     type="button"
+                    data-dp-row-opener="true"
                     onClick={() => setSelectedCategory(row.key)}
                     aria-label={`${row.label} anzeigen (${row.rowItems.length} Titel)`}
                     title={`${row.label} — ${row.subtitle}`}
-                    className="w-24 sm:w-32 shrink-0 p-3 sm:p-4 rounded-xl bg-[#121722] border border-slate-800/80 hover:border-amber-400/70 hover:bg-amber-400/5 flex flex-col items-center justify-center gap-2.5 text-center transition-colors group"
+                    className={`${
+                      isCompactTv ? 'w-24 sm:w-28 p-2.5 gap-1.5' : 'w-24 sm:w-32 p-3 sm:p-4 gap-2.5'
+                    } shrink-0 rounded-xl bg-[#121722] border border-slate-800/80 hover:border-amber-400/70 hover:bg-amber-400/5 flex flex-col items-center justify-center text-center transition-colors group`}
                   >
-                    <span className="w-12 h-12 rounded-xl bg-amber-400/15 border border-amber-400/30 text-amber-400 group-hover:bg-amber-400 group-hover:text-slate-950 flex items-center justify-center transition-colors">
-                      <Icon className="w-6 h-6" />
+                    <span
+                      className={`${
+                        isCompactTv ? 'w-10 h-10' : 'w-12 h-12'
+                      } rounded-xl bg-amber-400/15 border border-amber-400/30 text-amber-400 group-hover:bg-amber-400 group-hover:text-slate-950 flex items-center justify-center transition-colors`}
+                    >
+                      <Icon className={isCompactTv ? 'w-5 h-5' : 'w-6 h-6'} />
                     </span>
                     <div className="min-w-0 w-full">
                       <h3 className="font-display text-xs sm:text-sm font-bold text-white group-hover:text-amber-300 transition-colors leading-tight">
@@ -4281,12 +4370,42 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   {/* Rechte Seite des Bildschirms: Cover-Reihe */}
                   <div className="flex-1 min-w-0">
                     {row.rowItems.length === 0 ? (
-                      <div className="h-full min-h-[180px] rounded-xl bg-[#121722] border border-slate-800/80 flex items-center justify-center p-6 text-xs text-slate-400">
+                      <div
+                        className={`h-full ${
+                          isCompactTv ? 'min-h-[140px] p-4' : 'min-h-[180px] p-6'
+                        } rounded-xl bg-[#121722] border border-slate-800/80 flex items-center justify-center text-xs text-slate-400`}
+                      >
                         Keine Einträge in der Kategorie „{row.label}“ gefunden.
                       </div>
                     ) : (
-                      <div className="flex gap-4 overflow-x-auto pb-3 snap-x">
-                        {row.rowItems.map((item) =>
+                      <div
+                        data-dp-row-track="true"
+                        onFocusCapture={(ev) => {
+                          if (!displayInfo.isTv || visibleRowItems.length >= row.rowItems.length) {
+                            return;
+                          }
+                          const art = (ev.target as HTMLElement | null)?.closest('article');
+                          if (!art) return;
+                          const track = ev.currentTarget;
+                          const idx = Array.prototype.indexOf.call(track.children, art);
+                          if (idx >= visibleRowItems.length - 6) {
+                            expandTvRowLimit(row.key, idx + 24);
+                          }
+                        }}
+                        onScroll={(ev) => {
+                          if (!displayInfo.isTv || visibleRowItems.length >= row.rowItems.length) {
+                            return;
+                          }
+                          const track = ev.currentTarget;
+                          if (track.scrollWidth - track.clientWidth - track.scrollLeft < 720) {
+                            expandTvRowLimit(row.key, visibleRowItems.length + 24);
+                          }
+                        }}
+                        className={`flex overflow-x-auto snap-x ${
+                          isCompactTv ? 'gap-3 pb-2' : 'gap-4 pb-3'
+                        }`}
+                      >
+                        {visibleRowItems.map((item) =>
                           renderPosterCard(
                             item,
                             true,
@@ -4304,7 +4423,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       ) : (
         /* Fokus-Ansicht einer einzelnen Kategorie: Links Icon-Buttons + Rechts komplettes Cover-Grid */
         <div className="flex flex-row gap-2.5 sm:gap-6 items-start min-w-0">
-          <aside className="w-20 sm:w-32 shrink-0 bg-[#121722] border border-slate-800/80 rounded-xl p-1.5 sm:p-2 space-y-2 sticky top-[calc(5.25rem+var(--app-top-clearance,0px))]">
+          <aside
+            className={`w-20 sm:w-32 shrink-0 bg-[#121722] border border-slate-800/80 rounded-xl p-1.5 sm:p-2 space-y-2 sticky ${
+              displayInfo.isTv
+                ? 'top-3 max-h-[calc(100dvh-1.5rem)] overflow-y-auto'
+                : 'top-[calc(5.25rem+var(--app-top-clearance,0px))]'
+            }`}
+          >
             {categoryRows.map((row) => {
               const Icon = row.icon;
               const active = selectedCategory === row.key;
@@ -4370,7 +4495,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               </div>
             ) : (
               <div className="space-y-5">
-                <div className="grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-5">
+                <div
+                  className={`grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
+                    isCompactTv ? 'gap-3' : 'gap-3 sm:gap-5'
+                  }`}
+                >
                   {focusedItems.map((item) =>
                     renderPosterCard(
                       item,

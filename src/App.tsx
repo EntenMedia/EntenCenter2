@@ -1557,6 +1557,8 @@ const EntenDpadHeaderIndicator = React.memo<EntenDpadHeaderIndicatorProps>(
       }
 
       let fadeTimerId: number | null = null;
+      let rafId: number | null = null;
+      let pendingDetail: { direction: 'up' | 'down' | 'left' | 'right' | 'enter'; moved: boolean } | null = null;
       const handleDpadActivity = (ev: Event) => {
         const detail = (
           ev as CustomEvent<{
@@ -1565,25 +1567,37 @@ const EntenDpadHeaderIndicator = React.memo<EntenDpadHeaderIndicatorProps>(
           }>
         ).detail;
         if (!detail?.direction) return;
-        const nextDir = detail.direction;
-        const nextMoved = detail.moved !== false;
-        setIndicator((prev) =>
-          prev.direction === nextDir && prev.moved === nextMoved && prev.active
-            ? prev
-            : { direction: nextDir, moved: nextMoved, active: true }
-        );
-        if (fadeTimerId !== null) {
-          window.clearTimeout(fadeTimerId);
+        pendingDetail = {
+          direction: detail.direction,
+          moved: detail.moved !== false,
+        };
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null;
+            const next = pendingDetail;
+            if (!next) return;
+            setIndicator((prev) =>
+              prev.direction === next.direction && prev.moved === next.moved && prev.active
+                ? prev
+                : { direction: next.direction, moved: next.moved, active: true }
+            );
+            if (fadeTimerId !== null) {
+              window.clearTimeout(fadeTimerId);
+            }
+            fadeTimerId = window.setTimeout(() => {
+              setIndicator((prev) => (prev.active ? { ...prev, active: false } : prev));
+              fadeTimerId = null;
+            }, 1200);
+          });
         }
-        fadeTimerId = window.setTimeout(() => {
-          setIndicator((prev) => (prev.active ? { ...prev, active: false } : prev));
-          fadeTimerId = null;
-        }, 1200);
       };
 
       window.addEventListener('entencenter-dpad-activity', handleDpadActivity);
       return () => {
         window.removeEventListener('entencenter-dpad-activity', handleDpadActivity);
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+        }
         if (fadeTimerId !== null) {
           window.clearTimeout(fadeTimerId);
         }
@@ -8222,7 +8236,11 @@ export default function App() {
             : 'hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0'
         } bg-[#0F141E] border-r border-slate-800/80 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]`}
       >
-        <div className="min-h-16 px-5 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2 flex items-center border-b border-slate-800/80">
+        <div
+          className={`${
+            displayInfo.isTv && displayInfo.tvScaleTier === 'compact' ? 'min-h-12' : 'min-h-16'
+          } px-5 pt-[calc(0.35rem+var(--app-top-clearance,0px))] pb-2 flex items-center border-b border-slate-800/80`}
+        >
           <button
             type="button"
             onClick={() => navigateToSection('library')}
@@ -8242,7 +8260,12 @@ export default function App() {
           </button>
         </div>
 
-        <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto" aria-label="Hauptnavigation">
+        <nav
+          className={`flex-1 px-3 ${
+            displayInfo.isTv && displayInfo.tvScaleTier === 'compact' ? 'py-2.5 space-y-0.5' : 'py-5 space-y-1'
+          } overflow-y-auto`}
+          aria-label="Hauptnavigation"
+        >
           {renderNavItems(false)}
         </nav>
 
@@ -8378,14 +8401,16 @@ export default function App() {
 
       {/* Hauptbereich */}
       <div className={`flex-1 ${displayInfo.isTv ? 'pl-56 lg:pl-64' : 'lg:pl-64'} flex flex-col min-w-0`}>
-        {/* Top Bar (strikt 3 Zonen) */}
+        {/* Top Bar (strikt 3 Zonen; auf TV nicht sticky, damit Scroll-Rubriken oben niemals verdeckt werden) */}
         <header
           data-app-header="true"
-          className={`min-h-16 ${
+          className={`${
             displayInfo.isTv
-              ? 'pl-6 pr-[calc(1.5rem+var(--app-tv-overscan-x,0px))] pt-[calc(0.5rem+var(--app-tv-overscan-y,0px))]'
-              : 'px-4 sm:px-8 pt-[calc(0.5rem+var(--app-top-clearance,0px))]'
-          } pb-2.5 border-b border-slate-800/80 bg-[#0B0E14]/95 backdrop-blur-sm sticky top-0 z-30 flex items-center justify-between gap-3 sm:gap-6`}
+              ? displayInfo.tvScaleTier === 'compact'
+                ? 'min-h-12 pl-5 pr-[calc(1.25rem+var(--app-tv-overscan-x,0px))] pt-[calc(0.35rem+var(--app-tv-overscan-y,0px))] pb-1.5 relative'
+                : 'min-h-14 pl-6 pr-[calc(1.5rem+var(--app-tv-overscan-x,0px))] pt-[calc(0.45rem+var(--app-tv-overscan-y,0px))] pb-2 relative'
+              : 'min-h-16 px-4 sm:px-8 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2.5 sticky top-0'
+          } border-b border-slate-800/80 bg-[#0B0E14]/95 backdrop-blur-sm z-30 flex items-center justify-between gap-3 sm:gap-6`}
         >
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -8758,9 +8783,11 @@ export default function App() {
           data-app-main="true"
           className={`flex-1 ${
             displayInfo.isTv
-              ? 'pl-6 pr-[calc(1.5rem+var(--app-tv-overscan-x,0px))]'
-              : 'px-4 sm:px-8'
-          } pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] max-w-7xl w-full mx-auto space-y-6`}
+              ? displayInfo.tvScaleTier === 'compact'
+                ? 'pl-5 pr-[calc(1.25rem+var(--app-tv-overscan-x,0px))] pt-3 pb-[calc(1.25rem+var(--app-bottom-clearance,0px))] space-y-4'
+                : 'pl-6 pr-[calc(1.5rem+var(--app-tv-overscan-x,0px))] pt-4 pb-[calc(2rem+var(--app-bottom-clearance,0px))] space-y-5'
+              : 'px-4 sm:px-8 pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6'
+          } max-w-7xl w-full mx-auto`}
         >
           {fallbackSyncNotice && (
             <div

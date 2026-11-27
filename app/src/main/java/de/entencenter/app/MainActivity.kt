@@ -393,6 +393,8 @@ class MainActivity : ComponentActivity() {
             )
             isFocusable = true
             isFocusableInTouchMode = true
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 defaultFocusHighlightEnabled = false
@@ -400,6 +402,20 @@ class MainActivity : ComponentActivity() {
             }
         }
         rootContainer.addView(webView)
+        rootContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val w = right - left
+            val h = bottom - top
+            val oldW = oldRight - oldLeft
+            val oldH = oldBottom - oldTop
+            if ((w != oldW || h != oldH) && w > 0 && h > 0) {
+                updateDisplayInsetsSnapshot(
+                    rootContainer.paddingTop,
+                    rootContainer.paddingBottom,
+                    rootContainer.paddingLeft,
+                    rootContainer.paddingRight
+                )
+            }
+        }
         setContentView(rootContainer)
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
@@ -1538,7 +1554,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateDisplayInsetsSnapshot(topPx: Int, bottomPx: Int, leftPx: Int, rightPx: Int) {
-        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val dm = resources.displayMetrics
+        val density = dm.density.coerceAtLeast(1f)
+        val screenWidthPx = dm.widthPixels.coerceAtLeast(0)
+        val screenHeightPx = dm.heightPixels.coerceAtLeast(0)
+        val measuredW = if (::rootContainer.isInitialized && rootContainer.width > 0) rootContainer.width else screenWidthPx
+        val measuredH = if (::rootContainer.isInitialized && rootContainer.height > 0) rootContainer.height else screenHeightPx
+        val screenWidthDp = (measuredW / density).toInt()
+        val screenHeightDp = (measuredH / density).toInt()
         val screenLayout = resources.configuration.screenLayout and Configuration.SCREENLAYOUT_SIZE_MASK
         val (isTv, isAndroidTv, isGoogleTv) = detectTvDeviceFlags()
         val isTablet = !isTv && screenLayout >= Configuration.SCREENLAYOUT_SIZE_LARGE
@@ -1557,6 +1580,11 @@ class MainActivity : ComponentActivity() {
             .put("isTablet", isTablet)
             .put("isTouch", isTouch)
             .put("nativeContainerPadded", true)
+            .put("density", density.toDouble())
+            .put("screenWidthPx", measuredW)
+            .put("screenHeightPx", measuredH)
+            .put("screenWidthDp", screenWidthDp)
+            .put("screenHeightDp", screenHeightDp)
             .put("topInsetDp", (topPx / density).toInt())
             .put("bottomInsetDp", (bottomPx / density).toInt())
             .put("leftInsetDp", (leftPx / density).toInt())
