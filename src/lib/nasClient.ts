@@ -4255,7 +4255,8 @@ export function controlNativeInAppVideoPlayback(request: {
     | 'volume'
     | 'selectaudiotrack'
     | 'selectsubtitletrack'
-    | 'stop';
+    | 'stop'
+    | 'release';
   positionSec?: number;
   playbackRate?: number;
   muted?: boolean;

@@ -5177,7 +5177,7 @@ export default function App() {
     }
     activeOfflineBlobUrlRef.current = nextUrl;
     if (!nextItem) {
-      controlNativeInAppVideoPlayback({ action: 'stop' });
+      controlNativeInAppVideoPlayback({ action: 'release' });
       notifyNativeInternalMediaPlayerOpen(false);
     }
     setActivePlayerItem(nextItem);

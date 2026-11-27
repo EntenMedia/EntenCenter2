@@ -600,53 +600,57 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
   }, [nativePlayerAvailable]);
 
-  const stopAllInternalPlayback = useCallback(() => {
-    isStoppingOrClosingRef.current = true;
-    notifyNativeInternalMediaPlayerOpen(false);
-    if (videoHealthTimerRef.current !== null) {
-      window.clearTimeout(videoHealthTimerRef.current);
-      videoHealthTimerRef.current = null;
-    }
-    if (hideControlsTimerRef.current !== null) {
-      window.clearTimeout(hideControlsTimerRef.current);
-      hideControlsTimerRef.current = null;
-    }
-    setIsPlaying(false);
-    mseCleanupRef.current?.();
-    mseCleanupRef.current = null;
-    mseFallbackActiveRef.current = false;
-
-    if (nativeVideoActiveRef.current || nativePlayerAvailable) {
-      nativeVideoActiveRef.current = false;
-      controlNativeInAppVideoPlayback({ action: 'stop' });
-      setNativeVideoActive(false);
-    }
-    document.documentElement.removeAttribute('data-native-video');
-
-    const videoEl = videoElRef.current;
-    if (videoEl) {
-      try {
-        videoEl.pause();
-        videoEl.removeAttribute('src');
-        videoEl.load();
-      } catch {
-        // ignore
+  const stopAllInternalPlayback = useCallback(
+    (releaseInstance = true) => {
+      isStoppingOrClosingRef.current = true;
+      notifyNativeInternalMediaPlayerOpen(false);
+      if (videoHealthTimerRef.current !== null) {
+        window.clearTimeout(videoHealthTimerRef.current);
+        videoHealthTimerRef.current = null;
       }
-    }
-    const audioEl = audioElRef.current;
-    if (audioEl) {
-      try {
-        audioEl.pause();
-        audioEl.removeAttribute('src');
-        audioEl.load();
-      } catch {
-        // ignore
+      if (hideControlsTimerRef.current !== null) {
+        window.clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
       }
-    }
-  }, [nativePlayerAvailable]);
+      setIsPlaying(false);
+      mseCleanupRef.current?.();
+      mseCleanupRef.current = null;
+      mseFallbackActiveRef.current = false;
+
+      if (nativeVideoActiveRef.current || nativePlayerAvailable) {
+        nativeVideoActiveRef.current = false;
+        controlNativeInAppVideoPlayback({ action: releaseInstance ? 'release' : 'stop' });
+        setNativeVideoActive(false);
+      }
+      document.documentElement.removeAttribute('data-native-video');
+
+      const releaseHtmlMedia = (el: HTMLMediaElement | null) => {
+        if (!el) return;
+        try {
+          el.pause();
+          if ('srcObject' in el && el.srcObject) {
+            el.srcObject = null;
+          }
+          el.removeAttribute('src');
+          el.querySelectorAll('source').forEach((srcEl) => srcEl.remove());
+          el.load();
+        } catch {
+          // ignore
+        }
+      };
+
+      releaseHtmlMedia(videoElRef.current);
+      releaseHtmlMedia(audioElRef.current);
+      if (releaseInstance) {
+        videoElRef.current = null;
+        audioElRef.current = null;
+      }
+    },
+    [nativePlayerAvailable]
+  );
 
   const handleClosePlayer = useCallback(() => {
-    stopAllInternalPlayback();
+    stopAllInternalPlayback(true);
     const token = playerHistoryTokenRef.current;
     if (
       !closedByPopstateRef.current &&
@@ -1151,7 +1155,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }
     };
 
-    const handlePopState = () => {
+    const handlePopState = (evt: PopStateEvent) => {
       if (ignoringOwnHistoryBackRef.current) {
         ignoringOwnHistoryBackRef.current = false;
         return;
@@ -1161,33 +1165,79 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         return;
       }
       if (closedByPopstateRef.current) return;
+      evt.stopImmediatePropagation?.();
       closedByPopstateRef.current = true;
-      stopAllInternalPlayback();
+      stopAllInternalPlayback(true);
       onCloseRef.current();
     };
 
-    const handleHardwareBack = () => {
+    // Globaler BackHandler für physische Zurück-Tasten-Ereignisse (Capture-Phase: stoppt Player & gibt Instanz frei)
+    const handlePhysicalBackButton = (evt?: Event) => {
+      if (evt) {
+        evt.preventDefault?.();
+        evt.stopPropagation?.();
+        evt.stopImmediatePropagation?.();
+      }
+      handleClosePlayerRef.current();
+    };
+
+    const handleGlobalBackKeyCapture = (evt: KeyboardEvent) => {
+      const key = evt.key;
+      const isPhysicalBackKey =
+        key === 'BrowserBack' ||
+        key === 'GoBack' ||
+        key === 'MediaStop' ||
+        key === 'Escape' ||
+        key === 'Backspace';
+      if (!isPhysicalBackKey) return;
+
+      const targetEl = evt.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase();
+      const isEditable =
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        Boolean(targetEl?.isContentEditable);
+
+      if (isEditable && (key === 'Backspace' || key === 'Escape')) {
+        return;
+      }
+      if (key === 'Backspace' && evt.altKey) {
+        return;
+      }
+
+      evt.preventDefault();
+      evt.stopPropagation();
+      evt.stopImmediatePropagation();
       handleClosePlayerRef.current();
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('backbutton', handlePhysicalBackButton, { capture: true });
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handleAppExitUnload);
     window.addEventListener('unload', handleAppExitUnload);
     window.addEventListener('entencenter-app-lifecycle', handleNativeAppLifecycle);
     window.addEventListener('popstate', handlePopState);
-    window.addEventListener('entencenter-hardware-back', handleHardwareBack);
+    window.addEventListener('entencenter-hardware-back', handlePhysicalBackButton, {
+      capture: true,
+    });
+    window.addEventListener('keydown', handleGlobalBackKeyCapture, { capture: true });
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('backbutton', handlePhysicalBackButton, { capture: true });
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handleAppExitUnload);
       window.removeEventListener('unload', handleAppExitUnload);
       window.removeEventListener('entencenter-app-lifecycle', handleNativeAppLifecycle);
       window.removeEventListener('popstate', handlePopState);
-      window.removeEventListener('entencenter-hardware-back', handleHardwareBack);
+      window.removeEventListener('entencenter-hardware-back', handlePhysicalBackButton, {
+        capture: true,
+      });
+      window.removeEventListener('keydown', handleGlobalBackKeyCapture, { capture: true });
 
-      stopAllInternalPlayback();
+      stopAllInternalPlayback(true);
 
       if (activePlayerHistoryToken === token) {
         activePlayerHistoryToken = null;
@@ -2254,11 +2304,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
   }, [screenshotBusy, activeFrameUrl, item, currentMin, wakeControls]);
 
-  // Tastatur- und TV-Fernbedienungs-Steuerung (D-Pad / Enter / Space / Zurück)
+  // Tastatur- und TV-Fernbedienungs-Steuerung (D-Pad / Enter / Space / Seek)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const targetTag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-      if (targetTag === 'select' || targetTag === 'input') {
+      if (targetTag === 'select' || targetTag === 'input' || targetTag === 'textarea') {
         if (e.key === 'Escape') {
           setActiveSheet('none');
         }
@@ -2266,26 +2316,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }
 
       wakeControls();
-
-      if (
-        e.key === 'Escape' ||
-        e.key === 'BrowserBack' ||
-        (deviceMode === 'tv' && e.key === 'Backspace')
-      ) {
-        e.preventDefault();
-        if (activeSheet !== 'none') {
-          setActiveSheet('none');
-        } else {
-          handleClosePlayer();
-        }
-        return;
-      }
-
-      if (e.key === 'MediaStop') {
-        e.preventDefault();
-        handleClosePlayer();
-        return;
-      }
 
       if (e.key === ' ' || e.key === 'MediaPlayPause') {
         e.preventDefault();
@@ -2314,13 +2344,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
-    deviceMode,
-    activeSheet,
     item.kind,
     seekForwardSec,
     seekBackwardSec,
     wakeControls,
-    handleClosePlayer,
     handleTogglePlayPause,
     handleSeekRelative,
     handleTakeScreenshot,

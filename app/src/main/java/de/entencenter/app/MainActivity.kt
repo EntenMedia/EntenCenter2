@@ -20,6 +20,7 @@ import android.provider.DocumentsContract
 import android.speech.RecognizerIntent
 import android.util.Base64
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
@@ -557,21 +558,7 @@ class MainActivity : ComponentActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (customView != null) {
-                    hideCustomView()
-                    return
-                }
-                if (nativeVideoActive || webMediaPlayerOpen) {
-                    webMediaPlayerOpen = false
-                    if (nativeVideoActive) {
-                        stopNativeVideoPlaybackInternal()
-                    }
-                    if (::webView.isInitialized && !isDestroyed && !isFinishing) {
-                        webView.evaluateJavascript(
-                            "window.dispatchEvent(new CustomEvent('entencenter-hardware-back'));",
-                            null
-                        )
-                    }
+                if (handleBackStopAndReleasePlayer()) {
                     return
                 }
                 if (webView.canGoBack()) {
@@ -585,6 +572,42 @@ class MainActivity : ComponentActivity() {
 
         updateDisplayInsetsSnapshot(0, 0, 0, 0)
         webView.loadUrl("https://$APP_HOST/index.html")
+    }
+
+    private fun handleBackStopAndReleasePlayer(): Boolean {
+        if (customView != null) {
+            hideCustomView()
+            return true
+        }
+        if (nativeVideoActive || webMediaPlayerOpen || exoPlayer != null) {
+            webMediaPlayerOpen = false
+            stopNativeVideoPlaybackInternal(releaseInstance = true)
+            if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+                val js =
+                    "try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.srcObject=null;m.removeAttribute('src');m.querySelectorAll('source').forEach(function(s){s.remove();});m.load();}catch(e){}});}catch(e){}" +
+                        "window.dispatchEvent(new CustomEvent('entencenter-hardware-back',{detail:{releaseInstance:true}}));"
+                webView.evaluateJavascript(js, null)
+            }
+            return true
+        }
+        return false
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (
+            event.action == KeyEvent.ACTION_DOWN &&
+            event.repeatCount == 0 &&
+            (
+                event.keyCode == KeyEvent.KEYCODE_BACK ||
+                    event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                    event.keyCode == KeyEvent.KEYCODE_MEDIA_STOP
+                )
+        ) {
+            if (handleBackStopAndReleasePlayer()) {
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun dispatchAppLifecycleToWebView(phase: String) {
@@ -1278,7 +1301,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun stopNativeVideoPlaybackInternal() {
+    private fun stopNativeVideoPlaybackInternal(releaseInstance: Boolean = false) {
         nativeVideoActive = false
         nativeVideoUrl = ""
         nativeVideoLastError = null
@@ -1287,9 +1310,14 @@ class MainActivity : ComponentActivity() {
         cachedAudioTracksJson = JSONArray()
         cachedSubtitleTracksJson = JSONArray()
         stopNativeProgressLoop()
-        exoPlayer?.let { p ->
-            p.stop()
-            p.clearMediaItems()
+        if (releaseInstance) {
+            releaseNativeExoPlayer()
+        } else {
+            exoPlayer?.let { p ->
+                p.playWhenReady = false
+                p.stop()
+                p.clearMediaItems()
+            }
         }
         if (::nativeVideoContainer.isInitialized) {
             nativeVideoContainer.visibility = View.GONE
@@ -2356,7 +2384,8 @@ class MainActivity : ComponentActivity() {
             mainHandler.post {
                 if (isDestroyed || isFinishing) return@post
                 when (action) {
-                    "stop" -> stopNativeVideoPlaybackInternal()
+                    "stop" -> stopNativeVideoPlaybackInternal(releaseInstance = false)
+                    "release" -> stopNativeVideoPlaybackInternal(releaseInstance = true)
                     "play" -> {
                         exoPlayer?.playWhenReady = true
                         exoPlayer?.play()
@@ -2431,10 +2460,10 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun setInternalMediaPlayerOpen(open: Boolean) {
             webMediaPlayerOpen = open
-            if (!open && nativeVideoActive) {
+            if (!open && (nativeVideoActive || exoPlayer != null)) {
                 mainHandler.post {
-                    if (!isDestroyed && !webMediaPlayerOpen && nativeVideoActive) {
-                        stopNativeVideoPlaybackInternal()
+                    if (!isDestroyed && !webMediaPlayerOpen && (nativeVideoActive || exoPlayer != null)) {
+                        stopNativeVideoPlaybackInternal(releaseInstance = true)
                     }
                 }
             }
