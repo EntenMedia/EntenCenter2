@@ -260,6 +260,7 @@ interface AndroidBridgeWindow extends Window {
     controlNativeVideoPlayback?: (requestJson: string) => boolean;
     getNativeVideoPlaybackState?: () => string;
     captureNativeVideoFrame?: () => string;
+    setInternalMediaPlayerOpen?: (open: boolean) => void;
     startAsyncNasBridgeOp?: (callId: string, op: string, requestJson: string) => boolean;
   };
   __entencenterResolveNasBridgeOp?: (callId: string, resultJson: string) => void;
@@ -4290,6 +4291,16 @@ export function captureNativeInAppVideoFrame(): string {
     return bridge?.captureNativeVideoFrame?.() || '';
   } catch {
     return '';
+  }
+}
+
+export function notifyNativeInternalMediaPlayerOpen(open: boolean): void {
+  if (!isNativeAndroidShell()) return;
+  try {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    bridge?.setInternalMediaPlayerOpen?.(Boolean(open));
+  } catch {
+    // ignore native bridge error
   }
 }
 

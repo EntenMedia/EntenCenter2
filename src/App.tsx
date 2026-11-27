@@ -125,6 +125,7 @@ import {
   applyBridgeHistoryRatingsToItems,
   cleanHostOnly,
   computeBridgeEffectiveWatchMinutes,
+  controlNativeInAppVideoPlayback,
   deleteLocalBridgeCollection,
   discoverAndHydrateBackendFromNasBridge,
   fetchNasStorageStatsBridge,
@@ -145,6 +146,7 @@ import {
   type NativeServerDiagnosis,
   normalizeNasBaseUrl,
   normalizeNasScanComparisonPath,
+  notifyNativeInternalMediaPlayerOpen,
   openNativeExternalPlayer,
   probeBridgeNasHealth,
   readAllLocalProvisionedBackends,
@@ -4573,6 +4575,8 @@ export default function App() {
     setRecommendations(null);
     setSavedCollections([]);
     setActivePlayerItem(null);
+    controlNativeInAppVideoPlayback({ action: 'stop' });
+    notifyNativeInternalMediaPlayerOpen(false);
     setNotificationsOpen(false);
     setNasStatusMenuOpen(false);
     setAssistantAvatarUrl(DEFAULT_ASSISTANT_AVATAR_URL);
@@ -5160,6 +5164,10 @@ export default function App() {
       URL.revokeObjectURL(prevUrl);
     }
     activeOfflineBlobUrlRef.current = nextUrl;
+    if (!nextItem) {
+      controlNativeInAppVideoPlayback({ action: 'stop' });
+      notifyNativeInternalMediaPlayerOpen(false);
+    }
     setActivePlayerItem(nextItem);
   }, []);
 
@@ -5603,6 +5611,7 @@ export default function App() {
 
   const handlePlaybackEnded = () => {
     setActivePlayerWithBlobCleanup(null);
+    void syncActiveMediaToSmartHome(null, null, 'IDLE');
     setSection('library');
     setHomeResetSignal((n) => n + 1);
   };

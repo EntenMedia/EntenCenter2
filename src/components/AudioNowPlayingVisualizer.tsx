@@ -118,6 +118,11 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
     if (!isPlaying) {
       setSignalMode('paused');
       resetToIdle();
+      const el = audioRef.current;
+      const existing = el ? audioAnalyserRegistry.get(el) : undefined;
+      if (existing && existing.ctx.state === 'running') {
+        void existing.ctx.suspend().catch(() => null);
+      }
       return;
     }
 

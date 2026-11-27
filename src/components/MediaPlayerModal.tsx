@@ -68,6 +68,7 @@ import {
   isLiveLocalProxyUrl,
   NativeInAppPlayerState,
   NativePlayerTrackOption,
+  notifyNativeInternalMediaPlayerOpen,
   openNativeExternalPlayer,
   resolvePlayableNasMediaUrl,
   startNativeInAppVideoPlayback,
@@ -390,6 +391,8 @@ function resolveFallbackUrlFromBuffer(item: NasMediaItem, forceRefresh = false):
   }
 }
 
+let activePlayerHistoryToken: string | null = null;
+
 export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   item,
   queue,
@@ -532,6 +535,111 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [mseWarningNotice, setMseWarningNotice] = useState<string | null>(null);
   const videoHealthTimerRef = useRef<number | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
+  const isStoppingOrClosingRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const playerHistoryTokenRef = useRef(
+    `enten-player-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  const closedByPopstateRef = useRef(false);
+  const ignoringOwnHistoryBackRef = useRef(false);
+
+  const pauseAllInternalPlayback = useCallback(() => {
+    if (isLocalStoppedForCastRef.current) return;
+    if (hideControlsTimerRef.current !== null) {
+      window.clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
+    }
+    setControlsVisible(true);
+    setIsPlaying(false);
+    if (nativeVideoActiveRef.current || nativePlayerAvailable) {
+      controlNativeInAppVideoPlayback({ action: 'pause' });
+    }
+    const videoEl = videoElRef.current;
+    if (videoEl && !videoEl.paused) {
+      try {
+        videoEl.pause();
+      } catch {
+        // ignore
+      }
+    }
+    const audioEl = audioElRef.current;
+    if (audioEl && !audioEl.paused) {
+      try {
+        audioEl.pause();
+      } catch {
+        // ignore
+      }
+    }
+  }, [nativePlayerAvailable]);
+
+  const stopAllInternalPlayback = useCallback(() => {
+    isStoppingOrClosingRef.current = true;
+    notifyNativeInternalMediaPlayerOpen(false);
+    if (videoHealthTimerRef.current !== null) {
+      window.clearTimeout(videoHealthTimerRef.current);
+      videoHealthTimerRef.current = null;
+    }
+    if (hideControlsTimerRef.current !== null) {
+      window.clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
+    }
+    setIsPlaying(false);
+    mseCleanupRef.current?.();
+    mseCleanupRef.current = null;
+    mseFallbackActiveRef.current = false;
+
+    if (nativeVideoActiveRef.current || nativePlayerAvailable) {
+      nativeVideoActiveRef.current = false;
+      controlNativeInAppVideoPlayback({ action: 'stop' });
+      setNativeVideoActive(false);
+    }
+    document.documentElement.removeAttribute('data-native-video');
+
+    const videoEl = videoElRef.current;
+    if (videoEl) {
+      try {
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+        videoEl.load();
+      } catch {
+        // ignore
+      }
+    }
+    const audioEl = audioElRef.current;
+    if (audioEl) {
+      try {
+        audioEl.pause();
+        audioEl.removeAttribute('src');
+        audioEl.load();
+      } catch {
+        // ignore
+      }
+    }
+  }, [nativePlayerAvailable]);
+
+  const handleClosePlayer = useCallback(() => {
+    stopAllInternalPlayback();
+    const token = playerHistoryTokenRef.current;
+    if (
+      !closedByPopstateRef.current &&
+      typeof window !== 'undefined' &&
+      (window.history.state as { entencenterPlayerToken?: string } | null)
+        ?.entencenterPlayerToken === token
+    ) {
+      ignoringOwnHistoryBackRef.current = true;
+      closedByPopstateRef.current = true;
+      try {
+        window.history.back();
+      } catch {
+        ignoringOwnHistoryBackRef.current = false;
+      }
+    }
+    onCloseRef.current();
+  }, [stopAllInternalPlayback]);
+
+  const handleClosePlayerRef = useRef(handleClosePlayer);
+  handleClosePlayerRef.current = handleClosePlayer;
 
   const isStaleProxyUrl = (raw?: string | null): boolean => {
     const trimmed = (raw || '').trim();
@@ -954,19 +1062,111 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [nativeVideoActive]);
 
   useEffect(() => {
-    return () => {
-      if (videoHealthTimerRef.current !== null) {
-        window.clearTimeout(videoHealthTimerRef.current);
-        videoHealthTimerRef.current = null;
+    isStoppingOrClosingRef.current = false;
+    closedByPopstateRef.current = false;
+    ignoringOwnHistoryBackRef.current = false;
+    notifyNativeInternalMediaPlayerOpen(true);
+
+    const token = playerHistoryTokenRef.current;
+    activePlayerHistoryToken = token;
+    if (typeof window !== 'undefined') {
+      try {
+        const curState =
+          window.history.state && typeof window.history.state === 'object'
+            ? (window.history.state as Record<string, unknown>)
+            : {};
+        if (curState.entencenterPlayerToken !== token) {
+          window.history.pushState({ ...curState, entencenterPlayerToken: token }, '');
+        }
+      } catch {
+        // ignore restricted history environments
       }
-      mseCleanupRef.current?.();
-      mseCleanupRef.current = null;
-      document.documentElement.removeAttribute('data-native-video');
-      if (nativePlayerAvailable) {
-        controlNativeInAppVideoPlayback({ action: 'stop' });
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        pauseAllInternalPlayback();
       }
     };
-  }, [nativePlayerAvailable]);
+
+    const handlePageHide = (evt: PageTransitionEvent) => {
+      if (evt.persisted) {
+        pauseAllInternalPlayback();
+      } else {
+        stopAllInternalPlayback();
+      }
+    };
+
+    const handleAppExitUnload = () => {
+      stopAllInternalPlayback();
+    };
+
+    const handleNativeAppLifecycle = (evt: Event) => {
+      const phase = (evt as CustomEvent<{ phase?: string }>).detail?.phase;
+      if (phase === 'background') {
+        pauseAllInternalPlayback();
+      } else if (phase === 'closing') {
+        stopAllInternalPlayback();
+      }
+    };
+
+    const handlePopState = () => {
+      if (ignoringOwnHistoryBackRef.current) {
+        ignoringOwnHistoryBackRef.current = false;
+        return;
+      }
+      const curState = window.history.state as { entencenterPlayerToken?: string } | null;
+      if (curState?.entencenterPlayerToken === token) {
+        return;
+      }
+      if (closedByPopstateRef.current) return;
+      closedByPopstateRef.current = true;
+      stopAllInternalPlayback();
+      onCloseRef.current();
+    };
+
+    const handleHardwareBack = () => {
+      handleClosePlayerRef.current();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handleAppExitUnload);
+    window.addEventListener('unload', handleAppExitUnload);
+    window.addEventListener('entencenter-app-lifecycle', handleNativeAppLifecycle);
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('entencenter-hardware-back', handleHardwareBack);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handleAppExitUnload);
+      window.removeEventListener('unload', handleAppExitUnload);
+      window.removeEventListener('entencenter-app-lifecycle', handleNativeAppLifecycle);
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('entencenter-hardware-back', handleHardwareBack);
+
+      stopAllInternalPlayback();
+
+      if (activePlayerHistoryToken === token) {
+        activePlayerHistoryToken = null;
+      }
+      window.setTimeout(() => {
+        if (
+          activePlayerHistoryToken === null &&
+          !closedByPopstateRef.current &&
+          (window.history.state as { entencenterPlayerToken?: string } | null)
+            ?.entencenterPlayerToken === token
+        ) {
+          try {
+            window.history.back();
+          } catch {
+            // ignore
+          }
+        }
+      }, 20);
+    };
+  }, [pauseAllInternalPlayback, stopAllInternalPlayback]);
 
   // Sobald Chromecast aktiv ist, interne Wiedergabe vollständig stoppen; bei Trennung sauber wieder freigeben
   useEffect(() => {
@@ -1496,7 +1696,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const handleMediaPlaybackError = useCallback(
     (overrideMessage?: string) => {
-      if (isLocalStoppedForCastRef.current) return;
+      if (isStoppingOrClosingRef.current || isLocalStoppedForCastRef.current) return;
       if (videoHealthTimerRef.current !== null) {
         window.clearTimeout(videoHealthTimerRef.current);
         videoHealthTimerRef.current = null;
@@ -1654,7 +1854,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   useEffect(() => {
     if (!nativePlayerAvailable) return;
     const handleNativeState = (evt: Event) => {
-      if (isLocalStoppedForCastRef.current) return;
+      if (isStoppingOrClosingRef.current || isLocalStoppedForCastRef.current) return;
       const detail = (evt as CustomEvent<NativeInAppPlayerState>).detail;
       if (!detail) return;
       if (detail.error && nativeVideoActiveRef.current) {
@@ -2008,13 +2208,23 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
       wakeControls();
 
-      if (e.key === 'Escape' || (deviceMode === 'tv' && e.key === 'Backspace')) {
+      if (
+        e.key === 'Escape' ||
+        e.key === 'BrowserBack' ||
+        (deviceMode === 'tv' && e.key === 'Backspace')
+      ) {
         e.preventDefault();
         if (activeSheet !== 'none') {
           setActiveSheet('none');
         } else {
-          onClose();
+          handleClosePlayer();
         }
+        return;
+      }
+
+      if (e.key === 'MediaStop') {
+        e.preventDefault();
+        handleClosePlayer();
         return;
       }
 
@@ -2051,7 +2261,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     seekForwardSec,
     seekBackwardSec,
     wakeControls,
-    onClose,
+    handleClosePlayer,
     handleTogglePlayPause,
     handleSeekRelative,
     handleTakeScreenshot,
@@ -3369,7 +3579,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleClosePlayer}
                 aria-label="Player schließen"
                 className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl bg-black/70 hover:bg-slate-900 text-slate-100 border border-slate-700/90 flex items-center justify-center transition-colors`}
               >
