@@ -609,7 +609,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
 );
 MediaPosterCard.displayName = 'MediaPosterCard';
 
-export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
+const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   items,
   loading,
   recommendations,
@@ -1256,16 +1256,13 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     };
 
     const resolveActiveEntenScope = (root: HTMLElement): HTMLElement | null => {
-      const allDialogs = Array.from(
-        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
-      );
-      if (allDialogs.some((dialog) => !root.contains(dialog))) {
-        return null;
+      const firstDialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      if (!firstDialog) return root;
+      const allDialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      for (let i = 0; i < allDialogs.length; i++) {
+        if (!root.contains(allDialogs[i])) return null;
       }
-      if (allDialogs.length > 0) {
-        return allDialogs[allDialogs.length - 1];
-      }
-      return root;
+      return allDialogs.length > 0 ? allDialogs[allDialogs.length - 1] : root;
     };
 
     const handleGlobalDpadKeyDown = (e: KeyboardEvent) => {
@@ -1294,7 +1291,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
           const first = pickInitialSpatialElement(getSpatialFocusables(scopeRoot));
           if (first) {
             e.preventDefault();
-            focusSpatialElement(first);
+            focusSpatialElement(first, e.repeat);
             emitEntenDpadActivity('right', true);
           }
         }
@@ -1310,7 +1307,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         const nextTarget = findNextSpatialElement(currentInsideScope, direction, scopeRoot);
         if (nextTarget) {
           e.preventDefault();
-          focusSpatialElement(nextTarget);
+          focusSpatialElement(nextTarget, e.repeat);
           emitEntenDpadActivity(direction, true);
           return;
         }
@@ -1321,7 +1318,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             const sidebarTarget = findCrossRegionSpatialTarget(currentInsideScope, sidebar, true);
             if (sidebarTarget) {
               e.preventDefault();
-              focusSpatialElement(sidebarTarget);
+              focusSpatialElement(sidebarTarget, e.repeat);
               emitEntenDpadActivity('left', true);
               return;
             }
@@ -1330,7 +1327,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
             const headerTarget = findCrossRegionSpatialTarget(currentInsideScope, header, false);
             if (headerTarget) {
               e.preventDefault();
-              focusSpatialElement(headerTarget);
+              focusSpatialElement(headerTarget, e.repeat);
               emitEntenDpadActivity('up', true);
               return;
             }
@@ -1344,7 +1341,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         const first = pickInitialSpatialElement(getSpatialFocusables(scopeRoot));
         if (first) {
           e.preventDefault();
-          focusSpatialElement(first);
+          focusSpatialElement(first, e.repeat);
           emitEntenDpadActivity('enter', true);
         }
         return;
@@ -6209,3 +6206,6 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     </div>
   );
 };
+
+export const MediaLibraryView = React.memo(MediaLibraryViewComponent);
+MediaLibraryView.displayName = 'MediaLibraryView';

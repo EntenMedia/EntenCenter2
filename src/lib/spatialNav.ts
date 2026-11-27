@@ -1,6 +1,6 @@
 export type SpatialDirection = 'up' | 'down' | 'left' | 'right';
 
-const FOCUSABLE_SELECTOR = [
+const BASE_FOCUSABLES = [
   'a[href]',
   'button:not(:disabled)',
   'input:not(:disabled):not([type="hidden"])',
@@ -8,7 +8,22 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not(:disabled)',
   '[tabindex]:not([tabindex="-1"])',
   '[role="button"]:not([aria-disabled="true"])',
-].join(', ');
+];
+
+const FOCUSABLE_SELECTOR_DIALOG = BASE_FOCUSABLES.map(
+  (s) => `${s}:not([data-dp-skip="true"])`
+).join(', ');
+
+const FOCUSABLE_SELECTOR_BROWSE = BASE_FOCUSABLES.map(
+  (s) => `${s}:not([data-dp-skip="true"]):not([data-dp-skip-browse="true"])`
+).join(', ');
+
+interface MeasuredSpatialCandidate {
+  el: HTMLElement;
+  rect: DOMRect;
+  cx: number;
+  cy: number;
+}
 
 function resolveElementRect(el: HTMLElement): DOMRect {
   const rect = el.getBoundingClientRect();
@@ -24,44 +39,49 @@ function resolveElementRect(el: HTMLElement): DOMRect {
   return rect;
 }
 
-function isElementEffectivelyVisible(el: HTMLElement, isDialogScope: boolean): boolean {
+function isElementInteractableStrict(el: HTMLElement): boolean {
   if (!el.isConnected) return false;
-  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return false;
-  if (el.dataset.dpSkip === 'true') return false;
-  if (!isDialogScope && el.dataset.dpSkipBrowse === 'true') return false;
-
+  if (el.closest('[aria-hidden="true"], [inert]')) return false;
   const style = window.getComputedStyle(el);
   if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') {
     return false;
   }
-
-  const rect = resolveElementRect(el);
-  if (rect.width < 2 || rect.height < 2) {
-    return false;
-  }
-
-  const hiddenAncestor = el.closest('[aria-hidden="true"], [inert]');
-  if (hiddenAncestor) {
-    return false;
-  }
-
   return true;
 }
 
-export function getSpatialFocusables(scopeRoot: HTMLElement): HTMLElement[] {
+function collectMeasuredCandidates(scopeRoot: HTMLElement): MeasuredSpatialCandidate[] {
   const isDialogScope = scopeRoot.getAttribute('role') === 'dialog';
-  const raw = Array.from(scopeRoot.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-  const seen = new Set<HTMLElement>();
-  const result: HTMLElement[] = [];
+  const selector = isDialogScope ? FOCUSABLE_SELECTOR_DIALOG : FOCUSABLE_SELECTOR_BROWSE;
+  const raw = scopeRoot.querySelectorAll<HTMLElement>(selector);
+  const result: MeasuredSpatialCandidate[] = [];
 
-  for (const el of raw) {
-    if (seen.has(el)) continue;
-    if (!isElementEffectivelyVisible(el, isDialogScope)) continue;
-    seen.add(el);
-    result.push(el);
+  for (let i = 0; i < raw.length; i++) {
+    const el = raw[i];
+    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+      continue;
+    }
+    const rect = resolveElementRect(el);
+    if (rect.width < 2 || rect.height < 2) {
+      continue;
+    }
+    result.push({
+      el,
+      rect,
+      cx: rect.left + rect.width * 0.5,
+      cy: rect.top + rect.height * 0.5,
+    });
   }
 
   return result;
+}
+
+export function getSpatialFocusables(scopeRoot: HTMLElement): HTMLElement[] {
+  const measured = collectMeasuredCandidates(scopeRoot);
+  const out: HTMLElement[] = [];
+  for (let i = 0; i < measured.length; i++) {
+    out.push(measured[i].el);
+  }
+  return out;
 }
 
 function intervalGap(aStart: number, aEnd: number, bStart: number, bEnd: number): number {
@@ -78,20 +98,20 @@ export function findNextSpatialElement(
   direction: SpatialDirection,
   scopeRoot: HTMLElement
 ): HTMLElement | null {
-  const candidates = getSpatialFocusables(scopeRoot);
+  const candidates = collectMeasuredCandidates(scopeRoot);
   if (candidates.length === 0) return null;
 
   if (!current || !scopeRoot.contains(current)) {
-    return pickInitialSpatialElement(candidates);
+    return pickInitialSpatialElementFromMeasured(candidates);
   }
 
   const curRect = resolveElementRect(current);
   if (curRect.width < 2 || curRect.height < 2) {
-    return pickInitialSpatialElement(candidates);
+    return pickInitialSpatialElementFromMeasured(candidates);
   }
 
-  const curCx = curRect.left + curRect.width / 2;
-  const curCy = curRect.top + curRect.height / 2;
+  const curCx = curRect.left + curRect.width * 0.5;
+  const curCy = curRect.top + curRect.height * 0.5;
   const isHorizontal = direction === 'left' || direction === 'right';
 
   interface ScoredCandidate {
@@ -102,11 +122,10 @@ export function findNextSpatialElement(
 
   const scored: ScoredCandidate[] = [];
 
-  for (const cand of candidates) {
-    if (cand === current) continue;
-    const rect = resolveElementRect(cand);
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i];
+    if (cand.el === current) continue;
+    const { rect, cx, cy } = cand;
 
     if (direction === 'right' && cx <= curCx + 4) continue;
     if (direction === 'left' && cx >= curCx - 4) continue;
@@ -129,7 +148,6 @@ export function findNextSpatialElement(
       orthOverlap = intervalOverlap(curRect.top, curRect.bottom, rect.top, rect.bottom);
       orthCenterDist = Math.abs(cy - curCy);
 
-      // Horizontal D-Pad movements should stay within the same visual row/strip
       const maxVerticalDrift = Math.max(curRect.height, rect.height) * 0.75 + 24;
       if (orthGap > maxVerticalDrift) continue;
     } else {
@@ -149,33 +167,72 @@ export function findNextSpatialElement(
       ? primaryMetric + orthGap * 4.5 + orthCenterDist * 0.25
       : primaryMetric * 3.5 + orthGap + orthCenterDist * 0.2;
 
-    scored.push({ el: cand, aligned, score });
+    scored.push({ el: cand.el, aligned, score });
   }
 
   if (scored.length === 0) return null;
 
+  let pool = scored;
   if (isHorizontal) {
     const aligned = scored.filter((item) => item.aligned);
-    const pool = aligned.length > 0 ? aligned : scored;
-    pool.sort((a, b) => a.score - b.score);
-    return pool[0]?.el ?? null;
+    if (aligned.length > 0) {
+      pool = aligned;
+    }
   }
 
-  // For vertical moves, sort globally by row-preserving score (primaryMetric * 3.5 + orthGap),
-  // which aligns vertically when rows have matching columns while never skipping over a closer row.
-  scored.sort((a, b) => a.score - b.score);
-  return scored[0]?.el ?? null;
+  pool.sort((a, b) => a.score - b.score);
+
+  for (let i = 0; i < pool.length; i++) {
+    const candidateEl = pool[i].el;
+    if (isElementInteractableStrict(candidateEl)) {
+      return candidateEl;
+    }
+  }
+
+  return null;
+}
+
+function pickInitialSpatialElementFromMeasured(
+  candidates: MeasuredSpatialCandidate[]
+): HTMLElement | null {
+  for (let i = 0; i < candidates.length; i++) {
+    const el = candidates[i].el;
+    if (
+      (el.dataset.dpCardPrimary === 'true' || el.tagName === 'BUTTON') &&
+      isElementInteractableStrict(el)
+    ) {
+      return el;
+    }
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    const el = candidates[i].el;
+    if (isElementInteractableStrict(el)) {
+      return el;
+    }
+  }
+  return null;
 }
 
 export function pickInitialSpatialElement(candidates: HTMLElement[]): HTMLElement | null {
   if (candidates.length === 0) return null;
-  const preferred = candidates.find(
-    (el) => el.dataset.dpCardPrimary === 'true' || el.tagName === 'BUTTON'
-  );
-  return preferred ?? candidates[0];
+  for (let i = 0; i < candidates.length; i++) {
+    const el = candidates[i];
+    if (
+      (el.dataset.dpCardPrimary === 'true' || el.tagName === 'BUTTON') &&
+      isElementInteractableStrict(el)
+    ) {
+      return el;
+    }
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    if (isElementInteractableStrict(candidates[i])) {
+      return candidates[i];
+    }
+  }
+  return null;
 }
 
-export function focusSpatialElement(target: HTMLElement): void {
+export function focusSpatialElement(target: HTMLElement, instant = false): void {
   try {
     target.focus({ preventScroll: true });
   } catch {
@@ -185,9 +242,39 @@ export function focusSpatialElement(target: HTMLElement): void {
   const scrollTarget =
     target.dataset.dpCardPrimary === 'true' ? (target.closest('article') ?? target) : target;
 
+  const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+  const rect = scrollTarget.getBoundingClientRect();
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+  const inMain = Boolean(scrollTarget.closest('main'));
+  const topMargin = isTv ? 88 : 72;
+  const bottomMargin = isTv ? 28 : 16;
+  const leftMargin = isTv ? (inMain ? 260 : 24) : 16;
+  const rightMargin = isTv ? 32 : 16;
+
+  let needsScroll =
+    rect.top < topMargin ||
+    rect.bottom > vh - bottomMargin ||
+    rect.left < leftMargin ||
+    rect.right > vw - rightMargin;
+
+  if (!needsScroll) {
+    const hScroller = scrollTarget.closest<HTMLElement>('.overflow-x-auto');
+    if (hScroller) {
+      const pRect = hScroller.getBoundingClientRect();
+      if (rect.left < pRect.left + 8 || rect.right > pRect.right - 8) {
+        needsScroll = true;
+      }
+    }
+  }
+
+  if (!needsScroll) {
+    return;
+  }
+
   try {
     scrollTarget.scrollIntoView({
-      behavior: 'smooth',
+      behavior: isTv || instant ? 'auto' : 'smooth',
       block: 'nearest',
       inline: 'nearest',
     });
@@ -221,7 +308,6 @@ export function shouldYieldNavigationKey(
       return true;
     }
 
-    // Number / date / time / range inputs use Up/Down arrows natively
     if (
       type === 'number' ||
       type === 'date' ||
@@ -244,40 +330,43 @@ export function findCrossRegionSpatialTarget(
   preferActiveNav = false
 ): HTMLElement | null {
   if (!targetRegion || !targetRegion.isConnected) return null;
-  const style = window.getComputedStyle(targetRegion);
-  if (style.display === 'none' || style.visibility === 'hidden') return null;
   if (targetRegion.getClientRects().length === 0) return null;
 
   if (preferActiveNav) {
     const activeNav = targetRegion.querySelector<HTMLElement>('[aria-current="page"]');
-    if (activeNav && !activeNav.hasAttribute('disabled') && activeNav.getClientRects().length > 0) {
+    if (
+      activeNav &&
+      !activeNav.hasAttribute('disabled') &&
+      activeNav.getClientRects().length > 0 &&
+      isElementInteractableStrict(activeNav)
+    ) {
       return activeNav;
     }
   }
 
-  const candidates = getSpatialFocusables(targetRegion);
+  const candidates = collectMeasuredCandidates(targetRegion);
   if (candidates.length === 0) return null;
   if (!current || !current.isConnected) {
-    return pickInitialSpatialElement(candidates);
+    return pickInitialSpatialElementFromMeasured(candidates);
   }
 
   const curRect = resolveElementRect(current);
-  const curCx = curRect.left + curRect.width / 2;
-  const curCy = curRect.top + curRect.height / 2;
+  const curCx = curRect.left + curRect.width * 0.5;
+  const curCy = curRect.top + curRect.height * 0.5;
 
-  let best: HTMLElement | null = null;
-  let bestDist = Number.POSITIVE_INFINITY;
-  for (const cand of candidates) {
-    const r = resolveElementRect(cand);
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    const dist = Math.hypot(cx - curCx, cy - curCy);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = cand;
+  const scored: { el: HTMLElement; dist: number }[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    const dist = Math.hypot(c.cx - curCx, c.cy - curCy);
+    scored.push({ el: c.el, dist });
+  }
+  scored.sort((a, b) => a.dist - b.dist);
+
+  for (let i = 0; i < scored.length; i++) {
+    if (isElementInteractableStrict(scored[i].el)) {
+      return scored[i].el;
     }
   }
 
-  return best ?? pickInitialSpatialElement(candidates);
+  return pickInitialSpatialElementFromMeasured(candidates);
 }
-

@@ -393,6 +393,11 @@ class MainActivity : ComponentActivity() {
             )
             isFocusable = true
             isFocusableInTouchMode = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                defaultFocusHighlightEnabled = false
+                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
         }
         rootContainer.addView(webView)
         setContentView(rootContainer)

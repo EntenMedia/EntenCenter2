@@ -1530,6 +1530,164 @@ function clearStoredSession(): void {
   }
 }
 
+interface EntenDpadHeaderIndicatorProps {
+  isTv: boolean;
+  isAndroidTv: boolean;
+  isGoogleTv: boolean;
+  isTouch: boolean;
+  playerOpen: boolean;
+}
+
+const EntenDpadHeaderIndicator = React.memo<EntenDpadHeaderIndicatorProps>(
+  ({ isTv, isAndroidTv, isGoogleTv, isTouch, playerOpen }) => {
+    const [indicator, setIndicator] = useState<{
+      direction: 'up' | 'down' | 'left' | 'right' | 'enter' | null;
+      moved: boolean;
+      active: boolean;
+    }>({ direction: null, moved: true, active: false });
+
+    useEffect(() => {
+      if (playerOpen) {
+        setIndicator((prev) =>
+          prev.direction === null && !prev.active
+            ? prev
+            : { direction: null, moved: true, active: false }
+        );
+        return;
+      }
+
+      let fadeTimerId: number | null = null;
+      const handleDpadActivity = (ev: Event) => {
+        const detail = (
+          ev as CustomEvent<{
+            direction?: 'up' | 'down' | 'left' | 'right' | 'enter';
+            moved?: boolean;
+          }>
+        ).detail;
+        if (!detail?.direction) return;
+        const nextDir = detail.direction;
+        const nextMoved = detail.moved !== false;
+        setIndicator((prev) =>
+          prev.direction === nextDir && prev.moved === nextMoved && prev.active
+            ? prev
+            : { direction: nextDir, moved: nextMoved, active: true }
+        );
+        if (fadeTimerId !== null) {
+          window.clearTimeout(fadeTimerId);
+        }
+        fadeTimerId = window.setTimeout(() => {
+          setIndicator((prev) => (prev.active ? { ...prev, active: false } : prev));
+          fadeTimerId = null;
+        }, 1200);
+      };
+
+      window.addEventListener('entencenter-dpad-activity', handleDpadActivity);
+      return () => {
+        window.removeEventListener('entencenter-dpad-activity', handleDpadActivity);
+        if (fadeTimerId !== null) {
+          window.clearTimeout(fadeTimerId);
+        }
+      };
+    }, [playerOpen]);
+
+    if (!isTv && isTouch && indicator.direction === null) {
+      return null;
+    }
+
+    const dir = indicator.direction;
+    const isBurst = indicator.active;
+    const dirLabel =
+      dir === 'up'
+        ? 'Hoch'
+        : dir === 'down'
+          ? 'Runter'
+          : dir === 'left'
+            ? 'Links'
+            : dir === 'right'
+              ? 'Rechts'
+              : dir === 'enter'
+                ? 'Auswahl'
+                : 'Bereit';
+    const tvLabel = isGoogleTv ? 'Google TV' : isAndroidTv || isTv ? 'Android TV' : 'D-Pad';
+    const getDirChipClass = (targetDir: 'up' | 'down' | 'left' | 'right') => {
+      if (dir === targetDir && isBurst) {
+        return 'bg-amber-400 text-slate-950 border-amber-300';
+      }
+      if (dir === targetDir) {
+        return 'bg-amber-400/20 text-amber-300 border-amber-400/45';
+      }
+      return 'bg-slate-900/80 text-slate-500 border-slate-800';
+    };
+
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        aria-label={`EntenTheke D-Pad Navigation (${tvLabel}): ${dirLabel}`}
+        className={`${
+          isTv ? 'flex' : 'hidden md:flex'
+        } items-center gap-2.5 px-2.5 py-1.5 rounded-lg bg-[#121722] border whitespace-nowrap shrink-0 ${
+          isBurst ? 'border-amber-400/70' : 'border-slate-800/90'
+        }`}
+      >
+        <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-300 pr-2 border-r border-slate-800">
+          <Tv className={`w-3.5 h-3.5 shrink-0 ${isTv ? 'text-amber-400' : 'text-slate-400'}`} />
+          <span>{tvLabel}</span>
+        </span>
+        <div className="flex items-center gap-1" aria-hidden="true">
+          <span
+            className={`w-5 h-5 rounded border flex items-center justify-center ${getDirChipClass(
+              'left'
+            )}`}
+          >
+            <ArrowLeft className="w-3 h-3" />
+          </span>
+          <span
+            className={`w-5 h-5 rounded border flex items-center justify-center ${getDirChipClass(
+              'up'
+            )}`}
+          >
+            <ArrowUp className="w-3 h-3" />
+          </span>
+          <span
+            className={`px-1.5 h-5 rounded border text-[10px] font-bold tracking-wide flex items-center justify-center ${
+              dir === 'enter' && isBurst
+                ? 'bg-amber-400 text-slate-950 border-amber-300'
+                : dir === 'enter'
+                  ? 'bg-amber-400/20 text-amber-300 border-amber-400/45'
+                  : 'bg-slate-900/80 text-slate-500 border-slate-800'
+            }`}
+          >
+            OK
+          </span>
+          <span
+            className={`w-5 h-5 rounded border flex items-center justify-center ${getDirChipClass(
+              'down'
+            )}`}
+          >
+            <ArrowDown className="w-3 h-3" />
+          </span>
+          <span
+            className={`w-5 h-5 rounded border flex items-center justify-center ${getDirChipClass(
+              'right'
+            )}`}
+          >
+            <ArrowRight className="w-3 h-3" />
+          </span>
+        </div>
+        <span
+          className={`hidden xl:inline text-[11px] font-semibold min-w-[4.75rem] ${
+            isBurst ? 'text-amber-300' : 'text-slate-400'
+          }`}
+        >
+          {dir ? `Fokus: ${dirLabel}${!indicator.moved ? ' (Rand)' : ''}` : 'Bereit'}
+        </span>
+      </div>
+    );
+  }
+);
+EntenDpadHeaderIndicator.displayName = 'EntenDpadHeaderIndicator';
+
 export default function App() {
   // Dauerhafte Anmeldung: Sitzung oder lokaler Fallback-On-Device-Puffer bleibt erhalten,
   // außer der Nutzer hat sich explizit abgemeldet
@@ -2059,11 +2217,6 @@ export default function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const [smartHomeState, setSmartHomeState] = useState<SmartHomeRemoteState | null>(null);
   const lastSmartHomeSeqRef = useRef<number | null>(null);
-  const [entenDpadIndicator, setEntenDpadIndicator] = useState<{
-    direction: 'up' | 'down' | 'left' | 'right' | 'enter' | null;
-    moved: boolean;
-    active: boolean;
-  }>({ direction: null, moved: true, active: false });
 
   // App-wide D-Pad & keyboard navigation across Sidebar, Header, Modals, and all sub-views
   useEffect(() => {
@@ -2104,10 +2257,20 @@ export default function App() {
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) return;
 
+      const firstDialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      if (
+        !firstDialog &&
+        !mobileMenuOpen &&
+        section === 'library' &&
+        activeEl?.closest('[data-ententheke-root="true"]')
+      ) {
+        return;
+      }
+
       const entenRoot = document.querySelector<HTMLElement>('[data-ententheke-root="true"]');
-      const allDialogs = Array.from(
-        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
-      );
+      const allDialogs = firstDialog
+        ? Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
+        : [];
       const topDialog = allDialogs.length > 0 ? allDialogs[allDialogs.length - 1] : null;
 
       // 1. If an EntenTheke-owned modal is on top, MediaLibraryView handles it cleanly
@@ -2122,7 +2285,7 @@ export default function App() {
           const next = findNextSpatialElement(currentInDialog, direction, topDialog);
           if (next) {
             e.preventDefault();
-            focusSpatialElement(next);
+            focusSpatialElement(next, e.repeat);
           }
           return;
         }
@@ -2130,7 +2293,7 @@ export default function App() {
           const first = pickInitialSpatialElement(getSpatialFocusables(topDialog));
           if (first) {
             e.preventDefault();
-            focusSpatialElement(first);
+            focusSpatialElement(first, e.repeat);
           }
           return;
         }
@@ -2142,14 +2305,16 @@ export default function App() {
       }
 
       // 3. Mobile navigation drawer
-      const mobileSidebar = document.querySelector<HTMLElement>('aside[data-app-sidebar="mobile"]');
+      const mobileSidebar = mobileMenuOpen
+        ? document.querySelector<HTMLElement>('aside[data-app-sidebar="mobile"]')
+        : null;
       if (mobileMenuOpen && mobileSidebar) {
         if (direction) {
           const cur = activeEl && mobileSidebar.contains(activeEl) ? activeEl : null;
           const next = findNextSpatialElement(cur, direction, mobileSidebar);
           if (next) {
             e.preventDefault();
-            focusSpatialElement(next);
+            focusSpatialElement(next, e.repeat);
           }
           return;
         }
@@ -2157,7 +2322,7 @@ export default function App() {
           const first = findCrossRegionSpatialTarget(null, mobileSidebar, true);
           if (first) {
             e.preventDefault();
-            focusSpatialElement(first);
+            focusSpatialElement(first, e.repeat);
           }
           return;
         }
@@ -2187,7 +2352,7 @@ export default function App() {
           const target = findCrossRegionSpatialTarget(activeEl, mainEl, false);
           if (target) {
             e.preventDefault();
-            focusSpatialElement(target);
+            focusSpatialElement(target, e.repeat);
             if (section === 'library' && entenRoot?.contains(target)) {
               window.dispatchEvent(
                 new CustomEvent('entencenter-dpad-activity', {
@@ -2202,7 +2367,7 @@ export default function App() {
           const next = findNextSpatialElement(activeEl, direction, desktopSidebar);
           if (next) {
             e.preventDefault();
-            focusSpatialElement(next);
+            focusSpatialElement(next, e.repeat);
           }
           return;
         }
@@ -2219,7 +2384,7 @@ export default function App() {
           const target = findCrossRegionSpatialTarget(activeEl, mainEl, false);
           if (target) {
             e.preventDefault();
-            focusSpatialElement(target);
+            focusSpatialElement(target, e.repeat);
             if (section === 'library' && entenRoot?.contains(target)) {
               window.dispatchEvent(
                 new CustomEvent('entencenter-dpad-activity', {
@@ -2234,13 +2399,13 @@ export default function App() {
           const next = findNextSpatialElement(activeEl, 'left', headerEl);
           if (next) {
             e.preventDefault();
-            focusSpatialElement(next);
+            focusSpatialElement(next, e.repeat);
             return;
           }
           const sidebarTarget = findCrossRegionSpatialTarget(activeEl, desktopSidebar, true);
           if (sidebarTarget) {
             e.preventDefault();
-            focusSpatialElement(sidebarTarget);
+            focusSpatialElement(sidebarTarget, e.repeat);
           }
           return;
         }
@@ -2248,7 +2413,7 @@ export default function App() {
           const next = findNextSpatialElement(activeEl, direction, headerEl);
           if (next) {
             e.preventDefault();
-            focusSpatialElement(next);
+            focusSpatialElement(next, e.repeat);
           }
           return;
         }
@@ -2271,20 +2436,20 @@ export default function App() {
           const next = findNextSpatialElement(curInMain, direction, mainEl);
           if (next) {
             e.preventDefault();
-            focusSpatialElement(next);
+            focusSpatialElement(next, e.repeat);
             return;
           }
           if (direction === 'left') {
             const sidebarTarget = findCrossRegionSpatialTarget(curInMain, desktopSidebar, true);
             if (sidebarTarget) {
               e.preventDefault();
-              focusSpatialElement(sidebarTarget);
+              focusSpatialElement(sidebarTarget, e.repeat);
             }
           } else if (direction === 'up') {
             const headerTarget = findCrossRegionSpatialTarget(curInMain, headerEl, false);
             if (headerTarget) {
               e.preventDefault();
-              focusSpatialElement(headerTarget);
+              focusSpatialElement(headerTarget, e.repeat);
             }
           }
           return;
@@ -2294,7 +2459,7 @@ export default function App() {
           const first = pickInitialSpatialElement(getSpatialFocusables(mainEl));
           if (first) {
             e.preventDefault();
-            focusSpatialElement(first);
+            focusSpatialElement(first, e.repeat);
           }
           return;
         }
@@ -2309,44 +2474,6 @@ export default function App() {
     window.addEventListener('keydown', handleAppShellDpad);
     return () => window.removeEventListener('keydown', handleAppShellDpad);
   }, [token, user, activePlayerItem, mobileMenuOpen, nasStatusMenuOpen, notificationsOpen, section]);
-
-  useEffect(() => {
-    if (section !== 'library' || activePlayerItem) {
-      setEntenDpadIndicator({ direction: null, moved: true, active: false });
-      return;
-    }
-
-    let fadeTimerId: number | null = null;
-    const handleDpadActivity = (ev: Event) => {
-      const detail = (
-        ev as CustomEvent<{
-          direction?: 'up' | 'down' | 'left' | 'right' | 'enter';
-          moved?: boolean;
-        }>
-      ).detail;
-      if (!detail?.direction) return;
-      setEntenDpadIndicator({
-        direction: detail.direction,
-        moved: detail.moved !== false,
-        active: true,
-      });
-      if (fadeTimerId !== null) {
-        window.clearTimeout(fadeTimerId);
-      }
-      fadeTimerId = window.setTimeout(() => {
-        setEntenDpadIndicator((prev) => (prev.active ? { ...prev, active: false } : prev));
-        fadeTimerId = null;
-      }, 1500);
-    };
-
-    window.addEventListener('entencenter-dpad-activity', handleDpadActivity);
-    return () => {
-      window.removeEventListener('entencenter-dpad-activity', handleDpadActivity);
-      if (fadeTimerId !== null) {
-        window.clearTimeout(fadeTimerId);
-      }
-    };
-  }, [section, activePlayerItem]);
 
   const authHeaders = useMemo((): Record<string, string> => {
     if (!token) return {};
@@ -8279,108 +8406,15 @@ export default function App() {
             </div>
           </div>
 
-          {section === 'library' &&
-            (displayInfo.isTv || !displayInfo.isTouch || entenDpadIndicator.direction !== null) && (() => {
-              const dir = entenDpadIndicator.direction;
-              const isBurst = entenDpadIndicator.active;
-              const dirLabel =
-                dir === 'up'
-                  ? 'Hoch'
-                  : dir === 'down'
-                    ? 'Runter'
-                    : dir === 'left'
-                      ? 'Links'
-                      : dir === 'right'
-                        ? 'Rechts'
-                        : dir === 'enter'
-                          ? 'Auswahl'
-                          : 'Bereit';
-              const tvLabel = displayInfo.isGoogleTv
-                ? 'Google TV'
-                : displayInfo.isAndroidTv || displayInfo.isTv
-                  ? 'Android TV'
-                  : 'D-Pad';
-              const getDirChipClass = (targetDir: 'up' | 'down' | 'left' | 'right') => {
-                if (dir === targetDir && isBurst) {
-                  return 'bg-amber-400 text-slate-950 border-amber-300 shadow-[0_0_12px_rgba(251,191,36,0.55)] scale-110';
-                }
-                if (dir === targetDir) {
-                  return 'bg-amber-400/20 text-amber-300 border-amber-400/45';
-                }
-                return 'bg-slate-900/80 text-slate-500 border-slate-800';
-              };
-              return (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  aria-label={`EntenTheke D-Pad Navigation (${tvLabel}): ${dirLabel}`}
-                  className={`${
-                    displayInfo.isTv ? 'flex' : 'hidden md:flex'
-                  } items-center gap-2.5 px-2.5 py-1.5 rounded-lg bg-[#121722] border transition-colors whitespace-nowrap shrink-0 ${
-                    isBurst
-                      ? 'border-amber-400/60 shadow-[0_0_18px_rgba(251,191,36,0.16)]'
-                      : 'border-slate-800/90'
-                  }`}
-                >
-                  <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-300 pr-2 border-r border-slate-800">
-                    <Tv
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        displayInfo.isTv ? 'text-amber-400' : 'text-slate-400'
-                      }`}
-                    />
-                    <span>{tvLabel}</span>
-                  </span>
-                  <div className="flex items-center gap-1" aria-hidden="true">
-                    <span
-                      className={`w-5 h-5 rounded border flex items-center justify-center transition-all duration-150 ${getDirChipClass(
-                        'left'
-                      )}`}
-                    >
-                      <ArrowLeft className="w-3 h-3" />
-                    </span>
-                    <span
-                      className={`w-5 h-5 rounded border flex items-center justify-center transition-all duration-150 ${getDirChipClass(
-                        'up'
-                      )}`}
-                    >
-                      <ArrowUp className="w-3 h-3" />
-                    </span>
-                    <span
-                      className={`px-1.5 h-5 rounded border text-[10px] font-bold tracking-wide flex items-center justify-center transition-all duration-150 ${
-                        dir === 'enter' && isBurst
-                          ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-[0_0_12px_rgba(251,191,36,0.55)] scale-105'
-                          : dir === 'enter'
-                            ? 'bg-amber-400/20 text-amber-300 border-amber-400/45'
-                            : 'bg-slate-900/80 text-slate-500 border-slate-800'
-                      }`}
-                    >
-                      OK
-                    </span>
-                    <span
-                      className={`w-5 h-5 rounded border flex items-center justify-center transition-all duration-150 ${getDirChipClass(
-                        'down'
-                      )}`}
-                    >
-                      <ArrowDown className="w-3 h-3" />
-                    </span>
-                    <span
-                      className={`w-5 h-5 rounded border flex items-center justify-center transition-all duration-150 ${getDirChipClass(
-                        'right'
-                      )}`}
-                    >
-                      <ArrowRight className="w-3 h-3" />
-                    </span>
-                  </div>
-                  <span
-                    className={`hidden xl:inline text-[11px] font-semibold min-w-[4.75rem] ${
-                      isBurst ? 'text-amber-300' : 'text-slate-400'
-                    }`}
-                  >
-                    {dir ? `Fokus: ${dirLabel}${!entenDpadIndicator.moved ? ' (Rand)' : ''}` : 'Bereit'}
-                  </span>
-                </div>
-              );
-            })()}
+          {section === 'library' && (
+            <EntenDpadHeaderIndicator
+              isTv={displayInfo.isTv}
+              isAndroidTv={displayInfo.isAndroidTv}
+              isGoogleTv={displayInfo.isGoogleTv}
+              isTouch={displayInfo.isTouch}
+              playerOpen={Boolean(activePlayerItem)}
+            />
+          )}
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             {/* Oben rechts: Echtzeit-NAS-Verbindungsstatus */}

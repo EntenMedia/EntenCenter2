@@ -557,6 +557,41 @@ html[data-custom-theme='design2'] .border-slate-700\/90 {
   contain-intrinsic-size: 210px 350px;
 }
 
+html[data-is-tv='true'] .mc-card-perf {
+  content-visibility: visible;
+  contain: layout style paint;
+}
+
+html[data-is-tv='true'] body,
+html[data-is-tv='true'] aside,
+html[data-is-tv='true'] header,
+html[data-is-tv='true'] main,
+html[data-is-tv='true'] section,
+html[data-is-tv='true'] article,
+html[data-is-tv='true'] button,
+html[data-is-tv='true'] input,
+html[data-is-tv='true'] select,
+html[data-is-tv='true'] [role='button'],
+html[data-is-tv='true'] img {
+  transition: none !important;
+}
+
+html[data-is-tv='true'] header,
+html[data-is-tv='true'] aside,
+html[data-is-tv='true'] [class*='backdrop-blur'] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-is-tv='true'] .scroll-smooth {
+  scroll-behavior: auto !important;
+}
+
+html[data-is-tv='true'] .snap-x,
+html[data-is-tv='true'] .snap-mandatory {
+  scroll-snap-type: none !important;
+}
+
 html[data-native-video='true'],
 html[data-native-video='true'] body,
 html[data-native-video='true'] #root,
@@ -573,16 +608,13 @@ html[data-native-video='true'] #root > .min-h-screen {
 [data-ententheke-root='true'] textarea:focus-visible {
   outline: 3px solid #fbbf24;
   outline-offset: 2px;
-  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.24);
 }
 
 [data-ententheke-root='true'] article.mc-card-perf:has(> [data-dp-card-primary='true']:focus-visible),
 [data-ententheke-root='true'] article.mc-card-perf:has(> [data-dp-card-primary='true']:focus) {
   border-color: #fbbf24;
-  box-shadow:
-    0 0 0 3px #fbbf24,
-    0 12px 28px -8px rgba(251, 191, 36, 0.35);
-  transform: translateY(-2px);
+  outline: 3px solid #fbbf24;
+  outline-offset: 2px;
 }
 
 /* App-wide Android TV / Google TV focus visibility & 10-foot ergonomics */
@@ -607,7 +639,6 @@ html[data-is-tv='true'] textarea:focus-visible,
 html[data-is-tv='true'] [role='button']:focus-visible {
   outline: 3px solid #fbbf24;
   outline-offset: 2px;
-  box-shadow: 0 0 0 5px rgba(251, 191, 36, 0.28);
 }
 
 html[data-is-tv='true'] [data-tv-scope='login'] button:focus,
@@ -617,8 +648,8 @@ html[data-is-tv='true'] main[data-app-main='true'] button:focus,
 html[data-is-tv='true'] [role='dialog'] button:focus {
   outline: 3px solid #fbbf24;
   outline-offset: 2px;
-  box-shadow: 0 0 0 5px rgba(251, 191, 36, 0.28);
 }
+
 
 
 
