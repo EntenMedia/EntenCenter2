@@ -93,6 +93,14 @@ import {
   resolveCalendarNotificationSettings,
 } from '../types/marcente';
 import { useDeviceDisplay } from '../lib/deviceDisplay';
+import {
+  SpatialDirection,
+  findNextSpatialElement,
+  focusSpatialElement,
+  getSpatialFocusables,
+  pickInitialSpatialElement,
+  shouldYieldNavigationKey,
+} from '../lib/spatialNav';
 import { parseSeriesEpisodeInfo } from '../lib/mediaGrouping';
 import { formatOfflineBytes, makeOfflineDownloadKey } from '../lib/offlineDownloadStore';
 import {
@@ -297,10 +305,11 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
         <div
           role="button"
           tabIndex={0}
+          data-dp-card-primary="true"
           aria-pressed={selectionMode ? isSelected : undefined}
           onClick={handleCardOpen}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
+            if (e.key === 'Enter' || e.key === ' ' || e.key === 'Select') {
               e.preventDefault();
               handleCardOpen();
             }
@@ -356,6 +365,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             {isStreamable && (
               <button
                 type="button"
+                data-dp-skip-browse="true"
                 onClick={(e) => {
                   e.stopPropagation();
                   onQueueAdd(item, nextUnwatched);
@@ -378,6 +388,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
 
             <button
               type="button"
+              data-dp-skip-browse="true"
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleWatchlist(item.id);
@@ -410,6 +421,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               (item.watchedExternalSeasons?.length ?? 0) > 0) ? (
               <button
                 type="button"
+                data-dp-skip-browse="true"
                 onClick={(e) => {
                   e.stopPropagation();
                   onMarkWatchedState(item.id, 'item', false);
@@ -428,6 +440,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               (item.kind === 'movie' || item.kind === 'series') && (
                 <button
                   type="button"
+                  data-dp-skip-browse="true"
                   onClick={(e) => {
                     e.stopPropagation();
                     onMarkWatchedState(item.id, 'item', true);
@@ -448,6 +461,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             {isStreamable ? (
               <button
                 type="button"
+                data-dp-skip-browse="true"
                 onClick={(e) => {
                   e.stopPropagation();
                   onPlayItem(item, nextUnwatched);
@@ -473,6 +487,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             ) : (
               <button
                 type="button"
+                data-dp-skip-browse="true"
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenDetail(item.id);
@@ -1138,6 +1153,167 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedMediaId]);
+
+  const libraryRootRef = useRef<HTMLDivElement | null>(null);
+  const lastBrowseFocusRef = useRef<HTMLElement | null>(null);
+  const hadEntenModalOpenRef = useRef(false);
+
+  useEffect(() => {
+    const anyModalOpen = Boolean(selectedMedia || watchDateTarget || errorReportTarget);
+    const root = libraryRootRef.current;
+
+    if (anyModalOpen) {
+      if (!hadEntenModalOpenRef.current) {
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLElement &&
+          root &&
+          root.contains(active) &&
+          !active.closest('[role="dialog"]')
+        ) {
+          lastBrowseFocusRef.current = active;
+        }
+      }
+      hadEntenModalOpenRef.current = true;
+
+      const rafId = window.requestAnimationFrame(() => {
+        const curRoot = libraryRootRef.current;
+        if (!curRoot) return;
+        const dialogs = Array.from(
+          curRoot.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
+        );
+        const topDialog = dialogs[dialogs.length - 1];
+        if (!topDialog) return;
+        const active = document.activeElement;
+        if (active instanceof HTMLElement && topDialog.contains(active)) return;
+        const focusables = getSpatialFocusables(topDialog);
+        if (focusables.length > 0) {
+          // Prefer the primary action button inside the dialog body over the top-right close button when available
+          const bodyPrimary = focusables.find(
+            (el) =>
+              el.getAttribute('aria-label') !== 'Menü schließen' &&
+              el.getAttribute('aria-label') !== 'Dialog schließen' &&
+              el.getAttribute('aria-label') !== 'Fehlermeldung schließen'
+          );
+          try {
+            (bodyPrimary ?? focusables[0]).focus({ preventScroll: true });
+          } catch {
+            (bodyPrimary ?? focusables[0]).focus();
+          }
+        }
+      });
+
+      return () => {
+        window.cancelAnimationFrame(rafId);
+      };
+    }
+
+    if (hadEntenModalOpenRef.current) {
+      hadEntenModalOpenRef.current = false;
+      const prev = lastBrowseFocusRef.current;
+      lastBrowseFocusRef.current = null;
+      if (prev && prev.isConnected && root && root.contains(prev)) {
+        const rafId = window.requestAnimationFrame(() => {
+          try {
+            prev.focus({ preventScroll: true });
+          } catch {
+            prev.focus();
+          }
+        });
+        return () => {
+          window.cancelAnimationFrame(rafId);
+        };
+      }
+    }
+  }, [selectedMedia, watchDateTarget, errorReportTarget]);
+
+  useEffect(() => {
+    const KEY_TO_DIRECTION: Record<string, SpatialDirection> = {
+      ArrowUp: 'up',
+      ArrowDown: 'down',
+      ArrowLeft: 'left',
+      ArrowRight: 'right',
+    };
+
+    const resolveActiveEntenScope = (root: HTMLElement): HTMLElement | null => {
+      const allDialogs = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
+      );
+      if (allDialogs.some((dialog) => !root.contains(dialog))) {
+        return null;
+      }
+      if (allDialogs.length > 0) {
+        return allDialogs[allDialogs.length - 1];
+      }
+      return root;
+    };
+
+    const handleGlobalDpadKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const root = libraryRootRef.current;
+      if (!root || !root.isConnected || root.getClientRects().length === 0) return;
+
+      const direction = KEY_TO_DIRECTION[e.key];
+      const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
+      if (!direction && !isEnter) return;
+
+      const scopeRoot = resolveActiveEntenScope(root);
+      if (!scopeRoot) return;
+
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const isOutsideRoot =
+        activeEl !== null &&
+        activeEl !== document.body &&
+        activeEl !== document.documentElement &&
+        !root.contains(activeEl);
+
+      if (isOutsideRoot) {
+        const isInSidebar = Boolean(activeEl.closest('aside'));
+        if (direction === 'right' && isInSidebar && scopeRoot === root) {
+          const first = pickInitialSpatialElement(getSpatialFocusables(scopeRoot));
+          if (first) {
+            e.preventDefault();
+            focusSpatialElement(first);
+          }
+        }
+        return;
+      }
+
+      if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) {
+        return;
+      }
+
+      if (direction) {
+        const currentInsideScope = activeEl && scopeRoot.contains(activeEl) ? activeEl : null;
+        const nextTarget = findNextSpatialElement(currentInsideScope, direction, scopeRoot);
+        if (nextTarget) {
+          e.preventDefault();
+          focusSpatialElement(nextTarget);
+        }
+        return;
+      }
+
+      if (!activeEl || !scopeRoot.contains(activeEl)) {
+        const first = pickInitialSpatialElement(getSpatialFocusables(scopeRoot));
+        if (first) {
+          e.preventDefault();
+          focusSpatialElement(first);
+        }
+        return;
+      }
+
+      if (e.key === 'Select') {
+        e.preventDefault();
+        activeEl.click();
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalDpadKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalDpadKeyDown);
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedMedia && !watchDateTarget && !errorReportTarget) return;
@@ -3738,7 +3914,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   };
 
   return (
-    <div className="space-y-8">
+    <div ref={libraryRootRef} data-ententheke-root="true" className="space-y-8">
       {userFskLimit < 18 && (
         <div
           role="status"

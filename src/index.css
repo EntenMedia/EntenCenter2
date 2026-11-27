@@ -565,4 +565,25 @@ html[data-native-video='true'] #root > .min-h-screen {
   background-image: none !important;
 }
 
+/* EntenTheke TV / D-Pad focus visibility */
+[data-ententheke-root='true'] button:focus-visible,
+[data-ententheke-root='true'] a[href]:focus-visible,
+[data-ententheke-root='true'] select:focus-visible,
+[data-ententheke-root='true'] input:focus-visible,
+[data-ententheke-root='true'] textarea:focus-visible {
+  outline: 3px solid #fbbf24;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.24);
+}
+
+[data-ententheke-root='true'] article.mc-card-perf:has(> [data-dp-card-primary='true']:focus-visible),
+[data-ententheke-root='true'] article.mc-card-perf:has(> [data-dp-card-primary='true']:focus) {
+  border-color: #fbbf24;
+  box-shadow:
+    0 0 0 3px #fbbf24,
+    0 12px 28px -8px rgba(251, 191, 36, 0.35);
+  transform: translateY(-2px);
+}
+
+
 

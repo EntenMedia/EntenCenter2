@@ -607,6 +607,22 @@ class MainActivity : ComponentActivity() {
                 return true
             }
         }
+        if (
+            event.action == KeyEvent.ACTION_DOWN &&
+            !nativeVideoActive &&
+            customView == null &&
+            ::webView.isInitialized &&
+            !webView.hasFocus() &&
+            (
+                event.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                    event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                    event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                    event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                    event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER
+                )
+        ) {
+            webView.requestFocus()
+        }
         return super.dispatchKeyEvent(event)
     }
 
