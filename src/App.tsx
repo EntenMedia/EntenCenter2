@@ -226,7 +226,16 @@ import {
   runSecondaryTmdbMetadataBatch,
   runServerSecondaryTmdbEnrichment,
 } from './lib/tmdbSecondaryMetadataFetcher';
-import { initDeviceDisplayListener } from './lib/deviceDisplay';
+import { useDeviceDisplay } from './lib/deviceDisplay';
+import {
+  SpatialDirection,
+  findCrossRegionSpatialTarget,
+  findNextSpatialElement,
+  focusSpatialElement,
+  getSpatialFocusables,
+  pickInitialSpatialElement,
+  shouldYieldNavigationKey,
+} from './lib/spatialNav';
 import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
 import {
   evaluateBatterySaverStatus,
@@ -1537,6 +1546,7 @@ export default function App() {
   const activeServerNasConnectionRef = useRef<NasConnectionConfig | null>(null);
   const justAuthenticatedLoginRef = useRef<boolean>(false);
   const [nasLoginRedirectError, setNasLoginRedirectError] = useState<string | null>(null);
+  const displayInfo = useDeviceDisplay();
 
   useEffect(() => {
     setMetadataSearchAuthToken(token);
@@ -1969,9 +1979,7 @@ export default function App() {
     }
   }, [autoThemeEvaluation, preferences.customTheme]);
 
-  useEffect(() => {
-    return initDeviceDisplayListener();
-  }, []);
+  // Device display & TV overscan CSS vars are synced automatically via useDeviceDisplay() above.
 
   useEffect(() => {
     if (section === 'admin' && user?.role !== 'admin') {
@@ -2047,6 +2055,237 @@ export default function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const [smartHomeState, setSmartHomeState] = useState<SmartHomeRemoteState | null>(null);
   const lastSmartHomeSeqRef = useRef<number | null>(null);
+
+  // App-wide D-Pad & keyboard navigation across Sidebar, Header, Modals, and all sub-views
+  useEffect(() => {
+    if (!token || !user || activePlayerItem) return;
+
+    const KEY_TO_DIRECTION: Record<string, SpatialDirection> = {
+      ArrowUp: 'up',
+      ArrowDown: 'down',
+      ArrowLeft: 'left',
+      ArrowRight: 'right',
+    };
+
+    const handleAppShellDpad = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === 'Escape' || e.key === 'BrowserBack' || e.key === 'GoBack') {
+        if (mobileMenuOpen) {
+          e.preventDefault();
+          setMobileMenuOpen(false);
+          return;
+        }
+        if (nasStatusMenuOpen) {
+          e.preventDefault();
+          setNasStatusMenuOpen(false);
+          return;
+        }
+        if (notificationsOpen) {
+          e.preventDefault();
+          setNotificationsOpen(false);
+          return;
+        }
+      }
+
+      const direction = KEY_TO_DIRECTION[e.key];
+      const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
+      if (!direction && !isEnter) return;
+
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) return;
+
+      const entenRoot = document.querySelector<HTMLElement>('[data-ententheke-root="true"]');
+      const allDialogs = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
+      );
+      const topDialog = allDialogs.length > 0 ? allDialogs[allDialogs.length - 1] : null;
+
+      // 1. If an EntenTheke-owned modal is on top, MediaLibraryView handles it cleanly
+      if (topDialog && entenRoot && entenRoot.contains(topDialog)) {
+        return;
+      }
+
+      // 2. If any other modal dialog (NAS status, Storage consent, Calendar/Admin/Profile modal) is open
+      if (topDialog) {
+        if (direction) {
+          const currentInDialog = activeEl && topDialog.contains(activeEl) ? activeEl : null;
+          const next = findNextSpatialElement(currentInDialog, direction, topDialog);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+          }
+          return;
+        }
+        if (!activeEl || !topDialog.contains(activeEl)) {
+          const first = pickInitialSpatialElement(getSpatialFocusables(topDialog));
+          if (first) {
+            e.preventDefault();
+            focusSpatialElement(first);
+          }
+          return;
+        }
+        if (e.key === 'Select') {
+          e.preventDefault();
+          activeEl.click();
+        }
+        return;
+      }
+
+      // 3. Mobile navigation drawer
+      const mobileSidebar = document.querySelector<HTMLElement>('aside[data-app-sidebar="mobile"]');
+      if (mobileMenuOpen && mobileSidebar) {
+        if (direction) {
+          const cur = activeEl && mobileSidebar.contains(activeEl) ? activeEl : null;
+          const next = findNextSpatialElement(cur, direction, mobileSidebar);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+          }
+          return;
+        }
+        if (!activeEl || !mobileSidebar.contains(activeEl)) {
+          const first = findCrossRegionSpatialTarget(null, mobileSidebar, true);
+          if (first) {
+            e.preventDefault();
+            focusSpatialElement(first);
+          }
+          return;
+        }
+        if (e.key === 'Select') {
+          e.preventDefault();
+          activeEl.click();
+        }
+        return;
+      }
+
+      const desktopSidebar = document.querySelector<HTMLElement>('aside[data-app-sidebar="desktop"]');
+      const headerEl = document.querySelector<HTMLElement>('header[data-app-header="true"]');
+      const mainEl = document.querySelector<HTMLElement>('main[data-app-main="true"]');
+
+      const inSidebar = Boolean(activeEl && desktopSidebar?.contains(activeEl));
+      const inHeader = Boolean(activeEl && headerEl?.contains(activeEl));
+      const inEnten = Boolean(activeEl && entenRoot?.contains(activeEl));
+
+      // Let MediaLibraryView handle keys inside EntenTheke itself
+      if (inEnten) {
+        return;
+      }
+
+      // 4. Sidebar navigation (works on all sections including EntenTheke)
+      if (inSidebar && desktopSidebar) {
+        if (direction === 'right') {
+          const target = findCrossRegionSpatialTarget(activeEl, mainEl, false);
+          if (target) {
+            e.preventDefault();
+            focusSpatialElement(target);
+          }
+          return;
+        }
+        if (direction) {
+          const next = findNextSpatialElement(activeEl, direction, desktopSidebar);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+          }
+          return;
+        }
+        if (e.key === 'Select' && activeEl) {
+          e.preventDefault();
+          activeEl.click();
+        }
+        return;
+      }
+
+      // 5. Header navigation (works on all sections including EntenTheke)
+      if (inHeader && headerEl) {
+        if (direction === 'down') {
+          const target = findCrossRegionSpatialTarget(activeEl, mainEl, false);
+          if (target) {
+            e.preventDefault();
+            focusSpatialElement(target);
+          }
+          return;
+        }
+        if (direction === 'left') {
+          const next = findNextSpatialElement(activeEl, 'left', headerEl);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+            return;
+          }
+          const sidebarTarget = findCrossRegionSpatialTarget(activeEl, desktopSidebar, true);
+          if (sidebarTarget) {
+            e.preventDefault();
+            focusSpatialElement(sidebarTarget);
+          }
+          return;
+        }
+        if (direction) {
+          const next = findNextSpatialElement(activeEl, direction, headerEl);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+          }
+          return;
+        }
+        if (e.key === 'Select' && activeEl) {
+          e.preventDefault();
+          activeEl.click();
+        }
+        return;
+      }
+
+      // If EntenTheke is active and focus was on body/neutral, let MediaLibraryView handle it
+      if (section === 'library' && entenRoot && entenRoot.getClientRects().length > 0) {
+        return;
+      }
+
+      // 6. All other <main> views (Downloads, Calendar, FilmStarts, Statistics, Notifications, Assistant, Vision, Profile, Admin, Update)
+      if (mainEl) {
+        if (direction) {
+          const curInMain = activeEl && mainEl.contains(activeEl) ? activeEl : null;
+          const next = findNextSpatialElement(curInMain, direction, mainEl);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+            return;
+          }
+          if (direction === 'left') {
+            const sidebarTarget = findCrossRegionSpatialTarget(curInMain, desktopSidebar, true);
+            if (sidebarTarget) {
+              e.preventDefault();
+              focusSpatialElement(sidebarTarget);
+            }
+          } else if (direction === 'up') {
+            const headerTarget = findCrossRegionSpatialTarget(curInMain, headerEl, false);
+            if (headerTarget) {
+              e.preventDefault();
+              focusSpatialElement(headerTarget);
+            }
+          }
+          return;
+        }
+
+        if (!activeEl || !mainEl.contains(activeEl)) {
+          const first = pickInitialSpatialElement(getSpatialFocusables(mainEl));
+          if (first) {
+            e.preventDefault();
+            focusSpatialElement(first);
+          }
+          return;
+        }
+
+        if (e.key === 'Select') {
+          e.preventDefault();
+          activeEl.click();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleAppShellDpad);
+    return () => window.removeEventListener('keydown', handleAppShellDpad);
+  }, [token, user, activePlayerItem, mobileMenuOpen, nasStatusMenuOpen, notificationsOpen, section]);
 
   const authHeaders = useMemo((): Record<string, string> => {
     if (!token) return {};
@@ -7715,6 +7954,7 @@ export default function App() {
                     <button
                       key={`${child.id}-${child.adminTab ?? child.label}`}
                       type="button"
+                      aria-current={childActive ? 'page' : undefined}
                       onClick={() => {
                         if (child.adminTab !== undefined) {
                           setAdminActiveTab(child.adminTab);
@@ -7745,6 +7985,7 @@ export default function App() {
         <button
           key={item.id}
           type="button"
+          aria-current={active ? 'page' : undefined}
           onClick={() => navigateToSection(item.id, isMobile)}
           className={`w-full px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 transition-colors whitespace-nowrap ${
             active
@@ -7784,8 +8025,15 @@ export default function App() {
       }
     >
       <div className={activePlayerItem ? 'hidden' : 'contents'}>
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#0F141E] border-r border-slate-800/80 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]">
+      {/* Desktop / Android TV Sidebar (always visible on TV even at 960x540 DP) */}
+      <aside
+        data-app-sidebar="desktop"
+        className={`${
+          displayInfo.isTv
+            ? 'flex w-56 lg:w-64 flex-col fixed inset-y-0 left-0 pl-[var(--app-tv-overscan-x,0px)] pt-[var(--app-tv-overscan-y,0px)]'
+            : 'hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0'
+        } bg-[#0F141E] border-r border-slate-800/80 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]`}
+      >
         <div className="min-h-16 px-5 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2 flex items-center border-b border-slate-800/80">
           <button
             type="button"
@@ -7864,7 +8112,10 @@ export default function App() {
             className="fixed inset-0 bg-black/70"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <aside className="relative w-72 max-w-full bg-[#0F141E] border-r border-slate-800 flex flex-col z-10 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]">
+          <aside
+            data-app-sidebar="mobile"
+            className="relative w-72 max-w-full bg-[#0F141E] border-r border-slate-800 flex flex-col z-10 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]"
+          >
             <div className="min-h-16 px-5 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2 flex items-center justify-between border-b border-slate-800">
               <button
                 type="button"
@@ -7938,14 +8189,21 @@ export default function App() {
       )}
 
       {/* Hauptbereich */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+      <div className={`flex-1 ${displayInfo.isTv ? 'pl-56 lg:pl-64' : 'lg:pl-64'} flex flex-col min-w-0`}>
         {/* Top Bar (strikt 3 Zonen) */}
-        <header className="min-h-16 px-4 sm:px-8 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2.5 border-b border-slate-800/80 bg-[#0B0E14]/95 backdrop-blur-sm sticky top-0 z-30 flex items-center justify-between gap-3 sm:gap-6">
+        <header
+          data-app-header="true"
+          className={`min-h-16 ${
+            displayInfo.isTv
+              ? 'pl-6 pr-[calc(1.5rem+var(--app-tv-overscan-x,0px))] pt-[calc(0.5rem+var(--app-tv-overscan-y,0px))]'
+              : 'px-4 sm:px-8 pt-[calc(0.5rem+var(--app-top-clearance,0px))]'
+          } pb-2.5 border-b border-slate-800/80 bg-[#0B0E14]/95 backdrop-blur-sm sticky top-0 z-30 flex items-center justify-between gap-3 sm:gap-6`}
+        >
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-2 rounded-lg bg-[#121722] border border-slate-800 text-slate-200"
+              className={`${displayInfo.isTv ? 'hidden' : 'lg:hidden'} p-2 rounded-lg bg-[#121722] border border-slate-800 text-slate-200`}
               aria-label="Navigation öffnen"
             >
               <Menu className="w-5 h-5" />
@@ -8298,7 +8556,14 @@ export default function App() {
         )}
 
         {/* Aktiver Inhaltsbereich */}
-        <main className="flex-1 px-4 sm:px-8 pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] max-w-7xl w-full mx-auto space-y-6">
+        <main
+          data-app-main="true"
+          className={`flex-1 ${
+            displayInfo.isTv
+              ? 'pl-6 pr-[calc(1.5rem+var(--app-tv-overscan-x,0px))]'
+              : 'px-4 sm:px-8'
+          } pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] max-w-7xl w-full mx-auto space-y-6`}
+        >
           {fallbackSyncNotice && (
             <div
               role="status"

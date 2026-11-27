@@ -95,6 +95,7 @@ import {
 import { useDeviceDisplay } from '../lib/deviceDisplay';
 import {
   SpatialDirection,
+  findCrossRegionSpatialTarget,
   findNextSpatialElement,
   focusSpatialElement,
   getSpatialFocusables,
@@ -1290,6 +1291,25 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         if (nextTarget) {
           e.preventDefault();
           focusSpatialElement(nextTarget);
+          return;
+        }
+        // Boundary transitions when in main browse view (not inside an open modal)
+        if (scopeRoot === root && currentInsideScope) {
+          if (direction === 'left') {
+            const sidebar = document.querySelector<HTMLElement>('aside[data-app-sidebar="desktop"]');
+            const sidebarTarget = findCrossRegionSpatialTarget(currentInsideScope, sidebar, true);
+            if (sidebarTarget) {
+              e.preventDefault();
+              focusSpatialElement(sidebarTarget);
+            }
+          } else if (direction === 'up') {
+            const header = document.querySelector<HTMLElement>('header[data-app-header="true"]');
+            const headerTarget = findCrossRegionSpatialTarget(currentInsideScope, header, false);
+            if (headerTarget) {
+              e.preventDefault();
+              focusSpatialElement(headerTarget);
+            }
+          }
         }
         return;
       }

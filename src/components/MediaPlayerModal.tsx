@@ -76,6 +76,14 @@ import {
 import { readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFallback';
 import { detectDisplayInsetsSnapshot } from '../lib/deviceDisplay';
+import {
+  SpatialDirection,
+  findNextSpatialElement,
+  focusSpatialElement,
+  getSpatialFocusables,
+  pickInitialSpatialElement,
+  shouldYieldNavigationKey,
+} from '../lib/spatialNav';
 import { LiveClockBadge } from './LiveClockBadge';
 import { EntenPlayerSettingsPanel } from './EntenPlayerSettingsPanel';
 import { AudioNowPlayingVisualizer } from './AudioNowPlayingVisualizer';
@@ -501,6 +509,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const playPauseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const playerDialogRef = useRef<HTMLDivElement | null>(null);
+  const activeSheetRef = useRef<HTMLDivElement | null>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
   const screenshotNoticeTimerRef = useRef<number | null>(null);
 
@@ -2304,13 +2314,55 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
   }, [screenshotBusy, activeFrameUrl, item, currentMin, wakeControls]);
 
-  // Tastatur- und TV-Fernbedienungs-Steuerung (D-Pad / Enter / Space / Seek)
+  // Focus first control smoothly whenever an in-player sheet opens
   useEffect(() => {
+    if (activeSheet === 'none') return;
+    const rafId = window.requestAnimationFrame(() => {
+      const sheetEl = activeSheetRef.current;
+      if (!sheetEl) return;
+      const first = pickInitialSpatialElement(getSpatialFocusables(sheetEl));
+      if (first) {
+        try {
+          first.focus({ preventScroll: true });
+        } catch {
+          first.focus();
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeSheet]);
+
+  const handleAdvanceToNextRef = useRef<() => Promise<void> | void>(() => {});
+
+  // Tastatur- und TV-Fernbedienungs-Steuerung (D-Pad / Enter / Space / Seek / Hardware-Medientasten)
+  useEffect(() => {
+    const KEY_TO_DIRECTION: Record<string, SpatialDirection> = {
+      ArrowUp: 'up',
+      ArrowDown: 'down',
+      ArrowLeft: 'left',
+      ArrowRight: 'right',
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      const targetTag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const targetTag = activeEl?.tagName?.toLowerCase();
       if (targetTag === 'select' || targetTag === 'input' || targetTag === 'textarea') {
         if (e.key === 'Escape') {
           setActiveSheet('none');
+          return;
+        }
+        const direction = KEY_TO_DIRECTION[e.key];
+        if (direction && !shouldYieldNavigationKey(activeEl, direction)) {
+          const scope = activeSheet !== 'none' ? activeSheetRef.current : playerDialogRef.current;
+          if (scope) {
+            const next = findNextSpatialElement(activeEl, direction, scope);
+            if (next) {
+              e.preventDefault();
+              focusSpatialElement(next);
+            }
+          }
         }
         return;
       }
@@ -2323,16 +2375,122 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         return;
       }
 
-      if (e.key === 'ArrowRight' && item.kind !== 'image') {
+      if (e.key === 'MediaPlay') {
+        e.preventDefault();
+        if (!isPlaying) handleTogglePlayPause();
+        return;
+      }
+
+      if (e.key === 'MediaPause') {
+        e.preventDefault();
+        if (isPlaying) handleTogglePlayPause();
+        return;
+      }
+
+      if (e.key === 'MediaFastForward' && item.kind !== 'image') {
         e.preventDefault();
         handleSeekRelative(seekForwardSec);
         return;
       }
 
-      if (e.key === 'ArrowLeft' && item.kind !== 'image') {
+      if (e.key === 'MediaRewind' && item.kind !== 'image') {
         e.preventDefault();
         handleSeekRelative(-seekBackwardSec);
         return;
+      }
+
+      if (e.key === 'MediaTrackNext' && queue.length > 0) {
+        e.preventDefault();
+        void handleAdvanceToNextRef.current();
+        return;
+      }
+
+      // Sheet-scoped D-Pad navigation when Settings / Cast / Tracks / Queue is open
+      if (activeSheet !== 'none' && activeSheetRef.current) {
+        const direction = KEY_TO_DIRECTION[e.key];
+        if (direction) {
+          const cur = activeEl && activeSheetRef.current.contains(activeEl) ? activeEl : null;
+          const next = findNextSpatialElement(cur, direction, activeSheetRef.current);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+          }
+          return;
+        }
+        if (e.key === 'Select' && activeEl && activeSheetRef.current.contains(activeEl)) {
+          e.preventDefault();
+          activeEl.click();
+          return;
+        }
+        return;
+      }
+
+      const direction = KEY_TO_DIRECTION[e.key];
+      const dialogRoot = playerDialogRef.current;
+
+      if (direction && dialogRoot) {
+        const focusedOtherHudButton =
+          activeEl &&
+          dialogRoot.contains(activeEl) &&
+          activeEl !== playPauseBtnRef.current &&
+          (activeEl.tagName === 'BUTTON' || activeEl.getAttribute('role') === 'button');
+
+        // ArrowUp / ArrowDown always moves spatially across HUD buttons & timeline
+        if (direction === 'up' || direction === 'down') {
+          if (!controlsVisibleRef.current) {
+            e.preventDefault();
+            if (playPauseBtnRef.current) {
+              focusSpatialElement(playPauseBtnRef.current);
+            }
+            return;
+          }
+          const cur = activeEl && dialogRoot.contains(activeEl) ? activeEl : playPauseBtnRef.current;
+          const next = findNextSpatialElement(cur, direction, dialogRoot);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+          }
+          return;
+        }
+
+        // ArrowLeft / ArrowRight: navigate between HUD bar buttons if user moved onto them,
+        // otherwise seek backward/forward directly for instant TV remote scrubbing.
+        if (focusedOtherHudButton && controlsVisibleRef.current) {
+          const next = findNextSpatialElement(activeEl, direction, dialogRoot);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+            return;
+          }
+        }
+
+        if (item.kind !== 'image') {
+          e.preventDefault();
+          handleSeekRelative(direction === 'right' ? seekForwardSec : -seekBackwardSec);
+          return;
+        }
+      }
+
+      if (e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select') {
+        const focusedInteractive =
+          activeEl &&
+          dialogRoot?.contains(activeEl) &&
+          (activeEl.tagName === 'BUTTON' || activeEl.getAttribute('role') === 'button');
+
+        if (!controlsVisibleRef.current || !focusedInteractive) {
+          e.preventDefault();
+          handleTogglePlayPause();
+          if (playPauseBtnRef.current) {
+            focusSpatialElement(playPauseBtnRef.current);
+          }
+          return;
+        }
+
+        if (e.key === 'Select' && activeEl) {
+          e.preventDefault();
+          activeEl.click();
+          return;
+        }
       }
 
       if (e.key === 's' || e.key === 'S') {
@@ -2341,10 +2499,37 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }
     };
 
+    const handleNativeMediaKey = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ action?: string }>).detail;
+      const action = detail?.action;
+      if (!action) return;
+      wakeControls();
+      if (action === 'play_pause') {
+        handleTogglePlayPause();
+      } else if (action === 'play' && !isPlaying) {
+        handleTogglePlayPause();
+      } else if (action === 'pause' && isPlaying) {
+        handleTogglePlayPause();
+      } else if (action === 'fast_forward' && item.kind !== 'image') {
+        handleSeekRelative(seekForwardSec);
+      } else if (action === 'rewind' && item.kind !== 'image') {
+        handleSeekRelative(-seekBackwardSec);
+      } else if (action === 'next' && queue.length > 0) {
+        void handleAdvanceToNextRef.current();
+      }
+    };
+
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('entencenter-media-key', handleNativeMediaKey);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('entencenter-media-key', handleNativeMediaKey);
+    };
   }, [
+    activeSheet,
+    isPlaying,
     item.kind,
+    queue.length,
     seekForwardSec,
     seekBackwardSec,
     wakeControls,
@@ -2478,6 +2663,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       onPlayNext();
     }
   };
+  handleAdvanceToNextRef.current = handleAdvanceToNext;
 
   const handleQuickAdd = () => {
     if (!quickAddMedia) return;
@@ -2905,6 +3091,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   return (
     <div
+      ref={playerDialogRef}
       data-preserve-dark="true"
       data-player-device={deviceMode}
       data-player-android-tv={playerDeviceState.isAndroidTv ? 'true' : 'false'}
@@ -4083,14 +4270,21 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 </div>
               ))}
           </div>
+
+          {isTv && activeSheet === 'none' && (
+            <p className="mt-2.5 text-xs text-slate-300/90 tracking-wide">
+              D-Pad ←/→ Spulen · ↑/↓ Steuerung · OK Pause/Wahl · Zurück Beenden
+            </p>
+          )}
         </div>
 
         {/* Slide-Up Sheet / Drawer für Einstellungen, Warteschlange, Chromecast oder Ton/Untertitel */}
         {activeSheet !== 'none' && (
           <div
+            ref={activeSheetRef}
             onClick={(e) => e.stopPropagation()}
             className={`absolute inset-x-0 bottom-0 z-30 bg-[#0D111A]/95 backdrop-blur-md border-t border-slate-800 shadow-2xl max-h-[75dvh] overflow-y-auto ${
-              isTouchDevice ? 'rounded-t-3xl p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))]' : 'p-6'
+              isTouchDevice ? 'rounded-t-3xl p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))]' : isTv ? 'px-8 py-6 pb-8' : 'p-6'
             }`}
           >
             {isTouchDevice && (

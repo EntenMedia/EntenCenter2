@@ -207,6 +207,13 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
 
   // Zusätzlicher Abstand oben & unten für Tablet & Smartphone, damit Header & Modals
   // in Hoch- und Querformat nie von Statusleisten oder Navigationsleisten verdeckt werden.
+  // Auf Android TV / Google TV schützen wir zudem gegen Bildschirm-Overscan an allen Rändern.
+  const tvOverscanX = snapshot.isTv ? '24px' : '0px';
+  const tvOverscanY = snapshot.isTv ? '14px' : '0px';
+  root.style.setProperty('--app-tv-overscan-x', tvOverscanX);
+  root.style.setProperty('--app-tv-overscan-y', tvOverscanY);
+
+  const topClearance = snapshot.isTv && snapshot.topInsetDp === 0 ? '12px' : '0px';
   const headerOffset =
     snapshot.deviceForm === 'tablet'
       ? snapshot.isCompactHeight
@@ -216,7 +223,7 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
         ? snapshot.isCompactHeight
           ? '8px'
           : '12px'
-        : '0px';
+        : topClearance;
   const bottomClearance =
     snapshot.deviceForm === 'tablet'
       ? snapshot.isCompactHeight
@@ -226,7 +233,10 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
         ? snapshot.isCompactHeight
           ? '12px'
           : '18px'
-        : '0px';
+        : snapshot.isTv && snapshot.bottomInsetDp === 0
+          ? '16px'
+          : '0px';
+  root.style.setProperty('--app-top-clearance', topClearance);
   root.style.setProperty('--app-header-offset', headerOffset);
   root.style.setProperty('--app-bottom-clearance', bottomClearance);
 

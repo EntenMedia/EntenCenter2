@@ -24,6 +24,7 @@ import android.view.KeyEvent
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
@@ -604,6 +605,30 @@ class MainActivity : ComponentActivity() {
                 )
         ) {
             if (handleBackStopAndReleasePlayer()) {
+                return true
+            }
+        }
+        if (
+            event.action == KeyEvent.ACTION_DOWN &&
+            (webMediaPlayerOpen || nativeVideoActive)
+        ) {
+            val mediaAction = when (event.keyCode) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "play_pause"
+                KeyEvent.KEYCODE_MEDIA_PLAY -> "play"
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> "pause"
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> "fast_forward"
+                KeyEvent.KEYCODE_MEDIA_REWIND -> "rewind"
+                KeyEvent.KEYCODE_MEDIA_NEXT -> "next"
+                else -> null
+            }
+            if (mediaAction != null) {
+                if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+                    val lit = JSONObject.quote(mediaAction)
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('entencenter-media-key',{detail:{action:$lit}}));",
+                        null
+                    )
+                }
                 return true
             }
         }
@@ -1317,8 +1342,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun updateKeepScreenOn(active: Boolean) {
+        if (isDestroyed || isFinishing) return
+        if (active) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     private fun stopNativeVideoPlaybackInternal(releaseInstance: Boolean = false) {
         nativeVideoActive = false
+        updateKeepScreenOn(webMediaPlayerOpen)
         nativeVideoUrl = ""
         nativeVideoLastError = null
         nativeVideoErrorDispatched = false
@@ -2365,6 +2400,7 @@ class MainActivity : ComponentActivity() {
 
                 val player = ensureExoPlayerOnMain(preferSoftware = false)
                 nativeVideoActive = true
+                updateKeepScreenOn(true)
                 nativeVideoUrl = url
                 nativeVideoLastError = null
                 nativeVideoErrorDispatched = false
@@ -2476,6 +2512,11 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun setInternalMediaPlayerOpen(open: Boolean) {
             webMediaPlayerOpen = open
+            mainHandler.post {
+                if (!isDestroyed && !isFinishing) {
+                    updateKeepScreenOn(open || nativeVideoActive)
+                }
+            }
             if (!open && (nativeVideoActive || exoPlayer != null)) {
                 mainHandler.post {
                     if (!isDestroyed && !webMediaPlayerOpen && (nativeVideoActive || exoPlayer != null)) {

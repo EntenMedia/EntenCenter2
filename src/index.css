@@ -585,5 +585,40 @@ html[data-native-video='true'] #root > .min-h-screen {
   transform: translateY(-2px);
 }
 
+/* App-wide Android TV / Google TV focus visibility & 10-foot ergonomics */
+html[data-is-tv='true'] button,
+html[data-is-tv='true'] a[href],
+html[data-is-tv='true'] select,
+html[data-is-tv='true'] input,
+html[data-is-tv='true'] textarea,
+html[data-is-tv='true'] [role='button'] {
+  scroll-margin-top: 5.5rem;
+  scroll-margin-bottom: 3rem;
+  scroll-margin-left: 2.5rem;
+  scroll-margin-right: 2.5rem;
+}
+
+html[data-is-tv='true'] button:focus-visible,
+html[data-is-tv='true'] button:focus,
+html[data-is-tv='true'] a[href]:focus-visible,
+html[data-is-tv='true'] select:focus-visible,
+html[data-is-tv='true'] input:focus-visible,
+html[data-is-tv='true'] textarea:focus-visible,
+html[data-is-tv='true'] [role='button']:focus-visible {
+  outline: 3px solid #fbbf24;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 5px rgba(251, 191, 36, 0.28);
+}
+
+html[data-is-tv='true'] [data-tv-scope='login'] button:focus,
+html[data-is-tv='true'] aside[data-app-sidebar] button:focus,
+html[data-is-tv='true'] header[data-app-header='true'] button:focus,
+html[data-is-tv='true'] main[data-app-main='true'] button:focus,
+html[data-is-tv='true'] [role='dialog'] button:focus {
+  outline: 3px solid #fbbf24;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 5px rgba(251, 191, 36, 0.28);
+}
+
 
 

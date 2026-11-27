@@ -237,3 +237,47 @@ export function shouldYieldNavigationKey(
 
   return false;
 }
+
+export function findCrossRegionSpatialTarget(
+  current: HTMLElement | null,
+  targetRegion: HTMLElement | null,
+  preferActiveNav = false
+): HTMLElement | null {
+  if (!targetRegion || !targetRegion.isConnected) return null;
+  const style = window.getComputedStyle(targetRegion);
+  if (style.display === 'none' || style.visibility === 'hidden') return null;
+  if (targetRegion.getClientRects().length === 0) return null;
+
+  if (preferActiveNav) {
+    const activeNav = targetRegion.querySelector<HTMLElement>('[aria-current="page"]');
+    if (activeNav && !activeNav.hasAttribute('disabled') && activeNav.getClientRects().length > 0) {
+      return activeNav;
+    }
+  }
+
+  const candidates = getSpatialFocusables(targetRegion);
+  if (candidates.length === 0) return null;
+  if (!current || !current.isConnected) {
+    return pickInitialSpatialElement(candidates);
+  }
+
+  const curRect = resolveElementRect(current);
+  const curCx = curRect.left + curRect.width / 2;
+  const curCy = curRect.top + curRect.height / 2;
+
+  let best: HTMLElement | null = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const cand of candidates) {
+    const r = resolveElementRect(cand);
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const dist = Math.hypot(cx - curCx, cy - curCy);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = cand;
+    }
+  }
+
+  return best ?? pickInitialSpatialElement(candidates);
+}
+

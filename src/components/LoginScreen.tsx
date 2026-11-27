@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Lock,
   User,
@@ -92,6 +92,14 @@ import {
   type SavedNasProfile,
 } from '../lib/savedNasProfileStore';
 import { useBatterySaverRuntime } from '../lib/batterySaver';
+import {
+  SpatialDirection,
+  findNextSpatialElement,
+  focusSpatialElement,
+  getSpatialFocusables,
+  pickInitialSpatialElement,
+  shouldYieldNavigationKey,
+} from '../lib/spatialNav';
 import {
   ALL_NAS_PROTOCOLS,
   AlternativePortScanResult,
@@ -2645,8 +2653,68 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     }
   };
 
+  const loginRootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const KEY_TO_DIRECTION: Record<string, SpatialDirection> = {
+      ArrowUp: 'up',
+      ArrowDown: 'down',
+      ArrowLeft: 'left',
+      ArrowRight: 'right',
+    };
+
+    const handleLoginDpad = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      const root = loginRootRef.current;
+      if (!root || !root.isConnected || root.getClientRects().length === 0) return;
+
+      const direction = KEY_TO_DIRECTION[e.key];
+      const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
+      if (!direction && !isEnter) return;
+
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) return;
+
+      const dialogs = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
+      );
+      const scopeRoot = dialogs.length > 0 ? dialogs[dialogs.length - 1] : root;
+
+      if (direction) {
+        const cur = activeEl && scopeRoot.contains(activeEl) ? activeEl : null;
+        const next = findNextSpatialElement(cur, direction, scopeRoot);
+        if (next) {
+          e.preventDefault();
+          focusSpatialElement(next);
+        }
+        return;
+      }
+
+      if (!activeEl || !scopeRoot.contains(activeEl)) {
+        const first = pickInitialSpatialElement(getSpatialFocusables(scopeRoot));
+        if (first) {
+          e.preventDefault();
+          focusSpatialElement(first);
+        }
+        return;
+      }
+
+      if (e.key === 'Select') {
+        e.preventDefault();
+        activeEl.click();
+      }
+    };
+
+    window.addEventListener('keydown', handleLoginDpad);
+    return () => window.removeEventListener('keydown', handleLoginDpad);
+  }, []);
+
   return (
-    <div className="min-h-screen bg-[#0B0E14] text-slate-100 flex items-center justify-center px-4 sm:px-6 pt-[max(1rem,calc(1rem+var(--app-top-clearance,0px)))] pb-[max(1rem,calc(1rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px)))]">
+    <div
+      ref={loginRootRef}
+      data-tv-scope="login"
+      className="min-h-screen bg-[#0B0E14] text-slate-100 flex items-center justify-center pl-[max(1rem,var(--app-tv-overscan-x,0px))] pr-[max(1rem,var(--app-tv-overscan-x,0px))] sm:px-6 pt-[max(1rem,calc(1rem+var(--app-top-clearance,0px)))] pb-[max(1rem,calc(1rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px)))]"
+    >
       {entryPage === 'start' ? (
         <div className="w-full max-w-lg border border-slate-800/85 bg-[#121722] rounded-2xl overflow-hidden shadow-2xl">
           {/* Oben mittig: Enten-Center-Logo + Titel */}
