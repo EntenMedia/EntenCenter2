@@ -584,7 +584,6 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   calendarNotificationMode = 'favorites_all',
   calendarSeriesStartsScope,
   calendarNewEpisodesScope,
-  onUpdateCalendarNotificationScopes,
   filmNotificationMode = 'favorites',
   homeSectionOrder = DEFAULT_HOME_ROW_ORDER,
   hiddenHomeSections = [],
@@ -635,7 +634,6 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const preferredSeasonForMediaRef = useRef<{ mediaId: string; season: number } | null>(null);
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
   const [duckRadarIndex, setDuckRadarIndex] = useState(0);
-  const [savingRadarNotif, setSavingRadarNotif] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<CategoryKey>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [sortOption, setSortOption] = useState<SortOption>('alpha_asc');
@@ -1779,23 +1777,6 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
   const seriesStartsFavoritesOnly = resolvedRadarScopes.seriesStartsScope === 'favorites';
   const newEpisodesFavoritesOnly = resolvedRadarScopes.newEpisodesScope === 'favorites';
   const filmFavoritesOnly = filmNotificationMode === 'favorites';
-
-  const handleUpdateRadarScope = async (
-    key: 'seriesStartsScope' | 'newEpisodesScope',
-    nextScope: CalendarNotificationScope
-  ) => {
-    if (!onUpdateCalendarNotificationScopes || savingRadarNotif) return;
-    if (resolvedRadarScopes[key] === nextScope) return;
-    setSavingRadarNotif(true);
-    try {
-      await onUpdateCalendarNotificationScopes({
-        ...resolvedRadarScopes,
-        [key]: nextScope,
-      });
-    } finally {
-      setSavingRadarNotif(false);
-    }
-  };
 
   const duckRadarSeriesStarts = useMemo(() => {
     return calendarReleases
@@ -3386,99 +3367,6 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Benachrichtigungseinstellungen direkt beim Punkt Serienkalender & Filmstarts Enten-Radar */}
-        <div className="rounded-xl bg-[#121722] border border-slate-800/90 p-3.5 sm:p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <Bell className="w-4 h-4 text-amber-400 shrink-0" />
-              <span className="text-xs font-semibold text-white">
-                Benachrichtigungseinstellungen (Serienkalender)
-              </span>
-            </div>
-            {savingRadarNotif && (
-              <span className="text-[11px] text-amber-300">Speichere Auswahl...</span>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-white">
-                  1. Serien-Neustarts und Staffelstarts
-                </p>
-                <p className="text-[11px] text-slate-400">
-                  {resolvedRadarScopes.seriesStartsScope === 'favorites'
-                    ? 'Nur für Favoriten eine Benachrichtigung erhalten'
-                    : 'Für alle eine Benachrichtigung erhalten'}
-                </p>
-              </div>
-              <div
-                role="radiogroup"
-                aria-label="1. Serien-Neustarts und Staffelstarts"
-                className="flex items-center gap-1 p-1 rounded-lg bg-[#121722] border border-slate-800 shrink-0"
-              >
-                {(['favorites', 'all'] as const).map((scopeOpt) => {
-                  const selected = resolvedRadarScopes.seriesStartsScope === scopeOpt;
-                  return (
-                    <button
-                      key={scopeOpt}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      disabled={savingRadarNotif || !onUpdateCalendarNotificationScopes}
-                      onClick={() => void handleUpdateRadarScope('seriesStartsScope', scopeOpt)}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-                        selected
-                          ? 'bg-amber-400 text-slate-950 font-semibold'
-                          : 'text-slate-300 hover:text-white'
-                      }`}
-                    >
-                      {scopeOpt === 'favorites' ? 'Nur für Favoriten' : 'Für alle'}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80">
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-white">2. Neue Folgen</p>
-                <p className="text-[11px] text-slate-400">
-                  {resolvedRadarScopes.newEpisodesScope === 'favorites'
-                    ? 'Nur für Favoriten eine Benachrichtigung erhalten'
-                    : 'Für alle eine Benachrichtigung erhalten'}
-                </p>
-              </div>
-              <div
-                role="radiogroup"
-                aria-label="2. Neue Folgen"
-                className="flex items-center gap-1 p-1 rounded-lg bg-[#121722] border border-slate-800 shrink-0"
-              >
-                {(['favorites', 'all'] as const).map((scopeOpt) => {
-                  const selected = resolvedRadarScopes.newEpisodesScope === scopeOpt;
-                  return (
-                    <button
-                      key={scopeOpt}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      disabled={savingRadarNotif || !onUpdateCalendarNotificationScopes}
-                      onClick={() => void handleUpdateRadarScope('newEpisodesScope', scopeOpt)}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-                        selected
-                          ? 'bg-amber-400 text-slate-950 font-semibold'
-                          : 'text-slate-300 hover:text-white'
-                      }`}
-                    >
-                      {scopeOpt === 'favorites' ? 'Nur für Favoriten' : 'Für alle'}
-                    </button>
-                  );
-                })}
-              </div>
             </div>
           </div>
         </div>
