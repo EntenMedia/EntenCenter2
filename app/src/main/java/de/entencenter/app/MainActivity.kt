@@ -672,7 +672,7 @@ class MainActivity : ComponentActivity() {
                 (isTvDevice && event.keyCode == KeyEvent.KEYCODE_ESCAPE)
 
         if (isTvBackKey && isTvDevice) {
-            val longPressTimeoutMs = ViewConfiguration.get(this).longPressTimeout.toLong().coerceIn(450L, 650L)
+            val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong().coerceIn(450L, 650L)
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (event.repeatCount == 0) {
                     cancelBackLongPressTimer()
