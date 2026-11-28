@@ -98,27 +98,32 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
     const iconSize =
       sizeMode === 'tv' ? 'w-5 h-5' : sizeMode === 'mobile' ? 'w-3.5 h-3.5' : 'w-4 h-4';
 
-    const displayTime = endTimeText ?? `${hours}:${minutes}`;
+    const currentTimeHm = `${hours}:${minutes}`;
 
     return (
       <time
         dateTime={now.toISOString()}
         title={
           endTimeText
-            ? `${fullDateLabel} · Video endet ca. um ${endTimeText} Uhr`
-            : `${fullDateLabel} · ${timeText} Uhr`
+            ? `${fullDateLabel} · ${currentTimeHm} Uhr · Video endet ca. um ${endTimeText} Uhr`
+            : `${fullDateLabel} · ${currentTimeHm} Uhr`
         }
         aria-label={
           endTimeText
-            ? `Video endet voraussichtlich um ${endTimeText} Uhr`
-            : `Aktuelle Uhrzeit: ${hours}:${minutes} Uhr`
+            ? `Aktuelle Uhrzeit: ${currentTimeHm} Uhr, Video endet voraussichtlich um ${endTimeText} Uhr`
+            : `Aktuelle Uhrzeit: ${currentTimeHm} Uhr`
         }
-        className={`${sizeClasses} rounded-xl bg-black/70 border border-slate-700/90 text-amber-300 font-medium flex items-center justify-center whitespace-nowrap shrink-0 ${className}`}
+        className={`${sizeClasses} rounded-xl bg-black/70 border border-slate-700/90 text-slate-100 font-medium flex items-center justify-center whitespace-nowrap shrink-0 ${className}`}
       >
         <Clock className={`${iconSize} text-amber-400 shrink-0`} />
-        <span className="font-mono tabular-nums font-semibold tracking-tight">
-          {endTimeText ? `→ ${displayTime}` : displayTime}
+        <span className="font-mono tabular-nums font-semibold tracking-tight text-slate-100">
+          {currentTimeHm}
         </span>
+        {endTimeText && (
+          <span className="font-mono tabular-nums font-semibold tracking-tight text-amber-300 border-l border-slate-700 pl-2">
+            → {endTimeText}
+          </span>
+        )}
       </time>
     );
   }

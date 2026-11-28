@@ -3814,6 +3814,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 <ListVideo className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
               </button>
 
+              <LiveClockBadge
+                variant="player"
+                sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
+                remainingSeconds={remainingRealSec}
+              />
+
               <button
                 type="button"
                 onClick={handleClosePlayer}
@@ -3823,12 +3829,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               >
                 <X className={isTv ? 'w-6 h-6' : 'w-5 h-5'} />
               </button>
-
-              <LiveClockBadge
-                variant="player"
-                sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
-                remainingSeconds={remainingRealSec}
-              />
             </div>
           </div>
 
@@ -4130,45 +4130,62 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               )}
             </div>
 
-            {/* Tonspur & Untertitel: Kompakt als Drawer auf Handy/Tablet, direkt im HUD auf TV/Desktop */}
-            {item.kind !== 'image' &&
-              (isTouchDevice ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveSheet((prev) => (prev === 'tracks' ? 'none' : 'tracks'))}
-                  aria-expanded={activeSheet === 'tracks'}
-                  className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                    activeSheet === 'tracks'
-                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                      : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
-                  }`}
-                >
-                  <SlidersHorizontal className="w-4 h-4" />
-                  <span>Ton &amp; UT</span>
-                  {totalAudioTrackCount > 0 && (
-                    <span
-                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
-                        activeSheet === 'tracks'
-                          ? 'bg-slate-950/15 text-slate-950'
-                          : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
-                      }`}
-                    >
-                      {activeAudioTrackOrdinal}/{totalAudioTrackCount}
-                    </span>
-                  )}
-                </button>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2.5 text-xs">
-                  <div className="flex items-center gap-1.5 text-slate-200">
-                    <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+            {/* Qualität, Tonspur & Untertitel unten rechts */}
+            {item.kind !== 'image' && (
+              <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 text-xs">
+                {isUploadedVideo && videoQualitySummary.tierLabel && (
+                  <span
+                    title={
+                      videoQualitySummary.dimensionsLabel
+                        ? `Videoqualität: ${videoQualitySummary.tierLabel} (${videoQualitySummary.dimensionsLabel})`
+                        : `Videoqualität: ${videoQualitySummary.tierLabel}`
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/75 border border-slate-700 font-mono font-semibold text-white tabular-nums shrink-0"
+                  >
+                    <span>{videoQualitySummary.tierLabel}</span>
+                    {videoQualitySummary.nextUpscaleTier && (
+                      <span className="text-amber-300">→ {videoQualitySummary.nextUpscaleTier}</span>
+                    )}
+                  </span>
+                )}
+
+                {isTouchDevice ? (
+                  <button
+                    type="button"
+                    onClick={() => setActiveSheet((prev) => (prev === 'tracks' ? 'none' : 'tracks'))}
+                    aria-expanded={activeSheet === 'tracks'}
+                    className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                      activeSheet === 'tracks'
+                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                        : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-4 h-4" />
+                    <span>Ton &amp; UT</span>
                     {totalAudioTrackCount > 0 && (
                       <span
-                        title={`${totalAudioTrackCount} ${totalAudioTrackCount === 1 ? 'Tonspur' : 'Tonspuren'} verfügbar · Aktiv: ${activeAudioDisplayLabel}`}
-                        className="font-mono text-[11px] font-semibold px-2 py-1 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-300 tabular-nums shrink-0"
+                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                          activeSheet === 'tracks'
+                            ? 'bg-slate-950/15 text-slate-950'
+                            : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                        }`}
                       >
                         {activeAudioTrackOrdinal}/{totalAudioTrackCount}
                       </span>
                     )}
+                  </button>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-1.5 text-slate-200">
+                      <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+                      {totalAudioTrackCount > 0 && (
+                        <span
+                          title={`${totalAudioTrackCount} ${totalAudioTrackCount === 1 ? 'Tonspur' : 'Tonspuren'} verfügbar · Aktiv: ${activeAudioDisplayLabel}`}
+                          className="font-mono text-[11px] font-semibold px-2 py-1 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-300 tabular-nums shrink-0"
+                        >
+                          {activeAudioTrackOrdinal}/{totalAudioTrackCount}
+                        </span>
+                      )}
                     {totalAudioTrackCount > 1 ? (
                       <select
                         aria-label="Tonspur auswählen"
@@ -4249,8 +4266,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                           ))}
                     </select>
                   </label>
-                </div>
-              ))}
+                </>
+              )}
+              </div>
+            )}
           </div>
 
           {isTv && activeSheet === 'none' && (
