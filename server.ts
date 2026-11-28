@@ -538,6 +538,7 @@ interface UserPreferencesRecord {
   hiddenHomeSections: HomeToggleKey[];
   showHomeCategoryTabs: boolean;
   showHomeFilterSearch: boolean;
+  showHeaderDpadIndicator: boolean;
   audioPlayerMode: AudioPlayerMode;
   duckAssistantEnabled: boolean;
   playerControlsTimeoutSec: number;
@@ -787,6 +788,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   const duckAssistantEnabled = input?.duckAssistantEnabled !== false;
   const showHomeCategoryTabs = input?.showHomeCategoryTabs === true;
   const showHomeFilterSearch = input?.showHomeFilterSearch === true;
+  const showHeaderDpadIndicator = input?.showHeaderDpadIndicator === true;
 
   const rawTimeout = Number(input?.playerControlsTimeoutSec);
   const playerControlsTimeoutSec =
@@ -857,6 +859,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     hiddenHomeSections,
     showHomeCategoryTabs,
     showHomeFilterSearch,
+    showHeaderDpadIndicator,
     audioPlayerMode,
     duckAssistantEnabled,
     playerControlsTimeoutSec,
@@ -5694,6 +5697,10 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.showHomeFilterSearch !== undefined
         ? body.showHomeFilterSearch
         : existing?.showHomeFilterSearch,
+    showHeaderDpadIndicator:
+      body.showHeaderDpadIndicator !== undefined
+        ? body.showHeaderDpadIndicator
+        : existing?.showHeaderDpadIndicator,
     audioPlayerMode: body.audioPlayerMode ?? existing?.audioPlayerMode,
     duckAssistantEnabled:
       body.duckAssistantEnabled !== undefined
@@ -5756,6 +5763,7 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
     hiddenHomeSections: merged.hiddenHomeSections,
     showHomeCategoryTabs: merged.showHomeCategoryTabs,
     showHomeFilterSearch: merged.showHomeFilterSearch,
+    showHeaderDpadIndicator: merged.showHeaderDpadIndicator,
     audioPlayerMode: merged.audioPlayerMode,
     duckAssistantEnabled: merged.duckAssistantEnabled,
     playerControlsTimeoutSec: merged.playerControlsTimeoutSec,

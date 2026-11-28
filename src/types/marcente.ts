@@ -842,6 +842,7 @@ export interface UserPreferences {
   hiddenHomeSections: HomeToggleKey[];
   showHomeCategoryTabs?: boolean;
   showHomeFilterSearch?: boolean;
+  showHeaderDpadIndicator?: boolean;
   audioPlayerMode: AudioPlayerMode;
   duckAssistantEnabled: boolean;
   playerControlsTimeoutSec?: number;
@@ -921,6 +922,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   hiddenHomeSections: [],
   showHomeCategoryTabs: false,
   showHomeFilterSearch: false,
+  showHeaderDpadIndicator: false,
   audioPlayerMode: 'internal',
   duckAssistantEnabled: true,
   playerControlsTimeoutSec: 3,

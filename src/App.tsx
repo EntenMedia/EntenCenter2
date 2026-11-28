@@ -449,6 +449,7 @@ function readStoredPreferences(): UserPreferences {
         : DEFAULT_USER_PREFERENCES.hiddenHomeSections,
       showHomeCategoryTabs: parsed.showHomeCategoryTabs === true,
       showHomeFilterSearch: parsed.showHomeFilterSearch === true,
+      showHeaderDpadIndicator: parsed.showHeaderDpadIndicator === true,
       audioPlayerMode:
         parsed.audioPlayerMode === 'external' ? 'external' : DEFAULT_USER_PREFERENCES.audioPlayerMode,
       duckAssistantEnabled: parsed.duckAssistantEnabled !== false,
@@ -8724,7 +8725,7 @@ export default function App() {
             </div>
           </div>
 
-          {section === 'library' && (
+          {section === 'library' && preferences.showHeaderDpadIndicator === true && (
             <EntenDpadHeaderIndicator
               isTv={displayInfo.isTv}
               isAndroidTv={displayInfo.isAndroidTv}
