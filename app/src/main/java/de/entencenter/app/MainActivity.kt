@@ -171,6 +171,10 @@ class MainActivity : ComponentActivity() {
     private var backKeyDownTracking: Boolean = false
     private var backLongPressTriggered: Boolean = false
     private var backLongPressRunnable: Runnable? = null
+    @Volatile
+    private var cachedTvDeviceFlags: Triple<Boolean, Boolean, Boolean>? = null
+    private var lastDpadRepeatKeyCode: Int = 0
+    private var lastDpadRepeatEventMs: Long = 0L
     private val nasBridgeIoExecutor = Executors.newFixedThreadPool(4)
 
     private val voiceRecognitionLauncher = registerForActivityResult(
@@ -462,7 +466,7 @@ class MainActivity : ComponentActivity() {
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
-            val (uaIsTv, _, uaIsGoogleTv) = detectTvDeviceFlags()
+            val (uaIsTv, _, uaIsGoogleTv) = getCachedTvDeviceFlags()
             val tvUaSuffix = when {
                 uaIsGoogleTv -> " EntenCenterAndroidTV/1.0 AndroidTV GoogleTV"
                 uaIsTv -> " EntenCenterAndroidTV/1.0 AndroidTV"
@@ -662,7 +666,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val isTvDevice = detectTvDeviceFlags().first
+        val isTvDevice = getCachedTvDeviceFlags().first
         val isTvBackKey =
             event.keyCode == KeyEvent.KEYCODE_BACK ||
                 (isTvDevice && event.keyCode == KeyEvent.KEYCODE_ESCAPE)
@@ -750,19 +754,35 @@ class MainActivity : ComponentActivity() {
                 return true
             }
         }
+
+        val isDpadDirectional =
+            event.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+        if (isTvDevice && isDpadDirectional && !nativeVideoActive && customView == null) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val nowMs = event.eventTime
+                if (event.repeatCount > 0) {
+                    if (lastDpadRepeatKeyCode == event.keyCode && (nowMs - lastDpadRepeatEventMs) in 0L until 68L) {
+                        return true
+                    }
+                }
+                lastDpadRepeatKeyCode = event.keyCode
+                lastDpadRepeatEventMs = nowMs
+            } else if (event.action == KeyEvent.ACTION_UP && lastDpadRepeatKeyCode == event.keyCode) {
+                lastDpadRepeatKeyCode = 0
+                lastDpadRepeatEventMs = 0L
+            }
+        }
+
         if (
             event.action == KeyEvent.ACTION_DOWN &&
             !nativeVideoActive &&
             customView == null &&
             ::webView.isInitialized &&
             !webView.hasFocus() &&
-            (
-                event.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
-                    event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
-                    event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
-                    event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
-                    event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER
-                )
+            (isDpadDirectional || event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER)
         ) {
             webView.requestFocus()
         }
@@ -1573,7 +1593,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        cachedTvDeviceFlags = null
         updateDisplayInsetsSnapshot(0, 0, 0, 0)
+    }
+
+    private fun getCachedTvDeviceFlags(): Triple<Boolean, Boolean, Boolean> {
+        cachedTvDeviceFlags?.let { return it }
+        return detectTvDeviceFlags().also { cachedTvDeviceFlags = it }
     }
 
     private fun detectTvDeviceFlags(): Triple<Boolean, Boolean, Boolean> {
@@ -1650,7 +1676,7 @@ class MainActivity : ComponentActivity() {
         val screenWidthDp = (measuredW / density).toInt()
         val screenHeightDp = (measuredH / density).toInt()
         val screenLayout = resources.configuration.screenLayout and Configuration.SCREENLAYOUT_SIZE_MASK
-        val (isTv, isAndroidTv, isGoogleTv) = detectTvDeviceFlags()
+        val (isTv, isAndroidTv, isGoogleTv) = getCachedTvDeviceFlags()
         val isTablet = !isTv && screenLayout >= Configuration.SCREENLAYOUT_SIZE_LARGE
         val isTouch = packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
         val deviceType = when {
@@ -1946,7 +1972,7 @@ class MainActivity : ComponentActivity() {
 
         @Keep
         @JavascriptInterface
-        fun isTvDevice(): Boolean = detectTvDeviceFlags().first
+        fun isTvDevice(): Boolean = getCachedTvDeviceFlags().first
 
         @Keep
         @JavascriptInterface

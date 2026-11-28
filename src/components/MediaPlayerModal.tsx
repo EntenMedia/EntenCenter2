@@ -80,8 +80,8 @@ import {
   SpatialDirection,
   findNextSpatialElement,
   focusSpatialElement,
-  getSpatialFocusables,
-  pickInitialSpatialElement,
+  pickInitialSpatialElementInScope,
+  shouldThrottleSpatialRepeat,
   shouldYieldNavigationKey,
 } from '../lib/spatialNav';
 import { LiveClockBadge } from './LiveClockBadge';
@@ -2354,7 +2354,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     const rafId = window.requestAnimationFrame(() => {
       const sheetEl = activeSheetRef.current;
       if (!sheetEl) return;
-      const first = pickInitialSpatialElement(getSpatialFocusables(sheetEl));
+      const first = pickInitialSpatialElementInScope(sheetEl);
       if (first) {
         try {
           first.focus({ preventScroll: true });
@@ -2395,13 +2395,19 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           const allowSelectHorizontalEscape =
             targetTag === 'select' && (direction === 'left' || direction === 'right');
           if (allowSelectHorizontalEscape || !shouldYieldNavigationKey(activeEl, direction)) {
+            if (shouldThrottleSpatialRepeat(e)) {
+              e.preventDefault();
+              return;
+            }
             const scope = activeSheet !== 'none' ? activeSheetRef.current : playerDialogRef.current;
             if (scope) {
               const next = findNextSpatialElement(activeEl, direction, scope);
               if (next) {
                 e.preventDefault();
                 if (controlsVisibleRef.current) wakeControls();
-                focusSpatialElement(next);
+                focusSpatialElement(next, isTvRemoteMode || e.repeat);
+              } else if (isTvRemoteMode) {
+                e.preventDefault();
               }
             }
           }
@@ -2453,11 +2459,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (activeSheet !== 'none' && activeSheetRef.current) {
         wakeControls();
         if (direction) {
+          if (shouldThrottleSpatialRepeat(e)) {
+            e.preventDefault();
+            return;
+          }
           const cur = activeEl && activeSheetRef.current.contains(activeEl) ? activeEl : null;
           const next = findNextSpatialElement(cur, direction, activeSheetRef.current);
           if (next) {
             e.preventDefault();
-            focusSpatialElement(next);
+            focusSpatialElement(next, isTvRemoteMode || e.repeat);
+          } else if (isTvRemoteMode) {
+            e.preventDefault();
           }
           return;
         }
@@ -2498,11 +2510,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         // Controls are visible: keep controls awake and use pure spatial D-Pad navigation
         wakeControls();
         if (direction) {
+          if (shouldThrottleSpatialRepeat(e)) {
+            e.preventDefault();
+            return;
+          }
           const cur = activeEl && dialogRoot.contains(activeEl) ? activeEl : playPauseBtnRef.current;
           const next = findNextSpatialElement(cur, direction, dialogRoot);
           if (next) {
             e.preventDefault();
-            focusSpatialElement(next);
+            focusSpatialElement(next, true);
+          } else {
+            e.preventDefault();
           }
           return;
         }

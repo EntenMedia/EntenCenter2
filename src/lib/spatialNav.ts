@@ -25,6 +25,31 @@ interface MeasuredSpatialCandidate {
   cy: number;
 }
 
+let lastRepeatDirection = '';
+let lastRepeatTimestampMs = 0;
+
+/**
+ * Throttles held D-Pad / arrow key auto-repeat events so rapid remote repeats never build a
+ * multi-second input queue on Android TV / Google TV WebViews, while initial taps execute immediately.
+ */
+export function shouldThrottleSpatialRepeat(
+  e: KeyboardEvent,
+  minIntervalMs = 68
+): boolean {
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  if (!e.repeat) {
+    lastRepeatDirection = e.key;
+    lastRepeatTimestampMs = now;
+    return false;
+  }
+  if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < minIntervalMs) {
+    return true;
+  }
+  lastRepeatDirection = e.key;
+  lastRepeatTimestampMs = now;
+  return false;
+}
+
 function resolveElementRect(el: HTMLElement): DOMRect {
   const rect = el.getBoundingClientRect();
   if (rect.width >= 2 && rect.height >= 2) {
@@ -82,6 +107,61 @@ function collectMeasuredCandidates(scopeRoot: HTMLElement): MeasuredSpatialCandi
   }
 
   return result;
+}
+
+/**
+ * Collects candidates from a home row section without measuring offscreen cards scrolled far horizontally.
+ */
+function collectVisibleRowSectionCandidates(section: HTMLElement): MeasuredSpatialCandidate[] {
+  const track = section.querySelector<HTMLElement>('[data-dp-row-track="true"]');
+  if (!track) {
+    return collectMeasuredCandidates(section);
+  }
+
+  const result: MeasuredSpatialCandidate[] = [];
+  const opener = section.querySelector<HTMLElement>('[data-dp-row-opener="true"]');
+  if (opener && !opener.hidden && !opener.hasAttribute('disabled')) {
+    const rect = resolveElementRect(opener);
+    if (rect.width >= 2 && rect.height >= 2) {
+      result.push({
+        el: opener,
+        rect,
+        cx: rect.left + rect.width * 0.5,
+        cy: rect.top + rect.height * 0.5,
+      });
+    }
+  }
+
+  const scrollLeft = track.scrollLeft;
+  const viewWidth = track.clientWidth || 1280;
+  const minX = scrollLeft - 140;
+  const maxX = scrollLeft + viewWidth + 140;
+  const children = track.children;
+
+  for (let i = 0; i < children.length; i++) {
+    const art = children[i] as HTMLElement;
+    if (art.tagName !== 'ARTICLE') continue;
+    const left = art.offsetLeft;
+    const width = art.offsetWidth;
+    if (width > 0 && (left + width < minX || left > maxX)) {
+      continue;
+    }
+    const primary = art.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
+    if (!primary || primary.hidden || primary.hasAttribute('disabled')) continue;
+    const rect = resolveElementRect(primary);
+    if (rect.width < 2 || rect.height < 2) continue;
+    result.push({
+      el: primary,
+      rect,
+      cx: rect.left + rect.width * 0.5,
+      cy: rect.top + rect.height * 0.5,
+    });
+  }
+
+  if (result.length > 0) {
+    return result;
+  }
+  return collectMeasuredCandidates(section);
 }
 
 export function getSpatialFocusables(scopeRoot: HTMLElement): HTMLElement[] {
@@ -145,6 +225,96 @@ function findFastRowHorizontalNeighbor(
   }
 
   return null;
+}
+
+function findFastGridNeighbor(
+  current: HTMLElement,
+  direction: SpatialDirection,
+  scopeRoot: HTMLElement
+): { handled: boolean; target: HTMLElement | null } {
+  if (current.dataset.dpCardPrimary !== 'true') {
+    return { handled: false, target: null };
+  }
+  const article = current.closest('article');
+  const grid = article?.closest<HTMLElement>('[data-dp-grid="true"]');
+  if (!article || !grid) {
+    return { handled: false, target: null };
+  }
+
+  const curRect = resolveElementRect(current);
+  if (curRect.width < 2 || curRect.height < 2) {
+    return { handled: false, target: null };
+  }
+
+  if (direction === 'left' || direction === 'right') {
+    let sibling =
+      direction === 'right' ? article.nextElementSibling : article.previousElementSibling;
+    while (sibling) {
+      if (sibling instanceof HTMLElement && sibling.tagName === 'ARTICLE') {
+        const primary = sibling.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
+        if (primary && !primary.hidden && !primary.hasAttribute('disabled')) {
+          const sibRect = resolveElementRect(primary);
+          if (Math.abs(sibRect.top - curRect.top) < Math.max(curRect.height, sibRect.height) * 0.5) {
+            return { handled: true, target: primary };
+          }
+          // Reached start/end of visual row in grid
+          if (direction === 'left') {
+            return { handled: false, target: null };
+          }
+          return { handled: true, target: null };
+        }
+      }
+      sibling =
+        direction === 'right' ? sibling.nextElementSibling : sibling.previousElementSibling;
+    }
+    return { handled: direction === 'right', target: null };
+  }
+
+  // Vertical move inside grid: only measure up to 18 siblings in that direction
+  const localCandidates: MeasuredSpatialCandidate[] = [];
+  let sibling = direction === 'down' ? article.nextElementSibling : article.previousElementSibling;
+  let inspected = 0;
+  while (sibling && inspected < 18) {
+    if (sibling instanceof HTMLElement && sibling.tagName === 'ARTICLE') {
+      inspected++;
+      const primary = sibling.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
+      if (primary && !primary.hidden && !primary.hasAttribute('disabled')) {
+        const rect = resolveElementRect(primary);
+        if (rect.width >= 2 && rect.height >= 2) {
+          localCandidates.push({
+            el: primary,
+            rect,
+            cx: rect.left + rect.width * 0.5,
+            cy: rect.top + rect.height * 0.5,
+          });
+        }
+      }
+    }
+    sibling = direction === 'down' ? sibling.nextElementSibling : sibling.previousElementSibling;
+  }
+
+  const match = scoreCandidatesFromRect(localCandidates, current, curRect, direction);
+  if (match) {
+    return { handled: true, target: match };
+  }
+
+  if (direction === 'up') {
+    const controls = scopeRoot.querySelector<HTMLElement>('[data-dp-home-controls="true"]');
+    if (controls) {
+      const controlsMatch = scoreCandidatesFromRect(
+        collectMeasuredCandidates(controls),
+        current,
+        curRect,
+        'up'
+      );
+      if (controlsMatch) {
+        return { handled: true, target: controlsMatch };
+      }
+    }
+    return { handled: false, target: null };
+  }
+
+  return { handled: true, target: null };
 }
 
 function scoreCandidatesFromRect(
@@ -251,13 +421,20 @@ export function findNextSpatialElement(
         if (fastNeighbor) {
           return fastNeighbor;
         }
-        // If at the very left/right boundary of a horizontal track, don't scan the entire page horizontally
         if (direction === 'right') return null;
         if (direction === 'left' && isRowOpener) return null;
       }
     }
 
-    // 2. Section-scoped vertical fast path on EntenTheke home rows (avoids measuring 1,000+ offscreen cards)
+    // 2. O(1) / local-window fast path inside Category Grid view
+    if (scopeRoot.dataset.ententhekeRoot === 'true') {
+      const gridResult = findFastGridNeighbor(current, direction, scopeRoot);
+      if (gridResult.handled) {
+        return gridResult.target;
+      }
+    }
+
+    // 3. Section-scoped vertical fast path on EntenTheke home rows (only measures visible horizontal slice)
     if (
       (direction === 'up' || direction === 'down') &&
       scopeRoot.dataset.ententhekeRoot === 'true'
@@ -268,7 +445,6 @@ export function findNextSpatialElement(
         if (curRect.width >= 2 && curRect.height >= 2) {
           const curSection = current.closest<HTMLElement>('[data-dp-home-section="true"]');
           if (curSection) {
-            // Check inside multi-row sections (e.g. Frag die Ente, Radar) first, unless it's a single horizontal media row
             const isMediaRow = Boolean(curSection.querySelector('[data-dp-row-track="true"]'));
             if (!isMediaRow) {
               const insideMatch = scoreCandidatesFromRect(
@@ -292,7 +468,7 @@ export function findNextSpatialElement(
               const step = direction === 'down' ? 1 : -1;
               for (let i = curIdx + step; i >= 0 && i < homeSections.length; i += step) {
                 const match = scoreCandidatesFromRect(
-                  collectMeasuredCandidates(homeSections[i]),
+                  collectVisibleRowSectionCandidates(homeSections[i]),
                   current,
                   curRect,
                   direction
@@ -316,7 +492,7 @@ export function findNextSpatialElement(
           } else if (current.closest('[data-dp-home-controls="true"]') && direction === 'down') {
             for (let i = 0; i < homeSections.length; i++) {
               const match = scoreCandidatesFromRect(
-                collectMeasuredCandidates(homeSections[i]),
+                collectVisibleRowSectionCandidates(homeSections[i]),
                 current,
                 curRect,
                 'down'
@@ -329,12 +505,12 @@ export function findNextSpatialElement(
     }
   }
 
+  if (!current || !scopeRoot.contains(current)) {
+    return pickInitialSpatialElementInScope(scopeRoot);
+  }
+
   const candidates = collectMeasuredCandidates(scopeRoot);
   if (candidates.length === 0) return null;
-
-  if (!current || !scopeRoot.contains(current)) {
-    return pickInitialSpatialElementFromMeasured(candidates);
-  }
 
   const curRect = resolveElementRect(current);
   if (curRect.width < 2 || curRect.height < 2) {
@@ -365,6 +541,53 @@ function pickInitialSpatialElementFromMeasured(
   return null;
 }
 
+/**
+ * O(1) initial element picker that stops on the first visible interactable control without
+ * running getBoundingClientRect() on every element in a large container.
+ */
+export function pickInitialSpatialElementInScope(scopeRoot: HTMLElement): HTMLElement | null {
+  const isDialogScope = scopeRoot.getAttribute('role') === 'dialog';
+  const selector = isDialogScope ? FOCUSABLE_SELECTOR_DIALOG : FOCUSABLE_SELECTOR_BROWSE;
+  const raw = scopeRoot.querySelectorAll<HTMLElement>(selector);
+  let firstFallback: HTMLElement | null = null;
+  const scanLimit = Math.min(raw.length, 48);
+
+  for (let i = 0; i < scanLimit; i++) {
+    const el = raw[i];
+    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+      continue;
+    }
+    const rect = resolveElementRect(el);
+    if (rect.width < 2 || rect.height < 2) {
+      continue;
+    }
+    if (!isElementInteractableStrict(el)) {
+      continue;
+    }
+    if (el.dataset.dpCardPrimary === 'true' || el.tagName === 'BUTTON') {
+      return el;
+    }
+    if (!firstFallback) {
+      firstFallback = el;
+    }
+  }
+
+  if (firstFallback) return firstFallback;
+
+  for (let i = scanLimit; i < raw.length; i++) {
+    const el = raw[i];
+    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+      continue;
+    }
+    const rect = resolveElementRect(el);
+    if (rect.width >= 2 && rect.height >= 2 && isElementInteractableStrict(el)) {
+      return el;
+    }
+  }
+
+  return null;
+}
+
 export function pickInitialSpatialElement(candidates: HTMLElement[]): HTMLElement | null {
   if (candidates.length === 0) return null;
   for (let i = 0; i < candidates.length; i++) {
@@ -384,31 +607,45 @@ export function pickInitialSpatialElement(candidates: HTMLElement[]): HTMLElemen
   return null;
 }
 
-function getPinnedHeaderBottom(): number {
+function getPinnedHeaderBottom(isTv: boolean): number {
+  if (isTv) return 0;
   const header = document.querySelector<HTMLElement>('header[data-app-header="true"]');
   if (!header) return 0;
-  const pos = window.getComputedStyle(header).position;
-  if (pos !== 'sticky' && pos !== 'fixed') return 0;
+  if (!header.classList.contains('sticky') && !header.classList.contains('fixed')) {
+    const pos = window.getComputedStyle(header).position;
+    if (pos !== 'sticky' && pos !== 'fixed') return 0;
+  }
   const rect = header.getBoundingClientRect();
   if (rect.height <= 0 || rect.bottom <= 0 || rect.top > 4) return 0;
   return rect.bottom;
 }
 
 export function focusSpatialElement(target: HTMLElement, instant = false): void {
-  try {
-    target.focus({ preventScroll: true });
-  } catch {
-    target.focus();
-  }
-
   const scrollTarget =
     target.dataset.dpCardPrimary === 'true' ? (target.closest('article') ?? target) : target;
 
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
   const scrollBehavior: ScrollBehavior = isTv || instant ? 'auto' : 'smooth';
 
-  // Dialogs have their own internal overflow containers
-  if (scrollTarget.closest('[role="dialog"]')) {
+  // Read all layout metrics BEFORE mutating focus so Blink never suffers synchronous reflow after style dirtying
+  const dialogEl = scrollTarget.closest<HTMLElement>('[role="dialog"]');
+  const inSidebar = !dialogEl && Boolean(scrollTarget.closest('aside'));
+  const rect = scrollTarget.getBoundingClientRect();
+
+  if (dialogEl || inSidebar) {
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+    const container =
+      scrollTarget.closest<HTMLElement>('.overflow-y-auto, nav') ?? dialogEl ?? undefined;
+    if (container) {
+      const cRect = container.getBoundingClientRect();
+      if (rect.top >= cRect.top + 4 && rect.bottom <= cRect.bottom - 4) {
+        return;
+      }
+    }
     try {
       scrollTarget.scrollIntoView({
         behavior: scrollBehavior,
@@ -421,38 +658,21 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     return;
   }
 
-  const rect = scrollTarget.getBoundingClientRect();
   const vh = window.innerHeight || document.documentElement.clientHeight || 720;
-
-  // 1. Horizontal scroll inside row tracks (.overflow-x-auto)
   const hScroller = scrollTarget.closest<HTMLElement>('.overflow-x-auto');
+  let deltaX = 0;
   if (hScroller) {
     const pRect = hScroller.getBoundingClientRect();
     const hPad = 14;
-    let deltaX = 0;
     if (rect.left < pRect.left + hPad) {
       deltaX = rect.left - (pRect.left + hPad);
     } else if (rect.right > pRect.right - hPad) {
       deltaX = rect.right - (pRect.right - hPad);
     }
-    if (Math.abs(deltaX) > 1) {
-      hScroller.scrollBy({ left: deltaX, behavior: scrollBehavior });
-    }
-  }
-
-  // 2. If targeting inside a non-sticky header or sidebar, only scroll if actually clipped vertically
-  const inSidebar = Boolean(scrollTarget.closest('aside'));
-  if (inSidebar) {
-    try {
-      scrollTarget.scrollIntoView({ behavior: scrollBehavior, block: 'nearest', inline: 'nearest' });
-    } catch {
-      scrollTarget.scrollIntoView();
-    }
-    return;
   }
 
   const inHeader = Boolean(scrollTarget.closest('header[data-app-header="true"]'));
-  const headerBottom = inHeader ? 0 : getPinnedHeaderBottom();
+  const headerBottom = inHeader ? 0 : getPinnedHeaderBottom(isTv);
   const topMargin = headerBottom > 0 ? headerBottom + 12 : isTv ? 12 : 16;
   const bottomMargin = isTv ? 14 : 16;
   const safeHeight = Math.max(120, vh - topMargin - bottomMargin);
@@ -460,7 +680,6 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   let frameTop = rect.top;
   let frameBottom = rect.bottom;
 
-  // Frame the entire category row section when scrolling vertically if the whole section fits in the safe viewport
   const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
   if (homeSection && homeSection.querySelector('[data-dp-row-track="true"]')) {
     const secRect = homeSection.getBoundingClientRect();
@@ -475,7 +694,6 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     deltaY = frameTop - topMargin;
   } else if (frameBottom > vh - bottomMargin) {
     const pushDown = frameBottom - (vh - bottomMargin);
-    // Never push the top edge above topMargin so the upper edge of cards/sections is never cut off
     const maxSafeDelta = Math.max(0, frameTop - topMargin);
     deltaY = Math.min(pushDown, maxSafeDelta);
     if (deltaY === 0 && rect.top < topMargin) {
@@ -483,8 +701,27 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     }
   }
 
+  // Now perform all DOM/focus/scroll writes together
+  try {
+    target.focus({ preventScroll: true });
+  } catch {
+    target.focus();
+  }
+
+  if (hScroller && Math.abs(deltaX) > 1) {
+    if (scrollBehavior === 'auto') {
+      hScroller.scrollLeft += deltaX;
+    } else {
+      hScroller.scrollBy({ left: deltaX, behavior: scrollBehavior });
+    }
+  }
+
   if (Math.abs(deltaY) > 1) {
-    window.scrollBy({ top: deltaY, behavior: scrollBehavior });
+    if (scrollBehavior === 'auto') {
+      window.scrollBy(0, deltaY);
+    } else {
+      window.scrollBy({ top: deltaY, behavior: scrollBehavior });
+    }
   }
 }
 
@@ -549,7 +786,28 @@ export function findCrossRegionSpatialTarget(
     }
   }
 
-  const candidates = collectMeasuredCandidates(targetRegion);
+  // Fast scoped candidate collection when entering <main> with EntenTheke sections
+  let candidates: MeasuredSpatialCandidate[];
+  const entenRoot = targetRegion.matches('[data-ententheke-root="true"]')
+    ? targetRegion
+    : targetRegion.querySelector<HTMLElement>('[data-ententheke-root="true"]');
+
+  if (entenRoot) {
+    const partial: MeasuredSpatialCandidate[] = [];
+    const controls = entenRoot.querySelector<HTMLElement>('[data-dp-home-controls="true"]');
+    if (controls) {
+      partial.push(...collectMeasuredCandidates(controls));
+    }
+    const homeSections = entenRoot.querySelectorAll<HTMLElement>('[data-dp-home-section="true"]');
+    const maxSec = Math.min(homeSections.length, 3);
+    for (let i = 0; i < maxSec; i++) {
+      partial.push(...collectVisibleRowSectionCandidates(homeSections[i]));
+    }
+    candidates = partial.length > 0 ? partial : collectMeasuredCandidates(entenRoot);
+  } else {
+    candidates = collectMeasuredCandidates(targetRegion);
+  }
+
   if (candidates.length === 0) return null;
   if (!current || !current.isConnected) {
     return pickInitialSpatialElementFromMeasured(candidates);

@@ -96,8 +96,8 @@ import {
   SpatialDirection,
   findNextSpatialElement,
   focusSpatialElement,
-  getSpatialFocusables,
-  pickInitialSpatialElement,
+  pickInitialSpatialElementInScope,
+  shouldThrottleSpatialRepeat,
   shouldYieldNavigationKey,
 } from '../lib/spatialNav';
 import {
@@ -2675,6 +2675,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) return;
 
+      const isTvMode = document.documentElement.dataset.isTv === 'true';
+
+      if (direction && shouldThrottleSpatialRepeat(e)) {
+        e.preventDefault();
+        return;
+      }
+
       const dialogs = Array.from(
         document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
       );
@@ -2685,16 +2692,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         const next = findNextSpatialElement(cur, direction, scopeRoot);
         if (next) {
           e.preventDefault();
-          focusSpatialElement(next);
+          focusSpatialElement(next, isTvMode || e.repeat);
+        } else if (isTvMode) {
+          e.preventDefault();
         }
         return;
       }
 
       if (!activeEl || !scopeRoot.contains(activeEl)) {
-        const first = pickInitialSpatialElement(getSpatialFocusables(scopeRoot));
+        const first = pickInitialSpatialElementInScope(scopeRoot);
         if (first) {
           e.preventDefault();
-          focusSpatialElement(first);
+          focusSpatialElement(first, isTvMode || e.repeat);
         }
         return;
       }

@@ -99,7 +99,8 @@ import {
   findNextSpatialElement,
   focusSpatialElement,
   getSpatialFocusables,
-  pickInitialSpatialElement,
+  pickInitialSpatialElementInScope,
+  shouldThrottleSpatialRepeat,
   shouldYieldNavigationKey,
 } from '../lib/spatialNav';
 import { parseSeriesEpisodeInfo } from '../lib/mediaGrouping';
@@ -713,13 +714,16 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [tvRowLimits, setTvRowLimits] = useState<Partial<Record<MediaRowKey, number>>>({});
   const expandTvRowLimit = useCallback((rowKey: MediaRowKey, minNeeded: number) => {
     setTvRowLimits((prev) => {
-      const current = prev[rowKey] ?? 24;
+      const current = prev[rowKey] ?? 12;
       if (minNeeded <= current) return prev;
-      return { ...prev, [rowKey]: Math.max(current + 24, minNeeded) };
+      return { ...prev, [rowKey]: Math.max(current + 12, minNeeded) };
     });
   }, []);
+  const [tvGridLimit, setTvGridLimit] = useState<number>(24);
   const preferredSeasonForMediaRef = useRef<{ mediaId: string; season: number } | null>(null);
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
+  const duckRadarScrollRafRef = useRef<number | null>(null);
+  const duckRadarIndexRef = useRef<number>(0);
   const [duckRadarIndex, setDuckRadarIndex] = useState(0);
   const [selectedCategory, setSelectedCategory] = useState<CategoryKey>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
@@ -730,6 +734,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [recentlyQueuedKey, setRecentlyQueuedKey] = useState<string | null>(null);
   const [activeSlideIndex, setActiveSlideIndex] = useState<number>(0);
   const [isSliderPaused, setIsSliderPaused] = useState<boolean>(false);
+  const sliderHoverFocusPausedRef = useRef<boolean>(false);
 
   const [askDuckQuery, setAskDuckQuery] = useState('');
   const [askDuckMode, setAskDuckMode] = useState<AskDuckMode>('auto');
@@ -851,6 +856,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       setSearchQuery('');
     }
   }, [showHomeFilterSearch]);
+
+  useEffect(() => {
+    setTvGridLimit(24);
+  }, [selectedCategory, selectedGenre, searchQuery, sortOption]);
+
+  useEffect(() => {
+    duckRadarIndexRef.current = duckRadarIndex;
+  }, [duckRadarIndex]);
+
+  useEffect(() => {
+    return () => {
+      if (duckRadarScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(duckRadarScrollRafRef.current);
+      }
+    };
+  }, []);
 
   const nativeVoiceReqIdRef = useRef<string | null>(null);
   const executeAskDuckRef = useRef<(rawText: string, modeOverride?: AskDuckMode) => Promise<void>>(
@@ -1348,13 +1369,19 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         activeEl !== document.documentElement &&
         !root.contains(activeEl);
 
+      const isTvMode = document.documentElement.dataset.isTv === 'true';
+
       if (isOutsideRoot) {
         const isInSidebar = Boolean(activeEl.closest('aside'));
         if (direction === 'right' && isInSidebar && scopeRoot === root) {
-          const first = pickInitialSpatialElement(getSpatialFocusables(scopeRoot));
+          if (shouldThrottleSpatialRepeat(e)) {
+            e.preventDefault();
+            return;
+          }
+          const first = pickInitialSpatialElementInScope(scopeRoot);
           if (first) {
             e.preventDefault();
-            focusSpatialElement(first, e.repeat);
+            focusSpatialElement(first, isTvMode || e.repeat);
             emitEntenDpadActivity('right', true, e.repeat);
           }
         }
@@ -1366,11 +1393,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       }
 
       if (direction) {
+        if (shouldThrottleSpatialRepeat(e)) {
+          e.preventDefault();
+          return;
+        }
         const currentInsideScope = activeEl && scopeRoot.contains(activeEl) ? activeEl : null;
         const nextTarget = findNextSpatialElement(currentInsideScope, direction, scopeRoot);
         if (nextTarget) {
           e.preventDefault();
-          focusSpatialElement(nextTarget, e.repeat);
+          focusSpatialElement(nextTarget, isTvMode || e.repeat);
           emitEntenDpadActivity(direction, true, e.repeat);
           return;
         }
@@ -1381,7 +1412,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             const sidebarTarget = findCrossRegionSpatialTarget(currentInsideScope, sidebar, true);
             if (sidebarTarget) {
               e.preventDefault();
-              focusSpatialElement(sidebarTarget, e.repeat);
+              focusSpatialElement(sidebarTarget, isTvMode || e.repeat);
               emitEntenDpadActivity('left', true, e.repeat);
               return;
             }
@@ -1390,21 +1421,24 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             const headerTarget = findCrossRegionSpatialTarget(currentInsideScope, header, false);
             if (headerTarget) {
               e.preventDefault();
-              focusSpatialElement(headerTarget, e.repeat);
+              focusSpatialElement(headerTarget, isTvMode || e.repeat);
               emitEntenDpadActivity('up', true, e.repeat);
               return;
             }
           }
+        }
+        if (isTvMode) {
+          e.preventDefault();
         }
         emitEntenDpadActivity(direction, false, e.repeat);
         return;
       }
 
       if (!activeEl || !scopeRoot.contains(activeEl)) {
-        const first = pickInitialSpatialElement(getSpatialFocusables(scopeRoot));
+        const first = pickInitialSpatialElementInScope(scopeRoot);
         if (first) {
           e.preventDefault();
-          focusSpatialElement(first, e.repeat);
+          focusSpatialElement(first, isTvMode || e.repeat);
           emitEntenDpadActivity('enter', true, e.repeat);
         }
         return;
@@ -2007,6 +2041,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     const startSlider = () => {
       if (timer !== null || document.visibilityState === 'hidden') return;
       timer = window.setInterval(() => {
+        if (sliderHoverFocusPausedRef.current) return;
         setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
       }, intervalMs);
     };
@@ -3417,10 +3452,18 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       {currentRecommendedEntry ? (
           <div
             data-preserve-dark="true"
-            onMouseEnter={() => setIsSliderPaused(true)}
-            onMouseLeave={() => setIsSliderPaused(false)}
-            onFocusCapture={() => setIsSliderPaused(true)}
-            onBlurCapture={() => setIsSliderPaused(false)}
+            onMouseEnter={() => {
+              sliderHoverFocusPausedRef.current = true;
+            }}
+            onMouseLeave={() => {
+              sliderHoverFocusPausedRef.current = false;
+            }}
+            onFocusCapture={() => {
+              sliderHoverFocusPausedRef.current = true;
+            }}
+            onBlurCapture={() => {
+              sliderHoverFocusPausedRef.current = false;
+            }}
             className="relative rounded-2xl overflow-hidden border border-slate-800 bg-[#0B0E14] min-h-[260px] sm:min-h-[280px] flex flex-col justify-between group"
             aria-roledescription="carousel"
             aria-label="Dein Enten Assistent empfiehlt"
@@ -3706,18 +3749,27 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           ref={duckRadarTrackRef}
           onScroll={(e) => {
             const container = e.currentTarget;
-            const children = Array.from(container.children) as HTMLElement[];
-            if (children.length === 0) return;
-            let closestIdx = 0;
-            let bestDist = Number.POSITIVE_INFINITY;
-            children.forEach((child, idx) => {
-              const dist = Math.abs(child.offsetLeft - container.offsetLeft - container.scrollLeft);
-              if (dist < bestDist) {
-                bestDist = dist;
-                closestIdx = idx;
+            if (duckRadarScrollRafRef.current !== null) return;
+            duckRadarScrollRafRef.current = window.requestAnimationFrame(() => {
+              duckRadarScrollRafRef.current = null;
+              if (!container.isConnected) return;
+              const children = container.children;
+              if (children.length === 0) return;
+              let closestIdx = 0;
+              let bestDist = Number.POSITIVE_INFINITY;
+              const targetOffset = container.offsetLeft + container.scrollLeft;
+              for (let idx = 0; idx < children.length; idx++) {
+                const child = children[idx] as HTMLElement;
+                const dist = Math.abs(child.offsetLeft - targetOffset);
+                if (dist < bestDist) {
+                  bestDist = dist;
+                  closestIdx = idx;
+                }
+              }
+              if (duckRadarIndexRef.current !== closestIdx) {
+                setDuckRadarIndex(closestIdx);
               }
             });
-            setDuckRadarIndex(closestIdx);
           }}
           className="flex gap-4 overflow-x-auto pb-2 snap-x snap-mandatory scroll-smooth"
         >
@@ -4334,7 +4386,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               }
               const row = rowMap[sectionKey];
               const Icon = row.icon;
-              const rowLimit = displayInfo.isTv ? (tvRowLimits[row.key] ?? 24) : row.rowItems.length;
+              const rowLimit = displayInfo.isTv ? (tvRowLimits[row.key] ?? 12) : row.rowItems.length;
               const visibleRowItems =
                 displayInfo.isTv && row.rowItems.length > rowLimit
                   ? row.rowItems.slice(0, rowLimit)
@@ -4404,8 +4456,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           if (!art) return;
                           const track = ev.currentTarget;
                           const idx = Array.prototype.indexOf.call(track.children, art);
-                          if (idx >= visibleRowItems.length - 6) {
-                            expandTvRowLimit(row.key, idx + 24);
+                          if (idx >= visibleRowItems.length - 4) {
+                            expandTvRowLimit(row.key, idx + 12);
                           }
                         }}
                         onScroll={(ev) => {
@@ -4413,8 +4465,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             return;
                           }
                           const track = ev.currentTarget;
-                          if (track.scrollWidth - track.clientWidth - track.scrollLeft < 720) {
-                            expandTvRowLimit(row.key, visibleRowItems.length + 24);
+                          if (track.scrollWidth - track.clientWidth - track.scrollLeft < 480) {
+                            expandTvRowLimit(row.key, visibleRowItems.length + 12);
                           }
                         }}
                         className={`flex overflow-x-auto snap-x ${
@@ -4511,19 +4563,53 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               </div>
             ) : (
               <div className="space-y-5">
-                <div
-                  className={`grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
-                    isCompactTv ? 'gap-3' : 'gap-3 sm:gap-5'
-                  }`}
-                >
-                  {focusedItems.map((item) =>
-                    renderPosterCard(
-                      item,
-                      false,
-                      selectedCategory === 'continue' ? 'continue' : 'default'
-                    )
-                  )}
-                </div>
+                {(() => {
+                  const visibleGridItems =
+                    displayInfo.isTv && focusedItems.length > tvGridLimit
+                      ? focusedItems.slice(0, tvGridLimit)
+                      : focusedItems;
+                  return (
+                    <>
+                      <div
+                        data-dp-grid="true"
+                        onFocusCapture={(ev) => {
+                          if (!displayInfo.isTv || visibleGridItems.length >= focusedItems.length) {
+                            return;
+                          }
+                          const art = (ev.target as HTMLElement | null)?.closest('article');
+                          if (!art) return;
+                          const gridEl = ev.currentTarget;
+                          const idx = Array.prototype.indexOf.call(gridEl.children, art);
+                          if (idx >= visibleGridItems.length - 6) {
+                            setTvGridLimit((prev) => Math.max(prev + 24, idx + 24));
+                          }
+                        }}
+                        className={`grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
+                          isCompactTv ? 'gap-3' : 'gap-3 sm:gap-5'
+                        }`}
+                      >
+                        {visibleGridItems.map((item) =>
+                          renderPosterCard(
+                            item,
+                            false,
+                            selectedCategory === 'continue' ? 'continue' : 'default'
+                          )
+                        )}
+                      </div>
+                      {displayInfo.isTv && visibleGridItems.length < focusedItems.length && (
+                        <div className="flex justify-center pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setTvGridLimit((prev) => prev + 24)}
+                            className="px-4 py-2 rounded-lg bg-[#121722] border border-slate-700 hover:border-amber-400/70 text-xs font-semibold text-amber-300 transition-colors"
+                          >
+                            Weitere Titel laden ({visibleGridItems.length} / {focusedItems.length})
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             )}
           </div>
