@@ -167,6 +167,7 @@ interface NasLibraryRecord {
   seriesStatusDetail?: string;
   cast?: string[];
   studio?: string;
+  productionCountry?: string;
   director?: string;
   moodTags?: string[];
   seasons?: string[];
@@ -227,6 +228,7 @@ interface WatchHistoryEntry {
   codec?: string;
   director?: string;
   studio?: string;
+  productionCountry?: string;
   cast?: string[];
   totalDurationMinutes?: number;
   totalEpisodes?: number;
@@ -316,6 +318,7 @@ function buildWatchHistoryMediaSnapshot(
     | 'codec'
     | 'director'
     | 'studio'
+    | 'productionCountry'
     | 'cast'
     | 'totalDurationMinutes'
     | 'totalEpisodes'
@@ -332,6 +335,7 @@ function buildWatchHistoryMediaSnapshot(
     ...(media.codec ? { codec: media.codec } : {}),
     ...(media.director ? { director: media.director } : {}),
     ...(media.studio ? { studio: media.studio } : {}),
+    ...(media.productionCountry ? { productionCountry: media.productionCountry } : {}),
     ...(media.cast && media.cast.length > 0 ? { cast: media.cast } : {}),
     ...(media.totalDurationMinutes ? { totalDurationMinutes: media.totalDurationMinutes } : {}),
     ...(media.totalEpisodes !== undefined ? { totalEpisodes: media.totalEpisodes } : {}),
@@ -1753,11 +1757,19 @@ function ensureNasSeedData(): void {
 
   const SEED_RICH_META: Record<
     string,
-    { cast: string[]; studio: string; director: string; moodTags: string[]; seasons: string[] }
+    {
+      cast: string[];
+      studio: string;
+      productionCountry?: string;
+      director: string;
+      moodTags: string[];
+      seasons: string[];
+    }
   > = {
     'nas-dark-01': {
       cast: ['Louis Hofmann', 'Lisa Vicari', 'Oliver Masucci'],
       studio: 'Dark Ways / W&B Television',
+      productionCountry: 'Deutschland',
       director: 'Baran bo Odar',
       moodTags: ['Science-Fiction', 'Zeitreise', 'Mystery', 'Düster', 'Spannend', 'Nachdenklich', 'Neo-Noir'],
       seasons: ['Herbst', 'Winter'],
@@ -1765,6 +1777,7 @@ function ensureNasSeedData(): void {
     'nas-nordic-02': {
       cast: ['Lars Mikkelsen', 'Sandra Hüller', 'Sebastian Koch'],
       studio: 'ZDF Studios / Nordic Film',
+      productionCountry: 'Deutschland, Dänemark',
       director: 'Christian Schwochow',
       moodTags: ['Krimi', 'Thriller', 'Nordic Noir', 'Nordsee', 'Ermittlung', 'Atmosphärisch', 'Düster', 'Spannend'],
       seasons: ['Herbst', 'Winter'],
@@ -1772,6 +1785,7 @@ function ensureNasSeedData(): void {
     'nas-krypto-05': {
       cast: ['Paula Beer', 'Albrecht Schuch', 'Désirée Nosbusch'],
       studio: 'UFA Fiction',
+      productionCountry: 'Deutschland',
       director: 'Christian Zübert',
       moodTags: ['Wirtschaftsthriller', 'Drama', 'Cyber-Thriller', 'Blackout', 'Frankfurt', 'Spannend'],
       seasons: ['Herbst', 'Winter'],
@@ -1779,6 +1793,7 @@ function ensureNasSeedData(): void {
     'nas-bergwacht-06': {
       cast: ['Maximilian Brückner', 'Nora Waldstätten', 'Nicholas Ofczarek'],
       studio: 'Bavaria Fiction / ORF',
+      productionCountry: 'Deutschland, Österreich',
       director: 'Marvin Kren',
       moodTags: ['Abenteuer', 'Krimi', 'Alpen', 'Bergrettung', 'Spannend', 'Dramatisch'],
       seasons: ['Winter', 'Frühling'],
@@ -1786,6 +1801,7 @@ function ensureNasSeedData(): void {
     'nas-berlin-03': {
       cast: ['Tom Schilling', 'Franz Rogowski', 'Jella Haase'],
       studio: 'X Filme Creative Pool',
+      productionCountry: 'Deutschland',
       director: 'Tom Tykwer',
       moodTags: ['Neo-Noir', 'Thriller', 'Krimi', 'Nacht', 'Berlin', 'Düster', 'Spannend'],
       seasons: ['Herbst', 'Winter'],
@@ -1793,6 +1809,7 @@ function ensureNasSeedData(): void {
     'nas-alpen-04': {
       cast: ['Florian Silbereisen (Erzähler)', 'Reinhold Messner'],
       studio: 'Terra Mater Studios',
+      productionCountry: 'Österreich, Deutschland',
       director: 'Joseph Vilsmaier',
       moodTags: ['Dokumentation', 'Natur', 'Alpen', 'Familienfreundlich', 'Entspannt', 'Ruhig', '8K'],
       seasons: ['Frühling', 'Sommer', 'Herbst', 'Winter'],
@@ -1800,6 +1817,7 @@ function ensureNasSeedData(): void {
     'nas-bunker-07': {
       cast: ['Heino Ferch', 'Hannah Herzsprung', 'Moritz Bleibtreu'],
       studio: 'SWR / Wüste Film',
+      productionCountry: 'Deutschland',
       director: 'Dennis Gansel',
       moodTags: ['Mystery', 'Thriller', 'Krimi', 'Verschwörung', 'Kalter Krieg', 'Düster', 'Spannend'],
       seasons: ['Herbst', 'Winter'],
@@ -1807,6 +1825,7 @@ function ensureNasSeedData(): void {
     'nas-leuchtturm-08': {
       cast: ['Charly Hübner', 'Devid Striesow', 'Nina Hoss'],
       studio: 'NDR / Studio Hamburg',
+      productionCountry: 'Deutschland',
       director: 'Andreas Dresen',
       moodTags: ['Krimi', 'Drama', 'Nordic Noir', 'Insel', 'Sturm', 'Nachdenklich'],
       seasons: ['Herbst', 'Winter'],
@@ -1814,6 +1833,7 @@ function ensureNasSeedData(): void {
     'nas-elbe-09': {
       cast: ['Ronald Zehrfeld', 'Karoline Herfurth', 'Benno Fürmann'],
       studio: 'Studio Hamburg / Constantin Film',
+      productionCountry: 'Deutschland',
       director: 'Fatih Akin',
       moodTags: ['Krimi', 'Historie', 'Hamburg', 'Hafen', 'Spionage', 'Retro'],
       seasons: ['Herbst', 'Frühling'],
@@ -1898,6 +1918,7 @@ function ensureNasSeedData(): void {
     'nas-scificom-21': {
       cast: ['Bjarne Mädel', 'Karoline Herfurth', 'Florian David Fitz'],
       studio: 'Bavaria Fiction',
+      productionCountry: 'Deutschland',
       director: 'Arne Feldhusen',
       moodTags: ['Science-Fiction', 'Comedy', 'Comedy-Anteil', 'Satire', 'Weltraum', 'Humor', 'Lustig', 'Leicht'],
       seasons: ['Frühling', 'Sommer'],
@@ -1905,6 +1926,7 @@ function ensureNasSeedData(): void {
     'nas-scificom-22': {
       cast: ['Elyas M’Barek', 'Jella Haase', 'Matthias Schweighöfer'],
       studio: 'Constantin Film',
+      productionCountry: 'Deutschland',
       director: 'Bora Dagtekin',
       moodTags: ['Science-Fiction', 'Comedy', 'Comedy-Anteil', 'Zeitreise', 'Bürohumor', 'Humor', 'Lustig', 'Leicht'],
       seasons: ['Frühling', 'Sommer'],
@@ -1912,6 +1934,7 @@ function ensureNasSeedData(): void {
     'nas-krimithrill-23': {
       cast: ['Moritz Bleibtreu', 'Lars Eidinger', 'Nina Hoss'],
       studio: 'UFA Fiction',
+      productionCountry: 'Deutschland',
       director: 'Christian Alvart',
       moodTags: ['Thriller', 'Krimi', 'Neo-Noir', 'Hafen', 'Ermittlung', 'Spannend', 'Düster', 'Film'],
       seasons: ['Herbst', 'Winter'],
@@ -1925,6 +1948,7 @@ function ensureNasSeedData(): void {
     if (rich) {
       seedItem.cast = rich.cast;
       seedItem.studio = rich.studio;
+      if (rich.productionCountry) seedItem.productionCountry = rich.productionCountry;
       seedItem.director = rich.director;
       seedItem.moodTags = rich.moodTags;
       seedItem.seasons = rich.seasons;
@@ -1948,7 +1972,12 @@ function ensureNasSeedData(): void {
         const needsSeasons = richMatch !== undefined && !item.seasons;
         const needsRichMeta =
           richMatch !== undefined &&
-          (!item.cast || !item.studio || !item.director || !item.moodTags || !item.seasons);
+          (!item.cast ||
+            !item.studio ||
+            (Boolean(richMatch.productionCountry) && !item.productionCountry) ||
+            !item.director ||
+            !item.moodTags ||
+            !item.seasons);
         if (!needsAddedAt && !needsSeriesStatus && !needsFsk && !needsRichMeta && !needsSeasons) {
           return item;
         }
@@ -1967,6 +1996,9 @@ function ensureNasSeedData(): void {
             ? {
                 cast: item.cast ?? richMatch.cast,
                 studio: item.studio ?? richMatch.studio,
+                ...(item.productionCountry ?? richMatch.productionCountry
+                  ? { productionCountry: item.productionCountry ?? richMatch.productionCountry }
+                  : {}),
                 director: item.director ?? richMatch.director,
                 moodTags: needsSeasons
                   ? Array.from(new Set([...(item.moodTags ?? []), ...richMatch.moodTags]))
@@ -3262,6 +3294,7 @@ function buildLibraryClientPayload(
     seriesStatusDetail: item.seriesStatusDetail,
     cast: item.cast,
     studio: item.studio,
+    productionCountry: item.productionCountry,
     director: item.director,
     moodTags: item.moodTags,
     seasons: item.seasons,
@@ -6802,6 +6835,9 @@ app.patch('/api/nas/library/items/:id/metadata', requireNasAuth, (req: AuthedReq
   if (typeof body.studio === 'string' && body.studio.trim()) {
     next.studio = body.studio.trim().slice(0, 200);
   }
+  if (typeof body.productionCountry === 'string' && body.productionCountry.trim()) {
+    next.productionCountry = body.productionCountry.trim().slice(0, 200);
+  }
   if (Array.isArray(body.cast)) {
     next.cast = body.cast
       .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
@@ -8473,6 +8509,7 @@ interface MetadataOnlineCandidateRecord {
   coverCandidates: string[];
   director?: string;
   studio?: string;
+  productionCountry?: string;
   cast?: string[];
   durationMinutes?: number;
   seriesStatus?: SeriesProductionStatus;
@@ -8830,6 +8867,7 @@ interface TmdbMovieDetailResp {
   backdrop_path?: string | null;
   genres?: Array<{ id: number; name: string }>;
   production_companies?: Array<{ name?: string }>;
+  production_countries?: Array<{ iso_3166_1?: string; name?: string }>;
   credits?: {
     cast?: Array<{ name?: string }>;
     crew?: Array<{ name?: string; job?: string }>;
@@ -8879,6 +8917,8 @@ interface TmdbTvDetailResp {
   backdrop_path?: string | null;
   genres?: Array<{ id: number; name: string }>;
   networks?: Array<{ name?: string }>;
+  production_countries?: Array<{ iso_3166_1?: string; name?: string }>;
+  origin_country?: string[];
   next_episode_to_air?: {
     season_number?: number;
     episode_number?: number;
@@ -8924,6 +8964,61 @@ function pickGermanTranslation<T extends { iso_639_1?: string; iso_3166_1?: stri
     list.find((t) => t.iso_639_1 === 'de' && t.iso_3166_1 === 'DE') ??
     list.find((t) => t.iso_639_1 === 'de')
   );
+}
+
+const serverRegionDisplayNamesDE: Intl.DisplayNames | null = (() => {
+  try {
+    return typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function'
+      ? new Intl.DisplayNames(['de'], { type: 'region' })
+      : null;
+  } catch {
+    return null;
+  }
+})();
+
+function formatServerProductionCountryDE(
+  productionCountries?: Array<{ iso_3166_1?: string; name?: string }>,
+  originCodes?: string[]
+): string | undefined {
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  const addLabel = (rawCode?: string, fallbackName?: string) => {
+    const code = (rawCode ?? '').trim().toUpperCase();
+    let label = '';
+    if (code && /^[A-Z]{2}$/.test(code) && serverRegionDisplayNamesDE) {
+      try {
+        const translated = serverRegionDisplayNamesDE.of(code);
+        if (translated && translated.toUpperCase() !== code) {
+          label = translated;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    if (!label && fallbackName) {
+      label = fallbackName.trim();
+    }
+    if (!label && code) {
+      label = code;
+    }
+    if (!label) return;
+    const key = label.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    labels.push(label);
+  };
+
+  for (const entry of productionCountries ?? []) {
+    addLabel(entry?.iso_3166_1, entry?.name);
+    if (labels.length >= 3) break;
+  }
+  if (labels.length === 0) {
+    for (const code of originCodes ?? []) {
+      addLabel(code);
+      if (labels.length >= 3) break;
+    }
+  }
+  return labels.length > 0 ? labels.join(', ') : undefined;
 }
 
 async function searchTmdbMetadata(
@@ -9022,6 +9117,7 @@ async function searchTmdbMetadata(
         coverCandidates: covers,
         director,
         studio: detail?.production_companies?.[0]?.name?.trim() || undefined,
+        productionCountry: formatServerProductionCountryDE(detail?.production_countries),
         cast: cast.length > 0 ? cast : undefined,
         durationMinutes:
           typeof detail?.runtime === 'number' && detail.runtime > 0 ? detail.runtime : undefined,
@@ -9112,6 +9208,10 @@ async function searchTmdbMetadata(
       coverUrl: covers[0],
       coverCandidates: covers,
       studio: deProvider,
+      productionCountry: formatServerProductionCountryDE(
+        detail?.production_countries,
+        detail?.origin_country
+      ),
       cast: cast.length > 0 ? cast : undefined,
       durationMinutes: detail?.episode_run_time?.[0],
       seriesStatus,
@@ -9458,6 +9558,7 @@ async function fetchTmdbDirectCandidate(
       coverCandidates: covers,
       director,
       studio: detail.production_companies?.[0]?.name?.trim() || undefined,
+      productionCountry: formatServerProductionCountryDE(detail.production_countries),
       cast: cast.length > 0 ? cast : undefined,
       durationMinutes: typeof detail.runtime === 'number' && detail.runtime > 0 ? detail.runtime : undefined,
       fsk: mapTmdbCertificationToFsk(deCert),
@@ -9529,6 +9630,10 @@ async function fetchTmdbDirectCandidate(
     coverUrl: covers[0],
     coverCandidates: covers,
     studio: deProvider,
+    productionCountry: formatServerProductionCountryDE(
+      detail.production_countries,
+      detail.origin_country
+    ),
     cast: cast.length > 0 ? cast : undefined,
     durationMinutes: detail.episode_run_time?.[0],
     seriesStatus,
@@ -9681,6 +9786,14 @@ async function fetchSecondaryTmdbMetadataForRecord(
     if (candidate.studio && candidate.studio !== record.studio && (forceRefresh || !record.studio)) {
       next.studio = candidate.studio;
       fieldsUpdated.push('studio');
+    }
+    if (
+      candidate.productionCountry &&
+      candidate.productionCountry !== record.productionCountry &&
+      (forceRefresh || !record.productionCountry)
+    ) {
+      next.productionCountry = candidate.productionCountry;
+      fieldsUpdated.push('productionCountry');
     }
     if (candidate.cast && candidate.cast.length > 0 && (forceRefresh || !record.cast || record.cast.length === 0)) {
       const sameCast =

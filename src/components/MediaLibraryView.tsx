@@ -1200,12 +1200,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       isAdmin &&
       onUpdateMediaMetadata &&
       !autoAttemptedSecondaryIdsRef.current.has(selectedMedia.id) &&
-      isInternalNasMetadataIncomplete(selectedMedia)
+      isInternalNasMetadataIncomplete(selectedMedia, { allowCountryBackfill: true })
     ) {
       autoAttemptedSecondaryIdsRef.current.add(selectedMedia.id);
       const targetId = selectedMedia.id;
       setSecondaryEnrichingId(targetId);
-      void fetchSecondaryTmdbMetadataForItem(selectedMedia)
+      void fetchSecondaryTmdbMetadataForItem(selectedMedia, { allowCountryBackfill: true })
         .then(async (res) => {
           if (!res.updated) return;
           const next = res.item;
@@ -1222,6 +1222,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             coverCandidates: next.coverCandidates,
             director: next.director,
             studio: next.studio,
+            productionCountry: next.productionCountry,
             cast: next.cast,
             seriesStatus: next.seriesStatus,
             fsk: next.fsk,
@@ -1925,6 +1926,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       coverCandidates: mergedCovers,
       director: cand.director ?? selectedMedia.director,
       studio: cand.studio ?? selectedMedia.studio,
+      productionCountry: cand.productionCountry ?? selectedMedia.productionCountry,
       cast: cand.cast && cand.cast.length > 0 ? cand.cast : selectedMedia.cast,
       seriesStatus: cand.kind === 'series' ? cand.seriesStatus ?? selectedMedia.seriesStatus : selectedMedia.seriesStatus,
       fsk: cand.fsk ?? selectedMedia.fsk,
@@ -4925,6 +4927,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                     {cand.genre}
                                     {cand.director ? ` · ${cand.director}` : ''}
                                     {cand.studio ? ` · ${cand.studio}` : ''}
+                                    {cand.productionCountry ? ` · ${cand.productionCountry}` : ''}
                                   </p>
                                   <p className="text-[11px] text-slate-300 line-clamp-2">
                                     {cand.synopsis}
@@ -4987,17 +4990,94 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           : selectedMedia.audioTracks.join(', ')}
                       </span>
                     </div>
-                    {selectedMedia.studio && (
-                      <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
-                        <span className="text-slate-500 flex items-center gap-1">
-                          <Building2 className="w-3 h-3 text-amber-400 shrink-0" />
-                          <span>Produktionsstudio</span>
-                        </span>
-                        <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
-                          {selectedMedia.studio}
-                        </span>
-                      </div>
-                    )}
+                    {(() => {
+                      const rawReleaseDate = (selectedMedia.releaseDate ?? '').trim();
+                      const parsedYearFromRelease = /^(\d{4})/.test(rawReleaseDate)
+                        ? Number(rawReleaseDate.slice(0, 4))
+                        : null;
+                      const validYear =
+                        typeof selectedMedia.year === 'number' &&
+                        Number.isFinite(selectedMedia.year) &&
+                        selectedMedia.year >= 1888
+                          ? selectedMedia.year
+                          : parsedYearFromRelease !== null && parsedYearFromRelease >= 1888
+                            ? parsedYearFromRelease
+                            : null;
+                      let formattedReleaseDate: string | null = null;
+                      if (/^\d{4}-\d{2}-\d{2}/.test(rawReleaseDate)) {
+                        const dt = new Date(`${rawReleaseDate.slice(0, 10)}T00:00:00`);
+                        if (!Number.isNaN(dt.getTime())) {
+                          formattedReleaseDate = dt.toLocaleDateString('de-DE', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            year: 'numeric',
+                          });
+                        }
+                      }
+                      const hasReleaseInfo = validYear !== null || formattedReleaseDate !== null;
+                      const productionCountry = (selectedMedia.productionCountry ?? '').trim() || null;
+                      const hasCast = Boolean(selectedMedia.cast && selectedMedia.cast.length > 0);
+
+                      if (!selectedMedia.studio && !hasReleaseInfo && !productionCountry) {
+                        return null;
+                      }
+
+                      return (
+                        <div
+                          className={`flex flex-col gap-2 min-w-0 ${!hasCast ? 'sm:col-span-2' : ''}`}
+                        >
+                          {selectedMedia.studio && (
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
+                              <span className="text-slate-500 flex items-center gap-1">
+                                <Building2 className="w-3 h-3 text-amber-400 shrink-0" />
+                                <span>Produktionsstudio</span>
+                              </span>
+                              <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
+                                {selectedMedia.studio}
+                              </span>
+                            </div>
+                          )}
+                          {(hasReleaseInfo || productionCountry) && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                              {hasReleaseInfo && (
+                                <div
+                                  className={`p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden ${
+                                    !productionCountry ? 'sm:col-span-2' : ''
+                                  }`}
+                                >
+                                  <span className="text-slate-500 flex items-center gap-1">
+                                    <Calendar className="w-3 h-3 text-amber-400 shrink-0" />
+                                    <span>Produktions- / Erscheinungsjahr</span>
+                                  </span>
+                                  <span className="break-words [overflow-wrap:anywhere] block text-slate-200 tabular-nums">
+                                    {validYear !== null && formattedReleaseDate
+                                      ? `${validYear} (${formattedReleaseDate})`
+                                      : validYear !== null
+                                        ? validYear
+                                        : formattedReleaseDate}
+                                  </span>
+                                </div>
+                              )}
+                              {productionCountry && (
+                                <div
+                                  className={`p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden ${
+                                    !hasReleaseInfo ? 'sm:col-span-2' : ''
+                                  }`}
+                                >
+                                  <span className="text-slate-500 flex items-center gap-1">
+                                    <Globe className="w-3 h-3 text-amber-400 shrink-0" />
+                                    <span>Produktionsland</span>
+                                  </span>
+                                  <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
+                                    {productionCountry}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                     {selectedMedia.cast && selectedMedia.cast.length > 0 && (
                       <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
                         <span className="text-slate-500 flex items-center gap-1">

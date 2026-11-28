@@ -702,6 +702,7 @@ function buildBridgeStatistics(
       | 'codec'
       | 'director'
       | 'studio'
+      | 'productionCountry'
       | 'cast'
       | 'totalDurationMinutes'
       | 'totalEpisodes'
@@ -718,6 +719,7 @@ function buildBridgeStatistics(
     ...(src.codec ? { codec: src.codec } : {}),
     ...(src.director ? { director: src.director } : {}),
     ...(src.studio ? { studio: src.studio } : {}),
+    ...(src.productionCountry ? { productionCountry: src.productionCountry } : {}),
     ...(src.cast && src.cast.length > 0 ? { cast: src.cast } : {}),
     ...(src.totalDurationMinutes ? { totalDurationMinutes: src.totalDurationMinutes } : {}),
     ...(src.totalEpisodes !== undefined ? { totalEpisodes: src.totalEpisodes } : {}),
@@ -7281,6 +7283,7 @@ export default function App() {
               prev.genre !== next.genre ||
               prev.year !== next.year ||
               prev.releaseDate !== next.releaseDate ||
+              prev.productionCountry !== next.productionCountry ||
               (prev.coverCandidates?.length ?? 0) !== (next.coverCandidates?.length ?? 0))
           );
         });
@@ -7305,6 +7308,7 @@ export default function App() {
                   coverCandidates: it.coverCandidates,
                   director: it.director,
                   studio: it.studio,
+                  productionCountry: it.productionCountry,
                   cast: it.cast,
                   seriesStatus: it.seriesStatus,
                   fsk: it.fsk,
@@ -7485,6 +7489,7 @@ export default function App() {
                   prev.releaseDate !== next.releaseDate ||
                   prev.director !== next.director ||
                   prev.studio !== next.studio ||
+                  prev.productionCountry !== next.productionCountry ||
                   prev.fsk !== next.fsk ||
                   prev.seriesStatus !== next.seriesStatus ||
                   prev.totalDurationMinutes !== next.totalDurationMinutes ||
@@ -7512,6 +7517,7 @@ export default function App() {
                       coverCandidates: it.coverCandidates,
                       director: it.director,
                       studio: it.studio,
+                      productionCountry: it.productionCountry,
                       cast: it.cast,
                       seriesStatus: it.seriesStatus,
                       fsk: it.fsk,

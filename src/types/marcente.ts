@@ -115,6 +115,7 @@ export interface NasMediaItem {
   seriesStatusDetail?: string;
   cast?: string[];
   studio?: string;
+  productionCountry?: string;
   director?: string;
   moodTags?: string[];
   seasons?: string[];
@@ -216,6 +217,7 @@ export interface MediaOnlineSearchCandidate {
   coverCandidates: string[];
   director?: string;
   studio?: string;
+  productionCountry?: string;
   cast?: string[];
   durationMinutes?: number;
   seriesStatus?: SeriesProductionStatus;
@@ -584,6 +586,7 @@ export interface WatchStatistics {
     codec?: string;
     director?: string;
     studio?: string;
+    productionCountry?: string;
     cast?: string[];
     totalDurationMinutes?: number;
     totalEpisodes?: number;

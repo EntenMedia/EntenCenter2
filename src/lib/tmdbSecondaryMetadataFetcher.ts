@@ -89,7 +89,7 @@ export function isNasTitleUnlocalizedOrRaw(item: Pick<NasMediaItem, 'title' | 'o
  */
 export function isInternalNasMetadataIncomplete(
   item: NasMediaItem,
-  options?: { forceGermanRefresh?: boolean; forceRefresh?: boolean }
+  options?: { forceGermanRefresh?: boolean; forceRefresh?: boolean; allowCountryBackfill?: boolean }
 ): boolean {
   if (item.kind === 'image' || item.kind === 'other' || item.kind === 'music') {
     return false;
@@ -100,12 +100,16 @@ export function isInternalNasMetadataIncomplete(
   const missingCover = !item.customCoverUrl && isPlaceholderCoverUrl(item.coverUrl);
   const missingSynopsis = isNasSynopsisIncomplete(item.synopsis);
   const rawOrUnlocalizedTitle = isNasTitleUnlocalizedOrRaw(item);
+  const missingCountry =
+    Boolean(options?.allowCountryBackfill) &&
+    (item.kind === 'movie' || item.kind === 'series') &&
+    !item.productionCountry;
   const needsGermanVerification =
     Boolean(options?.forceGermanRefresh) &&
     (item.kind === 'movie' || item.kind === 'series') &&
     (!item.originalTitle || (item.tmdbId >= 100000 && item.tmdbId <= 999999));
 
-  return missingCover || missingSynopsis || rawOrUnlocalizedTitle || needsGermanVerification;
+  return missingCover || missingSynopsis || rawOrUnlocalizedTitle || missingCountry || needsGermanVerification;
 }
 
 function buildLookupQueryForItem(item: NasMediaItem): {
@@ -150,7 +154,7 @@ function pickBestCandidate(
  */
 export async function fetchSecondaryTmdbMetadataForItem(
   item: NasMediaItem,
-  options?: { forceGermanRefresh?: boolean; forceRefresh?: boolean }
+  options?: { forceGermanRefresh?: boolean; forceRefresh?: boolean; allowCountryBackfill?: boolean }
 ): Promise<SecondaryMetadataFetchResult> {
   if (item.kind === 'image' || item.kind === 'other' || item.kind === 'music') {
     return { item, updated: false, fieldsUpdated: [], source: 'none', tmdbMatched: false };
@@ -158,7 +162,8 @@ export async function fetchSecondaryTmdbMetadataForItem(
 
   const forceGermanRefresh = Boolean(options?.forceGermanRefresh);
   const forceRefresh = Boolean(options?.forceRefresh);
-  if (!isInternalNasMetadataIncomplete(item, { forceGermanRefresh, forceRefresh })) {
+  const allowCountryBackfill = Boolean(options?.allowCountryBackfill);
+  if (!isInternalNasMetadataIncomplete(item, { forceGermanRefresh, forceRefresh, allowCountryBackfill })) {
     return { item, updated: false, fieldsUpdated: [], source: 'none', tmdbMatched: false };
   }
 
@@ -354,6 +359,14 @@ export async function fetchSecondaryTmdbMetadataForItem(
     if (tmdbCandidate.studio && tmdbCandidate.studio !== item.studio && (forceRefresh || !item.studio)) {
       next.studio = tmdbCandidate.studio;
       fieldsUpdated.push('studio');
+    }
+    if (
+      tmdbCandidate.productionCountry &&
+      tmdbCandidate.productionCountry !== item.productionCountry &&
+      (forceRefresh || !item.productionCountry)
+    ) {
+      next.productionCountry = tmdbCandidate.productionCountry;
+      fieldsUpdated.push('productionCountry');
     }
     if (tmdbCandidate.cast && tmdbCandidate.cast.length > 0 && (forceRefresh || !item.cast || item.cast.length === 0)) {
       const sameCast =

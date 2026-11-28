@@ -14,6 +14,7 @@ import {
   ExternalLink,
   Film,
   FolderOpen,
+  Globe,
   HardDrive,
   Info,
   Play,
@@ -460,6 +461,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
       codec: item?.codec,
       director: item?.director,
       studio: item?.studio,
+      productionCountry: item?.productionCountry,
       cast: item?.cast,
       totalDurationMinutes: item?.totalDurationMinutes,
       totalEpisodes: item?.totalEpisodes,
@@ -1506,6 +1508,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           const originalTitle = liveItem?.originalTitle ?? selectedInfoEntry.originalTitle;
           const genre = liveItem?.genre ?? selectedInfoEntry.genre;
           const year = liveItem?.year ?? selectedInfoEntry.year;
+          const releaseDate = liveItem?.releaseDate;
           const fsk = liveItem?.fsk ?? selectedInfoEntry.fsk;
           const seriesStatus = liveItem?.seriesStatus ?? selectedInfoEntry.seriesStatus;
           const seriesStatusDetail =
@@ -1516,6 +1519,9 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             ? liveItem.audioTracks
             : selectedInfoEntry.audioTracks;
           const studio = liveItem?.studio || selectedInfoEntry.studio;
+          const productionCountry =
+            (liveItem?.productionCountry || selectedInfoEntry.productionCountry || '').trim() ||
+            null;
           const director = liveItem?.director || selectedInfoEntry.director;
           const cast = liveItem?.cast?.length ? liveItem.cast : selectedInfoEntry.cast;
           const nasPath = liveItem?.nasPath || selectedInfoEntry.nasPath;
@@ -1798,17 +1804,93 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                               </span>
                             </div>
                           )}
-                          {studio && (
-                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
-                              <span className="text-slate-500 flex items-center gap-1">
-                                <Building2 className="w-3 h-3 text-amber-400 shrink-0" />
-                                <span>Produktionsstudio</span>
-                              </span>
-                              <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
-                                {studio}
-                              </span>
-                            </div>
-                          )}
+                          {(() => {
+                            const rawReleaseDate = (releaseDate ?? '').trim();
+                            const parsedYearFromRelease = /^(\d{4})/.test(rawReleaseDate)
+                              ? Number(rawReleaseDate.slice(0, 4))
+                              : null;
+                            const validYear =
+                              typeof year === 'number' && Number.isFinite(year) && year >= 1888
+                                ? year
+                                : parsedYearFromRelease !== null && parsedYearFromRelease >= 1888
+                                  ? parsedYearFromRelease
+                                  : null;
+                            let formattedReleaseDate: string | null = null;
+                            if (/^\d{4}-\d{2}-\d{2}/.test(rawReleaseDate)) {
+                              const dt = new Date(`${rawReleaseDate.slice(0, 10)}T00:00:00`);
+                              if (!Number.isNaN(dt.getTime())) {
+                                formattedReleaseDate = dt.toLocaleDateString('de-DE', {
+                                  day: '2-digit',
+                                  month: '2-digit',
+                                  year: 'numeric',
+                                });
+                              }
+                            }
+                            const hasReleaseInfo =
+                              validYear !== null || formattedReleaseDate !== null;
+
+                            if (!studio && !hasReleaseInfo && !productionCountry) {
+                              return null;
+                            }
+
+                            return (
+                              <div
+                                className={`flex flex-col gap-2 min-w-0 ${
+                                  !director ? 'sm:col-span-2' : ''
+                                }`}
+                              >
+                                {studio && (
+                                  <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
+                                    <span className="text-slate-500 flex items-center gap-1">
+                                      <Building2 className="w-3 h-3 text-amber-400 shrink-0" />
+                                      <span>Produktionsstudio</span>
+                                    </span>
+                                    <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
+                                      {studio}
+                                    </span>
+                                  </div>
+                                )}
+                                {(hasReleaseInfo || productionCountry) && (
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                                    {hasReleaseInfo && (
+                                      <div
+                                        className={`p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden ${
+                                          !productionCountry ? 'sm:col-span-2' : ''
+                                        }`}
+                                      >
+                                        <span className="text-slate-500 flex items-center gap-1">
+                                          <Calendar className="w-3 h-3 text-amber-400 shrink-0" />
+                                          <span>Produktions- / Erscheinungsjahr</span>
+                                        </span>
+                                        <span className="break-words [overflow-wrap:anywhere] block text-slate-200 tabular-nums">
+                                          {validYear !== null && formattedReleaseDate
+                                            ? `${validYear} (${formattedReleaseDate})`
+                                            : validYear !== null
+                                              ? validYear
+                                              : formattedReleaseDate}
+                                        </span>
+                                      </div>
+                                    )}
+                                    {productionCountry && (
+                                      <div
+                                        className={`p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden ${
+                                          !hasReleaseInfo ? 'sm:col-span-2' : ''
+                                        }`}
+                                      >
+                                        <span className="text-slate-500 flex items-center gap-1">
+                                          <Globe className="w-3 h-3 text-amber-400 shrink-0" />
+                                          <span>Produktionsland</span>
+                                        </span>
+                                        <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
+                                          {productionCountry}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                           {cast && cast.length > 0 && (
                             <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 sm:col-span-2 min-w-0 overflow-hidden">
                               <span className="text-slate-500 flex items-center gap-1">

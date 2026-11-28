@@ -4451,6 +4451,7 @@ export interface BridgeWatchHistoryRecord {
   codec?: string;
   director?: string;
   studio?: string;
+  productionCountry?: string;
   cast?: string[];
   totalDurationMinutes?: number;
   totalEpisodes?: number;
@@ -4557,6 +4558,7 @@ function buildBridgeHistoryRecordFromMediaItem(
     ...(item.codec ? { codec: item.codec } : {}),
     ...(item.director ? { director: item.director } : {}),
     ...(item.studio ? { studio: item.studio } : {}),
+    ...(item.productionCountry ? { productionCountry: item.productionCountry } : {}),
     ...(item.cast && item.cast.length > 0 ? { cast: item.cast } : {}),
     ...(item.totalDurationMinutes ? { totalDurationMinutes: item.totalDurationMinutes } : {}),
     ...(item.totalEpisodes !== undefined ? { totalEpisodes: item.totalEpisodes } : {}),
@@ -4666,6 +4668,7 @@ export function mergeBridgeWatchHistoryRecords(
         synopsis: winner.synopsis || loser.synopsis,
         director: winner.director || loser.director,
         studio: winner.studio || loser.studio,
+        productionCountry: winner.productionCountry || loser.productionCountry,
         cast: winner.cast?.length ? winner.cast : loser.cast,
         codec: winner.codec || loser.codec,
         watchedMinutes: Math.max(winner.watchedMinutes || 0, loser.watchedMinutes || 0),

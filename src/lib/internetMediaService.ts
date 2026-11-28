@@ -1590,8 +1590,8 @@ interface TvMazeShow {
   premiered?: string;
   summary?: string;
   image?: { medium?: string; original?: string };
-  network?: { name?: string };
-  webChannel?: { name?: string };
+  network?: { name?: string; country?: { name?: string; code?: string } };
+  webChannel?: { name?: string; country?: { name?: string; code?: string } };
   _embedded?: {
     cast?: Array<{ person?: { name?: string } }>;
     nextepisode?: {
@@ -2419,6 +2419,61 @@ async function fetchTvMazeShowCovers(showId: number): Promise<string[]> {
   );
 }
 
+const germanRegionDisplayNames: Intl.DisplayNames | null = (() => {
+  try {
+    return typeof Intl !== 'undefined' && typeof Intl.DisplayNames === 'function'
+      ? new Intl.DisplayNames(['de'], { type: 'region' })
+      : null;
+  } catch {
+    return null;
+  }
+})();
+
+export function formatProductionCountryDE(
+  productionCountries?: Array<{ iso_3166_1?: string; name?: string }>,
+  originCodes?: string[]
+): string | undefined {
+  const labels: string[] = [];
+  const seen = new Set<string>();
+  const addLabel = (rawCode?: string, fallbackName?: string) => {
+    const code = (rawCode ?? '').trim().toUpperCase();
+    let label = '';
+    if (code && /^[A-Z]{2}$/.test(code) && germanRegionDisplayNames) {
+      try {
+        const translated = germanRegionDisplayNames.of(code);
+        if (translated && translated.toUpperCase() !== code) {
+          label = translated;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    if (!label && fallbackName) {
+      label = fallbackName.trim();
+    }
+    if (!label && code) {
+      label = code;
+    }
+    if (!label) return;
+    const key = label.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    labels.push(label);
+  };
+
+  for (const entry of productionCountries ?? []) {
+    addLabel(entry?.iso_3166_1, entry?.name);
+    if (labels.length >= 3) break;
+  }
+  if (labels.length === 0) {
+    for (const code of originCodes ?? []) {
+      addLabel(code);
+      if (labels.length >= 3) break;
+    }
+  }
+  return labels.length > 0 ? labels.join(', ') : undefined;
+}
+
 interface DirectTmdbPosterItem {
   file_path?: string;
   iso_639_1?: string | null;
@@ -2455,6 +2510,7 @@ interface DirectTmdbMovieDetailResp {
   backdrop_path?: string | null;
   genres?: Array<{ name?: string }>;
   production_companies?: Array<{ name?: string }>;
+  production_countries?: Array<{ iso_3166_1?: string; name?: string }>;
   credits?: {
     cast?: Array<{ name?: string }>;
     crew?: Array<{ name?: string; job?: string }>;
@@ -2493,6 +2549,8 @@ interface DirectTmdbTvDetailResp {
   backdrop_path?: string | null;
   genres?: Array<{ name?: string }>;
   networks?: Array<{ name?: string }>;
+  production_countries?: Array<{ iso_3166_1?: string; name?: string }>;
+  origin_country?: string[];
   credits?: { cast?: Array<{ name?: string }> };
   images?: { posters?: DirectTmdbPosterItem[] };
   translations?: { translations?: DirectTmdbTranslationItem[] };
@@ -2718,6 +2776,7 @@ async function fetchDirectTmdbMetadataSearch(
             coverCandidates: covers,
             director,
             studio: detail.production_companies?.[0]?.name?.trim() || undefined,
+            productionCountry: formatProductionCountryDE(detail.production_countries),
             cast: cast.length > 0 ? cast : undefined,
             durationMinutes:
               typeof detail.runtime === 'number' && detail.runtime > 0 ? detail.runtime : undefined,
@@ -2805,6 +2864,7 @@ async function fetchDirectTmdbMetadataSearch(
           coverCandidates: covers,
           director,
           studio: detail?.production_companies?.[0]?.name?.trim() || undefined,
+          productionCountry: formatProductionCountryDE(detail?.production_countries),
           cast: cast.length > 0 ? cast : undefined,
           durationMinutes:
             typeof detail?.runtime === 'number' && detail.runtime > 0 ? detail.runtime : undefined,
@@ -2874,6 +2934,10 @@ async function fetchDirectTmdbMetadataSearch(
           coverUrl: covers[0],
           coverCandidates: covers,
           studio: deProvider,
+          productionCountry: formatProductionCountryDE(
+            detail.production_countries,
+            detail.origin_country
+          ),
           cast: cast.length > 0 ? cast : undefined,
           durationMinutes: detail.episode_run_time?.[0],
           seriesStatus,
@@ -2954,6 +3018,10 @@ async function fetchDirectTmdbMetadataSearch(
         coverUrl: covers[0],
         coverCandidates: covers,
         studio: deProvider,
+        productionCountry: formatProductionCountryDE(
+          detail?.production_countries,
+          detail?.origin_country
+        ),
         cast: cast.length > 0 ? cast : undefined,
         durationMinutes: detail?.episode_run_time?.[0],
         seriesStatus,
@@ -3376,6 +3444,16 @@ export async function searchMediaMetadataOnline(
         coverUrl: covers[0] ?? mainCover,
         coverCandidates: covers,
         studio: show.network?.name || show.webChannel?.name || undefined,
+        productionCountry: formatProductionCountryDE(
+          show.network?.country || show.webChannel?.country
+            ? [
+                {
+                  iso_3166_1: show.network?.country?.code || show.webChannel?.country?.code,
+                  name: show.network?.country?.name || show.webChannel?.country?.name,
+                },
+              ]
+            : undefined
+        ),
         seriesStatus: mapTvMazeStatus(show.status),
         fsk: 12,
         sourceLabel: isTopHit && wiki?.extract ? 'TVMaze + Wikipedia DE' : 'TVMaze',
@@ -3598,6 +3676,7 @@ export async function enrichNasItemFromInternet(
         cast: tmdbTop.cast && tmdbTop.cast.length > 0 ? tmdbTop.cast : item.cast,
         seriesStatus: tmdbTop.seriesStatus ?? item.seriesStatus,
         studio: tmdbTop.studio ?? item.studio,
+        productionCountry: tmdbTop.productionCountry ?? item.productionCountry,
         fsk: tmdbTop.fsk ?? item.fsk,
       };
     }
@@ -3645,6 +3724,17 @@ export async function enrichNasItemFromInternet(
         cast: castNames,
         seriesStatus: show ? mapTvMazeStatus(show.status) : item.seriesStatus,
         studio: show?.network?.name || show?.webChannel?.name || item.studio,
+        productionCountry:
+          formatProductionCountryDE(
+            show?.network?.country || show?.webChannel?.country
+              ? [
+                  {
+                    iso_3166_1: show?.network?.country?.code || show?.webChannel?.country?.code,
+                    name: show?.network?.country?.name || show?.webChannel?.country?.name,
+                  },
+                ]
+              : undefined
+          ) ?? item.productionCountry,
       };
     }
     return item;
@@ -3747,6 +3837,7 @@ export async function enrichNasItemFromInternet(
         releaseDate: tmdbTop.releaseDate ?? item.releaseDate,
         director: tmdbTop.director ?? hit?.artistName ?? item.director,
         studio: tmdbTop.studio ?? item.studio,
+        productionCountry: tmdbTop.productionCountry ?? item.productionCountry,
         cast: tmdbTop.cast && tmdbTop.cast.length > 0 ? tmdbTop.cast : item.cast,
         totalDurationMinutes: tmdbTop.durationMinutes ?? item.totalDurationMinutes,
         fsk: tmdbTop.fsk ?? item.fsk,
@@ -3832,6 +3923,7 @@ export async function enrichNasCatalogFromInternet(
         next.synopsis !== orig.synopsis ||
         next.title !== orig.title ||
         next.tmdbId !== orig.tmdbId ||
+        next.productionCountry !== orig.productionCountry ||
         (next.coverCandidates?.length ?? 0) !== (orig.coverCandidates?.length ?? 0)
       ) {
         enrichedCount += 1;
