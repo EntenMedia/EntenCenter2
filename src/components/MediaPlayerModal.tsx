@@ -3660,41 +3660,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         >
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2 text-slate-300 text-xs mb-0.5">
-                <DeviceIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span className="font-semibold text-amber-300 shrink-0">Enten Player</span>
-                <span aria-hidden="true">·</span>
-                <span className="truncate">
-                  {playerDeviceState.isGoogleTv
-                    ? 'Google TV'
-                    : playerDeviceState.isAndroidTv
-                      ? 'Android TV'
-                      : DEVICE_LABELS[deviceMode]}
+              <div className="flex flex-wrap items-center gap-2 text-slate-300 text-xs mb-1">
+                <span
+                  title={`Enten Player · ${
+                    playerDeviceState.isGoogleTv
+                      ? 'Google TV'
+                      : playerDeviceState.isAndroidTv
+                        ? 'Android TV'
+                        : DEVICE_LABELS[deviceMode]
+                  }`}
+                  aria-label={`Enten Player (${
+                    playerDeviceState.isGoogleTv
+                      ? 'Google TV'
+                      : playerDeviceState.isAndroidTv
+                        ? 'Android TV'
+                        : DEVICE_LABELS[deviceMode]
+                  })`}
+                  className="inline-flex items-center justify-center p-1.5 rounded-lg bg-black/70 border border-slate-700/80 shrink-0"
+                >
+                  <DeviceIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 </span>
-                {item.currentEpisode && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="truncate tabular-nums">
-                      S{String(item.currentEpisode.season).padStart(2, '0')}E
-                      {String(item.currentEpisode.episode).padStart(2, '0')}
-                    </span>
-                  </>
-                )}
-                {isUploadedVideo && videoQualitySummary.tierLabel && (
-                  <span
-                    title={
-                      videoQualitySummary.dimensionsLabel
-                        ? `Videoqualität: ${videoQualitySummary.tierLabel} (${videoQualitySummary.dimensionsLabel})`
-                        : `Videoqualität: ${videoQualitySummary.tierLabel}`
-                    }
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/75 border border-slate-700 text-[11px] font-mono font-semibold text-white tabular-nums shrink-0"
-                  >
-                    <span>{videoQualitySummary.tierLabel}</span>
-                    {videoQualitySummary.nextUpscaleTier && (
-                      <span className="text-amber-300">→ {videoQualitySummary.nextUpscaleTier}</span>
-                    )}
-                  </span>
-                )}
                 {item.kind !== 'image' && item.kind !== 'other' && activeAudioDisplayLabel && (
                   <button
                     type="button"
@@ -3709,23 +3694,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                         : `Vorhandene Tonspur (1 von 1): ${activeAudioDisplayLabel}`
                     }
                     aria-label={`Tonspuren: ${activeAudioTrackOrdinal} von ${totalAudioTrackCount} aktiv, ${activeAudioDisplayLabel}`}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-black/80 border text-[11px] font-medium shrink-0 transition-colors ${
+                    className={`inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-black/75 border shrink-0 transition-colors ${
                       totalAudioTrackCount > 1
                         ? 'border-amber-400/55 text-slate-100 hover:bg-slate-900 cursor-pointer'
-                        : 'border-slate-700 text-slate-200 hover:bg-slate-900/70'
+                        : 'border-slate-700/80 text-slate-200 hover:bg-slate-900/70'
                     }`}
                   >
-                    <Volume2 className="w-3 h-3 text-amber-400 shrink-0" />
-                    <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-400/15 text-amber-300 border border-amber-400/30 tabular-nums shrink-0">
-                      {totalAudioTrackCount > 1
-                        ? `${activeAudioTrackOrdinal}/${totalAudioTrackCount} Tonspuren`
-                        : '1/1 Tonspur'}
-                    </span>
-                    <span className="truncate max-w-[170px] text-white">
-                      {activeAudioDisplayLabel}
-                    </span>
-                    {totalAudioTrackCount > 1 && (
-                      <span className="hidden sm:inline-flex items-center gap-0.5 pl-0.5" aria-hidden="true">
+                    <Volume2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    {totalAudioTrackCount > 0 && (
+                      <span className="inline-flex items-center gap-0.5" aria-hidden="true">
                         {unifiedAudioTracks.options.slice(0, 6).map((tr) => (
                           <span
                             key={tr.value}
@@ -3739,9 +3716,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   </button>
                 )}
                 {pictureProcessingState.active && pictureProcessingState.shortBadge && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-400/15 border border-amber-400/40 text-[11px] font-medium text-amber-200 shrink-0">
-                    <Sparkles className="w-3 h-3 text-amber-400 shrink-0" />
-                    <span>{pictureProcessingState.shortBadge}</span>
+                  <span
+                    title={pictureProcessingState.shortBadge}
+                    aria-label={pictureProcessingState.shortBadge}
+                    className="inline-flex items-center justify-center p-1.5 rounded-lg bg-amber-400/15 border border-amber-400/40 shrink-0"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   </span>
                 )}
               </div>
@@ -3761,12 +3741,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <LiveClockBadge
-                variant="player"
-                sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
-                remainingSeconds={remainingRealSec}
-              />
-
               <button
                 type="button"
                 onClick={() => {
@@ -3776,14 +3750,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 aria-expanded={activeSheet === 'settings'}
                 aria-label="Player-Einstellungen"
                 title="Einstellungen (Bild, Upscaling & Steuerung)"
-                className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
                   activeSheet === 'settings'
-                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
                     : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
                 }`}
               >
                 <Settings className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                <span className={isMobile ? 'sr-only' : 'hidden md:inline'}>Einstellungen</span>
               </button>
 
               <button
@@ -3792,10 +3765,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 onClick={() => void handleTakeScreenshot()}
                 title="Screenshot lokal auf diesem Gerät speichern"
                 aria-label="Screenshot lokal speichern"
-                className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 flex items-center justify-center transition-colors`}
               >
                 <Camera className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
-                <span className={isMobile ? 'sr-only' : 'inline'}>Screenshot</span>
               </button>
 
               <button
@@ -3814,19 +3786,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   }
                 }}
                 aria-expanded={activeSheet === 'cast'}
-                aria-label="Chromecast-Übertragung"
-                className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                aria-label={isCastConnected ? `Cast aktiv: ${castSnapshot.deviceName || 'Chromecast'}` : 'Chromecast-Übertragung'}
+                title={isCastConnected ? `Cast aktiv: ${castSnapshot.deviceName || 'Chromecast'}` : 'Chromecast-Übertragung'}
+                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
                   isCastConnected
-                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
                     : activeSheet === 'cast'
                       ? 'bg-slate-900 border-amber-400/70 text-amber-300'
                       : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
                 }`}
               >
                 <Cast className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                <span className={isMobile ? 'sr-only' : 'hidden sm:inline'}>
-                  {isCastConnected ? castSnapshot.deviceName || 'Cast aktiv' : 'Chromecast'}
-                </span>
               </button>
 
               <button
@@ -3834,30 +3804,35 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 onClick={() => setActiveSheet((prev) => (prev === 'queue' ? 'none' : 'queue'))}
                 aria-expanded={activeSheet === 'queue'}
                 aria-label={`Warteschlange (${queue.length})`}
-                className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                title={`Warteschlange (${queue.length})`}
+                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
                   activeSheet === 'queue'
-                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
                     : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
                 }`}
               >
                 <ListVideo className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                <span className="tabular-nums">
-                  {isMobile ? queue.length : `Warteschlange (${queue.length})`}
-                </span>
               </button>
 
               <button
                 type="button"
                 onClick={handleClosePlayer}
                 aria-label="Player schließen"
-                className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl bg-black/70 hover:bg-slate-900 text-slate-100 border border-slate-700/90 flex items-center justify-center transition-colors`}
+                title="Player schließen"
+                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 text-slate-100 border border-slate-700/90 flex items-center justify-center transition-colors`}
               >
                 <X className={isTv ? 'w-6 h-6' : 'w-5 h-5'} />
               </button>
+
+              <LiveClockBadge
+                variant="player"
+                sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
+                remainingSeconds={remainingRealSec}
+              />
             </div>
           </div>
 
-          {/* Lokale Screenshot-Rückmeldung, Offline-Status, Chromecast- oder Smart-Home-Hinweis nur im HUD */}
+          {/* Lokale Status-Einblendungen oben nur als Icon mit barrierefreiem Tooltip */}
           {(item.isOfflinePlayback ||
             isTranscodingActive ||
             mseFallbackActive ||
@@ -3872,74 +3847,81 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               {item.isOfflinePlayback && (
                 <div
                   role="status"
-                  className="px-3 py-1.5 rounded-lg bg-emerald-950/90 border border-emerald-700/70 text-xs text-emerald-200 flex items-center gap-1.5"
+                  title="Offline vom Gerät"
+                  aria-label="Offline vom Gerät"
+                  className="p-2 rounded-lg bg-emerald-950/90 border border-emerald-700/70 flex items-center justify-center"
                 >
-                  <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  <span>Offline vom Gerät</span>
+                  <Download className="w-4 h-4 text-emerald-400 shrink-0" />
                 </div>
               )}
               {mseFallbackActive && !realMediaFallback && (
                 <div
                   role="status"
-                  className="px-3 py-1.5 rounded-lg bg-black/80 border border-amber-400/50 text-xs text-amber-200 flex items-center gap-1.5"
+                  title={mseWarningNotice || 'MP4-MSE-Remux aktiv'}
+                  aria-label={mseWarningNotice || 'MP4-MSE-Remux aktiv'}
+                  className="p-2 rounded-lg bg-black/80 border border-amber-400/50 flex items-center justify-center"
                 >
-                  <RefreshCw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span>{mseWarningNotice || 'MP4-MSE-Remux aktiv'}</span>
+                  <RefreshCw className="w-4 h-4 text-amber-400 shrink-0" />
                 </div>
               )}
               {isTranscodingActive && !realMediaFallback && (
                 <div
                   role="status"
-                  className="px-3 py-1.5 rounded-lg bg-black/80 border border-amber-400/50 text-xs text-amber-200 flex items-center gap-1.5"
+                  title="Kompatibilitäts-Stream aktiv"
+                  aria-label="Kompatibilitäts-Stream aktiv"
+                  className="p-2 rounded-lg bg-black/80 border border-amber-400/50 flex items-center justify-center"
                 >
-                  <RefreshCw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span>Kompatibilitäts-Stream aktiv</span>
+                  <RefreshCw className="w-4 h-4 text-amber-400 shrink-0" />
                 </div>
               )}
               {screenshotNotice && (
                 <div
                   role="status"
-                  className="px-3 py-1.5 rounded-lg bg-emerald-950/90 border border-emerald-700/70 text-xs text-emerald-200 flex items-center gap-1.5"
+                  title={screenshotNotice}
+                  aria-label={screenshotNotice}
+                  className="p-2 rounded-lg bg-emerald-950/90 border border-emerald-700/70 flex items-center justify-center"
                 >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  <span className="truncate">{screenshotNotice}</span>
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                 </div>
               )}
               {screenshotError && (
                 <div
                   role="alert"
-                  className="px-3 py-1.5 rounded-lg bg-rose-950/90 border border-rose-700/70 text-xs text-rose-200 flex items-center gap-1.5"
+                  title={screenshotError}
+                  aria-label={screenshotError}
+                  className="p-2 rounded-lg bg-rose-950/90 border border-rose-700/70 flex items-center justify-center"
                 >
-                  <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                  <span className="truncate">{screenshotError}</span>
+                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
                 </div>
               )}
               {isCastConnected && (
-                <div className="px-3 py-1.5 rounded-lg bg-black/80 border border-amber-400/50 text-xs text-amber-200 flex items-center gap-1.5">
-                  <Tv className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span className="truncate">
-                    Cast aktiv: {castSnapshot.deviceName ?? 'Chromecast-Empfänger'}
-                  </span>
+                <div
+                  title={`Cast aktiv: ${castSnapshot.deviceName ?? 'Chromecast-Empfänger'}`}
+                  aria-label={`Cast aktiv: ${castSnapshot.deviceName ?? 'Chromecast-Empfänger'}`}
+                  className="p-2 rounded-lg bg-black/80 border border-amber-400/50 flex items-center justify-center"
+                >
+                  <Tv className="w-4 h-4 text-amber-400 shrink-0" />
                 </div>
               )}
               {smartPlaybackRate !== 1 && (
-                <div className="px-3 py-1.5 rounded-lg bg-black/80 border border-slate-700/90 text-xs text-slate-200 flex items-center gap-1.5 font-mono tabular-nums">
-                  <Gauge className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span>Tempo {Number.isInteger(smartPlaybackRate) ? `${smartPlaybackRate}.0` : smartPlaybackRate}x</span>
+                <div
+                  title={`Tempo ${Number.isInteger(smartPlaybackRate) ? `${smartPlaybackRate}.0` : smartPlaybackRate}x`}
+                  aria-label={`Tempo ${Number.isInteger(smartPlaybackRate) ? `${smartPlaybackRate}.0` : smartPlaybackRate}x`}
+                  className="p-2 rounded-lg bg-black/80 border border-slate-700/90 flex items-center justify-center"
+                >
+                  <Gauge className="w-4 h-4 text-amber-400 shrink-0" />
                 </div>
               )}
               {(smartMuted || smartVolume !== 70) && (
-                <div className="px-3 py-1.5 rounded-lg bg-black/80 border border-slate-700/90 text-xs text-slate-200 flex items-center gap-1.5 font-mono tabular-nums">
+                <div
+                  title={smartMuted ? 'Stumm' : `Lautstärke ${smartVolume}%`}
+                  aria-label={smartMuted ? 'Stumm' : `Lautstärke ${smartVolume}%`}
+                  className="p-2 rounded-lg bg-black/80 border border-slate-700/90 flex items-center justify-center"
+                >
                   {smartMuted ? (
-                    <>
-                      <VolumeX className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                      <span>Stumm</span>
-                    </>
+                    <VolumeX className="w-4 h-4 text-rose-400 shrink-0" />
                   ) : (
-                    <>
-                      <Volume2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                      <span>Lautstärke {smartVolume}%</span>
-                    </>
+                    <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
                   )}
                 </div>
               )}

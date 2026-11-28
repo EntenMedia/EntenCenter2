@@ -90,49 +90,35 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
   if (variant === 'player') {
     const sizeClasses =
       sizeMode === 'tv'
-        ? 'min-h-[52px] px-4 py-2 text-sm gap-2'
+        ? 'min-h-[52px] px-3.5 py-2 text-base gap-2'
         : sizeMode === 'mobile'
           ? 'min-h-[44px] px-2.5 py-2 text-xs gap-1.5'
-          : 'min-h-[40px] px-3 py-2 text-xs gap-1.5';
+          : 'min-h-[40px] px-3 py-2 text-sm gap-1.5';
 
     const iconSize =
       sizeMode === 'tv' ? 'w-5 h-5' : sizeMode === 'mobile' ? 'w-3.5 h-3.5' : 'w-4 h-4';
+
+    const displayTime = endTimeText ?? `${hours}:${minutes}`;
 
     return (
       <time
         dateTime={now.toISOString()}
         title={
           endTimeText
-            ? `${fullDateLabel} · ${timeText} Uhr · Ende ca. ${endTimeText} Uhr`
+            ? `${fullDateLabel} · Video endet ca. um ${endTimeText} Uhr`
             : `${fullDateLabel} · ${timeText} Uhr`
         }
         aria-label={
           endTimeText
-            ? `Aktuelle Uhrzeit: ${hours}:${minutes} Uhr, Ende voraussichtlich um ${endTimeText} Uhr`
+            ? `Video endet voraussichtlich um ${endTimeText} Uhr`
             : `Aktuelle Uhrzeit: ${hours}:${minutes} Uhr`
         }
-        className={`${sizeClasses} rounded-xl bg-black/70 border border-slate-700/90 text-slate-100 font-medium flex items-center justify-center whitespace-nowrap shrink-0 ${className}`}
+        className={`${sizeClasses} rounded-xl bg-black/70 border border-slate-700/90 text-amber-300 font-medium flex items-center justify-center whitespace-nowrap shrink-0 ${className}`}
       >
         <Clock className={`${iconSize} text-amber-400 shrink-0`} />
         <span className="font-mono tabular-nums font-semibold tracking-tight">
-          {hours}:{minutes}
-          {sizeMode !== 'mobile' && !reducePolling && (
-            <span className="text-slate-400 font-normal">:{seconds}</span>
-          )}
+          {endTimeText ? `→ ${displayTime}` : displayTime}
         </span>
-        {sizeMode === 'tv' ? (
-          <span className="text-slate-300 text-xs">Uhr</span>
-        ) : sizeMode !== 'mobile' ? (
-          <span className="hidden sm:inline text-slate-400">Uhr</span>
-        ) : null}
-        {endTimeText && (
-          <span className="font-mono tabular-nums text-amber-300 font-semibold border-l border-slate-700 pl-2 ml-0.5">
-            bis {endTimeText}
-            {sizeMode !== 'mobile' && (
-              <span className="hidden sm:inline font-sans font-normal text-amber-200/80"> Uhr</span>
-            )}
-          </span>
-        )}
       </time>
     );
   }

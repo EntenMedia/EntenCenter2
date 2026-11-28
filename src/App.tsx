@@ -54,6 +54,8 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
+  PanelLeftOpen,
+  PanelLeftClose,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -1950,6 +1952,17 @@ export default function App() {
   const [aboutMenuOpen, setAboutMenuOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [sidebarExpanded, setSidebarExpanded] = useState<boolean>(() => !displayInfo.isTv);
+  const prevSidebarIsTvRef = useRef<boolean>(displayInfo.isTv);
+
+  useEffect(() => {
+    if (prevSidebarIsTvRef.current !== displayInfo.isTv) {
+      prevSidebarIsTvRef.current = displayInfo.isTv;
+      setSidebarExpanded(!displayInfo.isTv);
+    }
+  }, [displayInfo.isTv]);
+
+  const isDesktopSidebarCollapsed = !sidebarExpanded;
 
   useEffect(() => {
     if (section === 'calendar' || section === 'filmstarts') {
@@ -8233,7 +8246,7 @@ export default function App() {
   ];
 
   const renderNavItems = (isMobile: boolean) => {
-    const iconOnly = !isMobile && displayInfo.isTv;
+    const iconOnly = !isMobile && isDesktopSidebarCollapsed;
     return navItems.map((item) => {
       const Icon = item.icon;
       if ('children' in item) {
@@ -8414,20 +8427,28 @@ export default function App() {
       }
     >
       <div className={activePlayerItem ? 'hidden' : 'contents'}>
-      {/* Desktop / Android TV Sidebar (compact icon-only rail on Android/Google TV) */}
+      {/* Desktop / Android TV Sidebar (auto icon-only rail when displayInfo.isTv is true, expandable by user) */}
       <aside
         data-app-sidebar="desktop"
         className={`${
           displayInfo.isTv
-            ? 'flex w-[calc(4.5rem+var(--app-tv-overscan-x,0px))] flex-col fixed inset-y-0 left-0 pl-[var(--app-tv-overscan-x,0px)] pt-[var(--app-tv-overscan-y,0px)]'
-            : 'hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0'
+            ? `${
+                isDesktopSidebarCollapsed
+                  ? 'w-[calc(4.5rem+var(--app-tv-overscan-x,0px))]'
+                  : 'w-[calc(14rem+var(--app-tv-overscan-x,0px))] lg:w-[calc(16rem+var(--app-tv-overscan-x,0px))]'
+              } flex flex-col fixed inset-y-0 left-0 pl-[var(--app-tv-overscan-x,0px)] pt-[var(--app-tv-overscan-y,0px)]`
+            : `hidden lg:flex ${
+                isDesktopSidebarCollapsed ? 'lg:w-[4.5rem]' : 'lg:w-64'
+              } lg:flex-col lg:fixed lg:inset-y-0`
         } bg-[#0F141E] border-r border-slate-800/80 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]`}
       >
         <div
           className={`${
             displayInfo.isTv && displayInfo.tvScaleTier === 'compact' ? 'min-h-12' : 'min-h-16'
           } ${
-            displayInfo.isTv ? 'px-2 justify-center' : 'px-5'
+            isDesktopSidebarCollapsed
+              ? 'px-2 py-2.5 flex-col justify-center gap-2'
+              : 'px-4 flex-row justify-between gap-2'
           } pt-[calc(0.35rem+var(--app-top-clearance,0px))] pb-2 flex items-center border-b border-slate-800/80`}
         >
           <button
@@ -8436,7 +8457,7 @@ export default function App() {
             title="Zur EntenTheke (Startseite)"
             aria-label="Zur EntenTheke (Startseite)"
             className={`flex items-center ${
-              displayInfo.isTv ? 'justify-center p-1.5' : 'gap-3 text-left py-1 -mx-1 px-1'
+              isDesktopSidebarCollapsed ? 'justify-center p-1.5' : 'gap-3 text-left py-1 -mx-1 px-1 min-w-0'
             } rounded-lg hover:bg-slate-800/50 transition-colors`}
           >
             <img
@@ -8446,16 +8467,35 @@ export default function App() {
               decoding="async"
               className="w-9 h-9 rounded-lg object-cover border border-slate-700 shrink-0"
             />
-            {!displayInfo.isTv && (
-              <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
+            {!isDesktopSidebarCollapsed && (
+              <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap truncate">
                 EntenCenter
               </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSidebarExpanded((prev) => !prev)}
+            aria-expanded={!isDesktopSidebarCollapsed}
+            aria-label={isDesktopSidebarCollapsed ? 'Menüleiste ausklappen' : 'Menüleiste einklappen'}
+            title={isDesktopSidebarCollapsed ? 'Menüleiste ausklappen' : 'Menüleiste einklappen'}
+            className={`${
+              isDesktopSidebarCollapsed
+                ? 'w-full h-8 rounded-lg bg-[#0B0E14]/80 border border-slate-800/80 flex items-center justify-center'
+                : 'p-1.5 rounded-lg shrink-0'
+            } text-slate-400 hover:text-white hover:bg-slate-800/60 transition-colors`}
+          >
+            {isDesktopSidebarCollapsed ? (
+              <PanelLeftOpen className="w-4 h-4" />
+            ) : (
+              <PanelLeftClose className="w-4 h-4" />
             )}
           </button>
         </div>
 
         <nav
-          className={`flex-1 ${displayInfo.isTv ? 'px-2' : 'px-3'} ${
+          className={`flex-1 ${isDesktopSidebarCollapsed ? 'px-2' : 'px-3'} ${
             displayInfo.isTv && displayInfo.tvScaleTier === 'compact' ? 'py-2.5 space-y-1' : 'py-5 space-y-1'
           } overflow-y-auto`}
           aria-label="Hauptnavigation"
@@ -8464,10 +8504,10 @@ export default function App() {
         </nav>
 
         {/* Benutzer & manuelle Abmeldung */}
-        <div className={`${displayInfo.isTv ? 'p-2.5' : 'p-4'} border-t border-slate-800/80`}>
+        <div className={`${isDesktopSidebarCollapsed ? 'p-2.5' : 'p-4'} border-t border-slate-800/80`}>
           <div
             className={
-              displayInfo.isTv
+              isDesktopSidebarCollapsed
                 ? 'flex flex-col items-center gap-2'
                 : 'flex items-center justify-between gap-2'
             }
@@ -8478,7 +8518,7 @@ export default function App() {
               title={`${user.displayName} (@${user.username}) · Profil`}
               aria-label={`Profil von ${user.displayName} bearbeiten`}
               className={`${
-                displayInfo.isTv
+                isDesktopSidebarCollapsed
                   ? 'p-1.5 rounded-xl flex items-center justify-center'
                   : 'min-w-0 flex items-center gap-2.5 text-left rounded-lg px-2 py-1 -mx-2'
               } hover:bg-slate-800/60 transition-colors`}
@@ -8500,7 +8540,7 @@ export default function App() {
                   {(user.displayName || user.username).slice(0, 1).toUpperCase()}
                 </span>
               )}
-              {!displayInfo.isTv && (
+              {!isDesktopSidebarCollapsed && (
                 <div className="min-w-0">
                   <p className="text-xs font-medium text-white truncate">{user.displayName}</p>
                   <p className="text-[11px] text-slate-400 truncate tabular-nums">
@@ -8610,8 +8650,12 @@ export default function App() {
       <div
         className={`flex-1 ${
           displayInfo.isTv
-            ? 'pl-[calc(4.5rem+var(--app-tv-overscan-x,0px))]'
-            : 'lg:pl-64'
+            ? isDesktopSidebarCollapsed
+              ? 'pl-[calc(4.5rem+var(--app-tv-overscan-x,0px))]'
+              : 'pl-[calc(14rem+var(--app-tv-overscan-x,0px))] lg:pl-[calc(16rem+var(--app-tv-overscan-x,0px))]'
+            : isDesktopSidebarCollapsed
+              ? 'lg:pl-[4.5rem]'
+              : 'lg:pl-64'
         } flex flex-col min-w-0`}
       >
         {/* Top Bar (strikt 3 Zonen; auf TV nicht sticky, damit Scroll-Rubriken oben niemals verdeckt werden) */}
