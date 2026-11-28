@@ -92,7 +92,7 @@ import {
   normalizeMediaStarRating,
   resolveCalendarNotificationSettings,
 } from '../types/marcente';
-import { useDeviceDisplay } from '../lib/deviceDisplay';
+import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 import {
   SpatialDirection,
   findCrossRegionSpatialTarget,
@@ -706,6 +706,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 }) => {
   const displayInfo = useDeviceDisplay();
   const isCompactTv = displayInfo.isTv && displayInfo.tvScaleTier === 'compact';
+  const infoCardLayout = useMemo(
+    () => getMediaInfoCardLayout(displayInfo, 'wide'),
+    [displayInfo]
+  );
   const [tvRowLimits, setTvRowLimits] = useState<Partial<Record<MediaRowKey, number>>>({});
   const expandTvRowLimit = useCallback((rowKey: MediaRowKey, minNeeded: number) => {
     setTvRowLimits((prev) => {
@@ -4524,14 +4528,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       {/* Serien- / Medien-Menü: Informationen, Cover-Wahl, manuelle Suche & alle Folgen */}
       {selectedMedia && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))] overflow-hidden"
+          className={infoCardLayout.overlayClass}
           onClick={() => setSelectedMediaId(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="library-detail-title"
-            className="w-full max-w-[min(56rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(56rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
+            className={infoCardLayout.dialogClass}
             onClick={(e) => e.stopPropagation()}
           >
             {/* Feste Kopfzeile des Detailfensters (bleibt beim Scrollen erreichbar) */}
@@ -4591,20 +4595,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             {/* Einheitlich scrollbarer Modal-Inhalt (Info-Bereich + Cover-Wahl + Manuelle Suche + alle Folgen) */}
             <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain">
               {/* Oberer Info-Bereich mit Cover & Serien-/Filminfos */}
-              <div
-                className={`flex ${
-                  displayInfo.isCompactHeight && !displayInfo.isNarrowWidth
-                    ? 'flex-row'
-                    : 'flex-col sm:flex-row'
-                } border-b border-slate-800/80 min-w-0 w-full`}
-              >
-                <div
-                  className={`${
-                    displayInfo.isCompactHeight && !displayInfo.isNarrowWidth
-                      ? 'w-28 sm:w-36 aspect-[3/4] m-3 rounded-xl'
-                      : 'w-28 sm:w-44 max-w-[55vw] aspect-[3/4] sm:aspect-auto sm:min-h-[230px] mx-auto sm:mx-0 mt-3.5 sm:mt-0 rounded-xl sm:rounded-none'
-                  } overflow-hidden bg-slate-900 shrink-0`}
-                >
+              <div className={`${infoCardLayout.rowClass} border-b border-slate-800/80`}>
+                <div className={infoCardLayout.coverWrapClass}>
                   <img
                     src={resolveEffectiveMediaCoverUrl(selectedMedia)}
                     alt={selectedMedia.title}
@@ -4619,7 +4611,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                       }
                     }}
-                    className="w-full h-full object-cover"
+                    className={infoCardLayout.coverImageClass}
                   />
                 </div>
 
@@ -4772,7 +4764,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                     referrerPolicy="no-referrer"
                                     loading="lazy"
                                     decoding="async"
-                                    className="w-full h-full object-cover"
+                                    className="w-full h-full object-contain bg-slate-950"
                                   />
                                   {isActive && (
                                     <span className="absolute top-1 right-1 w-5 h-5 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow">
@@ -4891,7 +4883,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 key={cand.id}
                                 className="p-2.5 rounded-lg bg-[#121722] border border-slate-800 flex items-start gap-3"
                               >
-                                <div className="w-12 h-16 rounded bg-slate-900 overflow-hidden shrink-0">
+                                <div className="w-12 h-16 rounded bg-slate-950 overflow-hidden shrink-0 flex items-center justify-center">
                                   <img
                                     src={cand.coverUrl || MISSING_MEDIA_COVER_URL}
                                     alt={cand.title}
@@ -4904,7 +4896,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                         e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                                       }
                                     }}
-                                    className="w-full h-full object-cover"
+                                    className="w-full h-full object-contain"
                                   />
                                 </div>
                                 <div className="flex-1 min-w-0 space-y-1">

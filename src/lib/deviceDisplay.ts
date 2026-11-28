@@ -392,3 +392,101 @@ export function useDeviceDisplay(): DisplayInsetsSnapshot {
 
   return snapshot;
 }
+
+export interface MediaInfoCardLayoutClasses {
+  overlayClass: string;
+  dialogClass: string;
+  rowClass: string;
+  coverWrapClass: string;
+  coverWrapUnpaddedClass: string;
+  coverImageClass: string;
+}
+
+export function getMediaInfoCardLayout(
+  displayInfo: DisplayInsetsSnapshot,
+  size: 'wide' | 'medium' = 'wide'
+): MediaInfoCardLayoutClasses {
+  const overlayClass =
+    'fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px)+var(--app-tv-overscan-x,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px)+var(--app-tv-overscan-x,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px)+var(--app-tv-overscan-x,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px)+var(--app-tv-overscan-x,0px))] pt-[calc(0.5rem+var(--app-top-clearance,0px)+var(--app-tv-overscan-y,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] overflow-hidden';
+
+  let widthClass: string;
+  if (size === 'wide') {
+    if (displayInfo.isTv) {
+      widthClass =
+        displayInfo.tvScaleTier === 'compact'
+          ? 'max-w-[min(52rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)-2*var(--app-tv-overscan-x,0px)))]'
+          : displayInfo.tvScaleTier === 'standard'
+            ? 'max-w-[min(58rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)-2*var(--app-tv-overscan-x,0px)))]'
+            : 'max-w-[min(64rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)-2*var(--app-tv-overscan-x,0px)))]';
+    } else {
+      widthClass =
+        'max-w-[min(56rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(58rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))]';
+    }
+  } else if (displayInfo.isTv) {
+    widthClass =
+      displayInfo.tvScaleTier === 'compact'
+        ? 'max-w-[min(46rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)-2*var(--app-tv-overscan-x,0px)))]'
+        : displayInfo.tvScaleTier === 'standard'
+          ? 'max-w-[min(50rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)-2*var(--app-tv-overscan-x,0px)))]'
+          : 'max-w-[min(54rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)-2*var(--app-tv-overscan-x,0px)))]';
+  } else {
+    widthClass =
+      'max-w-[min(44rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(46rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))]';
+  }
+
+  const heightClass =
+    'max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px)-2*var(--app-tv-overscan-y,0px))]';
+
+  const dialogClass = `w-full ${widthClass} ${heightClass} bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border`;
+
+  const rowClass = displayInfo.isNarrowWidth
+    ? 'flex flex-col min-w-0 w-full'
+    : 'flex flex-row items-start min-w-0 w-full';
+
+  const isTallDesktopOrLargeTv =
+    !displayInfo.isCompactHeight &&
+    ((displayInfo.isTv && displayInfo.tvScaleTier === 'large') ||
+      (!displayInfo.isTv && displayInfo.viewportHeight >= 860));
+
+  let coverWrapClass: string;
+  let coverWrapUnpaddedClass: string;
+  let coverImageClass: string;
+
+  if (displayInfo.isNarrowWidth) {
+    coverWrapClass = 'w-full px-3.5 pt-3.5 pb-1 flex justify-center shrink-0 min-w-0';
+    coverWrapUnpaddedClass = 'w-full flex justify-center shrink-0 min-w-0';
+    coverImageClass =
+      'block w-auto h-auto max-w-[min(12.5rem,100%)] max-h-[min(16rem,calc(min(100dvh,var(--app-vh,100dvh))*0.34))] object-contain rounded-xl border border-slate-800/80 bg-[#0B0E14] shadow-lg';
+  } else if (displayInfo.isCompactHeight) {
+    coverWrapClass =
+      'shrink-0 self-start p-3 sm:p-4 pr-0 flex items-center justify-center min-w-0 max-w-[min(10.5rem,28vw)]';
+    coverWrapUnpaddedClass =
+      'shrink-0 self-start flex items-center justify-center min-w-0 max-w-[min(10rem,28vw)]';
+    coverImageClass =
+      'block w-auto h-auto max-w-full max-h-[min(16rem,calc(min(100dvh,var(--app-vh,100dvh))*0.56))] object-contain rounded-xl border border-slate-800/80 bg-[#0B0E14] shadow-lg';
+  } else if (isTallDesktopOrLargeTv) {
+    coverWrapClass =
+      'shrink-0 self-start p-5 sm:p-6 pr-0 flex items-center justify-center min-w-0 max-w-[min(15.5rem,26vw)]';
+    coverWrapUnpaddedClass =
+      'shrink-0 self-start flex items-center justify-center min-w-0 max-w-[min(14.5rem,26vw)]';
+    coverImageClass =
+      'block w-auto h-auto max-w-full max-h-[min(26rem,calc(min(100dvh,var(--app-vh,100dvh))-10.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px)-2*var(--app-tv-overscan-y,0px)))] object-contain rounded-xl border border-slate-800/80 bg-[#0B0E14] shadow-lg';
+  } else {
+    coverWrapClass =
+      'shrink-0 self-start p-4 sm:p-5 pr-0 flex items-center justify-center min-w-0 max-w-[min(13.5rem,26vw)]';
+    coverWrapUnpaddedClass =
+      'shrink-0 self-start flex items-center justify-center min-w-0 max-w-[min(12.5rem,26vw)]';
+    coverImageClass =
+      'block w-auto h-auto max-w-full max-h-[min(22rem,calc(min(100dvh,var(--app-vh,100dvh))-9.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px)-2*var(--app-tv-overscan-y,0px)))] object-contain rounded-xl border border-slate-800/80 bg-[#0B0E14] shadow-lg';
+  }
+
+  return {
+    overlayClass,
+    dialogClass,
+    rowClass,
+    coverWrapClass,
+    coverWrapUnpaddedClass,
+    coverImageClass,
+  };
+}
+

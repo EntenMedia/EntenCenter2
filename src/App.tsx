@@ -10631,14 +10631,14 @@ export default function App() {
       {/* Externer Audio-Player Dialog (wenn in Profil → Audio „Externer Player“ gewählt ist) */}
       {externalAudioItem && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px)+var(--app-tv-overscan-x,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px)+var(--app-tv-overscan-x,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px)+var(--app-tv-overscan-x,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px)+var(--app-tv-overscan-x,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px)+var(--app-tv-overscan-y,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] overflow-hidden"
           role="dialog"
           aria-modal="true"
           aria-labelledby="external-audio-title"
           onClick={() => setExternalAudioItem(null)}
         >
           <div
-            className="w-full max-w-[min(32rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
+            className="w-full max-w-[min(32rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)-2*var(--app-tv-overscan-x,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px)-2*var(--app-tv-overscan-y,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="shrink-0 px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3 min-w-0">
@@ -10676,7 +10676,7 @@ export default function App() {
                   referrerPolicy="no-referrer"
                   loading="lazy"
                   decoding="async"
-                  className="w-16 h-20 rounded-xl object-cover border border-slate-800 shrink-0"
+                  className="block w-auto h-auto max-w-20 max-h-24 rounded-xl object-contain border border-slate-800 bg-[#0B0E14] shrink-0"
                 />
                 <div className="min-w-0 flex-1 space-y-1 text-xs">
                   <p className="text-slate-200 font-medium truncate">

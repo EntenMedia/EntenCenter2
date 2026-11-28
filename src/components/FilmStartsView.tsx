@@ -34,6 +34,7 @@ import {
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
 import { isWithinReleaseDisplayWindow } from '../lib/internetMediaService';
+import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 
 interface FilmStartsViewProps {
   releases: FilmStartRelease[];
@@ -113,6 +114,11 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
   onSimulateReleaseNow,
   onPlayNasMediaId,
 }) => {
+  const displayInfo = useDeviceDisplay();
+  const infoCardLayout = useMemo(
+    () => getMediaInfoCardLayout(displayInfo, 'medium'),
+    [displayInfo]
+  );
   const [notifSettingsOpen, setNotifSettingsOpen] = useState(false);
   const [savingNotifMode, setSavingNotifMode] = useState(false);
   const [tab, setTab] = useState<FilmTab>('all');
@@ -723,14 +729,14 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
       {/* Detail-Modal */}
       {selectedFilm && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
+          className={infoCardLayout.overlayClass}
           role="dialog"
           aria-modal="true"
           aria-labelledby="filmstart-detail-title"
           onClick={() => setSelectedFilmId(null)}
         >
           <div
-            className="w-full max-w-[min(42rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(42rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
+            className={infoCardLayout.dialogClass}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-4 shrink-0">
@@ -754,29 +760,31 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
             </div>
 
             <div className="p-3.5 sm:p-6 flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain space-y-5">
-              <div className="flex flex-col sm:flex-row gap-4 sm:gap-5 min-w-0">
-                <img
-                  src={selectedFilm.posterUrl || getFallbackCover(selectedFilm)}
-                  alt={`Poster von ${selectedFilm.title}`}
-                  referrerPolicy="no-referrer"
-                  decoding="async"
-                  onError={(e) => {
-                    if (e.currentTarget.dataset.coverFallbackApplied === '2') return;
-                    const fallback = getFallbackCover(selectedFilm);
-                    if (
-                      e.currentTarget.dataset.coverFallbackApplied !== '1' &&
-                      fallback &&
-                      e.currentTarget.src !== fallback
-                    ) {
-                      e.currentTarget.dataset.coverFallbackApplied = '1';
-                      e.currentTarget.src = fallback;
-                    } else {
-                      e.currentTarget.dataset.coverFallbackApplied = '2';
-                      e.currentTarget.src = MISSING_MEDIA_COVER_URL;
-                    }
-                  }}
-                  className="w-28 sm:w-32 h-42 sm:h-48 mx-auto sm:mx-0 rounded-xl object-cover border border-slate-800 shrink-0 bg-[#0B0E14]"
-                />
+              <div className={`${infoCardLayout.rowClass} gap-4 sm:gap-5`}>
+                <div className={infoCardLayout.coverWrapUnpaddedClass}>
+                  <img
+                    src={selectedFilm.posterUrl || getFallbackCover(selectedFilm)}
+                    alt={`Poster von ${selectedFilm.title}`}
+                    referrerPolicy="no-referrer"
+                    decoding="async"
+                    onError={(e) => {
+                      if (e.currentTarget.dataset.coverFallbackApplied === '2') return;
+                      const fallback = getFallbackCover(selectedFilm);
+                      if (
+                        e.currentTarget.dataset.coverFallbackApplied !== '1' &&
+                        fallback &&
+                        e.currentTarget.src !== fallback
+                      ) {
+                        e.currentTarget.dataset.coverFallbackApplied = '1';
+                        e.currentTarget.src = fallback;
+                      } else {
+                        e.currentTarget.dataset.coverFallbackApplied = '2';
+                        e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                      }
+                    }}
+                    className={infoCardLayout.coverImageClass}
+                  />
+                </div>
 
                 <div className="flex-1 min-w-0 space-y-3 text-xs">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">

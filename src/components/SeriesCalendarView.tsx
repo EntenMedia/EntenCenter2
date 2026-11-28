@@ -39,6 +39,7 @@ import {
 import { GERMAN_PROVIDER_GROUPS } from '../data/germanProviders';
 import { MISSING_MEDIA_COVER_URL } from '../data/coverAssets';
 import { isWithinReleaseDisplayWindow } from '../lib/internetMediaService';
+import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 
 export interface ManualSeriesInput {
   title: string;
@@ -116,6 +117,11 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   onDeleteManualSeries,
   onPlayNasMediaId,
 }) => {
+  const displayInfo = useDeviceDisplay();
+  const infoCardLayout = useMemo(
+    () => getMediaInfoCardLayout(displayInfo, 'medium'),
+    [displayInfo]
+  );
   const [notifSettingsOpen, setNotifSettingsOpen] = useState(false);
   const [savingNotifMode, setSavingNotifMode] = useState(false);
   const [showSources, setShowSources] = useState(false);
@@ -1121,33 +1127,34 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       {/* Serien-Detail Pop-up (Cover, Inhalt & Schauspieler) */}
       {selectedRelease && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
+          className={infoCardLayout.overlayClass}
           onClick={() => setSelectedReleaseId(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="series-popup-title"
-            className="w-full max-w-[min(42rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(42rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
+            className={infoCardLayout.dialogClass}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain flex flex-col sm:flex-row">
-              {/* Großes Cover links im Pop-up */}
-              <div className="w-28 sm:w-52 max-w-[55vw] aspect-[3/4] sm:aspect-auto sm:min-h-[300px] mx-auto sm:mx-0 mt-4 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0 relative">
-                <img
-                  src={selectedRelease.coverUrl || MISSING_MEDIA_COVER_URL}
-                  alt={selectedRelease.seriesTitle}
-                  referrerPolicy="no-referrer"
-                  decoding="async"
-                  onError={(e) => {
-                    if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
-                      e.currentTarget.dataset.coverFallbackApplied = '1';
-                      e.currentTarget.src = MISSING_MEDIA_COVER_URL;
-                    }
-                  }}
-                  className="w-full h-full object-cover"
-                />
-              </div>
+            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain">
+              <div className={infoCardLayout.rowClass}>
+                {/* Cover im Pop-up */}
+                <div className={infoCardLayout.coverWrapClass}>
+                  <img
+                    src={selectedRelease.coverUrl || MISSING_MEDIA_COVER_URL}
+                    alt={selectedRelease.seriesTitle}
+                    referrerPolicy="no-referrer"
+                    decoding="async"
+                    onError={(e) => {
+                      if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                        e.currentTarget.dataset.coverFallbackApplied = '1';
+                        e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                      }
+                    }}
+                    className={infoCardLayout.coverImageClass}
+                  />
+                </div>
 
               {/* Infos: Inhalt & Schauspieler */}
               <div className="flex-1 p-4 sm:p-6 flex flex-col justify-between gap-4 sm:gap-5 min-w-0">
@@ -1417,6 +1424,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                   </button>
                 </div>
               </div>
+              </div>
             </div>
           </div>
         </div>
@@ -1467,7 +1475,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                   onClick={() => void addSeriesFromCandidate(cand)}
                   className="w-full text-left p-4 rounded-xl bg-[#0B0E14] hover:bg-slate-900/90 border border-slate-800 hover:border-amber-400/70 transition-colors flex flex-col sm:flex-row gap-4 group"
                 >
-                  <div className="w-16 h-24 rounded-lg overflow-hidden bg-slate-900 border border-slate-800 shrink-0">
+                  <div className="w-16 h-24 rounded-lg overflow-hidden bg-slate-950 border border-slate-800 shrink-0 flex items-center justify-center">
                     <img
                       src={cand.coverUrl || MISSING_MEDIA_COVER_URL}
                       alt={cand.title}
@@ -1480,7 +1488,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                           e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                         }
                       }}
-                      className="w-full h-full object-cover"
+                      className="w-full h-full object-contain"
                     />
                   </div>
 

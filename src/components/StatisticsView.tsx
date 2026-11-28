@@ -37,6 +37,7 @@ import {
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
 import { StarRatingControl } from './StarRatingControl';
+import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 
 type HistoryEntryItem = WatchStatistics['historyItems'][number];
 
@@ -130,6 +131,11 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   onPlayMediaId,
   onOpenInLibrary,
 }) => {
+  const displayInfo = useDeviceDisplay();
+  const infoCardLayout = useMemo(
+    () => getMediaInfoCardLayout(displayInfo, 'wide'),
+    [displayInfo]
+  );
   const [range, setRange] = useState<TimeRange>('week');
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('by_year');
   const [selectedYear, setSelectedYear] = useState<number | 'all'>('all');
@@ -1555,14 +1561,14 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
           return (
             <div
-              className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))] overflow-hidden"
+              className={infoCardLayout.overlayClass}
               onClick={() => setSelectedInfoEntry(null)}
             >
               <div
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby="history-infocard-title"
-                className="w-full max-w-[min(52rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] sm:max-w-[min(52rem,calc(min(100vw,var(--app-vw,100vw))-2rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-700/80 rounded-2xl overflow-hidden shadow-2xl flex flex-col box-border"
+                className={infoCardLayout.dialogClass}
                 onClick={(e) => e.stopPropagation()}
               >
                 {/* Kopfzeile */}
@@ -1621,8 +1627,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
                 {/* Inhalt */}
                 <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain">
-                  <div className="flex flex-col sm:flex-row border-b border-slate-800/80 min-w-0 w-full">
-                    <div className="w-28 sm:w-44 max-w-[55vw] aspect-[3/4] sm:aspect-auto sm:min-h-[230px] mx-auto sm:mx-0 mt-3.5 sm:mt-0 rounded-xl sm:rounded-none overflow-hidden bg-slate-900 shrink-0">
+                  <div className={`${infoCardLayout.rowClass} border-b border-slate-800/80`}>
+                    <div className={infoCardLayout.coverWrapClass}>
                       <img
                         src={activeModalCover}
                         alt={title}
@@ -1633,7 +1639,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                             prev[modalCoverKey] ? prev : { ...prev, [modalCoverKey]: true }
                           )
                         }
-                        className="w-full h-full object-cover"
+                        className={infoCardLayout.coverImageClass}
                       />
                     </div>
 

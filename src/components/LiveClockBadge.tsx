@@ -26,7 +26,7 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
         : 15000
       : variant === 'player' && sizeMode === 'mobile'
         ? 15000
-        : 1000;
+        : 5000;
     let intervalId: number | null = null;
 
     const startClock = () => {
@@ -62,7 +62,6 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
 
   const hours = String(now.getHours()).padStart(2, '0');
   const minutes = String(now.getMinutes()).padStart(2, '0');
-  const seconds = String(now.getSeconds()).padStart(2, '0');
   const dayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
   const fullDateLabel = useMemo(
     () =>
@@ -75,7 +74,7 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [dayKey]
   );
-  const timeText = `${hours}:${minutes}:${seconds}`;
+  const currentTimeHm = `${hours}:${minutes}`;
 
   const endTimeText =
     typeof remainingSeconds === 'number' && Number.isFinite(remainingSeconds) && remainingSeconds >= 0
@@ -97,8 +96,6 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
 
     const iconSize =
       sizeMode === 'tv' ? 'w-5 h-5' : sizeMode === 'mobile' ? 'w-3.5 h-3.5' : 'w-4 h-4';
-
-    const currentTimeHm = `${hours}:${minutes}`;
 
     return (
       <time
@@ -131,16 +128,13 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
   return (
     <time
       dateTime={now.toISOString()}
-      title={`${fullDateLabel} · ${timeText} Uhr`}
-      aria-label={`Aktuelle Uhrzeit: ${hours}:${minutes} Uhr`}
+      title={`${fullDateLabel} · ${currentTimeHm} Uhr`}
+      aria-label={`Aktuelle Uhrzeit: ${currentTimeHm} Uhr`}
       className={`px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-2 whitespace-nowrap shrink-0 ${className}`}
     >
       <Clock className="w-4 h-4 text-amber-400 shrink-0" />
       <span className="font-mono tabular-nums font-semibold tracking-tight">
-        {hours}:{minutes}
-        {!reducePolling && (
-          <span className="hidden sm:inline text-slate-400 font-normal">:{seconds}</span>
-        )}
+        {currentTimeHm}
       </span>
       <span className="hidden md:inline text-slate-400">Uhr</span>
     </time>

@@ -513,6 +513,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const activeSheetRef = useRef<HTMLDivElement | null>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
   const screenshotNoticeTimerRef = useRef<number | null>(null);
+  const seekIndicatorTimerRef = useRef<number | null>(null);
+  const [seekIndicator, setSeekIndicator] = useState<{
+    deltaSec: number;
+    targetSec: number;
+  } | null>(null);
 
   const [realMediaSec, setRealMediaSec] = useState(0);
   const [realMediaDurationSec, setRealMediaDurationSec] = useState(0);
@@ -931,15 +936,25 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [isPlaying, activeSheet, controlsTimeoutSec, wakeControls]);
 
   useEffect(() => {
-    if (deviceMode === 'tv' && controlsVisible && activeSheet === 'none') {
+    const isTvMode = deviceMode === 'tv' || playerDeviceState.isTv;
+    if (!isTvMode) return;
+    if (controlsVisible && activeSheet === 'none') {
       playPauseBtnRef.current?.focus();
+    } else if (!controlsVisible && activeSheet === 'none') {
+      const activeEl = document.activeElement;
+      if (activeEl instanceof HTMLElement && playerDialogRef.current?.contains(activeEl)) {
+        activeEl.blur();
+      }
     }
-  }, [deviceMode, controlsVisible, activeSheet]);
+  }, [deviceMode, playerDeviceState.isTv, controlsVisible, activeSheet]);
 
   useEffect(() => {
     return () => {
       if (screenshotNoticeTimerRef.current !== null) {
         window.clearTimeout(screenshotNoticeTimerRef.current);
+      }
+      if (seekIndicatorTimerRef.current !== null) {
+        window.clearTimeout(seekIndicatorTimerRef.current);
       }
     };
   }, []);
@@ -2112,8 +2127,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     updatePlaybackClock,
   ]);
 
+  const showTransientSeekIndicator = useCallback((deltaSec: number, targetSec: number) => {
+    setSeekIndicator({ deltaSec, targetSec });
+    if (seekIndicatorTimerRef.current !== null) {
+      window.clearTimeout(seekIndicatorTimerRef.current);
+    }
+    seekIndicatorTimerRef.current = window.setTimeout(() => {
+      setSeekIndicator(null);
+      seekIndicatorTimerRef.current = null;
+    }, 1100);
+  }, []);
+
   const handleSeekRelative = useCallback(
-    (deltaSeconds: number) => {
+    (deltaSeconds: number, revealControls = true) => {
+      let resolvedTargetSec = 0;
       if (hasRealTimeMedia) {
         const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
         const baseSec =
@@ -2123,12 +2150,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               ? transcodeStartSec + mediaEl.currentTime
               : realMediaSec;
         const nextSec = handleSeekAbsolute(baseSec + deltaSeconds, true);
+        resolvedTargetSec = nextSec;
         if (isCastConnected) {
           syncChromecastPlayback('seek', nextSec, true);
         }
         void handleSaveProgress(Math.floor(nextSec / 60), false, true);
       } else {
         const nextSec = Math.max(0, Math.min(totalSimulatedSec, simulatedSec + deltaSeconds));
+        resolvedTargetSec = nextSec;
         setSimulatedSec(nextSec);
         const nextMin = Math.floor(nextSec / 60);
         setCurrentMin(nextMin);
@@ -2137,7 +2166,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
         void handleSaveProgress(nextMin, false, true);
       }
-      wakeControls();
+      if (revealControls) {
+        wakeControls();
+      } else {
+        showTransientSeekIndicator(deltaSeconds, resolvedTargetSec);
+      }
     },
     [
       hasRealTimeMedia,
@@ -2151,6 +2184,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       handleSeekAbsolute,
       handleSaveProgress,
       wakeControls,
+      showTransientSeekIndicator,
     ]
   );
 
@@ -2346,68 +2380,78 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
 
+      const isTvRemoteMode = deviceMode === 'tv' || playerDeviceState.isTv;
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const targetTag = activeEl?.tagName?.toLowerCase();
+      const direction = KEY_TO_DIRECTION[e.key];
+      const isOkKey = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
+
       if (targetTag === 'select' || targetTag === 'input' || targetTag === 'textarea') {
         if (e.key === 'Escape') {
           setActiveSheet('none');
           return;
         }
-        const direction = KEY_TO_DIRECTION[e.key];
-        if (direction && !shouldYieldNavigationKey(activeEl, direction)) {
-          const scope = activeSheet !== 'none' ? activeSheetRef.current : playerDialogRef.current;
-          if (scope) {
-            const next = findNextSpatialElement(activeEl, direction, scope);
-            if (next) {
-              e.preventDefault();
-              focusSpatialElement(next);
+        if (direction) {
+          const allowSelectHorizontalEscape =
+            targetTag === 'select' && (direction === 'left' || direction === 'right');
+          if (allowSelectHorizontalEscape || !shouldYieldNavigationKey(activeEl, direction)) {
+            const scope = activeSheet !== 'none' ? activeSheetRef.current : playerDialogRef.current;
+            if (scope) {
+              const next = findNextSpatialElement(activeEl, direction, scope);
+              if (next) {
+                e.preventDefault();
+                if (controlsVisibleRef.current) wakeControls();
+                focusSpatialElement(next);
+              }
             }
           }
         }
         return;
       }
 
-      wakeControls();
-
       if (e.key === ' ' || e.key === 'MediaPlayPause') {
         e.preventDefault();
+        wakeControls();
         handleTogglePlayPause();
         return;
       }
 
       if (e.key === 'MediaPlay') {
         e.preventDefault();
+        wakeControls();
         if (!isPlaying) handleTogglePlayPause();
         return;
       }
 
       if (e.key === 'MediaPause') {
         e.preventDefault();
+        wakeControls();
         if (isPlaying) handleTogglePlayPause();
         return;
       }
 
       if (e.key === 'MediaFastForward' && item.kind !== 'image') {
         e.preventDefault();
-        handleSeekRelative(seekForwardSec);
+        handleSeekRelative(seekForwardSec, !isTvRemoteMode || controlsVisibleRef.current);
         return;
       }
 
       if (e.key === 'MediaRewind' && item.kind !== 'image') {
         e.preventDefault();
-        handleSeekRelative(-seekBackwardSec);
+        handleSeekRelative(-seekBackwardSec, !isTvRemoteMode || controlsVisibleRef.current);
         return;
       }
 
       if (e.key === 'MediaTrackNext' && queue.length > 0) {
         e.preventDefault();
+        wakeControls();
         void handleAdvanceToNextRef.current();
         return;
       }
 
       // Sheet-scoped D-Pad navigation when Settings / Cast / Tracks / Queue is open
       if (activeSheet !== 'none' && activeSheetRef.current) {
-        const direction = KEY_TO_DIRECTION[e.key];
+        wakeControls();
         if (direction) {
           const cur = activeEl && activeSheetRef.current.contains(activeEl) ? activeEl : null;
           const next = findNextSpatialElement(cur, direction, activeSheetRef.current);
@@ -2425,8 +2469,73 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         return;
       }
 
-      const direction = KEY_TO_DIRECTION[e.key];
       const dialogRoot = playerDialogRef.current;
+
+      // Android TV / Google TV D-Pad two-mode behavior:
+      // 1) Controls hidden: Left/Right seek directly without revealing HUD; OK / Up / Down reveal controls.
+      // 2) Controls visible: Direct seek/shortcut overrides are disabled so all HUD elements can be navigated freely.
+      if (isTvRemoteMode && dialogRoot) {
+        if (!controlsVisibleRef.current) {
+          if ((direction === 'left' || direction === 'right') && item.kind !== 'image') {
+            e.preventDefault();
+            handleSeekRelative(
+              direction === 'right' ? seekForwardSec : -seekBackwardSec,
+              false
+            );
+            return;
+          }
+          if (direction === 'up' || direction === 'down' || isOkKey) {
+            e.preventDefault();
+            wakeControls(true);
+            if (playPauseBtnRef.current) {
+              focusSpatialElement(playPauseBtnRef.current, true);
+            }
+            return;
+          }
+          return;
+        }
+
+        // Controls are visible: keep controls awake and use pure spatial D-Pad navigation
+        wakeControls();
+        if (direction) {
+          const cur = activeEl && dialogRoot.contains(activeEl) ? activeEl : playPauseBtnRef.current;
+          const next = findNextSpatialElement(cur, direction, dialogRoot);
+          if (next) {
+            e.preventDefault();
+            focusSpatialElement(next);
+          }
+          return;
+        }
+
+        if (isOkKey) {
+          const focusedControl =
+            activeEl &&
+            dialogRoot.contains(activeEl) &&
+            (activeEl.tagName === 'BUTTON' ||
+              activeEl.tagName === 'SELECT' ||
+              activeEl.tagName === 'INPUT' ||
+              activeEl.getAttribute('role') === 'button');
+          if (!focusedControl && playPauseBtnRef.current) {
+            e.preventDefault();
+            focusSpatialElement(playPauseBtnRef.current, true);
+            return;
+          }
+          if (
+            activeEl &&
+            (e.key === 'Select' ||
+              (activeEl.tagName !== 'BUTTON' &&
+                activeEl.tagName !== 'A' &&
+                activeEl.tagName !== 'SELECT' &&
+                activeEl.tagName !== 'INPUT'))
+          ) {
+            e.preventDefault();
+            activeEl.click();
+          }
+          return;
+        }
+      }
+
+      wakeControls();
 
       if (direction && dialogRoot) {
         const focusedOtherHudButton =
@@ -2454,7 +2563,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
 
         // ArrowLeft / ArrowRight: navigate between HUD bar buttons if user moved onto them,
-        // otherwise seek backward/forward directly for instant TV remote scrubbing.
+        // otherwise seek backward/forward directly.
         if (focusedOtherHudButton && controlsVisibleRef.current) {
           const next = findNextSpatialElement(activeEl, direction, dialogRoot);
           if (next) {
@@ -2471,7 +2580,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
       }
 
-      if (e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select') {
+      if (isOkKey) {
         const focusedInteractive =
           activeEl &&
           dialogRoot?.contains(activeEl) &&
@@ -2527,6 +2636,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
   }, [
     activeSheet,
+    deviceMode,
+    playerDeviceState.isTv,
     isPlaying,
     item.kind,
     queue.length,
@@ -3624,6 +3735,24 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           } bg-gradient-to-b from-black/75 via-transparent to-black/85`}
         />
 
+        {/* Kurze nicht-interaktive Seek-Einblendung beim Spulen mit Pfeiltasten links/rechts */}
+        {seekIndicator && !controlsVisible && (
+          <div
+            aria-hidden="true"
+            className="absolute bottom-10 left-1/2 -translate-x-1/2 z-20 pointer-events-none px-4 py-2 rounded-xl bg-black/80 border border-amber-400/50 text-white font-mono text-sm sm:text-base font-semibold tabular-nums flex items-center gap-2.5 shadow-xl"
+          >
+            {seekIndicator.deltaSec >= 0 ? (
+              <SkipForward className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : (
+              <SkipBack className="w-4 h-4 text-amber-400 shrink-0" />
+            )}
+            <span className="text-amber-300">
+              {seekIndicator.deltaSec >= 0 ? `+${seekIndicator.deltaSec}s` : `${seekIndicator.deltaSec}s`}
+            </span>
+            <span className="text-slate-300">{formatDurationClock(seekIndicator.targetSec)}</span>
+          </div>
+        )}
+
         {/* Untertitel im Bild (nur wenn explizit aktiviert) */}
         {selectedSub !== 'Aus' && (
           <div
@@ -4274,7 +4403,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
           {isTv && activeSheet === 'none' && (
             <p className="mt-2.5 text-xs text-slate-300/90 tracking-wide">
-              D-Pad ←/→ Spulen · ↑/↓ Steuerung · OK Pause/Wahl · Zurück Beenden
+              D-Pad: Menüpunkte wählen · OK: Auswählen · Zurück: Schließen (im Vollbild: ←/→ Spulen, OK/↑/↓ Steuerung)
             </p>
           )}
         </div>
