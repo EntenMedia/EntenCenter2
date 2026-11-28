@@ -1765,6 +1765,140 @@ object FritzBoxSessionHelper {
         }
     }
 
+    fun deleteFritzNasFileJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean = true,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        return try {
+            val req = JSONObject(requestJson)
+            val hostClean = extractHostClean(req.optString("host", "fritz.box"))
+            val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+            val username = req.optString("username", "").trim()
+            val requestedTls = req.optBoolean("useTls", false)
+            val requestedPort = sanitizeHttpPort(req.optInt("port", -1), requestedTls)
+            val targetPath = normalizeRemotePath(req.optString("targetPath", ""))
+
+            if (targetPath == "/" || targetPath.endsWith("/")) {
+                return JSONObject().put("ok", false).put("filePath", targetPath)
+                    .put("error", "Ungültiger FRITZ!NAS-Dateipfad zum Löschen.").toString()
+            }
+            if (password.isEmpty()) {
+                return JSONObject().put("ok", false).put("requiresAuth", true).put("filePath", targetPath)
+                    .put("error", "FRITZ!Box-Passwort zum Löschen auf FRITZ!NAS erforderlich.").toString()
+            }
+
+            // 1. Zuerst echtes SMB2 (:445) Löschen versuchen
+            val smbReq = JSONObject(requestJson)
+                .put("host", hostClean)
+                .put("port", 445)
+                .put("shareOrPath", req.optString("shareOrPath", "FRITZ.NAS").ifBlank { "FRITZ.NAS" })
+                .put("isFritzBox", true)
+                .toString()
+            val smbRes = JSONObject(
+                NasProtocolProbeHelper.deleteSmbFileJson(
+                    requestJson = smbReq,
+                    allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                    configureTrust = configureTrust
+                )
+            )
+            if (smbRes.optBoolean("ok", false)) {
+                return smbRes.toString()
+            }
+            val smbErr = smbRes.optString("error", "").takeIf { it.isNotBlank() && it != "null" }
+
+            // 2. FRITZ!NAS Web-API Lösch-Fallback
+            val authObj = JSONObject(
+                authenticateAndReuseSid(
+                    JSONObject()
+                        .put("host", hostClean)
+                        .put("port", requestedPort)
+                        .put("useTls", requestedTls)
+                        .put("username", username)
+                        .put("password", password)
+                        .toString(),
+                    allowLocalSelfSignedTls,
+                    configureTrust
+                )
+            )
+            val sid = authObj.optString("sid", "")
+            if (!authObj.optBoolean("ok", false) || sid.isBlank() || sid == EMPTY_SID) {
+                val authErr = authObj.optString("error", "FRITZ!Box Anmeldung fehlgeschlagen.")
+                return JSONObject()
+                    .put("ok", false)
+                    .put("requiresAuth", true)
+                    .put("filePath", targetPath)
+                    .put("error", if (smbErr != null) "$smbErr · Web-API: $authErr" else authErr)
+                    .toString()
+            }
+
+            val scheme = authObj.optString("effectiveScheme", "http")
+            val effPort = authObj.optInt("effectivePort", 80)
+            val portSuffix = if ((scheme == "https" && effPort == 443) || (scheme == "http" && effPort == 80)) "" else ":$effPort"
+            val baseUrl = "$scheme://$hostClean$portSuffix"
+
+            val lastSlash = targetPath.lastIndexOf('/')
+            val parentDir = if (lastSlash <= 0) "/" else targetPath.substring(0, lastSlash)
+            val baseName = targetPath.substring(lastSlash + 1)
+            val parentCandidates = listOf(
+                parentDir,
+                parentDir.replace(Regex("^/FRITZ\\.NAS", RegexOption.IGNORE_CASE), "").ifBlank { "/" }
+            ).distinct()
+            val encSid = URLEncoder.encode(sid, "UTF-8")
+            val fritzHeaders = mapOf("Origin" to baseUrl, "Referer" to "$baseUrl/nas/")
+            var webErr: String? = null
+            for (dirCand in parentCandidates) {
+                val fullCand = if (dirCand == "/") "/$baseName" else "$dirCand/$baseName"
+                val encFull = URLEncoder.encode(fullCand, "UTF-8")
+                val encDir = URLEncoder.encode(dirCand, "UTF-8")
+                val encName = URLEncoder.encode(baseName, "UTF-8")
+                val encPathsJson = URLEncoder.encode(JSONArray().put(fullCand).toString(), "UTF-8")
+                val formBodies = listOf(
+                    "xhr=1&lang=de&sid=$encSid&c=files&a=delete&paths=$encPathsJson&path=$encFull&dir=$encDir&name=$encName",
+                    "xhr=1&lang=de&sid=$encSid&c=files&a=del&paths=$encPathsJson&path=$encFull&dir=$encDir&name=$encName"
+                )
+                for (formBody in formBodies) {
+                    try {
+                        val (code, body) = httpRequest(
+                            urlStr = "$baseUrl/nas/api/data.lua",
+                            method = "POST",
+                            bodyForm = formBody,
+                            allowLocalSelfSignedTls = allowLocalSelfSignedTls,
+                            configureTrust = configureTrust,
+                            timeoutMs = 6000,
+                            extraHeaders = fritzHeaders
+                        )
+                        if (code in 200..299 && body.trim().startsWith("{")) {
+                            val json = JSONObject(body.trim())
+                            if (!hasFritzJsonError(json)) {
+                                return JSONObject()
+                                    .put("ok", true)
+                                    .put("transport", "fritz_nas_api")
+                                    .put("filePath", targetPath)
+                                    .toString()
+                            }
+                            webErr = json.optString("error", "FRITZ!NAS lehnte Löschen ab.")
+                        } else {
+                            webErr = "FRITZ!NAS Web-API HTTP $code"
+                        }
+                    } catch (e: Exception) {
+                        webErr = e.message ?: "FRITZ!NAS Web-API Löschfehler"
+                    }
+                }
+            }
+            JSONObject()
+                .put("ok", false)
+                .put("filePath", targetPath)
+                .put("error", listOfNotNull(smbErr, webErr).joinToString(" · ").ifBlank { "Datei konnte nicht vom NAS gelöscht werden." })
+                .toString()
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("error", e.message ?: "Fehler beim Löschen auf FRITZ!NAS")
+                .toString()
+        }
+    }
+
     private fun inferFritzMediaKind(fileName: String, dirPath: String = ""): String {
         val lower = fileName.lowercase()
         val normDir = "/${dirPath.trim().replace('\\', '/').trim('/')}/".lowercase()

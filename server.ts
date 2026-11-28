@@ -21,6 +21,7 @@ import { isLocalLanHostnameOrIp, requestWithLocalTlsPolicy } from './src/server/
 import {
   browseSmbDirectories,
   cleanHostInput,
+  deleteSmbFile,
   evaluateFritzSeparatedTracks,
   getSmbVolumeStats,
   isLocalLanTargetStrict,
@@ -179,6 +180,7 @@ interface NasLibraryRecord {
   releaseDate?: string;
   originalTitle?: string;
   manualKindLock?: boolean;
+  episodes?: Array<{ season?: number; episode?: number; title?: string; nasPath?: string }>;
 }
 
 interface WatchHistoryExternalSeason {
@@ -6952,7 +6954,7 @@ app.put('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, res: 
   res.json({ item: buildLibraryClientPayload(catalog[idx]) });
 });
 
-// Admin / NAS Write-Access: Delete a NAS catalog entry (and its uploaded file if unreferenced)
+// Admin / NAS Write-Access: Delete a NAS catalog entry (and its uploaded web copy if unreferenced) — never deletes files directly on the NAS
 app.delete('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const adminUser = requireNasWriteAccess(req, res);
   if (!adminUser) return;
@@ -6987,7 +6989,6 @@ app.delete('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, re
   settings.knownCatalogIds = nextCatalog.map((item) => item.id);
   writeJsonAtomic('settings.json', settings, { allowShrink: true });
 
-  // Hochgeladene Dateien auf dem NAS mit aufräumen, falls nicht anderweitig referenziert
   if (
     target.uploadedFileName &&
     !nextCatalog.some((other) => other.uploadedFileName === target.uploadedFileName)
@@ -19140,6 +19141,169 @@ app.post('/api/nas/storage/read-file', async (req: Request, res: Response) => {
     password,
     domainOrWorkgroup: body.domainOrWorkgroup,
   }).catch((e) => ({ ok: false, filePath: targetPath, error: e instanceof Error ? e.message : 'Lesefehler' }));
+  res.json(result);
+});
+
+async function deletePhysicalNasFileTarget(params: {
+  protocol?: string;
+  host: string;
+  port?: string | number;
+  shareOrPath?: string;
+  username?: string;
+  password: string;
+  domainOrWorkgroup?: string;
+  useTls?: boolean;
+  targetPath: string;
+}): Promise<{
+  ok: boolean;
+  transport?: string;
+  shareName?: string;
+  filePath: string;
+  alreadyMissing?: boolean;
+  error?: string;
+}> {
+  const parsed = parseNasHostInput(params.host || '', params.port ? String(params.port) : '');
+  const host = parsed.hostname || cleanHostInput(params.host || '').hostname;
+  const protocol = (params.protocol || 'fritz_upnp').toLowerCase();
+  const cleanTarget = `/${(params.targetPath || '')
+    .trim()
+    .replace(/^smb:\/\/[^/]+/i, '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')}`;
+
+  if (!host || cleanTarget === '/') {
+    return { ok: false, filePath: cleanTarget, error: 'Host und gültiger Dateipfad erforderlich.' };
+  }
+
+  if (protocol === 'webdav') {
+    const useTls = typeof params.useTls === 'boolean' ? params.useTls : parsed.explicitScheme !== 'http';
+    const portNum = Number(params.port || parsed.port) || (useTls ? 5006 : 5005);
+    const scheme = useTls ? 'https' : 'http';
+    const portSuffix = (useTls && portNum === 443) || (!useTls && portNum === 80) ? '' : `:${portNum}`;
+    const settings = readJsonFile<NasSyncSettings>('settings.json', { syncMode: 'manual', lastScanTimestamp: null });
+    const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+    const activeCert = readCurrentSecurityCertificate(settings);
+    const authHeaders: Record<string, string> = {};
+    if (params.username || params.password) {
+      authHeaders.Authorization = `Basic ${Buffer.from(`${params.username || ''}:${params.password}`, 'utf8').toString('base64')}`;
+    }
+    try {
+      const encodedPath = cleanTarget
+        .split('/')
+        .map((seg, idx) => (idx === 0 ? '' : encodeURIComponent(seg)))
+        .join('/');
+      const delRes = await requestWithLocalTlsPolicy(`${scheme}://${host}${portSuffix}${encodedPath}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+        timeoutMs: 12000,
+        allowLocalSelfSignedTls,
+        customCaPem: activeCert?.pem ?? null,
+      });
+      if (delRes.status === 404 || delRes.status === 410) {
+        return { ok: true, transport: 'webdav', filePath: cleanTarget, alreadyMissing: true };
+      }
+      return {
+        ok: delRes.ok,
+        transport: 'webdav',
+        filePath: cleanTarget,
+        error: delRes.ok ? undefined : `WebDAV DELETE HTTP ${delRes.status}`,
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        transport: 'webdav',
+        filePath: cleanTarget,
+        error: e instanceof Error ? e.message : 'WebDAV-Löschfehler',
+      };
+    }
+  }
+
+  const smbRes = await deleteSmbFile({
+    host,
+    port: protocol === 'smb' ? sanitizeSmbPort(params.port || parsed.port) : 445,
+    targetPath: cleanTarget,
+    shareOrPath: params.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    username: params.username || '',
+    password: params.password,
+    domainOrWorkgroup: params.domainOrWorkgroup,
+  }).catch((e) => ({
+    ok: false,
+    filePath: cleanTarget,
+    error: e instanceof Error ? e.message : 'SMB-Löschfehler',
+  }));
+
+  if (smbRes.ok) {
+    return { ...smbRes, transport: 'smb' };
+  }
+
+  if (protocol === 'fritz_upnp' && params.password) {
+    const useTls = typeof params.useTls === 'boolean' ? params.useTls : parsed.explicitScheme === 'https';
+    const rawPortNum = Number(params.port || parsed.port) || (useTls ? 443 : 80);
+    const safeHttpPort = [445, 139, 21, 22, 5005, 5006, 49000, 49443].includes(rawPortNum)
+      ? useTls || rawPortNum === 49443
+        ? 443
+        : 80
+      : rawPortNum;
+    const settings = readJsonFile<NasSyncSettings>('settings.json', { syncMode: 'manual', lastScanTimestamp: null });
+    const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+    const activeCert = readCurrentSecurityCertificate(settings);
+    const client = new FritzBoxSessionClient({
+      host,
+      port: safeHttpPort,
+      useTls: useTls || safeHttpPort === 443,
+      username: params.username || '',
+      password: params.password,
+      allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    const fritzDel = await client.deleteFritzNasFile(cleanTarget).catch((e) => ({
+      ok: false,
+      filePath: cleanTarget,
+      error: e instanceof Error ? e.message : 'FRITZ!NAS Web-API Löschfehler',
+    }));
+    if (fritzDel.ok) {
+      return { ...fritzDel, transport: 'fritz_nas_api' };
+    }
+    return {
+      ok: false,
+      filePath: cleanTarget,
+      error: [smbRes.error, fritzDel.error].filter(Boolean).join(' · '),
+    };
+  }
+
+  return smbRes;
+}
+
+app.post('/api/nas/storage/delete-file', async (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    protocol?: string;
+    host?: string;
+    port?: string | number;
+    shareOrPath?: string;
+    username?: string;
+    password?: string;
+    secret?: string;
+    fritzPassword?: string;
+    domainOrWorkgroup?: string;
+    useTls?: boolean;
+    targetPath?: string;
+  };
+  const password = body.password ?? body.secret ?? body.fritzPassword ?? '';
+  const result = await deletePhysicalNasFileTarget({
+    protocol: body.protocol,
+    host: body.host || '',
+    port: body.port,
+    shareOrPath: body.shareOrPath,
+    username: body.username || '',
+    password,
+    domainOrWorkgroup: body.domainOrWorkgroup,
+    useTls: body.useTls,
+    targetPath: body.targetPath || '',
+  }).catch((e) => ({
+    ok: false,
+    filePath: body.targetPath || '/',
+    error: e instanceof Error ? e.message : 'NAS-Löschfehler',
+  }));
   res.json(result);
 });
 

@@ -1338,6 +1338,96 @@ export class FritzBoxSessionClient {
     return { ok: false, filePath, error: lastError };
   }
 
+  public async deleteFritzNasFile(
+    remoteFilePath: string
+  ): Promise<{ ok: boolean; filePath: string; alreadyMissing?: boolean; error?: string }> {
+    const cleanPath = (remoteFilePath.trim() || '/').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '') || '/';
+    if (cleanPath === '/') {
+      return { ok: false, filePath: cleanPath, error: 'Ungültiger FRITZ!NAS-Dateipfad zum Löschen.' };
+    }
+    const auth = await this.getValidSession(false);
+    if (!auth.ok || !auth.sid || auth.sid === EMPTY_SID) {
+      return {
+        ok: false,
+        filePath: cleanPath,
+        error: auth.error || 'Keine gültige FRITZ!Box SID vorhanden.',
+      };
+    }
+
+    const lastSlash = cleanPath.lastIndexOf('/');
+    const parentDir = lastSlash <= 0 ? '/' : cleanPath.slice(0, lastSlash);
+    const baseName = cleanPath.slice(lastSlash + 1);
+    const parentCandidates = Array.from(
+      new Set([
+        parentDir,
+        parentDir.replace(/^\/FRITZ\.NAS/i, '') || '/',
+      ])
+    );
+
+    let lastError = 'Löschen über FRITZ!NAS Web-API fehlgeschlagen.';
+    for (const dirCandidate of parentCandidates) {
+      const targetFull = dirCandidate === '/' ? `/${baseName}` : `${dirCandidate}/${baseName}`;
+      const attempts: Array<Record<string, string>> = [
+        {
+          xhr: '1',
+          lang: 'de',
+          sid: auth.sid,
+          c: 'files',
+          a: 'delete',
+          paths: JSON.stringify([targetFull]),
+          path: targetFull,
+          dir: dirCandidate,
+          name: baseName,
+        },
+        {
+          xhr: '1',
+          lang: 'de',
+          sid: auth.sid,
+          c: 'files',
+          a: 'del',
+          path: targetFull,
+          dir: dirCandidate,
+          name: baseName,
+        },
+      ];
+
+      for (const fields of attempts) {
+        try {
+          const res = await requestWithLocalTlsPolicy(`${this.effectiveWebBaseUrl}/nas/api/data.lua`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Origin: this.effectiveWebBaseUrl,
+              Referer: `${this.effectiveWebBaseUrl}/nas/`,
+            },
+            body: new URLSearchParams(fields).toString(),
+            timeoutMs: 6000,
+            allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+            customCaPem: this.customCaPem,
+          });
+          const trimmed = (res.body || '').trim();
+          if (res.ok && trimmed.startsWith('{')) {
+            const parsed = JSON.parse(trimmed) as { error?: unknown; status?: string };
+            const hasErr =
+              (parsed.error && parsed.error !== 0 && parsed.error !== '0' && parsed.error !== false) ||
+              parsed.status === 'error' ||
+              parsed.status === 'denied';
+            if (!hasErr) {
+              return { ok: true, filePath: cleanPath };
+            }
+            lastError = `FRITZ!NAS lehnte Löschen von „${baseName}“ ab (${String(parsed.error || parsed.status)}).`;
+          } else if (res.ok && !/login|denied/i.test(trimmed)) {
+            return { ok: true, filePath: cleanPath };
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : lastError;
+        }
+      }
+    }
+
+    return { ok: false, filePath: cleanPath, error: lastError };
+  }
+
   public async logout(): Promise<boolean> {
     const cached = sidMemoryCache.get(this.cacheKey);
     const sid = cached?.sid;

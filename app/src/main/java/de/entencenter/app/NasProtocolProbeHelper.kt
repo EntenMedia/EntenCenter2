@@ -3159,6 +3159,140 @@ object NasProtocolProbeHelper {
         }
     }
 
+    private fun smb2SetFileDispositionDelete(
+        sess: SmbSessionConn,
+        treeId: Long,
+        fileId: ByteArray
+    ): Long {
+        val body = ByteArray(33)
+        writeUInt16LE(body, 0, 33) // StructureSize
+        body[2] = 0x01 // SMB2_0_INFO_FILE
+        body[3] = 13   // FileDispositionInformation
+        writeUInt32LE(body, 4, 1L) // BufferLength
+        writeUInt16LE(body, 8, 96) // BufferOffset (64 + 32)
+        fileId.copyInto(body, 16, 0, 16)
+        body[32] = 0x01 // DeletePending = true
+        val msgId = sess.nextMsgId++
+        sess.output.write(wrapNetBios(buildSmb2Header(17, msgId, sess.sessionId, treeId, creditCharge = sess.cmdCreditCharge) + body))
+        sess.output.flush()
+        val resp = readNetBiosFrame(sess.input) ?: return 0xC0000001L
+        if (resp.size < 64) return 0xC0000001L
+        return readUInt32LE(resp, 8)
+    }
+
+    fun deleteSmbFileJson(
+        requestJson: String,
+        allowLocalSelfSignedTls: Boolean,
+        configureTrust: ((HttpURLConnection) -> Unit)? = null
+    ): String {
+        val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
+        val hostname = cleanHost(req.optString("host", "fritz.box"))
+        val port = sanitizeSmbPort(req.optInt("port", 445))
+        val username = req.optString("username", "").trim()
+        val password = req.optString("password", "").ifEmpty { req.optString("secret", "") }
+        val domain = req.optString("domainOrWorkgroup", "")
+        val shareHint = req.optString("shareOrPath", "FRITZ.NAS")
+        val rawTarget = req.optString("targetPath", "").trim().replace('\\', '/').replace(Regex("/+"), "/")
+        val targetPath = if (rawTarget.startsWith("/")) rawTarget else "/$rawTarget"
+
+        if (hostname.isEmpty() || targetPath == "/" || targetPath.endsWith("/")) {
+            return JSONObject().put("ok", false).put("filePath", targetPath)
+                .put("error", "Ungültiger Dateipfad zum Löschen auf dem NAS.").toString()
+        }
+        if (password.isEmpty()) {
+            return JSONObject().put("ok", false).put("requiresAuth", true).put("filePath", targetPath)
+                .put("error", "NAS-/FRITZ!Box-Passwort zum Löschen erforderlich.").toString()
+        }
+        val resolvedIp = try {
+            InetAddress.getByName(hostname).hostAddress ?: hostname
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false).put("filePath", targetPath)
+                .put("error", "DNS-Auflösung für $hostname fehlgeschlagen: ${e.message}").toString()
+        }
+        val isLan = isLocalLanTargetStrict(hostname, resolvedIp)
+        if (!isLan && req.optString("scope", "") != "vpn") {
+            return JSONObject().put("ok", false).put("filePath", targetPath)
+                .put("error", "Direktes SMB-Löschen über öffentliches Internet blockiert (VPN erforderlich).").toString()
+        }
+
+        val (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
+            hostname, resolvedIp, port, username, password, domain, 5000, allowLocalSelfSignedTls, configureTrust
+        )
+        if (sess == null) {
+            return JSONObject().put("ok", false).put("requiresAuth", true).put("filePath", targetPath)
+                .put("error", authErr ?: explainNtStatus(authStatus, shareHint)).toString()
+        }
+
+        return sess.use { s ->
+            val isFritz = hostname.contains("fritz", true) || req.optBoolean("isFritzBox", false)
+            val resolved = resolveSmbShareAndRelPath(s, hostname, resolvedIp, targetPath, shareHint, isFritz)
+                ?: return@use JSONObject().put("ok", false).put("filePath", targetPath)
+                    .put("error", "SMB-Freigabe auf $hostname nicht erreichbar.").toString()
+            val (shareName, tidAndRel) = resolved
+            val (treeId, relWinPath) = tidAndRel
+            if (relWinPath.isBlank()) {
+                return@use JSONObject().put("ok", false).put("filePath", targetPath)
+                    .put("error", "Dateiname fehlt im Zielpfad.").toString()
+            }
+
+            var (fid, cst, _) = smb2Create(s, treeId, relWinPath, 0x00110080L, 0x80L, 0x07L, 1L, 0x00000040L)
+            if (fid == null || cst != 0L) {
+                val alt = smb2Create(s, treeId, relWinPath, 0x00010080L, 0x80L, 0x07L, 1L, 0x00001040L)
+                fid = alt.first
+                cst = alt.second
+            }
+            if (cst == 0xC0000034L || cst == 0xC000003AL) {
+                return@use JSONObject()
+                    .put("ok", true)
+                    .put("transport", "smb")
+                    .put("shareName", shareName)
+                    .put("filePath", targetPath)
+                    .put("alreadyMissing", true)
+                    .toString()
+            }
+            if (fid == null || cst != 0L) {
+                return@use JSONObject().put("ok", false)
+                    .put("shareName", shareName)
+                    .put("filePath", targetPath)
+                    .put("error", explainNtStatus(cst, shareName))
+                    .toString()
+            }
+
+            val setSt = smb2SetFileDispositionDelete(s, treeId, fid)
+            smb2Close(s, treeId, fid)
+
+            if (setSt != 0L) {
+                val (delFid, delSt, _) = smb2Create(s, treeId, relWinPath, 0x00010000L, 0x80L, 0x07L, 1L, 0x00001040L)
+                if (delFid != null) smb2Close(s, treeId, delFid)
+                else if (delSt != 0xC0000034L && delSt != 0xC000003AL) {
+                    return@use JSONObject().put("ok", false)
+                        .put("shareName", shareName)
+                        .put("filePath", targetPath)
+                        .put("error", explainNtStatus(if (setSt != 0L) setSt else delSt, shareName))
+                        .toString()
+                }
+            }
+
+            val (verifyFid, verifySt, _) = smb2Create(s, treeId, relWinPath, 0x00000080L, 0x80L, 0x07L, 1L, 0x00000040L)
+            if (verifyFid != null && verifySt == 0L) {
+                smb2Close(s, treeId, verifyFid)
+                return@use JSONObject().put("ok", false)
+                    .put("shareName", shareName)
+                    .put("filePath", targetPath)
+                    .put("error", "Datei „$targetPath“ konnte auf „$shareName“ nicht gelöscht werden.")
+                    .toString()
+            }
+
+            JSONObject()
+                .put("ok", true)
+                .put("transport", "smb")
+                .put("shareName", shareName)
+                .put("filePath", targetPath)
+                .put("alreadyMissing", false)
+                .toString()
+        }
+    }
+
     fun scanSmbFoldersForMediaJson(
         requestJson: String,
         allowLocalSelfSignedTls: Boolean,

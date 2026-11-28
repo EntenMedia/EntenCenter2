@@ -2024,6 +2024,140 @@ export async function readSmbFile(params: {
   }
 }
 
+async function smb2SetFileDispositionDelete(
+  sess: OpenSmb2Session,
+  treeId: number,
+  fileId: Buffer
+): Promise<number> {
+  const msgId = sess.nextMsgId++;
+  const infoPayload = Buffer.from([0x01]); // FileDispositionInformation: DeletePending = TRUE
+  const bodyFixed = Buffer.alloc(32);
+  bodyFixed.writeUInt16LE(33, 0); // StructureSize
+  bodyFixed.writeUInt8(0x01, 2); // InfoType: SMB2_0_INFO_FILE
+  bodyFixed.writeUInt8(13, 3); // FileInfoClass: FileDispositionInformation (0x0d)
+  bodyFixed.writeUInt32LE(infoPayload.length, 4); // BufferLength
+  bodyFixed.writeUInt16LE(64 + 32, 8); // BufferOffset
+  bodyFixed.writeUInt16LE(0, 10); // Reserved
+  bodyFixed.writeUInt32LE(0, 12); // AdditionalInformation
+  fileId.copy(bodyFixed, 16, 0, 16);
+
+  const hdr = buildSmb2Header({
+    command: 0x0011, // SMB2 SET_INFO
+    messageId: msgId,
+    sessionId: sess.sessionId,
+    treeId,
+    creditCharge: sess.creditCharge,
+  });
+  sess.socket.write(wrapNetBiosFrame(Buffer.concat([hdr, bodyFixed, infoPayload])));
+  const resp = await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs);
+  if (resp.length < 64) return 0xc0000001;
+  return resp.readUInt32LE(8) >>> 0;
+}
+
+export async function deleteSmbFile(params: {
+  host: string;
+  port?: number;
+  targetPath: string;
+  shareOrPath?: string;
+  username?: string;
+  password: string;
+  domainOrWorkgroup?: string;
+}): Promise<{
+  ok: boolean;
+  shareName?: string;
+  filePath: string;
+  alreadyMissing?: boolean;
+  error?: string;
+}> {
+  const cleanTarget = `/${params.targetPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  if (!params.password) {
+    return { ok: false, filePath: cleanTarget, error: 'SMB-Passwort zum Löschen auf dem NAS erforderlich.' };
+  }
+  const dnsRes = await resolveHostIp(params.host);
+  if (!dnsRes.ok || !dnsRes.ip) {
+    return { ok: false, filePath: cleanTarget, error: dnsRes.error || 'DNS fehlgeschlagen.' };
+  }
+  const sessRes = await openBestSmb2SessionWithRetries({
+    hostname: params.host,
+    resolvedIp: dnsRes.ip,
+    port: sanitizeSmbPort(params.port),
+    username: params.username,
+    password: params.password,
+    domainOrWorkgroup: params.domainOrWorkgroup,
+    timeoutMs: 5000,
+  });
+  if (!sessRes.session) {
+    return { ok: false, filePath: cleanTarget, error: sessRes.error || 'SMB-Anmeldung abgelehnt.' };
+  }
+  const sess = sessRes.session;
+  try {
+    const resolved = await resolveSmbTreeAndRel(sess, params.host, dnsRes.ip, cleanTarget, params.shareOrPath);
+    if (!resolved || !resolved.relWinPath) {
+      return { ok: false, filePath: cleanTarget, error: 'Zielpfad/SMB-Freigabe ungültig.' };
+    }
+
+    // 1. Datei mit DELETE-Zugriff öffnen und über FileDispositionInformation + FILE_DELETE_ON_CLOSE löschen
+    let cr = await smb2Create(sess, resolved.treeId, resolved.relWinPath, 0x00110080, 0x80, 1, 0x40);
+    if (!cr.fileId || cr.status !== 0) {
+      cr = await smb2Create(sess, resolved.treeId, resolved.relWinPath, 0x00010080, 0x80, 1, 0x1040);
+    }
+    if (cr.status === 0xc0000034 || cr.status === 0xc000003a) {
+      return {
+        ok: true,
+        shareName: resolved.shareName,
+        filePath: cleanTarget,
+        alreadyMissing: true,
+      };
+    }
+    if (!cr.fileId || cr.status !== 0) {
+      return {
+        ok: false,
+        shareName: resolved.shareName,
+        filePath: cleanTarget,
+        error: explainNtStatusGerman(cr.status, resolved.shareName),
+      };
+    }
+
+    const setSt = await smb2SetFileDispositionDelete(sess, resolved.treeId, cr.fileId);
+    await smb2Close(sess, resolved.treeId, cr.fileId);
+
+    // 2. Falls SET_INFO abgelehnt wurde, direktes FILE_DELETE_ON_CLOSE versuchen
+    if (setSt !== 0) {
+      const delOpen = await smb2Create(sess, resolved.treeId, resolved.relWinPath, 0x00010000, 0x80, 1, 0x1040);
+      if (delOpen.fileId) {
+        await smb2Close(sess, resolved.treeId, delOpen.fileId);
+      } else if (delOpen.status !== 0xc0000034 && delOpen.status !== 0xc000003a) {
+        return {
+          ok: false,
+          shareName: resolved.shareName,
+          filePath: cleanTarget,
+          error: explainNtStatusGerman(setSt || delOpen.status, resolved.shareName),
+        };
+      }
+    }
+
+    // 3. Verifizieren, dass die Datei tatsächlich nicht mehr vorhanden ist
+    const verify = await smb2Create(sess, resolved.treeId, resolved.relWinPath, 0x00000080, 0x80, 1, 0x40);
+    if (verify.fileId && verify.status === 0) {
+      await smb2Close(sess, resolved.treeId, verify.fileId);
+      return {
+        ok: false,
+        shareName: resolved.shareName,
+        filePath: cleanTarget,
+        error: `Datei „${cleanTarget}“ konnte auf „${resolved.shareName}“ nicht gelöscht werden (Schreib-/Löschrechte prüfen).`,
+      };
+    }
+
+    return {
+      ok: true,
+      shareName: resolved.shareName,
+      filePath: cleanTarget,
+    };
+  } finally {
+    sess.socket.destroy();
+  }
+}
+
 export interface SmbVolumeStatsResult {
   ok: boolean;
   shareName?: string;

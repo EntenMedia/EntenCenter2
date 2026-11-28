@@ -2240,6 +2240,18 @@ class MainActivity : ComponentActivity() {
 
         @Keep
         @JavascriptInterface
+        fun deleteNasFile(requestJson: String?): String {
+            val raw = requestJson ?: "{}"
+            val req = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+            return if (isFritzProtocolRequest(req)) {
+                FritzBoxSessionHelper.deleteFritzNasFileJson(raw, getAllowSelfSignedFlag(), ::configureHttpUrlConnectionTrust)
+            } else {
+                NasProtocolProbeHelper.deleteSmbFileJson(raw, getAllowSelfSignedFlag(), ::configureHttpUrlConnectionTrust)
+            }
+        }
+
+        @Keep
+        @JavascriptInterface
         fun startAsyncNasBridgeOp(callId: String?, op: String?, requestJson: String?): Boolean {
             val cleanCallId = callId?.trim() ?: ""
             val cleanOp = op?.trim() ?: ""
@@ -2250,6 +2262,7 @@ class MainActivity : ComponentActivity() {
                     when (cleanOp) {
                         "readNasFile" -> readNasFile(raw)
                         "writeNasFile" -> writeNasFile(raw)
+                        "deleteNasFile" -> deleteNasFile(raw)
                         "browseNasDirectories" -> browseNasDirectories(raw)
                         "browseFritzNasDirectories" -> browseFritzNasDirectories(raw)
                         else -> JSONObject().put("ok", false).put("error", "Unbekannte Bridge-Operation: $cleanOp").toString()

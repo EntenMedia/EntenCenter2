@@ -29,6 +29,7 @@ import type {
   NasSavedCollection,
   NasScanFolderSettings,
   NasSecurityCertificateInfo,
+  NasStorageDeleteFileResult,
   NasStorageReadFileResult,
   NasStorageWriteFileResult,
   NasUser,
@@ -238,6 +239,7 @@ interface AndroidBridgeWindow extends Window {
     wakeNasDevice?: (requestJson: string) => string;
     writeNasFile?: (requestJson: string) => string;
     readNasFile?: (requestJson: string) => string;
+    deleteNasFile?: (requestJson: string) => string;
     scanNasMediaFolders?: (requestJson: string) => string;
     getLocalNasStreamUrl?: (requestJson: string) => string;
     getNasStorageStats?: (requestJson: string) => string;
@@ -287,7 +289,7 @@ function ensureAsyncNasBridgeResolver(): void {
 }
 
 async function invokeAndroidNasBridgeOp(
-  op: 'readNasFile' | 'writeNasFile' | 'browseNasDirectories' | 'browseFritzNasDirectories',
+  op: 'readNasFile' | 'writeNasFile' | 'deleteNasFile' | 'browseNasDirectories' | 'browseFritzNasDirectories',
   payloadJson: string,
   syncFallback: () => string | undefined
 ): Promise<string> {
@@ -5314,6 +5316,88 @@ export async function readFileFromNasBridge(
     ok: false,
     filePath: cleanTargetPath,
     error: 'Direktes Lesen vom NAS in dieser Umgebung nicht verfügbar.',
+  };
+}
+
+export async function deleteFileFromNasBridge(
+  target: NasFileBridgeTarget & { targetPath: string }
+): Promise<NasStorageDeleteFileResult> {
+  const cleanHost = cleanHostOnly(target.host);
+  const effectivePass = target.password ?? target.secret ?? target.fritzPassword ?? '';
+  const strippedTarget = target.targetPath
+    .trim()
+    .replace(/^smb:\/\/[^/]+/i, '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+  const cleanTargetPath = `/${strippedTarget}`;
+  if (!strippedTarget) {
+    return { ok: false, filePath: '/', error: 'Ungültiger NAS-Dateipfad zum Löschen.' };
+  }
+  const targetProto = target.protocol ?? 'fritz_upnp';
+  const safePort = sanitizeNasPortForProtocol(targetProto, target.port, target.useTls);
+  const payload = {
+    protocol: targetProto,
+    host: cleanHost,
+    port: safePort,
+    shareOrPath: target.shareOrPath ?? (targetProto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    username: target.username?.trim() ?? '',
+    password: effectivePass,
+    secret: effectivePass,
+    fritzPassword: target.fritzPassword ?? effectivePass,
+    domainOrWorkgroup: target.domainOrWorkgroup ?? '',
+    useTls: Boolean(target.useTls),
+    targetPath: cleanTargetPath,
+  };
+
+  if (isNativeAndroidShell()) {
+    try {
+      const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+      if (bridge?.deleteNasFile) {
+        const serialized = JSON.stringify(payload);
+        const raw = await invokeAndroidNasBridgeOp('deleteNasFile', serialized, () =>
+          bridge.deleteNasFile?.(serialized)
+        );
+        if (raw) {
+          return JSON.parse(raw) as NasStorageDeleteFileResult;
+        }
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        filePath: cleanTargetPath,
+        error: err instanceof Error ? err.message : 'Native Android NAS-Löschfehler',
+      };
+    }
+  }
+
+  const base = target.serverBaseUrl ? normalizeNasBaseUrl(target.serverBaseUrl) : getNasBaseUrl();
+  if (!isNativeAndroidShell() || base) {
+    const endpoint = base ? `${base}/api/nas/storage/delete-file` : '/api/nas/storage/delete-file';
+    try {
+      const res = await nasFetch(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        15000
+      );
+      const data = (await res.json().catch(() => null)) as NasStorageDeleteFileResult | null;
+      if (data && typeof data.ok === 'boolean') return data;
+    } catch (err) {
+      return {
+        ok: false,
+        filePath: cleanTargetPath,
+        error: err instanceof Error ? err.message : 'Server-NAS-Löschfehler',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    filePath: cleanTargetPath,
+    error: 'Direktes Löschen auf dem NAS erfordert die Android-APK oder ein aktives EntenCenter-Backend.',
   };
 }
 

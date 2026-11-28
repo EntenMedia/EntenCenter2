@@ -798,6 +798,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [errorReportSubmitting, setErrorReportSubmitting] = useState(false);
   const [errorReportFormError, setErrorReportFormError] = useState<string | null>(null);
   const [errorReportFeedback, setErrorReportFeedback] = useState<string | null>(null);
+  const [offlineDeleteInfo, setOfflineDeleteInfo] = useState<string | null>(null);
   const speechRecRef = React.useRef<{
     stop: () => void;
     abort?: () => void;
@@ -812,6 +813,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       setManualSearchOpen(false);
       setWatchDateTarget(null);
       setErrorReportTarget(null);
+      setOfflineDeleteInfo(null);
       setShowAskDuckInfo(false);
       setSearchQuery('');
       setSelectedGenre('all');
@@ -1171,6 +1173,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   useEffect(() => {
     setErrorReportFeedback(null);
+    setOfflineDeleteInfo(null);
     if (!selectedMediaId) {
       setCoverPickerOpen(false);
       setManualSearchOpen(false);
@@ -5203,9 +5206,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             {onDeleteOffline && (
                               <button
                                 type="button"
-                                onClick={() => onDeleteOffline(mainOfflineKey)}
-                                title="Heruntergeladene Offline-Datei vom Gerät löschen"
-                                aria-label="Offline-Download löschen"
+                                onClick={() => {
+                                  onDeleteOffline(mainOfflineKey);
+                                  setOfflineDeleteInfo(
+                                    'Titel wurde nur aus deiner eigenen Ansicht entfernt – die Datei auf dem NAS bleibt erhalten.'
+                                  );
+                                }}
+                                title="Titel nur aus deiner eigenen Ansicht löschen (Datei auf dem NAS bleibt erhalten)"
+                                aria-label="Titel nur aus eigener Ansicht löschen (nicht auf dem NAS)"
                                 className="p-2 rounded-lg bg-[#0B0E14] hover:bg-rose-950/70 border border-slate-700 hover:border-rose-500/50 text-slate-400 hover:text-rose-300 transition-colors shrink-0"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
@@ -5271,6 +5279,45 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     </button>
                   </div>
                 </div>
+                {(() => {
+                  const targetEpisodeForMain =
+                    selectedMedia.kind === 'series' && selectedMedia.episodes?.length
+                      ? (selectedMedia.episodes.find(
+                          (ep) =>
+                            ep.season === selectedMedia.currentEpisode?.season &&
+                            ep.episode === selectedMedia.currentEpisode?.episode
+                        ) ?? selectedMedia.episodes[0])
+                      : undefined;
+                  const mainKey = makeOfflineDownloadKey(selectedMedia.id, targetEpisodeForMain);
+                  if (!offlineDownloads[mainKey] || !onDeleteOffline) return null;
+                  return (
+                    <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      <span>
+                        Info: Der Lösch-Button entfernt den Titel nur aus deiner eigenen Ansicht – nicht auf dem NAS.
+                      </span>
+                    </p>
+                  );
+                })()}
+                {offlineDeleteInfo && (
+                  <div
+                    role="status"
+                    className="text-xs text-sky-200 bg-sky-950/40 border border-sky-500/40 rounded-lg px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      <span>{offlineDeleteInfo}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setOfflineDeleteInfo(null)}
+                      aria-label="Info schließen"
+                      className="text-sky-300 hover:text-white shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
                 {errorReportFeedback && (
                   <div
                     role="status"

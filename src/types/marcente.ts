@@ -1906,6 +1906,17 @@ export interface NasStorageReadFileResult {
   error?: string;
 }
 
+export interface NasStorageDeleteFileResult {
+  ok: boolean;
+  transport?: string;
+  shareName?: string;
+  filePath?: string;
+  alreadyMissing?: boolean;
+  requiresAuth?: boolean;
+  message?: string;
+  error?: string;
+}
+
 export interface NasScannedMediaFile {
   name: string;
   path: string;
