@@ -3946,21 +3946,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 <Cast className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
               </button>
 
-              <button
-                type="button"
-                onClick={() => setActiveSheet((prev) => (prev === 'queue' ? 'none' : 'queue'))}
-                aria-expanded={activeSheet === 'queue'}
-                aria-label={`Warteschlange (${queue.length})`}
-                title={`Warteschlange (${queue.length})`}
-                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
-                  activeSheet === 'queue'
-                    ? 'bg-amber-400 border-amber-300 text-slate-950'
-                    : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                }`}
-              >
-                <ListVideo className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-              </button>
-
               <LiveClockBadge
                 variant="player"
                 sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
@@ -4277,146 +4262,163 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               )}
             </div>
 
-            {/* Qualität, Tonspur & Untertitel unten rechts */}
-            {item.kind !== 'image' && (
-              <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 text-xs">
-                {isUploadedVideo && videoQualitySummary.tierLabel && (
-                  <span
-                    title={
-                      videoQualitySummary.dimensionsLabel
-                        ? `Videoqualität: ${videoQualitySummary.tierLabel} (${videoQualitySummary.dimensionsLabel})`
-                        : `Videoqualität: ${videoQualitySummary.tierLabel}`
-                    }
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/75 border border-slate-700 font-mono font-semibold text-white tabular-nums shrink-0"
-                  >
-                    <span>{videoQualitySummary.tierLabel}</span>
-                    {videoQualitySummary.nextUpscaleTier && (
-                      <span className="text-amber-300">→ {videoQualitySummary.nextUpscaleTier}</span>
-                    )}
-                  </span>
-                )}
+            {/* Qualität, Tonspur, Untertitel & Warteschlange unten rechts */}
+            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 text-xs">
+              {item.kind !== 'image' && (
+                <>
+                  {isUploadedVideo && videoQualitySummary.tierLabel && (
+                    <span
+                      title={
+                        videoQualitySummary.dimensionsLabel
+                          ? `Videoqualität: ${videoQualitySummary.tierLabel} (${videoQualitySummary.dimensionsLabel})`
+                          : `Videoqualität: ${videoQualitySummary.tierLabel}`
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/75 border border-slate-700 font-mono font-semibold text-white tabular-nums shrink-0"
+                    >
+                      <span>{videoQualitySummary.tierLabel}</span>
+                      {videoQualitySummary.nextUpscaleTier && (
+                        <span className="text-amber-300">→ {videoQualitySummary.nextUpscaleTier}</span>
+                      )}
+                    </span>
+                  )}
 
-                {isTouchDevice ? (
-                  <button
-                    type="button"
-                    onClick={() => setActiveSheet((prev) => (prev === 'tracks' ? 'none' : 'tracks'))}
-                    aria-expanded={activeSheet === 'tracks'}
-                    className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                      activeSheet === 'tracks'
-                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                        : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
-                    }`}
-                  >
-                    <SlidersHorizontal className="w-4 h-4" />
-                    <span>Ton &amp; UT</span>
-                    {totalAudioTrackCount > 0 && (
-                      <span
-                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
-                          activeSheet === 'tracks'
-                            ? 'bg-slate-950/15 text-slate-950'
-                            : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
-                        }`}
-                      >
-                        {activeAudioTrackOrdinal}/{totalAudioTrackCount}
-                      </span>
-                    )}
-                  </button>
-                ) : (
-                  <>
-                    <div className="flex items-center gap-1.5 text-slate-200">
-                      <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+                  {isTouchDevice ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveSheet((prev) => (prev === 'tracks' ? 'none' : 'tracks'))}
+                      aria-expanded={activeSheet === 'tracks'}
+                      className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                        activeSheet === 'tracks'
+                          ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                          : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-4 h-4" />
+                      <span>Ton &amp; UT</span>
                       {totalAudioTrackCount > 0 && (
                         <span
-                          title={`${totalAudioTrackCount} ${totalAudioTrackCount === 1 ? 'Tonspur' : 'Tonspuren'} verfügbar · Aktiv: ${activeAudioDisplayLabel}`}
-                          className="font-mono text-[11px] font-semibold px-2 py-1 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-300 tabular-nums shrink-0"
+                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                            activeSheet === 'tracks'
+                              ? 'bg-slate-950/15 text-slate-950'
+                              : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                          }`}
                         >
                           {activeAudioTrackOrdinal}/{totalAudioTrackCount}
                         </span>
                       )}
-                    {totalAudioTrackCount > 1 ? (
-                      <select
-                        aria-label="Tonspur auswählen"
-                        value={
-                          unifiedAudioTracks.options.find((o) => o.selected)?.value ??
-                          unifiedAudioTracks.options[0]?.value ??
-                          ''
-                        }
-                        onChange={(e) => handleSelectUnifiedAudioTrack(e.target.value)}
-                        className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
-                      >
-                        {unifiedAudioTracks.options.map((track) => (
-                          <option key={track.value} value={track.value}>
-                            {track.label}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <span className="px-2.5 py-1.5 rounded-xl bg-black/75 border border-slate-800 text-xs text-slate-200">
-                        Ton: {activeAudioDisplayLabel}
-                      </span>
-                    )}
-                  </div>
-
-                  <label className="flex items-center gap-1.5 text-slate-200">
-                    <Subtitles className="w-4 h-4 text-slate-400" />
-                    <select
-                      value={
-                        nativeVideoActive && nativeVideoTracks.subtitle.length > 0
-                          ? (() => {
-                              const found = nativeVideoTracks.subtitle.find((t) => t.selected);
-                              return found ? `${found.groupIndex}:${found.trackIndex}` : 'Aus';
-                            })()
-                          : selectedSub
-                      }
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        if (nativeVideoActive && nativeVideoTracks.subtitle.length > 0) {
-                          if (val === 'Aus') {
-                            setSelectedSub('Aus');
-                            controlNativeInAppVideoPlayback({
-                              action: 'selectsubtitletrack',
-                              groupIndex: -1,
-                              trackIndex: -1,
-                            });
-                          } else {
-                            const [g, t] = val.split(':').map(Number);
-                            const matched = nativeVideoTracks.subtitle.find(
-                              (tr) => tr.groupIndex === g && tr.trackIndex === t
-                            );
-                            if (matched) setSelectedSub(matched.label);
-                            controlNativeInAppVideoPlayback({
-                              action: 'selectsubtitletrack',
-                              groupIndex: g,
-                              trackIndex: t,
-                            });
+                    </button>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-1.5 text-slate-200">
+                        <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+                        {totalAudioTrackCount > 0 && (
+                          <span
+                            title={`${totalAudioTrackCount} ${totalAudioTrackCount === 1 ? 'Tonspur' : 'Tonspuren'} verfügbar · Aktiv: ${activeAudioDisplayLabel}`}
+                            className="font-mono text-[11px] font-semibold px-2 py-1 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-300 tabular-nums shrink-0"
+                          >
+                            {activeAudioTrackOrdinal}/{totalAudioTrackCount}
+                          </span>
+                        )}
+                      {totalAudioTrackCount > 1 ? (
+                        <select
+                          aria-label="Tonspur auswählen"
+                          value={
+                            unifiedAudioTracks.options.find((o) => o.selected)?.value ??
+                            unifiedAudioTracks.options[0]?.value ??
+                            ''
                           }
-                        } else {
-                          setSelectedSub(val);
-                        }
-                      }}
-                      className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
-                    >
-                      <option value="Aus">Untertitel: Aus</option>
-                      {nativeVideoActive && nativeVideoTracks.subtitle.length > 0
-                        ? nativeVideoTracks.subtitle.map((sub) => (
-                            <option
-                              key={`${sub.groupIndex}:${sub.trackIndex}`}
-                              value={`${sub.groupIndex}:${sub.trackIndex}`}
-                            >
-                              {sub.label}
-                            </option>
-                          ))
-                        : item.subtitles.map((sub) => (
-                            <option key={sub} value={sub}>
-                              {sub}
+                          onChange={(e) => handleSelectUnifiedAudioTrack(e.target.value)}
+                          className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
+                        >
+                          {unifiedAudioTracks.options.map((track) => (
+                            <option key={track.value} value={track.value}>
+                              {track.label}
                             </option>
                           ))}
-                    </select>
-                  </label>
+                        </select>
+                      ) : (
+                        <span className="px-2.5 py-1.5 rounded-xl bg-black/75 border border-slate-800 text-xs text-slate-200">
+                          Ton: {activeAudioDisplayLabel}
+                        </span>
+                      )}
+                    </div>
+
+                    <label className="flex items-center gap-1.5 text-slate-200">
+                      <Subtitles className="w-4 h-4 text-slate-400" />
+                      <select
+                        value={
+                          nativeVideoActive && nativeVideoTracks.subtitle.length > 0
+                            ? (() => {
+                                const found = nativeVideoTracks.subtitle.find((t) => t.selected);
+                                return found ? `${found.groupIndex}:${found.trackIndex}` : 'Aus';
+                              })()
+                            : selectedSub
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (nativeVideoActive && nativeVideoTracks.subtitle.length > 0) {
+                            if (val === 'Aus') {
+                              setSelectedSub('Aus');
+                              controlNativeInAppVideoPlayback({
+                                action: 'selectsubtitletrack',
+                                groupIndex: -1,
+                                trackIndex: -1,
+                              });
+                            } else {
+                              const [g, t] = val.split(':').map(Number);
+                              const matched = nativeVideoTracks.subtitle.find(
+                                (tr) => tr.groupIndex === g && tr.trackIndex === t
+                              );
+                              if (matched) setSelectedSub(matched.label);
+                              controlNativeInAppVideoPlayback({
+                                action: 'selectsubtitletrack',
+                                groupIndex: g,
+                                trackIndex: t,
+                              });
+                            }
+                          } else {
+                            setSelectedSub(val);
+                          }
+                        }}
+                        className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
+                      >
+                        <option value="Aus">Untertitel: Aus</option>
+                        {nativeVideoActive && nativeVideoTracks.subtitle.length > 0
+                          ? nativeVideoTracks.subtitle.map((sub) => (
+                              <option
+                                key={`${sub.groupIndex}:${sub.trackIndex}`}
+                                value={`${sub.groupIndex}:${sub.trackIndex}`}
+                              >
+                                {sub.label}
+                              </option>
+                            ))
+                          : item.subtitles.map((sub) => (
+                              <option key={sub} value={sub}>
+                                {sub}
+                              </option>
+                            ))}
+                      </select>
+                    </label>
+                  </>
+                )}
                 </>
               )}
-              </div>
-            )}
+
+              <button
+                type="button"
+                onClick={() => setActiveSheet((prev) => (prev === 'queue' ? 'none' : 'queue'))}
+                aria-expanded={activeSheet === 'queue'}
+                aria-label={`Warteschlange (${queue.length})`}
+                title={`Warteschlange (${queue.length})`}
+                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+                  activeSheet === 'queue'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
+                    : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+                }`}
+              >
+                <ListVideo className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+              </button>
+            </div>
           </div>
 
           {isTv && activeSheet === 'none' && (

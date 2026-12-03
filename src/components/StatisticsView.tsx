@@ -800,37 +800,78 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
                 )}
               </div>
 
-              {(recommendations.analysis.threeStarFavorites?.length ||
+              {(recommendations.analysis.contentProfileSummary ||
+                recommendations.analysis.threeStarFavorites?.length ||
                 recommendations.analysis.narrativeThemes?.length ||
+                recommendations.analysis.watchedContentInsights?.length ||
                 recommendations.analysis.zeroStarExcluded?.length) && (
-                <div className="md:col-span-2 pt-2 mt-1 border-t border-slate-800/70 flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
-                  {recommendations.analysis.threeStarFavorites &&
-                    recommendations.analysis.threeStarFavorites.length > 0 && (
-                      <p className="text-slate-400">
-                        3-Sterne-Favoriten (3,5×):{' '}
-                        <span className="text-amber-300 font-medium">
-                          {recommendations.analysis.threeStarFavorites.join(', ')}
-                        </span>
-                      </p>
+                <div className="md:col-span-2 pt-2.5 mt-1 border-t border-slate-800/70 space-y-2 text-xs">
+                  {recommendations.analysis.contentProfileSummary && (
+                    <p className="text-slate-300 leading-relaxed">
+                      <span className="text-amber-300 font-medium">Inhaltliche Auswertung:</span>{' '}
+                      {recommendations.analysis.contentProfileSummary}
+                    </p>
+                  )}
+
+                  {recommendations.analysis.watchedContentInsights &&
+                    recommendations.analysis.watchedContentInsights.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {recommendations.analysis.watchedContentInsights.slice(0, 4).map((insight) => (
+                          <div
+                            key={`stat-insight-${insight.title}`}
+                            className="rounded-lg border border-slate-800/80 bg-[#121722]/75 px-3 py-2 space-y-0.5"
+                          >
+                            <p className="text-slate-100 font-medium truncate">
+                              „{insight.title}“{' '}
+                              <span className="text-slate-400 font-normal">
+                                ({insight.kind === 'series' ? 'Serie' : 'Film'}
+                                {insight.rating === 3 ? ' · 3★' : ''})
+                              </span>
+                            </p>
+                            {insight.themes.length > 0 && (
+                              <p className="text-[11px] text-amber-300/90 truncate">
+                                Themen: {insight.themes.join(' · ')}
+                              </p>
+                            )}
+                            {insight.contentFocus && (
+                              <p className="text-[11px] text-slate-400 line-clamp-2 leading-snug">
+                                {insight.contentFocus}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
                     )}
-                  {recommendations.analysis.narrativeThemes &&
-                    recommendations.analysis.narrativeThemes.length > 0 && (
-                      <p className="text-slate-400">
-                        Themen aus Inhaltsangaben:{' '}
-                        <span className="text-slate-200 font-medium">
-                          {recommendations.analysis.narrativeThemes.join(' · ')}
-                        </span>
-                      </p>
-                    )}
-                  {recommendations.analysis.zeroStarExcluded &&
-                    recommendations.analysis.zeroStarExcluded.length > 0 && (
-                      <p className="text-slate-400">
-                        0-Sterne-Ausschluss (0×):{' '}
-                        <span className="text-rose-300">
-                          {recommendations.analysis.zeroStarExcluded.join(', ')}
-                        </span>
-                      </p>
-                    )}
+
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+                    {recommendations.analysis.threeStarFavorites &&
+                      recommendations.analysis.threeStarFavorites.length > 0 && (
+                        <p className="text-slate-400">
+                          3-Sterne-Favoriten (3,5×):{' '}
+                          <span className="text-amber-300 font-medium">
+                            {recommendations.analysis.threeStarFavorites.join(', ')}
+                          </span>
+                        </p>
+                      )}
+                    {recommendations.analysis.narrativeThemes &&
+                      recommendations.analysis.narrativeThemes.length > 0 && (
+                        <p className="text-slate-400">
+                          Themen aus Inhaltsangaben:{' '}
+                          <span className="text-slate-200 font-medium">
+                            {recommendations.analysis.narrativeThemes.join(' · ')}
+                          </span>
+                        </p>
+                      )}
+                    {recommendations.analysis.zeroStarExcluded &&
+                      recommendations.analysis.zeroStarExcluded.length > 0 && (
+                        <p className="text-slate-400">
+                          0-Sterne-Ausschluss (0×):{' '}
+                          <span className="text-rose-300">
+                            {recommendations.analysis.zeroStarExcluded.join(', ')}
+                          </span>
+                        </p>
+                      )}
+                  </div>
                 </div>
               )}
             </div>

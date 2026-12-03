@@ -743,6 +743,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [askDuckResult, setAskDuckResult] = useState<AskDuckResponse | null>(null);
   const [askDuckActionFeedback, setAskDuckActionFeedback] = useState<string | null>(null);
   const [showAskDuckInfo, setShowAskDuckInfo] = useState(false);
+  const [showRecommendationsInfo, setShowRecommendationsInfo] = useState(false);
   const [savingCollection, setSavingCollection] = useState(false);
   const [batchAddingWatchlist, setBatchAddingWatchlist] = useState(false);
   const [isVoiceListening, setIsVoiceListening] = useState(false);
@@ -2002,8 +2003,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
       return combined.slice(0, 6).map((item) => ({
         item,
-        reason: `Empfohlen anhand deines NAS-Katalogs (${item.genre})`,
+        reason: `Empfohlen anhand der Handlung in deinem NAS-Katalog (${item.genre})`,
         matchedSignals: [] as string[],
+        matchedThemes: [] as string[],
+        matchedReferenceTitles: [] as string[],
       }));
     }
     return recommendations.items
@@ -2014,14 +2017,21 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               item: match,
               reason: rec.reason,
               matchedSignals: rec.matchedSignals ?? [],
+              matchedThemes: rec.matchedThemes ?? [],
+              matchedReferenceTitles: rec.matchedReferenceTitles ?? [],
             }
           : null;
       })
       .filter(
         (
           entry
-        ): entry is { item: NasMediaItem; reason: string; matchedSignals: string[] } =>
-          entry !== null
+        ): entry is {
+          item: NasMediaItem;
+          reason: string;
+          matchedSignals: string[];
+          matchedThemes: string[];
+          matchedReferenceTitles: string[];
+        } => entry !== null
       );
   }, [recommendations, items]);
 
@@ -3416,36 +3426,80 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
         <p className="text-sm text-slate-200 leading-relaxed">
           {recommendations?.duckSummary ??
-            'Der Enten-Assistent wertet dein bisheriges NAS-Nutzungsverhalten sowie deine angeschauten Inhalte aus und empfiehlt dir darauf basierend passende Filme und Serien.'}
+            'Der Enten-Assistent wertet die konkreten Handlungen und Themen deiner angeschauten Filme und Serien sowie dein Nutzungsverhalten aus und empfiehlt dir darauf basierend passende Inhalte.'}
         </p>
         {recommendations?.analysis &&
-          ((recommendations.analysis.narrativeThemes?.length ?? 0) > 0 ||
+          (recommendations.analysis.contentProfileSummary ||
+            (recommendations.analysis.narrativeThemes?.length ?? 0) > 0 ||
+            (recommendations.analysis.watchedContentInsights?.length ?? 0) > 0 ||
             (recommendations.analysis.threeStarFavorites?.length ?? 0) > 0) && (
-            <p className="text-[11px] text-slate-400 leading-relaxed">
-              {recommendations.analysis.threeStarFavorites &&
-                recommendations.analysis.threeStarFavorites.length > 0 && (
-                  <span>
-                    3-Sterne-Favoriten:{' '}
-                    <span className="text-amber-300 font-medium">
-                      {recommendations.analysis.threeStarFavorites.slice(0, 3).join(', ')}
-                    </span>
-                  </span>
-                )}
-              {recommendations.analysis.threeStarFavorites &&
-                recommendations.analysis.threeStarFavorites.length > 0 &&
-                recommendations.analysis.narrativeThemes &&
-                recommendations.analysis.narrativeThemes.length > 0 &&
-                ' · '}
-              {recommendations.analysis.narrativeThemes &&
-                recommendations.analysis.narrativeThemes.length > 0 && (
-                  <span>
-                    Erkannte Handlungsthemen:{' '}
-                    <span className="text-slate-200">
-                      {recommendations.analysis.narrativeThemes.slice(0, 4).join(', ')}
-                    </span>
-                  </span>
-                )}
-            </p>
+            <div className="space-y-2">
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setShowRecommendationsInfo((prev) => !prev)}
+                  aria-expanded={showRecommendationsInfo}
+                  aria-controls="recommendations-content-info-panel"
+                  title="Details zur Inhalts- & Themenanalyse ein- oder ausblenden"
+                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                    showRecommendationsInfo
+                      ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
+                      : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Info</span>
+                </button>
+              </div>
+
+              {showRecommendationsInfo && (
+                <div
+                  id="recommendations-content-info-panel"
+                  className="rounded-xl border border-slate-800/80 bg-[#0B0E14]/70 px-3.5 py-2.5 space-y-1.5 text-[11px] text-slate-400 leading-relaxed"
+                >
+                  {recommendations.analysis.contentProfileSummary && (
+                    <p className="text-slate-300">
+                      <span className="text-amber-300/95 font-medium">Inhaltlicher Fokus:</span>{' '}
+                      {recommendations.analysis.contentProfileSummary}
+                    </p>
+                  )}
+                  {(recommendations.analysis.narrativeThemes?.length ?? 0) > 0 && (
+                    <p>
+                      Erkannte Handlungsthemen:{' '}
+                      <span className="text-slate-200 font-medium">
+                        {recommendations.analysis.narrativeThemes!.slice(0, 5).join(' · ')}
+                      </span>
+                    </p>
+                  )}
+                  {(recommendations.analysis.watchedContentInsights?.length ?? 0) > 0 && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 pt-0.5">
+                      {recommendations.analysis.watchedContentInsights!
+                        .slice(0, isCompactTv ? 2 : 3)
+                        .map((insight) => (
+                          <span key={`insight-${insight.title}`} className="text-slate-400">
+                            <span className="text-slate-200 font-medium">„{insight.title}“</span>
+                            {insight.rating === 3 && (
+                              <span className="text-amber-300 font-medium"> (3★)</span>
+                            )}
+                            {insight.themes.length > 0 && (
+                              <span>: {insight.themes.slice(0, 2).join(', ')}</span>
+                            )}
+                          </span>
+                        ))}
+                    </div>
+                  )}
+                  {(recommendations.analysis.threeStarFavorites?.length ?? 0) > 0 &&
+                    (recommendations.analysis.watchedContentInsights?.length ?? 0) === 0 && (
+                      <p>
+                        3-Sterne-Favoriten:{' '}
+                        <span className="text-amber-300 font-medium">
+                          {recommendations.analysis.threeStarFavorites!.slice(0, 3).join(', ')}
+                        </span>
+                      </p>
+                    )}
+                </div>
+              )}
+            </div>
           )}
       </div>
 
@@ -3559,12 +3613,38 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               <h3 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight truncate">
                 {currentRecommendedEntry.item.title}
               </h3>
-              <p className="text-xs sm:text-sm font-medium text-amber-300 line-clamp-2 leading-snug">
+              <p className="text-xs sm:text-sm font-medium text-amber-300 line-clamp-3 leading-snug">
                 {currentRecommendedEntry.reason}
               </p>
-              {currentRecommendedEntry.matchedSignals.length > 0 && (
+              {(currentRecommendedEntry.matchedThemes.length > 0 ||
+                currentRecommendedEntry.matchedReferenceTitles.length > 0 ||
+                currentRecommendedEntry.matchedSignals.length > 0) && (
                 <p className="text-[11px] text-slate-300/90 truncate">
-                  Analyse-Basis: {currentRecommendedEntry.matchedSignals.join(' · ')}
+                  {currentRecommendedEntry.matchedThemes.length > 0 && (
+                    <span>
+                      Themen-Match:{' '}
+                      <span className="text-slate-100 font-medium">
+                        {currentRecommendedEntry.matchedThemes.slice(0, 2).join(' · ')}
+                      </span>
+                    </span>
+                  )}
+                  {currentRecommendedEntry.matchedThemes.length > 0 &&
+                    currentRecommendedEntry.matchedReferenceTitles.length > 0 &&
+                    ' · '}
+                  {currentRecommendedEntry.matchedReferenceTitles.length > 0 && (
+                    <span>
+                      Bezug zu{' '}
+                      {currentRecommendedEntry.matchedReferenceTitles
+                        .slice(0, 2)
+                        .map((t) => `„${t}“`)
+                        .join(' & ')}
+                    </span>
+                  )}
+                  {currentRecommendedEntry.matchedThemes.length === 0 &&
+                    currentRecommendedEntry.matchedReferenceTitles.length === 0 &&
+                    currentRecommendedEntry.matchedSignals.length > 0 && (
+                      <span>Analyse-Basis: {currentRecommendedEntry.matchedSignals.join(' · ')}</span>
+                    )}
                 </p>
               )}
               <p className="text-xs text-slate-300/90 line-clamp-2 leading-relaxed max-w-xl">

@@ -624,6 +624,14 @@ export interface CodeModuleFile {
   code: string;
 }
 
+export interface DuckWatchedContentInsight {
+  title: string;
+  kind: 'movie' | 'series';
+  rating?: MediaStarRating | null;
+  themes: string[];
+  contentFocus?: string;
+}
+
 export interface DuckBehaviorAnalysis {
   watchedTitlesCount: number;
   completedTitlesCount: number;
@@ -642,6 +650,8 @@ export interface DuckBehaviorAnalysis {
   threeStarFavorites?: string[];
   zeroStarExcluded?: string[];
   narrativeThemes?: string[];
+  contentProfileSummary?: string;
+  watchedContentInsights?: DuckWatchedContentInsight[];
 }
 
 export interface DuckRecommendationItem {
@@ -649,6 +659,8 @@ export interface DuckRecommendationItem {
   reason: string;
   score: number;
   matchedSignals?: string[];
+  matchedThemes?: string[];
+  matchedReferenceTitles?: string[];
 }
 
 export interface DuckRecommendationData {

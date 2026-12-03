@@ -67,6 +67,12 @@ import type {
   ProfileFolderInfo,
   UniversalNasProbeResponse,
 } from './src/types/marcente.ts';
+import {
+  buildContentAwareRecommendations,
+  extractContentPremise,
+  type ContentCatalogItemInput,
+  type ContentWatchedItemInput,
+} from './src/lib/contentThemeAnalyzer.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -21066,65 +21072,7 @@ function computeRecencyMultiplier(
   return 0.65;
 }
 
-function describePreferredTimeWindow(hours: number[]): string {
-  if (hours.length === 0) return 'Abend & Wochenende';
-  let evening = 0;
-  let lateNight = 0;
-  let daytime = 0;
-  for (const h of hours) {
-    if (h >= 18 && h <= 22) evening += 1;
-    else if (h >= 23 || h <= 4) lateNight += 1;
-    else daytime += 1;
-  }
-  if (evening >= lateNight && evening >= daytime) return 'Abend & Prime-Time (18–23 Uhr)';
-  if (lateNight >= evening && lateNight >= daytime) return 'Spätabend & Nacht';
-  return 'Tagsüber & Nachmittag';
-}
-
-const RECOMMENDATION_SYNOPSIS_STOPWORDS = new Set([
-  'aber', 'alle', 'allem', 'allen', 'aller', 'alles', 'also', 'andere', 'anderen', 'anderer',
-  'auch', 'aufgrund', 'aus', 'bald', 'beide', 'beiden', 'beim', 'bereits', 'besonders', 'bisher',
-  'bleibt', 'damit', 'dann', 'daran', 'darauf', 'daraus', 'dass', 'dazu', 'dein', 'deine', 'deinen',
-  'dem', 'denen', 'denn', 'deren', 'deshalb', 'dessen', 'dich', 'dies', 'diese', 'diesem', 'diesen',
-  'dieser', 'dieses', 'doch', 'dort', 'durch', 'eben', 'eine', 'einem', 'einen', 'einer', 'eines',
-  'einige', 'einigen', 'einzelne', 'endlich', 'entdeckt', 'entdecken', 'erste', 'ersten', 'etwas',
-  'euch', 'euer', 'fast', 'film', 'filme', 'folge', 'folgen', 'führt', 'ganz', 'ganze', 'gegen',
-  'geht', 'gemeinsam', 'genau', 'gerät', 'geraten', 'geschichte', 'gibt', 'große', 'großen',
-  'großer', 'habe', 'haben', 'hatte', 'hatten', 'heute', 'hier', 'hinter', 'ihm', 'ihn', 'ihnen',
-  'ihr', 'ihre', 'ihrem', 'ihren', 'ihrer', 'ihres', 'immer', 'indem', 'innerhalb', 'jahre',
-  'jahren', 'jeder', 'jedes', 'jedoch', 'jetzt', 'junge', 'jungen', 'junger', 'kann', 'kaum',
-  'kein', 'keine', 'keinen', 'keiner', 'kommt', 'kommen', 'können', 'kurz', 'lange', 'leben',
-  'lebt', 'letzte', 'letzten', 'macht', 'machen', 'mann', 'mehr', 'mein', 'meine', 'meisten',
-  'mensch', 'menschen', 'mitten', 'muss', 'müssen', 'nach', 'nachdem', 'nächste', 'nächsten',
-  'nämlich', 'neue', 'neuen', 'neuer', 'neues', 'nicht', 'nichts', 'noch', 'nun', 'oder', 'ohne',
-  'plötzlich', 'rund', 'schon', 'sehr', 'sein', 'seine', 'seinem', 'seinen', 'seiner', 'seines',
-  'seit', 'selbst', 'serie', 'serien', 'sich', 'sicher', 'sieht', 'sind', 'sobald', 'sofort',
-  'sogar', 'soll', 'sollen', 'sollte', 'somit', 'sondern', 'sonst', 'sowie', 'später', 'staffel',
-  'stark', 'steht', 'stehen', 'stellt', 'tief', 'trotz', 'über', 'überall', 'umso', 'unter',
-  'viele', 'vielen', 'völlig', 'vom', 'von', 'vor', 'während', 'wann', 'waren', 'warum', 'weder',
-  'wegen', 'weil', 'weit', 'weiter', 'weitere', 'welche', 'welcher', 'welches', 'welt', 'wenig',
-  'wenn', 'werden', 'wieder', 'will', 'wird', 'wirklich', 'wobei', 'wohl', 'wollen', 'wollte',
-  'wurde', 'wurden', 'zeit', 'ziel', 'zurück', 'zusammen', 'zwei', 'zwischen', 'that', 'with',
-  'this', 'from', 'into', 'when', 'where', 'their', 'about', 'after', 'before', 'series', 'story',
-]);
-
-function extractSynopsisThemeTokens(text: string | undefined): string[] {
-  if (!text) return [];
-  const raw = text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}-]+/gu, ' ')
-    .split(/\s+/)
-    .map((tok) => tok.trim())
-    .filter(
-      (tok) =>
-        tok.length >= 4 &&
-        !/^\d+$/.test(tok) &&
-        !RECOMMENDATION_SYNOPSIS_STOPWORDS.has(tok)
-    );
-  return Array.from(new Set(raw)).slice(0, 32);
-}
-
-// Enten-Assistent AI-Empfehlungen basierend auf vollständiger Analyse von Nutzungsverhalten, Inhaltsangaben & Sternenbewertungen (0–3 Sterne)
+// Enten-Assistent AI-Empfehlungen basierend auf tiefer Inhalts-, Themen-, Verhaltens- & Bewertungsanalyse (0–3 Sterne)
 app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
@@ -21144,11 +21092,6 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
     allowedCatalog.map((item) => [item.title.toLowerCase(), item])
   );
   const allowedIds = new Set(allowedCatalog.map((item) => item.id));
-  const splitGenres = (raw: string | undefined): string[] =>
-    (raw || '')
-      .split(/[&,\/]+/)
-      .map((g) => g.trim())
-      .filter((g) => Boolean(g) && g.toLowerCase() !== 'allgemein' && g.toLowerCase() !== 'medien');
 
   const userWatches = history.watches
     .filter(
@@ -21172,7 +21115,9 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       userWatchById.set(matchedItem.id, w);
     }
   }
-  const userWatchlistIds = new Set((watchlistStore.users[username] ?? []).filter((id) => allowedIds.has(id)));
+  const userWatchlistIds = new Set(
+    (watchlistStore.users[username] ?? []).filter((id) => allowedIds.has(id))
+  );
   const userCollections = collectionsStore.users[username] ?? [];
   const userBehavior = behaviorStore.users[username] ?? { recentSearches: [], recentActions: [] };
 
@@ -21184,57 +21129,34 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       .map((t) => t.toLowerCase())
   );
 
-  // Gewichtete Profilanalyse aus Gesehenem + Inhaltsangaben + Sternenbewertung (3★=3.5×, 2★=2.2×, 1★=1.1×, 0★=0×)
-  const genreWeights = new Map<string, number>();
-  const genreSourceTitle = new Map<string, string>();
-  const moodWeights = new Map<string, number>();
-  const moodSourceTitle = new Map<string, string>();
-  const creatorCastWeights = new Map<string, number>();
-  const creatorCastSourceTitle = new Map<string, string>();
-  const synopsisThemeWeights = new Map<string, number>();
-  const synopsisThemeLabel = new Map<string, string>();
-  const synopsisThemeSourceTitle = new Map<string, string>();
-
-  const dislikedGenreHits = new Map<string, number>();
-  const dislikedMoodHits = new Map<string, number>();
-  const dislikedSynopsisTokens = new Set<string>();
-  const zeroStarMediaIds = new Set<string>();
-  const zeroStarExcluded: string[] = [];
-  const threeStarFavorites: string[] = [];
-  let ratedTitlesCount = 0;
-
   const activityHours: number[] = [];
-  let totalWatchMinutes = 0;
-  let completedTitlesCount = 0;
-  let inProgressSeriesCount = 0;
-  let seriesWatchScore = 0;
-  let movieWatchScore = 0;
+  for (const act of userBehavior.recentActions) {
+    if (typeof act.hourOfDay === 'number') {
+      activityHours.push(act.hourOfDay);
+    }
+  }
 
-  const watchedProfileEntries: Array<{
+  const watchedProfileDetails: Array<{
     watch: WatchHistoryEntry;
     catalogItem?: NasLibraryRecord;
     rating: ServerStarRating | null;
     ratingMultiplier: number;
     effectiveWeight: number;
+    episodeTexts: string[];
   }> = [];
 
+  const watchedItemsInput: ContentWatchedItemInput[] = [];
   for (const w of userWatches) {
+    if (w.mediaType !== 'movie' && w.mediaType !== 'series') continue;
     const catalogItem = allowedById.get(w.mediaId) ?? allowedByTitle.get(w.title.toLowerCase());
     const ratingRec = userRatingsMap.get(catalogItem?.id ?? w.mediaId);
     const starRating = ratingRec ? normalizeServerStarRating(ratingRec.rating) : null;
     const ratingMultiplier = getServerStarRatingMultiplier(starRating);
 
-    if (starRating !== null) {
-      ratedTitlesCount += 1;
-      if (starRating === 3) {
-        threeStarFavorites.push(catalogItem?.title ?? w.title);
-      } else if (starRating === 0) {
-        zeroStarExcluded.push(catalogItem?.title ?? w.title);
-        zeroStarMediaIds.add(catalogItem?.id ?? w.mediaId);
-      }
-    }
-
-    const recency = computeRecencyMultiplier(w.lastWatchedAt, Boolean(w.watchedWithoutDate));
+    const recencyMultiplier = computeRecencyMultiplier(
+      w.lastWatchedAt,
+      Boolean(w.watchedWithoutDate)
+    );
     const parsedTs = w.lastWatchedAt ? Date.parse(w.lastWatchedAt) : Number.NaN;
     if (!Number.isNaN(parsedTs)) {
       activityHours.push(new Date(parsedTs).getUTCHours());
@@ -21243,24 +21165,19 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
     const totalEp =
       catalogItem?.totalEpisodes ??
       (catalogItem?.kind === 'series' ? buildNasEpisodesForSeries(catalogItem)?.length ?? 0 : 0);
-    const totalDur = Math.max(1, catalogItem?.totalDurationMinutes ?? 90);
+    const totalDur = Math.max(1, catalogItem?.totalDurationMinutes ?? w.totalDurationMinutes ?? 90);
     const isCompletedMovie =
       w.mediaType !== 'series' &&
       (w.watchedMinutes >= totalDur * 0.82 || Boolean(w.watchedWithoutDate));
     const isCompletedSeries =
       w.mediaType === 'series' && totalEp > 0 && w.episodesWatched >= totalEp;
-
-    if (isCompletedMovie || isCompletedSeries) {
-      completedTitlesCount += 1;
-    } else if (w.mediaType === 'series' && w.episodesWatched > 0) {
-      inProgressSeriesCount += 1;
-    }
+    const isCompleted = isCompletedMovie || isCompletedSeries;
+    const isInProgressSeries = !isCompleted && w.mediaType === 'series' && w.episodesWatched > 0;
 
     const engagementMinutes =
       w.mediaType === 'series'
         ? Math.max(30, w.watchedMinutes || w.episodesWatched * 42)
         : Math.max(20, w.watchedMinutes || totalDur);
-    totalWatchMinutes += engagementMinutes;
 
     const completionFactor =
       w.mediaType === 'series'
@@ -21273,457 +21190,133 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
             ? 0.45
             : 0.9;
 
-    const baseWeight = engagementMinutes * recency * completionFactor;
-    const weight = Math.round(baseWeight * ratingMultiplier);
+    const effectiveWeight = Math.round(
+      engagementMinutes * recencyMultiplier * completionFactor * ratingMultiplier
+    );
 
-    watchedProfileEntries.push({
+    const episodeTexts = Object.values(w.episodeWatches ?? {})
+      .map((ep) => `${ep.episodeTitle ?? ''} ${ep.episodeSummary ?? ''}`.trim())
+      .filter(Boolean);
+
+    watchedProfileDetails.push({
       watch: w,
       catalogItem,
       rating: starRating,
       ratingMultiplier,
-      effectiveWeight: weight,
+      effectiveWeight,
+      episodeTexts,
     });
 
-    const genreSource = catalogItem?.genre || w.genre;
-    const synopsisSource = [
-      catalogItem?.synopsis ?? w.synopsis ?? '',
-      ...Object.values(w.episodeWatches ?? {}).map(
-        (ep) => `${ep.episodeTitle ?? ''} ${ep.episodeSummary ?? ''}`
-      ),
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const synopsisTokens = extractSynopsisThemeTokens(synopsisSource);
-
-    if (starRating === 0) {
-      // 0 Sterne = Gewichtung 0 -> keinerlei positive Geschmacksverstärkung, sondern negative Abwertung
-      for (const token of splitGenres(genreSource)) {
-        dislikedGenreHits.set(token, (dislikedGenreHits.get(token) ?? 0) + 1);
-      }
-      for (const mood of catalogItem?.moodTags ?? []) {
-        dislikedMoodHits.set(mood, (dislikedMoodHits.get(mood) ?? 0) + 1);
-      }
-      for (const tok of synopsisTokens.slice(0, 12)) {
-        dislikedSynopsisTokens.add(tok);
-      }
-      continue;
-    }
-
-    if (w.mediaType === 'series') seriesWatchScore += weight;
-    else if (w.mediaType === 'movie') movieWatchScore += weight;
-
-    for (const token of splitGenres(genreSource)) {
-      genreWeights.set(token, (genreWeights.get(token) ?? 0) + weight);
-      if (starRating === 3 || !genreSourceTitle.has(token)) {
-        genreSourceTitle.set(token, catalogItem?.title ?? w.title);
-      }
-    }
-
-    for (const tok of synopsisTokens) {
-      const themeWeight = Math.round(weight * 0.45);
-      synopsisThemeWeights.set(tok, (synopsisThemeWeights.get(tok) ?? 0) + themeWeight);
-      if (!synopsisThemeLabel.has(tok)) {
-        synopsisThemeLabel.set(tok, tok.charAt(0).toUpperCase() + tok.slice(1));
-      }
-      if (starRating === 3 || !synopsisThemeSourceTitle.has(tok)) {
-        synopsisThemeSourceTitle.set(tok, catalogItem?.title ?? w.title);
-      }
-    }
-
-    if (catalogItem) {
-      for (const mood of catalogItem.moodTags ?? []) {
-        moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + Math.round(weight * 0.7));
-        if (starRating === 3 || !moodSourceTitle.has(mood)) {
-          moodSourceTitle.set(mood, catalogItem.title);
-        }
-      }
-      const peopleAndStudios = [
-        ...(catalogItem.cast ?? []),
-        ...(catalogItem.director ? [catalogItem.director] : []),
-        ...(catalogItem.studio ? [catalogItem.studio] : []),
-      ];
-      for (const entry of peopleAndStudios) {
-        creatorCastWeights.set(entry, (creatorCastWeights.get(entry) ?? 0) + Math.round(weight * 0.65));
-        if (starRating === 3 || !creatorCastSourceTitle.has(entry)) {
-          creatorCastSourceTitle.set(entry, catalogItem.title);
-        }
-      }
-    }
+    watchedItemsInput.push({
+      id: catalogItem?.id ?? w.mediaId,
+      title: catalogItem?.title ?? w.title,
+      kind: w.mediaType,
+      genre: catalogItem?.genre || w.genre,
+      synopsis: catalogItem?.synopsis ?? w.synopsis ?? '',
+      episodeTexts,
+      moodTags: catalogItem?.moodTags ?? [],
+      cast: catalogItem?.cast ?? w.cast ?? [],
+      director: catalogItem?.director ?? w.director,
+      studio: catalogItem?.studio ?? w.studio,
+      productionCountry: catalogItem?.productionCountry ?? w.productionCountry,
+      year: catalogItem?.year ?? w.year ?? new Date().getFullYear(),
+      starRating,
+      engagementMinutes,
+      recencyMultiplier,
+      completionFactor,
+      isCompleted,
+      isInProgressSeries,
+      totalEpisodes: totalEp,
+      watchedEpisodes: w.episodesWatched,
+      lastWatchedAt: w.lastWatchedAt,
+      watchedWithoutDate: w.watchedWithoutDate,
+    });
   }
 
-  // Merkliste & kuratierte Playlisten/Watchlisten in Analyse einbeziehen
-  for (const wlId of userWatchlistIds) {
-    const item = allowedById.get(wlId);
-    if (!item || zeroStarMediaIds.has(item.id)) continue;
-    for (const token of splitGenres(item.genre)) {
-      genreWeights.set(token, (genreWeights.get(token) ?? 0) + 55);
-      if (!genreSourceTitle.has(token)) genreSourceTitle.set(token, `${item.title} (Merkliste)`);
-    }
-    for (const mood of item.moodTags ?? []) {
-      moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + 45);
-      if (!moodSourceTitle.has(mood)) moodSourceTitle.set(mood, item.title);
-    }
-    for (const tok of extractSynopsisThemeTokens(item.synopsis)) {
-      synopsisThemeWeights.set(tok, (synopsisThemeWeights.get(tok) ?? 0) + 25);
-      if (!synopsisThemeLabel.has(tok)) {
-        synopsisThemeLabel.set(tok, tok.charAt(0).toUpperCase() + tok.slice(1));
-      }
-    }
-    for (const entry of [
-      ...(item.cast ?? []),
-      ...(item.director ? [item.director] : []),
-      ...(item.studio ? [item.studio] : []),
-    ]) {
-      creatorCastWeights.set(entry, (creatorCastWeights.get(entry) ?? 0) + 35);
-      if (!creatorCastSourceTitle.has(entry)) creatorCastSourceTitle.set(entry, item.title);
-    }
-  }
+  const mapCatalogRecord = (item: NasLibraryRecord): ContentCatalogItemInput | null => {
+    if (item.kind !== 'movie' && item.kind !== 'series') return null;
+    const watchEntry = userWatchById.get(item.id);
+    const itemRatingRec = userRatingsMap.get(item.id);
+    const itemStarRating = itemRatingRec ? normalizeServerStarRating(itemRatingRec.rating) : null;
+    const totalEp =
+      item.totalEpisodes ??
+      (item.kind === 'series' ? buildNasEpisodesForSeries(item)?.length ?? 0 : 0);
+    const watchedEp = watchEntry?.episodesWatched ?? 0;
+    const isCompletedMovie =
+      Boolean(watchEntry) &&
+      item.kind !== 'series' &&
+      ((watchEntry?.watchedMinutes ?? 0) >= Math.max(1, item.totalDurationMinutes) * 0.82 ||
+        Boolean(watchEntry?.watchedWithoutDate));
+    const isCompletedSeries =
+      Boolean(watchEntry) && item.kind === 'series' && totalEp > 0 && watchedEp >= totalEp;
 
+    return {
+      id: item.id,
+      title: item.title,
+      kind: item.kind,
+      genre: item.genre,
+      synopsis: item.synopsis || '',
+      episodeTexts: (item.episodes ?? [])
+        .map((ep) => ep.title ?? '')
+        .filter(Boolean)
+        .slice(0, 8),
+      moodTags: item.moodTags ?? [],
+      cast: item.cast ?? [],
+      director: item.director,
+      studio: item.studio,
+      productionCountry: item.productionCountry,
+      year: item.year,
+      starRating: itemStarRating,
+      isWatched: Boolean(watchEntry),
+      watchedEpisodes: watchedEp,
+      totalEpisodes: totalEp,
+      isCompleted: isCompletedMovie || isCompletedSeries,
+      inWatchlist: userWatchlistIds.has(item.id),
+      isFavorite: favTitles.has(item.title.toLowerCase()),
+      isMuted: mutedTitles.has(item.title.toLowerCase()),
+    };
+  };
+
+  const catalogItemsInput = allowedCatalog
+    .map(mapCatalogRecord)
+    .filter((entry): entry is ContentCatalogItemInput => entry !== null);
+
+  const catalogInputById = new Map(catalogItemsInput.map((c) => [c.id, c]));
+
+  const watchlistItemsInput = Array.from(userWatchlistIds)
+    .map((id) => catalogInputById.get(id))
+    .filter((entry): entry is ContentCatalogItemInput => Boolean(entry));
+
+  const collectionItemsInput: ContentCatalogItemInput[] = [];
   for (const col of userCollections) {
     for (const mId of col.mediaIds) {
-      const item = allowedById.get(mId);
-      if (!item || zeroStarMediaIds.has(item.id)) continue;
-      for (const token of splitGenres(item.genre)) {
-        genreWeights.set(token, (genreWeights.get(token) ?? 0) + 35);
-      }
-      for (const mood of item.moodTags ?? []) {
-        moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + 30);
-      }
-    }
-  }
-
-  // Such- & Nutzungsverhalten ("Frag die Ente" + Wiedergabe-Uhrzeiten)
-  for (const act of userBehavior.recentActions) {
-    if (typeof act.hourOfDay === 'number') {
-      activityHours.push(act.hourOfDay);
+      const matched = catalogInputById.get(mId);
+      if (matched) collectionItemsInput.push(matched);
     }
   }
 
   const recentSearchQueries = userBehavior.recentSearches.slice(0, 5).map((s) => s.query);
-  const searchInterestTokens = Array.from(
-    new Set(
-      recentSearchQueries
-        .join(' ')
-        .toLowerCase()
-        .replace(/[^\p{L}\p{N}-]+/gu, ' ')
-        .split(/\s+/)
-        .filter((tok) => tok.length >= 3 && !ASK_DUCK_STOPWORDS.has(tok))
-    )
-  ).slice(0, 12);
 
-  const topGenres = Array.from(genreWeights.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([g]) => g);
+  const localResult = buildContentAwareRecommendations({
+    watchedItems: watchedItemsInput,
+    catalogItems: catalogItemsInput,
+    watchlistItems: watchlistItemsInput,
+    collectionItems: collectionItemsInput,
+    recentSearchQueries,
+    activityHours,
+    savedCollectionsCount: userCollections.length,
+  });
 
-  const topMoods = Array.from(moodWeights.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([m]) => m);
-
-  const topCreatorsOrCast = Array.from(creatorCastWeights.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([c]) => c);
-
-  let narrativeThemes = Array.from(synopsisThemeWeights.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5)
-    .map(([tok]) => synopsisThemeLabel.get(tok) ?? tok);
-
-  const recentWatchedTitles = userWatches.slice(0, 4).map((w) => w.title);
-  const preferredTimeWindow =
-    activityHours.length === 0 && userWatches.some((w) => w.watchedWithoutDate)
-      ? 'Individueller Sehverlauf'
-      : describePreferredTimeWindow(activityHours);
-
-  let viewingPattern = 'Ausgewogener Film- & Serien-Mix';
-  if (userWatches.length === 0 && userWatchlistIds.size === 0) {
-    viewingPattern = 'Einstiegsprofil · Katalog-Entdeckung';
-  } else if (seriesWatchScore > movieWatchScore * 1.45) {
-    viewingPattern =
-      inProgressSeriesCount >= 2
-        ? 'Serien-Marathon mit aktiven Staffeln'
-        : 'Klarer Serien-Fokus';
-  } else if (movieWatchScore > seriesWatchScore * 1.35) {
-    viewingPattern = 'Spielfilm- & Doku-Fokus';
-  }
-
-  const totalWatchHours = Math.round((totalWatchMinutes / 60) * 10) / 10;
-  const analysisHeadline =
-    userWatches.length > 0
-      ? `${userWatches.length} geschaute Titel (${totalWatchHours} Std.)${
-          ratedTitlesCount > 0 ? ` · ${ratedTitlesCount} bewertet` : ''
-        } · ${viewingPattern}`
-      : `Merkliste (${userWatchlistIds.size}) & Aktivität ausgewertet`;
-
-  const allScored = allowedCatalog
-    .filter((item) => item.kind === 'movie' || item.kind === 'series')
-    .map((item) => {
-      let score = 0;
-      const matchedTokens: string[] = [];
-      const matchedSignals: string[] = [];
-      let referenceWatchedTitle: string | null = null;
-      const itemRatingRec = userRatingsMap.get(item.id);
-      const itemStarRating = itemRatingRec ? normalizeServerStarRating(itemRatingRec.rating) : null;
-
-      for (const token of splitGenres(item.genre)) {
-        const w = genreWeights.get(token) ?? 0;
-        if (w > 0) {
-          score += Math.min(95, Math.round(w / 10));
-          matchedTokens.push(token);
-          const srcTitle = genreSourceTitle.get(token);
-          if (!referenceWatchedTitle && srcTitle && srcTitle !== item.title) {
-            referenceWatchedTitle = srcTitle;
-          }
-        } else if ((dislikedGenreHits.get(token) ?? 0) > 0) {
-          score -= 18;
-        }
-      }
-      if (matchedTokens.length > 0) {
-        matchedSignals.push(`Genre: ${matchedTokens.slice(0, 2).join(' & ')}`);
-      }
-
-      // Inhaltliche Themen- & Handlungsanalyse über Inhaltsangaben (Synopsis)
-      const itemSynopsisTokens = extractSynopsisThemeTokens(item.synopsis);
-      const matchedSynopsisTokens = itemSynopsisTokens
-        .map((tok) => ({ tok, w: synopsisThemeWeights.get(tok) ?? 0 }))
-        .filter((entry) => entry.w > 0)
-        .sort((a, b) => b.w - a.w);
-      if (matchedSynopsisTokens.length > 0) {
-        const synopsisWeightSum = matchedSynopsisTokens.reduce((sum, e) => sum + e.w, 0);
-        score += Math.min(75, Math.round(synopsisWeightSum / 14) + matchedSynopsisTokens.length * 6);
-        const topTheme = matchedSynopsisTokens[0].tok;
-        const themeRef = synopsisThemeSourceTitle.get(topTheme);
-        if (!referenceWatchedTitle && themeRef && themeRef !== item.title) {
-          referenceWatchedTitle = themeRef;
-        }
-        matchedSignals.push(
-          `Handlungsthema: ${matchedSynopsisTokens
-            .slice(0, 2)
-            .map((e) => synopsisThemeLabel.get(e.tok) ?? e.tok)
-            .join(', ')}`
-        );
-      }
-
-      const dislikedOverlapCount = itemSynopsisTokens.filter((tok) =>
-        dislikedSynopsisTokens.has(tok)
-      ).length;
-      if (dislikedOverlapCount >= 2 && matchedSynopsisTokens.length === 0) {
-        score -= Math.min(40, dislikedOverlapCount * 10);
-      }
-
-      // Stimmungs-/Stil-Übereinstimmung aus Gesehenem
-      let moodHitCount = 0;
-      const matchedMoodLabels: string[] = [];
-      for (const mood of item.moodTags ?? []) {
-        const mw = moodWeights.get(mood) ?? 0;
-        if (mw > 0) {
-          moodHitCount += 1;
-          matchedMoodLabels.push(mood);
-          const moodSrc = moodSourceTitle.get(mood);
-          if (!referenceWatchedTitle && moodSrc && moodSrc !== item.title) {
-            referenceWatchedTitle = moodSrc;
-          }
-        } else if ((dislikedMoodHits.get(mood) ?? 0) > 0) {
-          score -= 12;
-        }
-      }
-      if (moodHitCount > 0) {
-        score += Math.min(48, moodHitCount * 16);
-        matchedSignals.push(`Stimmung: ${matchedMoodLabels.slice(0, 2).join(', ')}`);
-      }
-
-      // Schauspieler-, Regie- & Studio-Übereinstimmung aus Gesehenem
-      const itemPeople = [
-        ...(item.cast ?? []),
-        ...(item.director ? [item.director] : []),
-        ...(item.studio ? [item.studio] : []),
-      ];
-      const matchedPeople = itemPeople.filter((p) => (creatorCastWeights.get(p) ?? 0) > 0);
-      if (matchedPeople.length > 0) {
-        score += Math.min(52, matchedPeople.length * 22);
-        const refFromPerson = creatorCastSourceTitle.get(matchedPeople[0]);
-        if (refFromPerson && refFromPerson !== item.title) {
-          referenceWatchedTitle = refFromPerson;
-          matchedSignals.push(`Bekannt aus „${refFromPerson}“`);
-        } else {
-          matchedSignals.push(`Besetzung/Studio: ${matchedPeople[0]}`);
-        }
-      }
-
-      // Suchverhalten ("Frag die Ente") berücksichtigen
-      const searchHay = [
-        item.title,
-        item.genre,
-        item.synopsis,
-        ...(item.moodTags ?? []),
-        ...(item.cast ?? []),
-        item.studio ?? '',
-        item.director ?? '',
-      ]
-        .join(' ')
-        .toLowerCase();
-      const matchedQueryTokens = searchInterestTokens.filter((tok) => searchHay.includes(tok));
-      if (matchedQueryTokens.length > 0) {
-        score += Math.min(42, matchedQueryTokens.length * 16);
-        matchedSignals.push(`Suchinteresse: „${matchedQueryTokens[0]}“`);
-      }
-
-      const watchEntry = userWatchById.get(item.id);
-      const itemTotalEp =
-        item.totalEpisodes ??
-        (item.kind === 'series' ? buildNasEpisodesForSeries(item)?.length ?? 0 : 0);
-      const isCompletedMovie =
-        watchEntry &&
-        item.kind !== 'series' &&
-        (watchEntry.watchedMinutes >= Math.max(1, item.totalDurationMinutes) * 0.82 ||
-          Boolean(watchEntry.watchedWithoutDate));
-      const isCompletedSeries =
-        watchEntry &&
-        item.kind === 'series' &&
-        itemTotalEp > 0 &&
-        watchEntry.episodesWatched >= itemTotalEp;
-
-      if (itemStarRating === 0) {
-        score -= 320; // Mit 0 Sternen bewertete Titel nicht erneut empfehlen
-      } else if (!watchEntry) {
-        score += 65; // Noch nicht angeschaut -> hohe Entdeckungspriorität
-      } else if (
-        item.kind === 'series' &&
-        itemTotalEp > watchEntry.episodesWatched
-      ) {
-        const ongoingBonus = itemStarRating === 3 ? 52 : itemStarRating === 2 ? 36 : 26;
-        score += ongoingBonus; // Begonnene Serie mit noch offenen Folgen
-        matchedSignals.unshift(
-          `Offene Folgen (${watchEntry.episodesWatched}/${itemTotalEp})`
-        );
-      } else if (isCompletedMovie || isCompletedSeries) {
-        score -= itemStarRating === 3 ? 95 : 140; // Bereits komplett angeschaute Inhalte nach hinten schieben
-      } else {
-        score -= 15;
-      }
-
-      if (userWatchlistIds.has(item.id)) {
-        score += 24;
-        matchedSignals.push('Auf deiner Merkliste');
-      }
-      if (favTitles.has(item.title.toLowerCase())) {
-        score += 20;
-      }
-      if (mutedTitles.has(item.title.toLowerCase())) {
-        score -= 80;
-      }
-      if (item.year >= 2024) {
-        score += 8;
-      }
-
-      // Detaillierte lokale Fallback-Begründung inkl. Inhaltsbezug & Sternenbewertung
-      const synopsisExcerpt = (item.synopsis || '').trim().replace(/\s+/g, ' ').slice(0, 115);
-      let reason = synopsisExcerpt
-        ? `Empfehlung aus deinem NAS-Katalog (${item.genre}): ${synopsisExcerpt}${
-            (item.synopsis?.length ?? 0) > 115 ? '…' : ''
-          }`
-        : `Empfehlung aus deinem NAS-Katalog (${item.genre})`;
-
-      if (
-        watchEntry &&
-        item.kind === 'series' &&
-        itemTotalEp > watchEntry.episodesWatched
-      ) {
-        reason = `Weiterschauen (${watchEntry.episodesWatched}/${itemTotalEp} Folgen${
-          itemStarRating !== null ? `, von dir mit ${itemStarRating}/3 Sternen bewertet` : ''
-        }): ${synopsisExcerpt || `passt ideal zu deinem ${item.genre}-Verlauf`}.`;
-      } else if (!watchEntry && matchedSynopsisTokens.length > 0 && referenceWatchedTitle) {
-        const themeSample = matchedSynopsisTokens
-          .slice(0, 2)
-          .map((t) => synopsisThemeLabel.get(t.tok) ?? t.tok)
-          .join(' & ');
-        reason = `Greift inhaltlich Motive (${themeSample}) auf, die zu deinem geschauten „${referenceWatchedTitle}“ passen – ${
-          synopsisExcerpt || item.genre
-        }.`;
-      } else if (!watchEntry && matchedPeople.length > 0 && referenceWatchedTitle) {
-        reason = `Teilt Besetzung/Studio (${matchedPeople[0]}) mit deinem geschauten „${referenceWatchedTitle}“ und bietet ${item.genre}-Spannung.`;
-      } else if (!watchEntry && matchedQueryTokens.length > 0) {
-        reason = `Passt direkt zu deinen Suchanfragen („${matchedQueryTokens.slice(0, 2).join(', ')}“) und kombiniert ${item.genre}${
-          synopsisExcerpt ? `: ${synopsisExcerpt}` : ''
-        }.`;
-      } else if (!watchEntry && referenceWatchedTitle && matchedTokens.length > 0) {
-        reason = `Ähnlich wie „${referenceWatchedTitle}“ (${matchedTokens.join(' & ')})${
-          synopsisExcerpt ? `: ${synopsisExcerpt}` : ''
-        }.`;
-      } else if (!watchEntry && userWatchlistIds.has(item.id)) {
-        reason = `Von deiner Merkliste vorgemerkt – trifft dein ${topGenres[0] ?? item.genre}-Profil${
-          matchedMoodLabels.length > 0 ? ` (${matchedMoodLabels.slice(0, 2).join(' & ')})` : ''
-        }.`;
-      } else if (!watchEntry && matchedMoodLabels.length > 0) {
-        reason = `Trifft deine bevorzugte Stimmung (${matchedMoodLabels.slice(0, 2).join(' & ')}) mit ${item.genre}-Fokus.`;
-      } else if (isCompletedMovie || isCompletedSeries) {
-        reason = `Rewatch-Tipp${
-          itemStarRating === 3 ? ' (dein 3-Sterne-Favorit)' : ''
-        } · Passt stark zu deinen ${item.genre}-Vorlieben.`;
-      }
-
-      return {
-        item,
-        score,
-        reason,
-        matchedSignals: matchedSignals.slice(0, 3),
-        starRating: itemStarRating,
-      };
-    })
-    .sort((a, b) => b.score - a.score);
-
-  const nonDisliked = allScored.filter((s) => s.starRating !== 0);
-  const scoringPool = nonDisliked.length >= 6 ? nonDisliked : allScored;
-
-  const topSeries = scoringPool.filter((s) => s.item.kind === 'series').slice(0, 3);
-  const topMovies = scoringPool.filter((s) => s.item.kind === 'movie').slice(0, 3);
-  const pickedIds = new Set([...topSeries, ...topMovies].map((s) => s.item.id));
-  const backfill = scoringPool.filter((s) => !pickedIds.has(s.item.id));
-
-  const combined: typeof allScored = [];
-  for (let i = 0; i < 3; i++) {
-    if (topSeries[i]) combined.push(topSeries[i]);
-    if (topMovies[i]) combined.push(topMovies[i]);
-  }
-  while (combined.length < 6 && backfill.length > 0) {
-    const next = backfill.shift();
-    if (next) combined.push(next);
-  }
-  let scored = combined.slice(0, 6);
-
-  const candidateSeriesPool = scoringPool.filter((s) => s.item.kind === 'series').slice(0, 9);
-  const candidateMoviePool = scoringPool.filter((s) => s.item.kind === 'movie').slice(0, 9);
-  const candidatePoolIds = new Set([
-    ...candidateSeriesPool.map((c) => c.item.id),
-    ...candidateMoviePool.map((c) => c.item.id),
-  ]);
-  const candidatePool = [
-    ...candidateSeriesPool,
-    ...candidateMoviePool,
-    ...scoringPool.filter((s) => !candidatePoolIds.has(s.item.id)).slice(0, 4),
-  ].slice(0, 18);
-
-  const seriesCount = scored.filter((s) => s.item.kind === 'series').length;
-  const movieCount = scored.filter((s) => s.item.kind === 'movie').length;
-  const topGenresText = topGenres.length > 0 ? topGenres.join(', ') : 'Krimi, Thriller & Sci-Fi';
-  const watchedPreviewText =
-    threeStarFavorites.length > 0
-      ? threeStarFavorites.slice(0, 2).map((t) => `„${t}“ (3★)`).join(' und ')
-      : recentWatchedTitles.length > 0
-        ? recentWatchedTitles.slice(0, 2).map((t) => `„${t}“`).join(' und ')
-        : 'deinem Katalogprofil';
-
-  let duckSummary = `Quak! Ich habe deine ${userWatches.length} geschauten Titel (u. a. ${watchedPreviewText}, ${totalWatchHours} Std. Wiedergabe${
-    ratedTitlesCount > 0 ? `, ${ratedTitlesCount} mit 0–3 Sternen bewertet` : ''
-  }), deren Inhaltsangaben und dein Nutzungsverhalten (${viewingPattern}) ausgewertet. Auf Basis deiner Vorlieben für ${topGenresText} empfehle ich dir ${scored.length} passende Titel (${seriesCount} Serien & ${movieCount} Filme).`;
+  let duckSummary = localResult.recommendation.duckSummary;
+  let contentProfileSummary = localResult.contentProfileSummary;
+  let narrativeThemes = localResult.narrativeThemes;
+  let recommendedOutputItems = localResult.recommendation.items;
   let source: 'gemini' | 'nas-analyzer' = 'nas-analyzer';
 
-  if (process.env.GEMINI_API_KEY && candidatePool.length > 0) {
+  if (process.env.GEMINI_API_KEY && localResult.candidatePool.length > 0) {
     try {
       const ai = getGeminiClient();
-      const sortedHistoryForAi = [...watchedProfileEntries].sort((a, b) => {
+      const sortedHistoryForAi = [...watchedProfileDetails].sort((a, b) => {
         const ra = a.rating ?? 1.5;
         const rb = b.rating ?? 1.5;
         if (rb !== ra) return rb - ra;
@@ -21731,8 +21324,9 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       });
 
       const watchedDetails = sortedHistoryForAi
-        .slice(0, 14)
-        .map(({ watch: w, catalogItem, rating, ratingMultiplier }) => {
+        .slice(0, 16)
+        .map(({ watch: w, catalogItem, rating, ratingMultiplier, episodeTexts }) => {
+          const itemId = catalogItem?.id ?? w.mediaId;
           const title = catalogItem?.title ?? w.title;
           const kindLabel = w.mediaType === 'series' ? 'Serie' : 'Film';
           const progress =
@@ -21748,81 +21342,94 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
           const synopsisText = (catalogItem?.synopsis ?? w.synopsis ?? '')
             .replace(/\s+/g, ' ')
             .trim()
-            .slice(0, 280);
-          const epNotes = Object.values(w.episodeWatches ?? {})
+            .slice(0, 480);
+          const detectedClusters = localResult.watchedItemClustersById.get(itemId) ?? [];
+          const epNotes = episodeTexts
             .slice(0, 3)
-            .map((ep) => ep.episodeTitle || `S${ep.season}E${ep.episode}`)
-            .join(', ');
+            .map((txt) => extractContentPremise(txt, 110))
+            .filter(Boolean)
+            .join(' | ');
           const people = [
             catalogItem?.director ?? w.director ? `Regie: ${catalogItem?.director ?? w.director}` : '',
             (catalogItem?.cast ?? w.cast)?.length
               ? `Besetzung: ${(catalogItem?.cast ?? w.cast ?? []).slice(0, 4).join(', ')}`
               : '',
             catalogItem?.studio ?? w.studio ? `Studio: ${catalogItem?.studio ?? w.studio}` : '',
+            catalogItem?.productionCountry ?? w.productionCountry
+              ? `Land: ${catalogItem?.productionCountry ?? w.productionCountry}`
+              : '',
           ]
             .filter(Boolean)
             .join(' | ');
           return `• ${title} [${kindLabel}] | Bewertung: ${ratingLabel} | Verlauf: ${progress} | Genre: ${
             catalogItem?.genre || w.genre
           } | Stimmungen: ${(catalogItem?.moodTags ?? []).join(', ') || '-'}${
-            people ? ` | ${people}` : ''
-          }${epNotes ? ` | Gesehene Folgen u.a.: ${epNotes}` : ''}\n  Inhalt: ${
+            detectedClusters.length > 0 ? ` | Erkannte Erzählmotive: ${detectedClusters.join(', ')}` : ''
+          }${people ? ` | ${people}` : ''}\n  Inhaltsangabe: ${
             synopsisText || 'Keine Inhaltsangabe vorhanden'
-          }`;
+          }${epNotes ? `\n  Episoden-Inhalte u.a.: ${epNotes}` : ''}`;
         })
         .join('\n');
 
-      const candidatesForAi = candidatePool
+      const candidatesForAi = localResult.candidatePool
         .map((s) => {
-          const watchEntry = userWatchById.get(s.item.id);
-          const totalEp =
-            s.item.totalEpisodes ??
-            (s.item.kind === 'series' ? buildNasEpisodesForSeries(s.item)?.length ?? 0 : 0);
-          const status = !watchEntry
+          const status = !s.item.isWatched
             ? 'Ungesehen'
-            : s.item.kind === 'series' && totalEp > watchEntry.episodesWatched
-              ? `Begonnen (${watchEntry.episodesWatched}/${totalEp} Folgen gesehen)`
+            : s.item.kind === 'series' && s.item.totalEpisodes > s.item.watchedEpisodes
+              ? `Begonnen (${s.item.watchedEpisodes}/${s.item.totalEpisodes} Folgen gesehen)`
               : 'Bereits gesehen';
-          const synopsisText = (s.item.synopsis || '').replace(/\s+/g, ' ').trim().slice(0, 320);
+          const synopsisText = (s.item.synopsis || '').replace(/\s+/g, ' ').trim().slice(0, 460);
           const people = [
             s.item.director ? `Regie: ${s.item.director}` : '',
             s.item.cast?.length ? `Besetzung: ${s.item.cast.slice(0, 4).join(', ')}` : '',
             s.item.studio ? `Studio: ${s.item.studio}` : '',
+            s.item.productionCountry ? `Land: ${s.item.productionCountry}` : '',
           ]
             .filter(Boolean)
             .join(' | ');
           return `• ID: ${s.item.id} | Titel: ${s.item.title} (${s.item.year}) | Typ: ${
             s.item.kind === 'series' ? 'Serie' : 'Film'
-          } | FSK ${normalizeFskLimit(s.item.fsk, 0)} | Status: ${status}${
-            userWatchlistIds.has(s.item.id) ? ' | Auf Merkliste' : ''
-          } | Genre: ${s.item.genre} | Stimmungen: ${(s.item.moodTags ?? []).join(', ') || '-'}${
-            people ? ` | ${people}` : ''
-          }\n  Inhaltsangabe: ${synopsisText || 'Keine Inhaltsangabe vorhanden'}`;
+          } | Status: ${status}${s.item.inWatchlist ? ' | Auf Merkliste' : ''} | Genre: ${
+            s.item.genre
+          } | Stimmungen: ${(s.item.moodTags ?? []).join(', ') || '-'}${
+            s.candidateClusters.length > 0
+              ? ` | Handlungsmotive: ${s.candidateClusters.join(', ')}`
+              : ''
+          }${
+            s.matchedReferenceTitles.length > 0
+              ? ` | Inhaltliche Parallelen zu: ${s.matchedReferenceTitles.join(', ')}`
+              : ''
+          }${people ? ` | ${people}` : ''}\n  Inhaltsangabe: ${
+            synopsisText || 'Keine Inhaltsangabe vorhanden'
+          }`;
         })
         .join('\n');
 
-      const prompt = `Führe eine tiefgehende, inhaltsbasierte Medien-Analyse für Benutzer "${username}" durch und wähle die besten bis zu 6 Empfehlungen aus dem NAS-Kandidatenpool aus.
+      const prompt = `Führe eine tiefgehende, INHALTS- UND THEMENZENTRIERTE Analyse von Sehverlauf und Nutzungsverhalten für Benutzer "${username}" durch und wähle die besten bis zu 6 Empfehlungen aus dem NAS-Kandidatenpool aus.
 
-WICHTIGE GEWICHTUNGSREGELN FÜR STERNENBEWERTUNGEN (0 bis 3 Sterne):
-- 3 Sterne: 3,5-fache Gewichtung (Top-Favorit! Genres, Handlungsthemen, Atmosphäre, Regie/Besetzung stark bevorzugen)
+WICHTIGSTE ANALYSE-REGEL:
+Stütze dich NICHT bloß auf Genre-Begriffe (wie „Krimi“, „Drama“, „Sci-Fi“), sondern vergleiche konsequent die KONKRETEN HANDLUNGEN, ZENTRALEN KONFLIKTE, SCHAUPLÄTZE, CHARAKTERDYNAMIKEN UND THEMEN aus den Inhaltsangaben der gesehenen Filme & Serien mit den Inhaltsangaben im Kandidatenpool!
+
+GEWICHTUNGSREGELN FÜR STERNENBEWERTUNGEN (0 bis 3 Sterne):
+- 3 Sterne: 3,5-fache Gewichtung (Top-Favorit! Dessen konkrete Story-Themen, Konflikte und Atmosphäre stark bevorzugen)
 - 2 Sterne: 2,2-fache Gewichtung (Sehr positiv berücksichtigen)
 - 1 Stern: 1,1-fache Gewichtung (Leicht positiv / solide Basis)
 - 0 Sterne: Gewichtung 0 (Schlechteste Bewertung! Inhalte und sehr ähnliche Handlungsmuster vermeiden)
 
-NUTZERPROFIL & GESEHENE TITEL INKL. INHALTSANGABEN:
+NUTZERPROFIL & GESEHENE TITEL INKL. VOLLSTÄNDIGER INHALTSANGABEN:
 ${watchedDetails || 'Noch keine gesehenen Titel — orientiere dich an Katalog, Merkliste und Suchanfragen.'}
 
-ZUSAMMENFASSENDE VERHALTENSDATEN:
-- Gesamtwiedergabe: ${totalWatchHours} Stunden (${completedTitlesCount} abgeschlossen, ${inProgressSeriesCount} Serien aktiv, ${ratedTitlesCount} Titel bewertet)
-- 3-Sterne-Favoriten: ${threeStarFavorites.join(', ') || 'Noch keine'}
-- 0-Sterne-Titel (Gewichtung 0 / meiden): ${zeroStarExcluded.join(', ') || 'Keine'}
-- Nutzungsmuster: ${viewingPattern} (${preferredTimeWindow})
-- Gewichtete Top-Genres: ${topGenresText}
-- Gewichtete Stimmungen: ${topMoods.join(', ') || 'Spannend, Atmosphärisch'}
-- Bevorzugte Darsteller/Regie/Studios: ${topCreatorsOrCast.join(', ') || 'Keine'}
+ZUSAMMENFASSENDE VERHALTENS- & THEMENANALYSE:
+- Gesamtwiedergabe: ${localResult.totalWatchHours} Stunden (${localResult.completedTitlesCount} abgeschlossen, ${localResult.inProgressSeriesCount} Serien aktiv, ${localResult.ratedTitlesCount} Titel bewertet)
+- 3-Sterne-Favoriten: ${localResult.threeStarFavorites.join(', ') || 'Noch keine'}
+- 0-Sterne-Titel (Gewichtung 0 / meiden): ${localResult.zeroStarExcluded.join(', ') || 'Keine'}
+- Nutzungsmuster: ${localResult.viewingPattern} (${localResult.preferredTimeWindow})
+- Bereits erkannte wiederkehrende Themen: ${localResult.narrativeThemes.join(', ') || '-'}
+- Gewichtete Stimmungen: ${localResult.topMoods.join(', ') || '-'}
+- Bevorzugte Darsteller/Regie/Studios: ${localResult.topCreatorsOrCast.join(', ') || '-'}
 - Letzte Suchanfragen ("Frag die Ente"): ${recentSearchQueries.join(' | ') || 'Keine'}
 
-KANDIDATENPOOL AUS DEM NAS (wähle die besten bis zu 6 IDs in absteigender Relevanz, ideal ausgewogen zwischen Serien & Filmen, und beachte deren komplette Inhaltsangaben!):
+KANDIDATENPOOL AUS DEM NAS (wähle die bis zu 6 thematisch treffendsten IDs in absteigender Relevanz, ausgewogen zwischen Serien & Filmen, basierend auf deren konkreter Handlung):
 ${candidatesForAi}`;
 
       const response = await ai.models.generateContent({
@@ -21830,12 +21437,13 @@ ${candidatesForAi}`;
         contents: prompt,
         config: {
           systemInstruction:
-            'Du bist der EntenCenter Empfehlungs-Analyst. Analysiere nicht nur Genres, sondern lese explizit alle Inhaltsangaben (Plots, Konflikte, Settings, Erzählton), Besetzungen/Studios und die Sternenbewertungen mit exakter Gewichtung (3★=3,5×, 2★=2,2×, 1★=1,1×, 0★=0×). Wähle die treffsichersten 6 Kandidaten-IDs aus dem Kandidatenpool (nichts erfinden, keine 0-Sterne-Titel empfehlen). Erstelle: (1) "duckSummary": eine prägnante, detaillierte deutsche Zusammenfassung (2–3 Sätze) zu Sehverhalten, Favoriten und inhaltlichen Vorlieben; (2) "narrativeThemes": 3–5 konkrete deutsche Themen-Stichworte aus den gelesenen Inhaltsangaben; (3) "recommendedItems": geordnet die 6 gewählten mediaIds mit je einer detaillierten, individuellen Begründung (1–2 Sätze), die konkret auf Elemente der Inhaltsangabe des empfohlenen Titels UND den Vergleich zu gesehenen/bewerteten Titeln eingeht. Antworte ausschließlich im JSON-Schema.',
+            'Du bist der EntenCenter Empfehlungs-Analyst. Deine Kernaufgabe ist eine tiefe, inhaltlich-thematische Analyse: Lies alle Inhaltsangaben der gesehenen Filme und Serien aufmerksam (Handlungskern, Konflikte, Settings, Figurendynamik, wiederkehrende Themen) statt nur Genres zu zählen. Beachte die Sternenbewertungen exakt (3★=3,5×, 2★=2,2×, 1★=1,1×, 0★=0×). Wähle bis zu 6 IDs aus dem Kandidatenpool (nichts erfinden, keine 0-Sterne-Titel). Liefere im JSON-Schema: (1) "duckSummary": 2–3 prägnante, informative deutsche Sätze, die IMMER mit "Quak!" beginnen und charmant, mit feinem Witz und einer Prise trockenem/schwarzem Humor zusammenfassen, was bei der Analyse des Sehverhaltens, Nutzungsverhaltens und der inhaltlichen Themen herausgekommen ist und welche Art von Empfehlungen du deshalb servierst. WICHTIGE VERBOTE FÜR "duckSummary": Nenne KEINE Anzahl bewerteter Titel, KEINE Sehdauer/Stunden, KEINE Uhrzeiten/Zeitpunkte ("wann geschaut") und KEINE Zahlen zur Aufteilung ("3 Filme und 3 Serien", "6 Titel" o. Ä.); (2) "contentProfileSummary": 1–2 Sätze rein über die wiederkehrenden Story-Themen, Schauplätze und Konflikte in den gesehenen Inhalten; (3) "narrativeThemes": 3–5 konkrete, prägnante deutsche Themen-Stichworte aus den Inhalten (keine bloßen Genrenamen!); (4) "recommendedItems": geordnet bis zu 6 gewählte mediaIds mit "matchedThemes" (1–3 passende Themen), "matchedReferenceTitles" (1–2 gesehene Vergleichstitel) und "reason" (1–2 Sätze, die konkret auf die Handlung/Themen des empfohlenen Titels UND die inhaltliche Brücke zu gesehenen/bewerteten Titeln eingehen).',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
               duckSummary: { type: Type.STRING },
+              contentProfileSummary: { type: Type.STRING },
               narrativeThemes: {
                 type: Type.ARRAY,
                 items: { type: Type.STRING },
@@ -21847,6 +21455,14 @@ ${candidatesForAi}`;
                   properties: {
                     mediaId: { type: Type.STRING },
                     reason: { type: Type.STRING },
+                    matchedThemes: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                    matchedReferenceTitles: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
                   },
                   required: ['mediaId', 'reason'],
                 },
@@ -21859,13 +21475,25 @@ ${candidatesForAi}`;
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         duckSummary?: string;
+        contentProfileSummary?: string;
         narrativeThemes?: string[];
-        recommendedItems?: Array<{ mediaId?: string; reason?: string }>;
+        recommendedItems?: Array<{
+          mediaId?: string;
+          reason?: string;
+          matchedThemes?: string[];
+          matchedReferenceTitles?: string[];
+        }>;
       };
 
       if (parsed.duckSummary?.trim()) {
-        duckSummary = parsed.duckSummary.trim();
+        const cleanedSummary = parsed.duckSummary.trim();
+        duckSummary = /^quak[!.,:\s]/i.test(cleanedSummary)
+          ? cleanedSummary
+          : `Quak! ${cleanedSummary}`;
         source = 'gemini';
+      }
+      if (parsed.contentProfileSummary?.trim()) {
+        contentProfileSummary = parsed.contentProfileSummary.trim();
       }
       if (Array.isArray(parsed.narrativeThemes) && parsed.narrativeThemes.length > 0) {
         const cleanThemes = parsed.narrativeThemes
@@ -21878,70 +21506,82 @@ ${candidatesForAi}`;
       }
 
       if (Array.isArray(parsed.recommendedItems) && parsed.recommendedItems.length > 0) {
-        const poolById = new Map(allScored.map((s) => [s.item.id, s]));
-        const aiChosen: typeof allScored = [];
+        const scoredById = new Map(localResult.allScored.map((s) => [s.item.id, s]));
+        const fallbackItemById = new Map(
+          recommendedOutputItems.map((entry) => [entry.mediaId, entry])
+        );
+        const aiItems: typeof recommendedOutputItems = [];
         const seenIds = new Set<string>();
 
         for (const rec of parsed.recommendedItems) {
           const mediaId = rec.mediaId?.trim();
-          if (!mediaId || seenIds.has(mediaId) || zeroStarMediaIds.has(mediaId)) continue;
-          const entry = poolById.get(mediaId);
-          if (!entry) continue;
+          if (!mediaId || seenIds.has(mediaId) || localResult.zeroStarMediaIds.has(mediaId)) {
+            continue;
+          }
+          const scoredEntry = scoredById.get(mediaId);
+          if (!scoredEntry) continue;
           seenIds.add(mediaId);
-          aiChosen.push({
-            ...entry,
-            reason: rec.reason?.trim() ? rec.reason.trim() : entry.reason,
+
+          const aiThemes = Array.isArray(rec.matchedThemes)
+            ? rec.matchedThemes.map((t) => t.trim()).filter(Boolean).slice(0, 3)
+            : [];
+          const aiRefs = Array.isArray(rec.matchedReferenceTitles)
+            ? rec.matchedReferenceTitles.map((t) => t.trim()).filter(Boolean).slice(0, 2)
+            : [];
+          const fallbackEntry = fallbackItemById.get(mediaId);
+
+          aiItems.push({
+            mediaId,
+            reason: rec.reason?.trim() ? rec.reason.trim() : scoredEntry.reason,
+            score: scoredEntry.score,
+            matchedSignals:
+              aiThemes.length > 0
+                ? [`Thema: ${aiThemes.slice(0, 2).join(' & ')}`, ...scoredEntry.matchedSignals.filter((sig) => !sig.startsWith('Inhaltsthema:'))].slice(0, 3)
+                : scoredEntry.matchedSignals,
+            matchedThemes:
+              aiThemes.length > 0
+                ? aiThemes
+                : scoredEntry.matchedThemes.length > 0
+                  ? scoredEntry.matchedThemes
+                  : fallbackEntry?.matchedThemes,
+            matchedReferenceTitles:
+              aiRefs.length > 0
+                ? aiRefs
+                : scoredEntry.matchedReferenceTitles.length > 0
+                  ? scoredEntry.matchedReferenceTitles
+                  : fallbackEntry?.matchedReferenceTitles,
           });
-          if (aiChosen.length >= 6) break;
+          if (aiItems.length >= 6) break;
         }
 
-        if (aiChosen.length > 0) {
-          for (const fallbackEntry of scored) {
-            if (aiChosen.length >= 6) break;
-            if (!seenIds.has(fallbackEntry.item.id)) {
-              seenIds.add(fallbackEntry.item.id);
-              aiChosen.push(fallbackEntry);
+        if (aiItems.length > 0) {
+          for (const fallbackEntry of recommendedOutputItems) {
+            if (aiItems.length >= 6) break;
+            if (!seenIds.has(fallbackEntry.mediaId)) {
+              seenIds.add(fallbackEntry.mediaId);
+              aiItems.push(fallbackEntry);
             }
           }
-          scored = aiChosen.slice(0, 6);
+          recommendedOutputItems = aiItems.slice(0, 6);
           source = 'gemini';
         }
       }
     } catch {
-      // Schneller Fallback auf lokale Verhaltens- & Inhaltsanalyse ohne Fehlerabbruch
+      // Schneller Fallback auf lokale Themen- & Inhaltsanalyse ohne Fehlerabbruch
     }
   }
 
   res.json({
+    ...localResult.recommendation,
     duckSummary,
-    topGenres,
     source,
     generatedAt: new Date().toISOString(),
     analysis: {
-      watchedTitlesCount: userWatches.length,
-      completedTitlesCount,
-      inProgressSeriesCount,
-      totalWatchHours,
-      watchlistCount: userWatchlistIds.size,
-      savedCollectionsCount: userCollections.length,
-      recentWatchedTitles,
-      topMoods,
-      topCreatorsOrCast,
-      recentSearchInterests: recentSearchQueries.slice(0, 3),
-      viewingPattern,
-      preferredTimeWindow,
-      analysisHeadline,
-      ratedTitlesCount,
-      threeStarFavorites: threeStarFavorites.slice(0, 5),
-      zeroStarExcluded: zeroStarExcluded.slice(0, 5),
+      ...localResult.recommendation.analysis!,
       narrativeThemes,
+      contentProfileSummary,
     },
-    items: scored.map((s) => ({
-      mediaId: s.item.id,
-      reason: s.reason,
-      score: s.score,
-      matchedSignals: s.matchedSignals,
-    })),
+    items: recommendedOutputItems,
   });
 });
 

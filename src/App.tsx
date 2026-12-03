@@ -111,10 +111,14 @@ import {
   toLegacyCalendarNotificationMode,
   UserPreferences,
   WatchStatistics,
-  getStarRatingWeightMultiplier,
   isMediaItemEligibleForRating,
   normalizeMediaStarRating,
 } from './types/marcente';
+import {
+  buildContentAwareRecommendations,
+  type ContentCatalogItemInput,
+  type ContentWatchedItemInput,
+} from './lib/contentThemeAnalyzer';
 import { LoginScreen } from './components/LoginScreen';
 import { MediaLibraryView } from './components/MediaLibraryView';
 import type { ManualSeriesInput } from './components/SeriesCalendarView';
@@ -915,59 +919,10 @@ function buildBridgeStatistics(
   };
 }
 
-const BRIDGE_SYNOPSIS_STOPWORDS = new Set([
-  'aber', 'alle', 'allem', 'allen', 'aller', 'alles', 'also', 'andere', 'anderen', 'anderer',
-  'auch', 'aufgrund', 'aus', 'bald', 'beide', 'beiden', 'beim', 'bereits', 'besonders', 'bisher',
-  'bleibt', 'damit', 'dann', 'daran', 'darauf', 'daraus', 'dass', 'dazu', 'dein', 'deine', 'deinen',
-  'dem', 'denen', 'denn', 'deren', 'deshalb', 'dessen', 'dich', 'dies', 'diese', 'diesem', 'diesen',
-  'dieser', 'dieses', 'doch', 'dort', 'durch', 'eben', 'eine', 'einem', 'einen', 'einer', 'eines',
-  'einige', 'einigen', 'einzelne', 'endlich', 'entdeckt', 'entdecken', 'erste', 'ersten', 'etwas',
-  'euch', 'euer', 'fast', 'film', 'filme', 'folge', 'folgen', 'führt', 'ganz', 'ganze', 'gegen',
-  'geht', 'gemeinsam', 'genau', 'gerät', 'geraten', 'geschichte', 'gibt', 'große', 'großen',
-  'großer', 'habe', 'haben', 'hatte', 'hatten', 'heute', 'hier', 'hinter', 'ihm', 'ihn', 'ihnen',
-  'ihr', 'ihre', 'ihrem', 'ihren', 'ihrer', 'ihres', 'immer', 'indem', 'innerhalb', 'jahre',
-  'jahren', 'jeder', 'jedes', 'jedoch', 'jetzt', 'junge', 'jungen', 'junger', 'kann', 'kaum',
-  'kein', 'keine', 'keinen', 'keiner', 'kommt', 'kommen', 'können', 'kurz', 'lange', 'leben',
-  'lebt', 'letzte', 'letzten', 'macht', 'machen', 'mann', 'mehr', 'mein', 'meine', 'meisten',
-  'mensch', 'menschen', 'mitten', 'muss', 'müssen', 'nach', 'nachdem', 'nächste', 'nächsten',
-  'nämlich', 'neue', 'neuen', 'neuer', 'neues', 'nicht', 'nichts', 'noch', 'nun', 'oder', 'ohne',
-  'plötzlich', 'rund', 'schon', 'sehr', 'sein', 'seine', 'seinem', 'seinen', 'seiner', 'seines',
-  'seit', 'selbst', 'serie', 'serien', 'sich', 'sicher', 'sieht', 'sind', 'sobald', 'sofort',
-  'sogar', 'soll', 'sollen', 'sollte', 'somit', 'sondern', 'sonst', 'sowie', 'später', 'staffel',
-  'stark', 'steht', 'stehen', 'stellt', 'tief', 'trotz', 'über', 'überall', 'umso', 'unter',
-  'viele', 'vielen', 'völlig', 'vom', 'von', 'vor', 'während', 'wann', 'waren', 'warum', 'weder',
-  'wegen', 'weil', 'weit', 'weiter', 'weitere', 'welche', 'welcher', 'welches', 'welt', 'wenig',
-  'wenn', 'werden', 'wieder', 'will', 'wird', 'wirklich', 'wobei', 'wohl', 'wollen', 'wollte',
-  'wurde', 'wurden', 'zeit', 'ziel', 'zurück', 'zusammen', 'zwei', 'zwischen', 'that', 'with',
-  'this', 'from', 'into', 'when', 'where', 'their', 'about', 'after', 'before', 'series', 'story',
-]);
-
-function extractBridgeSynopsisTokens(text: string | undefined): string[] {
-  if (!text) return [];
-  const raw = text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}-]+/gu, ' ')
-    .split(/\s+/)
-    .map((tok) => tok.trim())
-    .filter(
-      (tok) =>
-        tok.length >= 4 &&
-        !/^\d+$/.test(tok) &&
-        !BRIDGE_SYNOPSIS_STOPWORDS.has(tok)
-    );
-  return Array.from(new Set(raw)).slice(0, 32);
-}
-
 function buildBridgeRecommendations(
   items: NasMediaItem[],
   collections: NasSavedCollection[] = []
 ): DuckRecommendationData {
-  const splitGenres = (raw: string | undefined): string[] =>
-    (raw || '')
-      .split(/[&,\/]+/)
-      .map((g) => g.trim())
-      .filter((g) => Boolean(g) && g.toLowerCase() !== 'allgemein' && g.toLowerCase() !== 'medien');
-
   const isItemWatched = (i: NasMediaItem): boolean =>
     Boolean(i.lastWatchedAt) ||
     Boolean(i.watchedWithoutDate) ||
@@ -988,47 +943,9 @@ function buildBridgeRecommendations(
       return a.title.localeCompare(b.title, 'de');
     });
 
-  const watchlistItems = items.filter((i) => Boolean(i.inWatchlist));
-  const byId = new Map(items.map((i) => [i.id, i]));
-
-  const genreWeights = new Map<string, number>();
-  const genreSourceTitle = new Map<string, string>();
-  const moodWeights = new Map<string, number>();
-  const moodSourceTitle = new Map<string, string>();
-  const creatorCastWeights = new Map<string, number>();
-  const creatorCastSourceTitle = new Map<string, string>();
-  const synopsisThemeWeights = new Map<string, number>();
-  const synopsisThemeLabel = new Map<string, string>();
-  const synopsisThemeSourceTitle = new Map<string, string>();
-
-  const dislikedGenreHits = new Map<string, number>();
-  const dislikedMoodHits = new Map<string, number>();
-  const dislikedSynopsisTokens = new Set<string>();
-  const zeroStarMediaIds = new Set<string>();
-  const zeroStarExcluded: string[] = [];
-  const threeStarFavorites: string[] = [];
-  let ratedTitlesCount = 0;
-
   const activityHours: number[] = [];
-  let totalWatchMinutes = 0;
-  let completedTitlesCount = 0;
-  let inProgressSeriesCount = 0;
-  let seriesWatchScore = 0;
-  let movieWatchScore = 0;
-
-  for (const w of watchedItems) {
+  const watchedItemsInput: ContentWatchedItemInput[] = watchedItems.map((w) => {
     const starRating = normalizeMediaStarRating(w.userRating);
-    const ratingMultiplier = getStarRatingWeightMultiplier(starRating);
-
-    if (starRating !== null) {
-      ratedTitlesCount += 1;
-      if (starRating === 3) threeStarFavorites.push(w.title);
-      else if (starRating === 0) {
-        zeroStarExcluded.push(w.title);
-        zeroStarMediaIds.add(w.id);
-      }
-    }
-
     const totalEp = w.totalEpisodes ?? w.episodes?.length ?? 0;
     const watchedEp =
       w.episodes && w.episodes.length > 0
@@ -1036,18 +953,13 @@ function buildBridgeRecommendations(
           (w.watchedExternalSeasons?.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0) ?? 0)
         : w.episodesWatchedCount ?? 0;
     const totalDur = Math.max(1, w.totalDurationMinutes || 90);
-
     const isCompletedMovie =
       w.kind !== 'series' &&
       ((w.watchedMinutes ?? 0) >= totalDur * 0.82 || Boolean(w.watchedWithoutDate));
-    const isCompletedSeries =
-      w.kind === 'series' && totalEp > 0 && watchedEp >= totalEp;
-
-    if (isCompletedMovie || isCompletedSeries) {
-      completedTitlesCount += 1;
-    } else if (w.kind === 'series' && (watchedEp > 0 || (w.watchedMinutes ?? 0) > 0)) {
-      inProgressSeriesCount += 1;
-    }
+    const isCompletedSeries = w.kind === 'series' && totalEp > 0 && watchedEp >= totalEp;
+    const isCompleted = isCompletedMovie || isCompletedSeries;
+    const isInProgressSeries =
+      !isCompleted && w.kind === 'series' && (watchedEp > 0 || (w.watchedMinutes ?? 0) > 0);
 
     if (w.lastWatchedAt) {
       const ts = Date.parse(w.lastWatchedAt);
@@ -1056,7 +968,7 @@ function buildBridgeRecommendations(
       }
     }
 
-    const recency = (() => {
+    const recencyMultiplier = (() => {
       if (!w.lastWatchedAt) return 0.95;
       const ts = Date.parse(w.lastWatchedAt);
       if (Number.isNaN(ts)) return 0.95;
@@ -1071,7 +983,6 @@ function buildBridgeRecommendations(
       w.kind === 'series'
         ? Math.max(30, w.watchedMinutes ?? 0, watchedEp * 42)
         : Math.max(20, w.watchedMinutes || totalDur);
-    totalWatchMinutes += engagementMinutes;
 
     const completionFactor =
       w.kind === 'series'
@@ -1084,411 +995,106 @@ function buildBridgeRecommendations(
             ? 0.65
             : 0.95;
 
-    const weight = Math.round(engagementMinutes * recency * completionFactor * ratingMultiplier);
-
-    const synopsisSource = [
-      w.synopsis ?? '',
+    const episodeTexts = [
       ...Object.values(w.episodeWatches ?? {}).map(
-        (ep) => `${ep.episodeTitle ?? ''} ${ep.episodeSummary ?? ''}`
+        (ep) => `${ep.episodeTitle ?? ''} ${ep.episodeSummary ?? ''}`.trim()
       ),
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const synopsisTokens = extractBridgeSynopsisTokens(synopsisSource);
+      ...(w.episodes ?? [])
+        .filter((ep) => ep.watched)
+        .map((ep) => `${ep.title ?? ''} ${ep.summary ?? ''}`.trim()),
+    ].filter(Boolean);
 
-    if (starRating === 0) {
-      // 0 Sterne -> Gewichtung 0 (keine positive Übernahme in Profilpräferenzen)
-      for (const token of splitGenres(w.genre)) {
-        dislikedGenreHits.set(token, (dislikedGenreHits.get(token) ?? 0) + 1);
-      }
-      for (const mood of w.moodTags ?? []) {
-        dislikedMoodHits.set(mood, (dislikedMoodHits.get(mood) ?? 0) + 1);
-      }
-      for (const tok of synopsisTokens.slice(0, 12)) {
-        dislikedSynopsisTokens.add(tok);
-      }
-      continue;
-    }
+    return {
+      id: w.id,
+      title: w.title,
+      kind: w.kind === 'series' ? 'series' : 'movie',
+      genre: w.genre,
+      synopsis: w.synopsis || '',
+      episodeTexts,
+      moodTags: w.moodTags ?? [],
+      cast: w.cast ?? [],
+      director: w.director,
+      studio: w.studio,
+      productionCountry: w.productionCountry,
+      year: w.year,
+      starRating,
+      engagementMinutes,
+      recencyMultiplier,
+      completionFactor,
+      isCompleted,
+      isInProgressSeries,
+      totalEpisodes: totalEp,
+      watchedEpisodes: watchedEp,
+      lastWatchedAt: w.lastWatchedAt,
+      watchedWithoutDate: w.watchedWithoutDate,
+    };
+  });
 
-    if (w.kind === 'series') seriesWatchScore += weight;
-    else movieWatchScore += weight;
+  const mapBridgeCatalogItem = (item: NasMediaItem): ContentCatalogItemInput | null => {
+    if (item.kind !== 'movie' && item.kind !== 'series') return null;
+    const isWatched = isItemWatched(item);
+    const totalEp = item.totalEpisodes ?? item.episodes?.length ?? 0;
+    const watchedEp =
+      item.episodes && item.episodes.length > 0
+        ? item.episodes.filter((ep) => ep.watched).length
+        : item.episodesWatchedCount ?? 0;
+    const isCompletedMovie =
+      isWatched &&
+      item.kind !== 'series' &&
+      ((item.watchedMinutes ?? 0) >= Math.max(1, item.totalDurationMinutes || 90) * 0.82 ||
+        Boolean(item.watchedWithoutDate));
+    const isCompletedSeries =
+      isWatched && item.kind === 'series' && totalEp > 0 && watchedEp >= totalEp;
 
-    for (const token of splitGenres(w.genre)) {
-      genreWeights.set(token, (genreWeights.get(token) ?? 0) + weight);
-      if (starRating === 3 || !genreSourceTitle.has(token)) {
-        genreSourceTitle.set(token, w.title);
-      }
-    }
+    return {
+      id: item.id,
+      title: item.title,
+      kind: item.kind,
+      genre: item.genre,
+      synopsis: item.synopsis || '',
+      episodeTexts: (item.episodes ?? [])
+        .map((ep) => `${ep.title ?? ''} ${ep.summary ?? ''}`.trim())
+        .filter(Boolean)
+        .slice(0, 8),
+      moodTags: item.moodTags ?? [],
+      cast: item.cast ?? [],
+      director: item.director,
+      studio: item.studio,
+      productionCountry: item.productionCountry,
+      year: item.year,
+      starRating: normalizeMediaStarRating(item.userRating),
+      isWatched,
+      watchedEpisodes: watchedEp,
+      totalEpisodes: totalEp,
+      isCompleted: isCompletedMovie || isCompletedSeries,
+      inWatchlist: Boolean(item.inWatchlist),
+      isFavorite: false,
+      isMuted: false,
+    };
+  };
 
-    for (const tok of synopsisTokens) {
-      synopsisThemeWeights.set(tok, (synopsisThemeWeights.get(tok) ?? 0) + Math.round(weight * 0.45));
-      if (!synopsisThemeLabel.has(tok)) {
-        synopsisThemeLabel.set(tok, tok.charAt(0).toUpperCase() + tok.slice(1));
-      }
-      if (starRating === 3 || !synopsisThemeSourceTitle.has(tok)) {
-        synopsisThemeSourceTitle.set(tok, w.title);
-      }
-    }
+  const catalogItemsInput = items
+    .map(mapBridgeCatalogItem)
+    .filter((entry): entry is ContentCatalogItemInput => entry !== null);
+  const byId = new Map(catalogItemsInput.map((c) => [c.id, c]));
 
-    for (const mood of w.moodTags ?? []) {
-      moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + Math.round(weight * 0.7));
-      if (starRating === 3 || !moodSourceTitle.has(mood)) {
-        moodSourceTitle.set(mood, w.title);
-      }
-    }
-
-    const people = [
-      ...(w.cast ?? []),
-      ...(w.director ? [w.director] : []),
-      ...(w.studio ? [w.studio] : []),
-    ];
-    for (const p of people) {
-      creatorCastWeights.set(p, (creatorCastWeights.get(p) ?? 0) + Math.round(weight * 0.65));
-      if (starRating === 3 || !creatorCastSourceTitle.has(p)) {
-        creatorCastSourceTitle.set(p, w.title);
-      }
-    }
-  }
-
-  for (const wl of watchlistItems) {
-    if (zeroStarMediaIds.has(wl.id)) continue;
-    for (const token of splitGenres(wl.genre)) {
-      genreWeights.set(token, (genreWeights.get(token) ?? 0) + 55);
-      if (!genreSourceTitle.has(token)) genreSourceTitle.set(token, `${wl.title} (Merkliste)`);
-    }
-    for (const mood of wl.moodTags ?? []) {
-      moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + 45);
-      if (!moodSourceTitle.has(mood)) moodSourceTitle.set(mood, wl.title);
-    }
-    for (const tok of extractBridgeSynopsisTokens(wl.synopsis)) {
-      synopsisThemeWeights.set(tok, (synopsisThemeWeights.get(tok) ?? 0) + 25);
-      if (!synopsisThemeLabel.has(tok)) {
-        synopsisThemeLabel.set(tok, tok.charAt(0).toUpperCase() + tok.slice(1));
-      }
-    }
-    for (const p of [
-      ...(wl.cast ?? []),
-      ...(wl.director ? [wl.director] : []),
-      ...(wl.studio ? [wl.studio] : []),
-    ]) {
-      creatorCastWeights.set(p, (creatorCastWeights.get(p) ?? 0) + 35);
-      if (!creatorCastSourceTitle.has(p)) creatorCastSourceTitle.set(p, wl.title);
-    }
-  }
-
+  const watchlistItemsInput = catalogItemsInput.filter((c) => c.inWatchlist);
+  const collectionItemsInput: ContentCatalogItemInput[] = [];
   for (const col of collections) {
     for (const mId of col.mediaIds) {
-      const item = byId.get(mId);
-      if (!item || zeroStarMediaIds.has(item.id)) continue;
-      for (const token of splitGenres(item.genre)) {
-        genreWeights.set(token, (genreWeights.get(token) ?? 0) + 35);
-      }
-      for (const mood of item.moodTags ?? []) {
-        moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + 30);
-      }
+      const matched = byId.get(mId);
+      if (matched) collectionItemsInput.push(matched);
     }
   }
 
-  const topGenres = Array.from(genreWeights.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([g]) => g);
-  const topMoods = Array.from(moodWeights.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([m]) => m);
-  const topCreatorsOrCast = Array.from(creatorCastWeights.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([c]) => c);
-  const narrativeThemes = Array.from(synopsisThemeWeights.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5)
-    .map(([tok]) => synopsisThemeLabel.get(tok) ?? tok);
-
-  const recentWatchedTitles = watchedItems.slice(0, 4).map((w) => w.title);
-  const totalWatchHours = Math.round((totalWatchMinutes / 60) * 10) / 10;
-
-  let preferredTimeWindow = 'Abend & Wochenende';
-  if (activityHours.length > 0) {
-    let evening = 0;
-    let lateNight = 0;
-    let daytime = 0;
-    for (const h of activityHours) {
-      if (h >= 18 && h <= 22) evening += 1;
-      else if (h >= 23 || h <= 4) lateNight += 1;
-      else daytime += 1;
-    }
-    if (evening >= lateNight && evening >= daytime) preferredTimeWindow = 'Abend & Prime-Time (18–23 Uhr)';
-    else if (lateNight >= evening && lateNight >= daytime) preferredTimeWindow = 'Spätabend & Nacht';
-    else preferredTimeWindow = 'Tagsüber & Nachmittag';
-  } else if (watchedItems.some((w) => w.watchedWithoutDate)) {
-    preferredTimeWindow = 'Individueller Sehverlauf';
-  }
-
-  let viewingPattern = 'Ausgewogener Film- & Serien-Mix';
-  if (watchedItems.length === 0 && watchlistItems.length === 0) {
-    viewingPattern = 'Einstiegsprofil · Katalog-Entdeckung';
-  } else if (seriesWatchScore > movieWatchScore * 1.45) {
-    viewingPattern =
-      inProgressSeriesCount >= 2 ? 'Serien-Marathon mit aktiven Staffeln' : 'Klarer Serien-Fokus';
-  } else if (movieWatchScore > seriesWatchScore * 1.35) {
-    viewingPattern = 'Spielfilm- & Doku-Fokus';
-  }
-
-  const analysisHeadline =
-    watchedItems.length > 0
-      ? `${watchedItems.length} geschaute Titel (${totalWatchHours} Std.)${
-          ratedTitlesCount > 0 ? ` · ${ratedTitlesCount} bewertet` : ''
-        } · ${viewingPattern}`
-      : `Merkliste (${watchlistItems.length}) & Katalog ausgewertet`;
-
-  const watchedById = new Map(watchedItems.map((w) => [w.id, w]));
-  const watchlistIdSet = new Set(watchlistItems.map((w) => w.id));
-
-  const allScored = items
-    .filter((item) => item.kind === 'movie' || item.kind === 'series')
-    .map((item) => {
-      let score = 0;
-      const matchedTokens: string[] = [];
-      const matchedSignals: string[] = [];
-      let referenceWatchedTitle: string | null = null;
-      const itemStarRating = normalizeMediaStarRating(item.userRating);
-
-      for (const token of splitGenres(item.genre)) {
-        const w = genreWeights.get(token) ?? 0;
-        if (w > 0) {
-          score += Math.min(95, Math.round(w / 10));
-          matchedTokens.push(token);
-          const srcTitle = genreSourceTitle.get(token);
-          if (!referenceWatchedTitle && srcTitle && srcTitle !== item.title) {
-            referenceWatchedTitle = srcTitle;
-          }
-        } else if ((dislikedGenreHits.get(token) ?? 0) > 0) {
-          score -= 18;
-        }
-      }
-      if (matchedTokens.length > 0) {
-        matchedSignals.push(`Genre: ${matchedTokens.slice(0, 2).join(' & ')}`);
-      }
-
-      const itemSynopsisTokens = extractBridgeSynopsisTokens(item.synopsis);
-      const matchedSynopsisTokens = itemSynopsisTokens
-        .map((tok) => ({ tok, w: synopsisThemeWeights.get(tok) ?? 0 }))
-        .filter((entry) => entry.w > 0)
-        .sort((a, b) => b.w - a.w);
-      if (matchedSynopsisTokens.length > 0) {
-        const synopsisWeightSum = matchedSynopsisTokens.reduce((sum, e) => sum + e.w, 0);
-        score += Math.min(75, Math.round(synopsisWeightSum / 14) + matchedSynopsisTokens.length * 6);
-        const themeRef = synopsisThemeSourceTitle.get(matchedSynopsisTokens[0].tok);
-        if (!referenceWatchedTitle && themeRef && themeRef !== item.title) {
-          referenceWatchedTitle = themeRef;
-        }
-        matchedSignals.push(
-          `Handlungsthema: ${matchedSynopsisTokens
-            .slice(0, 2)
-            .map((e) => synopsisThemeLabel.get(e.tok) ?? e.tok)
-            .join(', ')}`
-        );
-      }
-
-      const dislikedOverlapCount = itemSynopsisTokens.filter((tok) =>
-        dislikedSynopsisTokens.has(tok)
-      ).length;
-      if (dislikedOverlapCount >= 2 && matchedSynopsisTokens.length === 0) {
-        score -= Math.min(40, dislikedOverlapCount * 10);
-      }
-
-      let moodHitCount = 0;
-      const matchedMoodLabels: string[] = [];
-      for (const mood of item.moodTags ?? []) {
-        const mw = moodWeights.get(mood) ?? 0;
-        if (mw > 0) {
-          moodHitCount += 1;
-          matchedMoodLabels.push(mood);
-          const moodSrc = moodSourceTitle.get(mood);
-          if (!referenceWatchedTitle && moodSrc && moodSrc !== item.title) {
-            referenceWatchedTitle = moodSrc;
-          }
-        } else if ((dislikedMoodHits.get(mood) ?? 0) > 0) {
-          score -= 12;
-        }
-      }
-      if (moodHitCount > 0) {
-        score += Math.min(48, moodHitCount * 16);
-        matchedSignals.push(`Stimmung: ${matchedMoodLabels.slice(0, 2).join(', ')}`);
-      }
-
-      const itemPeople = [
-        ...(item.cast ?? []),
-        ...(item.director ? [item.director] : []),
-        ...(item.studio ? [item.studio] : []),
-      ];
-      const matchedPeople = itemPeople.filter((p) => (creatorCastWeights.get(p) ?? 0) > 0);
-      if (matchedPeople.length > 0) {
-        score += Math.min(52, matchedPeople.length * 22);
-        const refFromPerson = creatorCastSourceTitle.get(matchedPeople[0]);
-        if (refFromPerson && refFromPerson !== item.title) {
-          referenceWatchedTitle = refFromPerson;
-          matchedSignals.push(`Bekannt aus „${refFromPerson}“`);
-        } else {
-          matchedSignals.push(`Besetzung/Studio: ${matchedPeople[0]}`);
-        }
-      }
-
-      const watchedEntry = watchedById.get(item.id);
-      const totalEp = item.totalEpisodes ?? item.episodes?.length ?? 0;
-      const watchedEp =
-        item.episodes && item.episodes.length > 0
-          ? item.episodes.filter((ep) => ep.watched).length
-          : item.episodesWatchedCount ?? 0;
-      const isCompletedMovie =
-        Boolean(watchedEntry) &&
-        item.kind !== 'series' &&
-        ((item.watchedMinutes ?? 0) >= Math.max(1, item.totalDurationMinutes || 90) * 0.82 ||
-          Boolean(item.watchedWithoutDate));
-      const isCompletedSeries =
-        Boolean(watchedEntry) &&
-        item.kind === 'series' &&
-        totalEp > 0 &&
-        watchedEp >= totalEp;
-
-      if (itemStarRating === 0) {
-        score -= 320;
-      } else if (!watchedEntry) {
-        score += 65;
-      } else if (item.kind === 'series' && totalEp > watchedEp) {
-        const ongoingBonus = itemStarRating === 3 ? 52 : itemStarRating === 2 ? 36 : 26;
-        score += ongoingBonus;
-        matchedSignals.unshift(`Offene Folgen (${watchedEp}/${totalEp})`);
-      } else if (isCompletedMovie || isCompletedSeries) {
-        score -= itemStarRating === 3 ? 95 : 140;
-      } else {
-        score -= 15;
-      }
-
-      if (watchlistIdSet.has(item.id)) {
-        score += 24;
-        matchedSignals.push('Auf deiner Merkliste');
-      }
-      if (item.year >= 2024) {
-        score += 8;
-      }
-
-      const synopsisExcerpt = (item.synopsis || '').trim().replace(/\s+/g, ' ').slice(0, 115);
-      let reason = synopsisExcerpt
-        ? `Empfehlung aus deinem NAS-Katalog (${item.genre}): ${synopsisExcerpt}${
-            (item.synopsis?.length ?? 0) > 115 ? '…' : ''
-          }`
-        : `Empfehlung aus deinem NAS-Katalog (${item.genre})`;
-
-      if (watchedEntry && item.kind === 'series' && totalEp > watchedEp) {
-        reason = `Weiterschauen (${watchedEp}/${totalEp} Folgen${
-          itemStarRating !== null ? `, mit ${itemStarRating}/3 Sternen bewertet` : ''
-        }): ${synopsisExcerpt || `passt ideal zu deinem ${item.genre}-Verlauf`}.`;
-      } else if (!watchedEntry && matchedSynopsisTokens.length > 0 && referenceWatchedTitle) {
-        const themeSample = matchedSynopsisTokens
-          .slice(0, 2)
-          .map((t) => synopsisThemeLabel.get(t.tok) ?? t.tok)
-          .join(' & ');
-        reason = `Greift inhaltlich Motive (${themeSample}) auf, die zu deinem gesehenen „${referenceWatchedTitle}“ passen – ${
-          synopsisExcerpt || item.genre
-        }.`;
-      } else if (!watchedEntry && matchedPeople.length > 0 && referenceWatchedTitle) {
-        reason = `Teilt Besetzung/Studio (${matchedPeople[0]}) mit deinem geschauten „${referenceWatchedTitle}“ und bietet ${item.genre}-Spannung.`;
-      } else if (!watchedEntry && referenceWatchedTitle && matchedTokens.length > 0) {
-        reason = `Ähnlich wie „${referenceWatchedTitle}“ (${matchedTokens.join(' & ')})${
-          synopsisExcerpt ? `: ${synopsisExcerpt}` : ''
-        }.`;
-      } else if (!watchedEntry && watchlistIdSet.has(item.id)) {
-        reason = `Auf deiner Merkliste vorgemerkt – passt zu deinem ${topGenres[0] ?? item.genre}-Profil${
-          matchedMoodLabels.length > 0 ? ` (${matchedMoodLabels.slice(0, 2).join(' & ')})` : ''
-        }.`;
-      } else if (!watchedEntry && matchedMoodLabels.length > 0) {
-        reason = `Trifft deine bevorzugte Stimmung (${matchedMoodLabels.slice(0, 2).join(' & ')}) mit ${item.genre}-Fokus.`;
-      } else if (isCompletedMovie || isCompletedSeries) {
-        reason = `Rewatch-Tipp${
-          itemStarRating === 3 ? ' (dein 3-Sterne-Favorit)' : ''
-        } · Passt stark zu deinen ${item.genre}-Vorlieben.`;
-      }
-
-      return {
-        item,
-        score,
-        reason,
-        matchedSignals: matchedSignals.slice(0, 3),
-        starRating: itemStarRating,
-      };
-    })
-    .sort((a, b) => b.score - a.score);
-
-  const nonDisliked = allScored.filter((s) => s.starRating !== 0);
-  const scoringPool = nonDisliked.length >= 6 ? nonDisliked : allScored;
-
-  const topSeries = scoringPool.filter((s) => s.item.kind === 'series').slice(0, 3);
-  const topMovies = scoringPool.filter((s) => s.item.kind === 'movie').slice(0, 3);
-  const pickedIds = new Set([...topSeries, ...topMovies].map((s) => s.item.id));
-  const backfill = scoringPool.filter((s) => !pickedIds.has(s.item.id));
-
-  const combined: typeof allScored = [];
-  for (let i = 0; i < 3; i++) {
-    if (topSeries[i]) combined.push(topSeries[i]);
-    if (topMovies[i]) combined.push(topMovies[i]);
-  }
-  while (combined.length < 6 && backfill.length > 0) {
-    const next = backfill.shift();
-    if (next) combined.push(next);
-  }
-  const scored = combined.slice(0, 6);
-
-  const seriesCount = scored.filter((s) => s.item.kind === 'series').length;
-  const movieCount = scored.filter((s) => s.item.kind === 'movie').length;
-  const topGenresText = topGenres.length > 0 ? topGenres.join(', ') : 'deinen NAS-Bestand';
-  const watchedPreviewText =
-    threeStarFavorites.length > 0
-      ? threeStarFavorites.slice(0, 2).map((t) => `„${t}“ (3★)`).join(' und ')
-      : recentWatchedTitles.length > 0
-        ? recentWatchedTitles.slice(0, 2).map((t) => `„${t}“`).join(' und ')
-        : 'deinem Katalogprofil';
-
-  const duckSummary =
-    watchedItems.length > 0
-      ? `Quak! Ich habe deine ${watchedItems.length} geschauten Titel (u. a. ${watchedPreviewText}, ${totalWatchHours} Std. Wiedergabe${
-          ratedTitlesCount > 0 ? `, ${ratedTitlesCount} mit 0–3 Sternen bewertet` : ''
-        }), deren Inhaltsangaben und dein Nutzungsverhalten (${viewingPattern}) ausgewertet. Auf Basis deiner Vorlieben für ${topGenresText} empfehle ich dir ${scored.length} passende Titel (${seriesCount} Serien & ${movieCount} Filme).`
-      : `Quak! Ich habe deinen NAS-Katalog und deine Merkliste (${watchlistItems.length} Titel) ausgewertet und empfehle dir ${scored.length} passende Titel (${seriesCount} Serien & ${movieCount} Filme).`;
-
-  return {
-    duckSummary,
-    topGenres,
-    source: 'nas-analyzer',
-    generatedAt: new Date().toISOString(),
-    analysis: {
-      watchedTitlesCount: watchedItems.length,
-      completedTitlesCount,
-      inProgressSeriesCount,
-      totalWatchHours,
-      watchlistCount: watchlistItems.length,
-      savedCollectionsCount: collections.length,
-      recentWatchedTitles,
-      topMoods,
-      topCreatorsOrCast,
-      recentSearchInterests: [],
-      viewingPattern,
-      preferredTimeWindow,
-      analysisHeadline,
-      ratedTitlesCount,
-      threeStarFavorites: threeStarFavorites.slice(0, 5),
-      zeroStarExcluded: zeroStarExcluded.slice(0, 5),
-      narrativeThemes,
-    },
-    items: scored.map((s) => ({
-      mediaId: s.item.id,
-      reason: s.reason,
-      score: s.score,
-      matchedSignals: s.matchedSignals,
-    })),
-  };
+  return buildContentAwareRecommendations({
+    watchedItems: watchedItemsInput,
+    catalogItems: catalogItemsInput,
+    watchlistItems: watchlistItemsInput,
+    collectionItems: collectionItemsInput,
+    activityHours,
+    savedCollectionsCount: collections.length,
+  }).recommendation;
 }
 
 interface StoredSession {
