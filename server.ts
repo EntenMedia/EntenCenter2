@@ -542,6 +542,8 @@ interface UserPreferencesRecord {
   autoTheme?: AutoThemeConfigRecord;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
+  tvHomeSectionOrder?: HomeRowKey[];
+  tvHiddenHomeSections?: HomeToggleKey[];
   showHomeCategoryTabs: boolean;
   showHomeFilterSearch: boolean;
   showHeaderDpadIndicator: boolean;
@@ -733,11 +735,9 @@ function sanitizeBatterySaverConfig(
   };
 }
 
-function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): UserPreferencesRecord {
-  const theme: ThemePresetId =
-    input?.theme && VALID_THEMES.has(input.theme) ? input.theme : 'cinema-amber';
+function normalizeHomeSectionOrder(incomingRaw?: unknown): HomeRowKey[] {
   const validSet = new Set<HomeRowKey>(DEFAULT_HOME_ORDER);
-  const incoming = Array.isArray(input?.homeSectionOrder) ? input!.homeSectionOrder : [];
+  const incoming = Array.isArray(incomingRaw) ? (incomingRaw as HomeRowKey[]) : [];
   const seen = new Set<HomeRowKey>();
   const ordered: HomeRowKey[] = [];
   for (const key of incoming) {
@@ -776,10 +776,11 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   if (prependMissing.length > 0) {
     ordered.unshift(...prependMissing);
   }
+  return ordered;
+}
 
-  const incomingHidden = Array.isArray(input?.hiddenHomeSections)
-    ? input!.hiddenHomeSections
-    : [];
+function normalizeHiddenHomeSections(incomingRaw?: unknown): HomeToggleKey[] {
+  const incomingHidden = Array.isArray(incomingRaw) ? (incomingRaw as HomeToggleKey[]) : [];
   const hiddenSet = new Set<HomeToggleKey>();
   const hiddenHomeSections: HomeToggleKey[] = [];
   for (const key of incomingHidden) {
@@ -788,6 +789,21 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
       hiddenHomeSections.push(key);
     }
   }
+  return hiddenHomeSections;
+}
+
+function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): UserPreferencesRecord {
+  const theme: ThemePresetId =
+    input?.theme && VALID_THEMES.has(input.theme) ? input.theme : 'cinema-amber';
+  const ordered = normalizeHomeSectionOrder(input?.homeSectionOrder);
+  const hiddenHomeSections = normalizeHiddenHomeSections(input?.hiddenHomeSections);
+  const tvHomeSectionOrder =
+    Array.isArray(input?.tvHomeSectionOrder) && input.tvHomeSectionOrder.length > 0
+      ? normalizeHomeSectionOrder(input.tvHomeSectionOrder)
+      : undefined;
+  const tvHiddenHomeSections = Array.isArray(input?.tvHiddenHomeSections)
+    ? normalizeHiddenHomeSections(input.tvHiddenHomeSections)
+    : undefined;
 
   const audioPlayerMode: AudioPlayerMode =
     input?.audioPlayerMode === 'external' ? 'external' : 'internal';
@@ -863,6 +879,8 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     autoTheme: sanitizeAutoTheme(input?.autoTheme, theme),
     homeSectionOrder: ordered,
     hiddenHomeSections,
+    ...(tvHomeSectionOrder ? { tvHomeSectionOrder } : {}),
+    ...(tvHiddenHomeSections ? { tvHiddenHomeSections } : {}),
     showHomeCategoryTabs,
     showHomeFilterSearch,
     showHeaderDpadIndicator,
@@ -5695,6 +5713,14 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.hiddenHomeSections !== undefined
         ? body.hiddenHomeSections
         : existing?.hiddenHomeSections,
+    tvHomeSectionOrder:
+      body.tvHomeSectionOrder !== undefined
+        ? body.tvHomeSectionOrder
+        : existing?.tvHomeSectionOrder,
+    tvHiddenHomeSections:
+      body.tvHiddenHomeSections !== undefined
+        ? body.tvHiddenHomeSections
+        : existing?.tvHiddenHomeSections,
     showHomeCategoryTabs:
       body.showHomeCategoryTabs !== undefined
         ? body.showHomeCategoryTabs
@@ -5767,6 +5793,8 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
     autoThemeMode: merged.autoTheme?.mode ?? 'off',
     homeSectionOrder: merged.homeSectionOrder,
     hiddenHomeSections: merged.hiddenHomeSections,
+    ...(merged.tvHomeSectionOrder ? { tvHomeSectionOrder: merged.tvHomeSectionOrder } : {}),
+    ...(merged.tvHiddenHomeSections ? { tvHiddenHomeSections: merged.tvHiddenHomeSections } : {}),
     showHomeCategoryTabs: merged.showHomeCategoryTabs,
     showHomeFilterSearch: merged.showHomeFilterSearch,
     showHeaderDpadIndicator: merged.showHeaderDpadIndicator,

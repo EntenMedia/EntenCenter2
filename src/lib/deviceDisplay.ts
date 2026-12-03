@@ -4,6 +4,55 @@ export type DeviceFormFactor = 'tv' | 'tablet' | 'phone' | 'desktop';
 export type DisplayOrientation = 'portrait' | 'landscape';
 export type TvScaleTier = 'compact' | 'standard' | 'large';
 
+// TEMP TV PREVIEW OVERRIDE START (für fertiges Release problemlos entfernbar)
+export type TvPreviewOverrideMode = 'auto' | 'tv';
+const TV_PREVIEW_STORAGE_KEY = 'entencenter.tempTvPreviewOverride';
+export const TV_PREVIEW_CHANGE_EVENT = 'entencenter-tv-preview-change';
+
+export function getTvPreviewOverride(): TvPreviewOverrideMode {
+  if (typeof window === 'undefined') return 'auto';
+  try {
+    return window.localStorage.getItem(TV_PREVIEW_STORAGE_KEY) === 'tv' ? 'tv' : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function setTvPreviewOverride(mode: TvPreviewOverrideMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (mode === 'tv') {
+      window.localStorage.setItem(TV_PREVIEW_STORAGE_KEY, 'tv');
+    } else {
+      window.localStorage.removeItem(TV_PREVIEW_STORAGE_KEY);
+    }
+  } catch {
+    // Speicherfehler ignorieren
+  }
+  applyDeviceDisplayCssVars();
+  window.dispatchEvent(new CustomEvent(TV_PREVIEW_CHANGE_EVENT, { detail: { mode } }));
+}
+
+export function useTvPreviewOverride(): [
+  TvPreviewOverrideMode,
+  (next: TvPreviewOverrideMode) => void,
+] {
+  const [mode, setMode] = useState<TvPreviewOverrideMode>(() => getTvPreviewOverride());
+
+  useEffect(() => {
+    const sync = () => setMode(getTvPreviewOverride());
+    window.addEventListener(TV_PREVIEW_CHANGE_EVENT, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(TV_PREVIEW_CHANGE_EVENT, sync);
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
+
+  return [mode, setTvPreviewOverride];
+}
+// TEMP TV PREVIEW OVERRIDE END
+
 export interface DisplayInsetsSnapshot {
   deviceForm: DeviceFormFactor;
   orientation: DisplayOrientation;
@@ -132,10 +181,14 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
   const maxTouchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0;
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
 
+  const tvPreviewForced = getTvPreviewOverride() === 'tv';
+
   const isGoogleTv =
+    tvPreviewForced ||
     Boolean(nativePayload?.isGoogleTv) ||
     /google\s*tv|chromecast.*google\s*tv|sabrina|boreal|kirkwood/i.test(ua);
   const isAndroidTv =
+    tvPreviewForced ||
     Boolean(nativePayload?.isAndroidTv) ||
     isGoogleTv ||
     /android\s*tv|adt-|shield|bravia|mibox|mitv|aft[a-z0-9]|fire\s*tv|entencenterandroidtv/i.test(ua) ||
@@ -153,7 +206,13 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
   const isBigScreenFullscreenTv =
     vw >= 1920 && !coarsePointer && maxTouchPoints === 0 && Boolean(document.fullscreenElement);
 
-  const isTv = isNativeBridgeTv || isGoogleTv || isAndroidTv || isGenericSmartTvUa || isBigScreenFullscreenTv;
+  const isTv =
+    tvPreviewForced ||
+    isNativeBridgeTv ||
+    isGoogleTv ||
+    isAndroidTv ||
+    isGenericSmartTvUa ||
+    isBigScreenFullscreenTv;
 
   const isTouch =
     !isTv &&
@@ -274,11 +333,11 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
 
   if (snapshot.isTv) {
     const effH = snapshot.viewportHeight > 0 ? snapshot.viewportHeight : snapshot.screenHeightDp || 720;
-    const footerReserve = snapshot.tvScaleTier === 'compact' ? 78 : 96;
-    const targetCardRatio = snapshot.tvScaleTier === 'compact' ? 0.52 : snapshot.tvScaleTier === 'standard' ? 0.45 : 0.40;
-    const targetCardH = Math.max(228, Math.min(390, Math.round(effH * targetCardRatio)));
+    const footerReserve = snapshot.tvScaleTier === 'compact' ? 74 : 92;
+    const targetCardRatio = snapshot.tvScaleTier === 'compact' ? 0.52 : snapshot.tvScaleTier === 'standard' ? 0.45 : 0.41;
+    const targetCardH = Math.max(228, Math.min(400, Math.round(effH * targetCardRatio)));
     const posterH = Math.max(170, targetCardH - footerReserve);
-    const adaptiveCardW = Math.max(134, Math.min(224, Math.round(posterH * 0.75)));
+    const adaptiveCardW = Math.max(148, Math.min(238, Math.round(posterH * 0.76)));
     root.style.setProperty('--app-tv-card-w', `${adaptiveCardW}px`);
     root.style.setProperty('--app-sticky-header-h', '0px');
   } else {
@@ -343,6 +402,7 @@ export function initDeviceDisplayListener(
   window.addEventListener('resize', sync, { passive: true });
   window.addEventListener('orientationchange', sync, { passive: true });
   window.addEventListener('entencenter-native-insets', onNativeInsets);
+  window.addEventListener(TV_PREVIEW_CHANGE_EVENT, onNativeInsets);
 
   const mq = window.matchMedia?.('(pointer: coarse)');
   if (mq?.addEventListener) {
@@ -354,6 +414,7 @@ export function initDeviceDisplayListener(
     window.removeEventListener('resize', sync);
     window.removeEventListener('orientationchange', sync);
     window.removeEventListener('entencenter-native-insets', onNativeInsets);
+    window.removeEventListener(TV_PREVIEW_CHANGE_EVENT, onNativeInsets);
     if (mq?.removeEventListener) {
       mq.removeEventListener('change', sync);
     }

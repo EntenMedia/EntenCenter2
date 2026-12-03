@@ -511,6 +511,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [prefsError, setPrefsError] = useState<string | null>(null);
   const [draggedKey, setDraggedKey] = useState<HomeRowKey | null>(null);
   const [dragOverKey, setDragOverKey] = useState<HomeRowKey | null>(null);
+  const [tvDraggedKey, setTvDraggedKey] = useState<HomeRowKey | null>(null);
+  const [tvDragOverKey, setTvDragOverKey] = useState<HomeRowKey | null>(null);
 
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [avatarBusy, setAvatarBusy] = useState(false);
@@ -617,6 +619,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     | 'credentials'
     | 'theme'
     | 'homeOrder'
+    | 'tvHomeOrder'
     | 'entenPlayer'
     | 'audio'
     | 'batterySaver'
@@ -628,6 +631,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     credentials: false,
     theme: false,
     homeOrder: false,
+    tvHomeOrder: false,
     entenPlayer: false,
     audio: false,
     batterySaver: false,
@@ -648,6 +652,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       credentials: nextState,
       theme: nextState,
       homeOrder: nextState,
+      tvHomeOrder: nextState,
       entenPlayer: nextState,
       audio: nextState,
       batterySaver: nextState,
@@ -2454,11 +2459,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     );
   };
 
-  const normalizedHomeOrder: HomeRowKey[] = (() => {
+  const normalizeHomeOrderList = (rawOrder?: HomeRowKey[]): HomeRowKey[] => {
     const valid = new Set<HomeRowKey>(DEFAULT_USER_PREFERENCES.homeSectionOrder);
     const seen = new Set<HomeRowKey>();
     const list: HomeRowKey[] = [];
-    for (const key of preferences.homeSectionOrder ?? []) {
+    for (const key of rawOrder ?? []) {
       if (valid.has(key) && !seen.has(key)) {
         seen.add(key);
         list.push(key);
@@ -2495,10 +2500,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       list.unshift(...prependMissing);
     }
     return list;
-  })();
+  };
+
+  const normalizedHomeOrder: HomeRowKey[] = normalizeHomeOrderList(preferences.homeSectionOrder);
 
   const hiddenHomeSections: HomeToggleKey[] = preferences.hiddenHomeSections ?? [];
   const hiddenHomeSet = new Set<HomeToggleKey>(hiddenHomeSections);
+
+  const hasCustomTvHomeOrder =
+    (Array.isArray(preferences.tvHomeSectionOrder) && preferences.tvHomeSectionOrder.length > 0) ||
+    Array.isArray(preferences.tvHiddenHomeSections);
+  const normalizedTvHomeOrder: HomeRowKey[] = normalizeHomeOrderList(
+    preferences.tvHomeSectionOrder && preferences.tvHomeSectionOrder.length > 0
+      ? preferences.tvHomeSectionOrder
+      : normalizedHomeOrder
+  );
+  const tvHiddenHomeSections: HomeToggleKey[] = Array.isArray(preferences.tvHiddenHomeSections)
+    ? preferences.tvHiddenHomeSections
+    : hiddenHomeSections;
+  const tvHiddenHomeSet = new Set<HomeToggleKey>(tvHiddenHomeSections);
   const duckAssistantEnabled = preferences.duckAssistantEnabled !== false;
   const showHomeCategoryTabs = preferences.showHomeCategoryTabs === true;
   const showHomeFilterSearch = preferences.showHomeFilterSearch === true;
@@ -2622,6 +2642,96 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     );
   };
 
+  const handleToggleTvHomeSectionVisibility = (key: HomeToggleKey, label: string) => {
+    const currentlyHidden = tvHiddenHomeSet.has(key);
+    const nextHidden = currentlyHidden
+      ? tvHiddenHomeSections.filter((item) => item !== key)
+      : [...tvHiddenHomeSections, key];
+    void persistPreferences(
+      {
+        ...preferences,
+        tvHomeSectionOrder: normalizedTvHomeOrder,
+        tvHiddenHomeSections: nextHidden,
+      },
+      currentlyHidden
+        ? `TV-Startseite: „${label}“ wird wieder angezeigt.`
+        : `TV-Startseite: „${label}“ ausgeblendet.`
+    );
+  };
+
+  const handleShowAllTvHomeSections = () => {
+    void persistPreferences(
+      {
+        ...preferences,
+        tvHomeSectionOrder: normalizedTvHomeOrder,
+        tvHiddenHomeSections: [],
+      },
+      'TV-Startseite: Alle Menüpunkte werden wieder angezeigt.'
+    );
+  };
+
+  const handleCopyStandardOrderToTv = () => {
+    void persistPreferences(
+      {
+        ...preferences,
+        tvHomeSectionOrder: [...normalizedHomeOrder],
+        tvHiddenHomeSections: [...hiddenHomeSections],
+      },
+      'Aktuelle Desktop-/Tablet-/Handy-Reihenfolge für Android TV & Google TV übernommen.'
+    );
+  };
+
+  const handleResetTvHomeOrder = () => {
+    void persistPreferences(
+      {
+        ...preferences,
+        tvHomeSectionOrder: [...DEFAULT_USER_PREFERENCES.homeSectionOrder],
+        tvHiddenHomeSections: [],
+      },
+      'Standard-Reihenfolge für Android TV & Google TV wiederhergestellt.'
+    );
+  };
+
+  const handleMoveTvHomeRow = (index: number, direction: -1 | 1) => {
+    const target = index + direction;
+    if (target < 0 || target >= normalizedTvHomeOrder.length) return;
+    const nextOrder = [...normalizedTvHomeOrder];
+    const [moved] = nextOrder.splice(index, 1);
+    nextOrder.splice(target, 0, moved);
+    void persistPreferences(
+      {
+        ...preferences,
+        tvHomeSectionOrder: nextOrder,
+        tvHiddenHomeSections,
+      },
+      'TV-Reihenfolge für den Startbildschirm aktualisiert.'
+    );
+  };
+
+  const handleDropTvHomeRow = (targetKey: HomeRowKey) => {
+    if (!tvDraggedKey || tvDraggedKey === targetKey) {
+      setTvDraggedKey(null);
+      setTvDragOverKey(null);
+      return;
+    }
+    const nextOrder = [...normalizedTvHomeOrder];
+    const fromIndex = nextOrder.indexOf(tvDraggedKey);
+    const toIndex = nextOrder.indexOf(targetKey);
+    if (fromIndex === -1 || toIndex === -1) return;
+    const [moved] = nextOrder.splice(fromIndex, 1);
+    nextOrder.splice(toIndex, 0, moved);
+    setTvDraggedKey(null);
+    setTvDragOverKey(null);
+    void persistPreferences(
+      {
+        ...preferences,
+        tvHomeSectionOrder: nextOrder,
+        tvHiddenHomeSections,
+      },
+      'TV-Startbildschirm-Reihenfolge per Drag & Drop gespeichert.'
+    );
+  };
+
   const currentAudioMode: AudioPlayerMode =
     preferences.audioPlayerMode === 'external' ? 'external' : 'internal';
 
@@ -2677,7 +2787,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const handleResetAppearance = () => {
     void persistPreferences(
-      DEFAULT_USER_PREFERENCES,
+      {
+        ...DEFAULT_USER_PREFERENCES,
+        ...(preferences.tvHomeSectionOrder
+          ? { tvHomeSectionOrder: preferences.tvHomeSectionOrder }
+          : {}),
+        ...(preferences.tvHiddenHomeSections
+          ? { tvHiddenHomeSections: preferences.tvHiddenHomeSections }
+          : {}),
+      },
       'Standard-Design (Cinema Gold), Standard-Reihenfolge und Standard-Anzeige wiederhergestellt.'
     );
   };
@@ -4323,7 +4441,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </span>
             <div className="min-w-0">
               <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
-                Startbildschirm-Reihenfolge
+                Startbildschirm-Reihenfolge (Desktop, Tablet &amp; Handy)
               </h3>
               <p className="text-xs text-slate-400 truncate mt-0.5">
                 {hiddenHomeSections.length > 0
@@ -4348,8 +4466,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-slate-400">
-                Sortiere alle Rubriken auf deiner Startseite per Pfeiltasten oder Drag &amp; Drop
-                und blende jeden Menüpunkt bei Bedarf einzeln aus.
+                Sortiere alle Rubriken für Desktop, Tablet und Smartphone per Pfeiltasten oder Drag
+                &amp; Drop und blende jeden Menüpunkt bei Bedarf einzeln aus.
               </p>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -4580,6 +4698,228 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         disabled={idx === normalizedHomeOrder.length - 1}
                         title={`${meta.label} nach unten verschieben`}
                         aria-label={`${meta.label} nach unten verschieben`}
+                        className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-35 disabled:pointer-events-none border border-slate-800 text-slate-300 hover:text-white transition-colors"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {prefsError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-red-950/50 border border-red-800/70 text-xs text-red-200 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{prefsError}</span>
+              </div>
+            )}
+
+            {prefsNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{prefsNotice}</span>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt 3b: Startbildschirm-Reihenfolge separat für Android TV & Google TV */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('tvHomeOrder')}
+          aria-expanded={openSections.tvHomeOrder}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <Tv className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Startbildschirm-Reihenfolge (Android TV &amp; Google TV)
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5">
+                {!hasCustomTvHomeOrder ? 'Übernimmt Standard · ' : 'Eigene TV-Reihenfolge · '}
+                {tvHiddenHomeSections.length > 0
+                  ? `${tvHiddenHomeSections.length} ausgeblendet · `
+                  : 'Alle sichtbar · '}
+                {normalizedTvHomeOrder
+                  .filter((k) => !tvHiddenHomeSet.has(k))
+                  .map((k) => HOME_ROW_META[k]?.label)
+                  .filter(Boolean)
+                  .join(' → ') || 'Alle Rubriken ausgeblendet'}
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+              openSections.tvHomeOrder ? 'rotate-180 text-amber-400' : ''
+            }`}
+          />
+        </button>
+
+        {openSections.tvHomeOrder && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-400">
+                Lege Reihenfolge und Sichtbarkeit der Startbildschirm-Rubriken separat für den
+                Fernseher fest – unabhängig von Desktop, Tablet und Smartphone.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {tvHiddenHomeSections.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleShowAllTvHomeSections}
+                    className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-amber-300 hover:text-amber-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Alle einblenden</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleCopyStandardOrderToTv}
+                  className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Vom Standard übernehmen</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleResetTvHomeOrder}
+                  className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Standard</span>
+                </button>
+              </div>
+            </div>
+
+            {!hasCustomTvHomeOrder && (
+              <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800/80 text-xs text-slate-300">
+                Aktuell spiegelt Android TV &amp; Google TV noch deine normale Reihenfolge. Sobald du
+                hier eine Rubrik verschiebst oder ein-/ausblendest, wird das TV-Layout dauerhaft
+                getrennt gespeichert.
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              {normalizedTvHomeOrder.map((rowKey, idx) => {
+                const meta = HOME_ROW_META[rowKey];
+                if (!meta) return null;
+                const Icon = meta.icon;
+                const isDragged = tvDraggedKey === rowKey;
+                const isDragOver = tvDragOverKey === rowKey && tvDraggedKey !== rowKey;
+                const isHidden = tvHiddenHomeSet.has(rowKey);
+                const disabledByDuckSettings =
+                  !duckAssistantEnabled &&
+                  (rowKey === 'ask_duck' || rowKey === 'recommendations');
+                return (
+                  <div
+                    key={`tv_${rowKey}`}
+                    draggable
+                    onDragStart={() => setTvDraggedKey(rowKey)}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (tvDragOverKey !== rowKey) setTvDragOverKey(rowKey);
+                    }}
+                    onDragLeave={() => {
+                      if (tvDragOverKey === rowKey) setTvDragOverKey(null);
+                    }}
+                    onDrop={() => handleDropTvHomeRow(rowKey)}
+                    onDragEnd={() => {
+                      setTvDraggedKey(null);
+                      setTvDragOverKey(null);
+                    }}
+                    className={`p-3.5 rounded-xl bg-[#0B0E14] border flex items-center justify-between gap-3 transition-all cursor-grab active:cursor-grabbing ${
+                      isDragOver
+                        ? 'border-amber-400 bg-amber-400/5'
+                        : isDragged
+                          ? 'border-amber-400/50 opacity-60'
+                          : isHidden || disabledByDuckSettings
+                            ? 'border-slate-800/60 opacity-60 hover:opacity-90'
+                            : 'border-slate-800/80 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-[#121722] border border-slate-800 text-slate-300 font-mono text-xs font-semibold flex items-center justify-center shrink-0 tabular-nums">
+                        {idx + 1}
+                      </span>
+                      <GripVertical className="w-4 h-4 text-slate-500 shrink-0" />
+                      <Icon className="w-4 h-4 text-amber-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">{meta.label}</p>
+                        <p className="text-[11px] text-slate-400 truncate">
+                          {disabledByDuckSettings
+                            ? 'Über Enten-Assistent-Einstellungen ausgeschaltet'
+                            : isHidden
+                              ? 'Auf TV-Startseite ausgeblendet'
+                              : meta.description}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleTvHomeSectionVisibility(rowKey, meta.label)}
+                        aria-pressed={!isHidden}
+                        title={
+                          isHidden
+                            ? `${meta.label} auf TV-Startseite einblenden`
+                            : `${meta.label} auf TV-Startseite ausblenden`
+                        }
+                        aria-label={
+                          isHidden
+                            ? `${meta.label} auf TV-Startseite einblenden`
+                            : `${meta.label} auf TV-Startseite ausblenden`
+                        }
+                        className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                          isHidden
+                            ? 'bg-amber-400/15 border-amber-400/50 text-amber-300 hover:bg-amber-400/25'
+                            : 'bg-[#121722] border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                        }`}
+                      >
+                        {isHidden ? (
+                          <>
+                            <Eye className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Einblenden</span>
+                          </>
+                        ) : (
+                          <>
+                            <EyeOff className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Ausblenden</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveTvHomeRow(idx, -1)}
+                        disabled={idx === 0}
+                        title={`${meta.label} auf TV nach oben verschieben`}
+                        aria-label={`${meta.label} auf TV nach oben verschieben`}
+                        className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-35 disabled:pointer-events-none border border-slate-800 text-slate-300 hover:text-white transition-colors"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveTvHomeRow(idx, 1)}
+                        disabled={idx === normalizedTvHomeOrder.length - 1}
+                        title={`${meta.label} auf TV nach unten verschieben`}
+                        aria-label={`${meta.label} auf TV nach unten verschieben`}
                         className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-35 disabled:pointer-events-none border border-slate-800 text-slate-300 hover:text-white transition-colors"
                       >
                         <ArrowDown className="w-3.5 h-3.5" />

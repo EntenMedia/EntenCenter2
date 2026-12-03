@@ -75,7 +75,7 @@ import {
 } from '../lib/nasClient';
 import { readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFallback';
-import { detectDisplayInsetsSnapshot } from '../lib/deviceDisplay';
+import { detectDisplayInsetsSnapshot, TV_PREVIEW_CHANGE_EVENT } from '../lib/deviceDisplay';
 import {
   SpatialDirection,
   findNextSpatialElement,
@@ -842,11 +842,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     window.addEventListener('resize', updateDevice);
     window.addEventListener('orientationchange', updateDevice);
     window.addEventListener('entencenter-native-insets', updateDevice);
+    window.addEventListener(TV_PREVIEW_CHANGE_EVENT, updateDevice);
     document.addEventListener('fullscreenchange', updateDevice);
     return () => {
       window.removeEventListener('resize', updateDevice);
       window.removeEventListener('orientationchange', updateDevice);
       window.removeEventListener('entencenter-native-insets', updateDevice);
+      window.removeEventListener(TV_PREVIEW_CHANGE_EVENT, updateDevice);
       document.removeEventListener('fullscreenchange', updateDevice);
     };
   }, []);
@@ -4217,9 +4219,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     onClick={() => handleSeekRelative(-seekBackwardSec)}
                     aria-label={`${formatSeekAria(seekBackwardSec)} zurück`}
                     title={`${formatSeekAria(seekBackwardSec)} zurückspulen`}
-                    className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                    className={`${btnMinTouch} ${focusRingClass} ${
+                      isTv ? 'px-4 py-2.5 text-sm' : 'px-3 py-2 text-xs'
+                    } rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
                   >
-                    <SkipBack className="w-4 h-4" />
+                    <SkipBack className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
                     <span>-{formatSeekBadge(seekBackwardSec)}</span>
                   </button>
 
@@ -4229,9 +4233,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     onClick={() => handleSeekRelative(seekForwardSec)}
                     aria-label={`${formatSeekAria(seekForwardSec)} vorspulen`}
                     title={`${formatSeekAria(seekForwardSec)} vorspulen`}
-                    className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                    className={`${btnMinTouch} ${focusRingClass} ${
+                      isTv ? 'px-4 py-2.5 text-sm' : 'px-3 py-2 text-xs'
+                    } rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
                   >
-                    <SkipForward className="w-4 h-4" />
+                    <SkipForward className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
                     <span>+{formatSeekBadge(seekForwardSec)}</span>
                   </button>
                 </>
@@ -4242,9 +4248,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   type="button"
                   disabled={syncing}
                   onClick={() => void handleSaveProgress(0, true)}
-                  className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl bg-black/75 hover:bg-slate-900 text-amber-300 border border-slate-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                  className={`${btnMinTouch} ${focusRingClass} ${
+                    isTv ? 'px-4 py-2.5 text-sm' : 'px-3 py-2 text-xs'
+                  } rounded-xl bg-black/75 hover:bg-slate-900 text-amber-300 border border-slate-700 font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
                 >
-                  <CheckCircle2 className="w-4 h-4" />
+                  <CheckCircle2 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
                   <span>Folge abschließen</span>
                 </button>
               )}
@@ -4254,9 +4262,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   type="button"
                   disabled={syncing}
                   onClick={() => void handleAdvanceToNext()}
-                  className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl bg-black/75 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                  className={`${btnMinTouch} ${focusRingClass} ${
+                    isTv ? 'px-4 py-2.5 text-sm' : 'px-3 py-2 text-xs'
+                  } rounded-xl bg-black/75 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
                 >
-                  <SkipForward className="w-4 h-4" />
+                  <SkipForward className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
                   <span>{item.kind === 'image' ? 'Nächstes' : 'Nächster'}</span>
                 </button>
               )}

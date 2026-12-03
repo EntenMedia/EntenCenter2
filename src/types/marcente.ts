@@ -852,6 +852,8 @@ export interface UserPreferences {
   autoTheme?: AutoThemeConfig;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
+  tvHomeSectionOrder?: HomeRowKey[];
+  tvHiddenHomeSections?: HomeToggleKey[];
   showHomeCategoryTabs?: boolean;
   showHomeFilterSearch?: boolean;
   showHeaderDpadIndicator?: boolean;
