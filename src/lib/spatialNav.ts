@@ -83,6 +83,11 @@ function isElementInteractableStrict(el: HTMLElement): boolean {
   return true;
 }
 
+function isInsideLockedTvGate(el: HTMLElement): boolean {
+  const gate = el.closest<HTMLElement>('[data-dp-tv-gate-locked="true"]');
+  return Boolean(gate && gate !== el);
+}
+
 function collectMeasuredCandidates(scopeRoot: HTMLElement): MeasuredSpatialCandidate[] {
   const isDialogScope = scopeRoot.getAttribute('role') === 'dialog';
   const selector = isDialogScope ? FOCUSABLE_SELECTOR_DIALOG : FOCUSABLE_SELECTOR_BROWSE;
@@ -92,6 +97,9 @@ function collectMeasuredCandidates(scopeRoot: HTMLElement): MeasuredSpatialCandi
   for (let i = 0; i < raw.length; i++) {
     const el = raw[i];
     if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+      continue;
+    }
+    if (isInsideLockedTvGate(el)) {
       continue;
     }
     const rect = resolveElementRect(el);
@@ -113,6 +121,23 @@ function collectMeasuredCandidates(scopeRoot: HTMLElement): MeasuredSpatialCandi
  * Collects candidates from a home row section without measuring offscreen cards scrolled far horizontally.
  */
 function collectVisibleRowSectionCandidates(section: HTMLElement): MeasuredSpatialCandidate[] {
+  if (section.dataset.dpTvGateLocked === 'true') {
+    if (!section.hidden && section.tabIndex >= 0) {
+      const rect = resolveElementRect(section);
+      if (rect.width >= 2 && rect.height >= 2) {
+        return [
+          {
+            el: section,
+            rect,
+            cx: rect.left + rect.width * 0.5,
+            cy: rect.top + rect.height * 0.5,
+          },
+        ];
+      }
+    }
+    return [];
+  }
+
   const track = section.querySelector<HTMLElement>('[data-dp-row-track="true"]');
   if (!track) {
     return collectMeasuredCandidates(section);
@@ -446,7 +471,7 @@ export function findNextSpatialElement(
           const curSection = current.closest<HTMLElement>('[data-dp-home-section="true"]');
           if (curSection) {
             const isMediaRow = Boolean(curSection.querySelector('[data-dp-row-track="true"]'));
-            if (!isMediaRow) {
+            if (!isMediaRow && curSection.dataset.dpTvGateLocked !== 'true') {
               const insideMatch = scoreCandidatesFromRect(
                 collectMeasuredCandidates(curSection),
                 current,
@@ -557,6 +582,9 @@ export function pickInitialSpatialElementInScope(scopeRoot: HTMLElement): HTMLEl
     if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
       continue;
     }
+    if (isInsideLockedTvGate(el)) {
+      continue;
+    }
     const rect = resolveElementRect(el);
     if (rect.width < 2 || rect.height < 2) {
       continue;
@@ -564,7 +592,11 @@ export function pickInitialSpatialElementInScope(scopeRoot: HTMLElement): HTMLEl
     if (!isElementInteractableStrict(el)) {
       continue;
     }
-    if (el.dataset.dpCardPrimary === 'true' || el.tagName === 'BUTTON') {
+    if (
+      el.dataset.dpTvGateLocked === 'true' ||
+      el.dataset.dpCardPrimary === 'true' ||
+      el.tagName === 'BUTTON'
+    ) {
       return el;
     }
     if (!firstFallback) {
@@ -577,6 +609,9 @@ export function pickInitialSpatialElementInScope(scopeRoot: HTMLElement): HTMLEl
   for (let i = scanLimit; i < raw.length; i++) {
     const el = raw[i];
     if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+      continue;
+    }
+    if (isInsideLockedTvGate(el)) {
       continue;
     }
     const rect = resolveElementRect(el);
@@ -632,6 +667,12 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   const inSidebar = !dialogEl && Boolean(scrollTarget.closest('aside'));
   const rect = scrollTarget.getBoundingClientRect();
 
+  // On TV, keep text inputs highlighted without immediately popping open the on-screen keyboard
+  // until the user explicitly confirms with OK (Enter / Select) or taps/clicks directly.
+  if (isTv && isTvTextInputControl(target) && target.dataset.tvInputActive !== 'true') {
+    prepareTvInputHighlightOnly(target);
+  }
+
   if (dialogEl || inSidebar) {
     try {
       target.focus({ preventScroll: true });
@@ -681,7 +722,11 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   let frameBottom = rect.bottom;
 
   const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
-  if (homeSection && homeSection.querySelector('[data-dp-row-track="true"]')) {
+  if (
+    homeSection &&
+    (homeSection.querySelector('[data-dp-row-track="true"]') ||
+      homeSection.dataset.dpTvGateLocked === 'true')
+  ) {
     const secRect = homeSection.getBoundingClientRect();
     if (secRect.height > 0 && secRect.height <= safeHeight) {
       frameTop = Math.min(rect.top, secRect.top);
@@ -725,6 +770,99 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   }
 }
 
+export function isTvTextInputControl(
+  el: Element | null
+): el is HTMLInputElement | HTMLTextAreaElement {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.tagName === 'TEXTAREA') return true;
+  if (el.tagName !== 'INPUT') return false;
+  const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
+  return (
+    type === 'text' ||
+    type === 'search' ||
+    type === 'email' ||
+    type === 'password' ||
+    type === 'url' ||
+    type === 'tel' ||
+    type === 'number' ||
+    type === ''
+  );
+}
+
+function cleanupTvInputGateOnBlur(el: HTMLInputElement | HTMLTextAreaElement): void {
+  if (el.dataset.tvBlurBound === 'true') return;
+  el.dataset.tvBlurBound = 'true';
+  el.addEventListener(
+    'blur',
+    () => {
+      delete el.dataset.tvBlurBound;
+      delete el.dataset.tvInputActive;
+      if (el.dataset.tvManagedReadonly === 'true') {
+        el.readOnly = false;
+        delete el.dataset.tvManagedReadonly;
+      }
+      if ('tvPrevInputmode' in el.dataset) {
+        const prev = el.dataset.tvPrevInputmode ?? '';
+        if (prev) {
+          el.setAttribute('inputmode', prev);
+        } else {
+          el.removeAttribute('inputmode');
+        }
+        delete el.dataset.tvPrevInputmode;
+      }
+    },
+    { once: true }
+  );
+}
+
+export function prepareTvInputHighlightOnly(
+  el: HTMLInputElement | HTMLTextAreaElement
+): void {
+  if (!('tvPrevInputmode' in el.dataset)) {
+    el.dataset.tvPrevInputmode = el.getAttribute('inputmode') ?? '';
+  }
+  el.setAttribute('inputmode', 'none');
+  if (!el.readOnly) {
+    el.dataset.tvManagedReadonly = 'true';
+    el.readOnly = true;
+  }
+  cleanupTvInputGateOnBlur(el);
+}
+
+export function activateTvTextInput(target: Element | null): boolean {
+  if (!isTvTextInputControl(target)) return false;
+  target.dataset.tvInputActive = 'true';
+  if (target.dataset.tvManagedReadonly === 'true') {
+    target.readOnly = false;
+    delete target.dataset.tvManagedReadonly;
+  }
+  if ('tvPrevInputmode' in target.dataset) {
+    const prev = target.dataset.tvPrevInputmode ?? '';
+    if (prev) {
+      target.setAttribute('inputmode', prev);
+    } else {
+      target.removeAttribute('inputmode');
+    }
+    delete target.dataset.tvPrevInputmode;
+  }
+  cleanupTvInputGateOnBlur(target);
+  try {
+    target.focus({ preventScroll: true });
+  } catch {
+    target.focus();
+  }
+  return true;
+}
+
+export function deactivateTvTextInput(target: Element | null): void {
+  if (!isTvTextInputControl(target)) return;
+  delete target.dataset.tvInputActive;
+  const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+  if (isTv) {
+    prepareTvInputHighlightOnly(target);
+  }
+}
+
 export function shouldYieldNavigationKey(
   activeEl: Element | null,
   directionOrEnter: SpatialDirection | 'enter'
@@ -733,8 +871,27 @@ export function shouldYieldNavigationKey(
 
   if (activeEl.isContentEditable) return true;
 
+  const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
   const tag = activeEl.tagName;
-  if (tag === 'TEXTAREA' || tag === 'SELECT') {
+  if (tag === 'SELECT') {
+    return true;
+  }
+
+  if (isTv && isTvTextInputControl(activeEl)) {
+    // Auf TV-Geräten werden Textfelder per D-Pad erst nur hervorgehoben und öffnen
+    // erst nach Druck auf OK (tvInputActive === 'true'). Pfeiltasten verlassen das Feld sofort.
+    if (activeEl.dataset.tvInputActive !== 'true') {
+      return false;
+    }
+    if (directionOrEnter === 'up' || directionOrEnter === 'down') {
+      if (tag === 'TEXTAREA') return true;
+      const type = ((activeEl as HTMLInputElement).type || 'text').toLowerCase();
+      return type === 'number';
+    }
+    return true;
+  }
+
+  if (tag === 'TEXTAREA') {
     return true;
   }
 

@@ -95,10 +95,13 @@ import {
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 import {
   SpatialDirection,
+  activateTvTextInput,
+  deactivateTvTextInput,
   findCrossRegionSpatialTarget,
   findNextSpatialElement,
   focusSpatialElement,
   getSpatialFocusables,
+  isTvTextInputControl,
   pickInitialSpatialElementInScope,
   shouldThrottleSpatialRepeat,
   shouldYieldNavigationKey,
@@ -767,10 +770,111 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   } | null>(null);
   const detailScrollRef = useRef<HTMLDivElement | null>(null);
   const lastPositionedTvDetailIdRef = useRef<string | null>(null);
+  const lastOpenedSeasonMediaIdRef = useRef<string | null>(null);
   const [recentlyQueuedKey, setRecentlyQueuedKey] = useState<string | null>(null);
   const [activeSlideIndex, setActiveSlideIndex] = useState<number>(0);
   const [isSliderPaused, setIsSliderPaused] = useState<boolean>(false);
   const sliderHoverFocusPausedRef = useRef<boolean>(false);
+
+  type TvSectionGateKey = 'ask_duck' | 'recommendations' | 'duck_radar';
+  const [activeTvSectionGate, setActiveTvSectionGate] = useState<TvSectionGateKey | null>(null);
+  const activeTvSectionGateRef = useRef<TvSectionGateKey | null>(null);
+  activeTvSectionGateRef.current = activeTvSectionGate;
+  const askDuckSectionRef = useRef<HTMLElement | null>(null);
+  const recommendationsSectionRef = useRef<HTMLElement | null>(null);
+  const duckRadarSectionRef = useRef<HTMLElement | null>(null);
+  const askDuckInputRef = useRef<HTMLInputElement | null>(null);
+
+  const getTvGateSectionElement = useCallback((key: TvSectionGateKey): HTMLElement | null => {
+    if (key === 'ask_duck') return askDuckSectionRef.current;
+    if (key === 'recommendations') return recommendationsSectionRef.current;
+    return duckRadarSectionRef.current;
+  }, []);
+
+  const activateTvSectionGate = useCallback(
+    (key: TvSectionGateKey) => {
+      setActiveTvSectionGate(key);
+      activeTvSectionGateRef.current = key;
+      window.requestAnimationFrame(() => {
+        const sectionEl = getTvGateSectionElement(key);
+        if (!sectionEl || !sectionEl.isConnected) return;
+        if (key === 'ask_duck' && askDuckInputRef.current && askDuckInputRef.current.isConnected) {
+          focusSpatialElement(askDuckInputRef.current, true);
+          activateTvTextInput(askDuckInputRef.current);
+          return;
+        }
+        const initial = pickInitialSpatialElementInScope(sectionEl);
+        if (initial) {
+          focusSpatialElement(initial, true);
+        }
+      });
+    },
+    [getTvGateSectionElement]
+  );
+
+  const closeTvSectionGate = useCallback(
+    (refocusOuter = true) => {
+      const cur = activeTvSectionGateRef.current;
+      if (!cur) return;
+      setActiveTvSectionGate(null);
+      activeTvSectionGateRef.current = null;
+      if (!refocusOuter) return;
+      window.requestAnimationFrame(() => {
+        const sectionEl = getTvGateSectionElement(cur);
+        if (sectionEl && sectionEl.isConnected) {
+          focusSpatialElement(sectionEl, true);
+        }
+      });
+    },
+    [getTvGateSectionElement]
+  );
+
+  const activateTvSectionGateRef = useRef(activateTvSectionGate);
+  activateTvSectionGateRef.current = activateTvSectionGate;
+  const closeTvSectionGateRef = useRef(closeTvSectionGate);
+  closeTvSectionGateRef.current = closeTvSectionGate;
+
+  useEffect(() => {
+    if (!displayInfo.isTv) {
+      setActiveTvSectionGate(null);
+      activeTvSectionGateRef.current = null;
+    }
+  }, [displayInfo.isTv]);
+
+  const getTvGateSectionProps = useCallback(
+    (gateKey: TvSectionGateKey) => {
+      const isTvGate = displayInfo.isTv;
+      const isLocked = isTvGate && activeTvSectionGate !== gateKey;
+      const isUnlocked = isTvGate && activeTvSectionGate === gateKey;
+      return {
+        'data-dp-tv-gate': isTvGate ? gateKey : undefined,
+        'data-dp-tv-gate-locked': isLocked ? 'true' : undefined,
+        tabIndex: isLocked ? 0 : undefined,
+        onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => {
+          if (!isLocked) return;
+          if (e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select') {
+            e.preventDefault();
+            e.stopPropagation();
+            activateTvSectionGate(gateKey);
+          }
+        },
+        onClick: (e: React.MouseEvent<HTMLElement>) => {
+          if (!isLocked) return;
+          if (e.target === e.currentTarget) {
+            activateTvSectionGate(gateKey);
+          }
+        },
+        onBlurCapture: (e: React.FocusEvent<HTMLElement>) => {
+          if (!isUnlocked) return;
+          const nextTarget = e.relatedTarget;
+          if (nextTarget instanceof Node && !e.currentTarget.contains(nextTarget)) {
+            setActiveTvSectionGate((cur) => (cur === gateKey ? null : cur));
+          }
+        },
+      };
+    },
+    [displayInfo.isTv, activeTvSectionGate, activateTvSectionGate]
+  );
 
   const [askDuckQuery, setAskDuckQuery] = useState('');
   const [askDuckMode, setAskDuckMode] = useState<AskDuckMode>('auto');
@@ -1100,7 +1204,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   const getNextUnwatchedEpisode = useCallback((item: NasMediaItem): NasSeriesEpisode | undefined => {
     if (item.kind !== 'series' || !item.episodes?.length) return undefined;
-    return item.episodes.find((ep) => !ep.watched);
+    const sorted = [...item.episodes].sort(
+      (a, b) => a.season - b.season || a.episode - b.episode
+    );
+    return sorted.find((ep) => !ep.watched);
   }, []);
 
   const triggerQueueAdd = useCallback(
@@ -1146,25 +1253,40 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     return out;
   }, [selectedMedia]);
 
+  const getDefaultSeasonForSeries = useCallback(
+    (item: NasMediaItem, seasonsList?: number[]): number => {
+      const seasons =
+        seasonsList && seasonsList.length > 0
+          ? seasonsList
+          : item.episodes?.length
+            ? Array.from(new Set(item.episodes.map((e) => e.season))).sort((a, b) => a - b)
+            : [];
+      const firstUnwatched = getNextUnwatchedEpisode(item);
+      if (firstUnwatched) {
+        return firstUnwatched.season;
+      }
+      if (
+        item.currentEpisode &&
+        (seasons.length === 0 || seasons.includes(item.currentEpisode.season))
+      ) {
+        return item.currentEpisode.season;
+      }
+      return seasons[0] ?? 1;
+    },
+    [getNextUnwatchedEpisode]
+  );
+
   const openMediaDetail = useCallback(
     (mediaId: string, intent: 'auto' | 'play' | 'episodes' = 'auto') => {
       detailOpenIntentRef.current = { mediaId, intent };
       const match = items.find((i) => i.id === mediaId);
       if (match?.kind === 'series') {
-        if (match.currentEpisode) {
-          setActiveSeason(match.currentEpisode.season);
-        } else if (match.episodes && match.episodes.length > 0) {
-          const seasons = Array.from(new Set(match.episodes.map((e) => e.season))).sort(
-            (a, b) => a - b
-          );
-          if (seasons.length > 0) {
-            setActiveSeason(seasons[0]);
-          }
-        }
+        lastOpenedSeasonMediaIdRef.current = match.id;
+        setActiveSeason(getDefaultSeasonForSeries(match));
       }
       setSelectedMediaId(mediaId);
     },
-    [items]
+    [items, getDefaultSeasonForSeries]
   );
 
   useEffect(() => {
@@ -1180,33 +1302,45 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         season: pendingDetailRequest.season,
       };
       detailOpenIntentRef.current = { mediaId: match.id, intent: 'episodes' };
+      lastOpenedSeasonMediaIdRef.current = match.id;
       setActiveSeason(pendingDetailRequest.season);
     } else {
       preferredSeasonForMediaRef.current = null;
       detailOpenIntentRef.current = { mediaId: match.id, intent: 'auto' };
+      if (match.kind === 'series') {
+        lastOpenedSeasonMediaIdRef.current = match.id;
+        setActiveSeason(getDefaultSeasonForSeries(match));
+      }
     }
     setSelectedMediaId(match.id);
     onConsumePendingDetailRequest?.();
-  }, [pendingDetailRequest, items, onConsumePendingDetailRequest]);
+  }, [pendingDetailRequest, items, onConsumePendingDetailRequest, getDefaultSeasonForSeries]);
 
   useEffect(() => {
-    if (!selectedMedia) return;
+    if (!selectedMedia) {
+      lastOpenedSeasonMediaIdRef.current = null;
+      return;
+    }
     const pref = preferredSeasonForMediaRef.current;
     if (
       pref &&
       pref.mediaId === selectedMedia.id &&
       (availableSeasons.length === 0 || availableSeasons.includes(pref.season))
     ) {
+      lastOpenedSeasonMediaIdRef.current = selectedMedia.id;
       setActiveSeason(pref.season);
       preferredSeasonForMediaRef.current = null;
       return;
     }
-    if (selectedMedia.currentEpisode) {
-      setActiveSeason(selectedMedia.currentEpisode.season);
-    } else if (availableSeasons.length > 0) {
-      setActiveSeason(availableSeasons[0]);
+    if (lastOpenedSeasonMediaIdRef.current !== selectedMedia.id) {
+      lastOpenedSeasonMediaIdRef.current = selectedMedia.id;
+      if (selectedMedia.kind === 'series') {
+        setActiveSeason(getDefaultSeasonForSeries(selectedMedia, availableSeasons));
+      } else if (availableSeasons.length > 0) {
+        setActiveSeason(availableSeasons[0]);
+      }
     }
-  }, [selectedMedia, availableSeasons]);
+  }, [selectedMedia, availableSeasons, getDefaultSeasonForSeries]);
 
   useEffect(() => {
     if (!selectedMedia || selectedMedia.kind !== 'series') {
@@ -1369,7 +1503,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             selectedMedia.kind === 'series' &&
             (selectedMedia.watchedMinutes > 0 ||
               selectedMedia.episodesWatchedCount > 0 ||
-              Boolean(selectedMedia.currentEpisode));
+              Boolean(selectedMedia.episodes?.some((ep) => ep.watched)));
           const hasNasEpisodes =
             selectedMedia.kind === 'series' && (selectedMedia.episodes?.length ?? 0) > 0;
           const effectiveTarget: 'play' | 'episodes' =
@@ -1521,6 +1655,38 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       const root = libraryRootRef.current;
       if (!root || !root.isConnected || root.getClientRects().length === 0) return;
 
+      const isTvMode = document.documentElement.dataset.isTv === 'true';
+      const isBackKey = e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack';
+      if (isBackKey && isTvMode) {
+        const backScope = resolveActiveEntenScope(root);
+        const curActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (backScope === root) {
+          if (curActive && isTvTextInputControl(curActive) && curActive.dataset.tvInputActive === 'true') {
+            e.preventDefault();
+            deactivateTvTextInput(curActive);
+            if (activeTvSectionGateRef.current) {
+              closeTvSectionGateRef.current(true);
+            }
+            return;
+          }
+          if (activeTvSectionGateRef.current) {
+            e.preventDefault();
+            closeTvSectionGateRef.current(true);
+            return;
+          }
+        } else if (
+          backScope &&
+          curActive &&
+          backScope.contains(curActive) &&
+          isTvTextInputControl(curActive) &&
+          curActive.dataset.tvInputActive === 'true'
+        ) {
+          e.preventDefault();
+          deactivateTvTextInput(curActive);
+          return;
+        }
+      }
+
       const direction = KEY_TO_DIRECTION[e.key];
       const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
       if (!direction && !isEnter) return;
@@ -1534,8 +1700,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         activeEl !== document.body &&
         activeEl !== document.documentElement &&
         !root.contains(activeEl);
-
-      const isTvMode = document.documentElement.dataset.isTv === 'true';
 
       if (isOutsideRoot) {
         const isInSidebar = Boolean(activeEl.closest('aside'));
@@ -1608,6 +1772,23 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           emitEntenDpadActivity('enter', true, e.repeat);
         }
         return;
+      }
+
+      if (isTvMode && isTvTextInputControl(activeEl) && activeEl.dataset.tvInputActive !== 'true') {
+        e.preventDefault();
+        activateTvTextInput(activeEl);
+        emitEntenDpadActivity('enter', true, e.repeat);
+        return;
+      }
+
+      if (activeEl.dataset.dpTvGateLocked === 'true') {
+        const gateKey = activeEl.dataset.dpTvGate as TvSectionGateKey | undefined;
+        if (gateKey === 'ask_duck' || gateKey === 'recommendations' || gateKey === 'duck_radar') {
+          e.preventDefault();
+          activateTvSectionGateRef.current(gateKey);
+          emitEntenDpadActivity('enter', true, e.repeat);
+          return;
+        }
       }
 
       emitEntenDpadActivity('enter', true, e.repeat);
@@ -2994,8 +3175,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     return (
       <section
         key="ask_duck"
+        ref={askDuckSectionRef}
         data-dp-home-section="true"
         aria-label="Frag die Ente"
+        {...getTvGateSectionProps('ask_duck')}
         className={`rounded-2xl border border-slate-800/80 bg-[#121722] ${
           isCompactTv ? 'p-4 space-y-3.5' : 'p-6 sm:p-8 space-y-5'
         }`}
@@ -3019,30 +3202,48 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             </div>
           </div>
 
-          <div
-            role="tablist"
-            aria-label="Frag die Ente Modus"
-            className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#0B0E14] border border-slate-800"
-          >
-            {modeTabs.map((tab) => {
-              const active = askDuckMode === tab.id;
-              return (
+          <div className="flex flex-wrap items-center gap-2">
+            {displayInfo.isTv && (
+              activeTvSectionGate === 'ask_duck' ? (
                 <button
-                  key={tab.id}
                   type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setAskDuckMode(tab.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-amber-400 text-slate-950 font-semibold'
-                      : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
-                  }`}
+                  onClick={() => closeTvSectionGate(true)}
+                  className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
                 >
-                  {tab.label}
+                  Zurück
                 </button>
-              );
-            })}
+              ) : (
+                <span className="px-2.5 py-1 rounded-lg bg-[#0B0E14] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                  OK: Öffnen · ↓ Weiter
+                </span>
+              )
+            )}
+
+            <div
+              role="tablist"
+              aria-label="Frag die Ente Modus"
+              className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#0B0E14] border border-slate-800"
+            >
+              {modeTabs.map((tab) => {
+                const active = askDuckMode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setAskDuckMode(tab.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
 
@@ -3051,6 +3252,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             <div className="relative flex-1 min-w-0">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
+                ref={askDuckInputRef}
                 type="text"
                 value={askDuckQuery}
                 onChange={(e) => setAskDuckQuery(e.target.value)}
@@ -3558,7 +3760,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const renderRecommendationsSection = () => (
     <section
       key="recommendations"
+      ref={recommendationsSectionRef}
       data-dp-home-section="true"
+      aria-label="Dein Enten Assistent empfiehlt"
+      {...getTvGateSectionProps('recommendations')}
       className={`rounded-2xl border border-slate-800/80 bg-[#121722] ${
         isCompactTv ? 'p-4 gap-3.5' : 'p-6 sm:p-8 gap-5'
       } flex flex-col justify-between`}
@@ -3584,6 +3789,21 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {displayInfo.isTv && (
+              activeTvSectionGate === 'recommendations' ? (
+                <button
+                  type="button"
+                  onClick={() => closeTvSectionGate(true)}
+                  className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Zurück
+                </button>
+              ) : (
+                <span className="px-2.5 py-1 rounded-lg bg-[#0B0E14] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                  OK: Öffnen · ↓ Weiter
+                </span>
+              )
+            )}
             <button
               type="button"
               onClick={onRefreshRecommendations}
@@ -3939,8 +4159,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     return (
       <section
         key="duck_radar"
+        ref={duckRadarSectionRef}
         data-dp-home-section="true"
         aria-label="Enten-Radar Slider"
+        {...getTvGateSectionProps('duck_radar')}
         className={`rounded-2xl border border-slate-800/80 bg-[#0F141E] ${
           isCompactTv ? 'p-4 space-y-3.5' : 'p-6 sm:p-8 space-y-5'
         }`}
@@ -3970,6 +4192,21 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {displayInfo.isTv && (
+              activeTvSectionGate === 'duck_radar' ? (
+                <button
+                  type="button"
+                  onClick={() => closeTvSectionGate(true)}
+                  className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                >
+                  Zurück
+                </button>
+              ) : (
+                <span className="px-2.5 py-1 rounded-lg bg-[#121722] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                  OK: Öffnen · ↓ Weiter
+                </span>
+              )
+            )}
             <div className="hidden sm:flex items-center gap-1 bg-[#121722] border border-slate-800 rounded-lg p-1">
               {radarCardTabs.map((tab) => (
                 <button
@@ -5985,21 +6222,30 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             {selectedMedia.kind === 'series' && (
               <div className="p-3.5 sm:p-6 space-y-6 min-w-0 max-w-full">
                 {(selectedMedia.episodes?.length ?? 0) > 0 && (() => {
-                  const activeSeasonEpisodes = (selectedMedia.episodes ?? []).filter(
-                    (ep) => ep.season === activeSeason
-                  );
+                  const activeSeasonEpisodes = (selectedMedia.episodes ?? [])
+                    .filter((ep) => ep.season === activeSeason)
+                    .sort((a, b) => a.episode - b.episode);
                   const activeSeasonHasUnwatched = activeSeasonEpisodes.some((ep) => !ep.watched);
                   const activeSeasonHasWatched = activeSeasonEpisodes.some((ep) => ep.watched);
                   const activeSeasonMissingMeta = missingSeasons.find(
                     (ms) => ms.season === activeSeason
                   );
+                  const firstUnwatchedInSeason = activeSeasonEpisodes.find((ep) => !ep.watched);
+                  const currentUnwatchedInSeason = activeSeasonEpisodes.find(
+                    (ep) =>
+                      !ep.watched &&
+                      selectedMedia.currentEpisode?.season === ep.season &&
+                      selectedMedia.currentEpisode?.episode === ep.episode
+                  );
+                  const currentMatchInSeason = activeSeasonEpisodes.find(
+                    (ep) =>
+                      selectedMedia.currentEpisode?.season === ep.season &&
+                      selectedMedia.currentEpisode?.episode === ep.episode
+                  );
                   const defaultFocusEpisode =
-                    activeSeasonEpisodes.find(
-                      (ep) =>
-                        selectedMedia.currentEpisode?.season === ep.season &&
-                        selectedMedia.currentEpisode?.episode === ep.episode
-                    ) ??
-                    activeSeasonEpisodes.find((ep) => !ep.watched) ??
+                    firstUnwatchedInSeason ??
+                    currentUnwatchedInSeason ??
+                    currentMatchInSeason ??
                     activeSeasonEpisodes[0];
                   return (
                     <div data-tv-episodes-section="true" className="space-y-4 min-w-0">
@@ -6107,8 +6353,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       </div>
 
                 <div className="divide-y divide-slate-800/80 rounded-xl border border-slate-800/80 bg-[#0B0E14] overflow-hidden">
-                  {(selectedMedia.episodes ?? [])
-                    .filter((ep) => ep.season === activeSeason)
+                  {activeSeasonEpisodes
                     .map((ep) => {
                       const isCurrent =
                         selectedMedia.currentEpisode?.season === ep.season &&

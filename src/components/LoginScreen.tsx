@@ -94,8 +94,11 @@ import {
 import { useBatterySaverRuntime } from '../lib/batterySaver';
 import {
   SpatialDirection,
+  activateTvTextInput,
+  deactivateTvTextInput,
   findNextSpatialElement,
   focusSpatialElement,
+  isTvTextInputControl,
   pickInitialSpatialElementInScope,
   shouldThrottleSpatialRepeat,
   shouldYieldNavigationKey,
@@ -2668,14 +2671,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const root = loginRootRef.current;
       if (!root || !root.isConnected || root.getClientRects().length === 0) return;
 
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const isTvMode = document.documentElement.dataset.isTv === 'true';
+
+      if (
+        isTvMode &&
+        (e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack') &&
+        isTvTextInputControl(activeEl) &&
+        activeEl.dataset.tvInputActive === 'true'
+      ) {
+        e.preventDefault();
+        deactivateTvTextInput(activeEl);
+        return;
+      }
+
       const direction = KEY_TO_DIRECTION[e.key];
       const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
       if (!direction && !isEnter) return;
 
-      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) return;
-
-      const isTvMode = document.documentElement.dataset.isTv === 'true';
 
       if (direction && shouldThrottleSpatialRepeat(e)) {
         e.preventDefault();
@@ -2705,6 +2719,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           e.preventDefault();
           focusSpatialElement(first, isTvMode || e.repeat);
         }
+        return;
+      }
+
+      if (isTvMode && isTvTextInputControl(activeEl) && activeEl.dataset.tvInputActive !== 'true') {
+        e.preventDefault();
+        activateTvTextInput(activeEl);
         return;
       }
 

@@ -658,6 +658,14 @@ html[data-is-tv='true'] [role='button']:focus {
   outline-offset: 2px;
 }
 
+html[data-is-tv='true'] [data-dp-tv-gate-locked='true']:focus,
+html[data-is-tv='true'] [data-dp-tv-gate-locked='true']:focus-visible {
+  border-color: #fbbf24 !important;
+  outline: 3px solid #fbbf24 !important;
+  outline-offset: 2px !important;
+  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.18), 0 12px 32px rgba(251, 191, 36, 0.14) !important;
+}
+
 html[data-is-tv='true'] article.mc-card-perf:focus-within {
   border-color: #fbbf24 !important;
   outline: 3px solid #fbbf24 !important;

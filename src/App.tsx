@@ -247,9 +247,12 @@ import {
 } from './lib/deviceDisplay';
 import {
   SpatialDirection,
+  activateTvTextInput,
+  deactivateTvTextInput,
   findCrossRegionSpatialTarget,
   findNextSpatialElement,
   focusSpatialElement,
+  isTvTextInputControl,
   pickInitialSpatialElementInScope,
   shouldThrottleSpatialRepeat,
   shouldYieldNavigationKey,
@@ -2042,14 +2045,26 @@ export default function App() {
         }
       }
 
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const isTvMode = document.documentElement.dataset.isTv === 'true';
+
+      if (
+        isTvMode &&
+        (e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack') &&
+        isTvTextInputControl(activeEl) &&
+        activeEl.dataset.tvInputActive === 'true' &&
+        !activeEl.closest('[data-ententheke-root="true"]')
+      ) {
+        e.preventDefault();
+        deactivateTvTextInput(activeEl);
+        return;
+      }
+
       const direction = KEY_TO_DIRECTION[e.key];
       const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
       if (!direction && !isEnter) return;
 
-      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) return;
-
-      const isTvMode = document.documentElement.dataset.isTv === 'true';
 
       const firstDialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
       if (
@@ -2058,6 +2073,18 @@ export default function App() {
         section === 'library' &&
         activeEl?.closest('[data-ententheke-root="true"]')
       ) {
+        return;
+      }
+
+      if (
+        isTvMode &&
+        isEnter &&
+        isTvTextInputControl(activeEl) &&
+        activeEl.dataset.tvInputActive !== 'true' &&
+        !activeEl.closest('[data-ententheke-root="true"]')
+      ) {
+        e.preventDefault();
+        activateTvTextInput(activeEl);
         return;
       }
 
@@ -2292,6 +2319,18 @@ export default function App() {
     window.addEventListener('keydown', handleAppShellDpad);
     return () => window.removeEventListener('keydown', handleAppShellDpad);
   }, [token, user, activePlayerItem, mobileMenuOpen, nasStatusMenuOpen, notificationsOpen, section]);
+
+  useEffect(() => {
+    const handleTvInputPointerDown = (e: PointerEvent) => {
+      if (document.documentElement.dataset.isTv !== 'true') return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target && isTvTextInputControl(target) && target.dataset.tvInputActive !== 'true') {
+        activateTvTextInput(target);
+      }
+    };
+    window.addEventListener('pointerdown', handleTvInputPointerDown, true);
+    return () => window.removeEventListener('pointerdown', handleTvInputPointerDown, true);
+  }, []);
 
   const authHeaders = useMemo((): Record<string, string> => {
     if (!token) return {};

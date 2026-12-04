@@ -84,8 +84,11 @@ import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFall
 import { detectDisplayInsetsSnapshot, TV_PREVIEW_CHANGE_EVENT } from '../lib/deviceDisplay';
 import {
   SpatialDirection,
+  activateTvTextInput,
+  deactivateTvTextInput,
   findNextSpatialElement,
   focusSpatialElement,
+  isTvTextInputControl,
   pickInitialSpatialElementInScope,
   shouldThrottleSpatialRepeat,
   shouldYieldNavigationKey,
@@ -2428,8 +2431,27 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       const isOkKey = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
 
       if (targetTag === 'select' || targetTag === 'input' || targetTag === 'textarea') {
-        if (e.key === 'Escape') {
+        if (e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack') {
+          if (
+            isTvRemoteMode &&
+            isTvTextInputControl(activeEl) &&
+            activeEl.dataset.tvInputActive === 'true'
+          ) {
+            e.preventDefault();
+            deactivateTvTextInput(activeEl);
+            return;
+          }
           setActiveSheet('none');
+          return;
+        }
+        if (
+          isTvRemoteMode &&
+          isOkKey &&
+          isTvTextInputControl(activeEl) &&
+          activeEl.dataset.tvInputActive !== 'true'
+        ) {
+          e.preventDefault();
+          activateTvTextInput(activeEl);
           return;
         }
         if (direction) {

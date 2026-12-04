@@ -3299,6 +3299,43 @@ function buildLibraryClientPayload(
     ])
   ).slice(0, 24);
   const normalizedRating = ratingRecord ? normalizeServerStarRating(ratingRecord.rating) : null;
+  const seriesEpisodes =
+    item.kind === 'series' ? buildNasEpisodesForSeries(item, watch) : undefined;
+  const firstUnwatchedServerEp =
+    seriesEpisodes?.find((ep) => !ep.watched) ??
+    (seriesEpisodes && seriesEpisodes.length > 0
+      ? seriesEpisodes[seriesEpisodes.length - 1]
+      : undefined);
+  const watchEpisodeMatch =
+    watch && seriesEpisodes?.length
+      ? seriesEpisodes.find(
+          (ep) => ep.season === watch.currentSeason && ep.episode === watch.currentEpisode
+        )
+      : undefined;
+  const resolvedSeriesCurrentEpisode =
+    item.kind === 'series'
+      ? watchEpisodeMatch && !watchEpisodeMatch.watched && (watch?.watchedMinutes ?? 0) > 0
+        ? {
+            season: watchEpisodeMatch.season,
+            episode: watchEpisodeMatch.episode,
+            title: watchEpisodeMatch.title,
+            durationMinutes: watchEpisodeMatch.durationMinutes || item.totalDurationMinutes,
+          }
+        : firstUnwatchedServerEp
+          ? {
+              season: firstUnwatchedServerEp.season,
+              episode: firstUnwatchedServerEp.episode,
+              title: firstUnwatchedServerEp.title,
+              durationMinutes:
+                firstUnwatchedServerEp.durationMinutes || item.totalDurationMinutes,
+            }
+          : {
+              season: watch?.currentSeason ?? item.defaultSeason ?? 1,
+              episode: watch?.currentEpisode ?? item.defaultEpisode ?? 1,
+              title: watch?.currentEpisodeTitle ?? item.defaultEpisodeTitle ?? 'Folge 1',
+              durationMinutes: item.totalDurationMinutes,
+            }
+      : undefined;
 
   return {
     id: item.id,
@@ -3342,16 +3379,8 @@ function buildLibraryClientPayload(
     watchedMinutes: watch?.watchedMinutes ?? 0,
     episodesWatchedCount: watch?.episodesWatched ?? 0,
     totalEpisodes: item.totalEpisodes,
-    currentEpisode:
-      item.kind === 'series'
-        ? {
-            season: watch?.currentSeason ?? item.defaultSeason ?? 1,
-            episode: watch?.currentEpisode ?? item.defaultEpisode ?? 1,
-            title: watch?.currentEpisodeTitle ?? item.defaultEpisodeTitle ?? 'Folge 1',
-            durationMinutes: item.totalDurationMinutes,
-          }
-        : undefined,
-    episodes: buildNasEpisodesForSeries(item, watch),
+    currentEpisode: resolvedSeriesCurrentEpisode,
+    episodes: seriesEpisodes,
     ...(watch?.episodeWatches ? { episodeWatches: watch.episodeWatches } : {}),
     ...(watch?.watchedExternalSeasons?.length
       ? { watchedExternalSeasons: watch.watchedExternalSeasons }
