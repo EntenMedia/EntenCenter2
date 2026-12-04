@@ -237,6 +237,10 @@ import {
   runServerSecondaryTmdbEnrichment,
 } from './lib/tmdbSecondaryMetadataFetcher';
 import {
+  normalizeEqualizerBands,
+  normalizeEqualizerPresetId,
+} from './lib/audioEqualizer';
+import {
   useDeviceDisplay,
   // TEMP TV PREVIEW TOGGLE (für fertiges Release problemlos entfernbar)
   useTvPreviewOverride,
@@ -489,6 +493,8 @@ function readStoredPreferences(): UserPreferences {
       playerMobileEnhanceEnabled: parsed.playerMobileEnhanceEnabled === true,
       playerMobileEnhanceFilter:
         parsed.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen',
+      playerEqualizerPreset: normalizeEqualizerPresetId(parsed.playerEqualizerPreset),
+      playerEqualizerCustomBands: normalizeEqualizerBands(parsed.playerEqualizerCustomBands),
       calendarSeriesStartsScope: resolveCalendarNotificationSettings(parsed).seriesStartsScope,
       calendarNewEpisodesScope: resolveCalendarNotificationSettings(parsed).newEpisodesScope,
       calendarNotificationMode: toLegacyCalendarNotificationMode(

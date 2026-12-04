@@ -845,6 +845,19 @@ export const DEFAULT_BATTERY_SAVER_CONFIG: BatterySaverConfig = {
 
 export type PlayerTvUpscalingFilter = 'sharpen' | 'smooth' | 'fallback';
 export type PlayerMobileEnhanceFilter = 'sharpen' | 'contrast';
+export type PlayerEqualizerPresetId =
+  | 'off'
+  | 'music'
+  | 'pop'
+  | 'rock'
+  | 'jazz'
+  | 'techno'
+  | 'classic'
+  | 'hiphop'
+  | 'cinema'
+  | 'bass_boost'
+  | 'vocal'
+  | 'custom';
 
 export interface UserPreferences {
   theme: ThemePresetId;
@@ -866,6 +879,8 @@ export interface UserPreferences {
   playerTvUpscalingFilter?: PlayerTvUpscalingFilter;
   playerMobileEnhanceEnabled?: boolean;
   playerMobileEnhanceFilter?: PlayerMobileEnhanceFilter;
+  playerEqualizerPreset?: PlayerEqualizerPresetId;
+  playerEqualizerCustomBands?: number[];
   calendarSeriesStartsScope?: CalendarNotificationScope;
   calendarNewEpisodesScope?: CalendarNotificationScope;
   calendarNotificationMode?: CalendarNotificationMode;
@@ -946,6 +961,8 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerTvUpscalingFilter: 'sharpen',
   playerMobileEnhanceEnabled: false,
   playerMobileEnhanceFilter: 'sharpen',
+  playerEqualizerPreset: 'off',
+  playerEqualizerCustomBands: [0, 0, 0, 0, 0, 0, 0],
   calendarSeriesStartsScope: 'favorites',
   calendarNewEpisodesScope: 'favorites',
   calendarNotificationMode: 'favorites_all',

@@ -1,14 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AudioLines } from 'lucide-react';
-
-interface AudioAnalyserBundle {
-  ctx: AudioContext;
-  analyser: AnalyserNode;
-  source: MediaElementAudioSourceNode;
-  dataArray: Uint8Array<ArrayBuffer>;
-}
-
-const audioAnalyserRegistry = new WeakMap<HTMLAudioElement, AudioAnalyserBundle>();
+import {
+  MediaAudioGraph,
+  ensureMediaAudioGraph,
+  getExistingMediaAudioGraph,
+  isSameOriginOrLocalMediaUrl,
+  suspendMediaAudioGraphIfPaused,
+} from '../lib/audioEqualizer';
+import { getNasBaseUrl } from '../lib/nasClient';
 
 const BAR_COUNT = 24;
 
@@ -40,30 +39,6 @@ const BAR_BIN_RANGES: Array<[number, number]> = [
   [41, 46],
   [44, 48],
 ];
-
-function isSameOriginOrLocalAudioUrl(url?: string): boolean {
-  if (!url) return false;
-  const trimmed = url.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith('/') || trimmed.startsWith('blob:') || trimmed.startsWith('data:')) {
-    return true;
-  }
-  try {
-    const parsed = new URL(trimmed, window.location.href);
-    return parsed.origin === window.location.origin;
-  } catch {
-    return false;
-  }
-}
-
-function getWebAudioContextCtor(): typeof AudioContext | null {
-  if (typeof window === 'undefined') return null;
-  const w = window as unknown as {
-    AudioContext?: typeof AudioContext;
-    webkitAudioContext?: typeof AudioContext;
-  };
-  return w.AudioContext ?? w.webkitAudioContext ?? null;
-}
 
 export interface AudioNowPlayingVisualizerProps {
   audioRef: React.RefObject<HTMLAudioElement | null>;
@@ -120,65 +95,14 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
     if (!isPlaying) {
       setSignalMode('paused');
       resetToIdle();
-      const el = audioRef.current;
-      const existing = el ? audioAnalyserRegistry.get(el) : undefined;
-      if (existing && existing.ctx.state === 'running') {
-        void existing.ctx.suspend().catch(() => null);
-      }
+      suspendMediaAudioGraphIfPaused(audioRef.current);
       return;
     }
 
-    const canUseWebAudio = isSameOriginOrLocalAudioUrl(mediaUrl);
-    let sharedAudioCtx: AudioContext | null = null;
+    const nasBaseUrl = getNasBaseUrl();
+    const canUseWebAudio = isSameOriginOrLocalMediaUrl(mediaUrl, nasBaseUrl);
 
-    const ensureAnalyserForElement = async (
-      el: HTMLAudioElement
-    ): Promise<AudioAnalyserBundle | null> => {
-      if (!canUseWebAudio) return null;
-      const existing = audioAnalyserRegistry.get(el);
-      if (existing) {
-        if (existing.ctx.state === 'suspended') {
-          await existing.ctx.resume().catch(() => null);
-        }
-        return existing.ctx.state === 'running' ? existing : null;
-      }
-      const AudioCtxCtor = getWebAudioContextCtor();
-      if (!AudioCtxCtor) return null;
-      try {
-        if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
-          sharedAudioCtx = new AudioCtxCtor();
-        }
-        if (sharedAudioCtx.state === 'suspended') {
-          await sharedAudioCtx.resume().catch(() => null);
-        }
-        // Erst nach erfolgreich aktivem AudioContext verbinden,
-        // damit Autoplay niemals von einem pausierten AudioContext stummgeschaltet wird.
-        if (sharedAudioCtx.state !== 'running') {
-          return null;
-        }
-        const source = sharedAudioCtx.createMediaElementSource(el);
-        const analyser = sharedAudioCtx.createAnalyser();
-        analyser.fftSize = 128;
-        analyser.smoothingTimeConstant = 0.76;
-        analyser.minDecibels = -88;
-        analyser.maxDecibels = -18;
-        source.connect(analyser);
-        analyser.connect(sharedAudioCtx.destination);
-        const dataArray = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
-        const bundle: AudioAnalyserBundle = {
-          ctx: sharedAudioCtx,
-          analyser,
-          source,
-          dataArray,
-        };
-        audioAnalyserRegistry.set(el, bundle);
-        return bundle;
-      } catch {
-        return null;
-      }
-    };
-
-    let activeBundle: AudioAnalyserBundle | null = null;
+    let activeBundle: MediaAudioGraph | null = null;
     let resolvingBundle = false;
     let currentMode: 'live' | 'spectrum' = 'spectrum';
     setSignalMode('spectrum');
@@ -188,7 +112,7 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
       const el = audioRef.current;
       if (!el) return;
       resolvingBundle = true;
-      void ensureAnalyserForElement(el)
+      void ensureMediaAudioGraph(el, mediaUrl, { allowResume: true, nasBaseUrl })
         .then((bundle) => {
           if (!cancelled && bundle) {
             activeBundle = bundle;
@@ -201,8 +125,13 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
     };
 
     const handleUserGestureResume = () => {
-      if (activeBundle && activeBundle.ctx.state === 'suspended') {
-        void activeBundle.ctx.resume().catch(() => null);
+      const el = audioRef.current;
+      const existing = activeBundle ?? getExistingMediaAudioGraph(el);
+      if (existing) {
+        activeBundle = existing;
+        if (existing.ctx.state === 'suspended') {
+          void existing.ctx.resume().catch(() => null);
+        }
       } else {
         tryAttachAnalyser();
       }

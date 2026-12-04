@@ -31,12 +31,17 @@ import {
   Loader2,
   Settings,
   Sparkles,
+  AudioLines,
+  RotateCcw,
+  Minus,
+  Plus,
 } from 'lucide-react';
 import {
   DEFAULT_USER_PREFERENCES,
   NasMediaItem,
   NasSeriesEpisode,
   PlaybackQueueItem,
+  PlayerEqualizerPresetId,
   SmartHomeRemoteState,
   UserPreferences,
 } from '../types/marcente';
@@ -61,6 +66,7 @@ import {
 import {
   captureNativeInAppVideoFrame,
   controlNativeInAppVideoPlayback,
+  getNasBaseUrl,
   getNativeMediaProxyBaseUrl,
   hasNativeInAppVideoPlayer,
   inferMimeTypeFromPath,
@@ -87,6 +93,22 @@ import {
 import { LiveClockBadge } from './LiveClockBadge';
 import { EntenPlayerSettingsPanel } from './EntenPlayerSettingsPanel';
 import { AudioNowPlayingVisualizer } from './AudioNowPlayingVisualizer';
+import {
+  EQUALIZER_BANDS,
+  EQUALIZER_FLAT_BANDS,
+  EQUALIZER_MAX_GAIN_DB,
+  EQUALIZER_MIN_GAIN_DB,
+  EQUALIZER_PRESETS,
+  applyMediaEqualizer,
+  classifyMediaAudioFilterSupport,
+  formatEqualizerDb,
+  getEqualizerPresetMeta,
+  normalizeEqualizerBands,
+  normalizeEqualizerPresetId,
+  probeExternalStreamCorsSupport,
+  resolveEqualizerGains,
+  setDesiredEqualizerGainsForElement,
+} from '../lib/audioEqualizer';
 
 export type PlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
 
@@ -440,6 +462,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     playerSeekForwardSec: preferences?.playerSeekForwardSec ?? propSeekForwardSec,
     playerTvUpscalingEnabled: preferences?.playerTvUpscalingEnabled === true,
     playerMobileEnhanceEnabled: preferences?.playerMobileEnhanceEnabled === true,
+    playerEqualizerPreset: normalizeEqualizerPresetId(preferences?.playerEqualizerPreset),
+    playerEqualizerCustomBands: normalizeEqualizerBands(preferences?.playerEqualizerCustomBands),
   }));
 
   useEffect(() => {
@@ -449,6 +473,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       ...preferences,
       playerTvUpscalingEnabled: preferences.playerTvUpscalingEnabled === true,
       playerMobileEnhanceEnabled: preferences.playerMobileEnhanceEnabled === true,
+      playerEqualizerPreset: normalizeEqualizerPresetId(preferences.playerEqualizerPreset),
+      playerEqualizerCustomBands: normalizeEqualizerBands(preferences.playerEqualizerCustomBands),
     });
   }, [preferences]);
 
@@ -479,7 +505,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const lastWakeMsRef = useRef(0);
 
   const [activeSheet, setActiveSheet] = useState<
-    'none' | 'queue' | 'cast' | 'tracks' | 'settings'
+    'none' | 'queue' | 'cast' | 'tracks' | 'settings' | 'equalizer'
   >('none');
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(true);
   const [quickAddMediaId, setQuickAddMediaId] = useState<string>(
@@ -1833,6 +1859,19 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         mseCleanupRef.current = null;
         mseFallbackActiveRef.current = false;
         setMseFallbackActive(false);
+      }
+      if (
+        activeMediaUrl &&
+        shouldUseAnonymousCorsRef.current &&
+        !corsBypassUrlsRef.current.includes(activeMediaUrl)
+      ) {
+        setCorsBypassUrls((prev) =>
+          prev.includes(activeMediaUrl) ? prev : [...prev, activeMediaUrl]
+        );
+        setMediaBuffering(true);
+        setRealMediaFallback(false);
+        setPlaybackErrorDetail(null);
+        return;
       }
       const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
       const errCode = mediaEl?.error?.code;
@@ -3218,6 +3257,221 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     [onUpdatePreferences]
   );
 
+  const equalizerPreset = normalizeEqualizerPresetId(localPreferences.playerEqualizerPreset);
+  const equalizerCustomBands = useMemo(
+    () => normalizeEqualizerBands(localPreferences.playerEqualizerCustomBands),
+    [localPreferences.playerEqualizerCustomBands]
+  );
+  const effectiveEqualizerGains = useMemo(
+    () => resolveEqualizerGains(equalizerPreset, equalizerCustomBands),
+    [equalizerCustomBands, equalizerPreset]
+  );
+  const activeEqualizerMeta = useMemo(
+    () => getEqualizerPresetMeta(equalizerPreset),
+    [equalizerPreset]
+  );
+  const isEqualizerActive =
+    equalizerPreset !== 'off' &&
+    effectiveEqualizerGains.some((gain) => Math.abs(gain) > 0.01);
+
+  const activeNasBaseUrl = getNasBaseUrl();
+  const [corsBypassUrls, setCorsBypassUrls] = useState<string[]>([]);
+  const [externalCorsAllowedUrls, setExternalCorsAllowedUrls] = useState<string[]>([]);
+  const corsBypassUrlsRef = useRef<string[]>([]);
+  corsBypassUrlsRef.current = corsBypassUrls;
+
+  const rawAudioFilterSupport = useMemo(
+    () => classifyMediaAudioFilterSupport(activeMediaUrl, activeNasBaseUrl),
+    [activeMediaUrl, activeNasBaseUrl]
+  );
+
+  useEffect(() => {
+    if (!activeMediaUrl || rawAudioFilterSupport !== 'external_blocked') return;
+    if (
+      corsBypassUrls.includes(activeMediaUrl) ||
+      externalCorsAllowedUrls.includes(activeMediaUrl)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void probeExternalStreamCorsSupport(activeMediaUrl).then((allowed) => {
+      if (!cancelled && allowed) {
+        setExternalCorsAllowedUrls((prev) =>
+          prev.includes(activeMediaUrl) ? prev : [...prev, activeMediaUrl]
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMediaUrl, corsBypassUrls, externalCorsAllowedUrls, rawAudioFilterSupport]);
+
+  const effectiveAudioFilterSupport = useMemo(() => {
+    if (!activeMediaUrl || !hasRealTimeMedia) return 'no_stream' as const;
+    if (corsBypassUrls.includes(activeMediaUrl)) return 'external_blocked' as const;
+    if (
+      rawAudioFilterSupport === 'external_blocked' &&
+      externalCorsAllowedUrls.includes(activeMediaUrl)
+    ) {
+      return 'external_cors' as const;
+    }
+    return rawAudioFilterSupport;
+  }, [
+    activeMediaUrl,
+    corsBypassUrls,
+    externalCorsAllowedUrls,
+    hasRealTimeMedia,
+    rawAudioFilterSupport,
+  ]);
+
+  const shouldUseAnonymousCors = Boolean(
+    activeMediaUrl &&
+      hasRealTimeMedia &&
+      !corsBypassUrls.includes(activeMediaUrl) &&
+      (effectiveAudioFilterSupport === 'cors_anonymous' ||
+        effectiveAudioFilterSupport === 'external_cors')
+  );
+  const shouldUseAnonymousCorsRef = useRef<boolean>(false);
+  shouldUseAnonymousCorsRef.current = shouldUseAnonymousCors;
+
+  const eqPersistTimerRef = useRef<number | null>(null);
+  const pendingEqPatchRef = useRef<Partial<UserPreferences> | null>(null);
+
+  const flushPendingEqPersist = useCallback(() => {
+    if (eqPersistTimerRef.current !== null) {
+      window.clearTimeout(eqPersistTimerRef.current);
+      eqPersistTimerRef.current = null;
+    }
+    const pending = pendingEqPatchRef.current;
+    if (pending && onUpdatePreferences) {
+      pendingEqPatchRef.current = null;
+      void onUpdatePreferences(pending);
+    }
+  }, [onUpdatePreferences]);
+
+  useEffect(() => {
+    return () => {
+      flushPendingEqPersist();
+    };
+  }, [flushPendingEqPersist]);
+
+  const scheduleEqPersist = useCallback(
+    (patch: Partial<UserPreferences>, immediate = false) => {
+      pendingEqPatchRef.current = patch;
+      if (immediate) {
+        flushPendingEqPersist();
+        return;
+      }
+      if (eqPersistTimerRef.current !== null) {
+        window.clearTimeout(eqPersistTimerRef.current);
+      }
+      eqPersistTimerRef.current = window.setTimeout(() => {
+        flushPendingEqPersist();
+      }, 260);
+    },
+    [flushPendingEqPersist]
+  );
+
+  const syncEqualizerToActiveElement = useCallback(
+    (allowResume = false, overrideGains?: number[]) => {
+      if (item.kind === 'image' || item.kind === 'other' || nativeVideoActive) return;
+      const targetEl = isUploadedVideo
+        ? videoElRef.current
+        : isUploadedAudio
+          ? audioElRef.current
+          : null;
+      const gainsToApply = overrideGains ?? effectiveEqualizerGains;
+      setDesiredEqualizerGainsForElement(targetEl, gainsToApply);
+      if (targetEl) {
+        void applyMediaEqualizer(targetEl, activeMediaUrl, gainsToApply, {
+          allowResume,
+          nasBaseUrl: activeNasBaseUrl,
+        });
+      }
+    },
+    [
+      activeMediaUrl,
+      activeNasBaseUrl,
+      effectiveEqualizerGains,
+      isUploadedAudio,
+      isUploadedVideo,
+      item.kind,
+      nativeVideoActive,
+    ]
+  );
+
+  useEffect(() => {
+    syncEqualizerToActiveElement(false);
+    if (!isEqualizerActive) return;
+    const handleGestureUnlock = () => {
+      syncEqualizerToActiveElement(true);
+    };
+    window.addEventListener('pointerdown', handleGestureUnlock, { passive: true });
+    window.addEventListener('keydown', handleGestureUnlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleGestureUnlock);
+      window.removeEventListener('keydown', handleGestureUnlock);
+    };
+  }, [isEqualizerActive, syncEqualizerToActiveElement]);
+
+  const handleSelectEqualizerPreset = useCallback(
+    (presetId: PlayerEqualizerPresetId) => {
+      wakeControls();
+      const nextGains = resolveEqualizerGains(presetId, equalizerCustomBands);
+      const patch: Partial<UserPreferences> = {
+        playerEqualizerPreset: presetId,
+        playerEqualizerCustomBands: equalizerCustomBands,
+      };
+      setLocalPreferences((prev) => ({ ...prev, ...patch }));
+      syncEqualizerToActiveElement(true, nextGains);
+      scheduleEqPersist(patch, true);
+    },
+    [equalizerCustomBands, scheduleEqPersist, syncEqualizerToActiveElement, wakeControls]
+  );
+
+  const handleChangeEqualizerBand = useCallback(
+    (bandIndex: number, rawGainDb: number) => {
+      wakeControls();
+      const baseBands =
+        equalizerPreset === 'custom'
+          ? [...equalizerCustomBands]
+          : [...effectiveEqualizerGains];
+      const clamped = Math.max(
+        EQUALIZER_MIN_GAIN_DB,
+        Math.min(EQUALIZER_MAX_GAIN_DB, Math.round(rawGainDb * 2) / 2)
+      );
+      baseBands[bandIndex] = clamped;
+      const normalized = normalizeEqualizerBands(baseBands);
+      const patch: Partial<UserPreferences> = {
+        playerEqualizerPreset: 'custom',
+        playerEqualizerCustomBands: normalized,
+      };
+      setLocalPreferences((prev) => ({ ...prev, ...patch }));
+      syncEqualizerToActiveElement(true, normalized);
+      scheduleEqPersist(patch, false);
+    },
+    [
+      effectiveEqualizerGains,
+      equalizerCustomBands,
+      equalizerPreset,
+      scheduleEqPersist,
+      syncEqualizerToActiveElement,
+      wakeControls,
+    ]
+  );
+
+  const handleResetEqualizerToFlat = useCallback(() => {
+    wakeControls();
+    const flat = [...EQUALIZER_FLAT_BANDS];
+    const patch: Partial<UserPreferences> = {
+      playerEqualizerPreset: 'off',
+      playerEqualizerCustomBands: flat,
+    };
+    setLocalPreferences((prev) => ({ ...prev, ...patch }));
+    syncEqualizerToActiveElement(true, flat);
+    scheduleEqPersist(patch, true);
+  }, [scheduleEqPersist, syncEqualizerToActiveElement, wakeControls]);
+
   const actionMediaUrl = activeMediaUrl || effectiveItemMediaUrl;
 
   return (
@@ -3322,9 +3576,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             <div className="w-full h-full pointer-events-none" aria-hidden="true" />
           ) : (
             <video
-              key={`${activeMediaUrl}::${mseFallbackActive ? 'mse' : 'direct'}::${retryNonce}`}
+              key={`${activeMediaUrl}::${shouldUseAnonymousCors ? 'cors' : 'nocors'}::${mseFallbackActive ? 'mse' : 'direct'}::${retryNonce}`}
               ref={videoElRef}
               src={mseFallbackActive ? undefined : activeMediaUrl}
+              crossOrigin={shouldUseAnonymousCors ? 'anonymous' : undefined}
               poster={item.coverUrl || undefined}
               autoPlay={!isLocalStoppedForCast}
               playsInline
@@ -3339,6 +3594,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               onCanPlay={(e) => {
                 setMediaBuffering(false);
                 syncHtmlAudioTracksFromVideo(e.currentTarget);
+                syncEqualizerToActiveElement(false);
                 if (isPlaying && !isLocalStoppedForCastRef.current && e.currentTarget.paused) {
                   void e.currentTarget.play().catch(() => {
                     // Autoplay ggf. blockiert
@@ -3348,6 +3604,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               onCanPlayThrough={() => setMediaBuffering(false)}
               onPlaying={(e) => {
                 setMediaBuffering(false);
+                syncEqualizerToActiveElement(false);
                 if (e.currentTarget.videoWidth > 0 && e.currentTarget.videoHeight > 0) {
                   setVideoDimensions({
                     width: e.currentTarget.videoWidth,
@@ -3401,6 +3658,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 el.playbackRate = smartPlaybackRate;
                 el.muted = smartMuted || shouldMuteLocalForCast;
                 el.volume = Math.max(0, Math.min(1, smartVolume / 100));
+                syncEqualizerToActiveElement(false);
                 scheduleWebVideoHealthCheck(el);
               }}
               onTimeUpdate={(e) => {
@@ -3586,22 +3844,27 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
         {isUploadedAudio && activeMediaUrl && !isLocalStoppedForCast && (
           <audio
-            key={`${activeMediaUrl}::${retryNonce}`}
+            key={`${activeMediaUrl}::${shouldUseAnonymousCors ? 'cors' : 'nocors'}::${retryNonce}`}
             ref={audioElRef}
             src={activeMediaUrl}
+            crossOrigin={shouldUseAnonymousCors ? 'anonymous' : undefined}
             autoPlay={!isLocalStoppedForCast}
             preload="metadata"
             onLoadStart={() => setMediaBuffering(true)}
             onWaiting={() => setMediaBuffering(true)}
             onCanPlay={(e) => {
               setMediaBuffering(false);
+              syncEqualizerToActiveElement(false);
               if (isPlaying && !isLocalStoppedForCastRef.current && e.currentTarget.paused) {
                 void e.currentTarget.play().catch(() => {
                   // Autoplay ggf. blockiert
                 });
               }
             }}
-            onPlaying={() => setMediaBuffering(false)}
+            onPlaying={() => {
+              setMediaBuffering(false);
+              syncEqualizerToActiveElement(false);
+            }}
             onLoadedMetadata={(e) => {
               setMediaBuffering(false);
               const el = e.currentTarget;
@@ -3637,6 +3900,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               el.playbackRate = smartPlaybackRate;
               el.muted = smartMuted || shouldMuteLocalForCast;
               el.volume = Math.max(0, Math.min(1, smartVolume / 100));
+              syncEqualizerToActiveElement(false);
             }}
             onTimeUpdate={(e) => {
               const t = e.currentTarget.currentTime;
@@ -4414,6 +4678,39 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 </>
               )}
 
+              {item.kind !== 'image' && item.kind !== 'other' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActiveSheet((prev) => (prev === 'equalizer' ? 'none' : 'equalizer'))
+                  }
+                  aria-expanded={activeSheet === 'equalizer'}
+                  aria-label={`Equalizer (${activeEqualizerMeta.label})`}
+                  title={`Equalizer · ${activeEqualizerMeta.label}`}
+                  className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                    activeSheet === 'equalizer'
+                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                      : isEqualizerActive
+                        ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-300 font-semibold'
+                        : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+                  }`}
+                >
+                  <AudioLines className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  <span>EQ</span>
+                  {equalizerPreset !== 'off' && (
+                    <span
+                      className={`hidden sm:inline font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                        activeSheet === 'equalizer'
+                          ? 'bg-slate-950/15 text-slate-950'
+                          : 'bg-amber-400/20 text-amber-200'
+                      }`}
+                    >
+                      {activeEqualizerMeta.label}
+                    </span>
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setActiveSheet((prev) => (prev === 'queue' ? 'none' : 'queue'))}
@@ -4461,7 +4758,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                       ? 'Google Chromecast / Cast-Gerät'
                       : activeSheet === 'tracks'
                         ? 'Tonspur, Untertitel & Folge'
-                        : `Wiedergabe-Warteschlange (${queue.length})`}
+                        : activeSheet === 'equalizer'
+                          ? 'Audio-Equalizer & Klangprofile'
+                          : `Wiedergabe-Warteschlange (${queue.length})`}
                 </h4>
                 <button
                   type="button"
@@ -4612,6 +4911,236 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                       <span>Aktuelle Folge abschließen</span>
                     </button>
                   )}
+                </div>
+              )}
+
+              {/* Audio-Equalizer Drawer (Presets + 7-Band-Manuell-Einstellung) */}
+              {activeSheet === 'equalizer' && (
+                <div className="space-y-4">
+                  {/* Aktives Profil & Reset */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#121722] border border-slate-800/90">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <AudioLines className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span className="text-xs font-semibold text-white">
+                          Aktives Profil: {activeEqualizerMeta.label}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        {activeEqualizerMeta.description}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleResetEqualizerToFlat}
+                      disabled={
+                        equalizerPreset === 'off' &&
+                        equalizerCustomBands.every((val) => Math.abs(val) < 0.01)
+                      }
+                      className={`${btnMinTouch} ${focusRingClass} px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 disabled:opacity-40 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0`}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Linear (0 dB)</span>
+                    </button>
+                  </div>
+
+                  {nativeVideoActive ? (
+                    <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/35 text-[11px] text-amber-200 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        Dein Profil wird gespeichert. Die Live-7-Band-Filterung greift direkt bei HTML5-Video- und Musik-Streams; im nativen Hardware-Videoplayer übernimmt das Systemprofil den Ton.
+                      </span>
+                    </div>
+                  ) : effectiveAudioFilterSupport === 'no_stream' ? (
+                    <div className="p-2.5 rounded-xl bg-[#121722] border border-slate-800 text-[11px] text-slate-300 flex items-start gap-2">
+                      <AudioLines className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        Demo-/Vorschau-Modus ohne eigene Mediendatei. Deine Equalizer-Einstellung wird im Profil gespeichert und wirkt automatisch bei allen NAS-Video- und Musik-Streams.
+                      </span>
+                    </div>
+                  ) : effectiveAudioFilterSupport === 'external_blocked' ? (
+                    <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-400/35 text-[11px] text-amber-200 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <span>
+                        Dieser externe Server blockiert Audio-Filter per CORS. Deine Equalizer-Einstellung bleibt gespeichert und ist bei lokalen und NAS-Streams sofort aktiv.
+                      </span>
+                    </div>
+                  ) : null}
+
+                  {/* Klangprofile / Presets */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-200">
+                        Klangprofile auswählen
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        Sofort hörbar · wird im Profil gespeichert
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+                      {EQUALIZER_PRESETS.map((preset) => {
+                        const isSelected = equalizerPreset === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => handleSelectEqualizerPreset(preset.id)}
+                            aria-pressed={isSelected}
+                            className={`${focusRingClass} min-h-[52px] px-3 py-2 rounded-xl border text-left transition-colors flex flex-col justify-center gap-0.5 ${
+                              isSelected
+                                ? 'bg-amber-400/15 border-amber-400 text-white'
+                                : 'bg-[#121722] hover:bg-slate-800/90 border-slate-800 text-slate-200'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span
+                                className={`text-xs font-semibold truncate ${
+                                  isSelected ? 'text-amber-300' : 'text-white'
+                                }`}
+                              >
+                                {preset.label}
+                              </span>
+                              {isSelected && (
+                                <span className="text-[10px] font-mono font-semibold text-amber-300 shrink-0">
+                                  Aktiv
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[10px] text-slate-400 truncate">
+                              {preset.description}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* 7-Band-Equalizer Manuell einstellen */}
+                  <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800/90 space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-white">
+                          7-Band-Equalizer · Manuell einstellen
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Regler verschieben oder ± Tasten nutzen, um automatisch in den Modus „Manuell“ zu wechseln.
+                        </p>
+                      </div>
+                      <span
+                        className={`font-mono text-[11px] px-2 py-0.5 rounded border tabular-nums ${
+                          equalizerPreset === 'custom'
+                            ? 'bg-amber-400/15 border-amber-400/45 text-amber-300 font-semibold'
+                            : 'bg-[#0B0E14] border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {equalizerPreset === 'custom' ? 'Manuell aktiv' : `Basis: ${activeEqualizerMeta.label}`}
+                      </span>
+                    </div>
+
+                    {/* Live 7-Band Frequenzkurven-Vorschau */}
+                    <div
+                      aria-hidden="true"
+                      className="grid grid-cols-7 gap-2 px-2 py-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80"
+                    >
+                      {EQUALIZER_BANDS.map((band, idx) => {
+                        const gain = effectiveEqualizerGains[idx] ?? 0;
+                        const pctHeight = Math.round((Math.abs(gain) / EQUALIZER_MAX_GAIN_DB) * 50);
+                        const isBoost = gain >= 0;
+                        return (
+                          <div
+                            key={band.frequencyHz}
+                            className="flex flex-col items-center gap-1"
+                          >
+                            <span className="text-[10px] font-mono text-amber-300 tabular-nums">
+                              {formatEqualizerDb(gain).replace(' dB', '')}
+                            </span>
+                            <div className="relative w-full max-w-[26px] h-16 rounded bg-slate-900/90 border border-slate-800 overflow-hidden">
+                              <div className="absolute inset-x-0 top-1/2 h-px bg-slate-600/80" />
+                              <div
+                                style={{
+                                  height: `${Math.max(2, pctHeight)}%`,
+                                  bottom: isBoost ? '50%' : undefined,
+                                  top: isBoost ? undefined : '50%',
+                                }}
+                                className={`absolute inset-x-1 rounded-xs transition-all duration-150 ${
+                                  Math.abs(gain) < 0.01
+                                    ? 'bg-slate-600'
+                                    : isBoost
+                                      ? 'bg-amber-400'
+                                      : 'bg-sky-400'
+                                }`}
+                              />
+                            </div>
+                            <span className="text-[10px] font-mono text-slate-400 tabular-nums">
+                              {band.shortLabel}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Interaktive Band-Regler (-12 bis +12 dB) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {EQUALIZER_BANDS.map((band, idx) => {
+                        const gain = effectiveEqualizerGains[idx] ?? 0;
+                        return (
+                          <div
+                            key={band.frequencyHz}
+                            className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/90 space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <span className="font-semibold text-slate-200 tabular-nums">
+                                {band.label}
+                              </span>
+                              <span
+                                className={`font-mono text-[11px] font-semibold tabular-nums ${
+                                  gain > 0
+                                    ? 'text-amber-300'
+                                    : gain < 0
+                                      ? 'text-sky-300'
+                                      : 'text-slate-400'
+                                }`}
+                              >
+                                {formatEqualizerDb(gain)}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                aria-label={`${band.label} verringern`}
+                                disabled={gain <= EQUALIZER_MIN_GAIN_DB}
+                                onClick={() => handleChangeEqualizerBand(idx, gain - 1)}
+                                className={`${focusRingClass} min-h-[36px] min-w-[36px] rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-35 border border-slate-700 text-slate-200 flex items-center justify-center shrink-0`}
+                              >
+                                <Minus className="w-3.5 h-3.5" />
+                              </button>
+                              <input
+                                type="range"
+                                min={EQUALIZER_MIN_GAIN_DB}
+                                max={EQUALIZER_MAX_GAIN_DB}
+                                step={0.5}
+                                value={gain}
+                                aria-label={`Frequenzband ${band.label}`}
+                                onChange={(e) =>
+                                  handleChangeEqualizerBand(idx, Number(e.target.value))
+                                }
+                                className="flex-1 min-w-0 accent-amber-400 cursor-pointer h-2"
+                              />
+                              <button
+                                type="button"
+                                aria-label={`${band.label} erhöhen`}
+                                disabled={gain >= EQUALIZER_MAX_GAIN_DB}
+                                onClick={() => handleChangeEqualizerBand(idx, gain + 1)}
+                                className={`${focusRingClass} min-h-[36px] min-w-[36px] rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-35 border border-slate-700 text-slate-200 flex items-center justify-center shrink-0`}
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               )}
 

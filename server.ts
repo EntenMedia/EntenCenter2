@@ -514,6 +514,45 @@ type CalendarNotificationScope = 'favorites' | 'all';
 
 type FilmNotificationMode = 'favorites' | 'all';
 
+type PlayerEqualizerPresetId =
+  | 'off'
+  | 'music'
+  | 'pop'
+  | 'rock'
+  | 'jazz'
+  | 'techno'
+  | 'classic'
+  | 'hiphop'
+  | 'cinema'
+  | 'bass_boost'
+  | 'vocal'
+  | 'custom';
+
+const VALID_EQUALIZER_PRESETS = new Set<PlayerEqualizerPresetId>([
+  'off',
+  'music',
+  'pop',
+  'rock',
+  'jazz',
+  'techno',
+  'classic',
+  'hiphop',
+  'cinema',
+  'bass_boost',
+  'vocal',
+  'custom',
+]);
+
+function normalizeEqualizerBands(raw?: unknown): number[] {
+  const source = Array.isArray(raw) ? raw : [];
+  return Array.from({ length: 7 }, (_, idx) => {
+    const val = Number(source[idx] ?? 0);
+    if (!Number.isFinite(val)) return 0;
+    const clamped = Math.max(-12, Math.min(12, val));
+    return Math.round(clamped * 2) / 2;
+  });
+}
+
 interface CustomThemePaletteRecord {
   background: string;
   sidebar: string;
@@ -556,6 +595,8 @@ interface UserPreferencesRecord {
   playerTvUpscalingFilter?: 'sharpen' | 'smooth' | 'fallback';
   playerMobileEnhanceEnabled?: boolean;
   playerMobileEnhanceFilter?: 'sharpen' | 'contrast';
+  playerEqualizerPreset?: PlayerEqualizerPresetId;
+  playerEqualizerCustomBands?: number[];
   calendarSeriesStartsScope: CalendarNotificationScope;
   calendarNewEpisodesScope: CalendarNotificationScope;
   calendarNotificationMode: CalendarNotificationMode;
@@ -872,6 +913,12 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   const playerMobileEnhanceEnabled = input?.playerMobileEnhanceEnabled === true;
   const playerMobileEnhanceFilter: 'sharpen' | 'contrast' =
     input?.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen';
+  const playerEqualizerPreset: PlayerEqualizerPresetId =
+    typeof input?.playerEqualizerPreset === 'string' &&
+    VALID_EQUALIZER_PRESETS.has(input.playerEqualizerPreset as PlayerEqualizerPresetId)
+      ? (input.playerEqualizerPreset as PlayerEqualizerPresetId)
+      : 'off';
+  const playerEqualizerCustomBands = normalizeEqualizerBands(input?.playerEqualizerCustomBands);
 
   return {
     theme,
@@ -893,6 +940,8 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerTvUpscalingFilter,
     playerMobileEnhanceEnabled,
     playerMobileEnhanceFilter,
+    playerEqualizerPreset,
+    playerEqualizerCustomBands,
     calendarSeriesStartsScope,
     calendarNewEpisodesScope,
     calendarNotificationMode,
@@ -5766,6 +5815,14 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.playerMobileEnhanceFilter !== undefined
         ? body.playerMobileEnhanceFilter
         : existing?.playerMobileEnhanceFilter,
+    playerEqualizerPreset:
+      body.playerEqualizerPreset !== undefined
+        ? body.playerEqualizerPreset
+        : existing?.playerEqualizerPreset,
+    playerEqualizerCustomBands:
+      body.playerEqualizerCustomBands !== undefined
+        ? body.playerEqualizerCustomBands
+        : existing?.playerEqualizerCustomBands,
     calendarSeriesStartsScope:
       body.calendarSeriesStartsScope !== undefined
         ? body.calendarSeriesStartsScope
