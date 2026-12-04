@@ -792,6 +792,7 @@ export const DEFAULT_CUSTOM_THEME_SETTINGS: CustomThemeSettings = {
 };
 
 export type HomeRowKey =
+  | 'tv_spotlight'
   | 'ask_duck'
   | 'recommendations'
   | 'duck_radar'
@@ -941,6 +942,11 @@ export const DEFAULT_HOME_ROW_ORDER: HomeRowKey[] = [
   'music',
   'video',
   'other',
+];
+
+export const DEFAULT_TV_HOME_ROW_ORDER: HomeRowKey[] = [
+  'tv_spotlight',
+  ...DEFAULT_HOME_ROW_ORDER,
 ];
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {

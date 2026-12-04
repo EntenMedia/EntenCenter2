@@ -76,6 +76,7 @@ import {
   DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_DESIGN1_CUSTOM_PALETTE,
   DEFAULT_DESIGN2_CUSTOM_PALETTE,
+  DEFAULT_TV_HOME_ROW_ORDER,
   DEFAULT_USER_PREFERENCES,
   DiscoveredNasDevice,
   DiscoveredNasService,
@@ -387,6 +388,11 @@ const HOME_ROW_META: Record<
     icon: React.ComponentType<{ className?: string }>;
   }
 > = {
+  tv_spotlight: {
+    label: 'TV-Spotlight / Weiterschauen',
+    description: 'Große TV-Bühne mit direktem Fortsetzen & Details',
+    icon: Tv,
+  },
   ask_duck: {
     label: 'Frag die Ente',
     description: 'Komplexe KI- & Sprachsuche über das gesamte NAS-Archiv',
@@ -2459,8 +2465,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     );
   };
 
-  const normalizeHomeOrderList = (rawOrder?: HomeRowKey[]): HomeRowKey[] => {
-    const valid = new Set<HomeRowKey>(DEFAULT_USER_PREFERENCES.homeSectionOrder);
+  const normalizeHomeOrderList = (
+    rawOrder?: HomeRowKey[],
+    allowTvSpotlight = false
+  ): HomeRowKey[] => {
+    const baseOrder = allowTvSpotlight
+      ? DEFAULT_TV_HOME_ROW_ORDER
+      : DEFAULT_USER_PREFERENCES.homeSectionOrder;
+    const valid = new Set<HomeRowKey>(baseOrder);
     const seen = new Set<HomeRowKey>();
     const list: HomeRowKey[] = [];
     for (const key of rawOrder ?? []) {
@@ -2470,9 +2482,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       }
     }
     const prependMissing: HomeRowKey[] = [];
-    for (const fallbackKey of DEFAULT_USER_PREFERENCES.homeSectionOrder) {
+    for (const fallbackKey of baseOrder) {
       if (!seen.has(fallbackKey)) {
         seen.add(fallbackKey);
+        if (fallbackKey === 'tv_spotlight') {
+          prependMissing.unshift(fallbackKey);
+          continue;
+        }
         if (fallbackKey === 'ask_duck' || fallbackKey === 'recommendations') {
           prependMissing.push(fallbackKey);
           continue;
@@ -2502,7 +2518,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     return list;
   };
 
-  const normalizedHomeOrder: HomeRowKey[] = normalizeHomeOrderList(preferences.homeSectionOrder);
+  const normalizedHomeOrder: HomeRowKey[] = normalizeHomeOrderList(
+    preferences.homeSectionOrder,
+    false
+  );
 
   const hiddenHomeSections: HomeToggleKey[] = preferences.hiddenHomeSections ?? [];
   const hiddenHomeSet = new Set<HomeToggleKey>(hiddenHomeSections);
@@ -2513,7 +2532,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const normalizedTvHomeOrder: HomeRowKey[] = normalizeHomeOrderList(
     preferences.tvHomeSectionOrder && preferences.tvHomeSectionOrder.length > 0
       ? preferences.tvHomeSectionOrder
-      : normalizedHomeOrder
+      : normalizedHomeOrder,
+    true
   );
   const tvHiddenHomeSections: HomeToggleKey[] = Array.isArray(preferences.tvHiddenHomeSections)
     ? preferences.tvHiddenHomeSections
@@ -2674,7 +2694,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     void persistPreferences(
       {
         ...preferences,
-        tvHomeSectionOrder: [...normalizedHomeOrder],
+        tvHomeSectionOrder: ['tv_spotlight', ...normalizedHomeOrder],
         tvHiddenHomeSections: [...hiddenHomeSections],
       },
       'Aktuelle Desktop-/Tablet-/Handy-Reihenfolge für Android TV & Google TV übernommen.'
@@ -2685,7 +2705,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     void persistPreferences(
       {
         ...preferences,
-        tvHomeSectionOrder: [...DEFAULT_USER_PREFERENCES.homeSectionOrder],
+        tvHomeSectionOrder: [...DEFAULT_TV_HOME_ROW_ORDER],
         tvHiddenHomeSections: [],
       },
       'Standard-Reihenfolge für Android TV & Google TV wiederhergestellt.'

@@ -69,6 +69,7 @@ import {
   CalendarNotificationSettings,
   CalendarRelease,
   DEFAULT_HOME_ROW_ORDER,
+  DEFAULT_TV_HOME_ROW_ORDER,
   DuckRecommendationData,
   FilmNotificationMode,
   FilmStartRelease,
@@ -216,7 +217,10 @@ interface MediaLibraryViewProps {
   onConsumePendingDetailRequest?: () => void;
 }
 
-type MediaRowKey = Exclude<HomeRowKey, 'ask_duck' | 'recommendations' | 'duck_radar'>;
+type MediaRowKey = Exclude<
+  HomeRowKey,
+  'tv_spotlight' | 'ask_duck' | 'recommendations' | 'duck_radar'
+>;
 type CategoryKey = 'all' | MediaRowKey;
 type SortOption =
   | 'alpha_asc'
@@ -2685,7 +2689,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   }, [selectedCategory, hiddenSet]);
 
   const normalizedOrder = useMemo(() => {
-    const validKeys = new Set<HomeRowKey>(DEFAULT_HOME_ROW_ORDER);
+    const baseOrder = displayInfo.isTv ? DEFAULT_TV_HOME_ROW_ORDER : DEFAULT_HOME_ROW_ORDER;
+    const validKeys = new Set<HomeRowKey>(baseOrder);
     const seen = new Set<HomeRowKey>();
     const list: HomeRowKey[] = [];
     for (const key of homeSectionOrder) {
@@ -2695,9 +2700,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       }
     }
     const prependMissing: HomeRowKey[] = [];
-    for (const key of DEFAULT_HOME_ROW_ORDER) {
+    for (const key of baseOrder) {
       if (!seen.has(key)) {
         seen.add(key);
+        if (key === 'tv_spotlight') {
+          prependMissing.unshift(key);
+          continue;
+        }
         if (key === 'ask_duck' || key === 'recommendations') {
           prependMissing.push(key);
           continue;
@@ -2725,7 +2734,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       list.unshift(...prependMissing);
     }
     return list;
-  }, [homeSectionOrder]);
+  }, [homeSectionOrder, displayInfo.isTv]);
 
   const getMediaKindLabel = (kind: MediaKind): string => {
     switch (kind) {
@@ -2933,21 +2942,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       normalizedOrder
         .filter(
           (key): key is MediaRowKey =>
-            key !== 'ask_duck' && key !== 'recommendations' && key !== 'duck_radar'
+            key !== 'tv_spotlight' &&
+            key !== 'ask_duck' &&
+            key !== 'recommendations' &&
+            key !== 'duck_radar'
         )
         .map((key) => rowMap[key])
         .filter((row) => !hiddenSet.has(row.key)),
     [normalizedOrder, rowMap, hiddenSet]
-  );
-
-  const visibleHomeSections = useMemo(
-    () =>
-      normalizedOrder.filter(
-        (key) =>
-          !hiddenSet.has(key) &&
-          (duckAssistantEnabled || (key !== 'ask_duck' && key !== 'recommendations'))
-      ),
-    [normalizedOrder, hiddenSet, duckAssistantEnabled]
   );
 
   const tvSpotlightItem = useMemo(() => {
@@ -2965,7 +2967,18 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const tvSpotlightEpisode = useMemo(() => {
     if (!tvSpotlightItem || tvSpotlightItem.kind !== 'series') return undefined;
     return getNextUnwatchedEpisode(tvSpotlightItem) ?? tvSpotlightItem.episodes?.[0];
-  }, [tvSpotlightItem]);
+  }, [tvSpotlightItem, getNextUnwatchedEpisode]);
+
+  const visibleHomeSections = useMemo(
+    () =>
+      normalizedOrder.filter(
+        (key) =>
+          !hiddenSet.has(key) &&
+          (key !== 'tv_spotlight' || (displayInfo.isTv && Boolean(tvSpotlightItem))) &&
+          (duckAssistantEnabled || (key !== 'ask_duck' && key !== 'recommendations'))
+      ),
+    [normalizedOrder, hiddenSet, displayInfo.isTv, tvSpotlightItem, duckAssistantEnabled]
+  );
 
   const visibleSelectableIds = useMemo(() => {
     if (selectedCategory !== 'all') {
@@ -4891,146 +4904,148 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               isCompactTv ? 'space-y-5' : displayInfo.isTv ? 'space-y-6' : 'space-y-8'
             }
           >
-            {/* Dedizierte Android / Google TV Cinema-Spotlight-Bühne */}
-            {displayInfo.isTv && tvSpotlightItem && (
-              <section
-                data-dp-home-section="true"
-                aria-label="TV-Spotlight Empfehlung"
-                className="rounded-2xl border border-slate-800/90 bg-[#101622] overflow-hidden flex flex-col md:flex-row items-stretch"
-              >
-                <div
-                  className={`flex-1 min-w-0 flex flex-col justify-between gap-4 ${
-                    isCompactTv ? 'p-5' : 'p-6 lg:p-8'
-                  }`}
-                >
-                  <div className="space-y-2.5 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-medium text-amber-400">
-                      <Tv className="w-4 h-4 shrink-0" />
-                      <span>
-                        {tvSpotlightEpisode
-                          ? `Weiterschauen · Staffel ${tvSpotlightEpisode.season}, Folge ${tvSpotlightEpisode.episode}`
-                          : 'TV-Spotlight'}
-                      </span>
+            {visibleHomeSections.map((sectionKey) => {
+              if (sectionKey === 'tv_spotlight') {
+                if (!displayInfo.isTv || !tvSpotlightItem) return null;
+                return (
+                  <section
+                    key="tv_spotlight"
+                    data-dp-home-section="true"
+                    aria-label="TV-Spotlight Empfehlung"
+                    className="rounded-2xl border border-slate-800/90 bg-[#101622] overflow-hidden flex flex-col md:flex-row items-stretch"
+                  >
+                    <div
+                      className={`flex-1 min-w-0 flex flex-col justify-between gap-4 ${
+                        isCompactTv ? 'p-5' : 'p-6 lg:p-8'
+                      }`}
+                    >
+                      <div className="space-y-2.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-medium text-amber-400">
+                          <Tv className="w-4 h-4 shrink-0" />
+                          <span>
+                            {tvSpotlightEpisode
+                              ? `Weiterschauen · Staffel ${tvSpotlightEpisode.season}, Folge ${tvSpotlightEpisode.episode}`
+                              : 'TV-Spotlight'}
+                          </span>
+                        </div>
+
+                        <h2
+                          className={`font-display font-bold text-white tracking-tight text-balance ${
+                            isCompactTv ? 'text-2xl' : 'text-2xl lg:text-4xl'
+                          }`}
+                        >
+                          {tvSpotlightItem.title}
+                        </h2>
+
+                        <p className="text-xs sm:text-sm text-slate-300 tabular-nums">
+                          {getCardKindLabel(tvSpotlightItem.kind)}
+                          <span aria-hidden="true"> · </span>
+                          {tvSpotlightItem.year}
+                          {tvSpotlightItem.genre ? (
+                            <>
+                              <span aria-hidden="true"> · </span>
+                              {tvSpotlightItem.genre}
+                            </>
+                          ) : null}
+                          {tvSpotlightItem.fsk !== undefined ? (
+                            <>
+                              <span aria-hidden="true"> · </span>
+                              FSK {tvSpotlightItem.fsk}
+                            </>
+                          ) : null}
+                        </p>
+
+                        {tvSpotlightItem.synopsis && (
+                          <p
+                            className={`text-slate-300/95 leading-relaxed max-w-2xl ${
+                              isCompactTv ? 'text-sm line-clamp-2' : 'text-sm lg:text-base line-clamp-3'
+                            }`}
+                          >
+                            {tvSpotlightItem.synopsis}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => onPlayItem(tvSpotlightItem, tvSpotlightEpisode)}
+                          className="min-h-[48px] px-6 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm lg:text-base font-bold flex items-center gap-2.5 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Play className="w-5 h-5 fill-current shrink-0" />
+                          <span>
+                            {tvSpotlightEpisode ? 'Folge fortsetzen' : 'Jetzt abspielen'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openMediaDetail(
+                              tvSpotlightItem.id,
+                              tvSpotlightItem.kind === 'series'
+                                ? tvSpotlightItem.watchedMinutes > 0 ||
+                                  tvSpotlightItem.episodesWatchedCount > 0 ||
+                                  Boolean(tvSpotlightItem.currentEpisode)
+                                  ? 'play'
+                                  : 'episodes'
+                                : 'play'
+                            )
+                          }
+                          className="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#161E2E] hover:bg-slate-800 border border-slate-700 text-white text-sm lg:text-base font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Info className="w-5 h-5 text-amber-400 shrink-0" />
+                          <span>Details &amp; Folgen</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => onToggleWatchlist(tvSpotlightItem.id)}
+                          aria-pressed={Boolean(tvSpotlightItem.inWatchlist)}
+                          className={`min-h-[48px] px-4 py-2.5 rounded-xl border text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
+                            tvSpotlightItem.inWatchlist
+                              ? 'bg-amber-400/15 border-amber-400 text-amber-300'
+                              : 'bg-[#161E2E] hover:bg-slate-800 border-slate-700 text-slate-200'
+                          }`}
+                        >
+                          <Bookmark
+                            className={`w-4 h-4 shrink-0 ${
+                              tvSpotlightItem.inWatchlist ? 'fill-current text-amber-400' : ''
+                            }`}
+                          />
+                          <span>
+                            {tvSpotlightItem.inWatchlist ? 'Auf Watchlist' : 'Watchlist'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
 
-                    <h2
-                      className={`font-display font-bold text-white tracking-tight text-balance ${
-                        isCompactTv ? 'text-2xl' : 'text-2xl lg:text-4xl'
+                    <div
+                      data-preserve-dark="true"
+                      className={`hidden md:flex items-center justify-end bg-[#0B0E14] relative shrink-0 ${
+                        isCompactTv ? 'w-52 p-3' : 'w-64 lg:w-72 p-4'
                       }`}
                     >
-                      {tvSpotlightItem.title}
-                    </h2>
-
-                    <p className="text-xs sm:text-sm text-slate-300 tabular-nums">
-                      {getCardKindLabel(tvSpotlightItem.kind)}
-                      <span aria-hidden="true"> · </span>
-                      {tvSpotlightItem.year}
-                      {tvSpotlightItem.genre ? (
-                        <>
-                          <span aria-hidden="true"> · </span>
-                          {tvSpotlightItem.genre}
-                        </>
-                      ) : null}
-                      {tvSpotlightItem.fsk !== undefined ? (
-                        <>
-                          <span aria-hidden="true"> · </span>
-                          FSK {tvSpotlightItem.fsk}
-                        </>
-                      ) : null}
-                    </p>
-
-                    {tvSpotlightItem.synopsis && (
-                      <p
-                        className={`text-slate-300/95 leading-relaxed max-w-2xl ${
-                          isCompactTv ? 'text-sm line-clamp-2' : 'text-sm lg:text-base line-clamp-3'
-                        }`}
-                      >
-                        {tvSpotlightItem.synopsis}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-3 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => onPlayItem(tvSpotlightItem, tvSpotlightEpisode)}
-                      className="min-h-[48px] px-6 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm lg:text-base font-bold flex items-center gap-2.5 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Play className="w-5 h-5 fill-current shrink-0" />
-                      <span>
-                        {tvSpotlightEpisode ? 'Folge fortsetzen' : 'Jetzt abspielen'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openMediaDetail(
-                          tvSpotlightItem.id,
-                          tvSpotlightItem.kind === 'series'
-                            ? tvSpotlightItem.watchedMinutes > 0 ||
-                              tvSpotlightItem.episodesWatchedCount > 0 ||
-                              Boolean(tvSpotlightItem.currentEpisode)
-                              ? 'play'
-                              : 'episodes'
-                            : 'play'
-                        )
-                      }
-                      className="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#161E2E] hover:bg-slate-800 border border-slate-700 text-white text-sm lg:text-base font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Info className="w-5 h-5 text-amber-400 shrink-0" />
-                      <span>Details &amp; Folgen</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => onToggleWatchlist(tvSpotlightItem.id)}
-                      aria-pressed={Boolean(tvSpotlightItem.inWatchlist)}
-                      className={`min-h-[48px] px-4 py-2.5 rounded-xl border text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
-                        tvSpotlightItem.inWatchlist
-                          ? 'bg-amber-400/15 border-amber-400 text-amber-300'
-                          : 'bg-[#161E2E] hover:bg-slate-800 border-slate-700 text-slate-200'
-                      }`}
-                    >
-                      <Bookmark
-                        className={`w-4 h-4 shrink-0 ${
-                          tvSpotlightItem.inWatchlist ? 'fill-current text-amber-400' : ''
-                        }`}
+                      <img
+                        src={resolveEffectiveMediaCoverUrl(tvSpotlightItem)}
+                        alt={tvSpotlightItem.title}
+                        referrerPolicy="no-referrer"
+                        decoding="async"
+                        onError={(e) => {
+                          if (
+                            (tvSpotlightItem.kind === 'movie' || tvSpotlightItem.kind === 'series') &&
+                            e.currentTarget.dataset.coverFallbackApplied !== '1'
+                          ) {
+                            e.currentTarget.dataset.coverFallbackApplied = '1';
+                            e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                          }
+                        }}
+                        className="w-full h-full max-h-64 object-contain rounded-xl border border-slate-800/80"
                       />
-                      <span>
-                        {tvSpotlightItem.inWatchlist ? 'Auf Watchlist' : 'Watchlist'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  data-preserve-dark="true"
-                  className={`hidden md:flex items-center justify-end bg-[#0B0E14] relative shrink-0 ${
-                    isCompactTv ? 'w-52 p-3' : 'w-64 lg:w-72 p-4'
-                  }`}
-                >
-                  <img
-                    src={resolveEffectiveMediaCoverUrl(tvSpotlightItem)}
-                    alt={tvSpotlightItem.title}
-                    referrerPolicy="no-referrer"
-                    decoding="async"
-                    onError={(e) => {
-                      if (
-                        (tvSpotlightItem.kind === 'movie' || tvSpotlightItem.kind === 'series') &&
-                        e.currentTarget.dataset.coverFallbackApplied !== '1'
-                      ) {
-                        e.currentTarget.dataset.coverFallbackApplied = '1';
-                        e.currentTarget.src = MISSING_MEDIA_COVER_URL;
-                      }
-                    }}
-                    className="w-full h-full max-h-64 object-contain rounded-xl border border-slate-800/80"
-                  />
-                </div>
-              </section>
-            )}
-
-            {visibleHomeSections.map((sectionKey) => {
+                    </div>
+                  </section>
+                );
+              }
               if (sectionKey === 'ask_duck') {
                 return renderAskDuckSection();
               }

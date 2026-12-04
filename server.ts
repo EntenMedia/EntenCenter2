@@ -475,6 +475,7 @@ interface AutoThemeConfigRecord {
 }
 
 type HomeRowKey =
+  | 'tv_spotlight'
   | 'ask_duck'
   | 'recommendations'
   | 'duck_radar'
@@ -753,7 +754,10 @@ const DEFAULT_HOME_ORDER: HomeRowKey[] = [
   'other',
 ];
 
+const DEFAULT_TV_HOME_ORDER: HomeRowKey[] = ['tv_spotlight', ...DEFAULT_HOME_ORDER];
+
 const VALID_HOME_TOGGLE_KEYS = new Set<HomeToggleKey>(DEFAULT_HOME_ORDER);
+const VALID_TV_HOME_TOGGLE_KEYS = new Set<HomeToggleKey>(DEFAULT_TV_HOME_ORDER);
 
 function sanitizeBatterySaverConfig(
   raw?: Partial<BatterySaverConfigRecord> | null
@@ -776,8 +780,9 @@ function sanitizeBatterySaverConfig(
   };
 }
 
-function normalizeHomeSectionOrder(incomingRaw?: unknown): HomeRowKey[] {
-  const validSet = new Set<HomeRowKey>(DEFAULT_HOME_ORDER);
+function normalizeHomeSectionOrder(incomingRaw?: unknown, allowTvSpotlight = false): HomeRowKey[] {
+  const baseOrder = allowTvSpotlight ? DEFAULT_TV_HOME_ORDER : DEFAULT_HOME_ORDER;
+  const validSet = new Set<HomeRowKey>(baseOrder);
   const incoming = Array.isArray(incomingRaw) ? (incomingRaw as HomeRowKey[]) : [];
   const seen = new Set<HomeRowKey>();
   const ordered: HomeRowKey[] = [];
@@ -788,9 +793,13 @@ function normalizeHomeSectionOrder(incomingRaw?: unknown): HomeRowKey[] {
     }
   }
   const prependMissing: HomeRowKey[] = [];
-  for (const fallbackKey of DEFAULT_HOME_ORDER) {
+  for (const fallbackKey of baseOrder) {
     if (!seen.has(fallbackKey)) {
       seen.add(fallbackKey);
+      if (fallbackKey === 'tv_spotlight') {
+        prependMissing.unshift(fallbackKey);
+        continue;
+      }
       if (fallbackKey === 'ask_duck' || fallbackKey === 'recommendations') {
         prependMissing.push(fallbackKey);
         continue;
@@ -820,12 +829,16 @@ function normalizeHomeSectionOrder(incomingRaw?: unknown): HomeRowKey[] {
   return ordered;
 }
 
-function normalizeHiddenHomeSections(incomingRaw?: unknown): HomeToggleKey[] {
+function normalizeHiddenHomeSections(
+  incomingRaw?: unknown,
+  allowTvSpotlight = false
+): HomeToggleKey[] {
+  const validSet = allowTvSpotlight ? VALID_TV_HOME_TOGGLE_KEYS : VALID_HOME_TOGGLE_KEYS;
   const incomingHidden = Array.isArray(incomingRaw) ? (incomingRaw as HomeToggleKey[]) : [];
   const hiddenSet = new Set<HomeToggleKey>();
   const hiddenHomeSections: HomeToggleKey[] = [];
   for (const key of incomingHidden) {
-    if (VALID_HOME_TOGGLE_KEYS.has(key) && !hiddenSet.has(key)) {
+    if (validSet.has(key) && !hiddenSet.has(key)) {
       hiddenSet.add(key);
       hiddenHomeSections.push(key);
     }
@@ -836,14 +849,14 @@ function normalizeHiddenHomeSections(incomingRaw?: unknown): HomeToggleKey[] {
 function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): UserPreferencesRecord {
   const theme: ThemePresetId =
     input?.theme && VALID_THEMES.has(input.theme) ? input.theme : 'cinema-amber';
-  const ordered = normalizeHomeSectionOrder(input?.homeSectionOrder);
-  const hiddenHomeSections = normalizeHiddenHomeSections(input?.hiddenHomeSections);
+  const ordered = normalizeHomeSectionOrder(input?.homeSectionOrder, false);
+  const hiddenHomeSections = normalizeHiddenHomeSections(input?.hiddenHomeSections, false);
   const tvHomeSectionOrder =
     Array.isArray(input?.tvHomeSectionOrder) && input.tvHomeSectionOrder.length > 0
-      ? normalizeHomeSectionOrder(input.tvHomeSectionOrder)
+      ? normalizeHomeSectionOrder(input.tvHomeSectionOrder, true)
       : undefined;
   const tvHiddenHomeSections = Array.isArray(input?.tvHiddenHomeSections)
-    ? normalizeHiddenHomeSections(input.tvHiddenHomeSections)
+    ? normalizeHiddenHomeSections(input.tvHiddenHomeSections, true)
     : undefined;
 
   const audioPlayerMode: AudioPlayerMode =
