@@ -1140,7 +1140,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               : 'other';
         const baseItem: NasMediaItem = {
           id: `nas-quick-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          tmdbId: Math.floor(100000 + Math.random() * 800000),
+          tmdbId: 0,
+          tmdbVerified: false,
           title: file.name.replace(/\.[^.]+$/, '') || file.name,
           kind: inferredKind,
           genre: inferredKind === 'movie' ? 'Film' : inferredKind === 'music' ? 'Musik' : 'Medien',

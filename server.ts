@@ -187,7 +187,20 @@ interface NasLibraryRecord {
   releaseDate?: string;
   originalTitle?: string;
   manualKindLock?: boolean;
-  episodes?: Array<{ season?: number; episode?: number; title?: string; nasPath?: string }>;
+  metadataUpdatedAt?: string;
+  tmdbVerified?: boolean;
+  episodesEnrichedAt?: string;
+  episodes?: Array<{
+    season?: number;
+    episode?: number;
+    title?: string;
+    summary?: string;
+    durationMinutes?: number;
+    nasPath?: string;
+    fileSize?: string;
+    screenshotKey?: string;
+    screenshotUrl?: string;
+  }>;
 }
 
 interface WatchHistoryExternalSeason {
@@ -243,6 +256,7 @@ interface WatchHistoryEntry {
   seriesStatusDetail?: string;
   nasPath?: string;
   audioTracks?: string[];
+  updatedAt?: string;
 }
 
 type ServerStarRating = 0 | 1 | 2 | 3;
@@ -3416,6 +3430,12 @@ function buildLibraryClientPayload(
     director: item.director,
     moodTags: item.moodTags,
     seasons: item.seasons,
+    ...(item.metadataUpdatedAt ? { metadataUpdatedAt: item.metadataUpdatedAt } : {}),
+    ...(item.tmdbVerified ? { tmdbVerified: true } : {}),
+    ...(item.episodesEnrichedAt ? { episodesEnrichedAt: item.episodesEnrichedAt } : {}),
+    ...(watch?.updatedAt || watch?.lastWatchedAt
+      ? { watchUpdatedAt: watch.updatedAt ?? watch.lastWatchedAt ?? undefined }
+      : {}),
   };
 }
 
@@ -6083,11 +6103,28 @@ function getWatchedEpisodeSet(item: NasLibraryRecord, watch?: WatchHistoryEntry)
   if (Array.isArray(watch.watchedEpisodeKeys)) {
     return new Set(watch.watchedEpisodeKeys);
   }
-  const { total, seasons, perSeason } = getSeriesSeasonLayout(item);
   const curSeason = watch.currentSeason ?? item.defaultSeason ?? 1;
   const curEpisode = watch.currentEpisode ?? item.defaultEpisode ?? 1;
   const set = new Set<string>();
 
+  if (Array.isArray(item.episodes) && item.episodes.length > 0) {
+    for (const rawEp of item.episodes) {
+      const s = Math.max(1, Number(rawEp.season) || 1);
+      const e = Math.max(1, Number(rawEp.episode) || 1);
+      const epDur = Math.max(1, Number(rawEp.durationMinutes) || item.totalDurationMinutes || 42);
+      const isWatched =
+        s < curSeason ||
+        (s === curSeason && e < curEpisode) ||
+        (s === curSeason && e === curEpisode && watch.watchedMinutes >= epDur * 0.95);
+      if (isWatched) {
+        set.add(formatEpisodeKey(s, e));
+      }
+    }
+    return set;
+  }
+
+  const { total, seasons, perSeason } = getSeriesSeasonLayout(item);
+  const epDur = Math.max(1, item.totalDurationMinutes || 42);
   let idx = 0;
   for (let s = 1; s <= seasons; s++) {
     for (let e = 1; e <= perSeason && idx < total; e++) {
@@ -6096,7 +6133,7 @@ function getWatchedEpisodeSet(item: NasLibraryRecord, watch?: WatchHistoryEntry)
         (s === curSeason && e < curEpisode) ||
         (s === curSeason &&
           e === curEpisode &&
-          watch.watchedMinutes >= item.totalDurationMinutes - 5);
+          watch.watchedMinutes >= epDur * 0.95);
       if (isWatched) {
         set.add(formatEpisodeKey(s, e));
       }
@@ -6111,12 +6148,50 @@ function buildNasEpisodesForSeries(
   watch?: WatchHistoryEntry
 ) {
   if (item.kind !== 'series') return undefined;
+  const watchedSet = getWatchedEpisodeSet(item, watch);
+  const screenshotKey = SERIES_STILL_KEYS[item.id] ?? 'stillSchattenwald';
+
+  if (Array.isArray(item.episodes) && item.episodes.length > 0) {
+    const folderName = item.nasPath.replace(/\/[^/]+$/, '');
+    return [...item.episodes]
+      .map((rawEp, idx) => {
+        const s = Math.max(1, Number(rawEp.season) || 1);
+        const e = Math.max(1, Number(rawEp.episode) || idx + 1);
+        const sPad = String(s).padStart(2, '0');
+        const ePad = String(e).padStart(2, '0');
+        const epKey = formatEpisodeKey(s, e);
+        const watched = watchedSet.has(epKey);
+        const epWatch = watch?.episodeWatches?.[epKey];
+        const summary = (rawEp.summary || epWatch?.episodeSummary || '').trim();
+        return {
+          season: s,
+          episode: e,
+          title: (rawEp.title || epWatch?.episodeTitle || `Folge ${e}`).trim(),
+          summary,
+          durationMinutes: Math.max(
+            1,
+            Number(rawEp.durationMinutes) || item.totalDurationMinutes || 42
+          ),
+          nasPath: rawEp.nasPath || `${folderName}/S${sPad}E${ePad}.mkv`,
+          fileSize: rawEp.fileSize || item.fileSize || '1.8 GB',
+          watched,
+          ...(epWatch
+            ? {
+                watchedAt: epWatch.watchedAt ?? null,
+                watchedWithoutDate: Boolean(epWatch.watchedWithoutDate),
+              }
+            : {}),
+          screenshotKey: rawEp.screenshotKey || screenshotKey,
+          ...(rawEp.screenshotUrl ? { screenshotUrl: rawEp.screenshotUrl } : {}),
+        };
+      })
+      .sort((a, b) => a.season - b.season || a.episode - b.episode);
+  }
+
   const { total, seasons, perSeason } = getSeriesSeasonLayout(item);
   const folderName = item.nasPath.replace(/\/[^/]+$/, '');
   const titles = SERIES_EPISODE_TITLES[item.id] ?? [];
   const summaries = SERIES_EPISODE_SUMMARIES[item.id] ?? [];
-  const screenshotKey = SERIES_STILL_KEYS[item.id] ?? 'stillSchattenwald';
-  const watchedSet = getWatchedEpisodeSet(item, watch);
 
   const episodes: Array<{
     season: number;
@@ -6144,9 +6219,7 @@ function buildNasEpisodesForSeries(
         e === (item.defaultEpisode ?? 1) &&
         item.defaultEpisodeTitle;
       const title = isCurrentDefault ? item.defaultEpisodeTitle! : customTitle;
-      const summary =
-        summaries[idx % Math.max(1, summaries.length)] ??
-        `Staffel ${s}, Folge ${e} von „${item.title}“ direkt vom NAS.`;
+      const summary = summaries.length > 0 ? summaries[idx % summaries.length] : '';
       const epKey = formatEpisodeKey(s, e);
       const watched = watchedSet.has(epKey);
       const epWatch = watch?.episodeWatches?.[epKey];
@@ -6326,7 +6399,8 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
 
     const record: NasLibraryRecord = {
       id,
-      tmdbId: Math.floor(100000 + Math.random() * 800000),
+      tmdbId: 0,
+      tmdbVerified: false,
       title,
       kind,
       genre,
@@ -6538,7 +6612,8 @@ app.post(['/api/nas/upload', '/api/nas/library/upload'], requireNasAuth, (req: A
 
     const record: NasLibraryRecord = {
       id,
-      tmdbId: Math.floor(100000 + Math.random() * 800000),
+      tmdbId: 0,
+      tmdbVerified: false,
       title,
       kind,
       genre,
@@ -6708,11 +6783,14 @@ app.post('/api/nas/library/items/:id/cover', requireNasAuth, (req: AuthedRequest
     catalog[idx].coverCandidates = Array.from(
       new Set([uploadedCoverPath, ...prevCandidates])
     ).slice(0, 24);
+    catalog[idx].metadataUpdatedAt = new Date().toISOString();
     writeJsonAtomic('catalog.json', catalog);
+    bumpNasSyncRevision('catalog');
     appendWal('NAS_COVER_UPLOADED', adminUser.username, {
       id: targetId,
       coverFile: storedCoverName,
     });
+    broadcastNasStatus('nas:catalog_updated');
 
     res.json({
       item: buildLibraryClientPayload(catalog[idx]),
@@ -6724,10 +6802,25 @@ function sanitizeSafeCoverUrl(raw?: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
+  if (trimmed.startsWith('/api/nas/')) {
+    try {
+      const parsed = new URL(trimmed, 'http://localhost');
+      parsed.searchParams.delete('token');
+      const qs = parsed.searchParams.toString();
+      return `${parsed.pathname}${qs ? `?${qs}` : ''}`;
+    } catch {
+      return trimmed.replace(/[?&]token=[^&]+/g, '').replace(/\?$/, '');
+    }
+  }
   if (trimmed.startsWith('/api/') || trimmed.startsWith('/assets/')) return trimmed;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      if (parsed.pathname.startsWith('/api/nas/')) {
+        parsed.searchParams.delete('token');
+        const qs = parsed.searchParams.toString();
+        return `${parsed.pathname}${qs ? `?${qs}` : ''}`;
+      }
       return parsed.toString();
     }
   } catch {
@@ -6807,13 +6900,15 @@ app.post('/api/nas/library/items/:id/select-cover', requireNasAuth, (req: Authed
     ...current,
     coverUrl: matchedCoverUrl,
     customCoverUrl: matchedCoverUrl,
+    metadataUpdatedAt: new Date().toISOString(),
   };
   writeJsonAtomic('catalog.json', catalog);
+  bumpNasSyncRevision('catalog');
   appendWal('NAS_COVER_SELECTED', username, {
     id: targetId,
     coverUrl: matchedCoverUrl,
   });
-  broadcastNasStatus('nas:status');
+  broadcastNasStatus('nas:catalog_updated');
 
   res.json({
     item: buildLibraryClientPayload(catalog[idx]),
@@ -6906,10 +7001,12 @@ app.post('/api/nas/library/items/:id/rating', requireNasAuth, (req: AuthedReques
       : undefined
   );
 
+  bumpNasSyncRevision('history', username);
   appendWal('NAS_MEDIA_RATED', username, {
     mediaId: targetId,
     rating: requestedRating,
   });
+  broadcastNasStatus('nas:history_updated');
 
   res.json({
     ok: true,
@@ -7006,6 +7103,9 @@ app.patch('/api/nas/library/items/:id/metadata', requireNasAuth, (req: AuthedReq
   if (typeof body.tmdbId === 'number' && Number.isFinite(body.tmdbId) && body.tmdbId > 0) {
     next.tmdbId = Math.round(body.tmdbId);
   }
+  if (typeof body.tmdbVerified === 'boolean') {
+    next.tmdbVerified = body.tmdbVerified;
+  }
 
   const safeCoverUrl = sanitizeSafeCoverUrl(body.coverUrl);
   if (safeCoverUrl) {
@@ -7024,14 +7124,65 @@ app.patch('/api/nas/library/items/:id/metadata', requireNasAuth, (req: AuthedReq
       )
     ).slice(0, 24);
   }
+  if (Array.isArray(body.episodes) && next.kind === 'series') {
+    const incomingEps = body.episodes.filter(
+      (e): e is Record<string, unknown> => Boolean(e && typeof e === 'object')
+    );
+    if (incomingEps.length > 0) {
+      const existingEps = Array.isArray(next.episodes) ? [...next.episodes] : [];
+      if (existingEps.length > 0) {
+        next.episodes = existingEps.map((ex) => {
+          const matched = incomingEps.find(
+            (inc) =>
+              (Number(inc.season) === (ex.season ?? 1) &&
+                Number(inc.episode) === (ex.episode ?? 1)) ||
+              (typeof inc.nasPath === 'string' &&
+                ex.nasPath &&
+                inc.nasPath.toLowerCase() === ex.nasPath.toLowerCase())
+          );
+          if (!matched) return ex;
+          const incTitle = typeof matched.title === 'string' && matched.title.trim() ? matched.title.trim().slice(0, 240) : undefined;
+          const incSummary = typeof matched.summary === 'string' && matched.summary.trim() ? matched.summary.trim().slice(0, 2000) : undefined;
+          const incDur =
+            typeof matched.durationMinutes === 'number' && Number.isFinite(matched.durationMinutes) && matched.durationMinutes > 0
+              ? Math.round(matched.durationMinutes)
+              : undefined;
+          const incShot = sanitizeSafeCoverUrl(matched.screenshotUrl);
+          return {
+            ...ex,
+            ...(incTitle ? { title: incTitle } : {}),
+            ...(incSummary ? { summary: incSummary } : {}),
+            ...(incDur ? { durationMinutes: incDur } : {}),
+            ...(incShot ? { screenshotUrl: incShot } : {}),
+          };
+        });
+      } else {
+        next.episodes = incomingEps.slice(0, 250).map((inc, idx) => ({
+          season: Math.max(1, Number(inc.season) || 1),
+          episode: Math.max(1, Number(inc.episode) || idx + 1),
+          title: typeof inc.title === 'string' && inc.title.trim() ? inc.title.trim().slice(0, 240) : `Folge ${idx + 1}`,
+          summary: typeof inc.summary === 'string' ? inc.summary.trim().slice(0, 2000) : '',
+          durationMinutes:
+            typeof inc.durationMinutes === 'number' && Number.isFinite(inc.durationMinutes) && inc.durationMinutes > 0
+              ? Math.round(inc.durationMinutes)
+              : next.totalDurationMinutes || 42,
+          nasPath: typeof inc.nasPath === 'string' ? inc.nasPath : next.nasPath,
+          screenshotUrl: sanitizeSafeCoverUrl(inc.screenshotUrl),
+        }));
+      }
+    }
+  }
 
+  next.metadataUpdatedAt = new Date().toISOString();
   catalog[idx] = next;
   writeJsonAtomic('catalog.json', catalog);
+  bumpNasSyncRevision('catalog');
   appendWal('NAS_METADATA_UPDATED', adminUser.username, {
     id: targetId,
     title: next.title,
     tmdbId: next.tmdbId,
   });
+  broadcastNasStatus('nas:catalog_updated');
 
   res.json({
     item: buildLibraryClientPayload(next),
@@ -7561,11 +7712,12 @@ app.delete('/api/nas/collections/:id', requireNasAuth, (req: AuthedRequest, res:
 // Update watch state directly on NAS
 app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
-  const { mediaId, watchedMinutes, incrementEpisode, season, episode, episodeTitle } =
+  const { mediaId, watchedMinutes, incrementEpisode, completed, season, episode, episodeTitle } =
     req.body as {
       mediaId: string;
       watchedMinutes: number;
       incrementEpisode?: boolean;
+      completed?: boolean;
       season?: number;
       episode?: number;
       episodeTitle?: string;
@@ -7603,30 +7755,55 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     const matchedEp = seriesEpisodes.find(
       (ep) => ep.season === initialSeason && ep.episode === initialEpisode
     );
+    const effectiveDur = Math.max(
+      1,
+      media.kind === 'series'
+        ? matchedEp?.durationMinutes || media.totalDurationMinutes || 42
+        : media.totalDurationMinutes || 90
+    );
+    const isCompleted95 = Boolean(
+      incrementEpisode || completed || (watchedMinutes > 0 && watchedMinutes >= effectiveDur * 0.95)
+    );
     const resolvedEpTitle =
       episodeTitle ?? matchedEp?.title ?? media.defaultEpisodeTitle ?? `Folge ${initialEpisode}`;
     const watchedSet = new Set<string>();
     const episodeWatches: Record<string, EpisodeWatchServerRecord> = {};
+    let nextCurSeason = initialSeason;
+    let nextCurEpisode = initialEpisode;
+    let nextCurTitle = resolvedEpTitle;
     if (media.kind === 'series') {
-      if (incrementEpisode || watchedMinutes >= media.totalDurationMinutes - 5) {
+      if (isCompleted95) {
         watchedSet.add(initialEpKey);
+        const nextUnwatched = seriesEpisodes.find(
+          (ep) => !watchedSet.has(formatEpisodeKey(ep.season, ep.episode))
+        );
+        if (nextUnwatched) {
+          nextCurSeason = nextUnwatched.season;
+          nextCurEpisode = nextUnwatched.episode;
+          nextCurTitle = nextUnwatched.title;
+        } else {
+          nextCurEpisode = initialEpisode + 1;
+        }
       }
-      if (incrementEpisode || watchedMinutes > 0) {
+      if (isCompleted95 || watchedMinutes > 0) {
         episodeWatches[initialEpKey] = {
           season: initialSeason,
           episode: initialEpisode,
           episodeTitle: resolvedEpTitle,
           episodeSummary: matchedEp?.summary,
-          watchedMinutes: Math.max(
-            1,
-            watchedMinutes || matchedEp?.durationMinutes || media.totalDurationMinutes || 42
-          ),
+          watchedMinutes: isCompleted95
+            ? effectiveDur
+            : Math.max(1, watchedMinutes || effectiveDur),
           watchedAt: nowIso,
           watchedWithoutDate: false,
           screenshotKey: matchedEp?.screenshotKey,
         };
       }
     }
+    const normalizedWatchedMin =
+      media.kind !== 'series' && isCompleted95
+        ? effectiveDur
+        : Math.max(0, Math.min(effectiveDur, watchedMinutes));
     entry = {
       username,
       mediaId: media.id,
@@ -7634,11 +7811,11 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       title: media.title,
       mediaType: media.kind,
       genre: media.genre,
-      watchedMinutes: Math.max(0, watchedMinutes),
+      watchedMinutes: normalizedWatchedMin,
       episodesWatched: media.kind === 'series' ? watchedSet.size : 1,
-      currentSeason: initialSeason,
-      currentEpisode: incrementEpisode && media.kind === 'series' ? initialEpisode + 1 : initialEpisode,
-      currentEpisodeTitle: resolvedEpTitle,
+      currentSeason: nextCurSeason,
+      currentEpisode: nextCurEpisode,
+      currentEpisodeTitle: nextCurTitle,
       watchedEpisodeKeys: media.kind === 'series' ? Array.from(watchedSet) : undefined,
       ...(media.kind === 'series' && Object.keys(episodeWatches).length > 0
         ? { episodeWatches }
@@ -7654,7 +7831,6 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     history.watches.push(entry);
   } else {
     const watchedSet = media.kind === 'series' ? getWatchedEpisodeSet(media, entry) : new Set<string>();
-    entry.watchedMinutes = Math.min(media.totalDurationMinutes, Math.max(0, watchedMinutes));
     entry.year = media.year;
     entry.coverKey = media.coverKey;
     if (mediaCoverUrl) entry.coverUrl = mediaCoverUrl;
@@ -7674,12 +7850,24 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       const curE = entry.currentEpisode ?? 1;
       const curEpKey = formatEpisodeKey(curS, curE);
       const matchedEp = seriesEpisodes.find((ep) => ep.season === curS && ep.episode === curE);
+      const effectiveEpDur = Math.max(
+        1,
+        matchedEp?.durationMinutes || media.totalDurationMinutes || 42
+      );
+      const epCompleted95 = Boolean(
+        incrementEpisode ||
+          completed ||
+          (watchedMinutes > 0 && watchedMinutes >= effectiveEpDur * 0.95)
+      );
+      entry.watchedMinutes = epCompleted95
+        ? effectiveEpDur
+        : Math.min(effectiveEpDur, Math.max(0, watchedMinutes));
       const resolvedEpTitle =
         episodeTitle ?? matchedEp?.title ?? entry.currentEpisodeTitle ?? `Folge ${curE}`;
-      if (incrementEpisode || entry.watchedMinutes >= media.totalDurationMinutes - 5) {
+      if (epCompleted95) {
         watchedSet.add(curEpKey);
       }
-      if (incrementEpisode || watchedMinutes > 0) {
+      if (epCompleted95 || watchedMinutes > 0) {
         entry.episodeWatches = {
           ...(entry.episodeWatches ?? {}),
           [curEpKey]: {
@@ -7687,27 +7875,46 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
             episode: curE,
             episodeTitle: resolvedEpTitle,
             episodeSummary: matchedEp?.summary,
-            watchedMinutes: Math.max(
-              1,
-              watchedMinutes || matchedEp?.durationMinutes || media.totalDurationMinutes || 42
-            ),
+            watchedMinutes: epCompleted95
+              ? effectiveEpDur
+              : Math.max(1, watchedMinutes || effectiveEpDur),
             watchedAt: nowIso,
             watchedWithoutDate: false,
             screenshotKey: matchedEp?.screenshotKey,
           },
         };
       }
-      if (incrementEpisode) {
-        entry.currentEpisode = curE + 1;
+      if (epCompleted95) {
+        const nextUnwatched = seriesEpisodes.find(
+          (ep) => !watchedSet.has(formatEpisodeKey(ep.season, ep.episode))
+        );
+        if (nextUnwatched) {
+          entry.currentSeason = nextUnwatched.season;
+          entry.currentEpisode = nextUnwatched.episode;
+          entry.currentEpisodeTitle = nextUnwatched.title;
+        } else {
+          entry.currentEpisode = curE + 1;
+        }
       }
       entry.watchedEpisodeKeys = Array.from(watchedSet);
       entry.episodesWatched = watchedSet.size;
+    } else {
+      const effectiveDur = Math.max(1, media.totalDurationMinutes || 90);
+      const movieCompleted95 = Boolean(
+        completed || (watchedMinutes > 0 && watchedMinutes >= effectiveDur * 0.95)
+      );
+      entry.watchedMinutes = movieCompleted95
+        ? effectiveDur
+        : Math.min(effectiveDur, Math.max(0, watchedMinutes));
+      entry.episodesWatched = 1;
     }
     entry.lastWatchedAt = nowIso;
     entry.watchedWithoutDate = false;
+    entry.updatedAt = nowIso;
   }
 
   writeJsonAtomic('history.json', history);
+  bumpNasSyncRevision('history', username);
   syncUserProfileDataSnapshot(username);
   recordUserAction(username, {
     type: 'progress',
@@ -7721,6 +7928,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     watchedMinutes: entry.watchedMinutes,
     episodesWatched: entry.episodesWatched,
   });
+  broadcastNasStatus('nas:history_updated');
 
   // Sync calendar & auto-favorites after watch update
   const calendarSync = syncCalendarAndAlerts(username);
@@ -8049,6 +8257,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         watchedExternalSeasons: existingExternalSeasons,
         lastWatchedAt: nextLastWatchedAt,
         watchedWithoutDate: nextWithoutDate,
+        updatedAt: new Date().toISOString(),
         year: media.year,
         coverKey: media.coverKey,
         coverUrl: mediaCoverUrl,
@@ -8064,6 +8273,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
   }
 
   writeJsonAtomic('history.json', history, { allowEmptyOverwrite: true, allowShrink: true });
+  bumpNasSyncRevision('history', username);
   syncUserProfileDataSnapshot(username);
   if (watched) {
     recordUserAction(username, {
@@ -8083,6 +8293,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
     dateMode: dateMode ?? (watched ? 'now' : undefined),
     watchedAt: watched ? resolvedWatchedAt : undefined,
   });
+  broadcastNasStatus('nas:history_updated');
 
   const calendarSync = syncCalendarAndAlerts(username);
   res.json({ ok: true, ...calendarSync });
@@ -8914,6 +9125,109 @@ function pickSortedTmdbPosters(
   return out;
 }
 
+const SERVER_TITLE_STOPWORDS = new Set([
+  'der', 'die', 'das', 'ein', 'eine', 'einer', 'einem', 'einen', 'eines',
+  'und', 'oder', 'im', 'in', 'am', 'an', 'auf', 'aus', 'bei', 'mit', 'nach',
+  'von', 'vor', 'zu', 'zum', 'zur', 'fur', 'fuer', 'uber', 'ueber', 'unter',
+  'the', 'a', 'an', 'and', 'or', 'of', 'in', 'on', 'at', 'to', 'for', 'with',
+  'from', 'by', 'as', 'is', 'it', 'film', 'movie', 'serie', 'series', 'staffel', 'season',
+]);
+
+function normalizeServerTitleKey(value: string): string {
+  return (value || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function extractSignificantServerTokens(title: string): string[] {
+  const words = normalizeServerTitleKey(title)
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+  const filtered = words.filter((w) => !SERVER_TITLE_STOPWORDS.has(w) && w.length >= 2);
+  return filtered.length > 0 ? filtered : words;
+}
+
+function scoreServerTitleCandidateMatch(
+  queryTitle: string,
+  candidateTitle?: string,
+  candidateOriginalTitle?: string,
+  queryYear?: number,
+  candidateYear?: number,
+  positionIndex = 0
+): number {
+  const normQuery = normalizeServerTitleKey(queryTitle);
+  if (!normQuery) return -100;
+  const qTokens = extractSignificantServerTokens(queryTitle);
+
+  const scoreSingleVariant = (candRaw?: string): number => {
+    const normCand = normalizeServerTitleKey(candRaw || '');
+    if (!normCand) return -100;
+    if (normQuery === normCand) return 100;
+
+    const cTokens = extractSignificantServerTokens(candRaw || '');
+    if (qTokens.length === 0 || cTokens.length === 0) return -100;
+
+    const qSet = new Set(qTokens);
+    const cSet = new Set(cTokens);
+    let shared = 0;
+    for (const t of qSet) {
+      if (cSet.has(t)) {
+        shared += 1;
+      } else if (t.length >= 4 && cTokens.some((ct) => ct.startsWith(t) || t.startsWith(ct))) {
+        shared += 0.75;
+      }
+    }
+    if (shared === 0) return -60;
+
+    const recall = shared / qSet.size;
+    const precision = shared / cSet.size;
+    let base = recall * 52 + precision * 34;
+
+    if (
+      normQuery.length >= 4 &&
+      (normCand.startsWith(`${normQuery} `) || normCand.includes(` ${normQuery}`))
+    ) {
+      base += 14;
+    }
+    if (qTokens.length === 1 && cTokens.length >= 4 && normCand !== normQuery) {
+      base -= 22;
+    }
+    return base;
+  };
+
+  let score = Math.max(
+    scoreSingleVariant(candidateTitle),
+    scoreSingleVariant(candidateOriginalTitle)
+  );
+  if (score < 0) return score;
+
+  const combinedCandLower = `${candidateTitle ?? ''} ${candidateOriginalTitle ?? ''}`.toLowerCase();
+  const queryLower = queryTitle.toLowerCase();
+  if (
+    /\b(soundtrack|original\s+score|ost|making\s+of|behind\s+the\s+scenes|featurette)\b/i.test(
+      combinedCandLower
+    ) &&
+    !/\b(soundtrack|score|ost|making\s+of)\b/i.test(queryLower)
+  ) {
+    score -= 60;
+  }
+
+  if (queryYear && candidateYear && queryYear >= 1920 && candidateYear >= 1920) {
+    const diff = Math.abs(queryYear - candidateYear);
+    if (diff === 0) score += 26;
+    else if (diff === 1) score += 16;
+    else if (diff <= 2) score += 4;
+    else if (diff >= 6) score -= 36;
+    else score -= 20;
+  }
+
+  score += Math.max(0, 6 - positionIndex);
+  return Math.round(score);
+}
+
 async function fetchWikipediaSummaryDEServer(
   rawQuery: string,
   kind: 'movie' | 'series'
@@ -8949,8 +9263,14 @@ async function fetchWikipediaSummaryDEServer(
       ...hits.filter((h) => !kindRe.test(`${h.title ?? ''} ${stripHtmlTags(h.snippet ?? '')}`)),
     ].slice(0, 3);
 
+    const stripWikiParen = (v: string) =>
+      v
+        .replace(/\s*\((?:Film|Spielfilm|Kinofilm|Fernsehfilm|Fernsehserie|Miniserie|Serie|Anime|US-amerikanische Fernsehserie|Deutsche Fernsehserie)[^)]*\)\s*$/i, '')
+        .trim();
+
     for (const candidate of prioritized) {
       if (!candidate.title) continue;
+      if (scoreServerTitleCandidateMatch(clean, stripWikiParen(candidate.title)) < 25) continue;
       const sumResp = await fetch(
         `https://de.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(candidate.title)}`,
         {
@@ -8968,11 +9288,10 @@ async function fetchWikipediaSummaryDEServer(
         thumbnail?: { source?: string };
       };
       if (summary.type === 'disambiguation' || !summary.extract?.trim()) continue;
+      const cleanTitle = stripWikiParen(summary.title || candidate.title);
+      if (scoreServerTitleCandidateMatch(clean, cleanTitle) < 28) continue;
       const textToCheck = `${summary.description ?? ''} ${summary.extract}`;
       if (!kindRe.test(textToCheck) && prioritized.length > 1) continue;
-      const cleanTitle = (summary.title || candidate.title)
-        .replace(/\s*\((?:Film|Spielfilm|Fernsehserie|Miniserie|Serie|Anime|US-amerikanische Fernsehserie|Deutsche Fernsehserie)[^)]*\)\s*$/i, '')
-        .trim();
       return {
         title: cleanTitle,
         extract: summary.extract.trim(),
@@ -9266,7 +9585,21 @@ async function searchTmdbMetadata(
         sourceLabel: 'TMDB (DE)',
       });
     }
-    return out;
+    const scoredMovies = out
+      .map((cand, idx) => ({
+        cand,
+        score: scoreServerTitleCandidateMatch(
+          clean,
+          cand.title,
+          cand.originalTitle,
+          yearHint,
+          cand.year,
+          idx
+        ),
+      }))
+      .filter((entry) => entry.score >= 15)
+      .sort((a, b) => b.score - a.score);
+    return scoredMovies.length > 0 ? scoredMovies.map((s) => s.cand) : out;
   }
 
   // Serien (TMDB TV)
@@ -9360,7 +9693,21 @@ async function searchTmdbMetadata(
       sourceLabel: 'TMDB (DE)',
     });
   }
-  return out;
+  const scoredSeries = out
+    .map((cand, idx) => ({
+      cand,
+      score: scoreServerTitleCandidateMatch(
+        clean,
+        cand.title,
+        cand.originalTitle,
+        yearHint,
+        cand.year,
+        idx
+      ),
+    }))
+    .filter((entry) => entry.score >= 15)
+    .sort((a, b) => b.score - a.score);
+  return scoredSeries.length > 0 ? scoredSeries.map((s) => s.cand) : out;
 }
 
 async function fetchTmdbExtraCovers(
@@ -9537,56 +9884,153 @@ function isNasSynopsisIncompleteServer(synopsis?: string | null): boolean {
   return isLikelyEnglishTextServer(trimmed);
 }
 
-function cleanNasTitleForTmdbLookup(
-  rawTitleOrFile: string,
-  nasPath?: string,
-  kind?: MediaKind
-): { query: string; yearHint?: number; inferredKind: 'movie' | 'series' } {
-  let s = (rawTitleOrFile || '').trim();
-  if (!s && nasPath) {
-    s = path.basename(nasPath);
+const SERVER_GENERIC_MEDIA_FILENAME_RE =
+  /^(?:movie|film|video|feature|main|titel|title|clip|stream|part\s*\d+|teil\s*\d+|cd\s*\d+|dis[ck]\s*\d+|episode\s*\d+|folge\s*\d+|e\d{1,3}|s\d{1,2}e\d{1,2})$/i;
+
+const SERVER_GENERIC_FOLDER_RE =
+  /^(?:filme|movies|film|movie|serien|series|tv|tv-?shows|videos|video|downloads|download|media|medien|nas|share|shared|video_ts|bdmv|stream|streams|musik|music|bilder|images|sonstiges|dokumente|root|mnt|volume\d+|staffel\s*\d+|season\s*\d+|s\d{1,2}|cd\s*\d+|dis[ck]\s*\d+)$/i;
+
+function isPlaceholderEpisodeSummaryServer(summary?: string | null): boolean {
+  const trimmed = (summary ?? '').trim();
+  if (!trimmed || trimmed.length < 16) return true;
+  if (/^staffel\s*\d+\s*,\s*folge\s*\d+/i.test(trimmed)) return true;
+  if (/^(?:folge|episode)\s*\d+\b/i.test(trimmed) && trimmed.length < 48) return true;
+  if (/direkt vom nas|auf dem nas verfügbar|nas-ordnerscan/i.test(trimmed)) return true;
+  return false;
+}
+
+function stripServerSceneNoise(raw: string): {
+  cleaned: string;
+  yearHint?: number;
+  inferredSeries: boolean;
+  explicitTmdbId?: number;
+} {
+  let s = (raw || '').trim();
+  let explicitTmdbId: number | undefined;
+  const tmdbTagMatch = /[{[(]\s*tmdb[-_:\s=]*(\d{1,9})\s*[})\]]|\btmdb[-_:](\d{1,9})\b/i.exec(s);
+  if (tmdbTagMatch) {
+    const id = Number(tmdbTagMatch[1] || tmdbTagMatch[2]);
+    if (Number.isFinite(id) && id > 0) explicitTmdbId = id;
+    s = s.replace(tmdbTagMatch[0], ' ');
   }
+
   s = s.replace(/\.[a-z0-9]{2,5}$/i, '');
 
-  let isSeriesFromPattern = kind === 'series';
+  let inferredSeries = false;
   const seMatch = /(?:^|[\s._-])s(\d{1,2})e(\d{1,2})(?:$|[\s._-])/i.exec(s);
   if (seMatch) {
-    isSeriesFromPattern = true;
-    s = s.slice(0, seMatch.index).trim() || s.replace(seMatch[0], ' ');
+    inferredSeries = true;
+    const before = s.slice(0, seMatch.index).trim();
+    s = before.length >= 2 ? before : s.replace(seMatch[0], ' ');
   } else {
     const xMatch = /(?:^|[\s._-])(\d{1,2})x(\d{1,2})(?:$|[\s._-])/i.exec(s);
     if (xMatch) {
-      isSeriesFromPattern = true;
-      s = s.slice(0, xMatch.index).trim() || s.replace(xMatch[0], ' ');
-    }
-  }
-
-  let yearHint: number | undefined;
-  const yearMatches = s.match(/(?:^|[\s._([-])((?:19|20)\d{2})(?=$|[\s._)\]-])/g);
-  if (yearMatches && yearMatches.length > 0) {
-    const lastYr = yearMatches[yearMatches.length - 1].replace(/\D/g, '');
-    const yrNum = Number(lastYr);
-    if (yrNum >= 1920 && yrNum <= 2035) {
-      yearHint = yrNum;
-      s = s.replace(yearMatches[yearMatches.length - 1], ' ');
+      inferredSeries = true;
+      const before = s.slice(0, xMatch.index).trim();
+      s = before.length >= 2 ? before : s.replace(xMatch[0], ' ');
     }
   }
 
   s = s.replace(/^\d{1,3}\s*[-._)]\s+/, '');
   s = s.replace(
-    /\[[^\]]*\]|\([^)]*(?:1080p|720p|2160p|4k|x264|x265|hevc|bluray|web|flac|mp3|german|dl)[^)]*\)/gi,
+    /\[[^\]]*\]|\([^)]*(?:1080p|720p|2160p|576p|480p|4k|uhd|x264|x265|h264|h265|hevc|bluray|blu-ray|web|flac|mp3|german|ger|deu|dl|ml|ac3|eac3|dts|atmos|hdr|remastered|uncut|extended)[^)]*\)/gi,
     ' '
   );
   s = s.replace(/[._]+/g, ' ');
   s = s.replace(
-    /\b(2160p|1080p|720p|480p|4k|uhd|hdr|hdr10|dolby|atmos|vision|bluray|blu-ray|bdrip|brrip|dvdrip|webrip|web-dl|webdl|hdtv|hdrip|remux|x264|x265|h264|h265|hevc|avc|vp9|av1|xvid|divx|aac|ac3|dts|dts-hd|truehd|flac|mp3|german|deutsch|eng|english|multi|dual|dl|subbed|dubbed|uncut|extended|directors\s*cut|proper|repack|internal)\b/gi,
+    /\b(2160p|1080p|720p|576p|480p|4k|uhd|hdr10\+?|hdr|dolby|atmos|vision|dv|10bit|8bit|bluray|blu-ray|bdrip|brrip|dvdrip|webrip|web-dl|webdl|hdtv|hdrip|remux|x264|x265|h264|h265|hevc|avc|vp9|av1|xvid|divx|aac|ac3|eac3|ddp5?\.?1|dd5?\.?1|opus|dts-hd|dtshd|dts-x|dts|truehd|flac|mp3|german|deutsch|ger|deu|eng|english|ita|fre|spa|multi|dual|dl|ml|subbed|dubbed|uncut|unrated|remastered|restored|imax|extended|special\s*edition|final\s*cut|theatrical|directors\s*cut|criterion|proper|repack|internal)\b/gi,
     ' '
   );
-  s = s.replace(/\s+-\s*$/, '').replace(/\s+/g, ' ').trim();
+  s = s.replace(/\s+-[A-Za-z0-9]{2,14}$/, '');
+
+  let yearHint: number | undefined;
+  const yearRegex = /(?:^|[\s._([-])((?:19|20)\d{2})(?=$|[\s._)\]-])/g;
+  const yearMatches: Array<{ raw: string; year: number; index: number }> = [];
+  let ym: RegExpExecArray | null;
+  while ((ym = yearRegex.exec(s)) !== null) {
+    const yrNum = Number(ym[1]);
+    if (yrNum >= 1920 && yrNum <= 2035) {
+      yearMatches.push({ raw: ym[0], year: yrNum, index: ym.index });
+    }
+  }
+  if (yearMatches.length > 0) {
+    const lastMatch = yearMatches[yearMatches.length - 1];
+    const withoutYear = (
+      s.slice(0, lastMatch.index) +
+      ' ' +
+      s.slice(lastMatch.index + lastMatch.raw.length)
+    )
+      .replace(/[()[\]]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (withoutYear.replace(/[^a-zA-Z0-9äöüÄÖÜß]/g, '').length >= 2 || yearMatches.length >= 2) {
+      yearHint = lastMatch.year;
+      s = withoutYear;
+    }
+  }
+
+  s = s.replace(/[()[\]]/g, ' ').replace(/\s+-\s*$/, '').replace(/\s+/g, ' ').trim();
+  return { cleaned: s, yearHint, inferredSeries, explicitTmdbId };
+}
+
+function cleanNasTitleForTmdbLookup(
+  rawTitleOrFile: string,
+  nasPath?: string,
+  kind?: MediaKind
+): { query: string; yearHint?: number; inferredKind: 'movie' | 'series'; explicitTmdbId?: number } {
+  const initialSource = (rawTitleOrFile || '').trim() || (nasPath ? path.basename(nasPath) : '');
+  const primary = stripServerSceneNoise(initialSource);
+  let explicitTmdbId = primary.explicitTmdbId;
+  let query = primary.cleaned;
+  let yearHint = primary.yearHint;
+  let isSeriesFromPattern = kind === 'series' || primary.inferredSeries;
+
+  const needsFolderFallback =
+    !query ||
+    query.length < 2 ||
+    SERVER_GENERIC_MEDIA_FILENAME_RE.test(query);
+
+  if (nasPath) {
+    const segments = nasPath
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((seg) => seg.trim())
+      .filter(Boolean);
+    for (let idx = segments.length - 2; idx >= 0; idx -= 1) {
+      const seg = segments[idx];
+      if (!explicitTmdbId) {
+        const tagMatch = /[{[(]\s*tmdb[-_:\s=]*(\d{1,9})\s*[})\]]|\btmdb[-_:](\d{1,9})\b/i.exec(seg);
+        if (tagMatch) {
+          const id = Number(tagMatch[1] || tagMatch[2]);
+          if (Number.isFinite(id) && id > 0) explicitTmdbId = id;
+        }
+      }
+      if (/^(?:serien|series|tv|tv-?shows|staffel\s*\d+|season\s*\d+)$/i.test(seg)) {
+        isSeriesFromPattern = true;
+      }
+      if (SERVER_GENERIC_FOLDER_RE.test(seg)) continue;
+      const folderParsed = stripServerSceneNoise(seg);
+      if (!yearHint && folderParsed.yearHint) {
+        yearHint = folderParsed.yearHint;
+      }
+      if (
+        needsFolderFallback &&
+        folderParsed.cleaned.length >= 2 &&
+        !SERVER_GENERIC_MEDIA_FILENAME_RE.test(folderParsed.cleaned) &&
+        !SERVER_GENERIC_FOLDER_RE.test(folderParsed.cleaned)
+      ) {
+        query = folderParsed.cleaned;
+        if (folderParsed.yearHint) yearHint = folderParsed.yearHint;
+        break;
+      }
+    }
+  }
+
   return {
-    query: s || rawTitleOrFile.trim(),
+    query: query || rawTitleOrFile.trim(),
     yearHint,
     inferredKind: isSeriesFromPattern ? 'series' : 'movie',
+    explicitTmdbId,
   };
 }
 
@@ -9611,24 +10055,160 @@ function isNasMetadataIncompleteForTmdb(
   const needsGermanVerification =
     forceGermanRefresh &&
     (record.kind === 'movie' || record.kind === 'series') &&
-    (!record.originalTitle || (record.tmdbId >= 100000 && record.tmdbId <= 999999));
-  return missingCover || incompleteSynopsis || rawTitle || needsGermanVerification;
+    (!record.originalTitle || !record.tmdbVerified || (record.tmdbId >= 100000 && record.tmdbId <= 999999));
+  const needsEpisodePlots =
+    record.kind === 'series' &&
+    Array.isArray(record.episodes) &&
+    record.episodes.length > 0 &&
+    (!record.episodesEnrichedAt || forceGermanRefresh) &&
+    record.episodes.some((ep) => isPlaceholderEpisodeSummaryServer(ep.summary) || !ep.screenshotUrl);
+  return (
+    missingCover ||
+    incompleteSynopsis ||
+    rawTitle ||
+    needsGermanVerification ||
+    needsEpisodePlots
+  );
 }
 
-function titlesShareSignificantToken(a: string, b: string): boolean {
-  const norm = (v: string) =>
-    v
-      .toLowerCase()
-      .normalize('NFKD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9]+/g, ' ')
-      .trim()
-      .split(/\s+/)
-      .filter((w) => w.length >= 3);
-  const tokensA = norm(a);
-  const tokensB = norm(b);
-  if (tokensA.length === 0 || tokensB.length === 0) return false;
-  return tokensA.some((t) => tokensB.includes(t));
+function titlesShareSignificantToken(a: string, b: string, queryYear?: number, candYear?: number): boolean {
+  return scoreServerTitleCandidateMatch(a, b, undefined, queryYear, candYear) >= 35;
+}
+
+interface ServerEpisodeLookupMeta {
+  season: number;
+  episode: number;
+  title?: string;
+  summary?: string;
+  durationMinutes?: number;
+  screenshotUrl?: string;
+  airDate?: string;
+}
+
+const serverTmdbEpisodeCache = new Map<string, { fetchedAt: number; episodes: ServerEpisodeLookupMeta[] }>();
+const SERVER_EPISODE_CACHE_TTL_MS = 15 * 60 * 1000;
+
+async function fetchTmdbSeasonEpisodesServer(
+  tmdbId: number | undefined,
+  titleQuery: string | undefined,
+  seasons: number[]
+): Promise<ServerEpisodeLookupMeta[]> {
+  const uniqueSeasons = Array.from(
+    new Set(
+      seasons
+        .map((s) => Math.max(1, Math.round(Number(s))))
+        .filter((s) => Number.isFinite(s) && s >= 1 && s <= 60)
+    )
+  ).slice(0, 12);
+  if (uniqueSeasons.length === 0) return [];
+
+  let resolvedTmdbId = tmdbId && Number.isFinite(tmdbId) && tmdbId > 0 ? Math.round(tmdbId) : undefined;
+  if (isTmdbConfigured() && !resolvedTmdbId && titleQuery && titleQuery.trim().length >= 2) {
+    const seriesHits = await searchTmdbMetadata(titleQuery.trim(), 'series');
+    const best = seriesHits.find(
+      (c) => scoreServerTitleCandidateMatch(titleQuery.trim(), c.title, c.originalTitle, undefined, c.year) >= 35
+    );
+    if (best?.tmdbId) resolvedTmdbId = best.tmdbId;
+  }
+
+  const out: ServerEpisodeLookupMeta[] = [];
+  if (isTmdbConfigured() && resolvedTmdbId) {
+    const now = Date.now();
+    for (let i = 0; i < uniqueSeasons.length; i += 4) {
+      const chunk = uniqueSeasons.slice(i, i + 4);
+      const seasonResults = await Promise.all(
+        chunk.map(async (seasonNum) => {
+          const cacheKey = `${resolvedTmdbId}-S${seasonNum}`;
+          const cached = serverTmdbEpisodeCache.get(cacheKey);
+          if (cached && now - cached.fetchedAt < SERVER_EPISODE_CACHE_TTL_MS) {
+            return cached.episodes;
+          }
+          const resp = await fetchTmdbJson<{
+            episodes?: Array<{
+              episode_number?: number;
+              name?: string;
+              overview?: string;
+              runtime?: number | null;
+              still_path?: string | null;
+              air_date?: string | null;
+            }>;
+          }>(`/tv/${resolvedTmdbId}/season/${seasonNum}`, { language: 'de-DE' });
+          const mapped: ServerEpisodeLookupMeta[] = (resp?.episodes ?? [])
+            .filter((ep) => typeof ep.episode_number === 'number' && ep.episode_number > 0)
+            .map((ep) => ({
+              season: seasonNum,
+              episode: ep.episode_number!,
+              title: ep.name?.trim() || undefined,
+              summary: ep.overview?.trim() || undefined,
+              durationMinutes:
+                typeof ep.runtime === 'number' && ep.runtime > 0 ? ep.runtime : undefined,
+              screenshotUrl: ep.still_path
+                ? `https://image.tmdb.org/t/p/w500${ep.still_path.startsWith('/') ? ep.still_path : `/${ep.still_path}`}`
+                : undefined,
+              airDate: ep.air_date || undefined,
+            }));
+          if (mapped.length > 0) {
+            serverTmdbEpisodeCache.set(cacheKey, { fetchedAt: now, episodes: mapped });
+          }
+          return mapped;
+        })
+      );
+      for (const sList of seasonResults) {
+        out.push(...sList);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+
+  // Fallback auf TVMaze wenn kein TMDB-Key oder keine TMDB-Folgen gefunden wurden
+  if (titleQuery && titleQuery.trim().length >= 2) {
+    try {
+      const cleanQ = titleQuery.trim();
+      const resp = await fetch(
+        `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(cleanQ)}&embed=episodes`,
+        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(5500) }
+      );
+      if (resp.ok) {
+        const show = (await resp.json()) as {
+          name?: string;
+          _embedded?: {
+            episodes?: Array<{
+              season?: number;
+              number?: number;
+              name?: string;
+              summary?: string | null;
+              runtime?: number | null;
+              airdate?: string | null;
+              image?: { original?: string; medium?: string } | null;
+            }>;
+          };
+        };
+        if (
+          show?.name &&
+          scoreServerTitleCandidateMatch(cleanQ, show.name) >= 35 &&
+          Array.isArray(show._embedded?.episodes)
+        ) {
+          const seasonSet = new Set(uniqueSeasons);
+          for (const ep of show._embedded.episodes) {
+            if (!ep.season || !ep.number || !seasonSet.has(ep.season)) continue;
+            out.push({
+              season: ep.season,
+              episode: ep.number,
+              title: ep.name?.trim() || undefined,
+              summary: stripHtmlTags(ep.summary ?? '') || undefined,
+              durationMinutes:
+                typeof ep.runtime === 'number' && ep.runtime > 0 ? ep.runtime : undefined,
+              screenshotUrl: sanitizeSafeCoverUrl(ep.image?.original || ep.image?.medium),
+              airDate: ep.airdate || undefined,
+            });
+          }
+        }
+      }
+    } catch {
+      // TVMaze Fallback optional
+    }
+  }
+  return out;
 }
 
 async function fetchTmdbDirectCandidate(
@@ -9655,8 +10235,7 @@ async function fetchTmdbDirectCandidate(
     const orig = detail.original_title?.trim();
     if (
       expectedTitle &&
-      !titlesShareSignificantToken(expectedTitle, germanTitle) &&
-      !(orig && titlesShareSignificantToken(expectedTitle, orig))
+      scoreServerTitleCandidateMatch(expectedTitle, germanTitle, orig) < 35
     ) {
       return null;
     }
@@ -9723,8 +10302,7 @@ async function fetchTmdbDirectCandidate(
   const orig = detail.original_name?.trim();
   if (
     expectedTitle &&
-    !titlesShareSignificantToken(expectedTitle, germanTitle) &&
-    !(orig && titlesShareSignificantToken(expectedTitle, orig))
+    scoreServerTitleCandidateMatch(expectedTitle, germanTitle, orig) < 35
   ) {
     return null;
   }
@@ -9785,7 +10363,7 @@ async function fetchTmdbDirectCandidate(
 
 /**
  * Secondary server-side TMDB metadata fetcher: fills missing German titles,
- * German synopses, covers, cast, genre, release year, and FSK when internal
+ * German synopses, episode plot summaries, covers, cast, genre, release year, and FSK when internal
  * NAS metadata is unavailable or incomplete.
  */
 async function fetchSecondaryTmdbMetadataForRecord(
@@ -9805,7 +10383,7 @@ async function fetchSecondaryTmdbMetadataForRecord(
     return { record, updated: false, fieldsUpdated: [], source: 'none' };
   }
 
-  const { query, yearHint, inferredKind } = cleanNasTitleForTmdbLookup(
+  const { query, yearHint: parsedYearHint, inferredKind, explicitTmdbId } = cleanNasTitleForTmdbLookup(
     record.title || '',
     record.nasPath,
     record.kind
@@ -9813,23 +10391,57 @@ async function fetchSecondaryTmdbMetadataForRecord(
   if (!query || query.length < 2) {
     return { record, updated: false, fieldsUpdated: [], source: 'none' };
   }
+  const reliableRecordYear =
+    record.year >= 1920 && record.year < new Date().getFullYear() ? record.year : undefined;
+  const yearHint = parsedYearHint ?? reliableRecordYear;
 
   const searchKind: 'movie' | 'series' =
     record.kind === 'series' ? 'series' : record.kind === 'movie' ? 'movie' : inferredKind;
 
   let candidate: MetadataOnlineCandidateRecord | null = null;
   if (isTmdbConfigured()) {
-    if (record.tmdbId > 0) {
-      candidate = await fetchTmdbDirectCandidate(record.tmdbId, searchKind, query);
+    const trustedTmdbId =
+      explicitTmdbId ??
+      (record.tmdbVerified === true && !forceRefresh && record.tmdbId > 0 ? record.tmdbId : undefined);
+    if (trustedTmdbId) {
+      candidate = await fetchTmdbDirectCandidate(trustedTmdbId, searchKind, query);
     }
     if (!candidate) {
       const hits = await searchTmdbMetadata(query, searchKind, yearHint);
-      candidate = hits[0] ?? null;
+      const best = hits
+        .map((c, idx) => ({
+          c,
+          score: scoreServerTitleCandidateMatch(
+            query,
+            c.title,
+            c.originalTitle,
+            yearHint,
+            c.year,
+            idx
+          ),
+        }))
+        .filter((entry) => entry.score >= 35)
+        .sort((a, b) => b.score - a.score)[0];
+      candidate = best?.c ?? null;
     }
     if (!candidate && record.kind === 'video') {
       const altKind = searchKind === 'movie' ? 'series' : 'movie';
       const altHits = await searchTmdbMetadata(query, altKind, yearHint);
-      candidate = altHits[0] ?? null;
+      const bestAlt = altHits
+        .map((c, idx) => ({
+          c,
+          score: scoreServerTitleCandidateMatch(
+            query,
+            c.title,
+            c.originalTitle,
+            yearHint,
+            c.year,
+            idx
+          ),
+        }))
+        .filter((entry) => entry.score >= 35)
+        .sort((a, b) => b.score - a.score)[0];
+      candidate = bestAlt?.c ?? null;
     }
   }
 
@@ -9855,6 +10467,9 @@ async function fetchSecondaryTmdbMetadataForRecord(
   if (candidate) {
     source = wikiFallback?.extract ? 'tmdb+wikipedia-de' : 'tmdb';
 
+    if (!record.tmdbVerified) {
+      next.tmdbVerified = true;
+    }
     if (candidate.tmdbId && candidate.tmdbId !== record.tmdbId) {
       next.tmdbId = candidate.tmdbId;
       fieldsUpdated.push('tmdbId');
@@ -10032,6 +10647,76 @@ async function fetchSecondaryTmdbMetadataForRecord(
     }
   }
 
+  if (
+    next.kind === 'series' &&
+    Array.isArray(next.episodes) &&
+    next.episodes.length > 0 &&
+    (forceRefresh ||
+      forceGermanRefresh ||
+      !record.episodesEnrichedAt ||
+      next.episodes.some((ep) => isPlaceholderEpisodeSummaryServer(ep.summary) || !ep.screenshotUrl))
+  ) {
+    const seasons = Array.from(
+      new Set(next.episodes.map((ep) => Math.max(1, Number(ep.season) || 1)))
+    ).sort((a, b) => a - b);
+    const fetchedEps = await fetchTmdbSeasonEpisodesServer(
+      next.tmdbVerified ? next.tmdbId : candidate?.tmdbId,
+      next.title || query,
+      seasons
+    );
+    if (fetchedEps.length > 0) {
+      const epByKey = new Map<string, ServerEpisodeLookupMeta>();
+      for (const fe of fetchedEps) {
+        epByKey.set(`${fe.season}-${fe.episode}`, fe);
+      }
+      let episodesChanged = false;
+      const mergedEps = next.episodes.map((rawEp, idx) => {
+        const s = Math.max(1, Number(rawEp.season) || 1);
+        const e = Math.max(1, Number(rawEp.episode) || idx + 1);
+        const fe = epByKey.get(`${s}-${e}`);
+        if (!fe) return rawEp;
+        const copy = { ...rawEp };
+        let changedThis = false;
+        const curTitle = (rawEp.title || '').trim();
+        const isGenericEpTitle =
+          !curTitle ||
+          /^(?:folge|episode)\s*\d+(?:\s*\(staffel\s*\d+\))?$/i.test(curTitle) ||
+          /^s\d{1,2}e\d{1,2}/i.test(curTitle) ||
+          NAS_FILENAME_NOISE_RE.test(curTitle);
+        if (fe.title && isGenericEpTitle && !/^episode\s+\d+$/i.test(fe.title) && fe.title !== curTitle) {
+          copy.title = fe.title;
+          changedThis = true;
+        }
+        if (fe.summary && isPlaceholderEpisodeSummaryServer(rawEp.summary) && fe.summary !== rawEp.summary) {
+          copy.summary = fe.summary;
+          changedThis = true;
+        }
+        if (
+          fe.durationMinutes &&
+          fe.durationMinutes > 0 &&
+          (!rawEp.durationMinutes || rawEp.durationMinutes === 42 || rawEp.durationMinutes === 44 || rawEp.durationMinutes === 45)
+        ) {
+          if (copy.durationMinutes !== fe.durationMinutes) {
+            copy.durationMinutes = fe.durationMinutes;
+            changedThis = true;
+          }
+        }
+        const safeStill = sanitizeSafeCoverUrl(fe.screenshotUrl);
+        if (safeStill && !rawEp.screenshotUrl) {
+          copy.screenshotUrl = safeStill;
+          changedThis = true;
+        }
+        if (changedThis) episodesChanged = true;
+        return changedThis ? copy : rawEp;
+      });
+      if (episodesChanged) {
+        next.episodes = mergedEps;
+        fieldsUpdated.push('episodes');
+      }
+    }
+    next.episodesEnrichedAt = new Date().toISOString();
+  }
+
   return {
     record: next,
     updated: fieldsUpdated.length > 0,
@@ -10113,14 +10798,19 @@ async function runSecondaryTmdbMetadataFetcherOnCatalog(options?: {
 
     if (updatedMap.size > 0) {
       const latestCatalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
-      const nextCatalog = latestCatalog.map((item) => updatedMap.get(item.id) ?? item);
+      const stampedAt = new Date().toISOString();
+      const nextCatalog = latestCatalog.map((item) => {
+        const updated = updatedMap.get(item.id);
+        return updated ? { ...updated, metadataUpdatedAt: stampedAt } : item;
+      });
       writeJsonAtomic('catalog.json', nextCatalog);
+      bumpNasSyncRevision('catalog');
       appendWal('TMDB_SECONDARY_METADATA_ENRICHED', 'system', {
         enrichedCount: updatedMap.size,
         tmdbConfigured: isTmdbConfigured(),
         titles: Array.from(updatedMap.values()).map((r) => r.title).slice(0, 12),
       });
-      broadcastNasStatus('nas:status');
+      broadcastNasStatus('nas:catalog_updated');
     }
 
     return {
@@ -10262,6 +10952,23 @@ app.get('/api/nas/metadata/covers', requireNasAuth, async (req: AuthedRequest, r
     tmdbConfigured: isTmdbConfigured(),
     covers,
   });
+});
+
+app.get('/api/nas/metadata/tv-episodes', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const tmdbIdRaw = Number(req.query.tmdbId);
+  const tmdbIdHint = Number.isFinite(tmdbIdRaw) && tmdbIdRaw > 0 ? Math.round(tmdbIdRaw) : undefined;
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
+  const seasonsRaw = typeof req.query.seasons === 'string' ? req.query.seasons : '1';
+  const seasons = seasonsRaw
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((s) => Number.isFinite(s) && s >= 1 && s <= 60);
+  if ((!tmdbIdHint && (!q || q.length < 2)) || seasons.length === 0) {
+    res.json({ tmdbConfigured: isTmdbConfigured(), episodes: [] });
+    return;
+  }
+  const episodes = await fetchTmdbSeasonEpisodesServer(tmdbIdHint, q, seasons);
+  res.json({ tmdbConfigured: isTmdbConfigured(), episodes });
 });
 
 // Admin-Only: Secondary TMDB Metadata Fetcher enriches incomplete or explicitly selected NAS catalog items with German titles & synopses
@@ -10770,7 +11477,7 @@ app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest,
 
   const newRelease: CalendarReleaseRecord = {
     id: `de-manual-${crypto.randomUUID().slice(0, 8)}`,
-    tmdbId: Math.floor(100000 + Math.random() * 899999),
+    tmdbId: 0,
     title: cleanTitle,
     season: seasonNum,
     episode: episodeNum,
@@ -14614,8 +15321,20 @@ function scheduleAutoCloudVaultEncryption(changedFile: string): void {
 }
 
 const nasStatusClients = new Set<WebSocket>();
+const nasStatusClientUsers = new WeakMap<WebSocket, string>();
+let serverCatalogUpdatedAt = new Date().toISOString();
+const serverHistoryUpdatedAtByUser = new Map<string, string>();
 
-function buildNasStatusPayload() {
+function bumpNasSyncRevision(kind: 'catalog' | 'history', username?: string): void {
+  const nowIso = new Date().toISOString();
+  if (kind === 'catalog') {
+    serverCatalogUpdatedAt = nowIso;
+  } else if (username) {
+    serverHistoryUpdatedAtByUser.set(username, nowIso);
+  }
+}
+
+function buildNasStatusPayload(username?: string) {
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
     lastScanTimestamp: null,
@@ -14628,6 +15347,8 @@ function buildNasStatusPayload() {
     status: fs.existsSync(NAS_DATA_DIR) ? ('online' as const) : ('degraded' as const),
     mountPath: pathSettings.vaultBasePath,
     catalogCount: catalog.length,
+    catalogUpdatedAt: serverCatalogUpdatedAt,
+    historyUpdatedAt: username ? (serverHistoryUpdatedAtByUser.get(username) ?? null) : null,
     syncMode: settings.syncMode,
     lastScanTimestamp: settings.lastScanTimestamp,
     userDataStorageMode: settings.userDataStorage?.mode ?? 'nas',
@@ -14640,14 +15361,20 @@ function buildNasStatusPayload() {
 
 function broadcastNasStatus(eventType: string): void {
   if (nasStatusClients.size === 0) return;
-  const payload = JSON.stringify({
-    type: eventType,
-    transport: 'websocket',
-    ...buildNasStatusPayload(),
-  });
+  const cachedByUser = new Map<string, string>();
   for (const client of nasStatusClients) {
     if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
+      const clientUser = nasStatusClientUsers.get(client) ?? '';
+      let serialized = cachedByUser.get(clientUser);
+      if (!serialized) {
+        serialized = JSON.stringify({
+          type: eventType,
+          transport: 'websocket',
+          ...buildNasStatusPayload(clientUser || undefined),
+        });
+        cachedByUser.set(clientUser, serialized);
+      }
+      client.send(serialized);
     }
   }
 }
@@ -15109,9 +15836,9 @@ function buildNasStorageStats(remoteTelemetry?: RemoteVolumeTelemetry | null) {
   };
 }
 
-app.get('/api/nas/status', requireNasAuth, (_req: AuthedRequest, res: Response) => {
+app.get('/api/nas/status', requireNasAuth, (req: AuthedRequest, res: Response) => {
   res.json({
-    ...buildNasStatusPayload(),
+    ...buildNasStatusPayload(req.nasUsername),
     transport: 'polling',
   });
 });
@@ -16214,7 +16941,8 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
       const cleanTitle = path.basename(file.name, file.ext).replace(/[_-]+/g, ' ').trim() || file.name;
       const record: NasLibraryRecord = {
         id: `nas-scan-${crypto.randomBytes(4).toString('hex')}`,
-        tmdbId: Math.floor(100000 + Math.random() * 800000),
+        tmdbId: 0,
+        tmdbVerified: false,
         title: cleanTitle,
         kind,
         genre: NAS_CATEGORY_LABELS[kind],
@@ -16280,7 +17008,8 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
           const kind = f.inferredKind;
           const record: NasLibraryRecord = {
             id: `nas-scan-${crypto.randomBytes(4).toString('hex')}`,
-            tmdbId: Math.floor(100000 + Math.random() * 800000),
+            tmdbId: 0,
+            tmdbVerified: false,
             title: cleanTitle,
             kind,
             genre: NAS_CATEGORY_LABELS[kind],
@@ -16450,6 +17179,7 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
   });
   updatedSettings.lastScanTimestamp = new Date().toISOString();
   writeJsonAtomic('settings.json', updatedSettings);
+  bumpNasSyncRevision('catalog');
   appendWal('NAS_MEDIA_SCAN', username, {
     lastScanTimestamp: updatedSettings.lastScanTimestamp,
     newlyAddedCount: newlyAdded.length,
@@ -23418,13 +24148,19 @@ async function startServer() {
   // Gemeinsamer Heartbeat-Timer für alle aktiven Clients (O(1) statt N Timer)
   const sharedHeartbeatTimer = setInterval(() => {
     if (nasStatusClients.size === 0) return;
-    const payload = JSON.stringify({
-      type: 'nas:heartbeat',
-      transport: 'websocket',
-      ...buildNasStatusPayload(),
-    });
+    const cachedByUser = new Map<string, string>();
     for (const client of nasStatusClients) {
       if (client.readyState === WebSocket.OPEN) {
+        const clientUser = nasStatusClientUsers.get(client) ?? '';
+        let payload = cachedByUser.get(clientUser);
+        if (!payload) {
+          payload = JSON.stringify({
+            type: 'nas:heartbeat',
+            transport: 'websocket',
+            ...buildNasStatusPayload(clientUser || undefined),
+          });
+          cachedByUser.set(clientUser, payload);
+        }
         client.send(payload);
       } else if (client.readyState === WebSocket.CLOSED || client.readyState === WebSocket.CLOSING) {
         nasStatusClients.delete(client);
@@ -23433,7 +24169,17 @@ async function startServer() {
   }, 30000);
   sharedHeartbeatTimer.unref?.();
 
-  wss.on('connection', (ws: WebSocket) => {
+  wss.on('connection', (ws: WebSocket, request?: { url?: string; headers?: { host?: string } }) => {
+    let clientUser: string | undefined;
+    try {
+      const reqUrl = new URL(request?.url ?? '/', `http://${request?.headers?.host || 'localhost'}`);
+      clientUser = verifyRawToken(reqUrl.searchParams.get('token')) ?? undefined;
+    } catch {
+      clientUser = undefined;
+    }
+    if (clientUser) {
+      nasStatusClientUsers.set(ws, clientUser);
+    }
     nasStatusClients.add(ws);
 
     if (ws.readyState === WebSocket.OPEN) {
@@ -23441,7 +24187,7 @@ async function startServer() {
         JSON.stringify({
           type: 'nas:status',
           transport: 'websocket',
-          ...buildNasStatusPayload(),
+          ...buildNasStatusPayload(clientUser),
         })
       );
     }
@@ -23455,7 +24201,7 @@ async function startServer() {
               type: 'pong',
               clientTs: parsed.clientTs,
               transport: 'websocket',
-              ...buildNasStatusPayload(),
+              ...buildNasStatusPayload(nasStatusClientUsers.get(ws)),
             })
           );
         }
@@ -23494,6 +24240,7 @@ async function startServer() {
     }
 
     wss.handleUpgrade(request, socket, head, (ws) => {
+      nasStatusClientUsers.set(ws, username);
       wss.emit('connection', ws, request);
     });
   });

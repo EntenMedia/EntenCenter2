@@ -559,7 +559,11 @@ html[data-custom-theme='design2'] .border-slate-700\/90 {
 
 html[data-is-tv='true'] .mc-card-perf {
   content-visibility: visible;
-  contain: layout style paint;
+  contain: layout style;
+}
+
+html[data-is-tv='true'] [data-dp-home-section='true'] {
+  contain: layout style;
 }
 
 html[data-is-tv='true'] *,
@@ -663,7 +667,8 @@ html[data-is-tv='true'] [data-dp-tv-gate-locked='true']:focus-visible {
   border-color: #fbbf24 !important;
   outline: 3px solid #fbbf24 !important;
   outline-offset: 2px !important;
-  box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.18), 0 12px 32px rgba(251, 191, 36, 0.14) !important;
+  background-color: rgba(251, 191, 36, 0.08) !important;
+  box-shadow: none !important;
 }
 
 html[data-is-tv='true'] article.mc-card-perf:focus-within {

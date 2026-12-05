@@ -450,8 +450,20 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
       const prev = bucket.episodesByKey.get(epPathKey);
       if (!prev) {
         bucket.episodesByKey.set(epPathKey, { ...ep });
-      } else if (ep.watched && !prev.watched) {
-        prev.watched = true;
+      } else {
+        if (ep.watched && !prev.watched) {
+          prev.watched = true;
+          if (ep.watchedAt !== undefined) prev.watchedAt = ep.watchedAt;
+          if (ep.watchedWithoutDate !== undefined) prev.watchedWithoutDate = ep.watchedWithoutDate;
+        }
+        if (ep.summary && !prev.summary) prev.summary = ep.summary;
+        if (ep.title && /^Folge \d+$/i.test(prev.title) && !/^Folge \d+$/i.test(ep.title)) {
+          prev.title = ep.title;
+        }
+        if (ep.screenshotUrl && !prev.screenshotUrl) prev.screenshotUrl = ep.screenshotUrl;
+        if ((!prev.durationMinutes || prev.durationMinutes === 42) && ep.durationMinutes > 0) {
+          prev.durationMinutes = ep.durationMinutes;
+        }
       }
     }
     if (seriesItem.uploadedByteSize && seriesItem.uploadedByteSize > 0) {
@@ -512,23 +524,35 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
 
     const epWatched = Boolean(
       epItem.lastWatchedAt ||
-        (epItem.watchedMinutes > 0 && epItem.watchedMinutes >= Math.max(1, epItem.totalDurationMinutes - 2))
+        epItem.watchedWithoutDate ||
+        (epItem.watchedMinutes > 0 &&
+          epItem.totalDurationMinutes > 0 &&
+          epItem.watchedMinutes >= epItem.totalDurationMinutes * 0.95)
     );
 
     const existingEp = bucket.episodesByKey.get(epPathKey);
+    const cleanedEpSummary = !isGenericScanSynopsis(epItem.synopsis) ? epItem.synopsis.trim() : '';
     if (!existingEp) {
       bucket.episodesByKey.set(epPathKey, {
         season: parsed.season,
         episode: parsed.episode,
         title: parsed.episodeTitle,
-        summary: `Staffel ${parsed.season}, Folge ${parsed.episode} (${fileName})`,
+        summary: cleanedEpSummary,
         durationMinutes: epItem.totalDurationMinutes > 0 ? epItem.totalDurationMinutes : 42,
         nasPath: epItem.nasPath,
         fileSize: epItem.fileSize || formatBytesCompact(byteSize),
         watched: epWatched,
+        ...(epItem.lastWatchedAt ? { watchedAt: epItem.lastWatchedAt } : {}),
+        ...(epItem.watchedWithoutDate ? { watchedWithoutDate: true } : {}),
       });
-    } else if (epWatched && !existingEp.watched) {
-      existingEp.watched = true;
+    } else {
+      if (epWatched && !existingEp.watched) {
+        existingEp.watched = true;
+        if (epItem.lastWatchedAt) existingEp.watchedAt = epItem.lastWatchedAt;
+      }
+      if (cleanedEpSummary && !existingEp.summary) {
+        existingEp.summary = cleanedEpSummary;
+      }
     }
   }
 

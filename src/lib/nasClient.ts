@@ -5018,6 +5018,20 @@ export function reconcileLocalBridgeCatalogWithRemote(
         : undefined);
     if (!localMatch) return remoteItem;
 
+    const remoteMetaTs = remoteItem.metadataUpdatedAt ? Date.parse(remoteItem.metadataUpdatedAt) || 0 : 0;
+    const localMetaTs = localMatch.metadataUpdatedAt ? Date.parse(localMatch.metadataUpdatedAt) || 0 : 0;
+    const preferLocalMetadata = localMetaTs > remoteMetaTs;
+
+    const remoteWatchTs = Math.max(
+      remoteItem.watchUpdatedAt ? Date.parse(remoteItem.watchUpdatedAt) || 0 : 0,
+      remoteItem.lastWatchedAt ? Date.parse(remoteItem.lastWatchedAt) || 0 : 0
+    );
+    const localWatchTs = Math.max(
+      localMatch.watchUpdatedAt ? Date.parse(localMatch.watchUpdatedAt) || 0 : 0,
+      localMatch.lastWatchedAt ? Date.parse(localMatch.lastWatchedAt) || 0 : 0
+    );
+    const remoteHasNewerExplicitWatchState = remoteWatchTs > localWatchTs && Boolean(remoteItem.watchUpdatedAt);
+
     const mergedEpisodes =
       remoteItem.episodes && remoteItem.episodes.length > 0 && localMatch.episodes?.length
         ? remoteItem.episodes.map((ep) => {
@@ -5029,14 +5043,37 @@ export function reconcileLocalBridgeCatalogWithRemote(
                     normalizeNasScanComparisonPath(ep.nasPath)) ||
                 (lep.season === ep.season && lep.episode === ep.episode)
             );
-            return epMatch?.watched && !ep.watched
-              ? {
-                  ...ep,
-                  watched: true,
-                  watchedAt: epMatch.watchedAt ?? ep.watchedAt,
-                  watchedWithoutDate: epMatch.watchedWithoutDate ?? ep.watchedWithoutDate,
-                }
-              : ep;
+            if (!epMatch) return ep;
+            const takeWatchedFromLocal =
+              !remoteHasNewerExplicitWatchState && epMatch.watched && !ep.watched;
+            const metaFromLocal =
+              preferLocalMetadata || (!ep.summary && Boolean(epMatch.summary));
+            return {
+              ...ep,
+              ...(metaFromLocal
+                ? {
+                    title: epMatch.title || ep.title,
+                    summary: epMatch.summary || ep.summary,
+                    durationMinutes:
+                      epMatch.durationMinutes && epMatch.durationMinutes !== 42
+                        ? epMatch.durationMinutes
+                        : ep.durationMinutes,
+                    screenshotUrl: epMatch.screenshotUrl || ep.screenshotUrl,
+                  }
+                : {
+                    title: ep.title || epMatch.title,
+                    summary: ep.summary || epMatch.summary,
+                    durationMinutes: ep.durationMinutes || epMatch.durationMinutes,
+                    screenshotUrl: ep.screenshotUrl || epMatch.screenshotUrl,
+                  }),
+              ...(takeWatchedFromLocal
+                ? {
+                    watched: true,
+                    watchedAt: epMatch.watchedAt ?? ep.watchedAt,
+                    watchedWithoutDate: epMatch.watchedWithoutDate ?? ep.watchedWithoutDate,
+                  }
+                : {}),
+            };
           })
         : remoteItem.episodes;
 
@@ -5044,9 +5081,10 @@ export function reconcileLocalBridgeCatalogWithRemote(
       localMatch.episodeWatches,
       remoteItem.episodeWatches
     );
-    const remoteTs = remoteItem.lastWatchedAt ? Date.parse(remoteItem.lastWatchedAt) : 0;
-    const localTs = localMatch.lastWatchedAt ? Date.parse(localMatch.lastWatchedAt) : 0;
-    const keepLocalWatch = localTs > remoteTs || (isBridgeMediaItemWatched(localMatch) && !isBridgeMediaItemWatched(remoteItem));
+    const keepLocalWatch =
+      !remoteHasNewerExplicitWatchState &&
+      (localWatchTs > remoteWatchTs ||
+        (isBridgeMediaItemWatched(localMatch) && !isBridgeMediaItemWatched(remoteItem)));
 
     const mergedRating =
       normalizeMediaStarRating(localMatch.userRating) !== null
@@ -5057,8 +5095,39 @@ export function reconcileLocalBridgeCatalogWithRemote(
         ? (localMatch.userRatedAt ?? remoteItem.userRatedAt ?? null)
         : (remoteItem.userRatedAt ?? null);
 
+    const metadataFields = preferLocalMetadata
+      ? {
+          title: localMatch.title || remoteItem.title,
+          originalTitle: localMatch.originalTitle ?? remoteItem.originalTitle,
+          synopsis: localMatch.synopsis || remoteItem.synopsis,
+          coverUrl: localMatch.coverUrl || remoteItem.coverUrl,
+          customCoverUrl: localMatch.customCoverUrl ?? remoteItem.customCoverUrl,
+          coverCandidates: localMatch.coverCandidates ?? remoteItem.coverCandidates,
+          genre: localMatch.genre || remoteItem.genre,
+          year: localMatch.year || remoteItem.year,
+          releaseDate: localMatch.releaseDate ?? remoteItem.releaseDate,
+          director: localMatch.director ?? remoteItem.director,
+          studio: localMatch.studio ?? remoteItem.studio,
+          productionCountry: localMatch.productionCountry ?? remoteItem.productionCountry,
+          cast: localMatch.cast ?? remoteItem.cast,
+          fsk: localMatch.fsk ?? remoteItem.fsk,
+          seriesStatus: localMatch.seriesStatus ?? remoteItem.seriesStatus,
+          tmdbId: localMatch.tmdbId || remoteItem.tmdbId,
+          tmdbVerified: localMatch.tmdbVerified ?? remoteItem.tmdbVerified,
+          totalDurationMinutes: localMatch.totalDurationMinutes || remoteItem.totalDurationMinutes,
+          metadataUpdatedAt: localMatch.metadataUpdatedAt,
+        }
+      : {
+          coverCandidates:
+            remoteItem.coverCandidates?.length
+              ? remoteItem.coverCandidates
+              : localMatch.coverCandidates,
+          metadataUpdatedAt: remoteItem.metadataUpdatedAt ?? localMatch.metadataUpdatedAt,
+        };
+
     return {
       ...remoteItem,
+      ...metadataFields,
       inWatchlist: Boolean(remoteItem.inWatchlist || localMatch.inWatchlist),
       episodes: mergedEpisodes,
       ...(mergedEpisodeWatches ? { episodeWatches: mergedEpisodeWatches } : {}),
@@ -5077,6 +5146,7 @@ export function reconcileLocalBridgeCatalogWithRemote(
             watchedExternalSeasons:
               localMatch.watchedExternalSeasons ?? remoteItem.watchedExternalSeasons,
             currentEpisode: localMatch.currentEpisode ?? remoteItem.currentEpisode,
+            watchUpdatedAt: localMatch.watchUpdatedAt ?? remoteItem.watchUpdatedAt,
           }
         : {}),
     };
@@ -5563,17 +5633,48 @@ export function isLiveLocalProxyUrl(url?: string | null): boolean {
   }
 }
 
+function stripNasTokenFromUrl(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!trimmed.includes('/api/nas/')) return trimmed;
+  try {
+    const isRel = trimmed.startsWith('/');
+    const parsed = new URL(trimmed, 'http://localhost');
+    parsed.searchParams.delete('token');
+    const qs = parsed.searchParams.toString();
+    return isRel ? `${parsed.pathname}${qs ? `?${qs}` : ''}` : parsed.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
 export function stripEphemeralMediaUrlForCatalog(items: NasMediaItem[]): NasMediaItem[] {
   return items.map((item) => {
+    const next: NasMediaItem = { ...item };
     if (
-      isEphemeralLocalProxyUrl(item.mediaUrl) ||
-      item.mediaUrl?.includes('/api/nas/storage/stream')
+      isEphemeralLocalProxyUrl(next.mediaUrl) ||
+      next.mediaUrl?.includes('/api/nas/storage/stream')
     ) {
-      const rest = { ...item };
-      delete rest.mediaUrl;
-      return rest;
+      delete next.mediaUrl;
     }
-    return item;
+    if (next.coverUrl?.includes('/api/nas/')) {
+      next.coverUrl = stripNasTokenFromUrl(next.coverUrl) ?? next.coverUrl;
+    }
+    if (next.customCoverUrl?.includes('/api/nas/')) {
+      next.customCoverUrl = stripNasTokenFromUrl(next.customCoverUrl);
+    }
+    if (Array.isArray(next.coverCandidates) && next.coverCandidates.some((c) => c.includes('/api/nas/'))) {
+      next.coverCandidates = next.coverCandidates.map((c) => stripNasTokenFromUrl(c) ?? c);
+    }
+    if (Array.isArray(next.episodes) && next.episodes.some((ep) => ep.screenshotUrl?.includes('/api/nas/'))) {
+      next.episodes = next.episodes.map((ep) =>
+        ep.screenshotUrl?.includes('/api/nas/')
+          ? { ...ep, screenshotUrl: stripNasTokenFromUrl(ep.screenshotUrl) }
+          : ep
+      );
+    }
+    return next;
   });
 }
 

@@ -368,7 +368,8 @@ interface MediaPlayerModalProps {
   onSyncProgress: (
     mediaId: string,
     watchedMinutes: number,
-    incrementEpisode?: boolean
+    incrementEpisode?: boolean,
+    options?: { keepPlayerOpen?: boolean; completed?: boolean }
   ) => Promise<void>;
   onPlayNext: () => void;
   onPlayQueueIndex: (index: number) => void;
@@ -449,7 +450,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   batterySaverReducePolling = false,
 }) => {
   const initialStartMin =
-    item.watchedMinutes >= item.totalDurationMinutes ? 0 : item.watchedMinutes;
+    item.totalDurationMinutes > 0 &&
+    item.watchedMinutes >= item.totalDurationMinutes * 0.95
+      ? 0
+      : item.watchedMinutes;
 
   const [playerDeviceState, setPlayerDeviceState] = useState<PlayerDeviceState>(() =>
     detectPlayerDeviceState()
@@ -516,6 +520,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   );
   const [quickAddEpisodeKey, setQuickAddEpisodeKey] = useState<string>('');
   const autoFinishedPathRef = useRef<string | null>(null);
+  const completed95KeyRef = useRef<string | null>(null);
+  const lastFlushedClockMinRef = useRef<number>(-1);
+  const onSyncProgressRef = useRef(onSyncProgress);
+  onSyncProgressRef.current = onSyncProgress;
+  const itemRef = useRef(item);
+  itemRef.current = item;
 
   const [castSnapshot, setCastSnapshot] = useState<CastStateSnapshot>(() => readCastSnapshot());
   const [castBusy, setCastBusy] = useState<boolean>(false);
@@ -550,6 +560,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const [realMediaSec, setRealMediaSec] = useState(0);
   const [realMediaDurationSec, setRealMediaDurationSec] = useState(0);
+  const realMediaDurationSecRef = useRef(realMediaDurationSec);
+  realMediaDurationSecRef.current = realMediaDurationSec;
   const [realMediaFallback, setRealMediaFallback] = useState(false);
   const [playbackErrorDetail, setPlaybackErrorDetail] = useState<string | null>(null);
   const [transcodeMode, setTranscodeMode] = useState<'auto' | 'transcode'>('auto');
@@ -602,21 +614,74 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
   }, []);
 
-  const updatePlaybackClock = useCallback((absSecRaw: number) => {
-    const absSec = Math.max(0, Math.floor(absSecRaw));
-    if (lastReportedSecRef.current !== absSec) {
-      lastReportedSecRef.current = absSec;
-      setRealMediaSec(absSec);
+  const maybeCheck95Completion = useCallback((absSec: number, durationSecHint?: number) => {
+    const curItem = itemRef.current;
+    if (curItem.kind === 'image' || curItem.kind === 'other') return false;
+    const curKey = `${curItem.id}::${curItem.nasPath}`;
+    if (completed95KeyRef.current === curKey || autoFinishedPathRef.current === curItem.nasPath) {
+      return true;
     }
-    const nextMin = Math.floor(absSec / 60);
-    if (lastReportedMinRef.current !== nextMin) {
-      lastReportedMinRef.current = nextMin;
-      setCurrentMin(nextMin);
+    const effectiveDurSec =
+      durationSecHint && durationSecHint > 0
+        ? durationSecHint
+        : realMediaDurationSecRef.current > 0
+          ? realMediaDurationSecRef.current
+          : Math.max(60, (curItem.totalDurationMinutes || 0) * 60);
+    if (effectiveDurSec <= 0) return false;
+    if (absSec >= effectiveDurSec * 0.95) {
+      completed95KeyRef.current = curKey;
+      const totalMins = Math.max(
+        curItem.totalDurationMinutes || 0,
+        Math.max(1, Math.round(effectiveDurSec / 60))
+      );
+      lastFlushedClockMinRef.current = totalMins;
+      void onSyncProgressRef.current(
+        curItem.id,
+        totalMins,
+        curItem.kind === 'series',
+        { keepPlayerOpen: true, completed: true }
+      ).catch(() => null);
+      return true;
     }
+    return false;
   }, []);
+
+  const flushPlaybackProgressBeforeExitOrPause = useCallback(
+    (absSec: number) => {
+      const curItem = itemRef.current;
+      if (curItem.kind === 'image' || curItem.kind === 'other') return;
+      if (maybeCheck95Completion(absSec)) return;
+      const curMin = Math.floor(Math.max(0, absSec) / 60);
+      if (curMin >= 1 && curMin !== lastFlushedClockMinRef.current) {
+        lastFlushedClockMinRef.current = curMin;
+        void onSyncProgressRef.current(curItem.id, curMin, false, {
+          keepPlayerOpen: true,
+        }).catch(() => null);
+      }
+    },
+    [maybeCheck95Completion]
+  );
+
+  const updatePlaybackClock = useCallback(
+    (absSecRaw: number) => {
+      const absSec = Math.max(0, Math.floor(absSecRaw));
+      if (lastReportedSecRef.current !== absSec) {
+        lastReportedSecRef.current = absSec;
+        setRealMediaSec(absSec);
+      }
+      const nextMin = Math.floor(absSec / 60);
+      if (lastReportedMinRef.current !== nextMin) {
+        lastReportedMinRef.current = nextMin;
+        setCurrentMin(nextMin);
+      }
+      maybeCheck95Completion(absSec);
+    },
+    [maybeCheck95Completion]
+  );
 
   const pauseAllInternalPlayback = useCallback(() => {
     if (isLocalStoppedForCastRef.current) return;
+    flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current);
     if (hideControlsTimerRef.current !== null) {
       window.clearTimeout(hideControlsTimerRef.current);
       hideControlsTimerRef.current = null;
@@ -642,7 +707,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         // ignore
       }
     }
-  }, [nativePlayerAvailable]);
+  }, [flushPlaybackProgressBeforeExitOrPause, nativePlayerAvailable]);
 
   const stopAllInternalPlayback = useCallback(
     (releaseInstance = true) => {
@@ -694,6 +759,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   );
 
   const handleClosePlayer = useCallback(() => {
+    flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current);
     stopAllInternalPlayback(true);
     const token = playerHistoryTokenRef.current;
     if (
@@ -711,7 +777,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }
     }
     onCloseRef.current();
-  }, [stopAllInternalPlayback]);
+  }, [flushPlaybackProgressBeforeExitOrPause, stopAllInternalPlayback]);
 
   const handleClosePlayerRef = useRef(handleClosePlayer);
   handleClosePlayerRef.current = handleClosePlayer;
@@ -1044,7 +1110,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (lastPlaybackKeyRef.current === mediaKey) return;
     lastPlaybackKeyRef.current = mediaKey;
     const startAt =
-      item.watchedMinutes >= item.totalDurationMinutes ? 0 : item.watchedMinutes;
+      item.totalDurationMinutes > 0 && item.watchedMinutes >= item.totalDurationMinutes * 0.95
+        ? 0
+        : item.watchedMinutes;
     const nextCandidates = extractMediaPathCandidates(item);
     const startsWithTranscode = Boolean(
       isBackendTranscodableUrl(item.mediaUrl) &&
@@ -1111,6 +1179,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setVideoDimensions(null);
     setSelectedSub('Aus');
     autoFinishedPathRef.current = null;
+    completed95KeyRef.current = null;
+    lastFlushedClockMinRef.current = startAt;
     setControlsVisible(true);
   }, [item, onRefreshMediaUrl, refreshLiveStreamUrl]);
 
@@ -1608,17 +1678,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             lastReportedMinRef.current = nextMin;
             setCurrentMin(nextMin);
           }
+          maybeCheck95Completion(next, maxCastSec);
           return next;
         });
       } else {
         setSimulatedSec((prev) => {
           if (prev >= totalSimulatedSec) return totalSimulatedSec;
           const next = Math.min(totalSimulatedSec, prev + stepSeconds);
+          lastReportedSecRef.current = next;
           const nextMin = Math.floor(next / 60);
           if (lastReportedMinRef.current !== nextMin) {
             lastReportedMinRef.current = nextMin;
             setCurrentMin(nextMin);
           }
+          maybeCheck95Completion(next, totalSimulatedSec);
           return next;
         });
       }
@@ -1632,6 +1705,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     totalSimulatedSec,
     smartPlaybackRate,
     batterySaverReducePolling,
+    maybeCheck95Completion,
   ]);
 
   // Bei Ende der Datei: Warteschlange fortsetzen oder automatisch zurück zur Startseite
@@ -1648,7 +1722,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         await onSyncProgress(
           item.id,
           item.totalDurationMinutes,
-          item.kind === 'series'
+          item.kind === 'series',
+          { keepPlayerOpen: false, completed: true }
         );
       } finally {
         setSyncing(false);
@@ -1685,7 +1760,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }
       setSyncing(true);
       try {
-        await onSyncProgress(item.id, clamped, nextEpisode).catch(() => null);
+        await onSyncProgress(item.id, clamped, nextEpisode, {
+          keepPlayerOpen: !nextEpisode,
+          completed: nextEpisode || (item.totalDurationMinutes > 0 && clamped >= item.totalDurationMinutes * 0.95),
+        }).catch(() => null);
         setCurrentMin(clamped);
         if (nextEpisode) {
           if (autoPlayNext && queue.length > 0) {

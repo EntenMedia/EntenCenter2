@@ -34,7 +34,7 @@ let lastRepeatTimestampMs = 0;
  */
 export function shouldThrottleSpatialRepeat(
   e: KeyboardEvent,
-  minIntervalMs = 68
+  minIntervalMs = 85
 ): boolean {
   const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
   if (!e.repeat) {
@@ -65,7 +65,7 @@ function resolveElementRect(el: HTMLElement): DOMRect {
 }
 
 function isElementInteractableStrict(el: HTMLElement): boolean {
-  if (!el.isConnected) return false;
+  if (!el.isConnected || el.hidden || el.getClientRects().length === 0) return false;
   if (el.closest('[aria-hidden="true"], [inert]')) return false;
   const checkVis = (el as HTMLElement & {
     checkVisibility?: (opts?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean;
@@ -168,8 +168,9 @@ function collectVisibleRowSectionCandidates(section: HTMLElement): MeasuredSpati
     if (art.tagName !== 'ARTICLE') continue;
     const left = art.offsetLeft;
     const width = art.offsetWidth;
-    if (width > 0 && (left + width < minX || left > maxX)) {
-      continue;
+    if (width > 0) {
+      if (left + width < minX) continue;
+      if (left > maxX) break;
     }
     const primary = art.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
     if (!primary || primary.hidden || primary.hasAttribute('disabled')) continue;
@@ -181,6 +182,7 @@ function collectVisibleRowSectionCandidates(section: HTMLElement): MeasuredSpati
       cx: rect.left + rect.width * 0.5,
       cy: rect.top + rect.height * 0.5,
     });
+    if (result.length >= 10) break;
   }
 
   if (result.length > 0) {
@@ -721,16 +723,21 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   let frameTop = rect.top;
   let frameBottom = rect.bottom;
 
-  const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
-  if (
-    homeSection &&
-    (homeSection.querySelector('[data-dp-row-track="true"]') ||
-      homeSection.dataset.dpTvGateLocked === 'true')
-  ) {
-    const secRect = homeSection.getBoundingClientRect();
-    if (secRect.height > 0 && secRect.height <= safeHeight) {
-      frameTop = Math.min(rect.top, secRect.top);
-      frameBottom = Math.max(rect.bottom, secRect.bottom);
+  // Skip measuring full section height when the target itself is already vertically inside safe bounds
+  const targetOutsideVerticalSafe =
+    rect.top < topMargin || rect.bottom > vh - bottomMargin;
+  if (targetOutsideVerticalSafe) {
+    const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
+    if (
+      homeSection &&
+      (homeSection.dataset.dpTvGateLocked === 'true' ||
+        homeSection.querySelector('[data-dp-row-track="true"]'))
+    ) {
+      const secRect = homeSection.getBoundingClientRect();
+      if (secRect.height > 0 && secRect.height <= safeHeight) {
+        frameTop = Math.min(rect.top, secRect.top);
+        frameBottom = Math.max(rect.bottom, secRect.bottom);
+      }
     }
   }
 

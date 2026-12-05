@@ -2783,7 +2783,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
           const newItemId = `nas-up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
           const newItem: NasMediaItem = {
             id: newItemId,
-            tmdbId: Math.floor(100000 + Math.random() * 800000),
+            tmdbId: 0,
+            tmdbVerified: false,
             title: entry.title.trim() || deriveTitleFromFileName(entry.file.name),
             kind: entry.kind,
             genre: entry.genre.trim() || MEDIA_KIND_LABELS[entry.kind],
@@ -5902,7 +5903,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                       const bridgeTarget = resolveBridgeTargetForAdmin();
                       const createdMediaItems: NasMediaItem[] = payloadItems.map((entry, idx) => ({
                         id: `nas-man-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-                        tmdbId: Math.floor(100000 + Math.random() * 800000),
+                        tmdbId: 0,
+                        tmdbVerified: false,
                         title: entry.title,
                         kind: entry.kind,
                         genre: entry.genre || MEDIA_KIND_LABELS[entry.kind],

@@ -132,6 +132,10 @@ export interface NasMediaItem {
   isOfflinePlayback?: boolean;
   userRating?: MediaStarRating | null;
   userRatedAt?: string | null;
+  metadataUpdatedAt?: string;
+  watchUpdatedAt?: string;
+  tmdbVerified?: boolean;
+  episodesEnrichedAt?: string;
 }
 
 export type MediaStarRating = 0 | 1 | 2 | 3;

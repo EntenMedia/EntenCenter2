@@ -2,14 +2,18 @@ import type { MediaKind, MediaOnlineSearchCandidate, NasMediaItem } from '../typ
 import { parseSeriesEpisodeInfo } from './mediaGrouping';
 import { resolveNasUrl } from './nasClient';
 import {
+  applyEpisodeMetadataToNasEpisodes,
   cleanMediaTitleForLookup,
   cleanWikipediaDeTitle,
   dedupeCoverUrls,
   fetchBackendMetadataSearch,
   fetchExternalJson,
+  fetchSeriesEpisodesMetadataOnline,
   fetchWikipediaSummaryDE,
   isLikelyEnglishText,
   isPlaceholderCoverUrl,
+  isPlaceholderEpisodeSummary,
+  scoreTitleCandidateMatch,
   stripHtmlTags,
   upscaleArtworkUrl,
 } from './internetMediaService';
@@ -107,44 +111,70 @@ export function isInternalNasMetadataIncomplete(
   const needsGermanVerification =
     Boolean(options?.forceGermanRefresh) &&
     (item.kind === 'movie' || item.kind === 'series') &&
-    (!item.originalTitle || (item.tmdbId >= 100000 && item.tmdbId <= 999999));
+    (!item.originalTitle || !item.tmdbVerified || (item.tmdbId >= 100000 && item.tmdbId <= 999999));
+  const needsEpisodePlots =
+    item.kind === 'series' &&
+    Boolean(item.episodes?.length) &&
+    (!item.episodesEnrichedAt || Boolean(options?.forceGermanRefresh)) &&
+    item.episodes!.some((ep) => isPlaceholderEpisodeSummary(ep.summary) || !ep.screenshotUrl);
 
-  return missingCover || missingSynopsis || rawOrUnlocalizedTitle || missingCountry || needsGermanVerification;
+  return (
+    missingCover ||
+    missingSynopsis ||
+    rawOrUnlocalizedTitle ||
+    missingCountry ||
+    needsGermanVerification ||
+    needsEpisodePlots
+  );
 }
 
 function buildLookupQueryForItem(item: NasMediaItem): {
   query: string;
   searchKind: 'movie' | 'series';
   yearHint?: number;
+  explicitTmdbId?: number;
 } {
   const isSeries = item.kind === 'series';
   const rawSource = item.title || item.uploadedFileName || item.nasPath || '';
   const seriesParsed = isSeries
     ? parseSeriesEpisodeInfo(rawSource, item.nasPath).seriesTitle
     : '';
-  const { query, yearHint } = cleanMediaTitleForLookup(
-    isSeries ? seriesParsed || rawSource : rawSource
+  const { query, yearHint, explicitTmdbId } = cleanMediaTitleForLookup(
+    isSeries ? seriesParsed || rawSource : rawSource,
+    item.nasPath
   );
+  const reliableYear =
+    item.year >= 1920 && item.year < new Date().getFullYear() ? item.year : undefined;
   return {
     query: query.trim(),
     searchKind: isSeries ? 'series' : 'movie',
-    yearHint: yearHint ?? (item.year >= 1920 && item.year <= 2035 ? item.year : undefined),
+    yearHint: yearHint ?? reliableYear,
+    explicitTmdbId,
   };
 }
 
 function pickBestCandidate(
   candidates: MediaOnlineSearchCandidate[],
   searchKind: 'movie' | 'series',
-  yearHint?: number
+  query: string,
+  yearHint?: number,
+  verifiedTmdbId?: number
 ): MediaOnlineSearchCandidate | undefined {
   const matchingKind = candidates.filter((c) => c.kind === searchKind);
   const pool = matchingKind.length > 0 ? matchingKind : candidates;
   if (pool.length === 0) return undefined;
-  if (yearHint) {
-    const exactYear = pool.find((c) => c.year && Math.abs(c.year - yearHint) <= 1);
-    if (exactYear) return exactYear;
+  if (verifiedTmdbId && verifiedTmdbId > 0) {
+    const direct = pool.find((c) => c.tmdbId === verifiedTmdbId);
+    if (direct) return direct;
   }
-  return pool[0];
+  const scored = pool
+    .map((c, idx) => ({
+      c,
+      score: scoreTitleCandidateMatch(query, c.title, c.originalTitle, yearHint, c.year, idx),
+    }))
+    .filter((entry) => entry.score >= 35)
+    .sort((a, b) => b.score - a.score);
+  return scored[0]?.c;
 }
 
 /**
@@ -167,10 +197,16 @@ export async function fetchSecondaryTmdbMetadataForItem(
     return { item, updated: false, fieldsUpdated: [], source: 'none', tmdbMatched: false };
   }
 
-  const { query, searchKind, yearHint } = buildLookupQueryForItem(item);
+  const { query, searchKind, yearHint, explicitTmdbId } = buildLookupQueryForItem(item);
   if (!query || query.length < 2) {
     return { item, updated: false, fieldsUpdated: [], source: 'none', tmdbMatched: false };
   }
+
+  const verifiedTmdbHint =
+    explicitTmdbId ??
+    (item.tmdbVerified === true && !forceRefresh && !forceGermanRefresh && item.tmdbId > 0
+      ? item.tmdbId
+      : undefined);
 
   interface ItunesSearchResp {
     results?: Array<{
@@ -194,14 +230,20 @@ export async function fetchSecondaryTmdbMetadataForItem(
     query,
     searchKind,
     yearHint,
-    item.tmdbId > 0 ? item.tmdbId : undefined
+    verifiedTmdbHint
   );
 
-  let tmdbCandidate = pickBestCandidate(tmdbRes.candidates, searchKind, yearHint);
+  let tmdbCandidate = pickBestCandidate(
+    tmdbRes.candidates,
+    searchKind,
+    query,
+    yearHint,
+    verifiedTmdbHint
+  );
   let resolvedKind: MediaKind = item.kind;
   if (!tmdbCandidate && item.kind === 'video') {
     const seriesFallback = await fetchBackendMetadataSearch(query, 'series', yearHint);
-    const seriesHit = pickBestCandidate(seriesFallback.candidates, 'series', yearHint);
+    const seriesHit = pickBestCandidate(seriesFallback.candidates, 'series', query, yearHint);
     if (seriesHit) {
       tmdbCandidate = seriesHit;
       if (!item.manualKindLock) resolvedKind = 'series';
@@ -223,19 +265,31 @@ export async function fetchSecondaryTmdbMetadataForItem(
       : Promise.resolve(null),
     !tmdbCandidate || !hasTmdbCover
       ? fetchExternalJson<ItunesSearchResp>(
-          `https://itunes.apple.com/search?term=${encodeURIComponent(itunesTerm)}&country=de&entity=${itunesMedia}&limit=4`,
+          `https://itunes.apple.com/search?term=${encodeURIComponent(itunesTerm)}&country=de&entity=${itunesMedia}&limit=6`,
           6000
         )
       : Promise.resolve(null),
   ]);
 
-  const itunesHit = itunesResp?.results?.[0];
-  const itunesGermanTitle =
-    searchKind === 'series'
-      ? (itunesHit?.artistName || itunesHit?.collectionName || '')
-          .replace(/[,:\s-]*(staffel|season)\s*\d+.*$/i, '')
-          .trim()
-      : (itunesHit?.trackName || '').trim();
+  const scoredItunes = (itunesResp?.results ?? [])
+    .map((r, idx) => {
+      const candTitle =
+        searchKind === 'series'
+          ? (r.artistName || r.collectionName || '')
+              .replace(/[,:\s-]*(staffel|season)\s*\d+.*$/i, '')
+              .trim()
+          : (r.trackName || '').trim();
+      const yr = r.releaseDate ? Number(r.releaseDate.slice(0, 4)) : undefined;
+      return {
+        r,
+        candTitle,
+        score: scoreTitleCandidateMatch(query, candTitle, undefined, yearHint, yr, idx),
+      };
+    })
+    .filter((entry) => Boolean(entry.candTitle) && entry.score >= 35)
+    .sort((a, b) => b.score - a.score);
+  const itunesHit = scoredItunes[0]?.r;
+  const itunesGermanTitle = scoredItunes[0]?.candTitle || '';
   const itunesSynopsis = stripHtmlTags(itunesHit?.longDescription || itunesHit?.shortDescription);
 
   const mergedCovers = dedupeCoverUrls(
@@ -243,7 +297,7 @@ export async function fetchSecondaryTmdbMetadataForItem(
       ? [
           item.customCoverUrl,
           ...(tmdbCandidate?.coverCandidates ?? []),
-          ...(itunesResp?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
+          ...scoredItunes.map((e) => upscaleArtworkUrl(e.r.artworkUrl100)),
           wikiDe?.originalimage?.source,
           wikiDe?.thumbnail?.source,
           ...(item.coverCandidates ?? []),
@@ -252,7 +306,7 @@ export async function fetchSecondaryTmdbMetadataForItem(
           item.customCoverUrl,
           ...(item.coverCandidates ?? []),
           ...(tmdbCandidate?.coverCandidates ?? []),
-          ...(itunesResp?.results ?? []).map((r) => upscaleArtworkUrl(r.artworkUrl100)),
+          ...scoredItunes.map((e) => upscaleArtworkUrl(e.r.artworkUrl100)),
           wikiDe?.originalimage?.source,
           wikiDe?.thumbnail?.source,
         ]
@@ -273,6 +327,9 @@ export async function fetchSecondaryTmdbMetadataForItem(
 
   if (tmdbCandidate) {
     source = 'tmdb-api';
+    if (!item.tmdbVerified) {
+      next.tmdbVerified = true;
+    }
     if (tmdbCandidate.tmdbId && tmdbCandidate.tmdbId !== item.tmdbId) {
       next.tmdbId = tmdbCandidate.tmdbId;
       fieldsUpdated.push('tmdbId');
@@ -469,6 +526,35 @@ export async function fetchSecondaryTmdbMetadataForItem(
   ) {
     next.coverCandidates = mergedCovers;
     fieldsUpdated.push('coverCandidates');
+  }
+
+  if (
+    resolvedKind === 'series' &&
+    next.episodes &&
+    next.episodes.length > 0 &&
+    (forceRefresh ||
+      forceGermanRefresh ||
+      !item.episodesEnrichedAt ||
+      next.episodes.some((ep) => isPlaceholderEpisodeSummary(ep.summary) || !ep.screenshotUrl))
+  ) {
+    const seasons = Array.from(new Set(next.episodes.map((e) => e.season))).sort((a, b) => a - b);
+    const fetchedEps = await fetchSeriesEpisodesMetadataOnline({
+      tmdbId: next.tmdbVerified ? next.tmdbId : tmdbCandidate?.tmdbId,
+      title: next.title || query,
+      seasons,
+    });
+    if (fetchedEps.length > 0) {
+      const mergedEps = applyEpisodeMetadataToNasEpisodes(next.episodes, fetchedEps);
+      if (mergedEps.changed) {
+        next.episodes = mergedEps.episodes;
+        fieldsUpdated.push('episodes');
+      }
+    }
+    next.episodesEnrichedAt = new Date().toISOString();
+  }
+
+  if (fieldsUpdated.length > 0) {
+    next.metadataUpdatedAt = new Date().toISOString();
   }
 
   return {

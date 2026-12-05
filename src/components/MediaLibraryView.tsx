@@ -110,9 +110,12 @@ import {
 import { parseSeriesEpisodeInfo } from '../lib/mediaGrouping';
 import { formatOfflineBytes, makeOfflineDownloadKey } from '../lib/offlineDownloadStore';
 import {
+  applyEpisodeMetadataToNasEpisodes,
   cleanMediaTitleForLookup,
   fetchExtraCoverCandidatesForMedia,
+  fetchSeriesEpisodesMetadataOnline,
   fetchSeriesMissingSeasonsFromInternet,
+  isPlaceholderEpisodeSummary,
   isWithinReleaseDisplayWindow,
   searchMediaMetadataOnline,
 } from '../lib/internetMediaService';
@@ -257,6 +260,13 @@ const getCardKindLabel = (kind: MediaKind): string => {
       return 'Sonstiges';
   }
 };
+
+function getCleanEpisodeSummary(summary?: string | null): string {
+  if (!summary) return '';
+  const trimmed = summary.trim();
+  if (!trimmed || isPlaceholderEpisodeSummary(trimmed)) return '';
+  return trimmed;
+}
 
 interface MediaPosterCardProps {
   item: NasMediaItem;
@@ -621,26 +631,38 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             </div>
 
             {mode === 'continue' && nextUnwatched ? (
-              <div className={`${compactTv ? 'mt-1' : 'mt-2'} flex items-center justify-between gap-2`}>
-                <p
-                  className={`${
-                    compactTv ? 'text-[11px]' : 'text-xs'
-                  } text-amber-300 font-medium truncate tabular-nums`}
-                >
-                  Folge S{String(nextUnwatched.season).padStart(2, '0')}E
-                  {String(nextUnwatched.episode).padStart(2, '0')} · {nextUnwatched.title}
-                </p>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenDetail(item.id);
-                  }}
-                  className="text-[11px] text-slate-400 hover:text-white underline shrink-0"
-                >
-                  Details
-                </button>
-              </div>
+              (() => {
+                const cleanNextSummary = getCleanEpisodeSummary(nextUnwatched.summary);
+                return (
+                  <div className={`${compactTv ? 'mt-1' : 'mt-2'} space-y-1 min-w-0`}>
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <p
+                        className={`${
+                          compactTv ? 'text-[11px]' : 'text-xs'
+                        } text-amber-300 font-medium truncate tabular-nums`}
+                      >
+                        Folge S{String(nextUnwatched.season).padStart(2, '0')}E
+                        {String(nextUnwatched.episode).padStart(2, '0')} · {nextUnwatched.title}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenDetail(item.id);
+                        }}
+                        className="text-[11px] text-slate-400 hover:text-white underline shrink-0"
+                      >
+                        Details
+                      </button>
+                    </div>
+                    {cleanNextSummary && (
+                      <p className="text-[11px] text-slate-300 leading-snug line-clamp-2 break-words [overflow-wrap:anywhere]">
+                        {cleanNextSummary}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()
             ) : item.kind === 'series' ? (
               <p className="text-xs text-amber-300 mt-2 font-medium truncate tabular-nums">
                 {seasonCount} {seasonCount === 1 ? 'Staffel' : 'Staffeln'} · {episodeCount}{' '}
@@ -1208,11 +1230,23 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   const getNextUnwatchedEpisode = useCallback((item: NasMediaItem): NasSeriesEpisode | undefined => {
     if (item.kind !== 'series' || !item.episodes?.length) return undefined;
-    const sorted = [...item.episodes].sort(
-      (a, b) => a.season - b.season || a.episode - b.episode
-    );
-    return sorted.find((ep) => !ep.watched);
+    let best: NasSeriesEpisode | undefined;
+    for (let i = 0; i < item.episodes.length; i++) {
+      const ep = item.episodes[i];
+      if (ep.watched) continue;
+      if (
+        !best ||
+        ep.season < best.season ||
+        (ep.season === best.season && ep.episode < best.episode)
+      ) {
+        best = ep;
+      }
+    }
+    return best;
   }, []);
+
+  const itemsRef = useRef<NasMediaItem[]>(items);
+  itemsRef.current = items;
 
   const triggerQueueAdd = useCallback(
     (item: NasMediaItem, episode?: NasSeriesEpisode) => {
@@ -1283,14 +1317,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const openMediaDetail = useCallback(
     (mediaId: string, intent: 'auto' | 'play' | 'episodes' = 'auto') => {
       detailOpenIntentRef.current = { mediaId, intent };
-      const match = items.find((i) => i.id === mediaId);
+      const match = itemsRef.current.find((i) => i.id === mediaId);
       if (match?.kind === 'series') {
         lastOpenedSeasonMediaIdRef.current = match.id;
         setActiveSeason(getDefaultSeasonForSeries(match));
       }
       setSelectedMediaId(mediaId);
     },
-    [items, getDefaultSeasonForSeries]
+    [getDefaultSeasonForSeries]
   );
 
   useEffect(() => {
@@ -2296,8 +2330,33 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         ...availableCoverOptions,
       ])
     );
+    const nowIso = new Date().toISOString();
+    let updatedEpisodes: NasSeriesEpisode[] | undefined;
+    let episodesEnrichedAt: string | undefined;
+
+    if (cand.kind === 'series' && selectedMedia.episodes && selectedMedia.episodes.length > 0) {
+      const seasons = Array.from(new Set(selectedMedia.episodes.map((ep) => ep.season)));
+      const episodeMetaList = await fetchSeriesEpisodesMetadataOnline({
+        tmdbId: cand.tmdbId,
+        title: cand.title,
+        seasons,
+      });
+      if (episodeMetaList.length > 0) {
+        const mergedResult = applyEpisodeMetadataToNasEpisodes(
+          selectedMedia.episodes,
+          episodeMetaList
+        );
+        if (mergedResult.changed) {
+          updatedEpisodes = mergedResult.episodes;
+          episodesEnrichedAt = nowIso;
+        }
+      }
+    }
+
     await onUpdateMediaMetadata(selectedMedia.id, {
       tmdbId: cand.tmdbId ?? selectedMedia.tmdbId,
+      tmdbVerified: Boolean(cand.tmdbId && cand.tmdbId > 0),
+      metadataUpdatedAt: nowIso,
       title: cand.title,
       originalTitle: cand.originalTitle,
       kind: cand.kind,
@@ -2313,12 +2372,16 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       studio: cand.studio ?? selectedMedia.studio,
       productionCountry: cand.productionCountry ?? selectedMedia.productionCountry,
       cast: cand.cast && cand.cast.length > 0 ? cand.cast : selectedMedia.cast,
-      seriesStatus: cand.kind === 'series' ? cand.seriesStatus ?? selectedMedia.seriesStatus : selectedMedia.seriesStatus,
+      seriesStatus:
+        cand.kind === 'series'
+          ? cand.seriesStatus ?? selectedMedia.seriesStatus
+          : selectedMedia.seriesStatus,
       fsk: cand.fsk ?? selectedMedia.fsk,
       totalDurationMinutes:
         cand.kind === 'movie' && cand.durationMinutes
           ? cand.durationMinutes
           : selectedMedia.totalDurationMinutes,
+      ...(updatedEpisodes ? { episodes: updatedEpisodes, episodesEnrichedAt } : {}),
     });
     setManualSearchOpen(false);
     setManualSearchFeedback(null);
@@ -2598,7 +2661,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             i.episodesWatchedCount > 0 ||
             i.watchedMinutes > 0;
           if (!started) return false;
-          return Boolean(i.episodes?.some((ep) => !ep.watched));
+          if (i.episodes && i.episodes.length > 0) {
+            return i.episodes.some((ep) => !ep.watched);
+          }
+          return (i.totalEpisodes ?? 0) > i.episodesWatchedCount;
         }),
         sortOption === 'alpha_asc' ? 'recent_desc' : sortOption
       ),
@@ -5747,6 +5813,34 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       {selectedMedia.synopsis}
                     </p>
 
+                    {selectedMedia.kind === 'series' &&
+                      (() => {
+                        const previewEp =
+                          selectedMedia.episodes?.find(
+                            (ep) =>
+                              ep.season === selectedMedia.currentEpisode?.season &&
+                              ep.episode === selectedMedia.currentEpisode?.episode
+                          ) ??
+                          getNextUnwatchedEpisode(selectedMedia) ??
+                          selectedMedia.episodes?.[0];
+                        const previewSummary = previewEp
+                          ? getCleanEpisodeSummary(previewEp.summary)
+                          : '';
+                        if (!previewEp || !previewSummary) return null;
+                        return (
+                          <div className="p-3 rounded-lg bg-[#0B0E14] border border-slate-800/80 space-y-1 min-w-0">
+                            <p className="text-xs font-semibold text-amber-300 tabular-nums break-words [overflow-wrap:anywhere]">
+                              {previewEp.watched ? 'Folge' : 'Nächste Folge'} S
+                              {String(previewEp.season).padStart(2, '0')}E
+                              {String(previewEp.episode).padStart(2, '0')} · {previewEp.title}
+                            </p>
+                            <p className="text-xs text-slate-300 leading-relaxed line-clamp-3 break-words [overflow-wrap:anywhere]">
+                              {previewSummary}
+                            </p>
+                          </div>
+                        );
+                      })()}
+
                     {(selectedMedia.kind === 'movie' || selectedMedia.kind === 'series') &&
                       onRateMedia && (
                         <StarRatingControl
@@ -5952,7 +6046,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           selectedMedia.episodesWatchedCount < (selectedMedia.totalEpisodes ?? 0)
                         : !selectedMedia.watchedWithoutDate &&
                           selectedMedia.watchedMinutes <
-                            Math.max(1, selectedMedia.totalDurationMinutes - 1)) && (
+                            Math.max(1, selectedMedia.totalDurationMinutes * 0.95)) && (
                         <button
                           type="button"
                           onClick={() => requestMarkWatchedState(selectedMedia.id, 'item', true)}
@@ -6452,9 +6546,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 )}
                               </div>
 
-                              <p className="text-xs text-slate-300 leading-relaxed line-clamp-2 break-words [overflow-wrap:anywhere]">
-                                {ep.summary}
-                              </p>
+                              {(() => {
+                                const cleanEpSummary = getCleanEpisodeSummary(ep.summary);
+                                return cleanEpSummary ? (
+                                  <p className="text-xs text-slate-300 leading-relaxed line-clamp-2 break-words [overflow-wrap:anywhere]">
+                                    {cleanEpSummary}
+                                  </p>
+                                ) : null;
+                              })()}
 
                               <p className="text-[11px] font-mono text-slate-500 truncate min-w-0 max-w-full block tabular-nums">
                                 {ep.durationMinutes} Min. · {ep.fileSize} · {ep.nasPath}

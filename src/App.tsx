@@ -1644,6 +1644,13 @@ export default function App() {
   const autoSecondaryEnrichSessionRef = useRef<boolean>(false);
   const autoScannedSessionRef = useRef(false);
   const bridgeEnrichInFlightRef = useRef(false);
+  const lastKnownCatalogUpdatedAtRef = useRef<string | null>(null);
+  const lastKnownHistoryUpdatedAtRef = useRef<string | null>(null);
+  const silentServerRefreshInFlightRef = useRef(false);
+  const silentServerRefreshDeferredTimerRef = useRef<number | null>(null);
+  const bridgeRemoteSyncInFlightRef = useRef(false);
+  const lastBridgeRemoteSyncAtRef = useRef(0);
+  const lastDpadActivityMsRef = useRef(0);
 
   const [activePlayerItem, setActivePlayerItem] = useState<NasMediaItem | null>(null);
   const [offlineDownloadsList, setOfflineDownloadsList] = useState<OfflineDownloadEntry[]>([]);
@@ -2063,6 +2070,7 @@ export default function App() {
       const direction = KEY_TO_DIRECTION[e.key];
       const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
       if (!direction && !isEnter) return;
+      lastDpadActivityMsRef.current = performance.now();
 
       if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) return;
 
@@ -2428,7 +2436,8 @@ export default function App() {
   }, []);
 
   const loadAllNasData = useCallback(
-    async (activeToken: string) => {
+    async (activeToken: string, options?: { silent?: boolean }) => {
+      const silent = Boolean(options?.silent);
       const wasFreshLogin = justAuthenticatedLoginRef.current;
       if (wasFreshLogin) {
         justAuthenticatedLoginRef.current = false;
@@ -2973,11 +2982,13 @@ export default function App() {
         }
         return;
       }
-      setLoadingData(true);
-      void loadFilmStarts(activeToken);
+      if (!silent) {
+        setLoadingData(true);
+        void loadFilmStarts(activeToken);
+      }
       const headers = { Authorization: `Bearer ${activeToken}` };
       try {
-        const [libRes, calRes, statRes, syncRes, recRes, prefRes, storageRes, colRes, connRes] =
+        const [libRes, calRes, statRes, syncRes, recRes, prefRes, storageRes, colRes, connRes, statusRes] =
           await Promise.all([
             fetch('/api/nas/library', { headers }),
             fetch('/api/nas/calendar', { headers }),
@@ -2988,7 +2999,21 @@ export default function App() {
             fetch('/api/nas/storage', { headers }),
             fetch('/api/nas/collections', { headers }),
             fetch('/api/nas/connection', { headers }),
+            fetch('/api/nas/status', { headers }),
           ]);
+
+        if (statusRes.ok) {
+          const statusPayload = (await statusRes.json().catch(() => null)) as {
+            catalogUpdatedAt?: string | null;
+            historyUpdatedAt?: string | null;
+          } | null;
+          if (statusPayload?.catalogUpdatedAt) {
+            lastKnownCatalogUpdatedAtRef.current = statusPayload.catalogUpdatedAt;
+          }
+          if (statusPayload?.historyUpdatedAt) {
+            lastKnownHistoryUpdatedAtRef.current = statusPayload.historyUpdatedAt;
+          }
+        }
 
         if (wasFreshLogin && !libRes.ok && (libRes.status === 401 || libRes.status >= 500)) {
           abortToNasConfigLogin(
@@ -3051,10 +3076,12 @@ export default function App() {
               mediaUrl: withToken(item.mediaUrl),
               episodes: item.episodes?.map((ep) => ({
                 ...ep,
-                screenshotUrl: ep.screenshotKey
-                  ? MARCENTE_ASSETS[ep.screenshotKey as keyof typeof MARCENTE_ASSETS] ??
-                    resolvedCover
-                  : resolvedCover,
+                screenshotUrl:
+                  resolveCoverWithToken(ep.screenshotUrl) ||
+                  (ep.screenshotKey
+                    ? MARCENTE_ASSETS[ep.screenshotKey as keyof typeof MARCENTE_ASSETS] ??
+                      resolvedCover
+                    : resolvedCover),
               })),
             };
           });
@@ -3080,18 +3107,19 @@ export default function App() {
                       srvRes.updatedItems.map((u) => {
                         const nextCustom = resolveCoverWithToken(u.customCoverUrl);
                         const nextItemCover = resolveCoverWithToken(u.coverUrl);
+                        const resolvedCover = resolveEffectiveMediaCoverUrl({
+                          id: u.id,
+                          kind: u.kind,
+                          coverUrl: nextItemCover,
+                          customCoverUrl: nextCustom,
+                          coverKey: u.coverKey,
+                        });
                         return [
                           u.id,
                           {
                             ...u,
                             customCoverUrl: nextCustom,
-                            coverUrl: resolveEffectiveMediaCoverUrl({
-                              id: u.id,
-                              kind: u.kind,
-                              coverUrl: nextItemCover,
-                              customCoverUrl: nextCustom,
-                              coverKey: u.coverKey,
-                            }),
+                            coverUrl: resolvedCover,
                             ...(u.coverCandidates
                               ? {
                                   coverCandidates: u.coverCandidates.map(
@@ -3100,6 +3128,15 @@ export default function App() {
                                 }
                               : {}),
                             mediaUrl: withToken(u.mediaUrl),
+                            episodes: u.episodes?.map((ep) => ({
+                              ...ep,
+                              screenshotUrl:
+                                resolveCoverWithToken(ep.screenshotUrl) ||
+                                (ep.screenshotKey
+                                  ? MARCENTE_ASSETS[ep.screenshotKey as keyof typeof MARCENTE_ASSETS] ??
+                                    resolvedCover
+                                  : resolvedCover),
+                            })),
                           },
                         ];
                       })
@@ -3216,7 +3253,9 @@ export default function App() {
           );
         }
       } finally {
-        setLoadingData(false);
+        if (!silent) {
+          setLoadingData(false);
+        }
       }
     },
     [abortToNasConfigLogin, loadFilmStarts]
@@ -3491,42 +3530,239 @@ export default function App() {
     }
   }, [token, loadAllNasData]);
 
-  // Echtzeit-NAS-Verbindungsüberwachung (WebSocket + automatischer Polling-Fallback)
-  const pollNasStatusOnce = useCallback(async (activeToken: string): Promise<boolean> => {
-    const startMs = performance.now();
-    try {
-      const res = await fetch('/api/nas/status', {
-        headers: { Authorization: `Bearer ${activeToken}` },
+  const triggerSilentServerSync = useCallback(
+    (activeToken: string) => {
+      if (!activeToken || isLocalFallbackToken(activeToken)) return;
+      const msSinceDpad = performance.now() - lastDpadActivityMsRef.current;
+      if (msSinceDpad < 1200) {
+        if (silentServerRefreshDeferredTimerRef.current !== null) {
+          window.clearTimeout(silentServerRefreshDeferredTimerRef.current);
+        }
+        silentServerRefreshDeferredTimerRef.current = window.setTimeout(() => {
+          silentServerRefreshDeferredTimerRef.current = null;
+          triggerSilentServerSync(activeToken);
+        }, Math.max(150, 1300 - Math.round(msSinceDpad)));
+        return;
+      }
+      if (silentServerRefreshInFlightRef.current) return;
+      silentServerRefreshInFlightRef.current = true;
+      void loadAllNasData(activeToken, { silent: true }).finally(() => {
+        silentServerRefreshInFlightRef.current = false;
       });
-      if (!res.ok) {
+    },
+    [loadAllNasData]
+  );
+
+  const syncServerIfRevisionChanged = useCallback(
+    (
+      activeToken: string,
+      nextCatalogTs?: string | null,
+      nextHistoryTs?: string | null,
+      forceRefresh = false
+    ) => {
+      if (!activeToken || isLocalFallbackToken(activeToken)) return;
+      const catalogChanged = Boolean(
+        nextCatalogTs &&
+          lastKnownCatalogUpdatedAtRef.current !== null &&
+          nextCatalogTs !== lastKnownCatalogUpdatedAtRef.current
+      );
+      const historyChanged = Boolean(
+        nextHistoryTs &&
+          lastKnownHistoryUpdatedAtRef.current !== null &&
+          nextHistoryTs !== lastKnownHistoryUpdatedAtRef.current
+      );
+      if (nextCatalogTs) {
+        lastKnownCatalogUpdatedAtRef.current = nextCatalogTs;
+      }
+      if (nextHistoryTs) {
+        lastKnownHistoryUpdatedAtRef.current = nextHistoryTs;
+      }
+      if (forceRefresh || catalogChanged || historyChanged) {
+        triggerSilentServerSync(activeToken);
+      }
+    },
+    [triggerSilentServerSync]
+  );
+
+  const syncBridgeCatalogAndHistoryFromRemote = useCallback(
+    async (force = false) => {
+      if (!token || !isLocalFallbackToken(token) || batterySaverPauseSyncRef.current) return;
+      const nowMs = Date.now();
+      if (!force && nowMs - lastBridgeRemoteSyncAtRef.current < 18000) return;
+      if (performance.now() - lastDpadActivityMsRef.current < 1200) return;
+      if (bridgeRemoteSyncInFlightRef.current) return;
+
+      const buf = readLocalOnboardingBuffer();
+      const conn = buf?.nasConnection;
+      const pass = fallbackFritzPass || conn?.fritzPassword || conn?.secret || '';
+      const provisioned =
+        readLocalProvisionedBackendForHost(conn?.host || buf?.serverUrl || '') ??
+        readAllLocalProvisionedBackends()[0] ??
+        null;
+      const targetHost =
+        cleanHostOnly(conn?.host) ||
+        cleanHostOnly(buf?.serverUrl) ||
+        cleanHostOnly(provisioned?.host) ||
+        effectiveBridgeHost ||
+        '';
+      if (!targetHost || !pass) return;
+
+      const bridgeProto = conn?.protocol ?? provisioned?.protocol ?? 'fritz_upnp';
+      const bridgeUseTls = bridgeProto === 'smb' ? false : Boolean(conn?.useTls);
+      const bridgePort = String(
+        sanitizeNasPortForProtocol(
+          bridgeProto,
+          conn?.port || (bridgeProto === 'smb' ? '445' : bridgeUseTls ? '443' : '80'),
+          bridgeUseTls
+        )
+      );
+      const bridgeTarget = {
+        protocol: bridgeProto,
+        host: targetHost,
+        port: bridgePort,
+        shareOrPath: bridgeProto === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+        username: (fallbackFritzUser.trim() || conn?.username || '').trim(),
+        password: pass,
+        secret: pass,
+        fritzPassword: pass,
+        domainOrWorkgroup: conn?.domainOrWorkgroup,
+        useTls: bridgeUseTls,
+      };
+      const backendRoot = (
+        hydratedBackendPath ||
+        buf?.syncedBackendPath ||
+        conn?.backendPath ||
+        provisioned?.backendPath ||
+        '/EntenCenter-Backend'
+      ).replace(/\/+$/, '');
+      const effectiveUsername = buf?.user?.username || user?.username || 'admin';
+      const safeBridgeUser =
+        effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+
+      bridgeRemoteSyncInFlightRef.current = true;
+      lastBridgeRemoteSyncAtRef.current = nowMs;
+      try {
+        const [catRes, histRes] = await Promise.all([
+          readFileFromNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+          }).catch(() => null),
+          readFileFromNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+          }).catch(() => null),
+        ]);
+
+        let workingItems = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
+        let updatedAnything = false;
+
+        if (catRes?.ok && catRes.content) {
+          const parsedCatalog = JSON.parse(catRes.content) as NasMediaItem[];
+          if (Array.isArray(parsedCatalog)) {
+            workingItems = reconcileLocalBridgeCatalogWithRemote(
+              parsedCatalog,
+              effectiveUsername
+            );
+            updatedAnything = true;
+          }
+        }
+
+        let mergedHistory = syncBridgeWatchHistoryFromItems(workingItems, {
+          username: effectiveUsername,
+          markMissingAsDeleted: true,
+        });
+
+        if (histRes?.ok && histRes.content) {
+          const parsedHist = JSON.parse(histRes.content) as BridgeWatchHistoryRecord[];
+          if (Array.isArray(parsedHist)) {
+            mergedHistory = saveLocalBridgeWatchHistory(
+              mergeBridgeWatchHistoryRecords(mergedHistory, parsedHist),
+              effectiveUsername
+            );
+            workingItems = applyBridgeHistoryRatingsToItems(workingItems, mergedHistory);
+            saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(workingItems));
+            updatedAnything = true;
+          }
+        }
+
+        if (updatedAnything) {
+          const decorated = workingItems.map((item) => ({
+            ...item,
+            coverUrl: resolveEffectiveMediaCoverUrl(item),
+            uploadedMimeType:
+              item.uploadedMimeType ||
+              (item.nasPath ? inferMimeTypeFromPath(item.nasPath) : undefined),
+            mediaUrl: resolvePlayableNasMediaUrl(item, bridgeTarget, token) ?? item.mediaUrl,
+          }));
+          setLibraryItems(decorated);
+          setNasCatalogCount(decorated.length);
+          setStatistics(buildBridgeStatistics(decorated, mergedHistory));
+          setRecommendations(buildBridgeRecommendations(decorated, savedCollections));
+        }
+      } catch {
+        // Hintergrund-Sync toleriert temporäre Lesefehler
+      } finally {
+        bridgeRemoteSyncInFlightRef.current = false;
+      }
+    },
+    [
+      token,
+      fallbackFritzPass,
+      fallbackFritzUser,
+      effectiveBridgeHost,
+      hydratedBackendPath,
+      user?.username,
+      savedCollections,
+    ]
+  );
+
+  // Echtzeit-NAS-Verbindungsüberwachung (WebSocket + automatischer Polling-Fallback)
+  const pollNasStatusOnce = useCallback(
+    async (activeToken: string): Promise<boolean> => {
+      const startMs = performance.now();
+      try {
+        const res = await fetch('/api/nas/status', {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        if (!res.ok) {
+          setNasConnStatus('offline');
+          return false;
+        }
+        const data = (await res.json()) as {
+          status?: string;
+          mountPath?: string;
+          catalogCount?: number;
+          lastScanTimestamp?: string | null;
+          catalogUpdatedAt?: string | null;
+          historyUpdatedAt?: string | null;
+          assistantAvatarUrl?: string;
+          smartHomeState?: SmartHomeRemoteState;
+          serverTime?: string;
+        };
+        const rtt = Math.max(1, Math.round(performance.now() - startMs));
+        setNasLatencyMs(rtt);
+        setNasTransport('polling');
+        setNasConnStatus(data.status === 'online' ? 'connected' : 'reconnecting');
+        if (data.mountPath) setNasMountPath(data.mountPath);
+        if (typeof data.catalogCount === 'number') setNasCatalogCount(data.catalogCount);
+        if (data.lastScanTimestamp) setLastScanTs(data.lastScanTimestamp);
+        if (data.assistantAvatarUrl) setAssistantAvatarUrl(resolveAssistantAvatarSrc(data.assistantAvatarUrl));
+        if (data.smartHomeState) setSmartHomeState(data.smartHomeState);
+        setNasLastHeartbeat(data.serverTime ?? new Date().toISOString());
+        syncServerIfRevisionChanged(
+          activeToken,
+          data.catalogUpdatedAt,
+          data.historyUpdatedAt,
+          false
+        );
+        return true;
+      } catch {
         setNasConnStatus('offline');
         return false;
       }
-      const data = (await res.json()) as {
-        status?: string;
-        mountPath?: string;
-        catalogCount?: number;
-        lastScanTimestamp?: string | null;
-        assistantAvatarUrl?: string;
-        smartHomeState?: SmartHomeRemoteState;
-        serverTime?: string;
-      };
-      const rtt = Math.max(1, Math.round(performance.now() - startMs));
-      setNasLatencyMs(rtt);
-      setNasTransport('polling');
-      setNasConnStatus(data.status === 'online' ? 'connected' : 'reconnecting');
-      if (data.mountPath) setNasMountPath(data.mountPath);
-      if (typeof data.catalogCount === 'number') setNasCatalogCount(data.catalogCount);
-      if (data.lastScanTimestamp) setLastScanTs(data.lastScanTimestamp);
-      if (data.assistantAvatarUrl) setAssistantAvatarUrl(resolveAssistantAvatarSrc(data.assistantAvatarUrl));
-      if (data.smartHomeState) setSmartHomeState(data.smartHomeState);
-      setNasLastHeartbeat(data.serverTime ?? new Date().toISOString());
-      return true;
-    } catch {
-      setNasConnStatus('offline');
-      return false;
-    }
-  }, []);
+    },
+    [syncServerIfRevisionChanged]
+  );
 
   const handleWakeNasDevice = useCallback(
     async (silent = false): Promise<boolean> => {
@@ -3679,7 +3915,20 @@ export default function App() {
       let bridgeTimer: number | null = null;
       const runCheck = () => {
         if (!disposedBridge && document.visibilityState !== 'hidden') {
-          void probeBridgeStatusOnce(true);
+          void probeBridgeStatusOnce(true).then((online) => {
+            if (online && !disposedBridge) {
+              void syncBridgeCatalogAndHistoryFromRemote(false);
+            }
+          });
+        }
+      };
+      const handleBridgeResume = () => {
+        if (!disposedBridge && document.visibilityState !== 'hidden') {
+          void probeBridgeStatusOnce(true).then((online) => {
+            if (online && !disposedBridge) {
+              void syncBridgeCatalogAndHistoryFromRemote(true);
+            }
+          });
         }
       };
       const scheduleBridgeCheck = () => {
@@ -3692,11 +3941,13 @@ export default function App() {
       };
       runCheck();
       scheduleBridgeCheck();
-      document.addEventListener('visibilitychange', runCheck);
+      document.addEventListener('visibilitychange', handleBridgeResume);
+      window.addEventListener('focus', handleBridgeResume);
       return () => {
         disposedBridge = true;
         if (bridgeTimer !== null) window.clearTimeout(bridgeTimer);
-        document.removeEventListener('visibilitychange', runCheck);
+        document.removeEventListener('visibilitychange', handleBridgeResume);
+        window.removeEventListener('focus', handleBridgeResume);
       };
     }
 
@@ -3803,6 +4054,8 @@ export default function App() {
             mountPath?: string;
             catalogCount?: number;
             lastScanTimestamp?: string | null;
+            catalogUpdatedAt?: string | null;
+            historyUpdatedAt?: string | null;
             assistantAvatarUrl?: string;
             smartHomeState?: SmartHomeRemoteState;
             remoteState?: SmartHomeRemoteState;
@@ -3828,6 +4081,19 @@ export default function App() {
           if (msg.lastScanTimestamp) setLastScanTs(msg.lastScanTimestamp);
           if (msg.assistantAvatarUrl) setAssistantAvatarUrl(resolveAssistantAvatarSrc(msg.assistantAvatarUrl));
           setNasLastHeartbeat(msg.serverTime ?? new Date().toISOString());
+
+          const isExplicitCatalogOrHistoryPush =
+            msg.type === 'nas:catalog_updated' ||
+            msg.type === 'nas:history_updated' ||
+            msg.type === 'nas:scan_completed';
+          if (msg.catalogUpdatedAt || msg.historyUpdatedAt || isExplicitCatalogOrHistoryPush) {
+            syncServerIfRevisionChanged(
+              token,
+              msg.catalogUpdatedAt,
+              msg.historyUpdatedAt,
+              isExplicitCatalogOrHistoryPush
+            );
+          }
 
           if (
             msg.type === 'nas:notifications_updated' ||
@@ -3942,12 +4208,10 @@ export default function App() {
     const handleVisibilityChange = () => {
       if (disposed || document.visibilityState === 'hidden') return;
       const activeSocket = wsRef.current;
+      void pollNasStatusOnce(token);
       if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
         activeSocket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
       } else {
-        if (pollingTimer !== null) {
-          void pollNasStatusOnce(token);
-        }
         if (!activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
           retryAttempt = 0;
           connectWebSocket();
@@ -3957,17 +4221,23 @@ export default function App() {
 
     connectWebSocket();
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleVisibilityChange);
 
     return () => {
       disposed = true;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleVisibilityChange);
+      if (silentServerRefreshDeferredTimerRef.current !== null) {
+        window.clearTimeout(silentServerRefreshDeferredTimerRef.current);
+        silentServerRefreshDeferredTimerRef.current = null;
+      }
       clearTimers();
       if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
       }
     };
-  }, [token, pollNasStatusOnce]);
+  }, [token, pollNasStatusOnce, syncServerIfRevisionChanged, syncBridgeCatalogAndHistoryFromRemote, probeBridgeStatusOnce, effectiveBridgeHost, fallbackBuffer?.nasConnection?.backendPath, matchedProvisionedEntry?.backendPath]);
 
   // Eingehende Smart-Home-Befehle (Google Home / Alexa) auf aktive App-Wiedergabe anwenden
   useEffect(() => {
@@ -4881,7 +5151,8 @@ export default function App() {
   const handleSyncProgress = async (
     mediaId: string,
     watchedMinutes: number,
-    incrementEpisode = false
+    incrementEpisode = false,
+    options?: { keepPlayerOpen?: boolean; completed?: boolean }
   ) => {
     if (!token) return;
     const syncedItem = activePlayerItem?.id === mediaId ? activePlayerItem : undefined;
@@ -4898,8 +5169,15 @@ export default function App() {
           const matchedEp = item.episodes?.find(
             (ep) => ep.season === playedS && ep.episode === playedE
           );
-          const epDuration = activeEp?.durationMinutes || matchedEp?.durationMinutes || item.totalDurationMinutes || 42;
-          const epCompleted = incrementEpisode || watchedMinutes >= Math.max(1, epDuration - 5);
+          const epDuration = Math.max(
+            1,
+            activeEp?.durationMinutes || matchedEp?.durationMinutes || item.totalDurationMinutes || 42
+          );
+          const epCompleted = Boolean(
+            incrementEpisode ||
+              options?.completed ||
+              (watchedMinutes > 0 && watchedMinutes >= epDuration * 0.95)
+          );
           const nextEpisodes =
             item.episodes && item.episodes.length > 0
               ? item.episodes.map((ep) =>
@@ -4910,14 +5188,16 @@ export default function App() {
               : item.episodes;
           const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
             ...(item.episodeWatches ?? {}),
-            ...(incrementEpisode || watchedMinutes > 0
+            ...(epCompleted || watchedMinutes > 0
               ? {
                   [epKey]: {
                     season: playedS,
                     episode: playedE,
                     episodeTitle: activeEp?.title || matchedEp?.title || `Folge ${playedE}`,
                     episodeSummary: matchedEp?.summary,
-                    watchedMinutes: Math.max(1, watchedMinutes || epDuration),
+                    watchedMinutes: epCompleted
+                      ? epDuration
+                      : Math.max(1, watchedMinutes || epDuration),
                     watchedAt: nowIso,
                     watchedWithoutDate: false,
                     updatedAt: nowIso,
@@ -4927,13 +5207,16 @@ export default function App() {
           };
           const nasWatchedCount = nextEpisodes
             ? nextEpisodes.filter((ep) => ep.watched).length
-            : incrementEpisode
+            : epCompleted
               ? (item.episodesWatchedCount ?? 0) + 1
               : item.episodesWatchedCount;
           const extCount =
             item.watchedExternalSeasons?.reduce((s, ex) => s + Math.max(1, ex.episodeCount), 0) ?? 0;
-          const nextUnwatched = nextEpisodes?.find((ep) => !ep.watched);
-          const nextCurEp = incrementEpisode
+          const sortedEpisodes = nextEpisodes
+            ? [...nextEpisodes].sort((a, b) => a.season - b.season || a.episode - b.episode)
+            : [];
+          const nextUnwatched = sortedEpisodes.find((ep) => !ep.watched);
+          const nextCurEp = epCompleted
             ? nextUnwatched
               ? {
                   season: nextUnwatched.season,
@@ -4941,28 +5224,43 @@ export default function App() {
                   title: nextUnwatched.title,
                   durationMinutes: nextUnwatched.durationMinutes,
                 }
-              : item.currentEpisode
-                ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
-                : undefined
-            : item.currentEpisode;
+              : sortedEpisodes.length > 0
+                ? {
+                    season: sortedEpisodes[sortedEpisodes.length - 1].season,
+                    episode: sortedEpisodes[sortedEpisodes.length - 1].episode,
+                    title: sortedEpisodes[sortedEpisodes.length - 1].title,
+                    durationMinutes: sortedEpisodes[sortedEpisodes.length - 1].durationMinutes,
+                  }
+                : item.currentEpisode
+                  ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
+                  : undefined
+            : activeEp ?? item.currentEpisode;
           return {
             ...item,
             episodes: nextEpisodes,
             ...(Object.keys(nextEpisodeWatches).length > 0
               ? { episodeWatches: nextEpisodeWatches }
               : {}),
-            watchedMinutes,
+            watchedMinutes: epCompleted ? epDuration : watchedMinutes,
             episodesWatchedCount: nasWatchedCount + extCount,
             lastWatchedAt: nowIso,
             watchedWithoutDate: false,
+            watchUpdatedAt: nowIso,
             currentEpisode: nextCurEp,
           };
         }
+        const itemTotalDur = Math.max(1, item.totalDurationMinutes || 90);
+        const movieCompleted = Boolean(
+          options?.completed || (watchedMinutes > 0 && watchedMinutes >= itemTotalDur * 0.95)
+        );
         return {
           ...item,
-          watchedMinutes,
+          watchedMinutes: movieCompleted
+            ? itemTotalDur
+            : Math.max(0, Math.min(itemTotalDur, watchedMinutes)),
           lastWatchedAt: nowIso,
           watchedWithoutDate: false,
+          watchUpdatedAt: nowIso,
         };
       };
       const updatedCatalog = readLocalBridgeCatalog().map(applyProgressUpdate);
@@ -4976,17 +5274,26 @@ export default function App() {
       setLibraryItems((prev) => prev.map(applyProgressUpdate));
       setStatistics(buildBridgeStatistics(updatedCatalog, updatedHistory));
       setRecommendations(buildBridgeRecommendations(updatedCatalog, savedCollections));
+      const updatedTargetItem = updatedCatalog.find((c) => c.id === mediaId);
       setActivePlayerItem((prev) => {
         if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
           return prev;
+        }
+        if (options?.keepPlayerOpen) {
+          return {
+            ...prev,
+            watchedMinutes,
+          };
         }
         return {
           ...prev,
           watchedMinutes,
           currentEpisode:
-            incrementEpisode && prev.currentEpisode
-              ? { ...prev.currentEpisode, episode: prev.currentEpisode.episode + 1 }
-              : prev.currentEpisode,
+            incrementEpisode && updatedTargetItem?.currentEpisode
+              ? updatedTargetItem.currentEpisode
+              : incrementEpisode && prev.currentEpisode
+                ? { ...prev.currentEpisode, episode: prev.currentEpisode.episode + 1 }
+                : prev.currentEpisode,
         };
       });
       if (activeBridgeTarget) {
@@ -4996,35 +5303,43 @@ export default function App() {
         );
         const safeBridgeUser =
           bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
-        void writeFileToNasBridge({
-          ...activeBridgeTarget,
-          targetPath: `${backendRoot}/config/catalog.json`,
-          content: JSON.stringify(cleanCatalog, null, 2),
-          contentType: 'application/json; charset=utf-8',
-        }).catch(() => null);
-        void writeFileToNasBridge({
-          ...activeBridgeTarget,
-          targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
-          content: JSON.stringify(updatedHistory, null, 2),
-          contentType: 'application/json; charset=utf-8',
-        }).catch(() => null);
-        void writeFileToNasBridge({
-          ...activeBridgeTarget,
-          targetPath: `${backendRoot}/wal/watch-state.json`,
-          content: JSON.stringify(
-            {
-              mediaId,
-              watchedMinutes,
-              incrementEpisode,
-              season: activeEp?.season,
-              episode: activeEp?.episode,
-              updatedAt: nowIso,
-            },
-            null,
-            2
-          ),
-          contentType: 'application/json; charset=utf-8',
-        }).catch(() => null);
+        const writeJobs = [
+          writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: JSON.stringify(cleanCatalog, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null),
+          writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+            content: JSON.stringify(updatedHistory, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null),
+          writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/wal/watch-state.json`,
+            content: JSON.stringify(
+              {
+                mediaId,
+                watchedMinutes,
+                incrementEpisode,
+                completed: Boolean(options?.completed),
+                season: activeEp?.season,
+                episode: activeEp?.episode,
+                updatedAt: nowIso,
+              },
+              null,
+              2
+            ),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null),
+        ];
+        if (options?.completed || incrementEpisode) {
+          await Promise.allSettled(writeJobs);
+        } else {
+          void Promise.allSettled(writeJobs);
+        }
       }
       return;
     }
@@ -5038,16 +5353,23 @@ export default function App() {
         mediaId,
         watchedMinutes,
         incrementEpisode,
+        completed: Boolean(options?.completed),
         season: activeEp?.season,
         episode: activeEp?.episode,
         episodeTitle: activeEp?.title,
       }),
     });
     if (res.ok) {
-      await loadAllNasData(token);
+      await loadAllNasData(token, { silent: true });
       setActivePlayerItem((prev) => {
         if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
           return prev;
+        }
+        if (options?.keepPlayerOpen) {
+          return {
+            ...prev,
+            watchedMinutes,
+          };
         }
         return {
           ...prev,
@@ -5161,6 +5483,7 @@ export default function App() {
               watchedMinutes: nextMinutes,
               lastWatchedAt: nextLastWatchedAt,
               watchedWithoutDate: nextWithoutDate,
+              watchUpdatedAt: new Date().toISOString(),
               currentEpisode: nextUnwatched
                 ? {
                     season: nextUnwatched.season,
@@ -5264,6 +5587,7 @@ export default function App() {
               watchedMinutes: nextMinutes,
               lastWatchedAt: nextLastWatchedAt,
               watchedWithoutDate: nextWithoutDate,
+              watchUpdatedAt: new Date().toISOString(),
               currentEpisode: nextUnwatched
                 ? {
                     season: nextUnwatched.season,
@@ -5296,6 +5620,7 @@ export default function App() {
             watchedMinutes: nextMinutes,
             lastWatchedAt: watched ? resolvedIso : null,
             watchedWithoutDate: watched ? isWithoutDate : false,
+            watchUpdatedAt: new Date().toISOString(),
             episodes: nextEpisodes,
             ...(watched ? {} : { episodeWatches: undefined }),
             watchedExternalSeasons: nextExtSeasons,
@@ -5370,7 +5695,7 @@ export default function App() {
         }),
       });
       if (res.ok) {
-        await loadAllNasData(token);
+        await loadAllNasData(token, { silent: true });
         void updateOfflineDownloadWatchedState(mediaId, scope, watched, effectiveEpRef)
           .then(() => refreshOfflineDownloads())
           .catch(() => null);
@@ -6593,6 +6918,29 @@ export default function App() {
           folders: scanCfg.selectedFolders,
         });
         if (scanRes.ok) {
+          const bridgeUsername = currentBuf?.user?.username || user?.username || 'admin';
+          const backendRootForPreSync = (
+            hydratedBackendPath ||
+            currentBuf?.syncedBackendPath ||
+            matchedProvisionedEntry?.backendPath ||
+            conn?.backendPath ||
+            '/EntenCenter-Backend'
+          ).replace(/\/+$/, '');
+          const remotePreCatalogRes = await readFileFromNasBridge({
+            ...scanTarget,
+            targetPath: `${backendRootForPreSync}/config/catalog.json`,
+          }).catch(() => null);
+          if (remotePreCatalogRes?.ok && remotePreCatalogRes.content) {
+            try {
+              const parsedRemotePre = JSON.parse(remotePreCatalogRes.content) as NasMediaItem[];
+              if (Array.isArray(parsedRemotePre) && parsedRemotePre.length > 0) {
+                reconcileLocalBridgeCatalogWithRemote(parsedRemotePre, bridgeUsername);
+              }
+            } catch {
+              // Lokaler Stand bleibt Fallback
+            }
+          }
+
           const existing = readLocalBridgeCatalog().map((it) => {
             if (!it.nasPath) return it;
             const inferredMime = it.uploadedMimeType || inferMimeTypeFromPath(it.nasPath);
@@ -6603,7 +6951,6 @@ export default function App() {
               uploadedMimeType: inferredMime,
             };
           });
-          const bridgeUsername = currentBuf?.user?.username || user?.username || 'admin';
           // Vor dem Abgleich alle bereits gesehenen Titel in der löschresistenten Historie sichern
           syncBridgeWatchHistoryFromItems(existing, { username: bridgeUsername });
 
@@ -6616,6 +6963,7 @@ export default function App() {
               }
             }
           }
+          const scanNowIso = new Date().toISOString();
           const discoveredItems: NasMediaItem[] = [];
           for (const f of scanRes.files) {
             if (knownPaths.has(normalizeNasScanComparisonPath(f.path))) continue;
@@ -6624,7 +6972,8 @@ export default function App() {
             const mimeType = inferMimeTypeFromPath(f.name);
             const baseItem: NasMediaItem = {
               id: `nas-scan-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-              tmdbId: Math.floor(100000 + Math.random() * 800000),
+              tmdbId: 0,
+              tmdbVerified: false,
               title: f.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || f.name,
               kind: resolvedKind,
               genre:
@@ -6645,7 +6994,8 @@ export default function App() {
               watchedMinutes: 0,
               episodesWatchedCount: 0,
               lastWatchedAt: null,
-              addedAt: new Date().toISOString(),
+              addedAt: scanNowIso,
+              metadataUpdatedAt: scanNowIso,
               nasPath: f.path,
               fileFormat: f.name.split('.').pop()?.toUpperCase() || 'FILE',
               fileSize:
@@ -6870,10 +7220,21 @@ export default function App() {
     }
   };
 
+  const stripTokenParamForServer = useCallback((rawUrl?: string): string | undefined => {
+    if (!rawUrl || !rawUrl.trim()) return undefined;
+    const trimmed = rawUrl.trim();
+    if (!trimmed.includes('/api/nas/')) return trimmed;
+    const cleaned = trimmed
+      .replace(/([?&])token=[^&#]*&?/i, '$1')
+      .replace(/[?&]$/, '');
+    return cleaned;
+  }, []);
+
   const handleEnrichLibraryMetadata = useCallback(async () => {
     if (!token || enrichingMetadata || userRoleRef.current !== 'admin') return;
     setEnrichingMetadata(true);
     try {
+      const nowIso = new Date().toISOString();
       if (isLocalFallbackToken(token)) {
         const currentCatalog = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
         const secondaryRes = await runSecondaryTmdbMetadataBatch(currentCatalog, {
@@ -6883,9 +7244,10 @@ export default function App() {
         const musicResult = await enrichNasCatalogFromInternet(secondaryRes.items, 18, true);
         const totalChanged = secondaryRes.enrichedCount + musicResult.enrichedCount;
         if (totalChanged > 0) {
+          const updatedIdSet = new Set(secondaryRes.updatedItemIds);
           const cleanEnriched = groupAndNormalizeNasCatalog(
             stripEphemeralMediaUrlForCatalog(musicResult.items)
-          ).items;
+          ).items.map((it) => (updatedIdSet.has(it.id) ? { ...it, metadataUpdatedAt: nowIso } : it));
           saveLocalBridgeCatalog(cleanEnriched);
           setLibraryItems(
             cleanEnriched.map((it) => ({
@@ -6899,12 +7261,24 @@ export default function App() {
               /\/+$/,
               ''
             );
-            void writeFileToNasBridge({
-              ...activeBridgeTarget,
-              targetPath: `${backendRoot}/config/catalog.json`,
-              content: JSON.stringify(cleanEnriched, null, 2),
-              contentType: 'application/json; charset=utf-8',
-            }).catch(() => null);
+            await Promise.allSettled([
+              writeFileToNasBridge({
+                ...activeBridgeTarget,
+                targetPath: `${backendRoot}/config/catalog.json`,
+                content: JSON.stringify(cleanEnriched, null, 2),
+                contentType: 'application/json; charset=utf-8',
+              }),
+              writeFileToNasBridge({
+                ...activeBridgeTarget,
+                targetPath: `${backendRoot}/wal/sync-wal.json`,
+                content: JSON.stringify(
+                  { lastEvent: 'metadata-enriched', updatedAt: nowIso, updatedCount: totalChanged },
+                  null,
+                  2
+                ),
+                contentType: 'application/json; charset=utf-8',
+              }),
+            ]);
           }
           setFallbackSyncNotice(
             `${totalChanged} Titel erfolgreich mit deutschen Infos & Online-Covern ergänzt.`
@@ -6939,18 +7313,23 @@ export default function App() {
               u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
                 ? u.coverUrl
                 : withToken(u.coverUrl);
+            const resolvedCover = resolveEffectiveMediaCoverUrl({
+              id: u.id,
+              kind: u.kind,
+              coverUrl: nextItemCover,
+              customCoverUrl: nextCustom,
+              coverKey: u.coverKey,
+            });
             return [
               u.id,
               {
                 ...u,
-                coverUrl: resolveEffectiveMediaCoverUrl({
-                  id: u.id,
-                  kind: u.kind,
-                  coverUrl: nextItemCover,
-                  customCoverUrl: nextCustom,
-                  coverKey: u.coverKey,
-                }),
+                coverUrl: resolvedCover,
                 mediaUrl: withToken(u.mediaUrl),
+                episodes: u.episodes?.map((ep) => ({
+                  ...ep,
+                  screenshotUrl: ep.screenshotUrl || resolvedCover,
+                })),
               },
             ];
           })
@@ -6976,11 +7355,13 @@ export default function App() {
               prev.synopsis !== next.synopsis ||
               prev.coverUrl !== next.coverUrl ||
               prev.tmdbId !== next.tmdbId ||
+              prev.tmdbVerified !== next.tmdbVerified ||
               prev.genre !== next.genre ||
               prev.year !== next.year ||
               prev.releaseDate !== next.releaseDate ||
               prev.productionCountry !== next.productionCountry ||
-              (prev.coverCandidates?.length ?? 0) !== (next.coverCandidates?.length ?? 0))
+              (prev.coverCandidates?.length ?? 0) !== (next.coverCandidates?.length ?? 0) ||
+              (prev.episodes?.some((ep, idx) => ep.summary !== next.episodes?.[idx]?.summary || ep.title !== next.episodes?.[idx]?.title) ?? false))
           );
         });
         for (let i = 0; i < changedItems.length; i += 4) {
@@ -7000,8 +7381,8 @@ export default function App() {
                   releaseDate: it.releaseDate,
                   genre: it.genre,
                   synopsis: it.synopsis,
-                  coverUrl: it.coverUrl,
-                  coverCandidates: it.coverCandidates,
+                  coverUrl: stripTokenParamForServer(it.coverUrl),
+                  coverCandidates: it.coverCandidates?.map((c) => stripTokenParamForServer(c) ?? c),
                   director: it.director,
                   studio: it.studio,
                   productionCountry: it.productionCountry,
@@ -7010,6 +7391,11 @@ export default function App() {
                   fsk: it.fsk,
                   totalDurationMinutes: it.totalDurationMinutes,
                   tmdbId: it.tmdbId,
+                  tmdbVerified: it.tmdbVerified,
+                  episodes: it.episodes?.map((ep) => ({
+                    ...ep,
+                    screenshotUrl: stripTokenParamForServer(ep.screenshotUrl),
+                  })),
                 }),
               }).catch(() => null)
             )
@@ -7026,6 +7412,7 @@ export default function App() {
     effectiveSyncedBackendPath,
     libraryItems,
     authHeaders,
+    stripTokenParamForServer,
   ]);
 
   const handleBatchRefreshSelectedMetadata = useCallback(
@@ -7051,6 +7438,7 @@ export default function App() {
 
       setBatchEnrichingMetadata(true);
       try {
+        const nowIso = new Date().toISOString();
         if (isLocalFallbackToken(token)) {
           const currentCatalog = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
           const secondaryRes = await runSecondaryTmdbMetadataBatch(currentCatalog, {
@@ -7060,9 +7448,10 @@ export default function App() {
             forceRefresh: true,
           });
           if (secondaryRes.enrichedCount > 0) {
+            const updatedIdSet = new Set(secondaryRes.updatedItemIds);
             const cleanEnriched = groupAndNormalizeNasCatalog(
               stripEphemeralMediaUrlForCatalog(secondaryRes.items)
-            ).items;
+            ).items.map((it) => (updatedIdSet.has(it.id) ? { ...it, metadataUpdatedAt: nowIso } : it));
             saveLocalBridgeCatalog(cleanEnriched);
             setLibraryItems(
               cleanEnriched.map((it) => ({
@@ -7076,12 +7465,28 @@ export default function App() {
                 /\/+$/,
                 ''
               );
-              void writeFileToNasBridge({
-                ...activeBridgeTarget,
-                targetPath: `${backendRoot}/config/catalog.json`,
-                content: JSON.stringify(cleanEnriched, null, 2),
-                contentType: 'application/json; charset=utf-8',
-              }).catch(() => null);
+              await Promise.allSettled([
+                writeFileToNasBridge({
+                  ...activeBridgeTarget,
+                  targetPath: `${backendRoot}/config/catalog.json`,
+                  content: JSON.stringify(cleanEnriched, null, 2),
+                  contentType: 'application/json; charset=utf-8',
+                }),
+                writeFileToNasBridge({
+                  ...activeBridgeTarget,
+                  targetPath: `${backendRoot}/wal/sync-wal.json`,
+                  content: JSON.stringify(
+                    {
+                      lastEvent: 'metadata-batch-refresh',
+                      updatedAt: nowIso,
+                      updatedCount: secondaryRes.enrichedCount,
+                    },
+                    null,
+                    2
+                  ),
+                  contentType: 'application/json; charset=utf-8',
+                }),
+              ]);
             }
           }
           return {
@@ -7127,18 +7532,23 @@ export default function App() {
                   u.coverUrl && /^https?:\/\//i.test(u.coverUrl)
                     ? u.coverUrl
                     : withToken(u.coverUrl);
+                const resolvedCover = resolveEffectiveMediaCoverUrl({
+                  id: u.id,
+                  kind: u.kind,
+                  coverUrl: nextItemCover,
+                  customCoverUrl: nextCustom,
+                  coverKey: u.coverKey,
+                });
                 return [
                   u.id,
                   {
                     ...u,
-                    coverUrl: resolveEffectiveMediaCoverUrl({
-                      id: u.id,
-                      kind: u.kind,
-                      coverUrl: nextItemCover,
-                      customCoverUrl: nextCustom,
-                      coverKey: u.coverKey,
-                    }),
+                    coverUrl: resolvedCover,
                     mediaUrl: withToken(u.mediaUrl),
+                    episodes: u.episodes?.map((ep) => ({
+                      ...ep,
+                      screenshotUrl: ep.screenshotUrl || resolvedCover,
+                    })),
                   },
                 ];
               })
@@ -7180,6 +7590,7 @@ export default function App() {
                   prev.synopsis !== next.synopsis ||
                   prev.coverUrl !== next.coverUrl ||
                   prev.tmdbId !== next.tmdbId ||
+                  prev.tmdbVerified !== next.tmdbVerified ||
                   prev.genre !== next.genre ||
                   prev.year !== next.year ||
                   prev.releaseDate !== next.releaseDate ||
@@ -7189,7 +7600,8 @@ export default function App() {
                   prev.fsk !== next.fsk ||
                   prev.seriesStatus !== next.seriesStatus ||
                   prev.totalDurationMinutes !== next.totalDurationMinutes ||
-                  (prev.coverCandidates?.length ?? 0) !== (next.coverCandidates?.length ?? 0))
+                  (prev.coverCandidates?.length ?? 0) !== (next.coverCandidates?.length ?? 0) ||
+                  (prev.episodes?.some((ep, idx) => ep.summary !== next.episodes?.[idx]?.summary || ep.title !== next.episodes?.[idx]?.title) ?? false))
               );
             });
             for (let i = 0; i < changedItems.length; i += 4) {
@@ -7209,8 +7621,8 @@ export default function App() {
                       releaseDate: it.releaseDate,
                       genre: it.genre,
                       synopsis: it.synopsis,
-                      coverUrl: it.coverUrl,
-                      coverCandidates: it.coverCandidates,
+                      coverUrl: stripTokenParamForServer(it.coverUrl),
+                      coverCandidates: it.coverCandidates?.map((c) => stripTokenParamForServer(c) ?? c),
                       director: it.director,
                       studio: it.studio,
                       productionCountry: it.productionCountry,
@@ -7219,6 +7631,11 @@ export default function App() {
                       fsk: it.fsk,
                       totalDurationMinutes: it.totalDurationMinutes,
                       tmdbId: it.tmdbId,
+                      tmdbVerified: it.tmdbVerified,
+                      episodes: it.episodes?.map((ep) => ({
+                        ...ep,
+                        screenshotUrl: stripTokenParamForServer(ep.screenshotUrl),
+                      })),
                     }),
                   }).catch(() => null)
                 )
@@ -7244,14 +7661,15 @@ export default function App() {
       effectiveSyncedBackendPath,
       libraryItems,
       authHeaders,
+      stripTokenParamForServer,
     ]
   );
 
   const handleUpdateMediaMetadata = useCallback(
     async (mediaId: string, patch: Partial<NasMediaItem>) => {
       if (!token || userRoleRef.current !== 'admin') return;
+      const nowIso = new Date().toISOString();
       const {
-        episodes: _ignoreEps,
         nasPath: _ignoreNasPath,
         watchedMinutes: _ignoreWatchedMin,
         episodesWatchedCount: _ignoreEpWatched,
@@ -7260,11 +7678,41 @@ export default function App() {
         ...safePatch
       } = patch;
 
+      const serverSafePatch: Partial<NasMediaItem> = {
+        ...safePatch,
+        ...(safePatch.coverUrl !== undefined
+          ? { coverUrl: stripTokenParamForServer(safePatch.coverUrl) ?? safePatch.coverUrl }
+          : {}),
+        ...(safePatch.customCoverUrl !== undefined
+          ? {
+              customCoverUrl:
+                stripTokenParamForServer(safePatch.customCoverUrl) ?? safePatch.customCoverUrl,
+            }
+          : {}),
+        ...(safePatch.coverCandidates !== undefined
+          ? {
+              coverCandidates: safePatch.coverCandidates.map(
+                (c) => stripTokenParamForServer(c) ?? c
+              ),
+            }
+          : {}),
+        ...(safePatch.episodes !== undefined
+          ? {
+              episodes: safePatch.episodes.map((ep) => ({
+                ...ep,
+                screenshotUrl: stripTokenParamForServer(ep.screenshotUrl) ?? ep.screenshotUrl,
+              })),
+            }
+          : {}),
+        metadataUpdatedAt: nowIso,
+      };
+
       const mergePatchSafely = (item: NasMediaItem): NasMediaItem => {
         if (item.id !== mediaId) return item;
         return {
           ...item,
           ...safePatch,
+          metadataUpdatedAt: nowIso,
         };
       };
 
@@ -7284,12 +7732,24 @@ export default function App() {
         setRecommendations(buildBridgeRecommendations(cleanCatalog, savedCollections));
         if (activeBridgeTarget) {
           const backendRoot = activeMount.replace(/\/+$/, '');
-          void writeFileToNasBridge({
-            ...activeBridgeTarget,
-            targetPath: `${backendRoot}/config/catalog.json`,
-            content: JSON.stringify(cleanCatalog, null, 2),
-            contentType: 'application/json; charset=utf-8',
-          }).catch(() => null);
+          await Promise.allSettled([
+            writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/config/catalog.json`,
+              content: JSON.stringify(cleanCatalog, null, 2),
+              contentType: 'application/json; charset=utf-8',
+            }),
+            writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/wal/sync-wal.json`,
+              content: JSON.stringify(
+                { lastEvent: 'metadata-updated', mediaId, updatedAt: nowIso },
+                null,
+                2
+              ),
+              contentType: 'application/json; charset=utf-8',
+            }),
+          ]);
         }
         return;
       }
@@ -7302,7 +7762,7 @@ export default function App() {
             'Content-Type': 'application/json',
             ...authHeaders,
           },
-          body: JSON.stringify(safePatch),
+          body: JSON.stringify(serverSafePatch),
         });
         if (res.ok) {
           const data = (await res.json().catch(() => null)) as { item?: NasMediaItem } | null;
@@ -7325,6 +7785,7 @@ export default function App() {
       activeBridgeTarget,
       authHeaders,
       savedCollections,
+      stripTokenParamForServer,
     ]
   );
 
@@ -7343,9 +7804,12 @@ export default function App() {
       );
       if (!existingSet.has(coverUrl)) return;
 
+      const nowIso = new Date().toISOString();
       if (isLocalFallbackToken(token)) {
         const applyCover = (item: NasMediaItem): NasMediaItem =>
-          item.id === mediaId ? { ...item, coverUrl, customCoverUrl: coverUrl } : item;
+          item.id === mediaId
+            ? { ...item, coverUrl, customCoverUrl: coverUrl, metadataUpdatedAt: nowIso }
+            : item;
         const updatedCatalog = readLocalBridgeCatalog().map(applyCover);
         const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
         saveLocalBridgeCatalog(cleanCatalog);
@@ -7358,21 +7822,38 @@ export default function App() {
             nasMountPath ||
             '/EntenCenter-Backend';
           const backendRoot = activeMount.replace(/\/+$/, '');
-          void writeFileToNasBridge({
-            ...activeBridgeTarget,
-            targetPath: `${backendRoot}/config/catalog.json`,
-            content: JSON.stringify(cleanCatalog, null, 2),
-            contentType: 'application/json; charset=utf-8',
-          }).catch(() => null);
+          await Promise.allSettled([
+            writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/config/catalog.json`,
+              content: JSON.stringify(cleanCatalog, null, 2),
+              contentType: 'application/json; charset=utf-8',
+            }),
+            writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/wal/sync-wal.json`,
+              content: JSON.stringify(
+                { lastEvent: 'cover-selected', mediaId, updatedAt: nowIso },
+                null,
+                2
+              ),
+              contentType: 'application/json; charset=utf-8',
+            }),
+          ]);
         }
         return;
       }
 
       setLibraryItems((prev) =>
-        prev.map((it) => (it.id === mediaId ? { ...it, coverUrl, customCoverUrl: coverUrl } : it))
+        prev.map((it) =>
+          it.id === mediaId
+            ? { ...it, coverUrl, customCoverUrl: coverUrl, metadataUpdatedAt: nowIso }
+            : it
+        )
       );
 
       try {
+        const cleanCoverUrl = stripTokenParamForServer(coverUrl) ?? coverUrl;
         const res = await fetch(
           resolveNasUrl(`/api/nas/library/items/${encodeURIComponent(mediaId)}/select-cover`),
           {
@@ -7381,7 +7862,7 @@ export default function App() {
               'Content-Type': 'application/json',
               ...authHeaders,
             },
-            body: JSON.stringify({ coverUrl }),
+            body: JSON.stringify({ coverUrl: cleanCoverUrl }),
           }
         );
         if (res.ok) {
