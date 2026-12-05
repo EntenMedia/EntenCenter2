@@ -463,6 +463,7 @@ type ThemePresetId =
   | 'crimson-premiere'
   | 'amethyst-studio'
   | 'silver-glass'
+  | 'obsidian-gold'
   | 'light'
   | 'high-contrast';
 
@@ -474,7 +475,8 @@ type AutoThemeNightTarget =
   | 'emerald-vault'
   | 'crimson-premiere'
   | 'amethyst-studio'
-  | 'silver-glass';
+  | 'silver-glass'
+  | 'obsidian-gold';
 
 interface AutoThemeConfigRecord {
   mode: AutoThemeMode;
@@ -578,9 +580,10 @@ interface CustomThemePaletteRecord {
 }
 
 interface CustomThemeSettingsRecord {
-  activeFor: 'none' | 'design1' | 'design2';
+  activeFor: 'none' | 'design1' | 'design2' | 'design3';
   design1: CustomThemePaletteRecord;
   design2: CustomThemePaletteRecord;
+  design3: CustomThemePaletteRecord;
 }
 
 interface BatterySaverConfigRecord {
@@ -637,6 +640,15 @@ const DEFAULT_DESIGN2_PALETTE: CustomThemePaletteRecord = {
   border: '#94A3B8',
 };
 
+const DEFAULT_DESIGN3_PALETTE: CustomThemePaletteRecord = {
+  background: '#07090E',
+  sidebar: '#0B0E16',
+  surface: '#131722',
+  accent: '#F59E0B',
+  text: '#F8FAFC',
+  border: '#785A28',
+};
+
 function sanitizeHexColor(val: unknown, fallback: string): string {
   if (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim())) {
     return val.trim().toUpperCase();
@@ -662,11 +674,16 @@ function sanitizeCustomTheme(
   raw: Partial<CustomThemeSettingsRecord> | undefined | null
 ): CustomThemeSettingsRecord {
   const activeFor =
-    raw?.activeFor === 'design1' || raw?.activeFor === 'design2' ? raw.activeFor : 'none';
+    raw?.activeFor === 'design1' ||
+    raw?.activeFor === 'design2' ||
+    raw?.activeFor === 'design3'
+      ? raw.activeFor
+      : 'none';
   return {
     activeFor,
     design1: sanitizePalette(raw?.design1, DEFAULT_DESIGN1_PALETTE),
     design2: sanitizePalette(raw?.design2, DEFAULT_DESIGN2_PALETTE),
+    design3: sanitizePalette(raw?.design3, DEFAULT_DESIGN3_PALETTE),
   };
 }
 
@@ -677,6 +694,7 @@ const VALID_NIGHT_THEMES = new Set<AutoThemeNightTarget>([
   'crimson-premiere',
   'amethyst-studio',
   'silver-glass',
+  'obsidian-gold',
 ]);
 
 function sanitizeTimeHHMM(val: unknown, fallback: string): string {
@@ -748,6 +766,7 @@ const VALID_THEMES = new Set<ThemePresetId>([
   'crimson-premiere',
   'amethyst-studio',
   'silver-glass',
+  'obsidian-gold',
   'light',
   'high-contrast',
 ]);

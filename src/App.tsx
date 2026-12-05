@@ -56,6 +56,9 @@ import {
   ArrowRight,
   PanelLeftOpen,
   PanelLeftClose,
+  Settings,
+  Mic,
+  Send,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -438,7 +441,8 @@ function readStoredPreferences(): UserPreferences {
         ? {
             activeFor:
               parsed.customTheme.activeFor === 'design1' ||
-              parsed.customTheme.activeFor === 'design2'
+              parsed.customTheme.activeFor === 'design2' ||
+              parsed.customTheme.activeFor === 'design3'
                 ? parsed.customTheme.activeFor
                 : 'none',
             design1: {
@@ -448,6 +452,10 @@ function readStoredPreferences(): UserPreferences {
             design2: {
               ...DEFAULT_CUSTOM_THEME_SETTINGS.design2,
               ...(parsed.customTheme.design2 ?? {}),
+            },
+            design3: {
+              ...DEFAULT_CUSTOM_THEME_SETTINGS.design3,
+              ...(parsed.customTheme.design3 ?? {}),
             },
           }
         : DEFAULT_CUSTOM_THEME_SETTINGS,
@@ -1783,16 +1791,31 @@ export default function App() {
     [preferences.autoTheme, preferences.theme, autoThemeNowMs]
   );
 
+  const isDesign3 = useMemo(
+    () =>
+      autoThemeEvaluation.targetTheme === 'obsidian-gold' ||
+      (!autoThemeEvaluation.isAutoActive && preferences.customTheme?.activeFor === 'design3'),
+    [autoThemeEvaluation, preferences.customTheme?.activeFor]
+  );
+
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = autoThemeEvaluation.targetTheme;
+    root.dataset.designVariant = isDesign3 ? 'design3' : 'default';
     const custom = preferences.customTheme;
     if (
       !autoThemeEvaluation.isAutoActive &&
       custom &&
-      (custom.activeFor === 'design1' || custom.activeFor === 'design2')
+      (custom.activeFor === 'design1' ||
+        custom.activeFor === 'design2' ||
+        custom.activeFor === 'design3')
     ) {
-      const activePalette = custom.activeFor === 'design2' ? custom.design2 : custom.design1;
+      const activePalette =
+        custom.activeFor === 'design3'
+          ? custom.design3
+          : custom.activeFor === 'design2'
+            ? custom.design2
+            : custom.design1;
       root.dataset.customTheme = custom.activeFor;
       root.style.setProperty('--mc-custom-bg', activePalette.background);
       root.style.setProperty('--mc-custom-sidebar', activePalette.sidebar);
@@ -1809,7 +1832,7 @@ export default function App() {
       root.style.removeProperty('--mc-custom-text');
       root.style.removeProperty('--mc-custom-border');
     }
-  }, [autoThemeEvaluation, preferences.customTheme]);
+  }, [autoThemeEvaluation, preferences.customTheme, isDesign3]);
 
   // Device display & TV overscan CSS vars are synced automatically via useDeviceDisplay() above.
 
@@ -1836,6 +1859,12 @@ export default function App() {
   const [pendingLibraryDetail, setPendingLibraryDetail] = useState<{
     mediaId: string;
     season?: number;
+    nonce: number;
+  } | null>(null);
+  const [sidebarAskDuckQuery, setSidebarAskDuckQuery] = useState('');
+  const [pendingAskDuckRequest, setPendingAskDuckRequest] = useState<{
+    query: string;
+    triggerVoice?: boolean;
     nonce: number;
   } | null>(null);
 
@@ -8293,6 +8322,31 @@ export default function App() {
   const handleOpenFilmStartsSection = useCallback(() => setSection('filmstarts'), []);
   const handleOpenAssistantSection = useCallback(() => setSection('chat'), []);
   const handleOpenProfileSection = useCallback(() => setSection('profile'), []);
+  const handleOpenDownloadsSection = useCallback(() => setSection('downloads'), []);
+  const handleOpenStatisticsSection = useCallback(() => setSection('statistics'), []);
+
+  const handleSidebarAskDuckSubmit = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const trimmed = sidebarAskDuckQuery.trim();
+      if (!trimmed) {
+        setSection('library');
+        setPendingAskDuckRequest({ query: '', nonce: Date.now() });
+        scrollViewportToTop();
+        return;
+      }
+      setSection('library');
+      setPendingAskDuckRequest({ query: trimmed, nonce: Date.now() });
+      scrollViewportToTop();
+    },
+    [sidebarAskDuckQuery, scrollViewportToTop]
+  );
+
+  const handleSidebarAskDuckVoice = useCallback(() => {
+    setSection('library');
+    setPendingAskDuckRequest({ query: '', triggerVoice: true, nonce: Date.now() });
+    scrollViewportToTop();
+  }, [scrollViewportToTop]);
 
   if (!token || !user) {
     return (
@@ -8460,13 +8514,17 @@ export default function App() {
               className={`relative w-full ${
                 iconOnly
                   ? 'h-11 px-2 rounded-xl flex items-center justify-center'
-                  : 'px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 whitespace-nowrap'
+                  : 'px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center justify-between gap-2 whitespace-nowrap'
               } transition-colors ${
                 hasActiveChild
-                  ? 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
-                  : isMobile
-                    ? 'text-slate-300 hover:bg-slate-800'
-                    : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+                  ? isDesign3
+                    ? 'mc-d3-nav-btn border-amber-400/50 text-amber-300'
+                    : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                  : isDesign3
+                    ? 'mc-d3-nav-btn text-slate-200 hover:text-white'
+                    : isMobile
+                      ? 'text-slate-300 hover:bg-slate-800'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
               }`}
             >
               {iconOnly ? (
@@ -8529,10 +8587,14 @@ export default function App() {
                             : 'px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 whitespace-nowrap'
                       } transition-colors ${
                         childActive
-                          ? 'bg-amber-400 text-slate-950 font-semibold'
-                          : isMobile
-                            ? 'text-slate-300 hover:bg-slate-800'
-                            : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+                          ? isDesign3
+                            ? 'mc-d3-nav-btn-active text-slate-950 font-semibold'
+                            : 'bg-amber-400 text-slate-950 font-semibold'
+                          : isDesign3
+                            ? 'text-slate-300 hover:text-amber-300 hover:bg-slate-800/60'
+                            : isMobile
+                              ? 'text-slate-300 hover:bg-slate-800'
+                              : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
                       }`}
                     >
                       <ChildIcon className={`${displayInfo.isTv ? 'w-5 h-5' : 'w-4 h-4'} shrink-0`} />
@@ -8566,13 +8628,17 @@ export default function App() {
                 : 'h-11 px-2 rounded-xl flex items-center justify-center'
               : displayInfo.isTv
                 ? 'px-4 py-3 rounded-xl text-base font-medium flex items-center justify-between gap-2 whitespace-nowrap'
-                : 'px-3.5 py-2.5 rounded-lg text-sm font-medium flex items-center justify-between gap-2 whitespace-nowrap'
+                : 'px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center justify-between gap-2 whitespace-nowrap'
           } transition-colors ${
             active
-              ? 'bg-amber-400 text-slate-950 font-semibold'
-              : isMobile
-                ? 'text-slate-300 hover:bg-slate-800'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+              ? isDesign3
+                ? 'mc-d3-nav-btn-active text-slate-950 font-semibold'
+                : 'bg-amber-400 text-slate-950 font-semibold'
+              : isDesign3
+                ? 'mc-d3-nav-btn text-slate-200 hover:text-white'
+                : isMobile
+                  ? 'text-slate-300 hover:bg-slate-800'
+                  : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
           }`}
         >
           {iconOnly ? (
@@ -8659,9 +8725,16 @@ export default function App() {
               className={`${displayInfo.isTv ? 'w-10 h-10' : 'w-9 h-9'} rounded-lg object-cover border border-slate-700 shrink-0`}
             />
             {!isDesktopSidebarCollapsed && (
-              <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap truncate">
-                EntenCenter
-              </span>
+              <div className="min-w-0">
+                <span className="block font-display text-lg font-bold tracking-tight text-white whitespace-nowrap truncate">
+                  EntenCenter
+                </span>
+                {isDesign3 && (
+                  <span className="block text-[10px] font-medium text-amber-300/85 truncate leading-tight">
+                    Deine persönliche Medienzentrale
+                  </span>
+                )}
+              </div>
             )}
           </button>
 
@@ -8691,12 +8764,87 @@ export default function App() {
               ? displayInfo.tvScaleTier === 'compact'
                 ? 'py-2.5 space-y-1.5'
                 : 'py-5 space-y-2'
-              : 'py-5 space-y-1'
+              : isDesign3
+                ? 'py-4 space-y-1.5'
+                : 'py-5 space-y-1'
           } overflow-y-auto`}
           aria-label="Hauptnavigation"
         >
           {renderNavItems(false)}
         </nav>
+
+        {/* Design 3: Kompaktes "Frag die Ente"-Dock links unter dem Menü */}
+        {isDesign3 &&
+          !isDesktopSidebarCollapsed &&
+          !displayInfo.isTv &&
+          preferences.duckAssistantEnabled !== false && (
+            <div className="px-3 pb-3">
+              <form
+                onSubmit={handleSidebarAskDuckSubmit}
+                className="mc-d3-gold-frame rounded-2xl bg-[#111521]/95 border p-3 space-y-2.5"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <img
+                    src={assistantAvatarUrl}
+                    alt="Frag die Ente"
+                    referrerPolicy="no-referrer"
+                    decoding="async"
+                    className="w-9 h-9 rounded-full object-cover border border-amber-400/60 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <p className="font-display text-xs font-bold text-amber-300 truncate">
+                      Frag die Ente
+                    </p>
+                    <p className="text-[10px] text-slate-300 leading-tight truncate">
+                      Deine KI-Assistentin für alle Fragen
+                    </p>
+                  </div>
+                </div>
+
+                <input
+                  type="text"
+                  value={sidebarAskDuckQuery}
+                  onChange={(e) => setSidebarAskDuckQuery(e.target.value)}
+                  placeholder="Stelle deine Frage …"
+                  aria-label="Frag die Ente Schnellsuche"
+                  className="w-full px-3 py-2 rounded-xl bg-[#07090E] border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                />
+
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={handleSidebarAskDuckVoice}
+                    title="Per Mikrofon fragen"
+                    aria-label="Per Mikrofon fragen"
+                    className="w-9 h-8 rounded-lg bg-[#07090E] hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-amber-300 flex items-center justify-center transition-colors"
+                  >
+                    <Mic className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSection('library');
+                      setPendingAskDuckRequest({
+                        query: sidebarAskDuckQuery.trim(),
+                        nonce: Date.now(),
+                      });
+                    }}
+                    className="text-[11px] font-medium text-slate-300 hover:text-amber-300 transition-colors truncate"
+                  >
+                    Alle Optionen
+                  </button>
+                  <button
+                    type="submit"
+                    aria-label="Ente fragen absenden"
+                    title="Frage an die Ente senden"
+                    className="w-9 h-8 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center transition-colors shrink-0"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
 
         {/* Benutzer & manuelle Abmeldung */}
         <div className={`${isDesktopSidebarCollapsed ? 'p-2.5' : 'p-4'} border-t border-slate-800/80`}>
@@ -9084,7 +9232,19 @@ export default function App() {
               )}
             </button>
 
-            <LiveClockBadge variant="header" />
+            <LiveClockBadge variant="header" showDate={isDesign3} />
+
+            {isDesign3 && (
+              <button
+                type="button"
+                onClick={() => navigateToSection('profile')}
+                aria-label="Profil & Design-Einstellungen öffnen"
+                title="Profil & Design-Einstellungen"
+                className="p-2 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-amber-400 hover:text-amber-300 transition-colors shrink-0"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </header>
 
@@ -9954,6 +10114,13 @@ export default function App() {
               batterySaverReducePolling={batterySaverStatus.reduceUiPolling}
               pendingDetailRequest={pendingLibraryDetail}
               onConsumePendingDetailRequest={() => setPendingLibraryDetail(null)}
+              isDesign3={isDesign3}
+              userDisplayName={user.displayName || user.username}
+              offlineDownloadsCount={offlineDownloadsList.length}
+              onOpenDownloads={handleOpenDownloadsSection}
+              onOpenStatistics={handleOpenStatisticsSection}
+              pendingAskDuckRequest={pendingAskDuckRequest}
+              onConsumePendingAskDuckRequest={() => setPendingAskDuckRequest(null)}
             />
           )}
 

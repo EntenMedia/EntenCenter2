@@ -6,6 +6,7 @@ interface LiveClockBadgeProps {
   variant?: 'header' | 'player';
   sizeMode?: 'tv' | 'mobile' | 'default';
   remainingSeconds?: number | null;
+  showDate?: boolean;
   className?: string;
 }
 
@@ -13,6 +14,7 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
   variant = 'header',
   sizeMode = 'default',
   remainingSeconds = null,
+  showDate = false,
   className = '',
 }) => {
   const batterySaver = useBatterySaverRuntime();
@@ -70,6 +72,16 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
         day: '2-digit',
         month: '2-digit',
         year: 'numeric',
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [dayKey]
+  );
+  const shortDateLabel = useMemo(
+    () =>
+      new Date(now.getFullYear(), now.getMonth(), now.getDate()).toLocaleDateString('de-DE', {
+        weekday: 'short',
+        day: 'numeric',
+        month: 'short',
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [dayKey]
@@ -133,10 +145,16 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
       className={`px-3 py-2 rounded-lg bg-[#121722] border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-2 whitespace-nowrap shrink-0 ${className}`}
     >
       <Clock className="w-4 h-4 text-amber-400 shrink-0" />
-      <span className="font-mono tabular-nums font-semibold tracking-tight">
-        {currentTimeHm}
-      </span>
-      <span className="hidden md:inline text-slate-400">Uhr</span>
+      <div className="flex items-center gap-1.5 leading-none">
+        <span className="font-mono tabular-nums font-semibold tracking-tight">
+          {currentTimeHm}
+        </span>
+        {showDate ? (
+          <span className="hidden md:inline text-[11px] text-slate-400">{shortDateLabel}</span>
+        ) : (
+          <span className="hidden md:inline text-slate-400">Uhr</span>
+        )}
+      </div>
     </time>
   );
 });

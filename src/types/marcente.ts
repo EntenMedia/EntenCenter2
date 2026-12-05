@@ -719,6 +719,7 @@ export type ThemePresetId =
   | 'crimson-premiere'
   | 'amethyst-studio'
   | 'silver-glass'
+  | 'obsidian-gold'
   | 'light'
   | 'high-contrast';
 
@@ -730,7 +731,8 @@ export type AutoThemeNightTarget =
   | 'emerald-vault'
   | 'crimson-premiere'
   | 'amethyst-studio'
-  | 'silver-glass';
+  | 'silver-glass'
+  | 'obsidian-gold';
 
 export interface AutoThemeConfig {
   mode: AutoThemeMode;
@@ -766,9 +768,10 @@ export interface CustomThemePalette {
 }
 
 export interface CustomThemeSettings {
-  activeFor: 'none' | 'design1' | 'design2';
+  activeFor: 'none' | 'design1' | 'design2' | 'design3';
   design1: CustomThemePalette;
   design2: CustomThemePalette;
+  design3: CustomThemePalette;
 }
 
 export const DEFAULT_DESIGN1_CUSTOM_PALETTE: CustomThemePalette = {
@@ -789,10 +792,20 @@ export const DEFAULT_DESIGN2_CUSTOM_PALETTE: CustomThemePalette = {
   border: '#94A3B8',
 };
 
+export const DEFAULT_DESIGN3_CUSTOM_PALETTE: CustomThemePalette = {
+  background: '#07090E',
+  sidebar: '#0B0E16',
+  surface: '#131722',
+  accent: '#F59E0B',
+  text: '#F8FAFC',
+  border: '#785A28',
+};
+
 export const DEFAULT_CUSTOM_THEME_SETTINGS: CustomThemeSettings = {
   activeFor: 'none',
   design1: DEFAULT_DESIGN1_CUSTOM_PALETTE,
   design2: DEFAULT_DESIGN2_CUSTOM_PALETTE,
+  design3: DEFAULT_DESIGN3_CUSTOM_PALETTE,
 };
 
 export type HomeRowKey =

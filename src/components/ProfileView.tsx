@@ -76,6 +76,7 @@ import {
   DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_DESIGN1_CUSTOM_PALETTE,
   DEFAULT_DESIGN2_CUSTOM_PALETTE,
+  DEFAULT_DESIGN3_CUSTOM_PALETTE,
   DEFAULT_TV_HOME_ROW_ORDER,
   DEFAULT_USER_PREFERENCES,
   DiscoveredNasDevice,
@@ -228,7 +229,7 @@ interface ProfileViewProps {
 
 const THEME_OPTIONS: Array<{
   id: ThemePresetId;
-  group: 'design1' | 'design2' | 'daylight';
+  group: 'design1' | 'design2' | 'design3' | 'daylight';
   name: string;
   description: string;
   bgHex: string;
@@ -290,6 +291,15 @@ const THEME_OPTIONS: Array<{
     accentHex: '#E2E8F0',
   },
   {
+    id: 'obsidian-gold',
+    group: 'design3',
+    name: 'Design 3 — Kino Royale',
+    description: 'Obsidian, warmes Gold & Kachel-Cockpit',
+    bgHex: '#07090E',
+    surfaceHex: '#131722',
+    accentHex: '#F59E0B',
+  },
+  {
     id: 'light',
     group: 'daylight',
     name: 'Light Mode (Tageslicht)',
@@ -311,9 +321,10 @@ const THEME_OPTIONS: Array<{
 
 const DESIGN_1_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design1');
 const DESIGN_2_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design2');
+const DESIGN_3_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design3');
 const DAYLIGHT_THEMES = THEME_OPTIONS.filter((t) => t.group === 'daylight');
 const NIGHT_DARK_THEMES = THEME_OPTIONS.filter(
-  (t) => t.group === 'design1' || t.group === 'design2'
+  (t) => t.group === 'design1' || t.group === 'design2' || t.group === 'design3'
 );
 
 const CUSTOM_COLOR_COMPONENTS: Array<{
@@ -602,9 +613,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [openCustomPicker, setOpenCustomPicker] = useState<{
     design1: boolean;
     design2: boolean;
+    design3: boolean;
   }>({
     design1: preferences.customTheme?.activeFor === 'design1',
     design2: preferences.customTheme?.activeFor === 'design2',
+    design3: preferences.customTheme?.activeFor === 'design3',
   });
   const [hexDrafts, setHexDrafts] = useState<Record<string, string>>({});
   const customSaveTimerRef = useRef<number | null>(null);
@@ -2167,6 +2180,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ...DEFAULT_DESIGN2_CUSTOM_PALETTE,
       ...(preferences.customTheme?.design2 ?? {}),
     },
+    design3: {
+      ...DEFAULT_DESIGN3_CUSTOM_PALETTE,
+      ...(preferences.customTheme?.design3 ?? {}),
+    },
   };
 
   const autoThemeConfig: AutoThemeConfig = normalizeAutoThemeConfig(
@@ -2326,7 +2343,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     );
   };
 
-  const resolveBaseThemeForTarget = (target: 'design1' | 'design2'): ThemePresetId => {
+  const resolveBaseThemeForTarget = (target: 'design1' | 'design2' | 'design3'): ThemePresetId => {
+    if (target === 'design3') return 'obsidian-gold';
     if (target === 'design2') return 'silver-glass';
     return DESIGN_1_THEMES.some((t) => t.id === preferences.theme)
       ? preferences.theme
@@ -2365,10 +2383,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }, 260);
   };
 
-  const handleActivateCustomDesign = (target: 'design1' | 'design2') => {
+  const handleActivateCustomDesign = (target: 'design1' | 'design2' | 'design3') => {
     setOpenCustomPicker((prev) => ({ ...prev, [target]: true }));
     const nextTheme = resolveBaseThemeForTarget(target);
-    const label = target === 'design2' ? 'Design 2 (Glassy)' : 'Design 1';
+    const label =
+      target === 'design3'
+        ? 'Design 3 (Kino Royale)'
+        : target === 'design2'
+          ? 'Design 2 (Glassy)'
+          : 'Design 1';
     const nextAuto =
       autoThemeConfig.mode !== 'off'
         ? { ...autoThemeConfig, mode: 'off' as const }
@@ -2388,7 +2411,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const handleUpdateCustomColor = (
-    target: 'design1' | 'design2',
+    target: 'design1' | 'design2' | 'design3',
     key: keyof CustomThemePalette,
     rawHex: string,
     immediate = false
@@ -2425,7 +2448,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
     const componentLabel =
       CUSTOM_COLOR_COMPONENTS.find((item) => item.key === key)?.label ?? 'Komponente';
-    const designLabel = target === 'design2' ? 'Design 2' : 'Design 1';
+    const designLabel =
+      target === 'design3' ? 'Design 3' : target === 'design2' ? 'Design 2' : 'Design 1';
     const noticeText = `${designLabel}: Farbe für „${componentLabel}“ (${normalized}) gespeichert.`;
 
     if (immediate) {
@@ -2439,9 +2463,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  const handleResetCustomColors = (target: 'design1' | 'design2') => {
+  const handleResetCustomColors = (target: 'design1' | 'design2' | 'design3') => {
     const defaultPalette =
-      target === 'design2' ? DEFAULT_DESIGN2_CUSTOM_PALETTE : DEFAULT_DESIGN1_CUSTOM_PALETTE;
+      target === 'design3'
+        ? DEFAULT_DESIGN3_CUSTOM_PALETTE
+        : target === 'design2'
+          ? DEFAULT_DESIGN2_CUSTOM_PALETTE
+          : DEFAULT_DESIGN1_CUSTOM_PALETTE;
     setHexDrafts((prev) => {
       const next = { ...prev };
       for (const comp of CUSTOM_COLOR_COMPONENTS) {
@@ -2451,7 +2479,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     });
 
     const nextTheme = resolveBaseThemeForTarget(target);
-    const label = target === 'design2' ? 'Design 2' : 'Design 1';
+    const label =
+      target === 'design3' ? 'Design 3' : target === 'design2' ? 'Design 2' : 'Design 1';
     void persistPreferences(
       {
         ...preferences,
@@ -2842,7 +2871,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ? 'Design 1 · Freie Farbauswahl'
       : customThemeSettings.activeFor === 'design2'
         ? 'Design 2 · Freie Farbauswahl'
-        : (THEME_OPTIONS.find((t) => t.id === preferences.theme)?.name ?? 'Cinema Gold');
+        : customThemeSettings.activeFor === 'design3'
+          ? 'Design 3 · Freie Farbauswahl'
+          : (THEME_OPTIONS.find((t) => t.id === preferences.theme)?.name ?? 'Cinema Gold');
 
   return (
     <div className="max-w-5xl mx-auto space-y-5">
@@ -3936,7 +3967,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </p>
                 </div>
                 {((DESIGN_1_THEMES.some((t) => t.id === autoThemeEval.targetTheme) &&
-                  customThemeSettings.activeFor !== 'design2') ||
+                  customThemeSettings.activeFor !== 'design2' &&
+                  customThemeSettings.activeFor !== 'design3') ||
                   (!autoThemeEval.isAutoActive && customThemeSettings.activeFor === 'design1')) && (
                   <span className="text-[11px] font-semibold text-amber-400">Aktiv</span>
                 )}
@@ -4195,7 +4227,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </p>
                 </div>
                 {((DESIGN_2_THEMES.some((t) => t.id === autoThemeEval.targetTheme) &&
-                  customThemeSettings.activeFor !== 'design1') ||
+                  customThemeSettings.activeFor !== 'design1' &&
+                  customThemeSettings.activeFor !== 'design3') ||
                   (!autoThemeEval.isAutoActive && customThemeSettings.activeFor === 'design2')) && (
                   <span className="text-[11px] font-semibold text-slate-200">Aktiv</span>
                 )}
@@ -4429,6 +4462,266 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                                         selected
                                           ? 'border-white ring-2 ring-slate-200/90 scale-105'
                                           : 'border-white/20'
+                                      }`}
+                                      style={{ backgroundColor: swatchHex }}
+                                    />
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Bereich Design 3: Obsidian, warmes Gold & Kachel-Cockpit + Freie Farbauswahl */}
+            <div className="rounded-xl bg-gradient-to-br from-[#121622] via-[#0B0E16] to-[#07090E] border border-amber-400/35 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="font-display text-xs sm:text-sm font-semibold text-amber-300">
+                    Design 3
+                  </h4>
+                  <p className="text-[11px] text-slate-300">
+                    Obsidian, warmes Gold &amp; Kachel-Cockpit mit „Frag die Ente“-Sidebar-Dock &amp; freier Farbauswahl
+                  </p>
+                </div>
+                {((DESIGN_3_THEMES.some((t) => t.id === autoThemeEval.targetTheme) &&
+                  customThemeSettings.activeFor !== 'design1' &&
+                  customThemeSettings.activeFor !== 'design2') ||
+                  (!autoThemeEval.isAutoActive && customThemeSettings.activeFor === 'design3')) && (
+                  <span className="text-[11px] font-semibold text-amber-300">Aktiv</span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {DESIGN_3_THEMES.map((themeOpt) => {
+                  const active =
+                    !autoThemeEval.isAutoActive &&
+                    preferences.theme === themeOpt.id &&
+                    customThemeSettings.activeFor === 'none';
+                  const autoApplied =
+                    autoThemeEval.isAutoActive && autoThemeEval.targetTheme === themeOpt.id;
+                  return (
+                    <button
+                      key={themeOpt.id}
+                      type="button"
+                      onClick={() => handleSelectTheme(themeOpt.id)}
+                      aria-pressed={active || autoApplied}
+                      className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors ${
+                        active || autoApplied
+                          ? 'bg-[#111521] border-amber-400 text-white shadow-[0_0_24px_-10px_rgba(245,158,11,0.55)]'
+                          : 'bg-[#07090E]/85 border-amber-500/25 hover:border-amber-400/60 text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-amber-400/40 shrink-0"
+                          style={{ backgroundColor: themeOpt.bgHex }}
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm border border-amber-300/25"
+                            style={{ backgroundColor: themeOpt.surfaceHex }}
+                          />
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm"
+                            style={{ backgroundColor: themeOpt.accentHex }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {themeOpt.name}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {themeOpt.description}
+                          </p>
+                        </div>
+                      </div>
+                      {(active || autoApplied) && (
+                        <span className="text-[11px] font-semibold text-amber-300 whitespace-nowrap shrink-0">
+                          {autoApplied ? 'Auto aktiv' : 'Aktiv'}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Freie Farbauswahl für Design 3 */}
+              {(() => {
+                const target = 'design3' as const;
+                const isCustomActive = customThemeSettings.activeFor === target;
+                const palette = customThemeSettings.design3;
+                const isExpanded = openCustomPicker.design3;
+                return (
+                  <div
+                    className={`rounded-xl border transition-colors ${
+                      isCustomActive
+                        ? 'bg-[#111521] border-amber-400/80'
+                        : 'bg-[#07090E]/80 border-amber-500/25'
+                    }`}
+                  >
+                    <div className="p-3.5 flex flex-wrap items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenCustomPicker((prev) => ({
+                            ...prev,
+                            design3: !prev.design3,
+                          }))
+                        }
+                        aria-expanded={isExpanded}
+                        className="flex items-center gap-3 text-left min-w-0 flex-1"
+                      >
+                        <div
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-amber-400/35 shrink-0"
+                          style={{ backgroundColor: palette.background }}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: palette.sidebar }}
+                          />
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: palette.surface }}
+                          />
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: palette.accent }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-white">
+                              Freie Farbauswahl
+                            </span>
+                            {isCustomActive && (
+                              <span className="text-[10px] font-semibold text-amber-300">
+                                Aktiv
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            Alle 6 Cockpit-Komponenten von Design 3 frei über die komplette Farbpalette einfärben
+                          </p>
+                        </div>
+                        <ChevronDown
+                          className={`w-4 h-4 text-slate-300 shrink-0 transition-transform ${
+                            isExpanded ? 'rotate-180 text-amber-400' : ''
+                          }`}
+                        />
+                      </button>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleActivateCustomDesign(target)}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1.5 ${
+                            isCustomActive
+                              ? 'bg-amber-400 text-slate-950 border-amber-400'
+                              : 'bg-[#111521] hover:bg-slate-800 text-slate-100 border-amber-400/35'
+                          }`}
+                        >
+                          <Pipette className="w-3 h-3" />
+                          {isCustomActive ? 'Aktiviert' : 'Aktivieren'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleResetCustomColors(target)}
+                          title="Standardfarben für Design 3 wiederherstellen"
+                          className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-[#0B0E16] hover:bg-slate-800 text-slate-300 border border-slate-700 inline-flex items-center gap-1 transition-colors"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Standard
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="px-3.5 pb-3.5 pt-3 border-t border-amber-500/20 grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {CUSTOM_COLOR_COMPONENTS.map((comp) => {
+                          const currentHex = palette[comp.key];
+                          const draftKey = `${target}_${comp.key}`;
+                          const inputVal = hexDrafts[draftKey] ?? currentHex;
+                          return (
+                            <div
+                              key={comp.key}
+                              className="p-3 rounded-xl bg-[#111521]/90 border border-amber-500/20 space-y-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-white truncate">
+                                    {comp.label}
+                                  </p>
+                                  <p className="text-[10px] text-slate-400 truncate">
+                                    {comp.description}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <label
+                                    title={`${comp.label}: Farbpalette öffnen`}
+                                    className="relative w-8 h-8 rounded-lg border border-amber-400/40 overflow-hidden cursor-pointer shadow-inner shrink-0"
+                                    style={{ backgroundColor: currentHex }}
+                                  >
+                                    <input
+                                      type="color"
+                                      value={currentHex}
+                                      onChange={(e) =>
+                                        handleUpdateCustomColor(
+                                          target,
+                                          comp.key,
+                                          e.target.value,
+                                          false
+                                        )
+                                      }
+                                      aria-label={`${comp.label} Farbwähler`}
+                                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                                    />
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={inputVal}
+                                    onChange={(e) =>
+                                      handleUpdateCustomColor(
+                                        target,
+                                        comp.key,
+                                        e.target.value,
+                                        false
+                                      )
+                                    }
+                                    maxLength={7}
+                                    spellCheck={false}
+                                    aria-label={`${comp.label} Hex-Wert`}
+                                    className="w-[78px] px-2 py-1.5 rounded-lg bg-[#07090E] border border-amber-500/30 text-[11px] font-mono uppercase text-slate-200 focus:outline-none focus:border-amber-400"
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-12 gap-1">
+                                {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
+                                  const selected =
+                                    currentHex.toUpperCase() === swatchHex.toUpperCase();
+                                  return (
+                                    <button
+                                      key={swatchHex}
+                                      type="button"
+                                      onClick={() =>
+                                        handleUpdateCustomColor(
+                                          target,
+                                          comp.key,
+                                          swatchHex,
+                                          true
+                                        )
+                                      }
+                                      title={`${comp.label}: ${swatchHex}`}
+                                      aria-label={`${comp.label} ${swatchHex}`}
+                                      className={`h-5 rounded-md border transition-transform hover:scale-110 ${
+                                        selected
+                                          ? 'border-white ring-2 ring-amber-400/80 scale-105'
+                                          : 'border-white/15'
                                       }`}
                                       style={{ backgroundColor: swatchHex }}
                                     />
