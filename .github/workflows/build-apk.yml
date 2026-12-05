@@ -17,6 +17,14 @@ on:
       - 'gradlew'
       - '.github/workflows/build-apk.yml'
 
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: android-debug-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -120,9 +128,49 @@ jobs:
             exit 1
           fi
           apksigner verify --verbose --print-certs "$DEBUG_APK"
+          echo "DEBUG_APK_PATH=$DEBUG_APK" >> "$GITHUB_ENV"
+
+      - name: Debug-APK als GitHub Release bereitstellen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RELEASE_TAG="latest-debug-apk"
+          NOTES="Automatisch gebaute Debug-APK (Run #${GITHUB_RUN_NUMBER})."
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "EntenCenter Latest Debug APK" \
+              --notes "$NOTES" \
+              --prerelease \
+              --target "${GITHUB_SHA}"
+          else
+            gh release edit "$RELEASE_TAG" \
+              --title "EntenCenter Latest Debug APK" \
+              --notes "$NOTES" \
+              --prerelease || true
+          fi
+          gh release upload "$RELEASE_TAG" "${DEBUG_APK_PATH}" --clobber
+          {
+            echo "### Debug-APK bereit"
+            echo "- Direkter Download über GitHub Releases (zählt nicht gegen das Actions-Artefakt-Kontingent):"
+            echo "- https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Alte Workflow-Artefakte bereinigen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CUTOFF="$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)"
+          OLD_IDS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
+            --jq ".artifacts[] | select(.name == \"EntenCenter-debug-apk\" or .created_at < \"${CUTOFF}\") | .id" || true)"
+          for id in $OLD_IDS; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null 2>&1 || true
+          done
 
       - name: Upload APK Artifact
+        continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
           name: EntenCenter-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: ${{ env.DEBUG_APK_PATH }}
+          retention-days: 3
+          compression-level: 9
