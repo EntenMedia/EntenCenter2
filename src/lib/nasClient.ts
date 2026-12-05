@@ -248,6 +248,15 @@ interface AndroidBridgeWindow extends Window {
     getChromecastDiscoveryResult?: () => string;
     connectAndCastMedia?: (requestJson: string) => string;
     startConnectAndCastMedia?: (requestJson: string) => boolean;
+    isPictureInPictureSupported?: () => boolean;
+    enterPictureInPicture?: () => boolean;
+    setVideoPipEligible?: (eligible: boolean) => void;
+    setBackgroundAudioActive?: (active: boolean) => void;
+    updateMediaSessionMetadata?: (payloadJson: string) => void;
+    syncTvWatchNext?: (payloadJson: string) => boolean;
+    consumePendingDeepLinkMediaId?: () => string;
+    createLocalTvRemoteSession?: () => string;
+    pollLocalTvRemoteEvents?: (code: string, afterSeq: number) => string;
     getChromecastConnectResult?: () => string;
     controlChromecastMedia?: (requestJson: string) => string;
     getChromecastSessionState?: () => string;
@@ -6844,4 +6853,129 @@ export function runLocalBridgeAskDuckSearch(
   };
 }
 
+function getEntenBridge() {
+  if (typeof window === 'undefined') return undefined;
+  return (window as AndroidBridgeWindow).EntenCenterAndroid;
+}
 
+export function isNativePipSupported(): boolean {
+  try {
+    return getEntenBridge()?.isPictureInPictureSupported?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+export function enterNativePip(): boolean {
+  try {
+    return getEntenBridge()?.enterPictureInPicture?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+export function setNativeVideoPipEligible(eligible: boolean): void {
+  try {
+    getEntenBridge()?.setVideoPipEligible?.(eligible);
+  } catch {
+    // ignore
+  }
+}
+
+export function setNativeBackgroundAudioActive(active: boolean): void {
+  try {
+    getEntenBridge()?.setBackgroundAudioActive?.(active);
+  } catch {
+    // ignore
+  }
+}
+
+export function updateNativeMediaSession(payload: {
+  title: string;
+  subtitle?: string;
+  coverUrl?: string;
+  isPlaying: boolean;
+  positionSec: number;
+  durationSec: number;
+  kind: string;
+}): void {
+  try {
+    getEntenBridge()?.updateMediaSessionMetadata?.(JSON.stringify(payload));
+  } catch {
+    // ignore
+  }
+}
+
+export function syncNativeTvWatchNext(
+  items: Array<{
+    mediaId: string;
+    title: string;
+    subtitle: string;
+    description: string;
+    coverUrl: string;
+    kind: 'movie' | 'series' | 'video' | 'music' | 'image' | 'other';
+    watchedMinutes: number;
+    totalDurationMinutes: number;
+    lastEngagementMs: number;
+    season?: number;
+    episode?: number;
+  }>
+): boolean {
+  try {
+    return getEntenBridge()?.syncTvWatchNext?.(JSON.stringify({ items })) === true;
+  } catch {
+    return false;
+  }
+}
+
+export function consumePendingNativeTvDeepLink(): string | null {
+  try {
+    const val = getEntenBridge()?.consumePendingDeepLinkMediaId?.() ?? '';
+    return val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function createNativeLocalTvRemoteSession(): {
+  code: string;
+  secret: string;
+  remoteUrl: string;
+} | null {
+  try {
+    const raw = getEntenBridge()?.createLocalTvRemoteSession?.();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      ok?: boolean;
+      code?: string;
+      secret?: string;
+      remoteUrl?: string;
+    };
+    if (parsed.ok && parsed.code && parsed.secret && parsed.remoteUrl) {
+      return {
+        code: parsed.code,
+        secret: parsed.secret,
+        remoteUrl: parsed.remoteUrl,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function pollNativeLocalTvRemoteEvents(
+  code: string,
+  afterSeq: number
+): Array<{ seq: number; text?: string; action?: string }> {
+  try {
+    const raw = getEntenBridge()?.pollLocalTvRemoteEvents?.(code, afterSeq);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as {
+      events?: Array<{ seq: number; text?: string; action?: string }>;
+    };
+    return Array.isArray(parsed.events) ? parsed.events : [];
+  } catch {
+    return [];
+  }
+}

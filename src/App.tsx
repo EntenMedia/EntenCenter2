@@ -59,6 +59,13 @@ import {
   Settings,
   Mic,
   Send,
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+  Maximize2,
+  Moon,
+  Music,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -97,6 +104,7 @@ import {
   NasAddedCategoryEntry,
   NasConnectionConfig,
   NasMediaItem,
+  NasMusicPlaylist,
   NasNotification,
   NasSavedCollection,
   NasSecurityCertificateInfo,
@@ -109,6 +117,7 @@ import {
   resolveCalendarNotificationSettings,
   SeriesCalendarResponse,
   SeriesLookupCandidate,
+  SleepTimerMode,
   SmartHomeRemoteState,
   SyncMode,
   toLegacyCalendarNotificationMode,
@@ -138,6 +147,7 @@ import {
   applyBridgeHistoryRatingsToItems,
   cleanHostOnly,
   computeBridgeEffectiveWatchMinutes,
+  consumePendingNativeTvDeepLink,
   controlNativeInAppVideoPlayback,
   deleteLocalBridgeCollection,
   discoverAndHydrateBackendFromNasBridge,
@@ -182,6 +192,7 @@ import {
   runLocalBridgeAskDuckSearch,
   saveLocalBridgeCatalog,
   saveLocalBridgeCollections,
+  syncNativeTvWatchNext,
   saveLocalBridgePathSettings,
   saveLocalBridgeScanSettings,
   saveLocalBridgeVolumeStats,
@@ -298,6 +309,34 @@ import {
   NasBackendProvisionDialog,
   type NasBackendProvisionTarget,
 } from './components/NasBackendProvisionDialog';
+import type {
+  MiniPlayerControlHandle,
+  MiniPlayerLiveState,
+} from './components/MediaPlayerModal';
+import { PhotoSlideshowModal } from './components/PhotoSlideshowModal';
+import { TvQrInputModal } from './components/TvQrInputModal';
+
+const LOCAL_PLAYLISTS_STORAGE_KEY = 'entencenter_playlists_v1';
+
+function readLocalMusicPlaylists(): NasMusicPlaylist[] {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_PLAYLISTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as NasMusicPlaylist[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalMusicPlaylists(list: NasMusicPlaylist[]): NasMusicPlaylist[] {
+  try {
+    window.localStorage.setItem(LOCAL_PLAYLISTS_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // ignore storage quota errors
+  }
+  return list;
+}
 
 import {
   approveDeviceAppStorage,
@@ -1661,6 +1700,27 @@ export default function App() {
   const lastDpadActivityMsRef = useRef(0);
 
   const [activePlayerItem, setActivePlayerItem] = useState<NasMediaItem | null>(null);
+  const [isPlayerMinimized, setIsPlayerMinimized] = useState<boolean>(false);
+  const [miniPlayerState, setMiniPlayerState] = useState<MiniPlayerLiveState | null>(null);
+  const miniPlayerControlRef = useRef<MiniPlayerControlHandle | null>(null);
+  const [playbackHistory, setPlaybackHistory] = useState<NasMediaItem[]>([]);
+  const [shuffleEnabled, setShuffleEnabled] = useState<boolean>(false);
+  const [repeatMode, setRepeatMode] = useState<'off' | 'all' | 'one'>('off');
+  const [musicPlaylists, setMusicPlaylists] = useState<NasMusicPlaylist[]>(() =>
+    readLocalMusicPlaylists()
+  );
+  const [slideshowModalState, setSlideshowModalState] = useState<{
+    open: boolean;
+    images: NasMediaItem[];
+    initialIndex: number;
+  }>({ open: false, images: [], initialIndex: 0 });
+  const [tvQrModalState, setTvQrModalState] = useState<{
+    open: boolean;
+    fieldLabel: string;
+    initialText?: string;
+    onText: (txt: string) => void;
+    onSubmit?: () => void;
+  } | null>(null);
   const [offlineDownloadsList, setOfflineDownloadsList] = useState<OfflineDownloadEntry[]>([]);
   const [offlineProgressMap, setOfflineProgressMap] = useState<
     Record<string, OfflineDownloadProgress>
@@ -2051,7 +2111,7 @@ export default function App() {
 
   // App-wide D-Pad & keyboard navigation across Sidebar, Header, Modals, and all sub-views
   useEffect(() => {
-    if (!token || !user || activePlayerItem) return;
+    if (!token || !user || (activePlayerItem && !isPlayerMinimized)) return;
 
     const KEY_TO_DIRECTION: Record<string, SpatialDirection> = {
       ArrowUp: 'up',
@@ -3017,7 +3077,7 @@ export default function App() {
       }
       const headers = { Authorization: `Bearer ${activeToken}` };
       try {
-        const [libRes, calRes, statRes, syncRes, recRes, prefRes, storageRes, colRes, connRes, statusRes] =
+        const [libRes, calRes, statRes, syncRes, recRes, prefRes, storageRes, colRes, connRes, statusRes, playlistsRes] =
           await Promise.all([
             fetch('/api/nas/library', { headers }),
             fetch('/api/nas/calendar', { headers }),
@@ -3029,6 +3089,7 @@ export default function App() {
             fetch('/api/nas/collections', { headers }),
             fetch('/api/nas/connection', { headers }),
             fetch('/api/nas/status', { headers }),
+            fetch('/api/nas/playlists', { headers }).catch(() => null),
           ]);
 
         if (statusRes.ok) {
@@ -3226,6 +3287,15 @@ export default function App() {
         if (colRes.ok) {
           const colData = (await colRes.json()) as { collections: NasSavedCollection[] };
           setSavedCollections(colData.collections ?? []);
+        }
+
+        if (playlistsRes && playlistsRes.ok) {
+          const plData = (await playlistsRes.json().catch(() => ({}))) as {
+            playlists?: NasMusicPlaylist[];
+          };
+          if (Array.isArray(plData.playlists)) {
+            setMusicPlaylists(saveLocalMusicPlaylists(plData.playlists));
+          }
         }
 
         if (syncRes.ok) {
@@ -5817,8 +5887,17 @@ export default function App() {
     if (!nextItem) {
       controlNativeInAppVideoPlayback({ action: 'release' });
       notifyNativeInternalMediaPlayerOpen(false);
+      setIsPlayerMinimized(false);
+      setMiniPlayerState(null);
+    } else if (nextItem.kind !== 'music') {
+      setIsPlayerMinimized(false);
     }
-    setActivePlayerItem(nextItem);
+    setActivePlayerItem((prev) => {
+      if (prev && nextItem && prev.id !== nextItem.id) {
+        setPlaybackHistory((hist) => [...hist.slice(-29), prev]);
+      }
+      return nextItem;
+    });
   }, []);
 
   const handlePlayOfflineEntry = useCallback(
@@ -6238,6 +6317,23 @@ export default function App() {
     setPlaybackQueue((prev) => [...prev, queueEntry]);
   }, []);
 
+  const handlePrependPlayNext = useCallback(
+    (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+      const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(item, episode), true);
+      if (!activePlayerItem) {
+        setActivePlayerWithBlobCleanup(playable);
+        void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
+        return;
+      }
+      const queueEntry: PlaybackQueueItem = {
+        queueId: `q-next-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        media: playable,
+      };
+      setPlaybackQueue((prev) => [queueEntry, ...prev]);
+    },
+    [activePlayerItem, enrichPlayableItemWithStreamUrl, setActivePlayerWithBlobCleanup, syncActiveMediaToSmartHome]
+  );
+
   const handleRemoveFromQueue = (queueId: string) => {
     setPlaybackQueue((prev) => prev.filter((q) => q.queueId !== queueId));
   };
@@ -6266,19 +6362,89 @@ export default function App() {
     setHomeResetSignal((n) => n + 1);
   };
 
-  const handlePlayNextInQueue = () => {
+  const handlePlayNextInQueue = useCallback(() => {
     setPlaybackQueue((prev) => {
       if (prev.length === 0) {
+        if (repeatMode === 'all' && activePlayerItem) {
+          const replayList = [...playbackHistory, activePlayerItem];
+          const [first, ...rest] = replayList;
+          if (first) {
+            setPlaybackHistory([]);
+            setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(first, true));
+            return rest.map((m, idx) => ({
+              queueId: `q-rep-${Date.now()}-${idx}`,
+              media: m,
+            }));
+          }
+        }
         setActivePlayerWithBlobCleanup(null);
         setSection('library');
         setHomeResetSignal((n) => n + 1);
         return prev;
       }
-      const [next, ...rest] = prev;
-      setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(next.media, true));
-      return rest;
+      const nextIdx = shuffleEnabled ? Math.floor(Math.random() * prev.length) : 0;
+      const target = prev[nextIdx];
+      const remaining = prev.filter((_, idx) => idx !== nextIdx);
+      setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(target.media, true));
+      return remaining;
     });
-  };
+  }, [
+    repeatMode,
+    activePlayerItem,
+    playbackHistory,
+    shuffleEnabled,
+    enrichPlayableItemWithStreamUrl,
+    setActivePlayerWithBlobCleanup,
+  ]);
+
+  const handlePlayPreviousInQueue = useCallback(() => {
+    setPlaybackHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const previousItem = prev[prev.length - 1];
+      if (activePlayerItem) {
+        const entry: PlaybackQueueItem = {
+          queueId: `q-prev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          media: activePlayerItem,
+        };
+        setPlaybackQueue((q) => [entry, ...q]);
+      }
+      setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(previousItem, true));
+      return prev.slice(0, -1);
+    });
+  }, [activePlayerItem, enrichPlayableItemWithStreamUrl, setActivePlayerWithBlobCleanup]);
+
+  const handlePlayDirectSeriesEpisode = useCallback(
+    (seriesItem: NasMediaItem, episode: NasSeriesEpisode) => {
+      const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(seriesItem, episode), true);
+      setActivePlayerWithBlobCleanup(playable);
+      void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
+    },
+    [enrichPlayableItemWithStreamUrl, setActivePlayerWithBlobCleanup, syncActiveMediaToSmartHome]
+  );
+
+  const handleToggleShuffle = useCallback(() => {
+    setShuffleEnabled((prev) => !prev);
+  }, []);
+
+  const handleCycleRepeatMode = useCallback(() => {
+    setRepeatMode((prev) => (prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off'));
+  }, []);
+
+  const handleTurnOffSmartHomeLights = useCallback(async () => {
+    if (!token || isLocalFallbackToken(token)) return;
+    try {
+      await fetch('/api/nas/smarthome/command', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ source: 'app', action: 'power', powerOn: false }),
+      });
+    } catch {
+      // ignore if smart home bridge is not paired
+    }
+  }, [token]);
 
   const handlePlayQueueIndex = (index: number) => {
     setPlaybackQueue((prev) => {
@@ -6327,10 +6493,182 @@ export default function App() {
           media,
         }))
       );
-      setActivePlayerItem(first);
+      setActivePlayerWithBlobCleanup(first);
     },
-    [enrichPlayableItemWithStreamUrl, preferences.audioPlayerMode]
+    [enrichPlayableItemWithStreamUrl, preferences.audioPlayerMode, setActivePlayerWithBlobCleanup]
   );
+
+  // Musik-Playlists Verwaltung (/api/nas/playlists + lokaler Fallback)
+  const saveSinglePlaylistServerOrLocal = useCallback(
+    async (playlist: NasMusicPlaylist) => {
+      setMusicPlaylists((prev) => {
+        const idx = prev.findIndex((p) => p.id === playlist.id);
+        const next = idx >= 0 ? prev.map((p, i) => (i === idx ? playlist : p)) : [playlist, ...prev];
+        return saveLocalMusicPlaylists(next);
+      });
+      if (!token || isLocalFallbackToken(token)) return;
+      try {
+        const res = await fetch('/api/nas/playlists', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(playlist),
+        });
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { playlists?: NasMusicPlaylist[] };
+          if (Array.isArray(data.playlists)) {
+            setMusicPlaylists(saveLocalMusicPlaylists(data.playlists));
+          }
+        }
+      } catch {
+        // local cache remains updated
+      }
+    },
+    [token]
+  );
+
+  const handleCreateMusicPlaylist = useCallback(
+    async (name: string, initialMediaIds: string[] = []) => {
+      const now = new Date().toISOString();
+      const created: NasMusicPlaylist = {
+        id: `pl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name: name.trim(),
+        itemIds: initialMediaIds,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await saveSinglePlaylistServerOrLocal(created);
+    },
+    [saveSinglePlaylistServerOrLocal]
+  );
+
+  const handleDeleteMusicPlaylist = useCallback(
+    async (playlistId: string) => {
+      setMusicPlaylists((prev) => saveLocalMusicPlaylists(prev.filter((p) => p.id !== playlistId)));
+      if (!token || isLocalFallbackToken(token)) return;
+      try {
+        const res = await fetch(`/api/nas/playlists/${encodeURIComponent(playlistId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { playlists?: NasMusicPlaylist[] };
+          if (Array.isArray(data.playlists)) {
+            setMusicPlaylists(saveLocalMusicPlaylists(data.playlists));
+          }
+        }
+      } catch {
+        // local state updated
+      }
+    },
+    [token]
+  );
+
+  const handleAddTrackToMusicPlaylist = useCallback(
+    async (playlistId: string, mediaId: string) => {
+      const target = musicPlaylists.find((p) => p.id === playlistId);
+      if (!target || target.itemIds.includes(mediaId)) return;
+      await saveSinglePlaylistServerOrLocal({
+        ...target,
+        itemIds: [...target.itemIds, mediaId],
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [musicPlaylists, saveSinglePlaylistServerOrLocal]
+  );
+
+  const handleRemoveTrackFromMusicPlaylist = useCallback(
+    async (playlistId: string, mediaId: string) => {
+      const target = musicPlaylists.find((p) => p.id === playlistId);
+      if (!target) return;
+      await saveSinglePlaylistServerOrLocal({
+        ...target,
+        itemIds: target.itemIds.filter((id) => id !== mediaId),
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [musicPlaylists, saveSinglePlaylistServerOrLocal]
+  );
+
+  const handlePlayMusicPlaylist = useCallback(
+    (playlist: NasMusicPlaylist) => {
+      const tracks = playlist.itemIds
+        .map((id) => libraryItems.find((m) => m.id === id))
+        .filter((m): m is NasMediaItem => Boolean(m));
+      if (tracks.length > 0) {
+        handleStartPlaylist(tracks);
+      }
+    },
+    [libraryItems, handleStartPlaylist]
+  );
+
+  // Android TV Startbildschirm-Kanal „Weiterschauen“ & Deep-Link-Handler
+  useEffect(() => {
+    if (!token || !user || !isNativeAndroidShell() || !displayInfo.isTv) return;
+    const fsk = user.fskLimit ?? 18;
+    const continueItems = libraryItems
+      .filter((it) => Number(it.fsk ?? 0) <= fsk)
+      .filter((it) => {
+        if (it.kind !== 'movie' && it.kind !== 'series' && it.kind !== 'video') return false;
+        if (it.kind === 'series') {
+          const eps = it.episodes ?? [];
+          return eps.some((ep) => ep.watched) && eps.some((ep) => !ep.watched);
+        }
+        return (
+          it.totalDurationMinutes > 0 &&
+          it.watchedMinutes > 0 &&
+          it.watchedMinutes < it.totalDurationMinutes * 0.95
+        );
+      })
+      .sort((a, b) => {
+        const tsA = Date.parse(a.lastWatchedAt || a.watchUpdatedAt || '') || 0;
+        const tsB = Date.parse(b.lastWatchedAt || b.watchUpdatedAt || '') || 0;
+        return tsB - tsA;
+      })
+      .slice(0, 8)
+      .map((it) => ({
+        mediaId: it.id,
+        title: it.title,
+        subtitle:
+          it.kind === 'series' && it.currentEpisode
+            ? `S${String(it.currentEpisode.season).padStart(2, '0')}E${String(
+                it.currentEpisode.episode
+              ).padStart(2, '0')} · ${it.currentEpisode.title}`
+            : `${it.year} · ${it.genre}`,
+        description: it.synopsis || `${it.genre} · EntenCenter NAS`,
+        coverUrl: resolveEffectiveMediaCoverUrl(it),
+        kind: it.kind,
+        watchedMinutes: it.watchedMinutes,
+        totalDurationMinutes: it.totalDurationMinutes,
+        lastEngagementMs: Date.parse(it.lastWatchedAt || it.watchUpdatedAt || '') || Date.now(),
+        season: it.currentEpisode?.season,
+        episode: it.currentEpisode?.episode,
+      }));
+    syncNativeTvWatchNext(continueItems);
+  }, [token, user, displayInfo.isTv, libraryItems]);
+
+  useEffect(() => {
+    if (!token || !user || libraryItems.length === 0) return;
+    const launchMediaId = (mediaId: string | null | undefined) => {
+      if (!mediaId) return;
+      const match = libraryItemsRef.current.find((it) => it.id === mediaId);
+      if (match) {
+        setSection('library');
+        handlePlayItemRef.current(match);
+      }
+    };
+    launchMediaId(consumePendingNativeTvDeepLink());
+    const onDeepLink = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ mediaId?: string }>).detail;
+      launchMediaId(detail?.mediaId);
+    };
+    window.addEventListener('entencenter-tv-deeplink', onDeepLink);
+    return () => {
+      window.removeEventListener('entencenter-tv-deeplink', onDeepLink);
+    };
+  }, [token, user, libraryItems.length]);
 
   const handleToggleWatchlist = useCallback(
     async (mediaId: string) => {
@@ -8675,15 +9013,17 @@ export default function App() {
 
   const meta = SECTION_META[section];
 
+  const playerFullscreenActive = Boolean(activePlayerItem && !isPlayerMinimized);
+
   return (
     <div
       className={
-        activePlayerItem
+        playerFullscreenActive
           ? 'min-h-screen bg-black text-slate-100'
           : 'min-h-screen bg-[#0B0E14] text-slate-100 flex pl-[var(--app-safe-left,0px)] pr-[var(--app-safe-right,0px)] pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]'
       }
     >
-      <div className={activePlayerItem ? 'hidden' : 'contents'}>
+      <div className={playerFullscreenActive ? 'hidden' : 'contents'}>
       {/* Desktop / Android TV Sidebar (auto icon-only rail when displayInfo.isTv is true, expandable by user) */}
       <aside
         data-app-sidebar="desktop"
@@ -10121,6 +10461,25 @@ export default function App() {
               onOpenStatistics={handleOpenStatisticsSection}
               pendingAskDuckRequest={pendingAskDuckRequest}
               onConsumePendingAskDuckRequest={() => setPendingAskDuckRequest(null)}
+              musicPlaylists={musicPlaylists}
+              onCreateMusicPlaylist={handleCreateMusicPlaylist}
+              onDeleteMusicPlaylist={handleDeleteMusicPlaylist}
+              onAddTrackToMusicPlaylist={handleAddTrackToMusicPlaylist}
+              onRemoveTrackFromMusicPlaylist={handleRemoveTrackFromMusicPlaylist}
+              onPlayMusicPlaylist={handlePlayMusicPlaylist}
+              onPrependPlayNext={handlePrependPlayNext}
+              onStartPhotoSlideshow={(imgs, startIndex = 0) =>
+                setSlideshowModalState({ open: true, images: imgs, initialIndex: startIndex })
+              }
+              onOpenTvQrInput={(target) =>
+                setTvQrModalState({
+                  open: true,
+                  fieldLabel: target.fieldLabel,
+                  initialText: target.initialText,
+                  onText: target.onText,
+                  onSubmit: target.onSubmit,
+                })
+              }
             />
           )}
 
@@ -10308,7 +10667,7 @@ export default function App() {
       </div>
       </div>
 
-      {/* Integrierter Enten Player mit Warteschlange & Smart Home Sync */}
+      {/* Integrierter Enten Player mit Warteschlange, Mini-Player, PiP, Sleep Timer & Smart Home Sync */}
       {activePlayerItem && (
         <AppErrorBoundary
           compact
@@ -10332,6 +10691,16 @@ export default function App() {
               seekBackwardSec={preferences.playerSeekBackwardSec ?? 30}
               seekForwardSec={preferences.playerSeekForwardSec ?? 30}
               batterySaverReducePolling={batterySaverStatus.reduceUiPolling}
+              minimized={isPlayerMinimized}
+              onToggleMinimize={() => setIsPlayerMinimized((prev) => !prev)}
+              onMiniPlayerStateChange={setMiniPlayerState}
+              miniPlayerControlRef={miniPlayerControlRef}
+              shuffleEnabled={shuffleEnabled}
+              onToggleShuffle={handleToggleShuffle}
+              repeatMode={repeatMode}
+              onCycleRepeatMode={handleCycleRepeatMode}
+              authToken={token}
+              onTurnOffSmartHomeLights={handleTurnOffSmartHomeLights}
               onClose={() => {
                 setActivePlayerWithBlobCleanup(null);
                 void syncActiveMediaToSmartHome(null, null, 'IDLE');
@@ -10339,6 +10708,9 @@ export default function App() {
               onPlaybackEnded={handlePlaybackEnded}
               onSyncProgress={handleSyncProgress}
               onPlayNext={handlePlayNextInQueue}
+              onPlayPrevious={handlePlayPreviousInQueue}
+              canPlayPrevious={playbackHistory.length > 0}
+              onPlayDirectEpisode={handlePlayDirectSeriesEpisode}
               onPlayQueueIndex={handlePlayQueueIndex}
               onAddToQueue={handleAddToQueue}
               onRemoveFromQueue={handleRemoveFromQueue}
@@ -10350,6 +10722,133 @@ export default function App() {
             />
           </Suspense>
         </AppErrorBoundary>
+      )}
+
+      {/* Persistenter Docked Audio Mini-Player beim Stöbern */}
+      {activePlayerItem && isPlayerMinimized && (
+        <div
+          data-preserve-dark="true"
+          className="fixed bottom-[calc(0.75rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] right-4 left-4 lg:left-72 z-40 rounded-2xl bg-[#121722]/95 backdrop-blur-md border border-amber-400/55 shadow-2xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-white"
+        >
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            <img
+              src={resolveEffectiveMediaCoverUrl(activePlayerItem)}
+              alt={activePlayerItem.title}
+              referrerPolicy="no-referrer"
+              className="w-11 h-11 rounded-xl object-cover border border-slate-700 shrink-0"
+            />
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex items-center gap-2 min-w-0">
+                <Music className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <p className="text-xs sm:text-sm font-semibold text-white truncate">
+                  {activePlayerItem.title}
+                </p>
+                {miniPlayerState && miniPlayerState.sleepMode !== 'off' && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/40 text-[10px] font-mono text-indigo-200 shrink-0">
+                    <Moon className="w-3 h-3" />
+                    <span>
+                      {miniPlayerState.sleepMode === 'end_of_item'
+                        ? 'Ende'
+                        : `${Math.max(1, Math.ceil((miniPlayerState.sleepRemainingSec ?? 60) / 60))}m`}
+                    </span>
+                  </span>
+                )}
+              </div>
+              {miniPlayerState && (
+                <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-amber-400 transition-all duration-300"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (miniPlayerState.currentSec / Math.max(1, miniPlayerState.durationSec)) *
+                            100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {playbackHistory.length > 0 && (
+              <button
+                type="button"
+                onClick={() => miniPlayerControlRef.current?.prev()}
+                aria-label="Vorheriger Titel"
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 flex items-center justify-center"
+              >
+                <SkipBack className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => miniPlayerControlRef.current?.togglePlayPause()}
+              aria-label={miniPlayerState?.isPlaying ? 'Pause' : 'Abspielen'}
+              className="min-h-[40px] min-w-[40px] rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center"
+            >
+              {miniPlayerState?.isPlaying ? (
+                <Pause className="w-4 h-4" />
+              ) : (
+                <Play className="w-4 h-4 fill-current" />
+              )}
+            </button>
+            {playbackQueue.length > 0 && (
+              <button
+                type="button"
+                onClick={() => miniPlayerControlRef.current?.next()}
+                aria-label="Nächster Titel"
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 flex items-center justify-center"
+              >
+                <SkipForward className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsPlayerMinimized(false)}
+              aria-label="Mini-Player vergrößern"
+              title="Vollbild-Player öffnen"
+              className="min-h-[40px] min-w-[40px] rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-amber-300 flex items-center justify-center"
+            >
+              <Maximize2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => miniPlayerControlRef.current?.close()}
+              aria-label="Mini-Player schließen"
+              title="Wiedergabe beenden"
+              className="min-h-[40px] min-w-[40px] rounded-xl bg-[#0B0E14] hover:bg-rose-950/60 border border-slate-700 text-slate-300 hover:text-rose-200 flex items-center justify-center"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Foto-Diashow Vollbild-Modus */}
+      <PhotoSlideshowModal
+        open={slideshowModalState.open}
+        images={slideshowModalState.images}
+        initialIndex={slideshowModalState.initialIndex}
+        musicTracks={libraryItems.filter((it) => it.kind === 'music')}
+        musicPlaylists={musicPlaylists}
+        onClose={() => setSlideshowModalState((prev) => ({ ...prev, open: false }))}
+      />
+
+      {/* Handy QR-Tastatur Modal für Android TV / Browser */}
+      {tvQrModalState && (
+        <TvQrInputModal
+          open={tvQrModalState.open}
+          authToken={token}
+          fieldLabel={tvQrModalState.fieldLabel}
+          initialText={tvQrModalState.initialText}
+          onTextReceived={tvQrModalState.onText}
+          onSubmitAction={tvQrModalState.onSubmit}
+          onClose={() => setTvQrModalState(null)}
+        />
       )}
 
       {/* Echtzeit-NAS-Verbindungsstatus & Netzwerkanalyse (Viewport-gesichertes Modal außerhalb des sticky Headers) */}

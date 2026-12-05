@@ -2,13 +2,21 @@ package de.entencenter.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
 import android.app.UiModeManager
+import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
 import android.net.http.SslError
@@ -16,9 +24,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.BaseColumns
 import android.provider.DocumentsContract
 import android.speech.RecognizerIntent
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
 import android.util.Base64
+import android.util.Rational
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -43,11 +56,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.Keep
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media.app.NotificationCompat.MediaStyle
+import androidx.tvprovider.media.tv.TvContractCompat
+import androidx.tvprovider.media.tv.WatchNextProgram
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -117,6 +135,10 @@ class MainActivity : ComponentActivity() {
         private const val KEY_STORAGE_TREE_URI = "device_storage_tree_uri"
         private const val KEY_STORAGE_FOLDER_LABEL = "device_storage_folder_label"
         private const val APP_HOST = "app.entencenter.local"
+        private const val MEDIA_CHANNEL_ID = "entencenter_playback_channel"
+        private const val MEDIA_NOTIFICATION_ID = 4041
+        private const val ACTION_MEDIA_CONTROL = "de.entencenter.app.ACTION_MEDIA_CONTROL"
+        private const val EXTRA_MEDIA_CMD = "cmd"
     }
 
     private lateinit var rootContainer: FrameLayout
@@ -164,6 +186,21 @@ class MainActivity : ComponentActivity() {
     private var pendingPermissionRequest: PermissionRequest? = null
     @Volatile
     private var pendingVoiceRequestId: String = ""
+
+    @Volatile
+    private var videoPipEligible: Boolean = false
+    @Volatile
+    private var backgroundAudioActive: Boolean = false
+    @Volatile
+    private var pendingDeepLinkMediaId: String? = null
+    private var mediaSession: MediaSessionCompat? = null
+    private var mediaActionReceiverRegistered: Boolean = false
+    private val mediaActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val cmd = intent?.getStringExtra(EXTRA_MEDIA_CMD) ?: return
+            dispatchMediaSessionActionToWebView(cmd, null)
+        }
+    }
 
     @Volatile
     private var lastInsetsJson: String = "{}"
@@ -620,8 +657,329 @@ class MainActivity : ComponentActivity() {
             }
         })
 
+        ContextCompat.registerReceiver(
+            this,
+            mediaActionReceiver,
+            IntentFilter(ACTION_MEDIA_CONTROL),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        mediaActionReceiverRegistered = true
+        handleIncomingDeepLinkIntent(intent)
+
         updateDisplayInsetsSnapshot(0, 0, 0, 0)
         webView.loadUrl("https://$APP_HOST/index.html")
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingDeepLinkIntent(intent)
+    }
+
+    private fun handleIncomingDeepLinkIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme.equals("entencenter", ignoreCase = true) && data.host.equals("play", ignoreCase = true)) {
+            val mediaId = data.getQueryParameter("mediaId")?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            pendingDeepLinkMediaId = mediaId
+            if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+                val idLit = JSONObject.quote(mediaId)
+                webView.post {
+                    if (!isDestroyed && !isFinishing) {
+                        webView.evaluateJavascript(
+                            "window.dispatchEvent(new CustomEvent('entencenter-tv-deeplink',{detail:{mediaId:$idLit}}));",
+                            null
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if ((videoPipEligible || nativeVideoActive) && isPipSupportedInternal()) {
+            val alreadyInPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+            if (!alreadyInPip) {
+                enterPictureInPictureInternal()
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+            webView.post {
+                if (!isDestroyed && !isFinishing) {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('entencenter-native-pip-change',{detail:{inPip:$isInPictureInPictureMode}}));",
+                        null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun isPipSupportedInternal(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+    private fun enterPictureInPictureInternal(): Boolean {
+        if (!isPipSupportedInternal()) return false
+        return runCatching {
+            val builder = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(videoPipEligible)
+            }
+            enterPictureInPictureMode(builder.build())
+        }.getOrDefault(false)
+    }
+
+    private fun dispatchMediaSessionActionToWebView(action: String, positionSec: Double?) {
+        if (!::webView.isInitialized || isDestroyed || isFinishing) return
+        val obj = JSONObject().put("action", action)
+        if (positionSec != null) obj.put("positionSec", positionSec)
+        val payload = obj.toString()
+        webView.post {
+            if (!isDestroyed && !isFinishing) {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('entencenter-media-session-action',{detail:$payload}));",
+                    null
+                )
+            }
+        }
+    }
+
+    private fun ensureMediaSession(): MediaSessionCompat {
+        mediaSession?.let { return it }
+        val session = MediaSessionCompat(this, "EntenCenterMediaSession").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() {
+                    dispatchMediaSessionActionToWebView("play", null)
+                }
+
+                override fun onPause() {
+                    dispatchMediaSessionActionToWebView("pause", null)
+                }
+
+                override fun onSkipToNext() {
+                    dispatchMediaSessionActionToWebView("next", null)
+                }
+
+                override fun onSkipToPrevious() {
+                    dispatchMediaSessionActionToWebView("prev", null)
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    dispatchMediaSessionActionToWebView("seek", maxOf(0L, pos) / 1000.0)
+                }
+
+                override fun onStop() {
+                    dispatchMediaSessionActionToWebView("pause", null)
+                }
+            })
+            isActive = true
+        }
+        mediaSession = session
+        return session
+    }
+
+    private fun updateMediaSessionMetadataInternal(payloadJson: String) {
+        val obj = try { JSONObject(payloadJson) } catch (_: Exception) { return }
+        val title = obj.optString("title", "EntenCenter").ifBlank { "EntenCenter" }
+        val subtitle = obj.optString("subtitle", "")
+        val isPlaying = obj.optBoolean("isPlaying", false)
+        val posMs = (obj.optDouble("positionSec", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+        val durMs = (obj.optDouble("durationSec", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+
+        mainHandler.post {
+            if (isDestroyed || isFinishing) return@post
+            val session = ensureMediaSession()
+            val actions = PlaybackStateCompat.ACTION_PLAY or
+                PlaybackStateCompat.ACTION_PAUSE or
+                PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackStateCompat.ACTION_SEEK_TO
+            val state = PlaybackStateCompat.Builder()
+                .setActions(actions)
+                .setState(
+                    if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+                    posMs,
+                    if (isPlaying) 1.0f else 0.0f
+                )
+                .build()
+            session.setPlaybackState(state)
+
+            val metaBuilder = MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitle.ifBlank { "EntenCenter NAS" })
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durMs)
+            session.setMetadata(metaBuilder.build())
+            session.isActive = isPlaying || backgroundAudioActive
+
+            val notifMgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (!isPlaying && !backgroundAudioActive) {
+                notifMgr?.cancel(MEDIA_NOTIFICATION_ID)
+                return@post
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (notifMgr?.getNotificationChannel(MEDIA_CHANNEL_ID) == null) {
+                    val channel = NotificationChannel(
+                        MEDIA_CHANNEL_ID,
+                        "EntenCenter Wiedergabe",
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply {
+                        setShowBadge(false)
+                    }
+                    notifMgr?.createNotificationChannel(channel)
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return@post
+            }
+
+            fun actionIntent(cmd: String, reqCode: Int): PendingIntent {
+                val i = Intent(ACTION_MEDIA_CONTROL).setPackage(packageName).putExtra(EXTRA_MEDIA_CMD, cmd)
+                return PendingIntent.getBroadcast(
+                    this,
+                    reqCode,
+                    i,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            }
+
+            val openIntent = PendingIntent.getActivity(
+                this,
+                400,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val builder = NotificationCompat.Builder(this, MEDIA_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(subtitle.ifBlank { "EntenCenter Medienplayer" })
+                .setContentIntent(openIntent)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(isPlaying)
+                .setSilent(true)
+                .addAction(android.R.drawable.ic_media_previous, "Zurück", actionIntent("prev", 401))
+                .addAction(
+                    if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+                    if (isPlaying) "Pause" else "Play",
+                    actionIntent(if (isPlaying) "pause" else "play", 402)
+                )
+                .addAction(android.R.drawable.ic_media_next, "Weiter", actionIntent("next", 403))
+                .setStyle(
+                    MediaStyle()
+                        .setMediaSession(session.sessionToken)
+                        .setShowActionsInCompactView(0, 1, 2)
+                )
+
+            runCatching {
+                NotificationManagerCompat.from(this).notify(MEDIA_NOTIFICATION_ID, builder.build())
+            }
+        }
+    }
+
+    private fun syncTvWatchNextInternal(payloadJson: String): Boolean {
+        val obj = try { JSONObject(payloadJson) } catch (_: Exception) { return false }
+        val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+        nasBridgeIoExecutor.execute {
+            runCatching {
+                val existingIds = HashMap<String, Long>()
+                val proj = arrayOf(BaseColumns._ID, TvContractCompat.WatchNextPrograms.COLUMN_INTERNAL_PROVIDER_ID)
+                contentResolver.query(
+                    TvContractCompat.WatchNextPrograms.CONTENT_URI,
+                    proj,
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(BaseColumns._ID)
+                    val provIdx = cursor.getColumnIndex(TvContractCompat.WatchNextPrograms.COLUMN_INTERNAL_PROVIDER_ID)
+                    while (cursor.moveToNext()) {
+                        val rowId = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
+                        val provId = if (provIdx >= 0) cursor.getString(provIdx) else null
+                        if (rowId > 0L && !provId.isNullOrBlank()) {
+                            existingIds[provId] = rowId
+                        }
+                    }
+                }
+
+                val activeIds = HashSet<String>()
+                val limit = minOf(itemsArr.length(), 8)
+                for (i in 0 until limit) {
+                    val item = itemsArr.optJSONObject(i) ?: continue
+                    val mediaId = item.optString("mediaId", "").trim()
+                    val title = item.optString("title", "").trim()
+                    if (mediaId.isEmpty() || title.isEmpty()) continue
+                    activeIds.add(mediaId)
+
+                    val kind = item.optString("kind", "movie")
+                    val subtitle = item.optString("subtitle", "").trim()
+                    val desc = item.optString("description", "").trim()
+                    val coverUrl = item.optString("coverUrl", "").trim()
+                    val watchedMin = item.optDouble("watchedMinutes", 0.0).coerceAtLeast(0.0)
+                    val totalMin = item.optDouble("totalDurationMinutes", 0.0).coerceAtLeast(1.0)
+                    val lastEng = item.optLong("lastEngagementMs", System.currentTimeMillis())
+
+                    val programType = when (kind) {
+                        "series" -> TvContractCompat.PreviewPrograms.TYPE_TV_EPISODE
+                        "movie" -> TvContractCompat.PreviewPrograms.TYPE_MOVIE
+                        else -> TvContractCompat.PreviewPrograms.TYPE_CLIP
+                    }
+
+                    val builder = WatchNextProgram.Builder()
+                        .setType(programType)
+                        .setWatchNextType(TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_CONTINUE)
+                        .setLastEngagementTimeUtcMillis(lastEng)
+                        .setTitle(title)
+                        .setDescription(if (desc.isNotEmpty()) desc else subtitle)
+                        .setDurationMillis((totalMin * 60_000.0).toInt())
+                        .setLastPlaybackPositionMillis((watchedMin * 60_000.0).toInt())
+                        .setIntentUri(Uri.parse("entencenter://play?mediaId=${Uri.encode(mediaId)}"))
+                        .setInternalProviderId(mediaId)
+
+                    if (kind == "series") {
+                        if (item.has("season")) builder.setSeasonNumber(item.optInt("season", 1))
+                        if (item.has("episode")) builder.setEpisodeNumber(item.optInt("episode", 1))
+                        if (subtitle.isNotEmpty()) builder.setEpisodeTitle(subtitle)
+                    }
+                    if (coverUrl.startsWith("http://") || coverUrl.startsWith("https://")) {
+                        builder.setPosterArtUri(Uri.parse(coverUrl))
+                    }
+
+                    val values = builder.build().toContentValues()
+                    val existingRowId = existingIds[mediaId]
+                    if (existingRowId != null) {
+                        contentResolver.update(
+                            TvContractCompat.buildWatchNextProgramUri(existingRowId),
+                            values,
+                            null,
+                            null
+                        )
+                    } else {
+                        contentResolver.insert(TvContractCompat.WatchNextPrograms.CONTENT_URI, values)
+                    }
+                }
+
+                for ((provId, rowId) in existingIds) {
+                    if (!activeIds.contains(provId)) {
+                        contentResolver.delete(
+                            TvContractCompat.buildWatchNextProgramUri(rowId),
+                            null,
+                            null
+                        )
+                    }
+                }
+            }
+        }
+        return true
     }
 
     private fun cancelBackLongPressTimer() {
@@ -796,7 +1154,13 @@ class MainActivity : ComponentActivity() {
             else -> return
         }
         val mediaActionJs = when (safePhase) {
-            "background" -> "try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();}catch(e){}});}catch(e){}"
+            "background" -> {
+                if (backgroundAudioActive) {
+                    "try{document.querySelectorAll('video').forEach(function(m){try{m.pause();}catch(e){}});}catch(e){}"
+                } else {
+                    "try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();}catch(e){}});}catch(e){}"
+                }
+            }
             "closing" -> "try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.removeAttribute('src');m.load();}catch(e){}});}catch(e){}"
             else -> ""
         }
@@ -823,7 +1187,8 @@ class MainActivity : ComponentActivity() {
         cancelBackLongPressTimer()
         backKeyDownTracking = false
         backLongPressTriggered = false
-        if (!isChangingConfigurations) {
+        val inPipNow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (!isChangingConfigurations && !inPipNow) {
             if (isFinishing) {
                 webMediaPlayerOpen = false
                 if (nativeVideoActive) {
@@ -845,13 +1210,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations) {
+        val inPipNow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (!isChangingConfigurations && !inPipNow) {
             if (isFinishing) {
                 webMediaPlayerOpen = false
                 if (nativeVideoActive) {
                     runCatching { stopNativeVideoPlaybackInternal() }
                 }
                 dispatchAppLifecycleToWebView("closing")
+                if (::webView.isInitialized) {
+                    runCatching { webView.onPause() }
+                }
             } else {
                 if (nativeVideoActive) {
                     runCatching {
@@ -861,9 +1230,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 dispatchAppLifecycleToWebView("background")
-            }
-            if (::webView.isInitialized) {
-                runCatching { webView.onPause() }
+                if (!backgroundAudioActive && ::webView.isInitialized) {
+                    runCatching { webView.onPause() }
+                }
             }
         }
     }
@@ -875,6 +1244,20 @@ class MainActivity : ComponentActivity() {
         pendingInsetsRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingInsetsRunnable = null
         webMediaPlayerOpen = false
+        backgroundAudioActive = false
+        if (mediaActionReceiverRegistered) {
+            runCatching { unregisterReceiver(mediaActionReceiver) }
+            mediaActionReceiverRegistered = false
+        }
+        runCatching {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        }
+        mediaSession = null
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(MEDIA_NOTIFICATION_ID)
+        }
         if (!isChangingConfigurations) {
             runCatching { stopNativeVideoPlaybackInternal() }
         }
@@ -2810,5 +3193,76 @@ class MainActivity : ComponentActivity() {
             }
             return launched.get()
         }
+
+        @Keep
+        @JavascriptInterface
+        fun isPictureInPictureSupported(): Boolean = isPipSupportedInternal()
+
+        @Keep
+        @JavascriptInterface
+        fun enterPictureInPicture(): Boolean {
+            if (!isPipSupportedInternal()) return false
+            val ok = AtomicBoolean(false)
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                ok.set(enterPictureInPictureInternal())
+                latch.countDown()
+            }
+            runCatching { latch.await(1000L, TimeUnit.MILLISECONDS) }
+            return ok.get()
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun setVideoPipEligible(eligible: Boolean) {
+            videoPipEligible = eligible
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun setBackgroundAudioActive(active: Boolean) {
+            backgroundAudioActive = active
+            if (!active) {
+                mainHandler.post {
+                    runCatching {
+                        mediaSession?.isActive = false
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        nm?.cancel(MEDIA_NOTIFICATION_ID)
+                    }
+                }
+            }
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun updateMediaSessionMetadata(payloadJson: String?) {
+            val clean = payloadJson?.trim() ?: return
+            updateMediaSessionMetadataInternal(clean)
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun syncTvWatchNext(payloadJson: String?): Boolean {
+            val clean = payloadJson?.trim() ?: return false
+            return syncTvWatchNextInternal(clean)
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun consumePendingDeepLinkMediaId(): String {
+            val valId = pendingDeepLinkMediaId ?: ""
+            pendingDeepLinkMediaId = null
+            return valId
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun createLocalTvRemoteSession(): String =
+            localProxyServer.createTvRemoteSession()
+
+        @Keep
+        @JavascriptInterface
+        fun pollLocalTvRemoteEvents(code: String?, afterSeq: Long): String =
+            localProxyServer.pollTvRemoteEvents(code ?: "", afterSeq)
     }
 }

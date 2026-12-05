@@ -35,13 +35,25 @@ import {
   RotateCcw,
   Minus,
   Plus,
+  Moon,
+  PictureInPicture2,
+  Minimize2,
+  Upload,
+  Search,
+  Shuffle,
+  Repeat,
+  Repeat1,
+  LightbulbOff,
 } from 'lucide-react';
 import {
   DEFAULT_USER_PREFERENCES,
+  ExternalSubtitleCue,
+  ExternalSubtitleSearchResult,
   NasMediaItem,
   NasSeriesEpisode,
   PlaybackQueueItem,
   PlayerEqualizerPresetId,
+  SleepTimerMode,
   SmartHomeRemoteState,
   UserPreferences,
 } from '../types/marcente';
@@ -66,18 +78,24 @@ import {
 import {
   captureNativeInAppVideoFrame,
   controlNativeInAppVideoPlayback,
+  enterNativePip,
   getNasBaseUrl,
   getNativeMediaProxyBaseUrl,
   hasNativeInAppVideoPlayer,
   inferMimeTypeFromPath,
   isEphemeralLocalProxyUrl,
   isLiveLocalProxyUrl,
+  isNativePipSupported,
+  nasFetch,
   NativeInAppPlayerState,
   NativePlayerTrackOption,
   notifyNativeInternalMediaPlayerOpen,
   openNativeExternalPlayer,
   resolvePlayableNasMediaUrl,
+  setNativeBackgroundAudioActive,
+  setNativeVideoPipEligible,
   startNativeInAppVideoPlayback,
+  updateNativeMediaSession,
 } from '../lib/nasClient';
 import { readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFallback';
@@ -233,6 +251,65 @@ function resolveVideoQualitySummary(
   };
 }
 
+function parseSubtitleTimestampSec(rawTs: string): number {
+  const clean = rawTs.trim().replace(',', '.').split(/\s+/)[0] || '0';
+  const parts = clean.split(':').map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  }
+  return parts[0] || 0;
+}
+
+function parseSubtitleTextToCues(rawContent: string): ExternalSubtitleCue[] {
+  const normalized = rawContent.replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: ExternalSubtitleCue[] = [];
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((l) => l.trimEnd())
+      .filter((l) => l.length > 0);
+    if (lines.length === 0) continue;
+    if (/^WEBVTT/i.test(lines[0]) || /^NOTE\b/i.test(lines[0])) continue;
+    const arrowIdx = lines.findIndex((l) => l.includes('-->'));
+    if (arrowIdx < 0) continue;
+    const timingLine = lines[arrowIdx];
+    const [rawStart, rawEnd] = timingLine.split('-->');
+    if (!rawStart || !rawEnd) continue;
+    const startSec = parseSubtitleTimestampSec(rawStart);
+    const endSec = parseSubtitleTimestampSec(rawEnd);
+    const textLines = lines
+      .slice(arrowIdx + 1)
+      .map((l) => l.replace(/<[^>]*>/g, '').trim())
+      .filter(Boolean);
+    if (textLines.length === 0 || endSec <= startSec) continue;
+    cues.push({
+      startSec,
+      endSec,
+      text: textLines.join('\n'),
+    });
+  }
+  return cues;
+}
+
+function formatSubtitleOffset(offsetSec: number): string {
+  const rounded = Math.round(offsetSec * 10) / 10;
+  if (Math.abs(rounded) < 0.05) return '0.0 s';
+  const prefix = rounded > 0 ? '+' : '';
+  return `${prefix}${rounded.toFixed(1)} s`;
+}
+
+function formatSleepCountdown(seconds: number): string {
+  const abs = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(abs / 60);
+  const secs = abs % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
 function formatSeekBadge(seconds: number): string {
   const abs = Math.max(1, Math.round(Math.abs(seconds)));
   if (abs < 60) return `${abs}s`;
@@ -359,6 +436,23 @@ function buildTranscodedStreamUrl(
   }
 }
 
+export interface MiniPlayerControlHandle {
+  togglePlayPause: () => void;
+  next: () => void;
+  prev: () => void;
+  seekToSec: (sec: number) => void;
+  close: () => void;
+  cycleSleepTimer: () => void;
+}
+
+export interface MiniPlayerLiveState {
+  isPlaying: boolean;
+  currentSec: number;
+  durationSec: number;
+  sleepRemainingSec: number | null;
+  sleepMode: SleepTimerMode;
+}
+
 interface MediaPlayerModalProps {
   item: NasMediaItem;
   queue: PlaybackQueueItem[];
@@ -372,6 +466,9 @@ interface MediaPlayerModalProps {
     options?: { keepPlayerOpen?: boolean; completed?: boolean }
   ) => Promise<void>;
   onPlayNext: () => void;
+  onPlayPrevious?: () => void;
+  canPlayPrevious?: boolean;
+  onPlayDirectEpisode?: (seriesItem: NasMediaItem, episode: NasSeriesEpisode) => void;
   onPlayQueueIndex: (index: number) => void;
   onAddToQueue: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onRemoveFromQueue: (queueId: string) => void;
@@ -385,6 +482,16 @@ interface MediaPlayerModalProps {
   seekBackwardSec?: number;
   seekForwardSec?: number;
   batterySaverReducePolling?: boolean;
+  minimized?: boolean;
+  onToggleMinimize?: () => void;
+  onMiniPlayerStateChange?: (state: MiniPlayerLiveState | null) => void;
+  miniPlayerControlRef?: React.MutableRefObject<MiniPlayerControlHandle | null>;
+  shuffleEnabled?: boolean;
+  onToggleShuffle?: () => void;
+  repeatMode?: 'off' | 'all' | 'one';
+  onCycleRepeatMode?: () => void;
+  authToken?: string | null;
+  onTurnOffSmartHomeLights?: () => Promise<void> | void;
 }
 
 function isConnectionOrStreamExpiredError(msg?: string | null): boolean {
@@ -435,6 +542,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   onPlaybackEnded,
   onSyncProgress,
   onPlayNext,
+  onPlayPrevious,
+  canPlayPrevious = false,
+  onPlayDirectEpisode,
   onPlayQueueIndex,
   onAddToQueue,
   onRemoveFromQueue,
@@ -448,7 +558,21 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   seekBackwardSec: propSeekBackwardSec = 30,
   seekForwardSec: propSeekForwardSec = 30,
   batterySaverReducePolling = false,
+  minimized = false,
+  onToggleMinimize,
+  onMiniPlayerStateChange,
+  miniPlayerControlRef,
+  shuffleEnabled = false,
+  onToggleShuffle,
+  repeatMode = 'off',
+  onCycleRepeatMode,
+  authToken = null,
+  onTurnOffSmartHomeLights,
 }) => {
+  const minimizedRef = useRef(minimized);
+  minimizedRef.current = minimized;
+  const repeatModeRef = useRef(repeatMode);
+  repeatModeRef.current = repeatMode;
   const initialStartMin =
     item.totalDurationMinutes > 0 &&
     item.watchedMinutes >= item.totalDurationMinutes * 0.95
@@ -512,8 +636,36 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const lastWakeMsRef = useRef(0);
 
   const [activeSheet, setActiveSheet] = useState<
-    'none' | 'queue' | 'cast' | 'tracks' | 'settings' | 'equalizer'
+    'none' | 'queue' | 'cast' | 'tracks' | 'settings' | 'equalizer' | 'sleep'
   >('none');
+
+  // Sleep Timer state
+  const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
+  const sleepTimerModeRef = useRef<SleepTimerMode>('off');
+  sleepTimerModeRef.current = sleepTimerMode;
+  const [sleepTimerEndMs, setSleepTimerEndMs] = useState<number | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [sleepTurnOffLights, setSleepTurnOffLights] = useState<boolean>(false);
+
+  // Skip Intro & Next Episode Countdown state
+  const [skipIntroDismissed, setSkipIntroDismissed] = useState<boolean>(false);
+  const [nextEpisodeDismissed, setNextEpisodeDismissed] = useState<boolean>(false);
+
+  // Picture-in-Picture state
+  const [isInNativePip, setIsInNativePip] = useState<boolean>(false);
+  const isInNativePipRef = useRef<boolean>(false);
+  isInNativePipRef.current = isInNativePip;
+  const [isInWebPip, setIsInWebPip] = useState<boolean>(false);
+
+  // Subtitle Offset + External Subtitle search/upload
+  const [subtitleOffsetSec, setSubtitleOffsetSec] = useState<number>(0);
+  const [externalSubtitleCues, setExternalSubtitleCues] = useState<ExternalSubtitleCue[]>([]);
+  const [externalSubtitleLabel, setExternalSubtitleLabel] = useState<string | null>(null);
+  const [subtitleSearchQuery, setSubtitleSearchQuery] = useState<string>(() => item.title || '');
+  const [subtitleSearchResults, setSubtitleSearchResults] = useState<ExternalSubtitleSearchResult[]>([]);
+  const [subtitleSearchLoading, setSubtitleSearchLoading] = useState<boolean>(false);
+  const [subtitleSearchNotice, setSubtitleSearchNotice] = useState<string | null>(null);
+  const subtitleFileInputRef = useRef<HTMLInputElement | null>(null);
   const [autoPlayNext, setAutoPlayNext] = useState<boolean>(true);
   const [quickAddMediaId, setQuickAddMediaId] = useState<string>(
     libraryItems[0]?.id ?? ''
@@ -526,6 +678,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   onSyncProgressRef.current = onSyncProgress;
   const itemRef = useRef(item);
   itemRef.current = item;
+  const handleNaturalItemEndRef = useRef<() => void>(() => {});
+  const handleAdvanceToNextRef = useRef<() => Promise<void>>(async () => {});
+  const handleClosePlayerRef = useRef<() => void>(() => {});
 
   const [castSnapshot, setCastSnapshot] = useState<CastStateSnapshot>(() => readCastSnapshot());
   const [castBusy, setCastBusy] = useState<boolean>(false);
@@ -779,7 +934,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     onCloseRef.current();
   }, [flushPlaybackProgressBeforeExitOrPause, stopAllInternalPlayback]);
 
-  const handleClosePlayerRef = useRef(handleClosePlayer);
   handleClosePlayerRef.current = handleClosePlayer;
 
   const isStaleProxyUrl = (raw?: string | null): boolean => {
@@ -1034,7 +1188,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   useEffect(() => {
     const isTvMode = deviceMode === 'tv' || playerDeviceState.isTv;
-    if (!isTvMode) return;
+    if (!isTvMode || minimized) return;
     if (controlsVisible && activeSheet === 'none') {
       playPauseBtnRef.current?.focus();
     } else if (!controlsVisible && activeSheet === 'none') {
@@ -1043,7 +1197,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         activeEl.blur();
       }
     }
-  }, [deviceMode, playerDeviceState.isTv, controlsVisible, activeSheet]);
+  }, [deviceMode, playerDeviceState.isTv, controlsVisible, activeSheet, minimized]);
 
   useEffect(() => {
     return () => {
@@ -1178,6 +1332,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setHtmlAudioTracks([]);
     setVideoDimensions(null);
     setSelectedSub('Aus');
+    setSkipIntroDismissed(false);
+    setNextEpisodeDismissed(false);
+    setSubtitleOffsetSec(0);
+    setExternalSubtitleCues([]);
+    setExternalSubtitleLabel(null);
+    setSubtitleSearchQuery(item.title || '');
+    setSubtitleSearchResults([]);
+    setSubtitleSearchNotice(null);
     autoFinishedPathRef.current = null;
     completed95KeyRef.current = null;
     lastFlushedClockMinRef.current = startAt;
@@ -1256,12 +1418,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
+        if (itemRef.current.kind === 'music' && isPlayingRef.current) return;
+        if (isInNativePipRef.current || Boolean(document.pictureInPictureElement)) return;
         pauseAllInternalPlayback();
       }
     };
 
     const handlePageHide = (evt: PageTransitionEvent) => {
       if (evt.persisted) {
+        if (itemRef.current.kind === 'music' && isPlayingRef.current) return;
         pauseAllInternalPlayback();
       } else {
         stopAllInternalPlayback();
@@ -1275,6 +1440,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     const handleNativeAppLifecycle = (evt: Event) => {
       const phase = (evt as CustomEvent<{ phase?: string }>).detail?.phase;
       if (phase === 'background') {
+        if (itemRef.current.kind === 'music' && isPlayingRef.current) return;
+        if (isInNativePipRef.current || Boolean(document.pictureInPictureElement)) return;
         pauseAllInternalPlayback();
       } else if (phase === 'closing') {
         stopAllInternalPlayback();
@@ -1282,6 +1449,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
 
     const handlePopState = (evt: PopStateEvent) => {
+      if (minimizedRef.current) return;
       if (ignoringOwnHistoryBackRef.current) {
         ignoringOwnHistoryBackRef.current = false;
         return;
@@ -1299,6 +1467,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
     // Globaler BackHandler für physische Zurück-Tasten-Ereignisse (Capture-Phase: stoppt Player & gibt Instanz frei)
     const handlePhysicalBackButton = (evt?: Event) => {
+      if (minimizedRef.current) return;
       if (evt) {
         evt.preventDefault?.();
         evt.stopPropagation?.();
@@ -1308,6 +1477,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
 
     const handleGlobalBackKeyCapture = (evt: KeyboardEvent) => {
+      if (minimizedRef.current) return;
       const key = evt.key;
       const isPhysicalBackKey =
         key === 'BrowserBack' ||
@@ -1708,7 +1878,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     maybeCheck95Completion,
   ]);
 
-  // Bei Ende der Datei: Warteschlange fortsetzen oder automatisch zurück zur Startseite
+  // Bei Ende der Datei: Sleep-Timer, Repeat-One, Warteschlange oder nächste Episode
   useEffect(() => {
     if (hasRealTimeMedia || !isPlaying || simulatedSec < totalSimulatedSec) {
       return;
@@ -1716,40 +1886,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (autoFinishedPathRef.current === item.nasPath) return;
     autoFinishedPathRef.current = item.nasPath;
 
-    const finishTimer = window.setTimeout(async () => {
-      setSyncing(true);
-      try {
-        await onSyncProgress(
-          item.id,
-          item.totalDurationMinutes,
-          item.kind === 'series',
-          { keepPlayerOpen: false, completed: true }
-        );
-      } finally {
-        setSyncing(false);
-        if (autoPlayNext && queue.length > 0) {
-          onPlayNext();
-        } else {
-          onPlaybackEnded();
-        }
-      }
+    const finishTimer = window.setTimeout(() => {
+      handleNaturalItemEndRef.current();
     }, 700);
 
     return () => window.clearTimeout(finishTimer);
   }, [
     hasRealTimeMedia,
     isPlaying,
-    autoPlayNext,
-    queue.length,
     simulatedSec,
     totalSimulatedSec,
-    item.totalDurationMinutes,
-    item.id,
-    item.kind,
     item.nasPath,
-    onSyncProgress,
-    onPlayNext,
-    onPlaybackEnded,
   ]);
 
   const handleSaveProgress = useCallback(
@@ -2216,17 +2363,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (detail.ended) {
         if (autoFinishedPathRef.current === item.nasPath) return;
         autoFinishedPathRef.current = item.nasPath;
-        setIsPlaying(false);
-        if (item.kind === 'series') {
-          void handleSaveProgress(item.totalDurationMinutes, true);
-        } else {
-          void handleSaveProgress(item.totalDurationMinutes, false);
-          if (autoPlayNext && queue.length > 0) {
-            onPlayNext();
-          } else {
-            onPlaybackEnded();
-          }
-        }
+        handleNaturalItemEndRef.current();
       }
     };
 
@@ -2488,8 +2625,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   }, [activeSheet]);
 
-  const handleAdvanceToNextRef = useRef<() => Promise<void> | void>(() => {});
-
   // Tastatur- und TV-Fernbedienungs-Steuerung (D-Pad / Enter / Space / Seek / Hardware-Medientasten)
   useEffect(() => {
     const KEY_TO_DIRECTION: Record<string, SpatialDirection> = {
@@ -2500,6 +2635,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (minimizedRef.current) return;
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
 
       const isTvRemoteMode = deviceMode === 'tv' || playerDeviceState.isTv;
@@ -2924,13 +3060,25 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   };
 
   const handleAdvanceToNext = async () => {
-    if (queue.length === 0 || syncing) return;
-    setSyncing(true);
-    try {
-      await onSyncProgress(item.id, currentMin, false);
-    } finally {
-      setSyncing(false);
-      onPlayNext();
+    if (syncing) return;
+    if (queue.length > 0) {
+      setSyncing(true);
+      try {
+        await onSyncProgress(item.id, currentMin, false, { keepPlayerOpen: true });
+      } finally {
+        setSyncing(false);
+        onPlayNext();
+      }
+      return;
+    }
+    if (item.kind === 'series' && nextSeriesEpisode && onPlayDirectEpisode) {
+      setSyncing(true);
+      try {
+        await onSyncProgress(item.id, currentMin, false, { keepPlayerOpen: true });
+      } finally {
+        setSyncing(false);
+        onPlayDirectEpisode(item, nextSeriesEpisode);
+      }
     }
   };
   handleAdvanceToNextRef.current = handleAdvanceToNext;
@@ -3022,6 +3170,448 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     100,
     Math.round((elapsedActiveSec / Math.max(1, totalActiveSec)) * 100)
   );
+
+  // Next Episode Auflösung (Warteschlange oder nächste Episode der laufenden Serie)
+  const nextSeriesEpisode = useMemo(() => {
+    if (item.kind !== 'series' || !item.episodes || item.episodes.length === 0) return null;
+    const sorted = [...item.episodes].sort((a, b) => a.season - b.season || a.episode - b.episode);
+    const cur = item.currentEpisode;
+    if (!cur) return sorted.find((ep) => !ep.watched) ?? sorted[0] ?? null;
+    const idx = sorted.findIndex((ep) => ep.season === cur.season && ep.episode === cur.episode);
+    if (idx >= 0 && idx + 1 < sorted.length) return sorted[idx + 1];
+    return sorted.find((ep) => ep.season > cur.season || (ep.season === cur.season && ep.episode > cur.episode)) ?? null;
+  }, [item.kind, item.episodes, item.currentEpisode]);
+
+  const showSkipIntroButton =
+    !minimized &&
+    !isInNativePip &&
+    !isInWebPip &&
+    !skipIntroDismissed &&
+    item.kind === 'series' &&
+    isUploadedVideo &&
+    elapsedActiveSec >= 8 &&
+    elapsedActiveSec <= 115;
+
+  const nextEpisodeRemainingSec =
+    !minimized &&
+    !isInNativePip &&
+    !isInWebPip &&
+    !nextEpisodeDismissed &&
+    item.kind === 'series' &&
+    autoPlayNext &&
+    (queue.length > 0 || Boolean(nextSeriesEpisode)) &&
+    totalActiveSec >= 45 &&
+    totalActiveSec - elapsedActiveSec <= 15 &&
+    totalActiveSec - elapsedActiveSec > 0
+      ? Math.max(1, Math.ceil(totalActiveSec - elapsedActiveSec))
+      : null;
+
+  const handleSkipIntro = useCallback(() => {
+    setSkipIntroDismissed(true);
+    const jumpTarget = Math.max(elapsedActiveSec + 85, 90);
+    handleSeekAbsolute(jumpTarget, true);
+    wakeControls();
+  }, [elapsedActiveSec, handleSeekAbsolute, wakeControls]);
+
+  const handleTriggerNextEpisodeNow = useCallback(() => {
+    setNextEpisodeDismissed(true);
+    if (queue.length > 0) {
+      void handleAdvanceToNextRef.current();
+    } else if (nextSeriesEpisode && onPlayDirectEpisode) {
+      onPlayDirectEpisode(itemRef.current, nextSeriesEpisode);
+    } else {
+      void handleSaveProgress(itemRef.current.totalDurationMinutes, true);
+    }
+  }, [queue.length, nextSeriesEpisode, onPlayDirectEpisode, handleSaveProgress]);
+
+  // Bild-in-Bild (PiP) Unterstützung & Events
+  const nativePipCapable = useMemo(() => isNativePipSupported(), []);
+  const webPipCapable =
+    typeof document !== 'undefined' &&
+    Boolean(document.pictureInPictureEnabled) &&
+    !nativePlayerAvailable;
+  const canUsePip = isUploadedVideo && (nativePipCapable || webPipCapable);
+
+  useEffect(() => {
+    setNativeVideoPipEligible(Boolean(isUploadedVideo && isPlaying && !minimized));
+    return () => {
+      setNativeVideoPipEligible(false);
+    };
+  }, [isUploadedVideo, isPlaying, minimized]);
+
+  useEffect(() => {
+    const onNativePip = (ev: Event) => {
+      const inPip = Boolean((ev as CustomEvent<{ inPip?: boolean }>).detail?.inPip);
+      setIsInNativePip(inPip);
+    };
+    window.addEventListener('entencenter-native-pip-change', onNativePip);
+    return () => {
+      window.removeEventListener('entencenter-native-pip-change', onNativePip);
+    };
+  }, []);
+
+  useEffect(() => {
+    const vid = videoElRef.current;
+    if (!vid) return;
+    const onEnter = () => setIsInWebPip(true);
+    const onLeave = () => setIsInWebPip(false);
+    vid.addEventListener('enterpictureinpicture', onEnter);
+    vid.addEventListener('leavepictureinpicture', onLeave);
+    return () => {
+      vid.removeEventListener('enterpictureinpicture', onEnter);
+      vid.removeEventListener('leavepictureinpicture', onLeave);
+    };
+  }, [activeMediaUrl, isUploadedVideo]);
+
+  const handleEnterPip = useCallback(async () => {
+    if (nativePipCapable) {
+      enterNativePip();
+      return;
+    }
+    const vid = videoElRef.current;
+    if (vid && typeof vid.requestPictureInPicture === 'function') {
+      try {
+        if (document.pictureInPictureElement) {
+          await document.exitPictureInPicture();
+        } else {
+          await vid.requestPictureInPicture();
+        }
+      } catch {
+        // Browser hat PiP blockiert
+      }
+    }
+  }, [nativePipCapable]);
+
+  // Hintergrund-Audio & MediaSession (Android Sperrbildschirm + Web MediaSession)
+  useEffect(() => {
+    const bgAudioOn = item.kind === 'music' && isPlaying && !isLocalStoppedForCast;
+    setNativeBackgroundAudioActive(bgAudioOn);
+    return () => {
+      setNativeBackgroundAudioActive(false);
+    };
+  }, [item.kind, isPlaying, isLocalStoppedForCast]);
+
+  useEffect(() => {
+    const subtitleLabel = item.currentEpisode
+      ? `S${String(item.currentEpisode.season).padStart(2, '0')}E${String(item.currentEpisode.episode).padStart(2, '0')} · ${item.currentEpisode.title}`
+      : item.director || item.studio || item.genre || 'EntenCenter NAS';
+    updateNativeMediaSession({
+      title: item.title,
+      subtitle: subtitleLabel,
+      coverUrl: activeFrameUrl || undefined,
+      isPlaying,
+      positionSec: elapsedActiveSec,
+      durationSec: totalActiveSec,
+      kind: item.kind,
+    });
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: item.title,
+          artist: subtitleLabel,
+          album: item.studio || 'EntenCenter NAS',
+          artwork: activeFrameUrl ? [{ src: activeFrameUrl, sizes: '512x512', type: 'image/jpeg' }] : [],
+        });
+        navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+      } catch {
+        // ignore
+      }
+    }
+  }, [item, isPlaying, activeFrameUrl, Math.floor(elapsedActiveSec / 5), totalActiveSec]);
+
+  useEffect(() => {
+    const handleSessionAction = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ action?: string; positionSec?: number }>).detail;
+      if (!detail?.action) return;
+      if (detail.action === 'play') {
+        if (!isPlayingRef.current) handleTogglePlayPause();
+      } else if (detail.action === 'pause') {
+        if (isPlayingRef.current) handleTogglePlayPause();
+      } else if (detail.action === 'next') {
+        void handleAdvanceToNextRef.current();
+      } else if (detail.action === 'prev') {
+        onPlayPrevious?.();
+      } else if (detail.action === 'seek' && typeof detail.positionSec === 'number') {
+        handleSeekAbsolute(detail.positionSec, true);
+      }
+    };
+    window.addEventListener('entencenter-media-session-action', handleSessionAction);
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.setActionHandler('play', () => {
+          if (!isPlayingRef.current) handleTogglePlayPause();
+        });
+        navigator.mediaSession.setActionHandler('pause', () => {
+          if (isPlayingRef.current) handleTogglePlayPause();
+        });
+        navigator.mediaSession.setActionHandler('nexttrack', () => {
+          void handleAdvanceToNextRef.current();
+        });
+        navigator.mediaSession.setActionHandler('previoustrack', () => {
+          onPlayPrevious?.();
+        });
+        navigator.mediaSession.setActionHandler('seekto', (details) => {
+          if (typeof details.seekTime === 'number') {
+            handleSeekAbsolute(details.seekTime, true);
+          }
+        });
+      } catch {
+        // ignore unsupported handlers
+      }
+    }
+    return () => {
+      window.removeEventListener('entencenter-media-session-action', handleSessionAction);
+    };
+  }, [handleTogglePlayPause, handleSeekAbsolute, onPlayPrevious]);
+
+  // Sleep Timer Auswahl & Ablauf inkl. Sanftem Ausblenden + Smart Home Lichter aus
+  const selectSleepTimer = useCallback((mode: SleepTimerMode) => {
+    setSleepTimerMode(mode);
+    if (mode === 'off' || mode === 'end_of_item') {
+      setSleepTimerEndMs(null);
+      setSleepRemainingSec(null);
+    } else {
+      const mins = Number(mode);
+      const endMs = Date.now() + mins * 60_000;
+      setSleepTimerEndMs(endMs);
+      setSleepRemainingSec(mins * 60);
+    }
+  }, []);
+
+  const cycleSleepTimerQuick = useCallback(() => {
+    const order: SleepTimerMode[] = ['off', '15', '30', '45', '60', 'end_of_item'];
+    const curIdx = order.indexOf(sleepTimerModeRef.current);
+    selectSleepTimer(order[(curIdx + 1) % order.length]);
+  }, [selectSleepTimer]);
+
+  const executeSleepTimerExpiry = useCallback(() => {
+    setSleepTimerMode('off');
+    setSleepTimerEndMs(null);
+    setSleepRemainingSec(null);
+    pauseAllInternalPlayback();
+    if (sleepTurnOffLights) {
+      void onTurnOffSmartHomeLights?.();
+    }
+  }, [pauseAllInternalPlayback, sleepTurnOffLights, onTurnOffSmartHomeLights]);
+
+  useEffect(() => {
+    if (!sleepTimerEndMs) {
+      setSleepRemainingSec(null);
+      return;
+    }
+    const tick = () => {
+      const remSec = Math.max(0, Math.ceil((sleepTimerEndMs - Date.now()) / 1000));
+      setSleepRemainingSec(remSec);
+      if (remSec <= 0) {
+        executeSleepTimerExpiry();
+      }
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [sleepTimerEndMs, executeSleepTimerExpiry]);
+
+  handleNaturalItemEndRef.current = () => {
+    const curItem = itemRef.current;
+    if (sleepTimerModeRef.current === 'end_of_item') {
+      setIsPlaying(false);
+      void onSyncProgressRef
+        .current(curItem.id, curItem.totalDurationMinutes, curItem.kind === 'series', {
+          keepPlayerOpen: true,
+          completed: true,
+        })
+        .catch(() => null);
+      executeSleepTimerExpiry();
+      return;
+    }
+
+    if (repeatModeRef.current === 'one') {
+      autoFinishedPathRef.current = null;
+      handleSeekAbsolute(0, true);
+      setIsPlaying(true);
+      const htmlMedia = isUploadedVideo ? videoElRef.current : audioElRef.current;
+      if (htmlMedia) {
+        htmlMedia.currentTime = 0;
+        void htmlMedia.play().catch(() => {});
+      }
+      if (nativeVideoActiveRef.current) {
+        controlNativeInAppVideoPlayback({ action: 'seek', positionSec: 0 });
+        controlNativeInAppVideoPlayback({ action: 'play' });
+      }
+      return;
+    }
+
+    setIsPlaying(false);
+    if (curItem.kind === 'series') {
+      if (autoPlayNext && queue.length > 0) {
+        void onSyncProgressRef
+          .current(curItem.id, curItem.totalDurationMinutes, true, {
+            keepPlayerOpen: true,
+            completed: true,
+          })
+          .catch(() => null);
+        onPlayNext();
+      } else if (autoPlayNext && nextSeriesEpisode && onPlayDirectEpisode) {
+        void onSyncProgressRef
+          .current(curItem.id, curItem.totalDurationMinutes, true, {
+            keepPlayerOpen: true,
+            completed: true,
+          })
+          .catch(() => null);
+        onPlayDirectEpisode(curItem, nextSeriesEpisode);
+      } else {
+        void handleSaveProgress(curItem.totalDurationMinutes, true);
+      }
+      return;
+    }
+
+    void onSyncProgressRef
+      .current(curItem.id, curItem.totalDurationMinutes, false, {
+        keepPlayerOpen: true,
+        completed: true,
+      })
+      .catch(() => null);
+    if (autoPlayNext && queue.length > 0) {
+      onPlayNext();
+    } else {
+      onPlaybackEnded();
+    }
+  };
+
+  // Externe Untertitel: Suche, Laden und Parsing mit Offset
+  const handleSearchOnlineSubtitles = useCallback(async () => {
+    const q = subtitleSearchQuery.trim() || item.title.trim();
+    if (!q) return;
+    if (!authToken || authToken.startsWith('local-fallback-')) {
+      setSubtitleSearchNotice(
+        'Für Online-Untertitel wird ein aktives NAS-Server-Backend benötigt — oder lade einfach eine .srt/.vtt Datei vom Gerät.'
+      );
+      return;
+    }
+    setSubtitleSearchLoading(true);
+    setSubtitleSearchNotice(null);
+    try {
+      const params = new URLSearchParams({ query: q, lang: 'de,en' });
+      if (item.tmdbId) params.set('tmdbId', String(item.tmdbId));
+      const res = await nasFetch(`/api/subtitles/search?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        results?: ExternalSubtitleSearchResult[];
+        note?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setSubtitleSearchNotice(data.error || 'Untertitelsuche fehlgeschlagen.');
+        setSubtitleSearchResults([]);
+      } else {
+        const list = Array.isArray(data.results) ? data.results : [];
+        setSubtitleSearchResults(list);
+        if (list.length === 0) {
+          setSubtitleSearchNotice(data.note || 'Keine passenden Untertitel gefunden. Tipp: lokale .srt/.vtt Datei laden.');
+        }
+      }
+    } catch {
+      setSubtitleSearchNotice('Untertitelsuche aktuell nicht erreichbar.');
+    } finally {
+      setSubtitleSearchLoading(false);
+    }
+  }, [authToken, item.tmdbId, item.title, subtitleSearchQuery]);
+
+  const handleLoadOnlineSubtitle = useCallback(
+    async (entry: ExternalSubtitleSearchResult) => {
+      if (!authToken) return;
+      setSubtitleSearchLoading(true);
+      setSubtitleSearchNotice(null);
+      try {
+        const res = await nasFetch(
+          `/api/subtitles/fetch?url=${encodeURIComponent(entry.downloadUrl)}`,
+          {
+            headers: { Authorization: `Bearer ${authToken}` },
+          }
+        );
+        const data = (await res.json().catch(() => ({}))) as {
+          cues?: ExternalSubtitleCue[];
+          error?: string;
+        };
+        if (!res.ok || !Array.isArray(data.cues) || data.cues.length === 0) {
+          setSubtitleSearchNotice(data.error || 'Untertiteldatei konnte nicht geladen werden.');
+          return;
+        }
+        setExternalSubtitleCues(data.cues);
+        const label = `${entry.language.toUpperCase()} · ${entry.label}`;
+        setExternalSubtitleLabel(label);
+        setSelectedSub(label);
+        setSubtitleOffsetSec(0);
+        setSubtitleSearchNotice(`${data.cues.length} Untertitel-Einträge geladen.`);
+      } catch {
+        setSubtitleSearchNotice('Fehler beim Abrufen des Untertitels.');
+      } finally {
+        setSubtitleSearchLoading(false);
+      }
+    },
+    [authToken]
+  );
+
+  const handleLocalSubtitleUpload = useCallback(async (file: File) => {
+    try {
+      const text = await file.text();
+      const cues = parseSubtitleTextToCues(text);
+      if (cues.length === 0) {
+        setSubtitleSearchNotice('Keine gültigen SRT/VTT-Zeitmarken in der Datei gefunden.');
+        return;
+      }
+      setExternalSubtitleCues(cues);
+      setExternalSubtitleLabel(file.name);
+      setSelectedSub(file.name);
+      setSubtitleOffsetSec(0);
+      setSubtitleSearchNotice(`${cues.length} Zeilen aus „${file.name}“ geladen.`);
+    } catch {
+      setSubtitleSearchNotice('Untertiteldatei konnte nicht gelesen werden.');
+    }
+  }, []);
+
+  const activeExternalCueText = useMemo(() => {
+    if (selectedSub === 'Aus' || externalSubtitleCues.length === 0) return null;
+    const adjustedSec = elapsedActiveSec - subtitleOffsetSec;
+    const match = externalSubtitleCues.find(
+      (c) => adjustedSec >= c.startSec && adjustedSec <= c.endSec
+    );
+    return match ? match.text : null;
+  }, [selectedSub, externalSubtitleCues, elapsedActiveSec, subtitleOffsetSec]);
+
+  // Mini-Player Live-Steuerung und Zustand an App.tsx exportieren
+  useEffect(() => {
+    if (miniPlayerControlRef) {
+      miniPlayerControlRef.current = {
+        togglePlayPause: handleTogglePlayPause,
+        next: () => {
+          void handleAdvanceToNextRef.current();
+        },
+        prev: () => {
+          onPlayPrevious?.();
+        },
+        seekToSec: (sec: number) => {
+          handleSeekAbsolute(sec, true);
+        },
+        close: () => {
+          handleClosePlayerRef.current();
+        },
+        cycleSleepTimer: cycleSleepTimerQuick,
+      };
+    }
+  }, [miniPlayerControlRef, handleTogglePlayPause, onPlayPrevious, handleSeekAbsolute, cycleSleepTimerQuick]);
+
+  useEffect(() => {
+    if (!onMiniPlayerStateChange) return;
+    onMiniPlayerStateChange({
+      isPlaying,
+      currentSec: elapsedActiveSec,
+      durationSec: totalActiveSec,
+      sleepRemainingSec,
+      sleepMode: sleepTimerMode,
+    });
+  }, [onMiniPlayerStateChange, isPlaying, elapsedActiveSec, totalActiveSec, sleepRemainingSec, sleepTimerMode]);
 
   const scheduleWebVideoHealthCheck = useCallback(
     (videoEl: HTMLVideoElement) => {
@@ -3581,14 +4171,19 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       data-player-device={deviceMode}
       data-player-android-tv={playerDeviceState.isAndroidTv ? 'true' : 'false'}
       data-player-google-tv={playerDeviceState.isGoogleTv ? 'true' : 'false'}
-      className={`fixed inset-0 z-[100] ${
-        nativeVideoActive ? 'bg-transparent' : 'bg-black'
-      } text-white flex flex-col overflow-hidden select-none`}
-      role="dialog"
-      aria-modal="true"
+      className={
+        minimized
+          ? 'hidden'
+          : `fixed inset-0 z-[100] ${
+              nativeVideoActive ? 'bg-transparent' : 'bg-black'
+            } text-white flex flex-col overflow-hidden select-none`
+      }
+      role={minimized ? undefined : 'dialog'}
+      aria-modal={minimized ? undefined : true}
+      aria-hidden={minimized ? true : undefined}
       aria-label={`Enten Player für ${item.title}`}
       onMouseMove={() => {
-        if (!isTouchDevice) wakeControls();
+        if (!isTouchDevice && !minimized) wakeControls();
       }}
     >
       {/* Hardwarebeschleunigte SVG-Bildfilter (nur aktiv, wenn vom Benutzer manuell eingeschaltet) */}
@@ -3770,17 +4365,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               onEnded={() => {
                 if (autoFinishedPathRef.current === item.nasPath) return;
                 autoFinishedPathRef.current = item.nasPath;
-                setIsPlaying(false);
-                if (item.kind === 'series') {
-                  void handleSaveProgress(item.totalDurationMinutes, true);
-                } else {
-                  void handleSaveProgress(item.totalDurationMinutes, false);
-                  if (autoPlayNext && queue.length > 0) {
-                    onPlayNext();
-                  } else {
-                    onPlaybackEnded();
-                  }
-                }
+                handleNaturalItemEndRef.current();
               }}
               onError={() => handleMediaPlaybackError()}
               className="w-full h-full object-contain"
@@ -4011,13 +4596,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             onEnded={() => {
               if (autoFinishedPathRef.current === item.nasPath) return;
               autoFinishedPathRef.current = item.nasPath;
-              setIsPlaying(false);
-              void handleSaveProgress(item.totalDurationMinutes, false);
-              if (autoPlayNext && queue.length > 0) {
-                onPlayNext();
-              } else {
-                onPlaybackEnded();
-              }
+              handleNaturalItemEndRef.current();
             }}
               onError={() => handleMediaPlaybackError()}
           />
@@ -4137,22 +4716,81 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           </div>
         )}
 
-        {/* Untertitel im Bild (nur wenn explizit aktiviert) */}
-        {selectedSub !== 'Aus' && (
+        {/* Untertitel im Bild (lokale/online SRT+VTT Cues mit Offset oder Statushinweis) */}
+        {(selectedSub !== 'Aus' || activeExternalCueText) && (
           <div
             className={`absolute inset-x-0 flex justify-center px-4 sm:px-8 pointer-events-none transition-all duration-200 ${
               controlsVisible ? (isMobile ? 'bottom-44' : 'bottom-36') : 'bottom-8 sm:bottom-12'
             }`}
           >
             <div
-              className={`px-4 py-1.5 bg-black/80 rounded-md text-white text-center max-w-3xl ${
+              className={`px-4 py-1.5 bg-black/80 rounded-md text-white text-center max-w-3xl whitespace-pre-line ${
                 isTv ? 'text-xl sm:text-2xl' : isMobile ? 'text-xs' : 'text-sm sm:text-base'
               }`}
             >
-              {isPlaying
-                ? `[${selectedSub}] Direkte NAS-Wiedergabe · ${item.title}`
-                : `[${selectedSub}] Pausiert`}
+              {activeExternalCueText
+                ? activeExternalCueText
+                : externalSubtitleCues.length > 0
+                  ? ''
+                  : isPlaying
+                    ? `[${selectedSub}] Direkte NAS-Wiedergabe · ${item.title}`
+                    : `[${selectedSub}] Pausiert`}
             </div>
+          </div>
+        )}
+
+        {/* Intro überspringen Button (bei Serien zwischen 8s und 115s) */}
+        {showSkipIntroButton && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`absolute right-4 sm:right-8 z-25 transition-all duration-200 ${
+              controlsVisible ? (isMobile ? 'bottom-48' : 'bottom-36') : 'bottom-8 sm:bottom-12'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={handleSkipIntro}
+              className={`${btnMinTouch} ${focusRingClass} px-4 py-2.5 rounded-xl bg-black/85 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/60 shadow-2xl text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors`}
+            >
+              <SkipForward className="w-4 h-4 shrink-0" />
+              <span>Intro überspringen</span>
+            </button>
+          </div>
+        )}
+
+        {/* Nächste Folge Countdown (letzte 15 Sekunden einer Serienfolge) */}
+        {nextEpisodeRemainingSec !== null && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`absolute right-4 sm:right-8 z-25 w-72 sm:w-80 rounded-2xl bg-[#0D111A]/95 border border-amber-400/60 p-3.5 shadow-2xl space-y-2.5 transition-all duration-200 ${
+              controlsVisible ? (isMobile ? 'bottom-48' : 'bottom-36') : 'bottom-8 sm:bottom-12'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-amber-300">
+                Nächste Folge in {nextEpisodeRemainingSec}s
+              </span>
+              <button
+                type="button"
+                onClick={() => setNextEpisodeDismissed(true)}
+                className="text-slate-400 hover:text-white text-[11px]"
+              >
+                Abbrechen
+              </button>
+            </div>
+            <p className="text-xs font-semibold text-white truncate">
+              {nextSeriesEpisode
+                ? `S${String(nextSeriesEpisode.season).padStart(2, '0')}E${String(nextSeriesEpisode.episode).padStart(2, '0')} · ${nextSeriesEpisode.title}`
+                : queue[0]?.media.title ?? 'Nächster Titel'}
+            </p>
+            <button
+              type="button"
+              onClick={handleTriggerNextEpisodeNow}
+              className={`${focusRingClass} w-full min-h-[40px] px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors`}
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>Jetzt starten</span>
+            </button>
           </div>
         )}
 
@@ -4254,6 +4892,60 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {item.kind === 'music' && onToggleMinimize && (
+                <button
+                  type="button"
+                  onClick={onToggleMinimize}
+                  aria-label="Als Mini-Player minimieren"
+                  title="Als Mini-Player minimieren (Musik läuft weiter)"
+                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 flex items-center justify-center transition-colors`}
+                >
+                  <Minimize2 className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
+                </button>
+              )}
+
+              {canUsePip && (
+                <button
+                  type="button"
+                  onClick={() => void handleEnterPip()}
+                  aria-label="Bild-in-Bild (PiP) starten"
+                  title="Bild-in-Bild (PiP)"
+                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
+                    isInNativePip || isInWebPip
+                      ? 'bg-amber-400 border-amber-300 text-slate-950'
+                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                  }`}
+                >
+                  <PictureInPicture2 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveSheet((prev) => (prev === 'sleep' ? 'none' : 'sleep'))
+                }
+                aria-expanded={activeSheet === 'sleep'}
+                aria-label="Sleep-Timer (Einschlaf-Modus)"
+                title="Sleep-Timer (Einschlaf-Modus)"
+                className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 transition-colors ${
+                  activeSheet === 'sleep'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                    : sleepTimerMode !== 'off'
+                      ? 'bg-indigo-500/25 border-indigo-400/70 text-indigo-200 font-semibold'
+                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                }`}
+              >
+                <Moon className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                {sleepTimerMode !== 'off' && (
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {sleepTimerMode === 'end_of_item'
+                      ? 'Ende'
+                      : formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}
+                  </span>
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={() => {
@@ -4621,7 +5313,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 </button>
               )}
 
-              {queue.length > 0 && (
+              {canPlayPrevious && onPlayPrevious && (
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={onPlayPrevious}
+                  aria-label="Vorheriger Titel"
+                  title="Vorheriger Titel"
+                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
+                >
+                  <SkipBack className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                </button>
+              )}
+
+              {(queue.length > 0 || (item.kind === 'series' && Boolean(nextSeriesEpisode))) && (
                 <button
                   type="button"
                   disabled={syncing}
@@ -4632,6 +5337,49 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 >
                   <SkipForward className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
                   <span>{item.kind === 'image' ? 'Nächstes' : 'Nächster'}</span>
+                </button>
+              )}
+
+              {onToggleShuffle && (
+                <button
+                  type="button"
+                  onClick={onToggleShuffle}
+                  aria-pressed={shuffleEnabled}
+                  aria-label="Zufallswiedergabe (Shuffle)"
+                  title={shuffleEnabled ? 'Shuffle aktiv' : 'Zufallswiedergabe'}
+                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
+                    shuffleEnabled
+                      ? 'bg-amber-400/20 border-amber-400 text-amber-300'
+                      : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  <Shuffle className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                </button>
+              )}
+
+              {onCycleRepeatMode && (
+                <button
+                  type="button"
+                  onClick={onCycleRepeatMode}
+                  aria-label={`Wiederholen: ${repeatMode}`}
+                  title={
+                    repeatMode === 'one'
+                      ? 'Titel wiederholen'
+                      : repeatMode === 'all'
+                        ? 'Warteschlange wiederholen'
+                        : 'Wiederholen aus'
+                  }
+                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
+                    repeatMode !== 'off'
+                      ? 'bg-amber-400/20 border-amber-400 text-amber-300'
+                      : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  {repeatMode === 'one' ? (
+                    <Repeat1 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  ) : (
+                    <Repeat className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  )}
                 </button>
               )}
             </div>
@@ -4771,8 +5519,28 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                                 {sub}
                               </option>
                             ))}
+                        {externalSubtitleLabel && (
+                          <option value={externalSubtitleLabel}>
+                            Extern: {externalSubtitleLabel}
+                          </option>
+                        )}
                       </select>
                     </label>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveSheet((prev) => (prev === 'tracks' ? 'none' : 'tracks'))}
+                      aria-expanded={activeSheet === 'tracks'}
+                      title="Untertitel suchen, .srt/.vtt laden & Timing-Offset anpassen"
+                      className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                        activeSheet === 'tracks' || externalSubtitleCues.length > 0
+                          ? 'bg-amber-400/20 border-amber-400 text-amber-300 font-semibold'
+                          : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-200'
+                      }`}
+                    >
+                      <Subtitles className="w-4 h-4" />
+                      <span>UT + Offset</span>
+                    </button>
                   </>
                 )}
                 </>
@@ -4857,10 +5625,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     : activeSheet === 'cast'
                       ? 'Google Chromecast / Cast-Gerät'
                       : activeSheet === 'tracks'
-                        ? 'Tonspur, Untertitel & Folge'
+                        ? 'Tonspur, Untertitel, Offset & Folge'
                         : activeSheet === 'equalizer'
                           ? 'Audio-Equalizer & Klangprofile'
-                          : `Wiedergabe-Warteschlange (${queue.length})`}
+                          : activeSheet === 'sleep'
+                            ? 'Sleep-Timer (Einschlaf-Modus)'
+                            : `Wiedergabe-Warteschlange (${queue.length})`}
                 </h4>
                 <button
                   type="button"
@@ -4901,7 +5671,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 />
               )}
 
-              {/* Ton & Untertitel Drawer (für Tablet & Handy-App) */}
+              {/* Ton & Untertitel Drawer (inkl. Online-Suche, .srt/.vtt Upload & Timing Offset) */}
               {activeSheet === 'tracks' && (
                 <div className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -4996,8 +5766,155 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                                 {sub}
                               </option>
                             ))}
+                        {externalSubtitleLabel && (
+                          <option value={externalSubtitleLabel}>
+                            Extern: {externalSubtitleLabel}
+                          </option>
+                        )}
                       </select>
                     </label>
+                  </div>
+
+                  {/* Untertitel Timing-Offset & lokale .srt / .vtt Datei */}
+                  <div className="p-3 rounded-xl bg-[#121722] border border-slate-800/90 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">
+                        Timing-Versatz (Offset) &amp; lokale Datei
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setSubtitleOffsetSec((prev) => Number((prev - 0.5).toFixed(1)))}
+                          className={`${focusRingClass} min-h-[36px] px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-mono text-slate-200`}
+                        >
+                          -0.5 s
+                        </button>
+                        <span className="font-mono text-xs px-2.5 py-1 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-300 tabular-nums">
+                          {formatSubtitleOffset(subtitleOffsetSec)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSubtitleOffsetSec((prev) => Number((prev + 0.5).toFixed(1)))}
+                          className={`${focusRingClass} min-h-[36px] px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-mono text-slate-200`}
+                        >
+                          +0.5 s
+                        </button>
+                        {subtitleOffsetSec !== 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setSubtitleOffsetSec(0)}
+                            className="min-h-[36px] px-2 py-1 rounded-lg bg-[#0B0E14] border border-slate-700 text-[11px] text-slate-300 hover:text-white"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        ref={subtitleFileInputRef}
+                        type="file"
+                        accept=".srt,.vtt,text/vtt,application/x-subrip"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) {
+                            void handleLocalSubtitleUpload(file);
+                          }
+                          e.currentTarget.value = '';
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => subtitleFileInputRef.current?.click()}
+                        className={`${focusRingClass} min-h-[40px] px-3 py-1.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center gap-1.5`}
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Lokale .srt / .vtt laden</span>
+                      </button>
+
+                      {externalSubtitleCues.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExternalSubtitleCues([]);
+                            setExternalSubtitleLabel(null);
+                            if (selectedSub === externalSubtitleLabel) setSelectedSub('Aus');
+                            setSubtitleSearchNotice('Externe Untertitel entfernt.');
+                          }}
+                          className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#0B0E14] hover:bg-rose-950/50 border border-slate-700 text-xs text-rose-300"
+                        >
+                          Externe UT entfernen ({externalSubtitleCues.length})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Online Untertitel-Suche */}
+                  <div className="p-3 rounded-xl bg-[#121722] border border-slate-800/90 space-y-2.5">
+                    <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <Search className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Online-Untertitel suchen (DE / EN)</span>
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={subtitleSearchQuery}
+                        onChange={(e) => setSubtitleSearchQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleSearchOnlineSubtitles();
+                          }
+                        }}
+                        placeholder="Filmtitel oder Serienfolge…"
+                        className="flex-1 min-w-[180px] min-h-[40px] bg-[#0B0E14] border border-slate-700 rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={subtitleSearchLoading}
+                        onClick={() => void handleSearchOnlineSubtitles()}
+                        className={`${focusRingClass} min-h-[40px] px-4 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5`}
+                      >
+                        {subtitleSearchLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5" />
+                        )}
+                        <span>Suchen</span>
+                      </button>
+                    </div>
+
+                    {subtitleSearchNotice && (
+                      <p className="text-[11px] text-amber-200">{subtitleSearchNotice}</p>
+                    )}
+
+                    {subtitleSearchResults.length > 0 && (
+                      <div className="max-h-40 overflow-y-auto divide-y divide-slate-800 rounded-lg border border-slate-800 bg-[#0B0E14]">
+                        {subtitleSearchResults.map((resEntry) => (
+                          <div
+                            key={resEntry.id}
+                            className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold text-white truncate">{resEntry.label}</p>
+                              <p className="text-[10px] text-slate-400">
+                                {resEntry.language.toUpperCase()} · {resEntry.format.toUpperCase()} · {resEntry.source}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={subtitleSearchLoading}
+                              onClick={() => void handleLoadOnlineSubtitle(resEntry)}
+                              className="min-h-[34px] px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-[11px] shrink-0"
+                            >
+                              Laden
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   {item.kind === 'series' && (
@@ -5010,6 +5927,70 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                       <CheckCircle2 className="w-4 h-4" />
                       <span>Aktuelle Folge abschließen</span>
                     </button>
+                  )}
+                </div>
+              )}
+
+              {/* Sleep-Timer Drawer */}
+              {activeSheet === 'sleep' && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#121722] border border-slate-800">
+                    <div className="flex items-center gap-2 text-xs">
+                      <Moon className="w-4 h-4 text-indigo-300" />
+                      <span className="font-semibold text-white">
+                        {sleepTimerMode === 'off'
+                          ? 'Sleep-Timer deaktiviert'
+                          : sleepTimerMode === 'end_of_item'
+                            ? 'Stoppt automatisch nach Ende des aktuellen Titels'
+                            : `Wiedergabe pausiert in ${formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}`}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {(
+                      [
+                        { id: 'off', label: 'Aus' },
+                        { id: '15', label: '15 Minuten' },
+                        { id: '30', label: '30 Minuten' },
+                        { id: '45', label: '45 Minuten' },
+                        { id: '60', label: '60 Minuten' },
+                        { id: '90', label: '90 Minuten' },
+                        { id: 'end_of_item', label: 'Nach diesem Titel' },
+                      ] as { id: SleepTimerMode; label: string }[]
+                    ).map((opt) => {
+                      const active = sleepTimerMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => selectSleepTimer(opt.id)}
+                          className={`${focusRingClass} min-h-[44px] px-3 py-2 rounded-xl border text-xs font-semibold transition-colors ${
+                            active
+                              ? 'bg-indigo-500/25 border-indigo-400 text-white'
+                              : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {onTurnOffSmartHomeLights && (
+                    <label className="flex items-center gap-2.5 p-3 rounded-xl bg-[#121722] border border-slate-800 text-xs text-slate-200 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={sleepTurnOffLights}
+                        onChange={(e) => setSleepTurnOffLights(e.target.checked)}
+                        className="accent-indigo-400 rounded w-4 h-4"
+                      />
+                      <LightbulbOff className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>
+                        Bei Timer-Ablauf auch verknüpfte Smart-Home-Lichter ausschalten
+                        {smartHomeState && !smartHomeState.powerOn ? ' (Smart Home aus)' : ''}
+                      </span>
+                    </label>
                   )}
                 </div>
               )}

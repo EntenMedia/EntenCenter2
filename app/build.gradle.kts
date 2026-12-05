@@ -153,4 +153,6 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.8.0")
     implementation("androidx.media3:media3-ui:1.8.0")
     implementation("io.github.anilbeesetti:nextlib-media3ext:1.8.0-0.9.0")
+    implementation("androidx.tvprovider:tvprovider:1.1.0")
+    implementation("androidx.media:media:1.7.1")
 }

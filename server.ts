@@ -1226,6 +1226,7 @@ const USER_DATA_FILES = new Set<string>([
   'favorites.json',
   'history.json',
   'collections.json',
+  'playlists.json',
   'behavior.json',
   'notifications.json',
   'nas_connections.json',
@@ -7726,6 +7727,686 @@ app.delete('/api/nas/collections/:id', requireNasAuth, (req: AuthedRequest, res:
   res.json({
     collections: filterCollectionsForUser(username, next),
   });
+});
+
+// Eigene Musik-Playlists (pro Nutzer)
+interface MusicPlaylistStoreRecord {
+  id: string;
+  name: string;
+  itemIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface MusicPlaylistsStore {
+  users: Record<string, MusicPlaylistStoreRecord[]>;
+}
+
+app.get('/api/nas/playlists', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const store = readJsonFile<MusicPlaylistsStore>('playlists.json', { users: {} });
+  const playlists = Array.isArray(store.users[username]) ? store.users[username] : [];
+  res.json({ playlists });
+});
+
+app.post('/api/nas/playlists', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const { id, name, itemIds } = req.body as {
+    id?: string;
+    name?: string;
+    itemIds?: string[];
+  };
+  const cleanName = typeof name === 'string' ? name.trim().slice(0, 80) : '';
+  if (!cleanName) {
+    res.status(400).json({ error: 'Bitte einen Playlist-Namen angeben.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const allowedIds = new Set(
+    catalog
+      .filter((item) => normalizeFskLimit(item.fsk, 0) <= getUserFskLimit(username))
+      .map((item) => item.id)
+  );
+  const cleanItemIds = Array.from(
+    new Set(
+      (Array.isArray(itemIds) ? itemIds : []).filter(
+        (itemId): itemId is string =>
+          typeof itemId === 'string' &&
+          itemId.trim().length > 0 &&
+          (allowedIds.size === 0 || allowedIds.has(itemId))
+      )
+    )
+  ).slice(0, 500);
+
+  const store = readJsonFile<MusicPlaylistsStore>('playlists.json', { users: {} });
+  const existingList = Array.isArray(store.users[username]) ? store.users[username] : [];
+  const nowIso = new Date().toISOString();
+
+  let savedPlaylist: MusicPlaylistStoreRecord;
+  if (typeof id === 'string' && id.trim()) {
+    const existingIdx = existingList.findIndex((p) => p.id === id.trim());
+    if (existingIdx >= 0) {
+      savedPlaylist = {
+        ...existingList[existingIdx],
+        name: cleanName,
+        itemIds: cleanItemIds,
+        updatedAt: nowIso,
+      };
+      existingList[existingIdx] = savedPlaylist;
+      store.users[username] = existingList;
+    } else {
+      savedPlaylist = {
+        id: id.trim().slice(0, 64),
+        name: cleanName,
+        itemIds: cleanItemIds,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      store.users[username] = [savedPlaylist, ...existingList].slice(0, 60);
+    }
+  } else {
+    savedPlaylist = {
+      id: `pl-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      name: cleanName,
+      itemIds: cleanItemIds,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    store.users[username] = [savedPlaylist, ...existingList].slice(0, 60);
+  }
+
+  writeJsonAtomic('playlists.json', store);
+  syncUserProfileDataSnapshot(username);
+  res.json({ playlist: savedPlaylist, playlists: store.users[username] });
+});
+
+app.delete('/api/nas/playlists/:id', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const playlistId = req.params.id;
+  const store = readJsonFile<MusicPlaylistsStore>('playlists.json', { users: {} });
+  const existing = Array.isArray(store.users[username]) ? store.users[username] : [];
+  const next = existing.filter((p) => p.id !== playlistId);
+  if (next.length === existing.length) {
+    res.status(404).json({ error: 'Playlist nicht gefunden.' });
+    return;
+  }
+  store.users[username] = next;
+  writeJsonAtomic('playlists.json', store, { allowEmptyOverwrite: true, allowShrink: true });
+  syncUserProfileDataSnapshot(username);
+  res.json({ playlists: next });
+});
+
+// Untertitel-Suche & Nachladung (mit strikter URL-Allowlist)
+const ALLOWED_SUBTITLE_HOSTS = new Set([
+  'sub.wyzie.ru',
+  'wyzie.ru',
+  'dl.opensubtitles.org',
+  'api.opensubtitles.com',
+  'www.opensubtitles.org',
+]);
+
+function isAllowedSubtitleUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || net.isIP(host) !== 0 || host === 'localhost' || host.endsWith('.local')) {
+      return null;
+    }
+    if (
+      ALLOWED_SUBTITLE_HOSTS.has(host) ||
+      host.endsWith('.wyzie.ru') ||
+      host.endsWith('.opensubtitles.org')
+    ) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseTimestampToSec(raw: string): number {
+  const cleaned = raw.trim().replace(',', '.');
+  const parts = cleaned.split(':');
+  if (parts.length === 3) {
+    const h = Number(parts[0]) || 0;
+    const m = Number(parts[1]) || 0;
+    const s = Number(parts[2]) || 0;
+    return h * 3600 + m * 60 + s;
+  }
+  if (parts.length === 2) {
+    const m = Number(parts[0]) || 0;
+    const s = Number(parts[1]) || 0;
+    return m * 60 + s;
+  }
+  return 0;
+}
+
+function convertSubtitleTextToCuesAndVtt(rawText: string): {
+  vttContent: string;
+  cues: Array<{ startSec: number; endSec: number; text: string }>;
+} {
+  const normalized = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: Array<{ startSec: number; endSec: number; text: string }> = [];
+  const vttLines: string[] = ['WEBVTT', ''];
+
+  for (const block of blocks) {
+    const lines = block.split('\n').map((l) => l.trimEnd());
+    if (lines.length === 0) continue;
+    if (lines[0].startsWith('WEBVTT') || lines[0].startsWith('NOTE')) continue;
+    const timeLineIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeLineIdx === -1) continue;
+    const timeLine = lines[timeLineIdx];
+    const [rawStart, rawEndRest] = timeLine.split('-->');
+    if (!rawStart || !rawEndRest) continue;
+    const rawEnd = rawEndRest.trim().split(/\s+/)[0] || '';
+    const startSec = parseTimestampToSec(rawStart);
+    const endSec = parseTimestampToSec(rawEnd);
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) continue;
+    const text = lines
+      .slice(timeLineIdx + 1)
+      .join('\n')
+      .replace(/<[^>]+>/g, '')
+      .trim();
+    if (!text) continue;
+    cues.push({ startSec, endSec, text });
+    const startVtt = rawStart.trim().replace(',', '.');
+    const endVtt = rawEnd.trim().replace(',', '.');
+    vttLines.push(`${startVtt} --> ${endVtt}`, text, '');
+  }
+
+  return {
+    vttContent: vttLines.join('\n'),
+    cues: cues.slice(0, 4000),
+  };
+}
+
+app.get('/api/subtitles/search', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const tmdbId = Number(req.query.tmdbId || 0);
+  const season = Number(req.query.season || 0);
+  const episode = Number(req.query.episode || 0);
+  const rawQuery = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 120) : '';
+  const lang = typeof req.query.lang === 'string' ? req.query.lang.trim().toLowerCase().slice(0, 10) : 'de';
+
+  const results: Array<{
+    id: string;
+    language: string;
+    languageCode: string;
+    label: string;
+    format: 'srt' | 'vtt';
+    source: 'nas' | 'online';
+    downloadUrl: string;
+  }> = [];
+
+  try {
+    if (Number.isFinite(tmdbId) && tmdbId > 0) {
+      const params = new URLSearchParams({
+        id: String(Math.floor(tmdbId)),
+        language: lang === 'en' ? 'en' : lang === 'all' ? 'de,en' : 'de,en',
+      });
+      if (season > 0 && episode > 0) {
+        params.set('season', String(Math.floor(season)));
+        params.set('episode', String(Math.floor(episode)));
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
+      try {
+        const resp = await fetch(`https://sub.wyzie.ru/search?${params.toString()}`, {
+          signal: controller.signal,
+          headers: { Accept: 'application/json' },
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as Array<{
+            id?: string | number;
+            url?: string;
+            language?: string;
+            display?: string;
+            format?: string;
+          }>;
+          if (Array.isArray(data)) {
+            for (const entry of data.slice(0, 15)) {
+              if (!entry?.url) continue;
+              const safeUrl = isAllowedSubtitleUrl(entry.url);
+              if (!safeUrl) continue;
+              const langCode = (entry.language || 'de').toLowerCase();
+              const fmt = entry.format?.toLowerCase() === 'vtt' ? 'vtt' : 'srt';
+              results.push({
+                id: String(entry.id ?? `${langCode}-${results.length}`),
+                language: entry.display || (langCode === 'de' ? 'Deutsch' : langCode.toUpperCase()),
+                languageCode: langCode,
+                label: `${entry.display || langCode.toUpperCase()} · ${fmt.toUpperCase()}`,
+                format: fmt,
+                source: 'online',
+                downloadUrl: safeUrl.toString(),
+              });
+            }
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const openSubApiKey = (process.env.OPENSUBTITLES_API_KEY || '').trim();
+    if (openSubApiKey && (rawQuery || tmdbId > 0)) {
+      const osParams = new URLSearchParams({
+        languages: lang === 'en' ? 'en' : 'de,en',
+      });
+      if (tmdbId > 0) {
+        osParams.set('tmdb_id', String(Math.floor(tmdbId)));
+        if (season > 0) osParams.set('season_number', String(Math.floor(season)));
+        if (episode > 0) osParams.set('episode_number', String(Math.floor(episode)));
+      } else if (rawQuery) {
+        osParams.set('query', rawQuery);
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5500);
+      try {
+        const osResp = await fetch(`https://api.opensubtitles.com/api/v1/subtitles?${osParams.toString()}`, {
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/json',
+            'Api-Key': openSubApiKey,
+            'User-Agent': 'EntenCenter v1.0',
+          },
+        });
+        if (osResp.ok) {
+          const osJson = (await osResp.json()) as {
+            data?: Array<{
+              id?: string;
+              attributes?: {
+                language?: string;
+                release?: string;
+                files?: Array<{ file_id?: number; file_name?: string }>;
+              };
+            }>;
+          };
+          for (const entry of (osJson.data || []).slice(0, 10)) {
+            const attrs = entry.attributes;
+            const fileId = attrs?.files?.[0]?.file_id;
+            if (!fileId) continue;
+            const dlResp = await fetch('https://api.opensubtitles.com/api/v1/download', {
+              method: 'POST',
+              headers: {
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+                'Api-Key': openSubApiKey,
+                'User-Agent': 'EntenCenter v1.0',
+              },
+              body: JSON.stringify({ file_id: fileId }),
+            }).catch(() => null);
+            if (!dlResp?.ok) continue;
+            const dlJson = (await dlResp.json()) as { link?: string };
+            const safeUrl = dlJson.link ? isAllowedSubtitleUrl(dlJson.link) : null;
+            if (!safeUrl) continue;
+            const langCode = (attrs?.language || 'de').toLowerCase();
+            results.push({
+              id: `os-${entry.id || fileId}`,
+              language: langCode === 'de' ? 'Deutsch' : langCode === 'en' ? 'Englisch' : langCode.toUpperCase(),
+              languageCode: langCode,
+              label: `${attrs?.release || langCode.toUpperCase()} (OpenSubtitles)`,
+              format: 'srt',
+              source: 'online',
+              downloadUrl: safeUrl.toString(),
+            });
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  } catch {
+    // Netzwerkfehler beim externen Untertitelanbieter sauber abfangen
+  }
+
+  res.json({ results });
+});
+
+app.get('/api/subtitles/fetch', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const safeUrl = isAllowedSubtitleUrl(rawUrl);
+  if (!safeUrl) {
+    res.status(400).json({ error: 'Ungültige oder nicht freigegebene Untertitel-URL.' });
+    return;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetch(safeUrl.toString(), { signal: controller.signal });
+    if (!resp.ok) {
+      res.status(502).json({ error: `Untertitel-Download fehlgeschlagen (HTTP ${resp.status}).` });
+      return;
+    }
+    const contentLength = Number(resp.headers.get('content-length') || 0);
+    if (contentLength > 2 * 1024 * 1024) {
+      res.status(413).json({ error: 'Untertiteldatei ist zu groß (max. 2 MB).' });
+      return;
+    }
+    const text = await resp.text();
+    if (text.length > 2 * 1024 * 1024) {
+      res.status(413).json({ error: 'Untertiteldatei überschreitet das Limit.' });
+      return;
+    }
+    const parsed = convertSubtitleTextToCuesAndVtt(text);
+    res.json({
+      format: 'vtt',
+      vttContent: parsed.vttContent,
+      cues: parsed.cues,
+    });
+  } catch {
+    res.status(502).json({ error: 'Untertitel konnten nicht geladen werden.' });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// QR-Code-Eingabe & Smartphone-Fernbedienung für Android TV / Google TV
+interface TvInputEvent {
+  seq: number;
+  text?: string;
+  action?: string;
+  ts: number;
+}
+
+interface TvInputSessionRecord {
+  code: string;
+  secretHashHex: string;
+  ownerUsername: string;
+  createdAt: number;
+  expiresAt: number;
+  nextSeq: number;
+  events: TvInputEvent[];
+  clients: Set<Response>;
+}
+
+const tvInputSessions = new Map<string, TvInputSessionRecord>();
+const TV_INPUT_ALLOWED_ACTIONS = new Set([
+  'submit',
+  'clear',
+  'up',
+  'down',
+  'left',
+  'right',
+  'enter',
+  'back',
+]);
+
+function pruneExpiredTvInputSessions(): void {
+  const now = Date.now();
+  for (const [code, session] of tvInputSessions.entries()) {
+    if (session.expiresAt <= now) {
+      for (const client of session.clients) {
+        try {
+          client.end();
+        } catch {
+          // ignore
+        }
+      }
+      tvInputSessions.delete(code);
+    }
+  }
+}
+
+app.post('/api/tv-input/session', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  pruneExpiredTvInputSessions();
+  if (tvInputSessions.size >= 200) {
+    const oldestKey = tvInputSessions.keys().next().value;
+    if (oldestKey) tvInputSessions.delete(oldestKey);
+  }
+  const code = crypto.randomBytes(4).toString('hex').toUpperCase();
+  const secret = crypto.randomBytes(16).toString('hex');
+  const secretHashHex = crypto.createHash('sha256').update(secret).digest('hex');
+  const now = Date.now();
+  const expiresAt = now + 15 * 60 * 1000;
+  tvInputSessions.set(code, {
+    code,
+    secretHashHex,
+    ownerUsername: req.nasUsername!,
+    createdAt: now,
+    expiresAt,
+    nextSeq: 1,
+    events: [],
+    clients: new Set<Response>(),
+  });
+  res.json({ code, secret, expiresAt });
+});
+
+app.get('/api/tv-input/:code/events', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  pruneExpiredTvInputSessions();
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const session = tvInputSessions.get(code);
+  if (!session || session.ownerUsername !== req.nasUsername) {
+    res.status(404).json({ error: 'TV-Eingabesitzung nicht gefunden.' });
+    return;
+  }
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  res.write(`event: connected\ndata: ${JSON.stringify({ code })}\n\n`);
+  session.clients.add(res);
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      clearInterval(heartbeat);
+    }
+  }, 20000);
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    session.clients.delete(res);
+  });
+});
+
+app.get('/api/tv-input/:code/poll', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  pruneExpiredTvInputSessions();
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const afterSeq = Number(req.query.afterSeq || 0);
+  const session = tvInputSessions.get(code);
+  if (!session || session.ownerUsername !== req.nasUsername) {
+    res.status(404).json({ error: 'TV-Eingabesitzung nicht gefunden.' });
+    return;
+  }
+  const events = session.events.filter((ev) => ev.seq > (Number.isFinite(afterSeq) ? afterSeq : 0));
+  res.json({ events });
+});
+
+app.post('/api/tv-input/:code', (req: Request, res: Response) => {
+  pruneExpiredTvInputSessions();
+  const code = String(req.params.code || '').trim().toUpperCase();
+  const session = tvInputSessions.get(code);
+  if (!session) {
+    res.status(404).json({ error: 'Sitzung abgelaufen oder ungültig.' });
+    return;
+  }
+  const { secret, text, action } = (req.body ?? {}) as {
+    secret?: string;
+    text?: string;
+    action?: string;
+  };
+  if (typeof secret !== 'string' || !secret) {
+    res.status(401).json({ error: 'Ungültiges Sitzungstoken.' });
+    return;
+  }
+  const providedHash = crypto.createHash('sha256').update(secret).digest();
+  const expectedHash = Buffer.from(session.secretHashHex, 'hex');
+  if (providedHash.length !== expectedHash.length || !crypto.timingSafeEqual(providedHash, expectedHash)) {
+    res.status(403).json({ error: 'Zugriff verweigert.' });
+    return;
+  }
+
+  const cleanText = typeof text === 'string' ? text.slice(0, 500) : undefined;
+  const cleanAction =
+    typeof action === 'string' && TV_INPUT_ALLOWED_ACTIONS.has(action) ? action : undefined;
+  if (cleanText === undefined && cleanAction === undefined) {
+    res.status(400).json({ error: 'Keine gültige Eingabe oder Aktion gesendet.' });
+    return;
+  }
+
+  const evt: TvInputEvent = {
+    seq: session.nextSeq++,
+    ...(cleanText !== undefined ? { text: cleanText } : {}),
+    ...(cleanAction !== undefined ? { action: cleanAction } : {}),
+    ts: Date.now(),
+  };
+  session.events.push(evt);
+  if (session.events.length > 50) {
+    session.events.splice(0, session.events.length - 50);
+  }
+  const payload = `event: input\ndata: ${JSON.stringify(evt)}\n\n`;
+  for (const client of session.clients) {
+    try {
+      client.write(payload);
+    } catch {
+      session.clients.delete(client);
+    }
+  }
+  res.json({ ok: true, seq: evt.seq });
+});
+
+app.get('/tv-remote', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>EntenCenter TV-Tastatur</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, sans-serif;
+      background: #0B0E14; color: #F1F5F9; min-height: 100dvh;
+      display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .card {
+      width: 100%; max-width: 420px; background: #121722;
+      border: 1px solid #1E293B; border-radius: 18px; padding: 20px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    }
+    h1 { font-size: 18px; margin: 0 0 6px; color: #FBBF24; }
+    p { font-size: 13px; color: #94A3B8; margin: 0 0 16px; line-height: 1.45; }
+    input {
+      width: 100%; padding: 13px 14px; border-radius: 12px;
+      border: 1px solid #334155; background: #0B0E14; color: #FFF;
+      font-size: 16px; outline: none; margin-bottom: 12px;
+    }
+    input:focus { border-color: #FBBF24; }
+    .row { display: flex; gap: 8px; margin-bottom: 14px; }
+    button {
+      flex: 1; padding: 12px; border-radius: 12px; border: 1px solid #334155;
+      background: #0B0E14; color: #E2E8F0; font-size: 14px; font-weight: 600;
+      cursor: pointer; touch-action: manipulation;
+    }
+    button.primary { background: #FBBF24; border-color: #FBBF24; color: #0B0E14; }
+    .dpad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+    .status { font-size: 12px; color: #34D399; min-height: 18px; margin-top: 8px; }
+    .status.err { color: #FB7185; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>EntenCenter TV-Tastatur</h1>
+    <p id="subtitle">Text eingeben und direkt an deinen Fernseher senden.</p>
+    <input id="textInput" type="text" autocomplete="off" placeholder="Suchbegriff, Titel oder Text eingeben..." />
+    <div class="row">
+      <button id="sendBtn" class="primary" type="button">An TV senden</button>
+      <button id="submitBtn" type="button">Suchen / OK</button>
+      <button id="clearBtn" type="button">Leeren</button>
+    </div>
+    <p style="margin-bottom:6px;font-size:12px;color:#CBD5E1;">Schnell-Fernbedienung</p>
+    <div class="dpad">
+      <div></div>
+      <button type="button" data-act="up">▲</button>
+      <div></div>
+      <button type="button" data-act="left">◀</button>
+      <button type="button" class="primary" data-act="enter">OK</button>
+      <button type="button" data-act="right">▶</button>
+      <button type="button" data-act="back">Zurück</button>
+      <button type="button" data-act="down">▼</button>
+      <div></div>
+    </div>
+    <div id="status" class="status"></div>
+  </div>
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var code = (params.get('code') || '').trim();
+      var secret = (params.get('secret') || '').trim();
+      var input = document.getElementById('textInput');
+      var statusEl = document.getElementById('status');
+      var debounceTimer = null;
+
+      function setStatus(msg, isErr) {
+        statusEl.textContent = msg;
+        statusEl.className = isErr ? 'status err' : 'status';
+      }
+
+      if (!code || !secret) {
+        setStatus('Ungültiger QR-Code. Bitte am Fernseher neu scannen.', true);
+      } else {
+        setStatus('Verbunden mit TV-Code ' + code, false);
+      }
+
+      function postPayload(payload) {
+        if (!code || !secret) return Promise.resolve(false);
+        return fetch('/api/tv-input/' + encodeURIComponent(code), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(Object.assign({ secret: secret }, payload))
+        }).then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return true;
+        }).catch(function () {
+          setStatus('Sitzung abgelaufen oder TV nicht erreichbar.', true);
+          return false;
+        });
+      }
+
+      input.addEventListener('input', function () {
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(function () {
+          postPayload({ text: input.value }).then(function (ok) {
+            if (ok) setStatus('Live an TV übertragen', false);
+          });
+        }, 220);
+      });
+
+      document.getElementById('sendBtn').addEventListener('click', function () {
+        postPayload({ text: input.value }).then(function (ok) {
+          if (ok) setStatus('Text an TV gesendet', false);
+        });
+      });
+
+      document.getElementById('submitBtn').addEventListener('click', function () {
+        postPayload({ text: input.value, action: 'submit' }).then(function (ok) {
+          if (ok) setStatus('Eingabe bestätigt', false);
+        });
+      });
+
+      document.getElementById('clearBtn').addEventListener('click', function () {
+        input.value = '';
+        postPayload({ text: '', action: 'clear' }).then(function (ok) {
+          if (ok) setStatus('Feld geleert', false);
+        });
+      });
+
+      document.querySelectorAll('[data-act]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var act = btn.getAttribute('data-act');
+          postPayload({ action: act }).then(function (ok) {
+            if (ok) setStatus('Aktion gesendet: ' + act, false);
+          });
+        });
+      });
+    })();
+  </script>
+</body>
+</html>`);
 });
 
 // Update watch state directly on NAS

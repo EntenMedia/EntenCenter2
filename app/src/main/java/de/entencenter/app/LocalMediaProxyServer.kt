@@ -24,6 +24,9 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.security.MessageDigest
+import java.security.SecureRandom
+import org.json.JSONArray
 
 class LocalMediaProxyServer(private val cacheDir: File? = null) {
 
@@ -70,6 +73,95 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
     }
     private val streamKeyToToken = HashMap<String, String>()
     private val offlineRegistry = ConcurrentHashMap<String, OfflineFileEntry>()
+
+    private data class TvRemoteEventEntry(
+        val seq: Long,
+        val text: String?,
+        val action: String?,
+        val ts: Long
+    )
+
+    private data class TvRemoteSessionEntry(
+        val code: String,
+        val secretHashBytes: ByteArray,
+        val createdAtMs: Long,
+        var expiresAtMs: Long,
+        var nextSeq: Long = 1L,
+        val events: MutableList<TvRemoteEventEntry> = mutableListOf()
+    )
+
+    private val tvRemoteLock = Any()
+    private val tvRemoteSessions = HashMap<String, TvRemoteSessionEntry>()
+    private val tvRemoteAllowedActions = setOf("submit", "clear", "up", "down", "left", "right", "enter", "back")
+
+    private fun sha256Bytes(value: String): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+
+    private fun pruneTvRemoteSessionsLocked(now: Long = System.currentTimeMillis()) {
+        val it = tvRemoteSessions.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (e.value.expiresAtMs <= now) {
+                it.remove()
+            }
+        }
+    }
+
+    fun createTvRemoteSession(): String {
+        val port = ensureStarted()
+        val lanHost = resolveLanIpv4Address() ?: "127.0.0.1"
+        if (port <= 0) {
+            return JSONObject().put("ok", false).put("error", "Lokaler Server nicht gestartet.").toString()
+        }
+        val rnd = SecureRandom()
+        val codeBytes = ByteArray(4)
+        val secretBytes = ByteArray(16)
+        rnd.nextBytes(codeBytes)
+        rnd.nextBytes(secretBytes)
+        val code = codeBytes.joinToString("") { "%02X".format(it) }
+        val secret = secretBytes.joinToString("") { "%02x".format(it) }
+        val now = System.currentTimeMillis()
+        synchronized(tvRemoteLock) {
+            pruneTvRemoteSessionsLocked(now)
+            if (tvRemoteSessions.size >= 40) {
+                val oldest = tvRemoteSessions.entries.minByOrNull { it.value.createdAtMs }?.key
+                if (oldest != null) tvRemoteSessions.remove(oldest)
+            }
+            tvRemoteSessions[code] = TvRemoteSessionEntry(
+                code = code,
+                secretHashBytes = sha256Bytes(secret),
+                createdAtMs = now,
+                expiresAtMs = now + 15L * 60L * 1000L
+            )
+        }
+        val remoteUrl = "http://$lanHost:$port/tv-remote?code=${URLEncoder.encode(code, "UTF-8")}&secret=${URLEncoder.encode(secret, "UTF-8")}"
+        return JSONObject()
+            .put("ok", true)
+            .put("code", code)
+            .put("secret", secret)
+            .put("remoteUrl", remoteUrl)
+            .toString()
+    }
+
+    fun pollTvRemoteEvents(code: String, afterSeq: Long): String {
+        val cleanCode = code.trim().uppercase(Locale.US)
+        val arr = JSONArray()
+        synchronized(tvRemoteLock) {
+            pruneTvRemoteSessionsLocked()
+            val session = tvRemoteSessions[cleanCode]
+            if (session != null) {
+                for (ev in session.events) {
+                    if (ev.seq > afterSeq) {
+                        val obj = JSONObject().put("seq", ev.seq).put("ts", ev.ts)
+                        if (ev.text != null) obj.put("text", ev.text)
+                        if (ev.action != null) obj.put("action", ev.action)
+                        arr.put(obj)
+                    }
+                }
+            }
+        }
+        return JSONObject().put("events", arr).toString()
+    }
 
     @Synchronized
     fun ensureStarted(): Int {
@@ -278,6 +370,21 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
             if (segments.size >= 2 && segments[0] == "offline-file" && (method == "GET" || method == "HEAD")) {
                 val token = try { URLDecoder.decode(segments[1], "UTF-8") } catch (_: Exception) { segments[1] }
                 handleOfflineFileStream(output, token, rangeHeader, method == "HEAD")
+                return
+            }
+
+            if (segments.size == 1 && segments[0] == "tv-remote" && (method == "GET" || method == "HEAD")) {
+                if (method == "HEAD") {
+                    sendSimpleResponse(output, 200, "OK", "text/html", "")
+                } else {
+                    sendSimpleResponse(output, 200, "OK", "text/html", buildLocalTvRemoteHtml())
+                }
+                return
+            }
+
+            if (segments.size == 3 && segments[0] == "api" && segments[1] == "tv-input" && method == "POST") {
+                val code = try { URLDecoder.decode(segments[2], "UTF-8") } catch (_: Exception) { segments[2] }
+                handleTvInputPost(input, output, code, contentLengthHeader)
                 return
             }
 
@@ -801,4 +908,202 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
             null
         }
     }
+
+    private fun handleTvInputPost(
+        input: InputStream,
+        output: OutputStream,
+        rawCode: String,
+        contentLength: Long?
+    ) {
+        val len = contentLength ?: 0L
+        if (len <= 0L || len > 32768L) {
+            sendSimpleResponse(
+                output,
+                400,
+                "Bad Request",
+                "application/json",
+                JSONObject().put("error", "Ungültige Nutzlast.").toString()
+            )
+            return
+        }
+        val buf = ByteArray(len.toInt())
+        var readTotal = 0
+        while (readTotal < buf.size) {
+            val r = input.read(buf, readTotal, buf.size - readTotal)
+            if (r <= 0) break
+            readTotal += r
+        }
+        val bodyStr = String(buf, 0, readTotal, Charsets.UTF_8)
+        val body = try { JSONObject(bodyStr) } catch (_: Exception) { JSONObject() }
+        val secret = body.optString("secret", "")
+        val hasText = body.has("text") && !body.isNull("text")
+        val rawText = if (hasText) body.optString("text", "").take(500) else null
+        val rawAction = body.optString("action", "").trim().takeIf { it in tvRemoteAllowedActions }
+
+        val cleanCode = rawCode.trim().uppercase(Locale.US)
+        if (secret.isEmpty()) {
+            sendSimpleResponse(
+                output,
+                401,
+                "Unauthorized",
+                "application/json",
+                JSONObject().put("error", "Fehlendes Sitzungstoken.").toString()
+            )
+            return
+        }
+        val providedHash = sha256Bytes(secret)
+        var statusCode = 200
+        var errorMsg: String? = null
+        var assignedSeq = 0L
+
+        synchronized(tvRemoteLock) {
+            pruneTvRemoteSessionsLocked()
+            val session = tvRemoteSessions[cleanCode]
+            if (session == null) {
+                statusCode = 404
+                errorMsg = "Sitzung abgelaufen."
+            } else if (!MessageDigest.isEqual(providedHash, session.secretHashBytes)) {
+                statusCode = 403
+                errorMsg = "Zugriff verweigert."
+            } else if (rawText == null && rawAction == null) {
+                statusCode = 400
+                errorMsg = "Keine gültige Eingabe."
+            } else {
+                assignedSeq = session.nextSeq++
+                session.events.add(
+                    TvRemoteEventEntry(
+                        seq = assignedSeq,
+                        text = rawText,
+                        action = rawAction,
+                        ts = System.currentTimeMillis()
+                    )
+                )
+                if (session.events.size > 50) {
+                    session.events.removeAt(0)
+                }
+            }
+        }
+
+        if (statusCode != 200) {
+            val reason = when (statusCode) {
+                403 -> "Forbidden"
+                404 -> "Not Found"
+                else -> "Bad Request"
+            }
+            sendSimpleResponse(
+                output,
+                statusCode,
+                reason,
+                "application/json",
+                JSONObject().put("error", errorMsg ?: "Fehler").toString()
+            )
+            return
+        }
+
+        sendSimpleResponse(
+            output,
+            200,
+            "OK",
+            "application/json",
+            JSONObject().put("ok", true).put("seq", assignedSeq).toString()
+        )
+    }
+
+    private fun buildLocalTvRemoteHtml(): String = """<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>EntenCenter TV-Tastatur</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0B0E14; color: #F1F5F9; min-height: 100dvh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { width: 100%; max-width: 420px; background: #121722; border: 1px solid #1E293B; border-radius: 18px; padding: 20px; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
+    h1 { font-size: 18px; margin: 0 0 6px; color: #FBBF24; }
+    p { font-size: 13px; color: #94A3B8; margin: 0 0 16px; line-height: 1.45; }
+    input { width: 100%; padding: 13px 14px; border-radius: 12px; border: 1px solid #334155; background: #0B0E14; color: #FFF; font-size: 16px; outline: none; margin-bottom: 12px; }
+    input:focus { border-color: #FBBF24; }
+    .row { display: flex; gap: 8px; margin-bottom: 14px; }
+    button { flex: 1; padding: 12px; border-radius: 12px; border: 1px solid #334155; background: #0B0E14; color: #E2E8F0; font-size: 14px; font-weight: 600; cursor: pointer; touch-action: manipulation; }
+    button.primary { background: #FBBF24; border-color: #FBBF24; color: #0B0E14; }
+    .dpad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+    .status { font-size: 12px; color: #34D399; min-height: 18px; margin-top: 8px; }
+    .status.err { color: #FB7185; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>EntenCenter TV-Tastatur</h1>
+    <p>Text eingeben und direkt an deinen Fernseher senden.</p>
+    <input id="textInput" type="text" autocomplete="off" placeholder="Suchbegriff, Titel oder Text eingeben..." />
+    <div class="row">
+      <button id="sendBtn" class="primary" type="button">An TV senden</button>
+      <button id="submitBtn" type="button">Suchen / OK</button>
+      <button id="clearBtn" type="button">Leeren</button>
+    </div>
+    <p style="margin-bottom:6px;font-size:12px;color:#CBD5E1;">Schnell-Fernbedienung</p>
+    <div class="dpad">
+      <div></div><button type="button" data-act="up">▲</button><div></div>
+      <button type="button" data-act="left">◀</button><button type="button" class="primary" data-act="enter">OK</button><button type="button" data-act="right">▶</button>
+      <button type="button" data-act="back">Zurück</button><button type="button" data-act="down">▼</button><div></div>
+    </div>
+    <div id="status" class="status"></div>
+  </div>
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var code = (params.get('code') || '').trim();
+      var secret = (params.get('secret') || '').trim();
+      var input = document.getElementById('textInput');
+      var statusEl = document.getElementById('status');
+      var timer = null;
+      function setStatus(msg, isErr) {
+        statusEl.textContent = msg;
+        statusEl.className = isErr ? 'status err' : 'status';
+      }
+      if (!code || !secret) {
+        setStatus('Ungültiger QR-Code. Bitte am TV neu scannen.', true);
+      } else {
+        setStatus('Verbunden mit TV-Code ' + code, false);
+      }
+      function send(payload) {
+        if (!code || !secret) return Promise.resolve(false);
+        return fetch('/api/tv-input/' + encodeURIComponent(code), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(Object.assign({ secret: secret }, payload))
+        }).then(function (r) {
+          if (!r.ok) throw new Error('HTTP');
+          return true;
+        }).catch(function () {
+          setStatus('Sitzung abgelaufen oder TV nicht erreichbar.', true);
+          return false;
+        });
+      }
+      input.addEventListener('input', function () {
+        clearTimeout(timer);
+        timer = setTimeout(function () {
+          send({ text: input.value }).then(function (ok) { if (ok) setStatus('Live an TV übertragen', false); });
+        }, 220);
+      });
+      document.getElementById('sendBtn').addEventListener('click', function () {
+        send({ text: input.value }).then(function (ok) { if (ok) setStatus('Text an TV gesendet', false); });
+      });
+      document.getElementById('submitBtn').addEventListener('click', function () {
+        send({ text: input.value, action: 'submit' }).then(function (ok) { if (ok) setStatus('Eingabe bestätigt', false); });
+      });
+      document.getElementById('clearBtn').addEventListener('click', function () {
+        input.value = '';
+        send({ text: '', action: 'clear' }).then(function (ok) { if (ok) setStatus('Feld geleert', false); });
+      });
+      document.querySelectorAll('[data-act]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var act = btn.getAttribute('data-act');
+          send({ action: act }).then(function (ok) { if (ok) setStatus('Taste „' + act + '“ gesendet', false); });
+        });
+      });
+    })();
+  </script>
+</body>
+</html>"""
 }

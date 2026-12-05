@@ -2090,4 +2090,36 @@ export interface NasBridgeTmdbConfigPayload {
   updatedBy?: string | null;
 }
 
+export interface NasMusicPlaylist {
+  id: string;
+  name: string;
+  itemIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
 
+export type SleepTimerMode = 'off' | '15' | '30' | '45' | '60' | '90' | 'end_of_item';
+
+export interface ExternalSubtitleCue {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface ExternalSubtitleSearchResult {
+  id: string;
+  language: string;
+  languageCode: string;
+  label: string;
+  format: 'srt' | 'vtt';
+  source: 'nas' | 'online';
+  downloadUrl: string;
+}
+
+export interface PhotoSlideshowOptions {
+  intervalSec: number;
+  kenBurns: boolean;
+  transition: 'fade' | 'slide';
+  shuffle: boolean;
+  musicItemId?: string | null;
+}
