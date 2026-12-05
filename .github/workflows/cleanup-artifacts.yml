@@ -1,0 +1,98 @@
+name: GitHub Artefakte & Speicher bereinigen
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * *'
+  push:
+    paths:
+      - '.github/workflows/cleanup-artifacts.yml'
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Alle veralteten und nicht mehr benötigten Actions-Artefakte löschen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CUTOFF="$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)"
+          ARTIFACTS_TSV="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | [.id, .name, .size_in_bytes, (.expired | tostring), (.workflow_run.head_sha // ""), .created_at] | @tsv' || true)"
+
+          DELETED_COUNT=0
+          FREED_BYTES=0
+
+          while IFS=$'\t' read -r id name size expired head_sha created_at; do
+            [ -n "$id" ] || continue
+            SHOULD_DELETE="false"
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] || [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+              SHOULD_DELETE="true"
+            elif [ "$expired" = "true" ] || [ "$head_sha" != "${GITHUB_SHA}" ] || [[ "$created_at" < "$CUTOFF" ]]; then
+              SHOULD_DELETE="true"
+            fi
+
+            if [ "$SHOULD_DELETE" = "true" ]; then
+              if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null 2>&1; then
+                DELETED_COUNT=$((DELETED_COUNT + 1))
+                FREED_BYTES=$((FREED_BYTES + ${size:-0}))
+                echo "Gelöscht: Artefakt #$id ($name, ${size:-0} Bytes)"
+              fi
+            fi
+          done <<< "$ARTIFACTS_TSV"
+
+          FREED_MB=$(( FREED_BYTES / 1024 / 1024 ))
+          {
+            echo "### GitHub-Speicherbereinigung abgeschlossen"
+            echo "- Gelöschte Actions-Artefakte: **${DELETED_COUNT}** (~${FREED_MB} MB freigegeben)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Veraltete Actions-Caches bereinigen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CUTOFF="$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          CACHE_TSV="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100&sort=last_accessed_at&direction=desc" \
+            --jq '.actions_caches[] | [.id, .key, .size_in_bytes, .last_accessed_at] | @tsv' || true)"
+
+          IDX=0
+          DELETED_CACHES=0
+          while IFS=$'\t' read -r id cache_key size last_accessed; do
+            [ -n "$id" ] || continue
+            IDX=$((IDX + 1))
+            if [ "$IDX" -gt 2 ] || [[ "$last_accessed" < "$CUTOFF" ]]; then
+              if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${id}" >/dev/null 2>&1; then
+                DELETED_CACHES=$((DELETED_CACHES + 1))
+                echo "Cache gelöscht: #$id ($cache_key, ${size:-0} Bytes)"
+              fi
+            fi
+          done <<< "$CACHE_TSV"
+          echo "- Gelöschte veraltete Caches: **${DELETED_CACHES}**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Alte fehlgeschlagene und überzählige Workflow-Runs bereinigen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          CUTOFF="$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+          RUNS_TSV="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100" \
+            --jq '.workflow_runs[] | [.id, .status, (.conclusion // ""), .created_at] | @tsv' || true)"
+
+          IDX=0
+          DELETED_RUNS=0
+          while IFS=$'\t' read -r run_id status conclusion created_at; do
+            [ -n "$run_id" ] || continue
+            IDX=$((IDX + 1))
+            [ "$run_id" = "${GITHUB_RUN_ID}" ] && continue
+            [ "$status" != "completed" ] && continue
+
+            if [ "$IDX" -gt 20 ] || [ "$conclusion" = "failure" ] || [ "$conclusion" = "cancelled" ] || [ "$conclusion" = "skipped" ] || [[ "$created_at" < "$CUTOFF" ]]; then
+              if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}" >/dev/null 2>&1; then
+                DELETED_RUNS=$((DELETED_RUNS + 1))
+              fi
+            fi
+          done <<< "$RUNS_TSV"
+          echo "- Gelöschte veraltete Workflow-Runs: **${DELETED_RUNS}**" >> "$GITHUB_STEP_SUMMARY"

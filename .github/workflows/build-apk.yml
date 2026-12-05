@@ -156,12 +156,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Alte Workflow-Artefakte bereinigen
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           CUTOFF="$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)"
           OLD_IDS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
-            --jq ".artifacts[] | select(.name == \"EntenCenter-debug-apk\" or .created_at < \"${CUTOFF}\") | .id" || true)"
+            --jq ".artifacts[] | select(.expired == true or .name == \"EntenCenter-debug-apk\" or .created_at < \"${CUTOFF}\") | .id" || true)"
           for id in $OLD_IDS; do
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null 2>&1 || true
           done
@@ -172,5 +173,5 @@ jobs:
         with:
           name: EntenCenter-debug-apk
           path: ${{ env.DEBUG_APK_PATH }}
-          retention-days: 3
+          retention-days: 1
           compression-level: 9
