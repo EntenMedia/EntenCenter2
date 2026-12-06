@@ -55,6 +55,10 @@ import {
   QrCode,
   Plus,
   SkipForward,
+  Camera,
+  Disc,
+  Mic2,
+  ZoomIn,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -93,6 +97,7 @@ import {
   NasSeriesEpisode,
   OfflineDownloadEntry,
   OfflineDownloadProgress,
+  PhotoExifInfo,
   SeriesMissingSeasonInfo,
   isMediaItemEligibleForRating,
   normalizeMediaStarRating,
@@ -114,6 +119,16 @@ import {
 } from '../lib/spatialNav';
 import { parseSeriesEpisodeInfo } from '../lib/mediaGrouping';
 import { formatOfflineBytes, makeOfflineDownloadKey } from '../lib/offlineDownloadStore';
+import { isLocalFallbackToken } from '../lib/localBufferStore';
+import { nasFetch } from '../lib/nasClient';
+import {
+  extractPhotoAlbumFolder,
+  formatExifCameraLabel,
+  formatExifDateGerman,
+  formatExifExposureLine,
+  groupPhotosByFolderAlbum,
+} from '../lib/photoAlbums';
+import { groupMusicLibrary } from '../lib/musicLibrary';
 import {
   applyEpisodeMetadataToNasEpisodes,
   cleanMediaTitleForLookup,
@@ -237,7 +252,12 @@ interface MediaLibraryViewProps {
   onRemoveTrackFromMusicPlaylist?: (playlistId: string, mediaId: string) => Promise<void> | void;
   onPlayMusicPlaylist?: (playlist: NasMusicPlaylist) => void;
   onPrependPlayNext?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
-  onStartPhotoSlideshow?: (images: NasMediaItem[], startIndex?: number) => void;
+  onStartPhotoSlideshow?: (
+    images: NasMediaItem[],
+    startIndex?: number,
+    albumTitle?: string | null
+  ) => void;
+  authToken?: string | null;
   onOpenTvQrInput?: (target: {
     fieldLabel: string;
     initialText?: string;
@@ -804,6 +824,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   onPlayMusicPlaylist,
   onPrependPlayNext,
   onStartPhotoSlideshow,
+  authToken = null,
   onOpenTvQrInput,
 }) => {
   const displayInfo = useDeviceDisplay();
@@ -833,6 +854,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [newMusicPlaylistName, setNewMusicPlaylistName] = useState('');
   const [playlistFeedback, setPlaylistFeedback] = useState<string | null>(null);
+  const [selectedPhotoAlbumKey, setSelectedPhotoAlbumKey] = useState<string | null>(null);
+  const [musicSubView, setMusicSubView] = useState<'all' | 'artists' | 'albums' | 'playlists'>(
+    'all'
+  );
+  const [selectedMusicArtistKey, setSelectedMusicArtistKey] = useState<string | null>(null);
+  const [selectedMusicAlbumKey, setSelectedMusicAlbumKey] = useState<string | null>(null);
+  const [selectedPhotoExif, setSelectedPhotoExif] = useState<PhotoExifInfo | null>(null);
+  const [selectedPhotoExifLoading, setSelectedPhotoExifLoading] = useState(false);
   const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
   const [activeSeason, setActiveSeason] = useState<number>(1);
   const detailOpenIntentRef = useRef<{
@@ -1335,6 +1364,42 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     () => items.find((i) => i.id === selectedMediaId) ?? null,
     [items, selectedMediaId]
   );
+
+  useEffect(() => {
+    setSelectedPhotoExif(selectedMedia?.exif ?? null);
+    setSelectedPhotoExifLoading(false);
+    if (
+      !selectedMedia ||
+      selectedMedia.kind !== 'image' ||
+      selectedMedia.exif ||
+      !authToken ||
+      isLocalFallbackToken(authToken)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setSelectedPhotoExifLoading(true);
+    void nasFetch(`/api/nas/media/${encodeURIComponent(selectedMedia.id)}/exif`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = (await res.json().catch(() => null)) as { exif?: PhotoExifInfo | null } | null;
+        return data?.exif ?? null;
+      })
+      .then((exif) => {
+        if (!cancelled) setSelectedPhotoExif(exif);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedPhotoExif(null);
+      })
+      .finally(() => {
+        if (!cancelled) setSelectedPhotoExifLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMedia, authToken]);
 
   const availableSeasons = useMemo(() => {
     if (!selectedMedia?.episodes?.length) return [] as number[];
@@ -2780,9 +2845,34 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [searchedItems, sortOption]
   );
 
+  const photoAlbums = useMemo(() => groupPhotosByFolderAlbum(images), [images]);
+  const activePhotoAlbum = useMemo(
+    () =>
+      selectedPhotoAlbumKey
+        ? photoAlbums.find((alb) => alb.id === selectedPhotoAlbumKey) ?? null
+        : null,
+    [photoAlbums, selectedPhotoAlbumKey]
+  );
+
   const musicItems = useMemo(
     () => sortItems(searchedItems.filter((i) => i.kind === 'music'), sortOption),
     [searchedItems, sortOption]
+  );
+
+  const musicCatalog = useMemo(() => groupMusicLibrary(musicItems), [musicItems]);
+  const activeMusicArtist = useMemo(
+    () =>
+      selectedMusicArtistKey
+        ? musicCatalog.artists.find((ar) => ar.id === selectedMusicArtistKey) ?? null
+        : null,
+    [musicCatalog.artists, selectedMusicArtistKey]
+  );
+  const activeMusicAlbum = useMemo(
+    () =>
+      selectedMusicAlbumKey
+        ? musicCatalog.albums.find((al) => al.id === selectedMusicAlbumKey) ?? null
+        : null,
+    [musicCatalog.albums, selectedMusicAlbumKey]
   );
 
   const standaloneVideos = useMemo(
@@ -2795,6 +2885,23 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [searchedItems, sortOption]
   );
 
+  useEffect(() => {
+    if (selectedCategory !== 'image' && selectedPhotoAlbumKey !== null) {
+      setSelectedPhotoAlbumKey(null);
+    }
+    if (selectedCategory !== 'music') {
+      if (selectedMusicArtistKey !== null) setSelectedMusicArtistKey(null);
+      if (selectedMusicAlbumKey !== null) setSelectedMusicAlbumKey(null);
+      if (musicSubView !== 'all') setMusicSubView('all');
+    }
+  }, [
+    selectedCategory,
+    selectedPhotoAlbumKey,
+    selectedMusicArtistKey,
+    selectedMusicAlbumKey,
+    musicSubView,
+  ]);
+
   const focusedItems = useMemo(() => {
     if (selectedCategory === 'movie') return movies;
     if (selectedCategory === 'series') return series;
@@ -2802,8 +2909,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     if (selectedCategory === 'recent') return recentlyWatched;
     if (selectedCategory === 'watchlist') return watchlistItems;
     if (selectedCategory === 'recently_added') return recentlyAdded;
-    if (selectedCategory === 'image') return images;
-    if (selectedCategory === 'music') return musicItems;
+    if (selectedCategory === 'image') return activePhotoAlbum ? activePhotoAlbum.photos : images;
+    if (selectedCategory === 'music') {
+      if (activeMusicAlbum) return activeMusicAlbum.tracks;
+      if (activeMusicArtist) return activeMusicArtist.tracks;
+      return musicItems;
+    }
     if (selectedCategory === 'video') return standaloneVideos;
     if (selectedCategory === 'other') return otherFiles;
     return [];
@@ -2816,7 +2927,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     watchlistItems,
     recentlyAdded,
     images,
+    activePhotoAlbum,
     musicItems,
+    activeMusicAlbum,
+    activeMusicArtist,
     standaloneVideos,
     otherFiles,
   ]);
@@ -6450,148 +6564,465 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           </aside>
 
           <div className="flex-1 min-w-0 space-y-4">
-            {selectedCategory === 'image' && focusedItems.length > 0 && onStartPhotoSlideshow && (
-              <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 text-xs text-slate-200">
-                  <Images className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>
-                    <strong className="text-white">{focusedItems.length} Bilder</strong> — als Vollbild-Diashow mit Musik starten
-                  </span>
+            {selectedCategory === 'image' && images.length > 0 && (
+              <div className="space-y-4">
+                <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-xs text-slate-200 min-w-0">
+                    <Images className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span className="truncate">
+                      {activePhotoAlbum ? (
+                        <>
+                          Album <strong className="text-white">{activePhotoAlbum.name}</strong> ·{' '}
+                          <span className="tabular-nums">{activePhotoAlbum.photos.length}</span>{' '}
+                          {activePhotoAlbum.photos.length === 1 ? 'Foto' : 'Fotos'}
+                        </>
+                      ) : (
+                        <>
+                          <strong className="text-white">{images.length} Fotos</strong> in{' '}
+                          <strong className="text-amber-300">{photoAlbums.length}</strong>{' '}
+                          {photoAlbums.length === 1 ? 'NAS-Ordner' : 'NAS-Ordnern'}
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {activePhotoAlbum && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPhotoAlbumKey(null)}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <span>Alle Alben</span>
+                      </button>
+                    )}
+                    {onStartPhotoSlideshow && focusedItems.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onStartPhotoSlideshow(
+                            focusedItems,
+                            0,
+                            activePhotoAlbum ? activePhotoAlbum.name : null
+                          )
+                        }
+                        className={`${
+                          displayInfo.isTv ? 'min-h-[44px] px-4 py-2 text-sm' : 'min-h-[38px] px-3.5 py-2 text-xs'
+                        } rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap`}
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>
+                          {activePhotoAlbum ? 'Album-Diashow starten' : 'Diashow starten'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onStartPhotoSlideshow(focusedItems, 0)}
-                  className={`${
-                    displayInfo.isTv ? 'min-h-[44px] px-4 py-2 text-sm' : 'px-3.5 py-2 text-xs'
-                  } rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold flex items-center gap-1.5 transition-colors`}
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>Diashow starten</span>
-                </button>
+
+                {!activePhotoAlbum && photoAlbums.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="font-display text-sm font-bold text-white flex items-center gap-2">
+                        <FolderOpen className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>Foto-Alben nach NAS-Ordnern ({photoAlbums.length})</span>
+                      </h4>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+                      {photoAlbums.map((album) => (
+                        <div
+                          key={album.id}
+                          className="rounded-xl bg-[#121722] border border-slate-800/90 hover:border-amber-400/50 overflow-hidden flex flex-col transition-colors"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPhotoAlbumKey(album.id)}
+                            className="relative aspect-[16/10] w-full bg-[#0B0E14] overflow-hidden text-left group"
+                          >
+                            <img
+                              src={album.coverUrl}
+                              alt={album.name}
+                              referrerPolicy="no-referrer"
+                              loading="lazy"
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                            />
+                            <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
+                            <div className="absolute bottom-2.5 inset-x-3 flex items-end justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-xs sm:text-sm font-bold text-white truncate">
+                                  {album.name}
+                                </p>
+                                <p className="text-[11px] font-mono text-amber-300 tabular-nums">
+                                  {album.photos.length} {album.photos.length === 1 ? 'Foto' : 'Fotos'}
+                                </p>
+                              </div>
+                            </div>
+                          </button>
+                          <div className="p-2.5 flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedPhotoAlbumKey(album.id)}
+                              className="flex-1 min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 whitespace-nowrap"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span>Album öffnen</span>
+                            </button>
+                            {onStartPhotoSlideshow && (
+                              <button
+                                type="button"
+                                onClick={() => onStartPhotoSlideshow(album.photos, 0, album.name)}
+                                title={`Diashow für „${album.name}“ starten`}
+                                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
+                              >
+                                <Play className="w-3.5 h-3.5 fill-current" />
+                                <span>Diashow</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
             {selectedCategory === 'music' && (
-              <div className="p-4 rounded-xl bg-[#121722] border border-slate-800/90 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Music className="w-4 h-4 text-amber-400 shrink-0" />
-                    <h4 className="font-display text-sm font-bold text-white">
-                      Meine Musik-Playlists ({musicPlaylists.length})
-                    </h4>
-                  </div>
-                  {onCreateMusicPlaylist && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        type="text"
-                        value={newMusicPlaylistName}
-                        onChange={(e) => setNewMusicPlaylistName(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && newMusicPlaylistName.trim()) {
-                            e.preventDefault();
-                            void onCreateMusicPlaylist(newMusicPlaylistName.trim());
-                            setNewMusicPlaylistName('');
-                            setPlaylistFeedback('Playlist erstellt. Titel im Detailmenü hinzufügen.');
-                          }
-                        }}
-                        placeholder="Neue Playlist (z. B. Abend-Mix)…"
-                        className="min-h-[38px] bg-[#0B0E14] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
-                      />
+              <div className="space-y-4">
+                <div className="p-3 sm:p-4 rounded-xl bg-[#121722] border border-slate-800/90 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'all', label: `Alle Titel (${musicItems.length})` },
+                          { id: 'artists', label: `Künstler (${musicCatalog.artists.length})` },
+                          { id: 'albums', label: `Alben (${musicCatalog.albums.length})` },
+                          { id: 'playlists', label: `Playlists (${musicPlaylists.length})` },
+                        ] as const
+                      ).map((tab) => {
+                        const active = musicSubView === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => {
+                              setMusicSubView(tab.id);
+                              if (tab.id === 'all' || tab.id === 'playlists') {
+                                setSelectedMusicArtistKey(null);
+                                setSelectedMusicAlbumKey(null);
+                              }
+                            }}
+                            className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
+                              active
+                                ? 'bg-amber-400 border-amber-300 text-slate-950'
+                                : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {musicItems.length > 0 && onStartPlaylist && (
                       <button
                         type="button"
-                        disabled={!newMusicPlaylistName.trim()}
-                        onClick={() => {
-                          if (!newMusicPlaylistName.trim()) return;
-                          void onCreateMusicPlaylist(newMusicPlaylistName.trim());
-                          setNewMusicPlaylistName('');
-                          setPlaylistFeedback('Playlist erstellt. Titel über „+ Zu Playlist“ ergänzen.');
-                        }}
-                        className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-45 text-slate-950 text-xs font-semibold flex items-center gap-1"
+                        onClick={() => onStartPlaylist(focusedItems)}
+                        className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-amber-400/15 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
                       >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Erstellen</span>
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>Alle abspielen ({focusedItems.length})</span>
                       </button>
+                    )}
+                  </div>
+
+                  {(activeMusicArtist || activeMusicAlbum) && (
+                    <div className="p-3 rounded-xl bg-[#0B0E14] border border-amber-400/40 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0 text-xs">
+                        {activeMusicAlbum ? (
+                          <Disc className="w-4 h-4 text-amber-400 shrink-0" />
+                        ) : (
+                          <Mic2 className="w-4 h-4 text-amber-400 shrink-0" />
+                        )}
+                        <span className="text-slate-300 truncate">
+                          {activeMusicAlbum ? (
+                            <>
+                              Album <strong className="text-white">{activeMusicAlbum.album}</strong>{' '}
+                              · {activeMusicAlbum.artist} · {activeMusicAlbum.tracks.length} Titel
+                            </>
+                          ) : activeMusicArtist ? (
+                            <>
+                              Künstler{' '}
+                              <strong className="text-white">{activeMusicArtist.artist}</strong> ·{' '}
+                              {activeMusicArtist.albums.length}{' '}
+                              {activeMusicArtist.albums.length === 1 ? 'Album' : 'Alben'} ·{' '}
+                              {activeMusicArtist.tracks.length} Titel
+                            </>
+                          ) : null}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const list = activeMusicAlbum?.tracks ?? activeMusicArtist?.tracks ?? [];
+                            list.forEach((tr) => onAddToQueue(tr));
+                            setPlaylistFeedback(`${list.length} Titel zur Warteschlange hinzugefügt.`);
+                          }}
+                          className="min-h-[36px] px-3 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <ListPlus className="w-3.5 h-3.5 text-amber-400" />
+                          <span>In Warteschlange</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedMusicAlbumKey(null);
+                            setSelectedMusicArtistKey(null);
+                          }}
+                          className="min-h-[36px] px-3 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs text-amber-300 flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Filter aufheben</span>
+                        </button>
+                      </div>
                     </div>
                   )}
-                </div>
 
-                {playlistFeedback && (
-                  <p className="text-[11px] text-emerald-300">{playlistFeedback}</p>
-                )}
-
-                {musicPlaylists.length > 0 ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                    {musicPlaylists.map((pl) => {
-                      const plTracks = pl.itemIds
-                        .map((id) => musicItems.find((t) => t.id === id))
-                        .filter((t): t is NasMediaItem => Boolean(t));
-                      return (
+                  {musicSubView === 'artists' && !activeMusicArtist && !activeMusicAlbum && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-1">
+                      {musicCatalog.artists.map((artistGroup) => (
                         <div
-                          key={pl.id}
-                          className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-2"
+                          key={artistGroup.id}
+                          className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800 hover:border-amber-400/50 flex items-center gap-3 transition-colors"
                         >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <p className="text-xs font-semibold text-white truncate">{pl.name}</p>
-                              <p className="text-[11px] text-slate-400 tabular-nums">
-                                {plTracks.length} {plTracks.length === 1 ? 'Titel' : 'Titel'}
-                              </p>
-                            </div>
-                            {onDeleteMusicPlaylist && (
+                          <img
+                            src={artistGroup.coverUrl}
+                            alt={artistGroup.artist}
+                            referrerPolicy="no-referrer"
+                            className="w-14 h-14 rounded-xl object-cover border border-slate-700 shrink-0"
+                          />
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <p className="text-xs sm:text-sm font-bold text-white truncate">
+                              {artistGroup.artist}
+                            </p>
+                            <p className="text-[11px] font-mono text-slate-400 tabular-nums truncate">
+                              {artistGroup.albums.length}{' '}
+                              {artistGroup.albums.length === 1 ? 'Album' : 'Alben'} ·{' '}
+                              {artistGroup.tracks.length} Titel
+                              {artistGroup.totalDurationMinutes > 0
+                                ? ` · ${artistGroup.totalDurationMinutes} Min.`
+                                : ''}
+                            </p>
+                            <div className="flex items-center gap-1.5 pt-0.5">
                               <button
                                 type="button"
-                                onClick={() => void onDeleteMusicPlaylist(pl.id)}
-                                aria-label={`Playlist ${pl.name} löschen`}
-                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300"
+                                onClick={() => setSelectedMusicArtistKey(artistGroup.id)}
+                                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-200 whitespace-nowrap"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                Titel öffnen
                               </button>
-                            )}
-                          </div>
-
-                          {plTracks.length > 0 && (
-                            <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
-                              {plTracks.map((tr) => (
-                                <div
-                                  key={tr.id}
-                                  className="flex items-center justify-between gap-1 text-[11px] text-slate-300"
+                              {onStartPlaylist && (
+                                <button
+                                  type="button"
+                                  onClick={() => onStartPlaylist(artistGroup.tracks)}
+                                  className="min-h-[32px] px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap"
                                 >
-                                  <span className="truncate">{tr.title}</span>
-                                  {onRemoveTrackFromMusicPlaylist && (
+                                  <Play className="w-3 h-3 fill-current" />
+                                  <span>Abspielen</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {musicSubView === 'albums' && !activeMusicAlbum && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-1">
+                      {musicCatalog.albums
+                        .filter(
+                          (alb) =>
+                            !activeMusicArtist ||
+                            alb.artist.toLowerCase() === activeMusicArtist.artist.toLowerCase()
+                        )
+                        .map((albumGroup) => (
+                          <div
+                            key={albumGroup.id}
+                            className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800 hover:border-amber-400/50 space-y-2.5 transition-colors"
+                          >
+                            <div className="flex items-center gap-3">
+                              <img
+                                src={albumGroup.coverUrl}
+                                alt={albumGroup.album}
+                                referrerPolicy="no-referrer"
+                                className="w-14 h-14 rounded-xl object-cover border border-slate-700 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <p className="text-xs sm:text-sm font-bold text-white truncate">
+                                  {albumGroup.album}
+                                </p>
+                                <p className="text-[11px] text-amber-300 truncate">
+                                  {albumGroup.artist}
+                                </p>
+                                <p className="text-[11px] font-mono text-slate-400 tabular-nums">
+                                  {albumGroup.tracks.length} Titel
+                                  {albumGroup.totalDurationMinutes > 0
+                                    ? ` · ${albumGroup.totalDurationMinutes} Min.`
+                                    : ''}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedMusicAlbumKey(albumGroup.id)}
+                                className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 whitespace-nowrap"
+                              >
+                                Titelliste
+                              </button>
+                              {onStartPlaylist && (
+                                <button
+                                  type="button"
+                                  onClick={() => onStartPlaylist(albumGroup.tracks)}
+                                  className="min-h-[34px] px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0"
+                                >
+                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                  <span>Album</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+
+                  {musicSubView === 'playlists' && (
+                    <div className="space-y-3 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Music className="w-4 h-4 text-amber-400 shrink-0" />
+                          <h4 className="font-display text-sm font-bold text-white">
+                            Meine Musik-Playlists ({musicPlaylists.length})
+                          </h4>
+                        </div>
+                        {onCreateMusicPlaylist && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={newMusicPlaylistName}
+                              onChange={(e) => setNewMusicPlaylistName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && newMusicPlaylistName.trim()) {
+                                  e.preventDefault();
+                                  void onCreateMusicPlaylist(newMusicPlaylistName.trim());
+                                  setNewMusicPlaylistName('');
+                                  setPlaylistFeedback('Playlist erstellt. Titel im Detailmenü hinzufügen.');
+                                }
+                              }}
+                              placeholder="Neue Playlist (z. B. Abend-Mix)…"
+                              className="min-h-[38px] bg-[#0B0E14] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
+                            />
+                            <button
+                              type="button"
+                              disabled={!newMusicPlaylistName.trim()}
+                              onClick={() => {
+                                if (!newMusicPlaylistName.trim()) return;
+                                void onCreateMusicPlaylist(newMusicPlaylistName.trim());
+                                setNewMusicPlaylistName('');
+                                setPlaylistFeedback('Playlist erstellt. Titel über „+ Zu Playlist“ ergänzen.');
+                              }}
+                              className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-45 text-slate-950 text-xs font-semibold flex items-center gap-1"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Erstellen</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {musicPlaylists.length > 0 ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                          {musicPlaylists.map((pl) => {
+                            const plTracks = pl.itemIds
+                              .map((id) => musicItems.find((t) => t.id === id))
+                              .filter((t): t is NasMediaItem => Boolean(t));
+                            return (
+                              <div
+                                key={pl.id}
+                                className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-2"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-white truncate">{pl.name}</p>
+                                    <p className="text-[11px] text-slate-400 tabular-nums">
+                                      {plTracks.length} Titel
+                                    </p>
+                                  </div>
+                                  {onDeleteMusicPlaylist && (
                                     <button
                                       type="button"
-                                      onClick={() => void onRemoveTrackFromMusicPlaylist(pl.id, tr.id)}
-                                      className="text-slate-500 hover:text-rose-300 shrink-0"
-                                      aria-label={`${tr.title} entfernen`}
+                                      onClick={() => void onDeleteMusicPlaylist(pl.id)}
+                                      aria-label={`Playlist ${pl.name} löschen`}
+                                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300"
                                     >
-                                      <X className="w-3 h-3" />
+                                      <Trash2 className="w-3.5 h-3.5" />
                                     </button>
                                   )}
                                 </div>
-                              ))}
-                            </div>
-                          )}
 
-                          {onPlayMusicPlaylist && (
-                            <button
-                              type="button"
-                              disabled={plTracks.length === 0}
-                              onClick={() => onPlayMusicPlaylist(pl)}
-                              className="w-full min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-400/15 hover:bg-amber-400 text-amber-300 hover:text-slate-950 disabled:opacity-40 border border-amber-400/40 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
-                            >
-                              <Play className="w-3.5 h-3.5 fill-current" />
-                              <span>Playlist abspielen</span>
-                            </button>
-                          )}
+                                {plTracks.length > 0 && (
+                                  <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
+                                    {plTracks.map((tr) => (
+                                      <div
+                                        key={tr.id}
+                                        className="flex items-center justify-between gap-1 text-[11px] text-slate-300"
+                                      >
+                                        <span className="truncate">{tr.title}</span>
+                                        {onRemoveTrackFromMusicPlaylist && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void onRemoveTrackFromMusicPlaylist(pl.id, tr.id)
+                                            }
+                                            className="text-slate-500 hover:text-rose-300 shrink-0"
+                                            aria-label={`${tr.title} entfernen`}
+                                          >
+                                            <X className="w-3 h-3" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {onPlayMusicPlaylist && (
+                                  <button
+                                    type="button"
+                                    disabled={plTracks.length === 0}
+                                    onClick={() => onPlayMusicPlaylist(pl)}
+                                    className="w-full min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-400/15 hover:bg-amber-400 text-amber-300 hover:text-slate-950 disabled:opacity-40 border border-amber-400/40 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                                  >
+                                    <Play className="w-3.5 h-3.5 fill-current" />
+                                    <span>Playlist abspielen</span>
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <p className="text-xs text-slate-400">
-                    Noch keine Musik-Playlists angelegt. Erstelle oben eine Playlist und füge Lieblingstitel hinzu.
-                  </p>
-                )}
+                      ) : (
+                        <p className="text-xs text-slate-400">
+                          Noch keine Musik-Playlists angelegt. Erstelle oben eine Playlist und füge Lieblingstitel hinzu.
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {playlistFeedback && (
+                    <p className="text-[11px] text-emerald-300">{playlistFeedback}</p>
+                  )}
+                </div>
               </div>
             )}
 
@@ -7275,6 +7706,59 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     )}
                   </div>
 
+                  {selectedMedia.kind === 'image' && (
+                    <div className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800/90 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                          <Camera className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span>Aufnahme- &amp; EXIF-Informationen</span>
+                        </span>
+                        {selectedPhotoExifLoading && (
+                          <span className="text-[11px] text-slate-400">Lese EXIF…</span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                        <div>
+                          <span className="text-slate-500 block">Foto-Album / NAS-Ordner</span>
+                          <span className="text-amber-300 font-medium">
+                            {selectedPhotoExif?.albumName || extractPhotoAlbumFolder(selectedMedia).albumName}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Aufnahmedatum</span>
+                          <span className="text-slate-200 font-mono tabular-nums">
+                            {formatExifDateGerman(selectedPhotoExif?.dateTaken) ||
+                              'Keine EXIF-Zeit hinterlegt'}
+                          </span>
+                        </div>
+                        {formatExifCameraLabel(selectedPhotoExif) && (
+                          <div>
+                            <span className="text-slate-500 block">Kamera</span>
+                            <span className="text-slate-200">
+                              {formatExifCameraLabel(selectedPhotoExif)}
+                            </span>
+                          </div>
+                        )}
+                        {(formatExifExposureLine(selectedPhotoExif) ||
+                          (selectedPhotoExif?.width && selectedPhotoExif?.height)) && (
+                          <div>
+                            <span className="text-slate-500 block">Einstellungen &amp; Auflösung</span>
+                            <span className="text-slate-200 font-mono tabular-nums">
+                              {[
+                                formatExifExposureLine(selectedPhotoExif),
+                                selectedPhotoExif?.width && selectedPhotoExif?.height
+                                  ? `${selectedPhotoExif.width}×${selectedPhotoExif.height} px`
+                                  : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   <p className="text-xs text-slate-400 flex items-center gap-1.5 font-mono min-w-0 max-w-full overflow-hidden">
                     <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                     <span className="truncate min-w-0 flex-1">
@@ -7435,13 +7919,32 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       </select>
                     )}
 
+                    {selectedMedia.kind === 'image' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedMediaId(null);
+                          onPlayItem(selectedMedia);
+                        }}
+                        className="px-3 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                        <span>Vollbild (Zoom &amp; Drehen)</span>
+                      </button>
+                    )}
+
                     {selectedMedia.kind === 'image' && onStartPhotoSlideshow && (
                       <button
                         type="button"
                         onClick={() => {
-                          const idx = images.findIndex((img) => img.id === selectedMedia.id);
+                          const targetList = activePhotoAlbum ? activePhotoAlbum.photos : images;
+                          const idx = targetList.findIndex((img) => img.id === selectedMedia.id);
                           setSelectedMediaId(null);
-                          onStartPhotoSlideshow(images.length > 0 ? images : [selectedMedia], Math.max(0, idx));
+                          onStartPhotoSlideshow(
+                            targetList.length > 0 ? targetList : [selectedMedia],
+                            Math.max(0, idx),
+                            activePhotoAlbum?.name ?? extractPhotoAlbumFolder(selectedMedia).albumName
+                          );
                         }}
                         className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-amber-400/50 hover:bg-amber-400/15 text-amber-300 text-xs font-medium flex items-center gap-1.5 transition-colors"
                       >

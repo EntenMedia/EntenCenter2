@@ -64,8 +64,11 @@ import type {
   NetworkDiagnosticFinding,
   NetworkHopEntry,
   NetworkPortProbeEntry,
+  PhotoExifInfo,
   ProfileFolderInfo,
   UniversalNasProbeResponse,
+  WatchTogetherParticipant,
+  WatchTogetherRoomState,
 } from './src/types/marcente.ts';
 import {
   buildContentAwareRecommendations,
@@ -73,6 +76,11 @@ import {
   type ContentCatalogItemInput,
   type ContentWatchedItemInput,
 } from './src/lib/contentThemeAnalyzer.ts';
+import {
+  parseId3MetadataFromBuffer,
+  parseImageMetadataFromBuffer,
+  parseLrcContent,
+} from './src/server/mediaMetadataReader.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -615,6 +623,9 @@ interface UserPreferencesRecord {
   playerMobileEnhanceFilter?: 'sharpen' | 'contrast';
   playerEqualizerPreset?: PlayerEqualizerPresetId;
   playerEqualizerCustomBands?: number[];
+  playerCrossfadeSec?: number;
+  playerShowSkipIntro?: boolean;
+  playerAutoNextCountdownSec?: number;
   calendarSeriesStartsScope: CalendarNotificationScope;
   calendarNewEpisodesScope: CalendarNotificationScope;
   calendarNotificationMode: CalendarNotificationMode;
@@ -1026,6 +1037,16 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
       ? (input.playerEqualizerPreset as PlayerEqualizerPresetId)
       : 'off';
   const playerEqualizerCustomBands = normalizeEqualizerBands(input?.playerEqualizerCustomBands);
+  const rawCrossfade = Number(input?.playerCrossfadeSec);
+  const playerCrossfadeSec = [0, 2, 4, 6, 8].includes(rawCrossfade) ? rawCrossfade : 0;
+  const playerShowSkipIntro = input?.playerShowSkipIntro !== false;
+  const rawAutoNextSec = Number(input?.playerAutoNextCountdownSec);
+  const playerAutoNextCountdownSec =
+    Number.isFinite(rawAutoNextSec) && rawAutoNextSec === 0
+      ? 0
+      : Number.isFinite(rawAutoNextSec) && rawAutoNextSec >= 5 && rawAutoNextSec <= 25
+        ? Math.round(rawAutoNextSec)
+        : 10;
 
   return {
     theme,
@@ -1049,6 +1070,9 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerMobileEnhanceFilter,
     playerEqualizerPreset,
     playerEqualizerCustomBands,
+    playerCrossfadeSec,
+    playerShowSkipIntro,
+    playerAutoNextCountdownSec,
     calendarSeriesStartsScope,
     calendarNewEpisodesScope,
     calendarNotificationMode,
@@ -7558,6 +7582,280 @@ app.get('/api/nas/uploads/:fileName', (req: Request, res: Response) => {
   res.setHeader('Content-Type', mimeType);
   res.setHeader('Cache-Control', 'private, max-age=3600');
   fs.createReadStream(filePath).pipe(res);
+});
+
+async function readHeadBytesForCatalogItem(
+  item: NasLibraryRecord,
+  username: string,
+  maxBytes = 262144
+): Promise<Buffer | null> {
+  if (item.uploadedFileName) {
+    const localUpload = resolveSafeUploadPath(item.uploadedFileName);
+    if (localUpload && fs.existsSync(localUpload)) {
+      const fd = fs.openSync(localUpload, 'r');
+      try {
+        const stat = fs.fstatSync(fd);
+        const len = Math.min(maxBytes, Math.max(0, stat.size));
+        const buf = Buffer.alloc(len);
+        const bytesRead = fs.readSync(fd, buf, 0, len, 0);
+        return buf.subarray(0, bytesRead);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
+
+  const resolvedNasPath = (item.nasPath || '').trim();
+  if (!resolvedNasPath) return null;
+
+  if (!/^smb:\/\//i.test(resolvedNasPath) && fs.existsSync(resolvedNasPath)) {
+    const stat = fs.statSync(resolvedNasPath);
+    if (stat.isFile()) {
+      const fd = fs.openSync(resolvedNasPath, 'r');
+      try {
+        const len = Math.min(maxBytes, Math.max(0, stat.size));
+        const buf = Buffer.alloc(len);
+        const bytesRead = fs.readSync(fd, buf, 0, len, 0);
+        return buf.subarray(0, bytesRead);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
+
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const activeConn =
+    connStore.users[username] ??
+    Object.values(connStore.users).find((c) => Boolean(c?.host && (c.encryptedSecret || c.encryptedFritzSecret)));
+  const smbHostMatch = /^smb:\/\/([^/]+)(\/.*)$/i.exec(resolvedNasPath);
+  const connHost = cleanHostInput(smbHostMatch ? smbHostMatch[1] : activeConn?.host || '').hostname;
+  const targetPath = `/${(smbHostMatch ? smbHostMatch[2] : resolvedNasPath).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  const secret = activeConn ? decryptNasSecret(activeConn.encryptedSecret || activeConn.encryptedFritzSecret) : '';
+  if (!connHost || !secret || targetPath === '/') return null;
+
+  const chunks: Buffer[] = [];
+  let totalCollected = 0;
+  const res = await statAndStreamSmbFileRange({
+    host: connHost,
+    port: activeConn?.protocol === 'smb' ? sanitizeSmbPort(activeConn.port) : 445,
+    targetPath,
+    shareOrPath:
+      activeConn?.shareOrPath ||
+      (activeConn?.protocol === 'fritz_upnp' || connHost.includes('fritz') ? 'FRITZ.NAS' : '/'),
+    username: activeConn?.username || activeConn?.fritzUsername || '',
+    password: secret,
+    domainOrWorkgroup: activeConn?.domainOrWorkgroup,
+    rangeStart: 0,
+    rangeEnd: maxBytes - 1,
+    onMetadata: () => true,
+    onChunk: (chunk) => {
+      if (totalCollected >= maxBytes) return false;
+      chunks.push(chunk);
+      totalCollected += chunk.length;
+      return totalCollected < maxBytes;
+    },
+  }).catch(() => ({ ok: false }));
+
+  if (!res.ok || chunks.length === 0) return null;
+  return Buffer.concat(chunks).subarray(0, maxBytes);
+}
+
+async function readSidecarLyricsForCatalogItem(
+  item: NasLibraryRecord,
+  username: string
+): Promise<{ format: 'lrc' | 'txt'; rawText: string } | null> {
+  const nasPathClean = (item.nasPath || '').replace(/\\/g, '/').trim();
+  if (!nasPathClean) return null;
+  const withoutExt = nasPathClean.replace(/\.[^/.]+$/, '');
+  const candidates: Array<{ ext: 'lrc' | 'txt'; targetPath: string }> = [
+    { ext: 'lrc', targetPath: `${withoutExt}.lrc` },
+    { ext: 'txt', targetPath: `${withoutExt}.txt` },
+  ];
+
+  // 1. Check local filesystem if non-SMB path exists
+  if (!/^smb:\/\//i.test(nasPathClean)) {
+    for (const cand of candidates) {
+      if (fs.existsSync(cand.targetPath) && fs.statSync(cand.targetPath).isFile()) {
+        const size = fs.statSync(cand.targetPath).size;
+        if (size > 0 && size <= 256 * 1024) {
+          const rawText = fs.readFileSync(cand.targetPath, 'utf8');
+          if (rawText.trim()) return { format: cand.ext, rawText };
+        }
+      }
+    }
+  }
+
+  // 2. Check SMB2 / FRITZ!NAS directory next to audio file
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const activeConn =
+    connStore.users[username] ??
+    Object.values(connStore.users).find((c) => Boolean(c?.host && (c.encryptedSecret || c.encryptedFritzSecret)));
+  const secret = activeConn ? decryptNasSecret(activeConn.encryptedSecret || activeConn.encryptedFritzSecret) : '';
+  if (!activeConn || !secret) return null;
+
+  for (const cand of candidates) {
+    const smbHostMatch = /^smb:\/\/([^/]+)(\/.*)$/i.exec(cand.targetPath);
+    const connHost = cleanHostInput(smbHostMatch ? smbHostMatch[1] : activeConn.host || '').hostname;
+    const targetPath = `/${(smbHostMatch ? smbHostMatch[2] : cand.targetPath).replace(/^\/+|\/+$/g, '')}`;
+    if (!connHost || targetPath === '/') continue;
+    const readRes = await readSmbFile({
+      host: connHost,
+      port: activeConn.protocol === 'smb' ? sanitizeSmbPort(activeConn.port) : 445,
+      targetPath,
+      shareOrPath:
+        activeConn.shareOrPath ||
+        (activeConn.protocol === 'fritz_upnp' || connHost.includes('fritz') ? 'FRITZ.NAS' : '/'),
+      username: activeConn.username || activeConn.fritzUsername || '',
+      password: secret,
+      domainOrWorkgroup: activeConn.domainOrWorkgroup,
+    }).catch(() => null);
+    if (readRes?.ok && readRes.content && readRes.content.trim()) {
+      return { format: cand.ext, rawText: readRes.content.slice(0, 131072) };
+    }
+  }
+  return null;
+}
+
+function deriveAlbumFolderFromNasPath(nasPath?: string): string | undefined {
+  const clean = (nasPath || '').replace(/\\/g, '/').trim();
+  const segs = clean.split('/').filter(Boolean).slice(0, -1);
+  const skip = new Set(['fritz', 'fritz.nas', 'nas', 'bilder', 'fotos', 'photos', 'pictures', 'images', 'dcim', 'uploads', 'medien', 'media']);
+  for (let i = segs.length - 1; i >= 0; i -= 1) {
+    const s = segs[i].trim();
+    if (s && !skip.has(s.toLowerCase())) return s;
+  }
+  return segs[segs.length - 1] || undefined;
+}
+
+app.get('/api/nas/media/:id/exif', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const item = catalog.find((entry) => entry.id === req.params.id);
+  if (!item) {
+    res.status(404).json({ error: 'Katalogeintrag nicht gefunden.' });
+    return;
+  }
+  if (normalizeFskLimit(item.fsk, 0) > getUserFskLimit(username)) {
+    res.status(403).json({ error: 'Inhalt durch Altersfreigabe (FSK) gesperrt.' });
+    return;
+  }
+
+  const albumName = deriveAlbumFolderFromNasPath(item.nasPath);
+  const headBuf = await readHeadBytesForCatalogItem(item, username, 262144).catch(() => null);
+  const parsed: PhotoExifInfo = headBuf ? parseImageMetadataFromBuffer(headBuf) : {};
+  const exif: PhotoExifInfo = {
+    ...parsed,
+    ...(albumName ? { albumName } : {}),
+    source: parsed.source || 'nas',
+  };
+  res.json({ ok: true, exif });
+});
+
+app.get('/api/nas/media/:id/lyrics', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const item = catalog.find((entry) => entry.id === req.params.id);
+  if (!item) {
+    res.status(404).json({ error: 'Musiktitel nicht gefunden.' });
+    return;
+  }
+  if (normalizeFskLimit(item.fsk, 0) > getUserFskLimit(username)) {
+    res.status(403).json({ error: 'Inhalt durch Altersfreigabe (FSK) gesperrt.' });
+    return;
+  }
+
+  const lyricsStore = readJsonFile<Record<string, { rawText: string; updatedAt: string }>>('lyrics.json', {});
+  const saved = lyricsStore[item.id];
+  if (saved?.rawText?.trim()) {
+    const parsedLrc = parseLrcContent(saved.rawText);
+    res.json({
+      ok: true,
+      source: 'custom',
+      format: parsedLrc.hasTimestamps ? 'lrc' : 'txt',
+      rawText: saved.rawText,
+      cues: parsedLrc.cues,
+    });
+    return;
+  }
+
+  const headBuf = await readHeadBytesForCatalogItem(item, username, 262144).catch(() => null);
+  const id3 = headBuf ? parseId3MetadataFromBuffer(headBuf) : {};
+
+  const sidecar = await readSidecarLyricsForCatalogItem(item, username).catch(() => null);
+  if (sidecar) {
+    const parsedLrc = parseLrcContent(sidecar.rawText);
+    res.json({
+      ok: true,
+      source: sidecar.format,
+      format: parsedLrc.hasTimestamps ? 'lrc' : 'txt',
+      rawText: sidecar.rawText,
+      cues: parsedLrc.cues,
+      id3Artist: id3.artist,
+      id3Album: id3.album,
+      id3Title: id3.title,
+    });
+    return;
+  }
+
+  if (id3.lyrics) {
+    const parsedLrc = parseLrcContent(id3.lyrics);
+    res.json({
+      ok: true,
+      source: 'id3',
+      format: parsedLrc.hasTimestamps ? 'lrc' : 'txt',
+      rawText: id3.lyrics,
+      cues: parsedLrc.cues,
+      id3Artist: id3.artist,
+      id3Album: id3.album,
+      id3Title: id3.title,
+    });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    source: 'none',
+    format: 'none',
+    rawText: '',
+    cues: [],
+    id3Artist: id3.artist,
+    id3Album: id3.album,
+    id3Title: id3.title,
+  });
+});
+
+app.post('/api/nas/media/:id/lyrics', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const item = catalog.find((entry) => entry.id === req.params.id);
+  if (!item) {
+    res.status(404).json({ error: 'Musiktitel nicht gefunden.' });
+    return;
+  }
+  if (normalizeFskLimit(item.fsk, 0) > getUserFskLimit(username)) {
+    res.status(403).json({ error: 'Inhalt durch Altersfreigabe (FSK) gesperrt.' });
+    return;
+  }
+  const rawText = typeof (req.body as { rawText?: unknown })?.rawText === 'string'
+    ? (req.body as { rawText: string }).rawText.slice(0, 131072)
+    : '';
+  const lyricsStore = readJsonFile<Record<string, { rawText: string; updatedAt: string }>>('lyrics.json', {});
+  if (!rawText.trim()) {
+    delete lyricsStore[item.id];
+    writeJsonAtomic('lyrics.json', lyricsStore, { allowShrink: true, allowEmptyOverwrite: true });
+    res.json({ ok: true, source: 'none', format: 'none', rawText: '', cues: [] });
+    return;
+  }
+  lyricsStore[item.id] = { rawText, updatedAt: new Date().toISOString() };
+  writeJsonAtomic('lyrics.json', lyricsStore, { allowShrink: true });
+  const parsedLrc = parseLrcContent(rawText);
+  res.json({
+    ok: true,
+    source: 'custom',
+    format: parsedLrc.hasTimestamps ? 'lrc' : 'txt',
+    rawText,
+    cues: parsedLrc.cues,
+  });
 });
 
 // Toggle a movie or series in the user's NAS Watch List
@@ -24908,6 +25206,349 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
+  const watchTogetherWss = new WebSocketServer({ noServer: true });
+
+  interface ServerWatchTogetherParticipant extends WatchTogetherParticipant {
+    ws: WebSocket;
+  }
+
+  interface ServerWatchTogetherRoom {
+    roomCode: string;
+    hostUsername: string;
+    allowGuestControl: boolean;
+    mediaId: string;
+    mediaTitle: string;
+    episodeSeason?: number;
+    episodeNumber?: number;
+    episodeTitle?: string;
+    status: 'playing' | 'paused';
+    positionSec: number;
+    playbackRate: number;
+    updatedAtMs: number;
+    participants: Map<WebSocket, ServerWatchTogetherParticipant>;
+  }
+
+  const watchTogetherRooms = new Map<string, ServerWatchTogetherRoom>();
+  const socketToWatchRoom = new Map<WebSocket, string>();
+  const socketToWatchUsername = new WeakMap<WebSocket, string>();
+
+  const generateWatchRoomCode = (): string => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const bytes = crypto.randomBytes(6);
+      let code = '';
+      for (let i = 0; i < 6; i += 1) {
+        code += alphabet[bytes[i] % alphabet.length];
+      }
+      if (!watchTogetherRooms.has(code)) return code;
+    }
+    return `W${Date.now().toString(36).slice(-5).toUpperCase()}`;
+  };
+
+  const toPublicWatchRoomState = (room: ServerWatchTogetherRoom): WatchTogetherRoomState => ({
+    roomCode: room.roomCode,
+    hostUsername: room.hostUsername,
+    allowGuestControl: room.allowGuestControl,
+    mediaId: room.mediaId,
+    mediaTitle: room.mediaTitle,
+    ...(room.episodeSeason !== undefined ? { episodeSeason: room.episodeSeason } : {}),
+    ...(room.episodeNumber !== undefined ? { episodeNumber: room.episodeNumber } : {}),
+    ...(room.episodeTitle ? { episodeTitle: room.episodeTitle } : {}),
+    status: room.status,
+    positionSec: room.positionSec,
+    playbackRate: room.playbackRate,
+    updatedAtMs: room.updatedAtMs,
+    serverNowMs: Date.now(),
+    participants: Array.from(room.participants.values()).map((p) => ({
+      clientId: p.clientId,
+      username: p.username,
+      displayName: p.displayName,
+      isHost: p.isHost,
+      joinedAt: p.joinedAt,
+    })),
+  });
+
+  const broadcastWatchRoomState = (room: ServerWatchTogetherRoom, actorClientId?: string) => {
+    const payload = JSON.stringify({
+      type: 'wt:state',
+      room: toPublicWatchRoomState(room),
+      ...(actorClientId ? { actorClientId } : {}),
+    });
+    for (const participant of room.participants.values()) {
+      if (participant.ws.readyState === WebSocket.OPEN) {
+        participant.ws.send(payload);
+      }
+    }
+  };
+
+  const leaveWatchTogetherRoom = (ws: WebSocket) => {
+    const code = socketToWatchRoom.get(ws);
+    if (!code) return;
+    socketToWatchRoom.delete(ws);
+    const room = watchTogetherRooms.get(code);
+    if (!room) return;
+    const removed = room.participants.get(ws);
+    room.participants.delete(ws);
+    if (room.participants.size === 0) {
+      watchTogetherRooms.delete(code);
+      return;
+    }
+    if (removed?.isHost) {
+      const nextHost = Array.from(room.participants.values())[0];
+      if (nextHost) {
+        nextHost.isHost = true;
+        room.hostUsername = nextHost.username;
+      }
+    }
+    broadcastWatchRoomState(room, removed?.clientId);
+  };
+
+  watchTogetherWss.on('connection', (ws: WebSocket, request?: { url?: string; headers?: { host?: string } }) => {
+    let username = socketToWatchUsername.get(ws);
+    if (!username) {
+      try {
+        const reqUrl = new URL(request?.url ?? '/', `http://${request?.headers?.host || 'localhost'}`);
+        username = verifyRawToken(reqUrl.searchParams.get('token')) ?? undefined;
+      } catch {
+        username = undefined;
+      }
+    }
+    if (!username) {
+      ws.close(1008, 'Unauthorized');
+      return;
+    }
+
+    const usersMap = readJsonFile<Record<string, StoredUser>>('users.json', {});
+    const displayName = usersMap[username]?.displayName || username;
+
+    ws.on('message', (rawMsg) => {
+      try {
+        const rawStr = rawMsg.toString();
+        if (rawStr.length > 16384) return;
+        const msg = JSON.parse(rawStr) as {
+          type?: string;
+          roomCode?: string;
+          clientId?: string;
+          mediaId?: string;
+          mediaTitle?: string;
+          episodeSeason?: number;
+          episodeNumber?: number;
+          episodeTitle?: string;
+          status?: 'playing' | 'paused';
+          positionSec?: number;
+          playbackRate?: number;
+          allowGuestControl?: boolean;
+        };
+        const msgType = typeof msg.type === 'string' ? msg.type : '';
+        const clientId =
+          typeof msg.clientId === 'string' && msg.clientId.trim()
+            ? msg.clientId.trim().slice(0, 64)
+            : crypto.randomBytes(6).toString('hex');
+
+        if (msgType === 'wt:create') {
+          leaveWatchTogetherRoom(ws);
+          const roomCode = generateWatchRoomCode();
+          const mediaId = typeof msg.mediaId === 'string' ? msg.mediaId.trim().slice(0, 180) : '';
+          const mediaTitle = typeof msg.mediaTitle === 'string' ? msg.mediaTitle.trim().slice(0, 180) : 'Medienwiedergabe';
+          if (!mediaId) {
+            ws.send(JSON.stringify({ type: 'wt:error', error: 'Keine Medien-ID für den Raum angegeben.' }));
+            return;
+          }
+          const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+          const mediaRec = catalog.find((c) => c.id === mediaId);
+          if (mediaRec && normalizeFskLimit(mediaRec.fsk, 0) > getUserFskLimit(username!)) {
+            ws.send(
+              JSON.stringify({
+                type: 'wt:error',
+                error: 'Dieses Medium ist durch die FSK-Freigabe deines Profils gesperrt.',
+              })
+            );
+            return;
+          }
+          const positionSec =
+            typeof msg.positionSec === 'number' && Number.isFinite(msg.positionSec)
+              ? Math.max(0, msg.positionSec)
+              : 0;
+          const playbackRate =
+            typeof msg.playbackRate === 'number' && Number.isFinite(msg.playbackRate)
+              ? Math.max(0.5, Math.min(2, msg.playbackRate))
+              : 1;
+          const room: ServerWatchTogetherRoom = {
+            roomCode,
+            hostUsername: username!,
+            allowGuestControl: msg.allowGuestControl !== false,
+            mediaId,
+            mediaTitle,
+            ...(typeof msg.episodeSeason === 'number' && Number.isFinite(msg.episodeSeason)
+              ? { episodeSeason: Math.max(1, Math.trunc(msg.episodeSeason)) }
+              : {}),
+            ...(typeof msg.episodeNumber === 'number' && Number.isFinite(msg.episodeNumber)
+              ? { episodeNumber: Math.max(1, Math.trunc(msg.episodeNumber)) }
+              : {}),
+            ...(typeof msg.episodeTitle === 'string' && msg.episodeTitle.trim()
+              ? { episodeTitle: msg.episodeTitle.trim().slice(0, 140) }
+              : {}),
+            status: msg.status === 'paused' ? 'paused' : 'playing',
+            positionSec,
+            playbackRate,
+            updatedAtMs: Date.now(),
+            participants: new Map(),
+          };
+          room.participants.set(ws, {
+            ws,
+            clientId,
+            username: username!,
+            displayName,
+            isHost: true,
+            joinedAt: new Date().toISOString(),
+          });
+          watchTogetherRooms.set(roomCode, room);
+          socketToWatchRoom.set(ws, roomCode);
+          broadcastWatchRoomState(room, clientId);
+          return;
+        }
+
+        if (msgType === 'wt:join') {
+          const cleanCode =
+            typeof msg.roomCode === 'string' ? msg.roomCode.trim().toUpperCase() : '';
+          if (!/^[A-Z0-9]{4,10}$/.test(cleanCode)) {
+            ws.send(JSON.stringify({ type: 'wt:error', error: 'Ungültiger Raumcode.' }));
+            return;
+          }
+          const targetRoom = watchTogetherRooms.get(cleanCode);
+          if (!targetRoom) {
+            ws.send(
+              JSON.stringify({
+                type: 'wt:error',
+                error: `Kein aktiver Watch-Together-Raum mit Code „${cleanCode}“ gefunden.`,
+              })
+            );
+            return;
+          }
+          // Enforce FSK age limit for joining user on active room media
+          const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+          const mediaRec = catalog.find((c) => c.id === targetRoom.mediaId);
+          if (mediaRec && normalizeFskLimit(mediaRec.fsk, 0) > getUserFskLimit(username!)) {
+            ws.send(
+              JSON.stringify({
+                type: 'wt:error',
+                error: 'Dieses Medium ist durch die FSK-Freigabe deines Profils gesperrt.',
+              })
+            );
+            return;
+          }
+          leaveWatchTogetherRoom(ws);
+          targetRoom.participants.set(ws, {
+            ws,
+            clientId,
+            username: username!,
+            displayName,
+            isHost: targetRoom.participants.size === 0,
+            joinedAt: new Date().toISOString(),
+          });
+          socketToWatchRoom.set(ws, cleanCode);
+          broadcastWatchRoomState(targetRoom, clientId);
+          return;
+        }
+
+        if (msgType === 'wt:leave') {
+          leaveWatchTogetherRoom(ws);
+          return;
+        }
+
+        const activeCode = socketToWatchRoom.get(ws);
+        if (!activeCode) return;
+        const activeRoom = watchTogetherRooms.get(activeCode);
+        if (!activeRoom) return;
+        const participant = activeRoom.participants.get(ws);
+        if (!participant) return;
+
+        if (!activeRoom.allowGuestControl && !participant.isHost) {
+          ws.send(
+            JSON.stringify({
+              type: 'wt:error',
+              error: 'Nur der Raum-Host darf aktuell die Wiedergabe steuern.',
+            })
+          );
+          return;
+        }
+
+        if (msgType === 'wt:settings' && participant.isHost) {
+          activeRoom.allowGuestControl = msg.allowGuestControl !== false;
+          activeRoom.updatedAtMs = Date.now();
+          broadcastWatchRoomState(activeRoom, participant.clientId);
+          return;
+        }
+
+        if (msgType === 'wt:sync_media') {
+          const nextMediaId = typeof msg.mediaId === 'string' ? msg.mediaId.trim().slice(0, 180) : '';
+          if (!nextMediaId) return;
+          const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+          const nextMediaRec = catalog.find((c) => c.id === nextMediaId);
+          if (nextMediaRec && normalizeFskLimit(nextMediaRec.fsk, 0) > getUserFskLimit(username!)) {
+            ws.send(
+              JSON.stringify({
+                type: 'wt:error',
+                error: 'Dieses Medium ist durch die FSK-Freigabe deines Profils gesperrt.',
+              })
+            );
+            return;
+          }
+          activeRoom.mediaId = nextMediaId;
+          activeRoom.mediaTitle =
+            typeof msg.mediaTitle === 'string' && msg.mediaTitle.trim()
+              ? msg.mediaTitle.trim().slice(0, 180)
+              : activeRoom.mediaTitle;
+          activeRoom.episodeSeason =
+            typeof msg.episodeSeason === 'number' && Number.isFinite(msg.episodeSeason)
+              ? Math.max(1, Math.trunc(msg.episodeSeason))
+              : undefined;
+          activeRoom.episodeNumber =
+            typeof msg.episodeNumber === 'number' && Number.isFinite(msg.episodeNumber)
+              ? Math.max(1, Math.trunc(msg.episodeNumber))
+              : undefined;
+          activeRoom.episodeTitle =
+            typeof msg.episodeTitle === 'string' && msg.episodeTitle.trim()
+              ? msg.episodeTitle.trim().slice(0, 140)
+              : undefined;
+          activeRoom.status = msg.status === 'paused' ? 'paused' : 'playing';
+          activeRoom.positionSec =
+            typeof msg.positionSec === 'number' && Number.isFinite(msg.positionSec)
+              ? Math.max(0, msg.positionSec)
+              : 0;
+          activeRoom.playbackRate =
+            typeof msg.playbackRate === 'number' && Number.isFinite(msg.playbackRate)
+              ? Math.max(0.5, Math.min(2, msg.playbackRate))
+              : 1;
+          activeRoom.updatedAtMs = Date.now();
+          broadcastWatchRoomState(activeRoom, participant.clientId);
+          return;
+        }
+
+        if (msgType === 'wt:playback') {
+          if (msg.status === 'playing' || msg.status === 'paused') {
+            activeRoom.status = msg.status;
+          }
+          if (typeof msg.positionSec === 'number' && Number.isFinite(msg.positionSec)) {
+            activeRoom.positionSec = Math.max(0, msg.positionSec);
+          }
+          if (typeof msg.playbackRate === 'number' && Number.isFinite(msg.playbackRate)) {
+            activeRoom.playbackRate = Math.max(0.5, Math.min(2, msg.playbackRate));
+          }
+          activeRoom.updatedAtMs = Date.now();
+          broadcastWatchRoomState(activeRoom, participant.clientId);
+        }
+      } catch {
+        // Ungültige Watch-Together-Nachricht ignorieren
+      }
+    });
+
+    const onClose = () => {
+      leaveWatchTogetherRoom(ws);
+    };
+    ws.on('close', onClose);
+    ws.on('error', onClose);
+  });
 
   // Gemeinsamer Heartbeat-Timer für alle aktiven Clients (O(1) statt N Timer)
   const sharedHeartbeatTimer = setInterval(() => {
@@ -24990,7 +25631,7 @@ async function startServer() {
       socket.destroy();
       return;
     }
-    if (parsedUrl.pathname !== '/ws/nas-status') {
+    if (parsedUrl.pathname !== '/ws/nas-status' && parsedUrl.pathname !== '/ws/watch-together') {
       socket.destroy();
       return;
     }
@@ -25000,6 +25641,14 @@ async function startServer() {
     if (!username) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
+      return;
+    }
+
+    if (parsedUrl.pathname === '/ws/watch-together') {
+      watchTogetherWss.handleUpgrade(request, socket, head, (ws) => {
+        socketToWatchUsername.set(ws, username);
+        watchTogetherWss.emit('connection', ws, request);
+      });
       return;
     }
 

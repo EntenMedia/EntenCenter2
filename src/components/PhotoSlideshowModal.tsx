@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Camera,
   ChevronLeft,
   ChevronRight,
   Eye,
   EyeOff,
+  FolderOpen,
+  Info,
   Maximize2,
   Minimize2,
   Minus,
@@ -13,6 +16,7 @@ import {
   Plus,
   Repeat,
   RotateCcw,
+  RotateCw,
   Shuffle,
   SkipForward,
   SlidersHorizontal,
@@ -20,16 +24,26 @@ import {
   Volume2,
   VolumeX,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   DEFAULT_PHOTO_SLIDESHOW_OPTIONS,
   NasMediaItem,
   NasMusicPlaylist,
   normalizePhotoSlideshowOptions,
+  PhotoExifInfo,
   PhotoSlideshowOptions,
   PhotoSlideshowTransition,
 } from '../types/marcente';
-import { resolvePlayableNasMediaUrl } from '../lib/nasClient';
+import { isLocalFallbackToken } from '../lib/localBufferStore';
+import { nasFetch, resolvePlayableNasMediaUrl } from '../lib/nasClient';
+import {
+  extractPhotoAlbumFolder,
+  formatExifCameraLabel,
+  formatExifDateGerman,
+  formatExifExposureLine,
+} from '../lib/photoAlbums';
 import { MISSING_MEDIA_COVER_URL, resolveEffectiveMediaCoverUrl } from '../data/coverAssets';
 
 export interface PhotoSlideshowModalProps {
@@ -39,6 +53,8 @@ export interface PhotoSlideshowModalProps {
   musicTracks: NasMediaItem[];
   musicPlaylists?: NasMusicPlaylist[];
   initialOptions?: Partial<PhotoSlideshowOptions> | null;
+  authToken?: string | null;
+  albumTitle?: string | null;
   onSaveOptions?: (nextOptions: PhotoSlideshowOptions) => void;
   onClose: () => void;
 }
@@ -102,6 +118,8 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
   musicTracks,
   musicPlaylists = [],
   initialOptions,
+  authToken = null,
+  albumTitle = null,
   onSaveOptions,
   onClose,
 }) => {
@@ -114,17 +132,32 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
   const [reachedEnd, setReachedEnd] = useState<boolean>(false);
   const [showHud, setShowHud] = useState<boolean>(true);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [exifOpen, setExifOpen] = useState<boolean>(false);
   const [musicMuted, setMusicMuted] = useState<boolean>(false);
   const [bgTrackIdx, setBgTrackIdx] = useState<number>(0);
   const [direction, setDirection] = useState<'next' | 'prev'>('next');
   const [slideProgressPct, setSlideProgressPct] = useState<number>(0);
   const [remainingSecDisplay, setRemainingSecDisplay] = useState<number>(options.intervalSec);
   const [fallbackImageIds, setFallbackImageIds] = useState<Record<string, boolean>>({});
+  const [zoom, setZoom] = useState<number>(1);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [rotationMap, setRotationMap] = useState<Record<string, number>>({});
+  const [exifCache, setExifCache] = useState<Record<string, PhotoExifInfo | null>>({});
+  const [exifLoading, setExifLoading] = useState<boolean>(false);
 
   const renderCounterRef = useRef<number>(1);
   const [exitingSlide, setExitingSlide] = useState<ActiveSlideLayer | null>(null);
   const exitClearTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const panDragRef = useRef<{
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
+  const pinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const bgAudioRef = useRef<HTMLAudioElement | null>(null);
   const elapsedMsRef = useRef<number>(0);
@@ -147,6 +180,9 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
       setReachedEnd(false);
       setShowHud(true);
       setSettingsOpen(false);
+      setExifOpen(false);
+      setZoom(1);
+      setPanOffset({ x: 0, y: 0 });
       setExitingSlide(null);
       setFallbackImageIds({});
       elapsedMsRef.current = 0;
@@ -213,6 +249,74 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
   const activePhotoUrl = useMemo(
     () => resolvePhotoUrl(activePhoto, Boolean(activePhoto && fallbackImageIds[activePhoto.id])),
     [activePhoto, fallbackImageIds]
+  );
+
+  const activePhotoId = activePhoto?.id ?? null;
+  const activeRotationDeg = activePhotoId ? rotationMap[activePhotoId] ?? 0 : 0;
+  const activeExif = activePhoto
+    ? activePhoto.exif ?? (activePhotoId ? exifCache[activePhotoId] ?? null : null)
+    : null;
+  const activeAlbumFolder = activePhoto
+    ? albumTitle || activeExif?.albumName || extractPhotoAlbumFolder(activePhoto).albumName
+    : null;
+
+  // Reset zoom/pan when switching slide
+  useEffect(() => {
+    setZoom(1);
+    setPanOffset({ x: 0, y: 0 });
+  }, [activePhotoId]);
+
+  // Fetch EXIF metadata for active photo on demand and cache it
+  useEffect(() => {
+    if (!open || !activePhoto || !authToken || isLocalFallbackToken(authToken)) return;
+    if (activePhoto.exif || Object.prototype.hasOwnProperty.call(exifCache, activePhoto.id)) {
+      return;
+    }
+    let cancelled = false;
+    setExifLoading(true);
+    void nasFetch(`/api/nas/media/${encodeURIComponent(activePhoto.id)}/exif`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = (await res.json().catch(() => null)) as { exif?: PhotoExifInfo | null } | null;
+        return data?.exif ?? null;
+      })
+      .then((parsed) => {
+        if (!cancelled) {
+          setExifCache((prev) => ({ ...prev, [activePhoto.id]: parsed }));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setExifCache((prev) => ({ ...prev, [activePhoto.id]: null }));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setExifLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activePhoto, authToken, exifCache]);
+
+  const applyZoom = useCallback((nextRaw: number) => {
+    const clamped = Math.max(1, Math.min(5, Math.round(nextRaw * 100) / 100));
+    setZoom(clamped);
+    if (clamped <= 1.01) {
+      setPanOffset({ x: 0, y: 0 });
+    }
+  }, []);
+
+  const handleRotateActive = useCallback(
+    (deltaDeg: number) => {
+      if (!activePhotoId) return;
+      setRotationMap((prev) => {
+        const current = prev[activePhotoId] ?? 0;
+        return { ...prev, [activePhotoId]: (current + deltaDeg + 360) % 360 };
+      });
+    },
+    [activePhotoId]
   );
 
   // Preload next & previous images to prevent transition flicker
@@ -372,9 +476,9 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     setPlaying((prev) => !prev);
   }, [reachedEnd, playing, transitionToIndex]);
 
-  // Smooth countdown timer + automatic slide advance
+  // Smooth countdown timer + automatic slide advance (pauses cleanly while zoomed or reading settings/EXIF)
   useEffect(() => {
-    if (!open || !playing || orderedImages.length <= 1) {
+    if (!open || !playing || orderedImages.length <= 1 || zoom > 1.01 || settingsOpen) {
       return;
     }
     const intervalMs = Math.max(2, options.intervalSec) * 1000;
@@ -397,7 +501,7 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     }, 100);
 
     return () => window.clearInterval(timer);
-  }, [open, playing, options.intervalSec, orderedImages.length, goNext]);
+  }, [open, playing, options.intervalSec, orderedImages.length, zoom, settingsOpen, goNext]);
 
   // Reset elapsed counter when interval duration changes
   useEffect(() => {
@@ -428,6 +532,10 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
         e.preventDefault();
         if (settingsOpen) {
           setSettingsOpen(false);
+        } else if (exifOpen) {
+          setExifOpen(false);
+        } else if (zoom > 1.01) {
+          applyZoom(1);
         } else {
           onClose();
         }
@@ -436,11 +544,31 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
       const tag = (e.target as HTMLElement | null)?.tagName;
       const inInput = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
 
-      if (!settingsOpen && (e.key === 'ArrowRight' || e.key === 'MediaTrackNext')) {
+      if (!inInput && !settingsOpen && (e.key === 'r' || e.key === 'R')) {
+        e.preventDefault();
+        handleRotateActive(90);
+        bumpHud();
+      } else if (!inInput && (e.key === 'i' || e.key === 'I')) {
+        e.preventDefault();
+        setExifOpen((prev) => !prev);
+        bumpHud();
+      } else if (!inInput && (e.key === '+' || e.key === '=')) {
+        e.preventDefault();
+        applyZoom(zoom + 0.5);
+        bumpHud();
+      } else if (!inInput && e.key === '-') {
+        e.preventDefault();
+        applyZoom(zoom - 0.5);
+        bumpHud();
+      } else if (!inInput && e.key === '0') {
+        e.preventDefault();
+        applyZoom(1);
+        bumpHud();
+      } else if (!settingsOpen && zoom <= 1.01 && (e.key === 'ArrowRight' || e.key === 'MediaTrackNext')) {
         e.preventDefault();
         goNext(false);
         bumpHud();
-      } else if (!settingsOpen && (e.key === 'ArrowLeft' || e.key === 'MediaTrackPrevious')) {
+      } else if (!settingsOpen && zoom <= 1.01 && (e.key === 'ArrowLeft' || e.key === 'MediaTrackPrevious')) {
         e.preventDefault();
         goPrev();
         bumpHud();
@@ -458,7 +586,19 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, settingsOpen, onClose, goNext, goPrev, handleTogglePlay, bumpHud]);
+  }, [
+    open,
+    settingsOpen,
+    exifOpen,
+    zoom,
+    onClose,
+    goNext,
+    goPrev,
+    handleTogglePlay,
+    handleRotateActive,
+    applyZoom,
+    bumpHud,
+  ]);
 
   if (!open || orderedImages.length === 0 || !activePhoto) return null;
 
@@ -484,6 +624,14 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
 
   const activeTransitionLabel =
     TRANSITION_OPTIONS.find((t) => t.id === options.transition)?.label ?? 'Überblenden';
+  const isRotatedQuarterTurn = activeRotationDeg % 180 !== 0;
+  const activeStageFitClass =
+    isRotatedQuarterTurn && zoom <= 1.01
+      ? 'max-w-[82vh] max-h-[82vw] object-contain'
+      : fitClass;
+  const activeExifCameraLabel = formatExifCameraLabel(activeExif);
+  const activeExifDateLabel = formatExifDateGerman(activeExif?.dateTaken);
+  const activeExifExposureLine = formatExifExposureLine(activeExif);
 
   return (
     <div
@@ -492,13 +640,86 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Foto-Diashow"
-      onMouseMove={bumpHud}
+      onMouseMove={(e) => {
+        bumpHud();
+        if (panDragRef.current && zoom > 1.01) {
+          const dx = e.clientX - panDragRef.current.startX;
+          const dy = e.clientY - panDragRef.current.startY;
+          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+            panDragRef.current.moved = true;
+          }
+          setPanOffset({
+            x: panDragRef.current.originX + dx,
+            y: panDragRef.current.originY + dy,
+          });
+        }
+      }}
+      onMouseUp={() => {
+        panDragRef.current = null;
+        setIsPanning(false);
+      }}
+      onWheel={(e) => {
+        if (settingsOpen) return;
+        if (Math.abs(e.deltaY) < 2) return;
+        applyZoom(zoom + (e.deltaY < 0 ? 0.25 : -0.25));
+        bumpHud();
+      }}
       onTouchStart={(e) => {
-        if (settingsOpen || e.touches.length !== 1) return;
-        touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        if (settingsOpen) return;
+        if (e.touches.length === 2) {
+          const dx = e.touches[0].clientX - e.touches[1].clientX;
+          const dy = e.touches[0].clientY - e.touches[1].clientY;
+          pinchStartRef.current = { dist: Math.hypot(dx, dy), zoom };
+          touchStartRef.current = null;
+          panDragRef.current = null;
+          return;
+        }
+        if (e.touches.length === 1) {
+          if (zoom > 1.01) {
+            panDragRef.current = {
+              startX: e.touches[0].clientX,
+              startY: e.touches[0].clientY,
+              originX: panOffset.x,
+              originY: panOffset.y,
+              moved: false,
+            };
+            setIsPanning(true);
+          } else {
+            touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+          }
+        }
+      }}
+      onTouchMove={(e) => {
+        if (settingsOpen) return;
+        if (e.touches.length === 2 && pinchStartRef.current) {
+          const dx = e.touches[0].clientX - e.touches[1].clientX;
+          const dy = e.touches[0].clientY - e.touches[1].clientY;
+          const dist = Math.hypot(dx, dy);
+          if (pinchStartRef.current.dist > 10) {
+            applyZoom((dist / pinchStartRef.current.dist) * pinchStartRef.current.zoom);
+          }
+          return;
+        }
+        if (e.touches.length === 1 && panDragRef.current && zoom > 1.01) {
+          const dx = e.touches[0].clientX - panDragRef.current.startX;
+          const dy = e.touches[0].clientY - panDragRef.current.startY;
+          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+            panDragRef.current.moved = true;
+          }
+          setPanOffset({
+            x: panDragRef.current.originX + dx,
+            y: panDragRef.current.originY + dy,
+          });
+        }
       }}
       onTouchEnd={(e) => {
-        if (!touchStartRef.current || settingsOpen || e.changedTouches.length !== 1) {
+        pinchStartRef.current = null;
+        if (panDragRef.current) {
+          panDragRef.current = null;
+          setIsPanning(false);
+          return;
+        }
+        if (!touchStartRef.current || settingsOpen || e.changedTouches.length !== 1 || zoom > 1.01) {
           touchStartRef.current = null;
           return;
         }
@@ -512,6 +733,7 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
         }
       }}
       onClick={() => {
+        if (panDragRef.current?.moved) return;
         if (settingsOpen) {
           setSettingsOpen(false);
         } else {
@@ -520,7 +742,28 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
       }}
     >
       {/* Foto-Bühne (Dual-Layer für nahtlose Übergänge ohne schwarzes Blitzen) */}
-      <div className="relative flex-1 w-full h-full flex items-center justify-center overflow-hidden bg-[#050505]">
+      <div
+        onMouseDown={(e) => {
+          if (zoom <= 1.01 || settingsOpen || e.button !== 0) return;
+          panDragRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            originX: panOffset.x,
+            originY: panOffset.y,
+            moved: false,
+          };
+          setIsPanning(true);
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          if (zoom > 1.05) applyZoom(1);
+          else applyZoom(2.2);
+          bumpHud();
+        }}
+        className={`relative flex-1 w-full h-full flex items-center justify-center overflow-hidden bg-[#050505] ${
+          zoom > 1.01 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
+        }`}
+      >
         {/* Dezenter Ambient-Backdrop bei Einpassen-Modus */}
         {options.fitMode === 'contain' && (
           <img
@@ -543,6 +786,11 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
               alt=""
               aria-hidden="true"
               referrerPolicy="no-referrer"
+              style={
+                (rotationMap[exitingSlide.photo.id] ?? 0) !== 0
+                  ? { transform: `rotate(${rotationMap[exitingSlide.photo.id]}deg)` }
+                  : undefined
+              }
               className={`${fitClass} ${
                 isKenBurnsActive
                   ? exitingSlide.variant === 'a'
@@ -554,28 +802,39 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
           </div>
         )}
 
-        {/* Aktive Ebene (aktuelles Foto) */}
+        {/* Aktive Ebene (aktuelles Foto mit stufenlosem Zoom, Pan & Drehung) */}
         <div
           key={`active-${renderCounterRef.current}-${activePhoto.id}`}
-          className={`relative z-10 w-full h-full flex items-center justify-center ${getTransitionClasses('enter')}`}
+          className={`relative z-10 w-full h-full flex items-center justify-center ${
+            zoom > 1.01 ? '' : getTransitionClasses('enter')
+          }`}
         >
-          <img
-            src={activePhotoUrl}
-            alt={activePhoto.title}
-            referrerPolicy="no-referrer"
-            onError={() => {
-              if (!fallbackImageIds[activePhoto.id]) {
-                setFallbackImageIds((prev) => ({ ...prev, [activePhoto.id]: true }));
-              }
+          <div
+            style={{
+              transform: `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) scale(${zoom}) rotate(${activeRotationDeg}deg)`,
+              transition: isPanning ? 'none' : 'transform 160ms ease-out',
             }}
-            className={`${fitClass} ${
-              isKenBurnsActive
-                ? `${activeVariant === 'a' ? 'mc-ss-ken-burns-a' : 'mc-ss-ken-burns-b'}${
-                    !playing ? ' mc-ss-paused' : ''
-                  }`
-                : ''
-            }`}
-          />
+            className="flex items-center justify-center w-full h-full"
+          >
+            <img
+              src={activePhotoUrl}
+              alt={activePhoto.title}
+              draggable={false}
+              referrerPolicy="no-referrer"
+              onError={() => {
+                if (!fallbackImageIds[activePhoto.id]) {
+                  setFallbackImageIds((prev) => ({ ...prev, [activePhoto.id]: true }));
+                }
+              }}
+              className={`${activeStageFitClass} ${
+                isKenBurnsActive && zoom <= 1.01 && activeRotationDeg === 0
+                  ? `${activeVariant === 'a' ? 'mc-ss-ken-burns-a' : 'mc-ss-ken-burns-b'}${
+                      !playing ? ' mc-ss-paused' : ''
+                    }`
+                  : ''
+              }`}
+            />
+          </div>
         </div>
 
         {activeBgAudioUrl && (
@@ -588,30 +847,43 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
           />
         )}
 
-        {/* Obere Leiste (Kopfzeile mit Bildinfos & Einstellungen-Button) */}
+        {/* Obere Leiste (Kopfzeile mit Bildinfos, EXIF & Einstellungen-Button) */}
         <div
           onClick={(e) => e.stopPropagation()}
           className={`absolute top-0 inset-x-0 z-20 p-4 sm:p-6 bg-gradient-to-b from-black/85 via-black/45 to-transparent flex items-start justify-between gap-3 transition-opacity duration-200 ${
-            showHud || settingsOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            showHud || settingsOpen || exifOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
           <div className="min-w-0">
             {options.showCaptions ? (
               <>
-                <h3 className="font-display text-base sm:text-xl font-bold text-white truncate">
-                  {activePhoto.title}
-                </h3>
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  {activeAlbumFolder && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-300 shrink-0">
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>{activeAlbumFolder}</span>
+                      <span className="text-slate-500">·</span>
+                    </span>
+                  )}
+                  <h3 className="font-display text-base sm:text-xl font-bold text-white truncate">
+                    {activePhoto.title}
+                  </h3>
+                </div>
                 <p className="text-xs font-mono text-slate-300 tabular-nums mt-0.5 truncate">
                   Bild {currentIdx + 1} / {orderedImages.length}
+                  {activeExifDateLabel ? ` · ${activeExifDateLabel}` : ''}
+                  {activeExifCameraLabel ? ` · ${activeExifCameraLabel}` : ''}
                   {activePhoto.fileFormat ? ` · ${activePhoto.fileFormat}` : ''}
                   {activePhoto.fileSize ? ` · ${activePhoto.fileSize}` : ''}
-                  {` · ${activeTransitionLabel} (${options.intervalSec}s)`}
+                  {zoom > 1.01 ? ` · Zoom ${zoom.toFixed(1)}×` : ` · ${activeTransitionLabel} (${options.intervalSec}s)`}
+                  {activeRotationDeg !== 0 ? ` · ${activeRotationDeg}°` : ''}
                   {activeBgTrack ? ` · Musik: ${activeBgTrack.title}` : ''}
                 </p>
               </>
             ) : (
               <p className="text-xs font-mono text-slate-300 tabular-nums pt-2">
                 {currentIdx + 1} / {orderedImages.length}
+                {activeAlbumFolder ? ` · ${activeAlbumFolder}` : ''}
               </p>
             )}
           </div>
@@ -619,9 +891,23 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => setExifOpen((prev) => !prev)}
+              aria-expanded={exifOpen}
+              title="Aufnahme- & EXIF-Informationen anzeigen (Taste I)"
+              className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                exifOpen
+                  ? 'bg-amber-400 border-amber-300 text-slate-950'
+                  : 'bg-black/80 hover:bg-slate-900 border-slate-700 text-slate-100'
+              }`}
+            >
+              <Info className="w-4 h-4" />
+              <span className="hidden sm:inline">EXIF</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setSettingsOpen((prev) => !prev)}
               aria-expanded={settingsOpen}
-              className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors ${
+              className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
                 settingsOpen
                   ? 'bg-amber-400 border-amber-300 text-slate-950'
                   : 'bg-black/80 hover:bg-slate-900 border-slate-700 text-slate-100'
@@ -634,12 +920,91 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Diashow schließen"
-              className="min-h-[44px] min-w-[44px] p-2.5 rounded-xl bg-black/80 hover:bg-slate-900 border border-slate-700 text-white flex items-center justify-center"
+              className="min-h-[44px] min-w-[44px] p-2.5 rounded-xl bg-black/80 hover:bg-slate-900 border border-slate-700 text-white flex items-center justify-center shrink-0"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
+
+        {/* EXIF-Info Drawer */}
+        {exifOpen && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="absolute left-3 sm:left-6 top-20 z-30 w-[calc(100vw-1.5rem)] max-w-sm rounded-2xl bg-[#11151f]/95 backdrop-blur-md border border-slate-700/90 p-4 shadow-2xl space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
+              <div className="flex items-center gap-2 min-w-0">
+                <Camera className="w-4 h-4 text-amber-400 shrink-0" />
+                <h4 className="font-display text-sm font-bold text-white truncate">
+                  Aufnahme- &amp; EXIF-Infos
+                </h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExifOpen(false)}
+                aria-label="EXIF schließen"
+                className="min-h-[36px] min-w-[36px] rounded-lg bg-black/50 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white flex items-center justify-center shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {exifLoading && !activeExif ? (
+              <p className="text-xs text-slate-400">Lese EXIF-Metadaten vom NAS…</p>
+            ) : (
+              <dl className="space-y-2 text-xs">
+                <div className="flex items-start justify-between gap-3">
+                  <dt className="text-slate-400 shrink-0">Album / Ordner</dt>
+                  <dd className="text-white font-medium text-right break-all">
+                    {activeAlbumFolder || 'Foto-Sammlung'}
+                  </dd>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <dt className="text-slate-400 shrink-0">Aufnahmedatum</dt>
+                  <dd className="text-slate-200 font-mono tabular-nums text-right">
+                    {activeExifDateLabel || 'Nicht in EXIF hinterlegt'}
+                  </dd>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <dt className="text-slate-400 shrink-0">Kamera</dt>
+                  <dd className="text-slate-200 text-right">
+                    {activeExifCameraLabel || 'Unbekannt'}
+                  </dd>
+                </div>
+                {activeExif?.lensModel && (
+                  <div className="flex items-start justify-between gap-3">
+                    <dt className="text-slate-400 shrink-0">Objektiv</dt>
+                    <dd className="text-slate-200 text-right">{activeExif.lensModel}</dd>
+                  </div>
+                )}
+                {activeExifExposureLine && (
+                  <div className="flex items-start justify-between gap-3">
+                    <dt className="text-slate-400 shrink-0">Belichtung</dt>
+                    <dd className="text-amber-300 font-mono tabular-nums text-right">
+                      {activeExifExposureLine}
+                    </dd>
+                  </div>
+                )}
+                <div className="flex items-start justify-between gap-3">
+                  <dt className="text-slate-400 shrink-0">Auflösung &amp; Datei</dt>
+                  <dd className="text-slate-200 font-mono tabular-nums text-right">
+                    {activeExif?.width && activeExif?.height
+                      ? `${activeExif.width}×${activeExif.height} px`
+                      : activePhoto.fileFormat || 'Bild'}
+                    {activePhoto.fileSize ? ` · ${activePhoto.fileSize}` : ''}
+                  </dd>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <dt className="text-slate-400 shrink-0">Drehung &amp; Zoom</dt>
+                  <dd className="text-slate-200 font-mono tabular-nums text-right">
+                    {activeRotationDeg}° · {zoom.toFixed(1)}×
+                  </dd>
+                </div>
+              </dl>
+            )}
+          </div>
+        )}
 
         {/* Untere Steuerung + Fortschrittsbalken */}
         <div
@@ -766,13 +1131,78 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
               </span>
             </button>
 
+            <button
+              type="button"
+              onClick={() => {
+                handleRotateActive(-90);
+                bumpHud();
+              }}
+              aria-label="Bild 90° links drehen"
+              title="90° links drehen"
+              className="min-h-[44px] min-w-[44px] p-2 rounded-xl bg-black/80 border border-slate-700 hover:border-slate-500 text-slate-200 flex items-center justify-center shrink-0"
+            >
+              <RotateCcw className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                handleRotateActive(90);
+                bumpHud();
+              }}
+              aria-label="Bild 90° rechts drehen (Taste R)"
+              title="90° rechts drehen (Taste R)"
+              className="min-h-[44px] min-w-[44px] p-2 rounded-xl bg-black/80 border border-slate-700 hover:border-slate-500 text-slate-200 flex items-center justify-center shrink-0"
+            >
+              <RotateCw className="w-4 h-4" />
+            </button>
+
+            <div className="inline-flex items-center rounded-xl bg-black/80 border border-slate-700 overflow-hidden shrink-0">
+              <button
+                type="button"
+                disabled={zoom <= 1.01}
+                onClick={() => {
+                  applyZoom(zoom - 0.5);
+                  bumpHud();
+                }}
+                aria-label="Herauszoomen"
+                className="min-h-[44px] min-w-[40px] px-2 flex items-center justify-center text-slate-200 hover:bg-slate-900 disabled:opacity-40"
+              >
+                <ZoomOut className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  applyZoom(zoom > 1.01 ? 1 : 2);
+                  bumpHud();
+                }}
+                aria-label="Zoom zurücksetzen oder 2×"
+                title="Klicken für 2× / 1× (oder Mausrad / Pinch)"
+                className="min-h-[44px] px-2 text-xs font-mono text-amber-300 tabular-nums hover:bg-slate-900 whitespace-nowrap"
+              >
+                {zoom.toFixed(1)}×
+              </button>
+              <button
+                type="button"
+                disabled={zoom >= 5}
+                onClick={() => {
+                  applyZoom(zoom + 0.5);
+                  bumpHud();
+                }}
+                aria-label="Hineinzoomen"
+                className="min-h-[44px] min-w-[40px] px-2 flex items-center justify-center text-slate-200 hover:bg-slate-900 disabled:opacity-40"
+              >
+                <ZoomIn className="w-4 h-4" />
+              </button>
+            </div>
+
             {activeBgAudioUrl && (
               <>
                 <button
                   type="button"
                   onClick={() => setMusicMuted((prev) => !prev)}
                   aria-label={musicMuted ? 'Musik aktivieren' : 'Musik stummschalten'}
-                  className="min-h-[44px] px-3 py-2 rounded-xl bg-black/80 border border-slate-700 hover:border-slate-500 text-slate-200 flex items-center gap-1.5 text-xs"
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-black/80 border border-slate-700 hover:border-slate-500 text-slate-200 flex items-center gap-1.5 text-xs whitespace-nowrap shrink-0"
                 >
                   {musicMuted ? (
                     <VolumeX className="w-4 h-4 text-rose-400" />
@@ -787,7 +1217,7 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
                     onClick={() => setBgTrackIdx((prev) => prev + 1)}
                     aria-label="Nächstes Hintergrundlied"
                     title="Nächstes Musikstück"
-                    className="min-h-[44px] min-w-[44px] p-2 rounded-xl bg-black/80 border border-slate-700 hover:border-slate-500 text-slate-200 flex items-center justify-center"
+                    className="min-h-[44px] min-w-[44px] p-2 rounded-xl bg-black/80 border border-slate-700 hover:border-slate-500 text-slate-200 flex items-center justify-center shrink-0"
                   >
                     <SkipForward className="w-4 h-4 text-amber-400" />
                   </button>

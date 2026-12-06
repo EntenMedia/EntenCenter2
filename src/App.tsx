@@ -1718,7 +1718,8 @@ export default function App() {
     open: boolean;
     images: NasMediaItem[];
     initialIndex: number;
-  }>({ open: false, images: [], initialIndex: 0 });
+    albumTitle?: string | null;
+  }>({ open: false, images: [], initialIndex: 0, albumTitle: null });
   const [tvQrModalState, setTvQrModalState] = useState<{
     open: boolean;
     fieldLabel: string;
@@ -10570,8 +10571,14 @@ export default function App() {
               onRemoveTrackFromMusicPlaylist={handleRemoveTrackFromMusicPlaylist}
               onPlayMusicPlaylist={handlePlayMusicPlaylist}
               onPrependPlayNext={handlePrependPlayNext}
-              onStartPhotoSlideshow={(imgs, startIndex = 0) =>
-                setSlideshowModalState({ open: true, images: imgs, initialIndex: startIndex })
+              authToken={token}
+              onStartPhotoSlideshow={(imgs, startIndex = 0, albumTitle = null) =>
+                setSlideshowModalState({
+                  open: true,
+                  images: imgs,
+                  initialIndex: startIndex,
+                  albumTitle,
+                })
               }
               onOpenTvQrInput={(target) =>
                 setTvQrModalState({
@@ -10821,6 +10828,29 @@ export default function App() {
               onRefreshMediaUrl={(targetItem) =>
                 enrichPlayableItemWithStreamUrl(targetItem, true).mediaUrl
               }
+              onPlayWatchTogetherMedia={(mediaId, season, episode, resumeSec) => {
+                const targetMedia = libraryItems.find((m) => m.id === mediaId);
+                if (!targetMedia) return;
+                const matchedEp =
+                  season !== undefined && episode !== undefined && targetMedia.episodes?.length
+                    ? targetMedia.episodes.find(
+                        (ep) => ep.season === season && ep.episode === episode
+                      )
+                    : undefined;
+                const built = buildPlayableMediaItem(targetMedia, matchedEp);
+                const playable = enrichPlayableItemWithStreamUrl(
+                  {
+                    ...built,
+                    watchedMinutes:
+                      typeof resumeSec === 'number' && Number.isFinite(resumeSec) && resumeSec > 0
+                        ? Math.floor(resumeSec / 60)
+                        : built.watchedMinutes,
+                  },
+                  true
+                );
+                setActivePlayerWithBlobCleanup(playable);
+                void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
+              }}
             />
           </Suspense>
         </AppErrorBoundary>
@@ -10935,6 +10965,8 @@ export default function App() {
       {/* Foto-Diashow Vollbild-Modus */}
       <PhotoSlideshowModal
         open={slideshowModalState.open}
+        authToken={token}
+        albumTitle={slideshowModalState.albumTitle}
         images={slideshowModalState.images}
         initialIndex={slideshowModalState.initialIndex}
         musicTracks={libraryItems.filter((it) => it.kind === 'music')}

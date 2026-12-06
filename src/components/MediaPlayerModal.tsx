@@ -45,18 +45,31 @@ import {
   Repeat1,
   LightbulbOff,
   Clock,
+  Copy,
+  Disc,
+  FolderOpen,
+  Info,
+  Mic2,
+  Radio,
+  RotateCw,
+  Users,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   DEFAULT_USER_PREFERENCES,
   ExternalSubtitleCue,
   ExternalSubtitleSearchResult,
+  MediaLyricsResponse,
   NasMediaItem,
   NasSeriesEpisode,
+  PhotoExifInfo,
   PlaybackQueueItem,
   PlayerEqualizerPresetId,
   SleepTimerMode,
   SmartHomeRemoteState,
   UserPreferences,
+  WatchTogetherRoomState,
 } from '../types/marcente';
 import {
   MISSING_MEDIA_COVER_URL,
@@ -98,7 +111,7 @@ import {
   startNativeInAppVideoPlayback,
   updateNativeMediaSession,
 } from '../lib/nasClient';
-import { readLocalOnboardingBuffer } from '../lib/localBufferStore';
+import { isLocalFallbackToken, readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFallback';
 import { detectDisplayInsetsSnapshot, TV_PREVIEW_CHANGE_EVENT } from '../lib/deviceDisplay';
 import {
@@ -131,6 +144,18 @@ import {
   resolveEqualizerGains,
   setDesiredEqualizerGainsForElement,
 } from '../lib/audioEqualizer';
+import {
+  extractPhotoAlbumFolder,
+  formatExifCameraLabel,
+  formatExifDateGerman,
+  formatExifExposureLine,
+} from '../lib/photoAlbums';
+import { extractMusicTrackMeta, parseLrcTextClient } from '../lib/musicLibrary';
+import {
+  WatchTogetherClient,
+  WatchTogetherServerEvent,
+  WatchTogetherSocketStatus,
+} from '../lib/watchTogetherClient';
 
 export type PlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
 
@@ -532,6 +557,12 @@ interface MediaPlayerModalProps {
   onCycleRepeatMode?: () => void;
   authToken?: string | null;
   onTurnOffSmartHomeLights?: () => Promise<void> | void;
+  onPlayWatchTogetherMedia?: (
+    mediaId: string,
+    season?: number,
+    episode?: number,
+    resumeSec?: number
+  ) => void;
 }
 
 function isConnectionOrStreamExpiredError(msg?: string | null): boolean {
@@ -608,7 +639,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   onCycleRepeatMode,
   authToken = null,
   onTurnOffSmartHomeLights,
+  onPlayWatchTogetherMedia,
 }) => {
+  const onPlayWatchTogetherMediaRef = useRef(onPlayWatchTogetherMedia);
+  onPlayWatchTogetherMediaRef.current = onPlayWatchTogetherMedia;
   const minimizedRef = useRef(minimized);
   minimizedRef.current = minimized;
   const repeatModeRef = useRef(repeatMode);
@@ -676,7 +710,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const lastWakeMsRef = useRef(0);
 
   const [activeSheet, setActiveSheet] = useState<
-    'none' | 'queue' | 'cast' | 'tracks' | 'settings' | 'equalizer' | 'sleep'
+    | 'none'
+    | 'queue'
+    | 'cast'
+    | 'tracks'
+    | 'settings'
+    | 'equalizer'
+    | 'sleep'
+    | 'exif'
+    | 'lyrics'
+    | 'watch_together'
   >('none');
 
   // Sleep Timer state
@@ -692,6 +735,63 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   // Skip Intro & Next Episode Countdown state
   const [skipIntroDismissed, setSkipIntroDismissed] = useState<boolean>(false);
   const [nextEpisodeDismissed, setNextEpisodeDismissed] = useState<boolean>(false);
+
+  // Einzelbild-Viewer: Zoom, Pan, Drehen & EXIF-Infos
+  const [photoZoom, setPhotoZoom] = useState<number>(1);
+  const [photoPan, setPhotoPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [photoIsPanning, setPhotoIsPanning] = useState<boolean>(false);
+  const [photoRotation, setPhotoRotation] = useState<number>(0);
+  const [photoExif, setPhotoExif] = useState<PhotoExifInfo | null>(null);
+  const [photoExifLoading, setPhotoExifLoading] = useState<boolean>(false);
+  const photoViewportRef = useRef<HTMLDivElement | null>(null);
+  const photoPanDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+  } | null>(null);
+  const photoPinchRef = useRef<{ startDist: number; startZoom: number } | null>(null);
+
+  // Audio-Crossfade Refs
+  const crossfadeSec = Math.max(0, Math.min(12, localPreferences.playerCrossfadeSec ?? 0));
+  const outgoingFadeAudioRef = useRef<HTMLAudioElement | null>(null);
+  const crossfadeRafRef = useRef<number | null>(null);
+  const incomingFadeUntilMsRef = useRef<number>(0);
+  const incomingFadeDurationMsRef = useRef<number>(0);
+  const crossfadeTriggeredForKeyRef = useRef<string | null>(null);
+
+  // Liedtexte (Lyrics)
+  const [lyricsData, setLyricsData] = useState<MediaLyricsResponse | null>(null);
+  const [lyricsLoading, setLyricsLoading] = useState<boolean>(false);
+  const [lyricsEditorOpen, setLyricsEditorOpen] = useState<boolean>(false);
+  const [lyricsDraftText, setLyricsDraftText] = useState<string>('');
+  const [lyricsSaving, setLyricsSaving] = useState<boolean>(false);
+  const [lyricsNotice, setLyricsNotice] = useState<string | null>(null);
+  const lyricsFileInputRef = useRef<HTMLInputElement | null>(null);
+  const lyricsListRef = useRef<HTMLDivElement | null>(null);
+
+  // Watch Together (Heimnetz-Sync)
+  const wtClientRef = useRef<WatchTogetherClient | null>(null);
+  const [wtRoom, setWtRoom] = useState<WatchTogetherRoomState | null>(null);
+  const wtRoomRef = useRef<WatchTogetherRoomState | null>(null);
+  wtRoomRef.current = wtRoom;
+  const [wtSocketStatus, setWtSocketStatus] = useState<WatchTogetherSocketStatus>('disconnected');
+  const [wtJoinCodeInput, setWtJoinCodeInput] = useState<string>('');
+  const [wtAllowGuestControl, setWtAllowGuestControl] = useState<boolean>(true);
+  const [wtError, setWtError] = useState<string | null>(null);
+  const [wtNotice, setWtNotice] = useState<string | null>(null);
+  const wtSelfClientIdRef = useRef<string>(
+    `wt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  const isRemoteUpdateRef = useRef<boolean>(false);
+  const wtPendingSeekSecRef = useRef<number | null>(null);
+  const markRemoteUpdateWindow = useCallback(() => {
+    isRemoteUpdateRef.current = true;
+    window.setTimeout(() => {
+      isRemoteUpdateRef.current = false;
+    }, 220);
+  }, []);
 
   // Picture-in-Picture state
   const [isInNativePip, setIsInNativePip] = useState<boolean>(false);
@@ -876,8 +976,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     [maybeCheck95Completion]
   );
 
+  const cleanupOutgoingFadeAudio = useCallback(() => {
+    if (crossfadeRafRef.current !== null) {
+      window.cancelAnimationFrame(crossfadeRafRef.current);
+      crossfadeRafRef.current = null;
+    }
+    incomingFadeUntilMsRef.current = 0;
+    incomingFadeDurationMsRef.current = 0;
+    const outEl = outgoingFadeAudioRef.current;
+    if (outEl) {
+      try {
+        outEl.pause();
+        outEl.removeAttribute('src');
+        outEl.load();
+      } catch {
+        // ignore
+      }
+      outgoingFadeAudioRef.current = null;
+    }
+  }, []);
+
   const pauseAllInternalPlayback = useCallback(() => {
     if (isLocalStoppedForCastRef.current) return;
+    cleanupOutgoingFadeAudio();
     flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current);
     if (hideControlsTimerRef.current !== null) {
       window.clearTimeout(hideControlsTimerRef.current);
@@ -904,11 +1025,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         // ignore
       }
     }
-  }, [flushPlaybackProgressBeforeExitOrPause, nativePlayerAvailable]);
+  }, [cleanupOutgoingFadeAudio, flushPlaybackProgressBeforeExitOrPause, nativePlayerAvailable]);
 
   const stopAllInternalPlayback = useCallback(
     (releaseInstance = true) => {
       isStoppingOrClosingRef.current = true;
+      cleanupOutgoingFadeAudio();
+      if (releaseInstance && wtClientRef.current) {
+        wtClientRef.current.disconnect();
+        wtClientRef.current = null;
+        setWtRoom(null);
+      }
       notifyNativeInternalMediaPlayerOpen(false);
       if (videoHealthTimerRef.current !== null) {
         window.clearTimeout(videoHealthTimerRef.current);
@@ -952,7 +1079,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         audioElRef.current = null;
       }
     },
-    [nativePlayerAvailable]
+    [cleanupOutgoingFadeAudio, nativePlayerAvailable]
   );
 
   const handleClosePlayer = useCallback(() => {
@@ -1386,11 +1513,230 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     completed95KeyRef.current = null;
     lastFlushedClockMinRef.current = startAt;
     setControlsVisible(true);
-  }, [item, onRefreshMediaUrl, refreshLiveStreamUrl]);
+
+    // Einzelbild-Zoom & Drehung zurücksetzen bei Medienwechsel
+    setPhotoZoom(1);
+    setPhotoPan({ x: 0, y: 0 });
+    setPhotoRotation(0);
+    setPhotoIsPanning(false);
+    crossfadeTriggeredForKeyRef.current = null;
+    if (incomingFadeUntilMsRef.current > 0 && incomingFadeUntilMsRef.current < Date.now()) {
+      incomingFadeUntilMsRef.current = 0;
+      incomingFadeDurationMsRef.current = 0;
+    }
+
+    // Watch Together: Medienwechsel an Heimnetz-Raum melden (wenn lokal ausgelöst)
+    const activeWt = wtRoomRef.current;
+    if (activeWt && !isRemoteUpdateRef.current) {
+      const amHost = activeWt.participants.some(
+        (p) => p.clientId === wtSelfClientIdRef.current && p.isHost
+      );
+      const sameItem =
+        activeWt.mediaId === item.id &&
+        (activeWt.episodeSeason ?? undefined) === item.currentEpisode?.season &&
+        (activeWt.episodeNumber ?? undefined) === item.currentEpisode?.episode;
+      if (!sameItem && (amHost || activeWt.allowGuestControl)) {
+        wtClientRef.current?.sendMediaSwitch({
+          clientId: wtSelfClientIdRef.current,
+          mediaId: item.id,
+          mediaTitle: item.title,
+          episodeSeason: item.currentEpisode?.season,
+          episodeNumber: item.currentEpisode?.episode,
+          episodeTitle: item.currentEpisode?.title,
+          status: 'playing',
+          positionSec: startAt * 60,
+          playbackRate: smartHomeState?.playbackRate ?? 1,
+        });
+      }
+    }
+  }, [item, onRefreshMediaUrl, refreshLiveStreamUrl, smartHomeState?.playbackRate]);
 
   const smartVolume = Math.max(0, Math.min(100, smartHomeState?.volume ?? 70));
   const smartMuted = smartHomeState?.muted ?? false;
   const smartPlaybackRate = Math.max(0.5, Math.min(2, smartHomeState?.playbackRate ?? 1));
+  const smartVolumeRef = useRef(smartVolume);
+  smartVolumeRef.current = smartVolume;
+  const smartMutedRef = useRef(smartMuted);
+  smartMutedRef.current = smartMuted;
+  const smartPlaybackRateRef = useRef(smartPlaybackRate);
+  smartPlaybackRateRef.current = smartPlaybackRate;
+
+  const isSinglePhotoView = Boolean(
+    (item.kind === 'image' || isImageByExtOrMime) && !isUploadedVideo && !isUploadedAudio
+  );
+  const photoAlbumFolder = useMemo(() => extractPhotoAlbumFolder(item), [item]);
+  const musicTrackMeta = useMemo(() => extractMusicTrackMeta(item), [item]);
+
+  // EXIF-Infos für Einzelbild abrufen
+  useEffect(() => {
+    setPhotoExif(item.exif ?? null);
+    if (!isSinglePhotoView || !authToken || isLocalFallbackToken(authToken)) {
+      setPhotoExifLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPhotoExifLoading(true);
+    void nasFetch(`/api/nas/media/${encodeURIComponent(item.id)}/exif`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json()) as { ok?: boolean; exif?: PhotoExifInfo | null };
+      })
+      .then((data) => {
+        if (!cancelled && data?.ok && data.exif) {
+          setPhotoExif(data.exif);
+        }
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (!cancelled) setPhotoExifLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isSinglePhotoView, item.id, item.exif, authToken]);
+
+  // Liedtexte (.lrc/.txt/ID3) für Musik abrufen
+  useEffect(() => {
+    setLyricsData(null);
+    setLyricsEditorOpen(false);
+    setLyricsNotice(null);
+    if (!(item.kind === 'music' || isAudioByExtOrMime)) {
+      setLyricsLoading(false);
+      return;
+    }
+    const emptyLyrics: MediaLyricsResponse = {
+      ok: true,
+      format: 'none',
+      source: 'none',
+      rawText: '',
+      cues: [],
+    };
+    if (!authToken || isLocalFallbackToken(authToken)) {
+      setLyricsLoading(false);
+      setLyricsData(emptyLyrics);
+      return;
+    }
+    let cancelled = false;
+    setLyricsLoading(true);
+    void nasFetch(`/api/nas/media/${encodeURIComponent(item.id)}/lyrics`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json()) as MediaLyricsResponse;
+      })
+      .then((data) => {
+        if (!cancelled) {
+          const resolved = data?.ok ? data : emptyLyrics;
+          setLyricsData(resolved);
+          setLyricsDraftText(resolved.rawText || '');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLyricsData(emptyLyrics);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLyricsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [item.id, item.kind, isAudioByExtOrMime, authToken]);
+
+  // Foto-Zoom / Pan / Drehen Helper
+  const clampPhotoPan = useCallback((nx: number, ny: number, nextZoom: number) => {
+    if (nextZoom <= 1.01) return { x: 0, y: 0 };
+    const rect = photoViewportRef.current?.getBoundingClientRect();
+    const maxX = rect ? Math.max(100, (rect.width * (nextZoom - 1)) / 2) : 480;
+    const maxY = rect ? Math.max(100, (rect.height * (nextZoom - 1)) / 2) : 340;
+    return {
+      x: Math.max(-maxX, Math.min(maxX, nx)),
+      y: Math.max(-maxY, Math.min(maxY, ny)),
+    };
+  }, []);
+
+  const handlePhotoZoomChange = useCallback(
+    (nextZoomRaw: number) => {
+      const clamped = Math.max(1, Math.min(5, Math.round(nextZoomRaw * 100) / 100));
+      setPhotoZoom(clamped);
+      setPhotoPan((prev) => clampPhotoPan(prev.x, prev.y, clamped));
+      wakeControls();
+    },
+    [clampPhotoPan, wakeControls]
+  );
+
+  const handleRotatePhoto = useCallback(
+    (deltaDeg: number) => {
+      setPhotoRotation((prev) => ((prev + deltaDeg) % 360 + 360) % 360);
+      wakeControls();
+    },
+    [wakeControls]
+  );
+
+  // Audio Crossfade Starter (ohne WebAudio AudioContext-Konflikt)
+  const startOutgoingAudioFade = useCallback(
+    (durationSecOverride?: number) => {
+      const durationSec = Math.max(0, Math.min(10, durationSecOverride ?? crossfadeSec));
+      if (durationSec <= 0 || isLocalStoppedForCastRef.current || smartMutedRef.current) return;
+      const curAudio = audioElRef.current;
+      const curSrc = curAudio?.currentSrc || curAudio?.src;
+      if (!curAudio || !curSrc || curAudio.paused) return;
+
+      cleanupOutgoingFadeAudio();
+      const targetVol = Math.max(0, Math.min(1, smartVolumeRef.current / 100));
+      const durationMs = durationSec * 1000;
+      incomingFadeDurationMsRef.current = durationMs;
+      incomingFadeUntilMsRef.current = Date.now() + durationMs;
+
+      try {
+        const ghost = new Audio(curSrc);
+        ghost.crossOrigin = curAudio.crossOrigin;
+        ghost.currentTime = curAudio.currentTime;
+        ghost.playbackRate = curAudio.playbackRate;
+        ghost.volume = targetVol;
+        outgoingFadeAudioRef.current = ghost;
+        void ghost.play().catch(() => null);
+
+        const startedMs = performance.now();
+        const stepFade = () => {
+          const elapsed = performance.now() - startedMs;
+          const t = Math.min(1, elapsed / durationMs);
+          const curTargetVol = smartMutedRef.current
+            ? 0
+            : Math.max(0, Math.min(1, smartVolumeRef.current / 100));
+          if (outgoingFadeAudioRef.current) {
+            outgoingFadeAudioRef.current.volume = Math.max(0, curTargetVol * (1 - t));
+          }
+          if (audioElRef.current) {
+            audioElRef.current.volume = Math.max(0, Math.min(curTargetVol, curTargetVol * t));
+          }
+          if (t < 1 && outgoingFadeAudioRef.current) {
+            crossfadeRafRef.current = window.requestAnimationFrame(stepFade);
+          } else {
+            cleanupOutgoingFadeAudio();
+            if (audioElRef.current) {
+              audioElRef.current.volume = curTargetVol;
+            }
+          }
+        };
+        crossfadeRafRef.current = window.requestAnimationFrame(stepFade);
+      } catch {
+        cleanupOutgoingFadeAudio();
+      }
+    },
+    [cleanupOutgoingFadeAudio, crossfadeSec]
+  );
+
+  // Unmount cleanup für Crossfade-Audio
+  useEffect(() => {
+    return () => {
+      cleanupOutgoingFadeAudio();
+    };
+  }, [cleanupOutgoingFadeAudio]);
 
   const startNativePlaybackForUrl = useCallback(
     (targetUrl: string, resumeSec = 0) => {
@@ -1791,7 +2137,21 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (!mediaEl) return;
     mediaEl.playbackRate = smartPlaybackRate;
     mediaEl.muted = smartMuted || shouldMuteLocalForCast;
-    mediaEl.volume = Math.max(0, Math.min(1, smartVolume / 100));
+    const baseVol = Math.max(0, Math.min(1, smartVolume / 100));
+    if (
+      isUploadedAudio &&
+      incomingFadeUntilMsRef.current > Date.now() &&
+      incomingFadeDurationMsRef.current > 0
+    ) {
+      const remainingFadeMs = incomingFadeUntilMsRef.current - Date.now();
+      const progress = Math.max(
+        0.02,
+        Math.min(1, 1 - remainingFadeMs / incomingFadeDurationMsRef.current)
+      );
+      mediaEl.volume = baseVol * progress;
+    } else {
+      mediaEl.volume = baseVol;
+    }
   }, [
     nativeVideoActive,
     smartPlaybackRate,
@@ -1986,6 +2346,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (isCastConnected) {
         syncChromecastPlayback(next ? 'play' : 'pause');
       }
+      const activeWt = wtRoomRef.current;
+      if (activeWt && !isRemoteUpdateRef.current) {
+        const amHost = activeWt.participants.some(
+          (p) => p.clientId === wtSelfClientIdRef.current && p.isHost
+        );
+        if (amHost || activeWt.allowGuestControl) {
+          wtClientRef.current?.sendPlayback({
+            clientId: wtSelfClientIdRef.current,
+            status: next ? 'playing' : 'paused',
+            positionSec: Math.max(0, lastReportedSecRef.current),
+            playbackRate: smartPlaybackRateRef.current,
+          });
+        }
+      }
       return next;
     });
     wakeControls();
@@ -1996,6 +2370,21 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       const maxSec = realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
       const clampedSec = Math.max(0, Math.min(maxSec, Math.round(targetSec)));
       updatePlaybackClock(clampedSec);
+
+      const activeWt = wtRoomRef.current;
+      if (commitTranscode && activeWt && !isRemoteUpdateRef.current) {
+        const amHost = activeWt.participants.some(
+          (p) => p.clientId === wtSelfClientIdRef.current && p.isHost
+        );
+        if (amHost || activeWt.allowGuestControl) {
+          wtClientRef.current?.sendPlayback({
+            clientId: wtSelfClientIdRef.current,
+            status: isPlayingRef.current ? 'playing' : 'paused',
+            positionSec: clampedSec,
+            playbackRate: smartPlaybackRateRef.current,
+          });
+        }
+      }
 
       if (isLocalStoppedForCast) {
         return clampedSec;
@@ -2041,8 +2430,107 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       realMediaDurationSec,
       totalSimulatedSec,
       transcodeStartSec,
+      updatePlaybackClock,
     ]
   );
+
+  // Watch Together: WebSocket-Raum-Logik & eingehender Live-Abgleich
+  const handleSeekAbsoluteRef = useRef(handleSeekAbsolute);
+  handleSeekAbsoluteRef.current = handleSeekAbsolute;
+
+  const ensureWtClient = useCallback((): WatchTogetherClient | null => {
+    if (!authToken || isLocalFallbackToken(authToken)) {
+      setWtError('Watch Together benötigt eine aktive Server-Anmeldung (kein Offline-Modus).');
+      return null;
+    }
+    if (wtClientRef.current) {
+      wtClientRef.current.connect();
+      return wtClientRef.current;
+    }
+    const client = new WatchTogetherClient({
+      authToken,
+      onStatusChange: (status) => {
+        setWtSocketStatus(status);
+      },
+      onEvent: (ev: WatchTogetherServerEvent) => {
+        if (ev.type === 'wt:error') {
+          setWtError(ev.error || 'Watch-Together-Fehler aufgetreten.');
+          return;
+        }
+        if (ev.type === 'wt:closed') {
+          setWtRoom(null);
+          setWtNotice(ev.reason || 'Watch-Together-Raum wurde geschlossen.');
+          return;
+        }
+        if (ev.type === 'wt:state' && ev.room) {
+          const prevRoom = wtRoomRef.current;
+          setWtRoom(ev.room);
+          setWtError(null);
+          setWtAllowGuestControl(ev.room.allowGuestControl);
+          const isOwnAction = ev.actorClientId === wtSelfClientIdRef.current;
+          if (isOwnAction && prevRoom) {
+            return;
+          }
+
+          markRemoteUpdateWindow();
+          const curItem = itemRef.current;
+          const mediaMismatch =
+            ev.room.mediaId !== curItem.id ||
+            (ev.room.episodeSeason ?? undefined) !== curItem.currentEpisode?.season ||
+            (ev.room.episodeNumber ?? undefined) !== curItem.currentEpisode?.episode;
+
+          if (mediaMismatch && onPlayWatchTogetherMediaRef.current) {
+            wtPendingSeekSecRef.current = ev.room.positionSec;
+            onPlayWatchTogetherMediaRef.current(
+              ev.room.mediaId,
+              ev.room.episodeSeason,
+              ev.room.episodeNumber,
+              ev.room.positionSec
+            );
+          } else {
+            const curPos = Math.max(0, lastReportedSecRef.current);
+            if (Math.abs(curPos - ev.room.positionSec) > 1.8) {
+              handleSeekAbsoluteRef.current(ev.room.positionSec, true);
+            }
+          }
+
+          const shouldPlay = ev.room.status === 'playing';
+          setIsPlaying(shouldPlay);
+          if (!isLocalStoppedForCastRef.current && nativeVideoActiveRef.current) {
+            controlNativeInAppVideoPlayback({ action: shouldPlay ? 'play' : 'pause' });
+          }
+          const htmlEl = videoElRef.current || audioElRef.current;
+          if (htmlEl) {
+            if (shouldPlay && htmlEl.paused) {
+              void htmlEl.play().catch(() => null);
+            } else if (!shouldPlay && !htmlEl.paused) {
+              htmlEl.pause();
+            }
+          }
+        }
+      },
+    });
+    wtClientRef.current = client;
+    client.connect();
+    return client;
+  }, [authToken, markRemoteUpdateWindow]);
+
+  useEffect(() => {
+    const pendingSec = wtPendingSeekSecRef.current;
+    const activeWt = wtRoomRef.current;
+    if (pendingSec === null || !activeWt) return;
+    const matchesTarget =
+      activeWt.mediaId === item.id &&
+      (activeWt.episodeSeason ?? undefined) === item.currentEpisode?.season &&
+      (activeWt.episodeNumber ?? undefined) === item.currentEpisode?.episode;
+    if (!matchesTarget) return;
+    wtPendingSeekSecRef.current = null;
+    markRemoteUpdateWindow();
+    const timer = window.setTimeout(() => {
+      handleSeekAbsoluteRef.current(pendingSec, true);
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [item.id, item.currentEpisode?.season, item.currentEpisode?.episode, markRemoteUpdateWindow]);
 
   const escalateBlobToNativeExoPlayer = useCallback(
     async (blobUrl: string, resumeSec: number): Promise<boolean> => {
@@ -2942,6 +3430,44 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (e.key === 's' || e.key === 'S') {
         e.preventDefault();
         void handleTakeScreenshot();
+        return;
+      }
+
+      if (e.key === 'i' || e.key === 'I') {
+        if (showSkipIntroButtonRef.current) {
+          e.preventDefault();
+          handleSkipIntroRef.current();
+          return;
+        }
+        if (isSinglePhotoViewRef.current) {
+          e.preventDefault();
+          setActiveSheet((prev) => (prev === 'exif' ? 'none' : 'exif'));
+          return;
+        }
+      }
+
+      if (isSinglePhotoViewRef.current) {
+        if (e.key === 'r' || e.key === 'R') {
+          e.preventDefault();
+          handleRotatePhoto(90);
+          return;
+        }
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          handlePhotoZoomChange(photoZoomRef.current + 0.35);
+          return;
+        }
+        if (e.key === '-' || e.key === '_') {
+          e.preventDefault();
+          handlePhotoZoomChange(photoZoomRef.current - 0.35);
+          return;
+        }
+        if (e.key === '0') {
+          e.preventDefault();
+          handlePhotoZoomChange(1);
+          setPhotoRotation(0);
+          return;
+        }
       }
     };
 
@@ -2984,6 +3510,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     handleTogglePlayPause,
     handleSeekRelative,
     handleTakeScreenshot,
+    handleRotatePhoto,
+    handlePhotoZoomChange,
   ]);
 
   const getActiveMediaElement = (): HTMLMediaElement | null =>
@@ -3103,6 +3631,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const handleAdvanceToNext = async () => {
     if (syncing) return;
+    if (isUploadedAudio && crossfadeSec > 0 && queue.length > 0) {
+      startOutgoingAudioFade(Math.min(2.5, crossfadeSec));
+    }
     if (queue.length > 0) {
       setSyncing(true);
       try {
@@ -3156,6 +3687,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           : Monitor;
 
   const handleStageTap = () => {
+    if (photoPanDragRef.current?.moved) {
+      photoPanDragRef.current = null;
+      return;
+    }
     if (activeSheet !== 'none') {
       setActiveSheet('none');
       return;
@@ -3213,7 +3748,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     Math.round((elapsedActiveSec / Math.max(1, totalActiveSec)) * 100)
   );
 
-  // Next Episode Auflösung (Warteschlange oder nächste Episode der laufenden Serie)
+  // Next Episode Auflösung & konfigurierbarer Intro-Sprung
   const nextSeriesEpisode = useMemo(() => {
     if (item.kind !== 'series' || !item.episodes || item.episodes.length === 0) return null;
     const sorted = [...item.episodes].sort((a, b) => a.season - b.season || a.episode - b.episode);
@@ -3224,17 +3759,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     return sorted.find((ep) => ep.season > cur.season || (ep.season === cur.season && ep.episode > cur.episode)) ?? null;
   }, [item.kind, item.episodes, item.currentEpisode]);
 
-  const showSkipIntroButton =
-    !minimized &&
-    !isInNativePip &&
-    !isInWebPip &&
-    !skipIntroDismissed &&
-    item.kind === 'series' &&
-    isUploadedVideo &&
-    elapsedActiveSec >= 8 &&
-    elapsedActiveSec <= 115;
+  const introWindowStartSec = item.introStartSec ?? 5;
+  const introWindowEndSec = item.introEndSec ?? 150;
+  const showSkipIntroButton = Boolean(
+    localPreferences.playerShowSkipIntro !== false &&
+      !minimized &&
+      !isInNativePip &&
+      !isInWebPip &&
+      !skipIntroDismissed &&
+      item.kind === 'series' &&
+      elapsedActiveSec >= introWindowStartSec &&
+      elapsedActiveSec <= introWindowEndSec
+  );
 
+  const autoNextWindowSec = Math.max(0, localPreferences.playerAutoNextCountdownSec ?? 10);
+  const creditsWindowStartSec =
+    item.creditsStartSec && item.creditsStartSec > 30
+      ? item.creditsStartSec
+      : Math.max(0, totalActiveSec - autoNextWindowSec);
   const nextEpisodeRemainingSec =
+    autoNextWindowSec > 0 &&
     !minimized &&
     !isInNativePip &&
     !isInWebPip &&
@@ -3242,15 +3786,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     item.kind === 'series' &&
     autoPlayNext &&
     (queue.length > 0 || Boolean(nextSeriesEpisode)) &&
-    totalActiveSec >= 45 &&
-    totalActiveSec - elapsedActiveSec <= 15 &&
+    totalActiveSec >= 30 &&
+    elapsedActiveSec >= creditsWindowStartSec &&
+    totalActiveSec - elapsedActiveSec <= autoNextWindowSec &&
     totalActiveSec - elapsedActiveSec > 0
       ? Math.max(1, Math.ceil(totalActiveSec - elapsedActiveSec))
       : null;
 
   const handleSkipIntro = useCallback(() => {
     setSkipIntroDismissed(true);
-    const jumpTarget = Math.max(elapsedActiveSec + 85, 90);
+    const jumpTarget =
+      itemRef.current.introEndSec ?? Math.max(elapsedActiveSec + 85, 90);
     handleSeekAbsolute(jumpTarget, true);
     wakeControls();
   }, [elapsedActiveSec, handleSeekAbsolute, wakeControls]);
@@ -3265,6 +3811,186 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       void handleSaveProgress(itemRef.current.totalDurationMinutes, true);
     }
   }, [queue.length, nextSeriesEpisode, onPlayDirectEpisode, handleSaveProgress]);
+
+  const showSkipIntroButtonRef = useRef(showSkipIntroButton);
+  showSkipIntroButtonRef.current = showSkipIntroButton;
+  const handleSkipIntroRef = useRef(handleSkipIntro);
+  handleSkipIntroRef.current = handleSkipIntro;
+  const isSinglePhotoViewRef = useRef(isSinglePhotoView);
+  isSinglePhotoViewRef.current = isSinglePhotoView;
+  const photoZoomRef = useRef(photoZoom);
+  photoZoomRef.current = photoZoom;
+
+  // Automatisches Crossfade-Triggering kurz vor Songende
+  useEffect(() => {
+    if (
+      crossfadeSec <= 0 ||
+      !isUploadedAudio ||
+      !isPlaying ||
+      isLocalStoppedForCast ||
+      repeatMode === 'one'
+    ) {
+      return;
+    }
+    const canAdvanceAudio = queue.length > 0 || repeatMode === 'all';
+    if (!canAdvanceAudio || realMediaDurationSec <= crossfadeSec + 3) return;
+    const remSec = realMediaDurationSec - realMediaSec;
+    if (remSec <= crossfadeSec && remSec > 0.2) {
+      const fadeKey = `${item.id}::${item.nasPath}::${activeMediaUrl ?? ''}`;
+      if (crossfadeTriggeredForKeyRef.current === fadeKey) return;
+      crossfadeTriggeredForKeyRef.current = fadeKey;
+      startOutgoingAudioFade(crossfadeSec);
+      autoFinishedPathRef.current = item.nasPath;
+      void onSyncProgressRef
+        .current(item.id, item.totalDurationMinutes, false, {
+          keepPlayerOpen: true,
+          completed: true,
+        })
+        .catch(() => null);
+      onPlayNext();
+    }
+  }, [
+    crossfadeSec,
+    isUploadedAudio,
+    isPlaying,
+    isLocalStoppedForCast,
+    repeatMode,
+    queue.length,
+    realMediaDurationSec,
+    realMediaSec,
+    item.id,
+    item.nasPath,
+    item.totalDurationMinutes,
+    activeMediaUrl,
+    startOutgoingAudioFade,
+    onPlayNext,
+  ]);
+
+  // Synchronisierter Liedtext: aktive Zeile & Auto-Scroll
+  const activeLyricsCueIndex = useMemo(() => {
+    const cues = lyricsData?.cues;
+    if (!cues || cues.length === 0) return -1;
+    let activeIdx = -1;
+    for (let i = 0; i < cues.length; i += 1) {
+      if (cues[i].timeSec <= elapsedActiveSec + 0.35) {
+        activeIdx = i;
+      } else {
+        break;
+      }
+    }
+    return activeIdx;
+  }, [lyricsData, elapsedActiveSec]);
+
+  useEffect(() => {
+    if (activeSheet !== 'lyrics' || activeLyricsCueIndex < 0 || !lyricsListRef.current) return;
+    const activeEl = lyricsListRef.current.querySelector('[data-lyric-active="true"]');
+    if (activeEl instanceof HTMLElement) {
+      activeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeSheet, activeLyricsCueIndex]);
+
+  const handleSaveLyricsText = useCallback(
+    async (rawText: string, formatHint?: 'lrc' | 'txt') => {
+      if (!authToken || isLocalFallbackToken(authToken)) {
+        const parsed = parseLrcTextClient(rawText);
+        setLyricsData({
+          ok: true,
+          format: parsed.cues.length > 0 ? 'lrc' : formatHint ?? 'txt',
+          source: 'custom',
+          rawText,
+          cues: parsed.cues,
+        });
+        setLyricsEditorOpen(false);
+        setLyricsNotice('Liedtext lokal für diese Wiedergabe geladen.');
+        return;
+      }
+      setLyricsSaving(true);
+      setLyricsNotice(null);
+      try {
+        const res = await nasFetch(`/api/nas/media/${encodeURIComponent(item.id)}/lyrics`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ rawText }),
+        });
+        const data = (await res.json()) as MediaLyricsResponse & { error?: string };
+        if (!res.ok || !data?.ok) {
+          throw new Error(data?.error || 'Liedtext konnte nicht gespeichert werden.');
+        }
+        setLyricsData(data);
+        setLyricsDraftText(data.rawText || rawText);
+        setLyricsEditorOpen(false);
+        setLyricsNotice('Liedtext gespeichert.');
+      } catch (err) {
+        setLyricsNotice(
+          err instanceof Error ? err.message : 'Liedtext konnte nicht gespeichert werden.'
+        );
+      } finally {
+        setLyricsSaving(false);
+      }
+    },
+    [authToken, item.id]
+  );
+
+  const handleLyricsFileUpload = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const rawText = (await file.text()).slice(0, 120000);
+        const isLrc = /\.lrc$/i.test(file.name);
+        setLyricsDraftText(rawText);
+        await handleSaveLyricsText(rawText, isLrc ? 'lrc' : undefined);
+      } catch {
+        setLyricsNotice('Datei konnte nicht gelesen werden.');
+      }
+    },
+    [handleSaveLyricsText]
+  );
+
+  // Watch Together Aktionen
+  const handleCreateWtRoom = useCallback(() => {
+    setWtError(null);
+    setWtNotice(null);
+    const client = ensureWtClient();
+    if (!client) return;
+    client.createRoom({
+      clientId: wtSelfClientIdRef.current,
+      mediaId: item.id,
+      mediaTitle: item.title,
+      episodeSeason: item.currentEpisode?.season,
+      episodeNumber: item.currentEpisode?.episode,
+      episodeTitle: item.currentEpisode?.title,
+      status: isPlaying ? 'playing' : 'paused',
+      positionSec: Math.max(0, lastReportedSecRef.current),
+      playbackRate: smartPlaybackRate,
+      allowGuestControl: wtAllowGuestControl,
+    });
+  }, [ensureWtClient, item, isPlaying, smartPlaybackRate, wtAllowGuestControl]);
+
+  const handleJoinWtRoom = useCallback(() => {
+    setWtError(null);
+    setWtNotice(null);
+    const cleanCode = wtJoinCodeInput.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (cleanCode.length < 4) {
+      setWtError('Bitte einen gültigen Raum-Code eingeben.');
+      return;
+    }
+    const client = ensureWtClient();
+    if (!client) return;
+    client.joinRoom(cleanCode, wtSelfClientIdRef.current);
+  }, [ensureWtClient, wtJoinCodeInput]);
+
+  const handleLeaveWtRoom = useCallback(() => {
+    wtClientRef.current?.leaveRoom();
+    wtClientRef.current?.disconnect();
+    wtClientRef.current = null;
+    setWtRoom(null);
+    setWtNotice('Watch-Together-Raum verlassen.');
+  }, []);
 
   // Bild-in-Bild (PiP) Unterstützung & Events
   const nativePipCapable = useMemo(() => isNativePipSupported(), []);
@@ -4487,17 +5213,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                       : isTranscodingActive
                         ? 'Live-Transkodierung'
                         : 'NAS-Audio'}
+                    {crossfadeSec > 0 ? ` · Crossfade ${crossfadeSec}s` : ''}
                   </span>
                 </div>
                 <h4 className="font-display text-lg font-bold text-white truncate px-2">
-                  {item.title}
+                  {musicTrackMeta.trackTitle || item.title}
                 </h4>
                 <p className="text-xs text-slate-300 truncate">
-                  {item.director || item.genre}
-                  {item.studio ? ` · ${item.studio}` : ''}
+                  {musicTrackMeta.artist} · {musicTrackMeta.album}
                   {item.fileSize ? ` · ${item.fileSize}` : ''}
                 </p>
               </div>
+              {lyricsData && lyricsData.cues.length > 0 && activeLyricsCueIndex >= 0 && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSheet('lyrics')}
+                  className="w-full px-3 py-2 rounded-xl bg-amber-400/10 hover:bg-amber-400/15 border border-amber-400/35 text-xs text-amber-200 font-medium text-center transition-colors line-clamp-2"
+                >
+                  {lyricsData.cues[activeLyricsCueIndex]?.text}
+                </button>
+              )}
               <AudioNowPlayingVisualizer
                 audioRef={audioElRef}
                 mediaUrl={activeMediaUrl}
@@ -4506,31 +5241,163 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 volume={smartVolume}
                 reducedFrameRate={batterySaverReducePolling}
               />
-              <button
-                type="button"
-                onClick={() => openNativeExternalPlayer(actionMediaUrl!, mimeHint, item.title)}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 transition-colors"
-              >
-                <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
-                <span>In externem Player (z. B. VLC) öffnen</span>
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2 w-full">
+                <button
+                  type="button"
+                  onClick={() => setActiveSheet((prev) => (prev === 'lyrics' ? 'none' : 'lyrics'))}
+                  className={`${focusRingClass} inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    activeSheet === 'lyrics' || (lyricsData && lyricsData.format !== 'none')
+                      ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-300'
+                      : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  <Mic2 className="w-3.5 h-3.5 text-amber-400" />
+                  <span>
+                    Liedtexte
+                    {lyricsData?.format === 'lrc' && lyricsData.cues.length > 0
+                      ? ' (Sync)'
+                      : lyricsData?.rawText
+                        ? ' (Text)'
+                        : ''}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openNativeExternalPlayer(actionMediaUrl!, mimeHint, item.title)}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Extern öffnen</span>
+                </button>
+              </div>
             </div>
           </div>
         ) : (
-          <img
-            ref={mediaImgRef}
-            src={activeFrameUrl}
-            alt={item.title}
-            referrerPolicy="no-referrer"
-            onError={() => {
-              if ((item.kind === 'image' || isImageByExtOrMime) && effectiveItemMediaUrl && !imageProxyFailed) {
-                setImageProxyFailed(true);
+          <div
+            ref={photoViewportRef}
+            onWheel={(e) => {
+              if (!isSinglePhotoView) return;
+              e.preventDefault();
+              const step = e.deltaY < 0 ? 0.25 : -0.25;
+              handlePhotoZoomChange(photoZoom + step);
+            }}
+            onDoubleClick={(e) => {
+              if (!isSinglePhotoView) return;
+              e.stopPropagation();
+              handlePhotoZoomChange(photoZoom > 1.15 ? 1 : 2.25);
+            }}
+            onMouseDown={(e) => {
+              if (!isSinglePhotoView || photoZoom <= 1.01) return;
+              e.preventDefault();
+              setPhotoIsPanning(true);
+              photoPanDragRef.current = {
+                startX: e.clientX,
+                startY: e.clientY,
+                origX: photoPan.x,
+                origY: photoPan.y,
+                moved: false,
+              };
+            }}
+            onMouseMove={(e) => {
+              const drag = photoPanDragRef.current;
+              if (!drag) return;
+              const dx = e.clientX - drag.startX;
+              const dy = e.clientY - drag.startY;
+              if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
+              setPhotoPan(clampPhotoPan(drag.origX + dx, drag.origY + dy, photoZoom));
+            }}
+            onMouseUp={() => {
+              setPhotoIsPanning(false);
+              window.setTimeout(() => {
+                if (photoPanDragRef.current) photoPanDragRef.current.moved = false;
+              }, 30);
+            }}
+            onMouseLeave={() => {
+              setPhotoIsPanning(false);
+              photoPanDragRef.current = null;
+            }}
+            onTouchStart={(e) => {
+              if (!isSinglePhotoView) return;
+              if (e.touches.length === 2) {
+                const dx = e.touches[0].clientX - e.touches[1].clientX;
+                const dy = e.touches[0].clientY - e.touches[1].clientY;
+                photoPinchRef.current = {
+                  startDist: Math.hypot(dx, dy),
+                  startZoom: photoZoom,
+                };
+              } else if (e.touches.length === 1 && photoZoom > 1.01) {
+                setPhotoIsPanning(true);
+                photoPanDragRef.current = {
+                  startX: e.touches[0].clientX,
+                  startY: e.touches[0].clientY,
+                  origX: photoPan.x,
+                  origY: photoPan.y,
+                  moved: false,
+                };
               }
             }}
-            className={`w-full h-full object-contain transition-opacity duration-300 ${
-              isPlaying ? 'opacity-100' : 'opacity-80'
+            onTouchMove={(e) => {
+              if (!isSinglePhotoView) return;
+              if (e.touches.length === 2 && photoPinchRef.current) {
+                const dx = e.touches[0].clientX - e.touches[1].clientX;
+                const dy = e.touches[0].clientY - e.touches[1].clientY;
+                const dist = Math.hypot(dx, dy);
+                const ratio = dist / Math.max(10, photoPinchRef.current.startDist);
+                handlePhotoZoomChange(photoPinchRef.current.startZoom * ratio);
+              } else if (e.touches.length === 1 && photoPanDragRef.current && photoZoom > 1.01) {
+                const dx = e.touches[0].clientX - photoPanDragRef.current.startX;
+                const dy = e.touches[0].clientY - photoPanDragRef.current.startY;
+                if (Math.abs(dx) > 4 || Math.abs(dy) > 4) photoPanDragRef.current.moved = true;
+                setPhotoPan(
+                  clampPhotoPan(
+                    photoPanDragRef.current.origX + dx,
+                    photoPanDragRef.current.origY + dy,
+                    photoZoom
+                  )
+                );
+              }
+            }}
+            onTouchEnd={() => {
+              photoPinchRef.current = null;
+              setPhotoIsPanning(false);
+              window.setTimeout(() => {
+                photoPanDragRef.current = null;
+              }, 40);
+            }}
+            className={`w-full h-full flex items-center justify-center overflow-hidden ${
+              isSinglePhotoView && photoZoom > 1.01
+                ? photoIsPanning
+                  ? 'cursor-grabbing touch-none'
+                  : 'cursor-grab touch-none'
+                : ''
             }`}
-          />
+          >
+            <img
+              ref={mediaImgRef}
+              src={activeFrameUrl}
+              alt={item.title}
+              draggable={false}
+              referrerPolicy="no-referrer"
+              onError={() => {
+                if ((item.kind === 'image' || isImageByExtOrMime) && effectiveItemMediaUrl && !imageProxyFailed) {
+                  setImageProxyFailed(true);
+                }
+              }}
+              style={
+                isSinglePhotoView
+                  ? {
+                      transform: `translate3d(${photoPan.x}px, ${photoPan.y}px, 0) scale(${photoZoom}) rotate(${photoRotation}deg)`,
+                      transition: photoIsPanning ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+                      maxWidth: photoRotation % 180 !== 0 ? '86vh' : '100%',
+                      maxHeight: photoRotation % 180 !== 0 ? '90vw' : '100%',
+                    }
+                  : undefined
+              }
+              className={`object-contain select-none ${
+                isSinglePhotoView ? '' : 'w-full h-full'
+              } ${isPlaying ? 'opacity-100' : 'opacity-80'}`}
+            />
+          </div>
         )}
 
         {(isUploadedVideo || isUploadedAudio) && mediaBuffering && !realMediaFallback && (
@@ -4824,7 +5691,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           </div>
         )}
 
-        {/* Intro überspringen Button (bei Serien zwischen 8s und 115s) */}
+        {/* Intro überspringen Button (bei Serien im konfigurierbaren Intro-Fenster, Taste I) */}
         {showSkipIntroButton && (
           <div
             onClick={(e) => e.stopPropagation()}
@@ -4835,47 +5702,89 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             <button
               type="button"
               onClick={handleSkipIntro}
-              className={`${btnMinTouch} ${focusRingClass} px-4 py-2.5 rounded-xl bg-black/85 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/60 shadow-2xl text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors`}
+              aria-label="Intro überspringen (Taste I)"
+              className={`${btnMinTouch} ${focusRingClass} px-4 py-2.5 rounded-xl bg-black/90 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/70 shadow-2xl text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap`}
             >
               <SkipForward className="w-4 h-4 shrink-0" />
               <span>Intro überspringen</span>
+              {!isMobile && (
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/10 text-current">
+                  Taste I
+                </span>
+              )}
             </button>
           </div>
         )}
 
-        {/* Nächste Folge Countdown (letzte 15 Sekunden einer Serienfolge) */}
+        {/* Nächste Folge Vorschaukarte & Countdown am Abspann */}
         {nextEpisodeRemainingSec !== null && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className={`absolute right-4 sm:right-8 z-25 w-72 sm:w-80 rounded-2xl bg-[#0D111A]/95 border border-amber-400/60 p-3.5 shadow-2xl space-y-2.5 transition-all duration-200 ${
+            className={`absolute right-4 sm:right-8 z-25 w-80 sm:w-96 rounded-2xl bg-[#0D111A]/95 backdrop-blur-md border border-amber-400/60 overflow-hidden shadow-2xl transition-all duration-200 ${
               controlsVisible ? (isMobile ? 'bottom-48' : 'bottom-36') : 'bottom-8 sm:bottom-12'
             }`}
           >
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-amber-300">
-                Nächste Folge in {nextEpisodeRemainingSec}s
-              </span>
+            <div className="h-1 bg-slate-800 w-full overflow-hidden">
+              <div
+                className="h-full bg-amber-400 transition-all duration-500"
+                style={{
+                  width: `${Math.max(
+                    4,
+                    Math.min(100, Math.round((nextEpisodeRemainingSec / Math.max(1, autoNextWindowSec)) * 100))
+                  )}%`,
+                }}
+              />
+            </div>
+            <div className="p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-amber-300 font-mono tabular-nums">
+                  Nächste Folge in {nextEpisodeRemainingSec}s
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setNextEpisodeDismissed(true)}
+                  className={`${focusRingClass} px-2 py-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 text-[11px] transition-colors`}
+                >
+                  Abbrechen
+                </button>
+              </div>
+              <div className="flex items-start gap-3">
+                <div className="w-24 aspect-video rounded-xl overflow-hidden bg-slate-900 border border-slate-700/80 shrink-0">
+                  <img
+                    src={
+                      nextSeriesEpisode?.screenshotUrl ||
+                      queue[0]?.media.coverUrl ||
+                      resolveEffectiveMediaCoverUrl(item)
+                    }
+                    alt={nextSeriesEpisode?.title || queue[0]?.media.title || item.title}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-xs font-semibold text-white truncate">
+                    {nextSeriesEpisode
+                      ? `S${String(nextSeriesEpisode.season).padStart(2, '0')}E${String(nextSeriesEpisode.episode).padStart(2, '0')} · ${nextSeriesEpisode.title}`
+                      : queue[0]?.media.currentEpisode
+                        ? `S${String(queue[0].media.currentEpisode.season).padStart(2, '0')}E${String(queue[0].media.currentEpisode.episode).padStart(2, '0')} · ${queue[0].media.currentEpisode.title}`
+                        : queue[0]?.media.title ?? 'Nächster Titel'}
+                  </p>
+                  {(nextSeriesEpisode?.summary || queue[0]?.media.synopsis) && (
+                    <p className="text-[11px] text-slate-400 line-clamp-2 leading-snug">
+                      {nextSeriesEpisode?.summary || queue[0]?.media.synopsis}
+                    </p>
+                  )}
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => setNextEpisodeDismissed(true)}
-                className="text-slate-400 hover:text-white text-[11px]"
+                onClick={handleTriggerNextEpisodeNow}
+                className={`${focusRingClass} w-full min-h-[42px] px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors`}
               >
-                Abbrechen
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>Jetzt starten</span>
               </button>
             </div>
-            <p className="text-xs font-semibold text-white truncate">
-              {nextSeriesEpisode
-                ? `S${String(nextSeriesEpisode.season).padStart(2, '0')}E${String(nextSeriesEpisode.episode).padStart(2, '0')} · ${nextSeriesEpisode.title}`
-                : queue[0]?.media.title ?? 'Nächster Titel'}
-            </p>
-            <button
-              type="button"
-              onClick={handleTriggerNextEpisodeNow}
-              className={`${focusRingClass} w-full min-h-[40px] px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors`}
-            >
-              <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Jetzt starten</span>
-            </button>
           </div>
         )}
 
@@ -4977,6 +5886,54 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {isSinglePhotoView && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSheet((prev) => (prev === 'exif' ? 'none' : 'exif'))}
+                  aria-expanded={activeSheet === 'exif'}
+                  aria-label="EXIF-Kameradaten anzeigen (Taste I)"
+                  title="EXIF-Kameradaten & Ordner-Album (Taste I)"
+                  className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    activeSheet === 'exif'
+                      ? 'bg-amber-400 border-amber-300 text-slate-950'
+                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                  }`}
+                >
+                  <Info className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  <span className="hidden sm:inline">EXIF</span>
+                </button>
+              )}
+
+              {item.kind !== 'image' && item.kind !== 'other' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActiveSheet((prev) =>
+                      prev === 'watch_together' ? 'none' : 'watch_together'
+                    )
+                  }
+                  aria-expanded={activeSheet === 'watch_together'}
+                  aria-label="Watch Together im Heimnetz"
+                  title="Watch Together · Gemeinsam im Heimnetz synchron schauen"
+                  className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    activeSheet === 'watch_together'
+                      ? 'bg-amber-400 border-amber-300 text-slate-950'
+                      : wtRoom
+                        ? 'bg-emerald-500/25 border-emerald-400/70 text-emerald-200'
+                        : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                  }`}
+                >
+                  <Users className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  {wtRoom ? (
+                    <span className="font-mono text-[11px] tabular-nums">
+                      {wtRoom.participants.length}
+                    </span>
+                  ) : (
+                    <span className="hidden md:inline">Sync</span>
+                  )}
+                </button>
+              )}
+
               {item.kind === 'music' && onToggleMinimize && (
                 <button
                   type="button"
@@ -5444,6 +6401,57 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 </button>
               )}
 
+              {isSinglePhotoView && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleRotatePhoto(-90)}
+                    aria-label="Um 90 Grad nach links drehen"
+                    title="90° links drehen"
+                    className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
+                  >
+                    <RotateCcw className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRotatePhoto(90)}
+                    aria-label="Um 90 Grad nach rechts drehen (Taste R)"
+                    title="90° rechts drehen (Taste R)"
+                    className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
+                  >
+                    <RotateCw className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={photoZoom <= 1.01}
+                    onClick={() => handlePhotoZoomChange(photoZoom - 0.35)}
+                    aria-label="Verkleinern"
+                    title="Herauszoomen"
+                    className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 disabled:opacity-40 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
+                  >
+                    <ZoomOut className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePhotoZoomChange(photoZoom > 1.05 ? 1 : 2)}
+                    title="Zoom zurücksetzen oder 2x vergrößern"
+                    className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl bg-black/75 hover:bg-slate-900 text-amber-300 border border-slate-700 font-mono text-xs tabular-nums whitespace-nowrap shrink-0`}
+                  >
+                    {photoZoom.toFixed(1)}x
+                  </button>
+                  <button
+                    type="button"
+                    disabled={photoZoom >= 5}
+                    onClick={() => handlePhotoZoomChange(photoZoom + 0.35)}
+                    aria-label="Vergrößern"
+                    title="Stufenlos hineinzoomen"
+                    className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 disabled:opacity-40 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
+                  >
+                    <ZoomIn className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  </button>
+                </div>
+              )}
+
               {onCycleRepeatMode && (
                 <button
                   type="button"
@@ -5633,6 +6641,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 </>
               )}
 
+              {(item.kind === 'music' || isUploadedAudio) && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSheet((prev) => (prev === 'lyrics' ? 'none' : 'lyrics'))}
+                  aria-expanded={activeSheet === 'lyrics'}
+                  aria-label="Liedtexte anzeigen oder hochladen"
+                  title="Liedtexte (.lrc/.txt) anzeigen oder hinzufügen"
+                  className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                    activeSheet === 'lyrics'
+                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                      : lyricsData && lyricsData.format !== 'none'
+                        ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-300 font-semibold'
+                        : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+                  }`}
+                >
+                  <Mic2 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                  <span>Liedtexte</span>
+                </button>
+              )}
+
               {item.kind !== 'image' && item.kind !== 'other' && (
                 <button
                   type="button"
@@ -5717,7 +6745,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                           ? 'Audio-Equalizer & Klangprofile'
                           : activeSheet === 'sleep'
                             ? 'Sleep-Timer (Einschlaf-Modus)'
-                            : `Wiedergabe-Warteschlange (${queue.length})`}
+                            : activeSheet === 'exif'
+                              ? 'EXIF-Fotoinformationen & Bildsteuerung'
+                              : activeSheet === 'lyrics'
+                                ? `Liedtexte · ${musicTrackMeta.trackTitle || item.title}`
+                                : activeSheet === 'watch_together'
+                                  ? 'Watch Together · Heimnetz-Synchronisation'
+                                  : `Wiedergabe-Warteschlange (${queue.length})`}
                 </h4>
                 <button
                   type="button"
@@ -6727,6 +7761,420 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                         <ListPlus className="w-4 h-4" />
                         <span>Zur Warteschlange</span>
                       </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Sheet: EXIF-Fotoinformationen */}
+              {activeSheet === 'exif' && (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+                    <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-1">
+                      <span className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                        <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                        <span>NAS-Album / Ordner</span>
+                      </span>
+                      <p className="font-semibold text-white truncate">
+                        {photoExif?.albumName || photoAlbumFolder.albumName}
+                      </p>
+                      <p className="text-[11px] font-mono text-slate-400 truncate">
+                        {photoAlbumFolder.folderPath}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-1">
+                      <span className="text-[11px] text-slate-400">Aufnahmedatum</span>
+                      <p className="font-semibold text-white font-mono tabular-nums">
+                        {formatExifDateGerman(photoExif?.dateTaken) ||
+                          (photoExifLoading ? 'Wird ausgelesen…' : 'Nicht in EXIF hinterlegt')}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-1">
+                      <span className="text-[11px] text-slate-400">Kamera &amp; Objektiv</span>
+                      <p className="font-semibold text-white truncate">
+                        {formatExifCameraLabel(photoExif) || 'Unbekannt'}
+                      </p>
+                      {photoExif?.lensModel && (
+                        <p className="text-[11px] text-slate-400 truncate">{photoExif.lensModel}</p>
+                      )}
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-1">
+                      <span className="text-[11px] text-slate-400">Belichtung</span>
+                      <p className="font-semibold text-white font-mono tabular-nums">
+                        {formatExifExposureLine(photoExif) || 'Keine Belichtungsdaten'}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-1">
+                      <span className="text-[11px] text-slate-400">Auflösung &amp; Format</span>
+                      <p className="font-semibold text-white font-mono tabular-nums">
+                        {photoExif?.width && photoExif?.height
+                          ? `${photoExif.width} × ${photoExif.height} px`
+                          : item.fileFormat || 'Foto'}
+                        {item.fileSize ? ` · ${item.fileSize}` : ''}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-1">
+                      <span className="text-[11px] text-slate-400">Aktuelle Ansicht</span>
+                      <p className="font-semibold text-amber-300 font-mono tabular-nums">
+                        Zoom {photoZoom.toFixed(2)}× · Drehung {photoRotation}°
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleRotatePhoto(-90)}
+                      className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-white flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-4 h-4 text-amber-400" />
+                      <span>90° links</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRotatePhoto(90)}
+                      className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-white flex items-center gap-1.5"
+                    >
+                      <RotateCw className="w-4 h-4 text-amber-400" />
+                      <span>90° rechts</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handlePhotoZoomChange(1);
+                        setPhotoRotation(0);
+                      }}
+                      className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200"
+                    >
+                      Zoom &amp; Drehung zurücksetzen
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Sheet: Liedtexte (Synced .lrc / Text + Upload/Editor) */}
+              {activeSheet === 'lyrics' && (
+                <div className="space-y-4">
+                  <input
+                    ref={lyricsFileInputRef}
+                    type="file"
+                    accept=".lrc,.txt,text/plain"
+                    className="hidden"
+                    onChange={(e) => void handleLyricsFileUpload(e)}
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="text-slate-300 flex items-center gap-2">
+                      <Disc className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>
+                        {musicTrackMeta.artist} · {musicTrackMeta.album}
+                        {lyricsData?.source === 'lrc' || lyricsData?.source === 'txt'
+                          ? ' · NAS-Datei (.lrc/.txt)'
+                          : lyricsData?.source === 'id3'
+                            ? ' · Eingebettet (ID3)'
+                            : lyricsData?.source === 'custom'
+                              ? ' · Gespeichert'
+                              : ''}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => lyricsFileInputRef.current?.click()}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-amber-300 flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>.lrc / .txt laden</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLyricsEditorOpen((prev) => !prev)}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 whitespace-nowrap"
+                      >
+                        {lyricsEditorOpen ? 'Ansicht zeigen' : 'Text bearbeiten'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {lyricsNotice && (
+                    <div className="px-3 py-2 rounded-xl bg-amber-400/10 border border-amber-400/35 text-xs text-amber-200">
+                      {lyricsNotice}
+                    </div>
+                  )}
+
+                  {lyricsEditorOpen ? (
+                    <div className="space-y-3">
+                      <textarea
+                        value={lyricsDraftText}
+                        onChange={(e) => setLyricsDraftText(e.target.value)}
+                        rows={8}
+                        placeholder="Hier Liedtext einfügen (unterstützt auch LRC-Zeitstempel wie [00:24.50] Erste Zeile...)"
+                        className="w-full rounded-xl bg-[#121722] border border-slate-700 p-3 text-xs text-white font-mono focus:outline-none focus:border-amber-400"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setLyricsEditorOpen(false)}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#121722] border border-slate-700 text-xs text-slate-300"
+                        >
+                          Abbrechen
+                        </button>
+                        <button
+                          type="button"
+                          disabled={lyricsSaving}
+                          onClick={() => void handleSaveLyricsText(lyricsDraftText)}
+                          className="min-h-[40px] px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-semibold"
+                        >
+                          {lyricsSaving ? 'Speichere…' : 'Liedtext speichern'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : lyricsLoading ? (
+                    <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-400">
+                      <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                      <span>Suche nach Liedtexten in .lrc / ID3-Tags…</span>
+                    </div>
+                  ) : lyricsData && lyricsData.cues.length > 0 ? (
+                    <div
+                      ref={lyricsListRef}
+                      className="max-h-72 overflow-y-auto rounded-2xl bg-[#121722]/90 border border-slate-800 p-3 space-y-1.5"
+                    >
+                      {lyricsData.cues.map((cue, idx) => {
+                        const isActive = idx === activeLyricsCueIndex;
+                        return (
+                          <button
+                            key={`${cue.timeSec}-${idx}`}
+                            type="button"
+                            data-lyric-active={isActive ? 'true' : undefined}
+                            onClick={() => handleSeekAbsolute(cue.timeSec, true)}
+                            className={`w-full text-left px-3 py-2 rounded-xl transition-colors flex items-baseline gap-3 ${
+                              isActive
+                                ? 'bg-amber-400/20 border border-amber-400/50 text-amber-200 font-semibold'
+                                : 'hover:bg-slate-800/70 text-slate-300'
+                            }`}
+                          >
+                            <span className="font-mono text-[11px] text-slate-500 tabular-nums shrink-0">
+                              {formatDurationClock(Math.floor(cue.timeSec))}
+                            </span>
+                            <span className="text-sm leading-snug">{cue.text}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : lyricsData?.rawText ? (
+                    <div className="max-h-72 overflow-y-auto rounded-2xl bg-[#121722]/90 border border-slate-800 p-4 text-sm text-slate-200 whitespace-pre-wrap leading-relaxed">
+                      {lyricsData.rawText}
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl bg-[#121722]/80 border border-slate-800 p-6 text-center space-y-2">
+                      <p className="text-xs text-slate-300">
+                        Kein Liedtext im NAS-Ordner (.lrc / .txt) oder ID3-Tag gefunden.
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Lege eine gleichnamige .lrc- oder .txt-Datei neben den Song oder lade sie oben direkt hoch.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Sheet: Watch Together im Heimnetz */}
+              {activeSheet === 'watch_together' && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <p className="text-slate-300">
+                      Synchronisiere Play, Pause, Sprungzeit und Serienfolgen live zwischen mehreren Geräten im Heimnetz.
+                    </p>
+                    <span className="font-mono text-[11px] text-slate-400 flex items-center gap-1.5">
+                      <Radio
+                        className={`w-3.5 h-3.5 ${
+                          wtSocketStatus === 'connected'
+                            ? 'text-emerald-400'
+                            : wtSocketStatus === 'connecting'
+                              ? 'text-amber-400'
+                              : 'text-slate-500'
+                        }`}
+                      />
+                      <span>
+                        {wtSocketStatus === 'connected'
+                          ? 'Live verbunden'
+                          : wtSocketStatus === 'connecting'
+                            ? 'Verbinde…'
+                            : 'Bereit'}
+                      </span>
+                    </span>
+                  </div>
+
+                  {wtError && (
+                    <div className="px-3 py-2 rounded-xl bg-rose-950/70 border border-rose-700/70 text-xs text-rose-200">
+                      {wtError}
+                    </div>
+                  )}
+                  {wtNotice && (
+                    <div className="px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-700/60 text-xs text-emerald-200">
+                      {wtNotice}
+                    </div>
+                  )}
+
+                  {wtRoom ? (
+                    <div className="space-y-4">
+                      <div className="p-4 rounded-2xl bg-[#121722] border border-amber-400/50 flex flex-wrap items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <span className="text-[11px] text-slate-400">Aktiver Raum-Code</span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-2xl font-bold tracking-widest text-amber-300 tabular-nums">
+                              {wtRoom.roomCode}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                                  void navigator.clipboard.writeText(wtRoom.roomCode);
+                                  setWtNotice(`Code ${wtRoom.roomCode} in Zwischenablage kopiert.`);
+                                }
+                              }}
+                              className="min-h-[36px] px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1"
+                            >
+                              <Copy className="w-3.5 h-3.5 text-amber-400" />
+                              <span>Kopieren</span>
+                            </button>
+                          </div>
+                        </div>
+                        <div className="text-right text-xs space-y-1">
+                          <p className="text-white font-semibold truncate max-w-[220px]">
+                            {wtRoom.mediaTitle}
+                            {wtRoom.episodeSeason !== undefined && wtRoom.episodeNumber !== undefined
+                              ? ` · S${String(wtRoom.episodeSeason).padStart(2, '0')}E${String(wtRoom.episodeNumber).padStart(2, '0')}`
+                              : ''}
+                          </p>
+                          <p className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            {wtRoom.status === 'playing' ? 'Läuft' : 'Pausiert'} ·{' '}
+                            {formatDurationClock(Math.floor(wtRoom.positionSec))}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[#121722] border border-slate-800 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="font-semibold text-slate-200">
+                            Verbundene Geräte ({wtRoom.participants.length})
+                          </span>
+                          {wtRoom.participants.some(
+                            (p) => p.clientId === wtSelfClientIdRef.current && p.isHost
+                          ) && (
+                            <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={wtRoom.allowGuestControl}
+                                onChange={(e) => {
+                                  const nextAllow = e.target.checked;
+                                  setWtAllowGuestControl(nextAllow);
+                                  wtClientRef.current?.sendSettings({
+                                    clientId: wtSelfClientIdRef.current,
+                                    allowGuestControl: nextAllow,
+                                  });
+                                }}
+                                className="accent-amber-400"
+                              />
+                              <span>Gäste dürfen steuern</span>
+                            </label>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {wtRoom.participants.map((part) => (
+                            <div
+                              key={part.clientId}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-700/80 text-xs text-slate-200 flex items-center gap-1.5"
+                            >
+                              <span
+                                className={`w-2 h-2 rounded-full ${
+                                  part.isHost ? 'bg-amber-400' : 'bg-emerald-400'
+                                }`}
+                              />
+                              <span>{part.displayName}</span>
+                              {part.isHost && (
+                                <span className="text-[10px] font-mono text-amber-300">Host</span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            wtClientRef.current?.sendMediaSwitch({
+                              clientId: wtSelfClientIdRef.current,
+                              mediaId: item.id,
+                              mediaTitle: item.title,
+                              episodeSeason: item.currentEpisode?.season,
+                              episodeNumber: item.currentEpisode?.episode,
+                              episodeTitle: item.currentEpisode?.title,
+                              status: isPlaying ? 'playing' : 'paused',
+                              positionSec: Math.max(0, lastReportedSecRef.current),
+                              playbackRate: smartPlaybackRate,
+                            });
+                            setWtNotice('Aktuelle Position an alle Teilnehmer gesendet.');
+                          }}
+                          className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-amber-300 flex items-center gap-1.5"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Jetzt abgleichen</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleLeaveWtRoom}
+                          className="min-h-[42px] px-3.5 py-2 rounded-xl bg-rose-950/60 hover:bg-rose-900/70 border border-rose-700/70 text-xs font-semibold text-rose-200"
+                        >
+                          Sitzung verlassen
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="p-4 rounded-2xl bg-[#121722] border border-slate-800 space-y-3">
+                        <h5 className="font-semibold text-sm text-white">Neue Watch-Party starten</h5>
+                        <p className="text-xs text-slate-400 leading-relaxed">
+                          Erstellt einen 6-stelligen Heimnetz-Code für den aktuellen Titel.
+                        </p>
+                        <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={wtAllowGuestControl}
+                            onChange={(e) => setWtAllowGuestControl(e.target.checked)}
+                            className="accent-amber-400"
+                          />
+                          <span>Alle Teilnehmer dürfen Pause/Spulen steuern</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={handleCreateWtRoom}
+                          className={`${focusRingClass} w-full min-h-[44px] px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors`}
+                        >
+                          Watch-Together-Raum erstellen
+                        </button>
+                      </div>
+
+                      <div className="p-4 rounded-2xl bg-[#121722] border border-slate-800 space-y-3">
+                        <h5 className="font-semibold text-sm text-white">Bestehendem Raum beitreten</h5>
+                        <p className="text-xs text-slate-400 leading-relaxed">
+                          Gib den Raum-Code vom anderen Gerät im Haushalt ein.
+                        </p>
+                        <input
+                          type="text"
+                          value={wtJoinCodeInput}
+                          onChange={(e) => setWtJoinCodeInput(e.target.value.toUpperCase())}
+                          maxLength={8}
+                          placeholder="z. B. A7K9P2"
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-700 text-sm font-mono tracking-widest uppercase text-white focus:outline-none focus:border-amber-400"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleJoinWtRoom}
+                          className={`${focusRingClass} w-full min-h-[44px] px-4 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-amber-400/50 text-amber-300 text-xs font-semibold transition-colors`}
+                        >
+                          Beitreten &amp; synchronisieren
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

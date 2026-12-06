@@ -1,9 +1,11 @@
 import React from 'react';
 import {
   AlertCircle,
+  AudioLines,
   CheckCircle2,
   Clock,
   Monitor,
+  Play,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -122,6 +124,17 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
   const mobileEnhanceEnabled = preferences.playerMobileEnhanceEnabled === true;
   const mobileEnhanceFilter: PlayerMobileEnhanceFilter =
     preferences.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen';
+
+  const currentCrossfadeSec =
+    typeof preferences.playerCrossfadeSec === 'number' && preferences.playerCrossfadeSec >= 0
+      ? preferences.playerCrossfadeSec
+      : 0;
+  const showSkipIntroEnabled = preferences.playerShowSkipIntro !== false;
+  const currentAutoNextCountdownSec =
+    typeof preferences.playerAutoNextCountdownSec === 'number' &&
+    preferences.playerAutoNextCountdownSec >= 0
+      ? preferences.playerAutoNextCountdownSec
+      : 10;
 
   const isTvDevice = deviceMode === 'tv';
   const isMobileOrTablet = deviceMode === 'mobile' || deviceMode === 'tablet';
@@ -603,6 +616,130 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
                 </option>
               ))}
             </select>
+          </div>
+        </div>
+      </div>
+
+      {/* Musik-Crossfade & Serien-Binge-Komfort */}
+      <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-4">
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AudioLines className="w-4 h-4 text-amber-400 shrink-0" />
+              <div>
+                <h4 className="text-xs sm:text-sm font-semibold text-white">
+                  Musik-Überblendung (Crossfade)
+                </h4>
+                <p className="text-[11px] text-slate-400">
+                  Sanftes Ein- und Ausblenden beim Übergang zwischen zwei Musik-Titeln.
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-mono font-semibold text-amber-300 tabular-nums">
+              {currentCrossfadeSec === 0 ? 'Aus' : `${currentCrossfadeSec} Sek.`}
+            </span>
+          </div>
+          <div className="grid grid-cols-5 gap-2">
+            {[0, 2, 4, 6, 8].map((sec) => {
+              const active = currentCrossfadeSec === sec;
+              return (
+                <button
+                  key={sec}
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    onUpdateSettings(
+                      { playerCrossfadeSec: sec },
+                      sec === 0
+                        ? 'Musik-Crossfade deaktiviert.'
+                        : `Musik-Crossfade auf ${sec} Sekunden gesetzt.`
+                    )
+                  }
+                  className={`min-h-[38px] px-2 py-1.5 rounded-lg border text-xs font-mono font-semibold tabular-nums transition-colors ${
+                    active
+                      ? 'bg-amber-400 border-amber-300 text-slate-950'
+                      : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-200'
+                  }`}
+                >
+                  {sec === 0 ? 'Aus' : `${sec}s`}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="pt-3 border-t border-slate-800/80 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <Play className="w-4 h-4 text-amber-400 shrink-0" />
+              <div>
+                <h4 className="text-xs sm:text-sm font-semibold text-white">
+                  Intro-Sprung bei Serien (Taste I)
+                </h4>
+                <p className="text-[11px] text-slate-400">
+                  Zeigt am Serienanfang automatisch den Button „Intro überspringen“ an.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={showSkipIntroEnabled}
+              disabled={saving}
+              onClick={() =>
+                onUpdateSettings(
+                  { playerShowSkipIntro: !showSkipIntroEnabled },
+                  !showSkipIntroEnabled
+                    ? 'Intro-Sprung bei Serien aktiviert.'
+                    : 'Intro-Sprung ausgeblendet.'
+                )
+              }
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                showSkipIntroEnabled
+                  ? 'bg-amber-400 border-amber-300 text-slate-950'
+                  : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+            >
+              {showSkipIntroEnabled ? 'Ein' : 'Aus'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="text-xs font-semibold text-white block">
+                „Nächste Folge“-Vorschau am Abspann
+              </span>
+              <span className="text-[11px] text-slate-400">
+                Wann die Vorschaukarte vor Folgenende erscheint.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {[0, 5, 10, 15].map((sec) => {
+                const active = currentAutoNextCountdownSec === sec;
+                return (
+                  <button
+                    key={sec}
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      onUpdateSettings(
+                        { playerAutoNextCountdownSec: sec },
+                        sec === 0
+                          ? 'Vorschaukarte für nächste Folge deaktiviert.'
+                          : `Nächste-Folge-Countdown auf ${sec} Sekunden gesetzt.`
+                      )
+                    }
+                    className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold tabular-nums transition-colors ${
+                      active
+                        ? 'bg-amber-400 border-amber-300 text-slate-950'
+                        : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-200'
+                    }`}
+                  >
+                    {sec === 0 ? 'Aus' : `${sec}s`}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       </div>

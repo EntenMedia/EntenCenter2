@@ -84,6 +84,63 @@ export interface SeriesMissingSeasonInfo {
   sourceLabel: string;
 }
 
+export interface PhotoExifInfo {
+  dateTaken?: string;
+  cameraMake?: string;
+  cameraModel?: string;
+  lensModel?: string;
+  focalLengthMm?: number;
+  apertureF?: number;
+  exposureTime?: string;
+  iso?: number;
+  width?: number;
+  height?: number;
+  orientation?: number;
+  albumName?: string;
+  source?: 'exif' | 'nas' | 'header';
+}
+
+export interface LyricsCue {
+  timeSec: number;
+  text: string;
+}
+
+export interface MediaLyricsResponse {
+  ok: boolean;
+  source: 'lrc' | 'txt' | 'id3' | 'custom' | 'none';
+  format: 'lrc' | 'txt' | 'none';
+  rawText: string;
+  cues: LyricsCue[];
+  id3Artist?: string;
+  id3Album?: string;
+  id3Title?: string;
+}
+
+export interface WatchTogetherParticipant {
+  clientId: string;
+  username: string;
+  displayName: string;
+  isHost: boolean;
+  joinedAt: string;
+}
+
+export interface WatchTogetherRoomState {
+  roomCode: string;
+  hostUsername: string;
+  allowGuestControl: boolean;
+  mediaId: string;
+  mediaTitle: string;
+  episodeSeason?: number;
+  episodeNumber?: number;
+  episodeTitle?: string;
+  status: 'playing' | 'paused';
+  positionSec: number;
+  playbackRate: number;
+  updatedAtMs: number;
+  serverNowMs: number;
+  participants: WatchTogetherParticipant[];
+}
+
 export interface NasMediaItem {
   id: string;
   tmdbId: number;
@@ -136,6 +193,12 @@ export interface NasMediaItem {
   watchUpdatedAt?: string;
   tmdbVerified?: boolean;
   episodesEnrichedAt?: string;
+  exif?: PhotoExifInfo;
+  musicArtist?: string;
+  musicAlbum?: string;
+  introStartSec?: number;
+  introEndSec?: number;
+  creditsStartSec?: number;
 }
 
 export type MediaStarRating = 0 | 1 | 2 | 3;
@@ -899,6 +962,9 @@ export interface UserPreferences {
   playerMobileEnhanceFilter?: PlayerMobileEnhanceFilter;
   playerEqualizerPreset?: PlayerEqualizerPresetId;
   playerEqualizerCustomBands?: number[];
+  playerCrossfadeSec?: number;
+  playerShowSkipIntro?: boolean;
+  playerAutoNextCountdownSec?: number;
   calendarSeriesStartsScope?: CalendarNotificationScope;
   calendarNewEpisodesScope?: CalendarNotificationScope;
   calendarNotificationMode?: CalendarNotificationMode;
@@ -987,6 +1053,9 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerMobileEnhanceFilter: 'sharpen',
   playerEqualizerPreset: 'off',
   playerEqualizerCustomBands: [0, 0, 0, 0, 0, 0, 0],
+  playerCrossfadeSec: 0,
+  playerShowSkipIntro: true,
+  playerAutoNextCountdownSec: 10,
   calendarSeriesStartsScope: 'favorites',
   calendarNewEpisodesScope: 'favorites',
   calendarNotificationMode: 'favorites_all',
