@@ -32,6 +32,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
 
     private data class StreamEntry(
         val token: String,
+        val dedupKey: String,
         val requestJson: String,
         val protocol: String,
         val targetPath: String,
@@ -70,9 +71,9 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
     private val streamRegistry = object : LinkedHashMap<String, StreamEntry>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamEntry>?): Boolean {
             if (size <= 2048 || eldest == null) return false
-            val evictedUrlKey = "${eldest.value.targetUrl}|${eldest.value.mimeType}|${eldest.value.title}"
-            if (streamKeyToToken[evictedUrlKey] == eldest.key) {
-                streamKeyToToken.remove(evictedUrlKey)
+            val evictedKey = eldest.value.dedupKey
+            if (streamKeyToToken[evictedKey] == eldest.key) {
+                streamKeyToToken.remove(evictedKey)
             }
             return true
         }
@@ -293,6 +294,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
             val resolvedToken = existingToken ?: UUID.randomUUID().toString().replace("-", "")
             streamRegistry[resolvedToken] = StreamEntry(
                 token = resolvedToken,
+                dedupKey = dedupKey,
                 requestJson = requestJson,
                 protocol = protocol,
                 targetPath = targetPath,
