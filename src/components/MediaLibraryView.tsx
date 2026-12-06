@@ -133,10 +133,12 @@ import {
   applyEpisodeMetadataToNasEpisodes,
   cleanMediaTitleForLookup,
   fetchExtraCoverCandidatesForMedia,
+  fetchMediaTrailersOnline,
   fetchSeriesEpisodesMetadataOnline,
   fetchSeriesMissingSeasonsFromInternet,
   isPlaceholderEpisodeSummary,
   isWithinReleaseDisplayWindow,
+  type MediaTrailerOption,
   searchMediaMetadataOnline,
 } from '../lib/internetMediaService';
 import {
@@ -885,6 +887,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const design3RowTrackRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [selectedCategory, setSelectedCategory] = useState<CategoryKey>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
+  const [entityFilter, setEntityFilter] = useState<{
+    kind: 'cast' | 'director' | 'studio';
+    value: string;
+  } | null>(null);
   const [sortOption, setSortOption] = useState<SortOption>('alpha_asc');
   const [searchQuery, setSearchQuery] = useState('');
   const [newMusicPlaylistName, setNewMusicPlaylistName] = useState('');
@@ -1035,6 +1041,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [manualSearchLoading, setManualSearchLoading] = useState(false);
   const [manualSearchResults, setManualSearchResults] = useState<MediaOnlineSearchCandidate[]>([]);
   const [manualSearchFeedback, setManualSearchFeedback] = useState<string | null>(null);
+  const [trailerModalOpen, setTrailerModalOpen] = useState(false);
+  const [trailerLoading, setTrailerLoading] = useState(false);
+  const [trailerError, setTrailerError] = useState<string | null>(null);
+  const [trailerList, setTrailerList] = useState<MediaTrailerOption[]>([]);
+  const [activeTrailerIdx, setActiveTrailerIdx] = useState(0);
+  const [trailerTargetMedia, setTrailerTargetMedia] = useState<NasMediaItem | null>(null);
   const [watchDateTarget, setWatchDateTarget] = useState<{
     item: NasMediaItem;
     scope: 'item' | 'season' | 'episode';
@@ -1618,6 +1630,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       setManualSearchResults([]);
       setManualSearchFeedback(null);
       setErrorReportTarget(null);
+      setTrailerModalOpen(false);
+      setTrailerLoading(false);
+      setTrailerError(null);
+      setTrailerList([]);
+      setActiveTrailerIdx(0);
+      setTrailerTargetMedia(null);
       return;
     }
     if (!selectedMedia) return;
@@ -1683,7 +1701,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     if (!selectedMedia) {
       lastPositionedTvDetailIdRef.current = null;
     }
-    const anyModalOpen = Boolean(selectedMedia || watchDateTarget || errorReportTarget);
+    const anyModalOpen = Boolean(
+      selectedMedia || watchDateTarget || errorReportTarget || trailerModalOpen
+    );
     const root = libraryRootRef.current;
 
     if (anyModalOpen) {
@@ -2028,12 +2048,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!selectedMedia && !watchDateTarget && !errorReportTarget) return;
+    if (!selectedMedia && !watchDateTarget && !errorReportTarget && !trailerModalOpen) return;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (errorReportTarget) {
+      if (trailerModalOpen) {
+        setTrailerModalOpen(false);
+      } else if (errorReportTarget) {
         setErrorReportTarget(null);
       } else if (watchDateTarget) {
         setWatchDateTarget(null);
@@ -2046,7 +2068,51 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [selectedMedia, watchDateTarget, errorReportTarget]);
+  }, [selectedMedia, watchDateTarget, errorReportTarget, trailerModalOpen]);
+
+  const handleSelectEntityFilter = useCallback(
+    (kind: 'cast' | 'director' | 'studio', rawValue: string) => {
+      const value = rawValue.trim();
+      if (!value) return;
+      setTrailerModalOpen(false);
+      setSelectedMediaId(null);
+      setSelectedCategory('all');
+      setSelectedGenre('all');
+      setEntityFilter({ kind, value });
+    },
+    []
+  );
+
+  const handleOpenTrailerForMedia = useCallback(async (media: NasMediaItem) => {
+    setTrailerTargetMedia(media);
+    setTrailerModalOpen(true);
+    setTrailerLoading(true);
+    setTrailerError(null);
+    setTrailerList([]);
+    setActiveTrailerIdx(0);
+    try {
+      const cleaned = cleanMediaTitleForLookup(media.title, media.nasPath);
+      const res = await fetchMediaTrailersOnline({
+        tmdbId: media.tmdbId,
+        title: cleaned.query || media.title,
+        year: media.year >= 1888 ? media.year : cleaned.yearHint,
+        kind: media.kind === 'series' ? 'series' : media.kind === 'video' ? 'video' : 'movie',
+      });
+      if (res.trailers.length > 0) {
+        setTrailerList(res.trailers);
+      } else if (!res.tmdbConfigured) {
+        setTrailerError(
+          'Kein TMDB-Zugang konfiguriert. Hinterlege im Admin-Bereich einen TMDB-API-Key, um offizielle Trailer direkt zu laden.'
+        );
+      } else {
+        setTrailerError(`Für „${media.title}“ wurde auf TMDB leider kein offizieller Trailer gefunden.`);
+      }
+    } catch {
+      setTrailerError('Trailer konnten aktuell nicht von TMDB geladen werden.');
+    } finally {
+      setTrailerLoading(false);
+    }
+  }, []);
 
   const normalizeWatchTitle = useCallback((raw: string): string => {
     return raw
@@ -2815,7 +2881,35 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   const searchedItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const filterNeedle = entityFilter?.value.trim().toLowerCase() ?? '';
     return items.filter((item) => {
+      if (entityFilter && filterNeedle) {
+        if (entityFilter.kind === 'cast') {
+          const castMatches = (item.cast ?? []).some((member) => {
+            const norm = member.trim().toLowerCase();
+            return norm === filterNeedle || norm.includes(filterNeedle);
+          });
+          if (!castMatches) return false;
+        } else if (entityFilter.kind === 'director') {
+          const dirTokens = (item.director ?? '')
+            .split(/[,;/]+/)
+            .map((part) => part.trim().toLowerCase())
+            .filter(Boolean);
+          const dirMatches =
+            dirTokens.some((d) => d === filterNeedle || d.includes(filterNeedle)) ||
+            (item.director ?? '').toLowerCase().includes(filterNeedle);
+          if (!dirMatches) return false;
+        } else if (entityFilter.kind === 'studio') {
+          const studioTokens = (item.studio ?? '')
+            .split(/[,;/]+/)
+            .map((part) => part.trim().toLowerCase())
+            .filter(Boolean);
+          const studioMatches =
+            studioTokens.some((s) => s === filterNeedle || s.includes(filterNeedle)) ||
+            (item.studio ?? '').toLowerCase().includes(filterNeedle);
+          if (!studioMatches) return false;
+        }
+      }
       const matchesGenre =
         selectedGenre === 'all' ||
         item.genre
@@ -2827,10 +2921,18 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       return (
         item.title.toLowerCase().includes(q) ||
         item.genre.toLowerCase().includes(q) ||
-        item.synopsis.toLowerCase().includes(q)
+        item.synopsis.toLowerCase().includes(q) ||
+        (item.director ?? '').toLowerCase().includes(q) ||
+        (item.studio ?? '').toLowerCase().includes(q) ||
+        (item.cast ?? []).some((c) => c.toLowerCase().includes(q))
       );
     });
-  }, [items, searchQuery, selectedGenre]);
+  }, [items, searchQuery, selectedGenre, entityFilter]);
+
+  const entityFilteredItems = useMemo(
+    () => (entityFilter ? sortItems(searchedItems, sortOption) : []),
+    [entityFilter, searchedItems, sortOption]
+  );
 
   const movies = useMemo(
     () => sortItems(searchedItems.filter((i) => i.kind === 'movie'), sortOption),
@@ -5942,8 +6044,80 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         </div>
       )}
 
+      {entityFilter && (
+        <div
+          role="status"
+          className="px-4 py-3 rounded-xl bg-amber-400/10 border border-amber-400/45 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            {entityFilter.kind === 'director' ? (
+              <Clapperboard className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : entityFilter.kind === 'studio' ? (
+              <Building2 className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : (
+              <Users className="w-4 h-4 text-amber-400 shrink-0" />
+            )}
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-semibold text-white truncate">
+                {entityFilter.kind === 'studio'
+                  ? `Studio: ${entityFilter.value}`
+                  : `Mehr mit ${entityFilter.value}`}
+              </p>
+              <p className="text-[11px] text-amber-200/85 tabular-nums">
+                {entityFilter.kind === 'director'
+                  ? 'Regie'
+                  : entityFilter.kind === 'studio'
+                    ? 'Produktionsstudio'
+                    : 'Besetzung'}{' '}
+                · {searchedItems.length} {searchedItems.length === 1 ? 'Titel' : 'Titel'} auf deinem NAS
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setEntityFilter(null)}
+            className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            <X className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>Filter aufheben</span>
+          </button>
+        </div>
+      )}
+
       {/* Startseiten-Ansicht: Empfehlungen, Enten-Radar & Cover-Reihen in frei konfigurierbarer Reihenfolge */}
-      {selectedCategory === 'all' ? (
+      {entityFilter && selectedCategory === 'all' ? (
+        entityFilteredItems.length === 0 ? (
+          <div className="p-10 text-center bg-[#121722] border border-slate-800/80 rounded-2xl space-y-4">
+            <Users className="w-8 h-8 text-amber-400 mx-auto" />
+            <div className="space-y-1">
+              <h3 className="font-display text-base font-semibold text-white">
+                Keine weiteren Titel für „{entityFilter.value}“ gefunden
+              </h3>
+              <p className="text-xs text-slate-400 max-w-md mx-auto">
+                Auf dem NAS wurden aktuell keine zusätzlichen Filme oder Serien mit diesem Filter gefunden.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setEntityFilter(null)}
+              className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap"
+            >
+              Alle Titel anzeigen
+            </button>
+          </div>
+        ) : (
+          <div
+            data-dp-grid="true"
+            className={`grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
+              isCompactTv ? 'gap-3' : 'gap-3 sm:gap-5'
+            }`}
+          >
+            {entityFilteredItems.map((item) =>
+              renderPosterCard(item, false, 'default', 'auto')
+            )}
+          </div>
+        )
+      ) : selectedCategory === 'all' ? (
         visibleHomeSections.length === 0 ? (
           <div className="p-10 text-center bg-[#121722] border border-slate-800/80 rounded-2xl space-y-4">
             <SlidersHorizontal className="w-8 h-8 text-amber-400 mx-auto" />
@@ -7695,9 +7869,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       }
                       const hasReleaseInfo = validYear !== null || formattedReleaseDate !== null;
                       const productionCountry = (selectedMedia.productionCountry ?? '').trim() || null;
+                      const directorTokens = (selectedMedia.director ?? '')
+                        .split(/[,;/]+/)
+                        .map((part) => part.trim())
+                        .filter(Boolean);
+                      const studioTokens = (selectedMedia.studio ?? '')
+                        .split(/[,;/]+/)
+                        .map((part) => part.trim())
+                        .filter(Boolean);
                       const hasCast = Boolean(selectedMedia.cast && selectedMedia.cast.length > 0);
 
-                      if (!selectedMedia.studio && !hasReleaseInfo && !productionCountry) {
+                      if (
+                        directorTokens.length === 0 &&
+                        studioTokens.length === 0 &&
+                        !hasReleaseInfo &&
+                        !productionCountry
+                      ) {
                         return null;
                       }
 
@@ -7705,15 +7892,46 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         <div
                           className={`flex flex-col gap-2 min-w-0 ${!hasCast ? 'sm:col-span-2' : ''}`}
                         >
-                          {selectedMedia.studio && (
-                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
+                          {directorTokens.length > 0 && (
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden space-y-1.5">
+                              <span className="text-slate-500 flex items-center gap-1">
+                                <Clapperboard className="w-3 h-3 text-amber-400 shrink-0" />
+                                <span>Regie</span>
+                              </span>
+                              <div className="flex flex-wrap gap-1.5">
+                                {directorTokens.map((dirName) => (
+                                  <button
+                                    key={`dir-${dirName}`}
+                                    type="button"
+                                    onClick={() => handleSelectEntityFilter('director', dirName)}
+                                    title={`Alle Filme & Serien mit ${dirName} auf dem NAS anzeigen`}
+                                    className="px-2 py-1 rounded-md bg-[#121722] hover:bg-amber-400/15 border border-slate-700/80 hover:border-amber-400/70 text-slate-100 hover:text-amber-300 text-xs font-medium transition-colors text-left"
+                                  >
+                                    {dirName}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          {studioTokens.length > 0 && (
+                            <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden space-y-1.5">
                               <span className="text-slate-500 flex items-center gap-1">
                                 <Building2 className="w-3 h-3 text-amber-400 shrink-0" />
                                 <span>Produktionsstudio</span>
                               </span>
-                              <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
-                                {selectedMedia.studio}
-                              </span>
+                              <div className="flex flex-wrap gap-1.5">
+                                {studioTokens.map((studioName) => (
+                                  <button
+                                    key={`studio-${studioName}`}
+                                    type="button"
+                                    onClick={() => handleSelectEntityFilter('studio', studioName)}
+                                    title={`Alle Titel von ${studioName} auf dem NAS anzeigen`}
+                                    className="px-2 py-1 rounded-md bg-[#121722] hover:bg-amber-400/15 border border-slate-700/80 hover:border-amber-400/70 text-slate-100 hover:text-amber-300 text-xs font-medium transition-colors text-left"
+                                  >
+                                    {studioName}
+                                  </button>
+                                ))}
+                              </div>
                             </div>
                           )}
                           {(hasReleaseInfo || productionCountry) && (
@@ -7758,14 +7976,24 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       );
                     })()}
                     {selectedMedia.cast && selectedMedia.cast.length > 0 && (
-                      <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden">
+                      <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-slate-800/80 min-w-0 overflow-hidden space-y-1.5">
                         <span className="text-slate-500 flex items-center gap-1">
                           <Users className="w-3 h-3 text-amber-400 shrink-0" />
                           <span>Besetzung / Mitwirkende</span>
                         </span>
-                        <span className="break-words [overflow-wrap:anywhere] block text-slate-200">
-                          {selectedMedia.cast.join(', ')}
-                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {selectedMedia.cast.map((actor) => (
+                            <button
+                              key={`cast-${actor}`}
+                              type="button"
+                              onClick={() => handleSelectEntityFilter('cast', actor)}
+                              title={`Alle Filme & Serien mit ${actor} auf dem NAS anzeigen`}
+                              className="px-2 py-1 rounded-md bg-[#121722] hover:bg-amber-400/15 border border-slate-700/80 hover:border-amber-400/70 text-slate-100 hover:text-amber-300 text-xs font-medium transition-colors text-left"
+                            >
+                              {actor}
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -8142,6 +8370,19 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       >
                         <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                         <span>Fehler</span>
+                      </button>
+                    )}
+
+                    {(selectedMedia.kind === 'movie' ||
+                      selectedMedia.kind === 'series' ||
+                      selectedMedia.kind === 'video') && (
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenTrailerForMedia(selectedMedia)}
+                        className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 hover:border-amber-400/70 text-slate-100 hover:text-amber-300 text-xs font-medium flex items-center gap-1.5 transition-colors max-w-full whitespace-normal text-left sm:whitespace-nowrap"
+                      >
+                        <PlayCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>Trailer ansehen</span>
                       </button>
                     )}
 
@@ -9302,6 +9543,121 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* Offizieller TMDB-Trailer-Modal direkt in den Film-/Seriendetails */}
+      {trailerModalOpen && trailerTargetMedia && (
+        <div
+          className="fixed inset-0 z-[130] bg-black/85 backdrop-blur-sm flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))] overflow-hidden"
+          onClick={() => setTrailerModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="tmdb-trailer-dialog-title"
+            className="w-full max-w-[min(58rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col box-border"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="shrink-0 px-4 sm:px-5 py-3.5 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
+              <div className="min-w-0 flex items-center gap-2.5">
+                <span className="w-8 h-8 rounded-lg bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                  <PlayCircle className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-amber-300 truncate">
+                    Offizielle Vorschau (TMDB)
+                    {trailerList[activeTrailerIdx]
+                      ? ` · ${trailerList[activeTrailerIdx].language} · ${trailerList[activeTrailerIdx].type}`
+                      : ''}
+                  </p>
+                  <h4
+                    id="tmdb-trailer-dialog-title"
+                    className="font-display text-sm sm:text-base font-bold text-white truncate"
+                  >
+                    {trailerTargetMedia.title}
+                  </h4>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = trailerTargetMedia;
+                    setTrailerModalOpen(false);
+                    setSelectedMediaId(null);
+                    onPlayItem(target);
+                  }}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+                  <span className="hidden sm:inline">
+                    {trailerTargetMedia.kind === 'series' ? 'Serie starten' : 'Film starten'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTrailerModalOpen(false)}
+                  aria-label="Trailer schließen"
+                  className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300 hover:text-white shrink-0 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-4">
+              {trailerLoading ? (
+                <div className="aspect-video w-full rounded-xl bg-[#0B0E14] border border-slate-800 flex flex-col items-center justify-center gap-3 text-slate-300">
+                  <Loader2 className="w-7 h-7 animate-spin text-amber-400" />
+                  <p className="text-xs sm:text-sm">Suche offiziellen Trailer über TMDB…</p>
+                </div>
+              ) : trailerError ? (
+                <div className="aspect-video w-full rounded-xl bg-[#0B0E14] border border-slate-800 p-6 flex flex-col items-center justify-center text-center gap-3">
+                  <Film className="w-8 h-8 text-slate-500" />
+                  <p className="text-xs sm:text-sm text-slate-300 max-w-md">{trailerError}</p>
+                </div>
+              ) : (() => {
+                const activeTrailer = trailerList[activeTrailerIdx] ?? trailerList[0];
+                if (!activeTrailer || !/^[A-Za-z0-9_-]{6,20}$/.test(activeTrailer.key)) {
+                  return null;
+                }
+                const safeEmbedSrc = `https://www.youtube-nocookie.com/embed/${activeTrailer.key}?autoplay=1&rel=0&modestbranding=1`;
+                return (
+                  <>
+                    <div className="aspect-video w-full rounded-xl overflow-hidden bg-black border border-slate-800 shadow-xl">
+                      <iframe
+                        key={activeTrailer.key}
+                        src={safeEmbedSrc}
+                        title={`${trailerTargetMedia.title} – ${activeTrailer.name}`}
+                        allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+                        allowFullScreen
+                        referrerPolicy="strict-origin-when-cross-origin"
+                        className="w-full h-full border-0"
+                      />
+                    </div>
+                    {trailerList.length > 1 && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {trailerList.map((tr, idx) => (
+                          <button
+                            key={tr.id}
+                            type="button"
+                            onClick={() => setActiveTrailerIdx(idx)}
+                            className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                              idx === activeTrailerIdx
+                                ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                                : 'bg-[#0B0E14] border-slate-700 text-slate-300 hover:border-amber-400/60 hover:text-white'
+                            }`}
+                          >
+                            {tr.name} ({tr.language})
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
           </div>
         </div>
       )}

@@ -1606,6 +1606,38 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   );
   const photoAlbumFolder = useMemo(() => extractPhotoAlbumFolder(item), [item]);
   const musicTrackMeta = useMemo(() => extractMusicTrackMeta(item), [item]);
+  const playerFallbackFileName = useMemo(
+    () =>
+      item.uploadedFileName?.trim() ||
+      item.nasPath?.split('/').pop()?.trim() ||
+      '',
+    [item.uploadedFileName, item.nasPath]
+  );
+  const playerBarTitle = useMemo(() => {
+    if (item.kind === 'music') {
+      return (
+        musicTrackMeta.trackTitle?.trim() ||
+        item.title?.trim() ||
+        playerFallbackFileName ||
+        'Musikwiedergabe'
+      );
+    }
+    return item.title?.trim() || playerFallbackFileName || 'Medienwiedergabe';
+  }, [item.kind, item.title, musicTrackMeta.trackTitle, playerFallbackFileName]);
+  const playerBarSubtitle = useMemo(() => {
+    if (item.kind === 'series' && item.currentEpisode) {
+      const epTitle = item.currentEpisode.title?.trim();
+      return `Staffel ${item.currentEpisode.season} · Folge ${item.currentEpisode.episode}${
+        epTitle ? ` — ${epTitle}` : ''
+      }`;
+    }
+    if (item.kind === 'music' && musicTrackMeta.artist) {
+      return `${musicTrackMeta.artist}${
+        musicTrackMeta.album ? ` · ${musicTrackMeta.album}` : ''
+      }`;
+    }
+    return null;
+  }, [item.kind, item.currentEpisode, musicTrackMeta.artist, musicTrackMeta.album]);
 
   // EXIF-Infos für Einzelbild abrufen
   useEffect(() => {
@@ -6303,9 +6335,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 : 'px-5 sm:px-7 pt-5 pb-4'
           }`}
         >
-          <div className="flex items-start justify-between gap-3">
+          {/* Zeile 1: Links Status-/Tonspur-Indikatoren, rechts Chromecast · Uhrzeit/Endzeit · Schließen (X) */}
+          <div className="flex items-center justify-between gap-3">
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2 text-slate-300 text-xs mb-1">
+              <div className="flex flex-wrap items-center gap-2 text-slate-300 text-xs">
                 <span
                   title={`Enten Player · ${
                     playerDeviceState.isGoogleTv
@@ -6370,155 +6403,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   </span>
                 )}
               </div>
-              <h3
-                className={`font-display font-bold text-white truncate ${
-                  isTv ? 'text-2xl lg:text-3xl' : isMobile ? 'text-base' : 'text-lg sm:text-xl'
-                }`}
-              >
-                {item.title}
-              </h3>
-              {item.currentEpisode && !isMobile && (
-                <p className={`text-slate-300 truncate ${isTv ? 'text-base mt-1' : 'text-xs mt-0.5'}`}>
-                  Staffel {item.currentEpisode.season} · Folge {item.currentEpisode.episode} —{' '}
-                  {item.currentEpisode.title}
-                </p>
-              )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              {isSinglePhotoView && (
-                <button
-                  type="button"
-                  onClick={() => setActiveSheet((prev) => (prev === 'exif' ? 'none' : 'exif'))}
-                  aria-expanded={activeSheet === 'exif'}
-                  aria-label="EXIF-Kameradaten anzeigen (Taste I)"
-                  title="EXIF-Kameradaten & Ordner-Album (Taste I)"
-                  className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    activeSheet === 'exif'
-                      ? 'bg-amber-400 border-amber-300 text-slate-950'
-                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                  }`}
-                >
-                  <Info className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  <span className="hidden sm:inline">EXIF</span>
-                </button>
-              )}
-
-              {item.kind !== 'image' && item.kind !== 'other' && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setActiveSheet((prev) =>
-                      prev === 'watch_together' ? 'none' : 'watch_together'
-                    )
-                  }
-                  aria-expanded={activeSheet === 'watch_together'}
-                  aria-label="Watch Together im Heimnetz"
-                  title="Watch Together · Gemeinsam im Heimnetz synchron schauen"
-                  className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                    activeSheet === 'watch_together'
-                      ? 'bg-amber-400 border-amber-300 text-slate-950'
-                      : wtRoom
-                        ? 'bg-emerald-500/25 border-emerald-400/70 text-emerald-200'
-                        : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                  }`}
-                >
-                  <Users className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  {wtRoom ? (
-                    <span className="font-mono text-[11px] tabular-nums">
-                      {wtRoom.participants.length}
-                    </span>
-                  ) : (
-                    <span className="hidden md:inline">Sync</span>
-                  )}
-                </button>
-              )}
-
-              {item.kind === 'music' && onToggleMinimize && (
-                <button
-                  type="button"
-                  onClick={onToggleMinimize}
-                  aria-label="Als Mini-Player minimieren"
-                  title="Als Mini-Player minimieren (Musik läuft weiter)"
-                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 flex items-center justify-center transition-colors`}
-                >
-                  <Minimize2 className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
-                </button>
-              )}
-
-              {canUsePip && (
-                <button
-                  type="button"
-                  onClick={() => void handleEnterPip()}
-                  aria-label="Bild-in-Bild (PiP) starten"
-                  title="Bild-in-Bild (PiP)"
-                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
-                    isInNativePip || isInWebPip
-                      ? 'bg-amber-400 border-amber-300 text-slate-950'
-                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                  }`}
-                >
-                  <PictureInPicture2 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() =>
-                  setActiveSheet((prev) => (prev === 'sleep' ? 'none' : 'sleep'))
-                }
-                aria-expanded={activeSheet === 'sleep'}
-                aria-label="Sleep-Timer (Einschlaf-Modus)"
-                title="Sleep-Timer (Einschlaf-Modus)"
-                className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 transition-colors ${
-                  activeSheet === 'sleep'
-                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                    : sleepTimerMode !== 'off'
-                      ? 'bg-indigo-500/25 border-indigo-400/70 text-indigo-200 font-semibold'
-                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                }`}
-              >
-                <Moon className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                {sleepTimerMode !== 'off' && (
-                  <span className="font-mono text-[11px] tabular-nums">
-                    {sleepTimerMode === 'end_of_item'
-                      ? 'Ende'
-                      : sleepTimerMode === 'clock' && sleepTargetTimeLabel
-                        ? `bis ${sleepTargetTimeLabel}`
-                        : formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setSettingsNotice(null);
-                  setActiveSheet((prev) => (prev === 'settings' ? 'none' : 'settings'));
-                }}
-                aria-expanded={activeSheet === 'settings'}
-                aria-label="Player-Einstellungen"
-                title="Einstellungen (Bild, Upscaling & Steuerung)"
-                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
-                  activeSheet === 'settings'
-                    ? 'bg-amber-400 border-amber-300 text-slate-950'
-                    : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                }`}
-              >
-                <Settings className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-              </button>
-
-              <button
-                type="button"
-                disabled={screenshotBusy}
-                onClick={() => void handleTakeScreenshot()}
-                title="Screenshot lokal auf diesem Gerät speichern"
-                aria-label="Screenshot lokal speichern"
-                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 flex items-center justify-center transition-colors`}
-              >
-                <Camera className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
-              </button>
-
+            <div className="flex items-center gap-2 shrink-0 ml-auto">
               <button
                 type="button"
                 onClick={() => {
@@ -6564,6 +6451,142 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 <X className={isTv ? 'w-6 h-6' : 'w-5 h-5'} />
               </button>
             </div>
+          </div>
+
+          {/* Zeile 2: Weitere Aktionen (EXIF, Sync, Mini-Player, PiP, Sleeptimer, Screenshot & Einstellungen) */}
+          <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+            {isSinglePhotoView && (
+              <button
+                type="button"
+                onClick={() => setActiveSheet((prev) => (prev === 'exif' ? 'none' : 'exif'))}
+                aria-expanded={activeSheet === 'exif'}
+                aria-label="EXIF-Kameradaten anzeigen (Taste I)"
+                title="EXIF-Kameradaten & Ordner-Album (Taste I)"
+                className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  activeSheet === 'exif'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
+                    : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                }`}
+              >
+                <Info className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                <span className="hidden sm:inline">EXIF</span>
+              </button>
+            )}
+
+            {item.kind !== 'image' && item.kind !== 'other' && (
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveSheet((prev) =>
+                    prev === 'watch_together' ? 'none' : 'watch_together'
+                  )
+                }
+                aria-expanded={activeSheet === 'watch_together'}
+                aria-label="Watch Together im Heimnetz"
+                title="Watch Together · Gemeinsam im Heimnetz synchron schauen"
+                className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  activeSheet === 'watch_together'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
+                    : wtRoom
+                      ? 'bg-emerald-500/25 border-emerald-400/70 text-emerald-200'
+                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                }`}
+              >
+                <Users className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                {wtRoom ? (
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {wtRoom.participants.length}
+                  </span>
+                ) : (
+                  <span className="hidden md:inline">Sync</span>
+                )}
+              </button>
+            )}
+
+            {item.kind === 'music' && onToggleMinimize && (
+              <button
+                type="button"
+                onClick={onToggleMinimize}
+                aria-label="Als Mini-Player minimieren"
+                title="Als Mini-Player minimieren (Musik läuft weiter)"
+                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 flex items-center justify-center transition-colors`}
+              >
+                <Minimize2 className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
+              </button>
+            )}
+
+            {canUsePip && (
+              <button
+                type="button"
+                onClick={() => void handleEnterPip()}
+                aria-label="Bild-in-Bild (PiP) starten"
+                title="Bild-in-Bild (PiP)"
+                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
+                  isInNativePip || isInWebPip
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
+                    : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                }`}
+              >
+                <PictureInPicture2 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() =>
+                setActiveSheet((prev) => (prev === 'sleep' ? 'none' : 'sleep'))
+              }
+              aria-expanded={activeSheet === 'sleep'}
+              aria-label="Sleep-Timer (Einschlaf-Modus)"
+              title="Sleep-Timer (Einschlaf-Modus)"
+              className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 transition-colors ${
+                activeSheet === 'sleep'
+                  ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                  : sleepTimerMode !== 'off'
+                    ? 'bg-indigo-500/25 border-indigo-400/70 text-indigo-200 font-semibold'
+                    : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+              }`}
+            >
+              <Moon className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+              {sleepTimerMode !== 'off' && (
+                <span className="font-mono text-[11px] tabular-nums">
+                  {sleepTimerMode === 'end_of_item'
+                    ? 'Ende'
+                    : sleepTimerMode === 'clock' && sleepTargetTimeLabel
+                      ? `bis ${sleepTargetTimeLabel}`
+                      : formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={screenshotBusy}
+              onClick={() => void handleTakeScreenshot()}
+              title="Screenshot lokal auf diesem Gerät speichern"
+              aria-label="Screenshot lokal speichern"
+              className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 flex items-center justify-center transition-colors`}
+            >
+              <Camera className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsNotice(null);
+                setActiveSheet((prev) => (prev === 'settings' ? 'none' : 'settings'));
+              }}
+              aria-expanded={activeSheet === 'settings'}
+              aria-label="Player-Einstellungen"
+              title="Einstellungen (Bild, Upscaling & Steuerung)"
+              className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
+                activeSheet === 'settings'
+                  ? 'bg-amber-400 border-amber-300 text-slate-950'
+                  : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+              }`}
+            >
+              <Settings className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+            </button>
           </div>
 
           {/* Lokale Status-Einblendungen oben nur als Icon mit barrierefreiem Tooltip */}
@@ -6678,8 +6701,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 : 'px-5 sm:px-7 pb-5 pt-4 space-y-3'
           }`}
         >
-          {/* Scrubber / Fortschritt mit Spul-Vorschau & Kapitel-/Lesezeichen-Markern */}
+          {/* Titel (Film, Serie, Musik oder Dateiname) & Fortschrittsbalken */}
           <div className="space-y-1.5">
+            <div className="min-w-0">
+              <h3
+                className={`font-display font-bold text-white truncate drop-shadow-sm ${
+                  isTv ? 'text-xl lg:text-2xl' : isMobile ? 'text-sm' : 'text-base sm:text-lg'
+                }`}
+              >
+                {playerBarTitle}
+              </h3>
+              {playerBarSubtitle && (
+                <p
+                  className={`text-slate-300 truncate ${
+                    isTv ? 'text-sm mt-0.5' : 'text-[11px] sm:text-xs'
+                  }`}
+                >
+                  {playerBarSubtitle}
+                </p>
+              )}
+            </div>
             {hasRealTimeMedia && castScrubberDurationSec > 0 ? (
               <>
                 <div

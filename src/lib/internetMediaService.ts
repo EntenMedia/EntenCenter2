@@ -4980,3 +4980,166 @@ export async function fetchSeriesMissingSeasonsFromInternet(
   return missingOut;
 }
 
+export interface MediaTrailerOption {
+  id: string;
+  key: string;
+  name: string;
+  type: string;
+  language: string;
+  official: boolean;
+  embedUrl: string;
+}
+
+export async function fetchMediaTrailersOnline(params: {
+  tmdbId?: number;
+  title: string;
+  year?: number;
+  kind: 'movie' | 'series' | 'video';
+}): Promise<{ tmdbConfigured: boolean; tmdbId: number | null; trailers: MediaTrailerOption[] }> {
+  const effectiveKind: 'movie' | 'series' = params.kind === 'series' ? 'series' : 'movie';
+  const cleanTitle = params.title.trim();
+  const validTmdbId =
+    params.tmdbId && Number.isFinite(params.tmdbId) && params.tmdbId > 0
+      ? Math.round(params.tmdbId)
+      : undefined;
+
+  if (!validTmdbId && cleanTitle.length < 2) {
+    return { tmdbConfigured: false, tmdbId: null, trailers: [] };
+  }
+
+  if (metadataSearchAuthToken) {
+    try {
+      const qs = new URLSearchParams({ kind: effectiveKind });
+      if (validTmdbId) qs.set('tmdbId', String(validTmdbId));
+      if (cleanTitle) qs.set('q', cleanTitle);
+      if (params.year && params.year >= 1888 && params.year <= 2040) {
+        qs.set('year', String(Math.round(params.year)));
+      }
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 8500) : null;
+      try {
+        const resp = await fetch(resolveNasUrl(`/api/nas/metadata/trailer?${qs.toString()}`), {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${metadataSearchAuthToken}`,
+          },
+          signal: controller?.signal,
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as {
+            tmdbConfigured?: boolean;
+            tmdbId?: number | null;
+            trailers?: MediaTrailerOption[];
+          };
+          const trailers = (Array.isArray(data.trailers) ? data.trailers : []).filter(
+            (t) =>
+              t &&
+              typeof t.key === 'string' &&
+              /^[A-Za-z0-9_-]{6,20}$/.test(t.key.trim())
+          );
+          return {
+            tmdbConfigured: Boolean(data.tmdbConfigured),
+            tmdbId: typeof data.tmdbId === 'number' ? data.tmdbId : null,
+            trailers,
+          };
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch {
+      // Fallback below on direct Bridge TMDB credentials if present
+    }
+  }
+
+  const { apiKey, readToken } = getEffectiveBridgeTmdbCredentials();
+  if (!apiKey && !readToken) {
+    return { tmdbConfigured: false, tmdbId: null, trailers: [] };
+  }
+
+  let targetId = validTmdbId;
+  if (!targetId && cleanTitle.length >= 2) {
+    const searchRes = await fetchDirectTmdbMetadataSearch(
+      cleanTitle,
+      effectiveKind,
+      params.year
+    );
+    const best = searchRes.candidates[0];
+    if (best?.tmdbId && best.tmdbId > 0) {
+      targetId = best.tmdbId;
+    }
+  }
+
+  if (!targetId) {
+    return { tmdbConfigured: true, tmdbId: null, trailers: [] };
+  }
+
+  interface DirectTmdbVideosResp {
+    results?: Array<{
+      id?: string;
+      key?: string;
+      name?: string;
+      site?: string;
+      type?: string;
+      official?: boolean;
+      iso_639_1?: string;
+    }>;
+  }
+
+  const endpointPrefix =
+    effectiveKind === 'series' ? `/tv/${targetId}/videos` : `/movie/${targetId}/videos`;
+  let videoResp = await fetchDirectTmdbJson<DirectTmdbVideosResp>(
+    endpointPrefix,
+    { language: 'de-DE', include_video_language: 'de,en,null' },
+    6500
+  );
+  if (!videoResp?.results || videoResp.results.length === 0) {
+    videoResp = await fetchDirectTmdbJson<DirectTmdbVideosResp>(
+      endpointPrefix,
+      { language: 'en-US' },
+      6500
+    );
+  }
+
+  const seenKeys = new Set<string>();
+  const validYoutube = (videoResp?.results ?? []).filter((v) => {
+    const key = (v.key ?? '').trim();
+    if (v.site !== 'YouTube' || !/^[A-Za-z0-9_-]{6,20}$/.test(key)) return false;
+    if (seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    return true;
+  });
+
+  const typeScore = (t?: string) => (t === 'Trailer' ? 3 : t === 'Teaser' ? 2 : 1);
+  const langScore = (l?: string) => (l === 'de' ? 3 : l === 'en' ? 2 : 1);
+
+  validYoutube.sort((a, b) => {
+    const td = typeScore(b.type) - typeScore(a.type);
+    if (td !== 0) return td;
+    const ld = langScore(b.iso_639_1) - langScore(a.iso_639_1);
+    if (ld !== 0) return ld;
+    return Number(Boolean(b.official)) - Number(Boolean(a.official));
+  });
+
+  const preferred = validYoutube.filter((v) => v.type === 'Trailer' || v.type === 'Teaser');
+  const finalRaw = (preferred.length > 0 ? preferred : validYoutube).slice(0, 8);
+
+  return {
+    tmdbConfigured: true,
+    tmdbId: targetId,
+    trailers: finalRaw.map((v, idx) => {
+      const key = v.key!.trim();
+      return {
+        id: v.id || `tmdb-vid-${key}-${idx}`,
+        key,
+        name: v.name?.trim() || 'Offizieller Trailer',
+        type: v.type?.trim() || 'Trailer',
+        language: (v.iso_639_1 || 'en').toUpperCase(),
+        official: Boolean(v.official),
+        embedUrl: `https://www.youtube-nocookie.com/embed/${key}?autoplay=1&rel=0&modestbranding=1`,
+      };
+    }),
+  };
+}
+
+

@@ -12300,6 +12300,157 @@ app.get('/api/nas/metadata/tv-episodes', requireNasAuth, async (req: AuthedReque
   res.json({ tmdbConfigured: isTmdbConfigured(), episodes });
 });
 
+interface TmdbVideosApiResp {
+  results?: Array<{
+    id?: string;
+    key?: string;
+    name?: string;
+    site?: string;
+    type?: string;
+    official?: boolean;
+    iso_639_1?: string;
+  }>;
+}
+
+app.get('/api/nas/metadata/trailer', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  if (!isTmdbConfigured()) {
+    res.json({ tmdbConfigured: false, tmdbId: null, trailers: [] });
+    return;
+  }
+
+  const kind = req.query.kind === 'series' ? 'series' : 'movie';
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const yearRaw = Number(req.query.year);
+  const yearHint = Number.isFinite(yearRaw) && yearRaw >= 1888 && yearRaw <= 2040 ? Math.round(yearRaw) : undefined;
+  const tmdbIdRaw = Number(req.query.tmdbId);
+  let resolvedTmdbId = Number.isFinite(tmdbIdRaw) && tmdbIdRaw > 0 ? Math.round(tmdbIdRaw) : undefined;
+
+  if (!resolvedTmdbId && q.length < 2) {
+    res.json({ tmdbConfigured: true, tmdbId: null, trailers: [] });
+    return;
+  }
+
+  if (!resolvedTmdbId && q.length >= 2) {
+    if (kind === 'series') {
+      let tvSearch = await fetchTmdbJson<TmdbTvSearchResp>('/search/tv', {
+        query: q,
+        language: 'de-DE',
+        include_adult: 'false',
+        ...(yearHint ? { first_air_date_year: String(yearHint) } : {}),
+      });
+      if ((!tvSearch?.results || tvSearch.results.length === 0) && yearHint) {
+        tvSearch = await fetchTmdbJson<TmdbTvSearchResp>('/search/tv', {
+          query: q,
+          language: 'de-DE',
+          include_adult: 'false',
+        });
+      }
+      const ranked = (tvSearch?.results ?? [])
+        .map((r, idx) => {
+          const yr = r.first_air_date ? Number(r.first_air_date.slice(0, 4)) : undefined;
+          return {
+            id: r.id,
+            score: scoreServerTitleCandidateMatch(q, r.name, r.original_name, yearHint, yr, idx),
+          };
+        })
+        .sort((a, b) => b.score - a.score);
+      if (ranked[0] && ranked[0].score >= 20) {
+        resolvedTmdbId = ranked[0].id;
+      } else if (tvSearch?.results?.[0]?.id) {
+        resolvedTmdbId = tvSearch.results[0].id;
+      }
+    } else {
+      let movieSearch = await fetchTmdbJson<TmdbMovieSearchResp>('/search/movie', {
+        query: q,
+        language: 'de-DE',
+        region: 'DE',
+        include_adult: 'false',
+        ...(yearHint ? { year: String(yearHint) } : {}),
+      });
+      if ((!movieSearch?.results || movieSearch.results.length === 0) && yearHint) {
+        movieSearch = await fetchTmdbJson<TmdbMovieSearchResp>('/search/movie', {
+          query: q,
+          language: 'de-DE',
+          region: 'DE',
+          include_adult: 'false',
+        });
+      }
+      const ranked = (movieSearch?.results ?? [])
+        .map((r, idx) => {
+          const yr = r.release_date ? Number(r.release_date.slice(0, 4)) : undefined;
+          return {
+            id: r.id,
+            score: scoreServerTitleCandidateMatch(q, r.title, r.original_title, yearHint, yr, idx),
+          };
+        })
+        .sort((a, b) => b.score - a.score);
+      if (ranked[0] && ranked[0].score >= 20) {
+        resolvedTmdbId = ranked[0].id;
+      } else if (movieSearch?.results?.[0]?.id) {
+        resolvedTmdbId = movieSearch.results[0].id;
+      }
+    }
+  }
+
+  if (!resolvedTmdbId) {
+    res.json({ tmdbConfigured: true, tmdbId: null, trailers: [] });
+    return;
+  }
+
+  const endpointPrefix = kind === 'series' ? `/tv/${resolvedTmdbId}/videos` : `/movie/${resolvedTmdbId}/videos`;
+  let videoResp = await fetchTmdbJson<TmdbVideosApiResp>(endpointPrefix, {
+    language: 'de-DE',
+    include_video_language: 'de,en,null',
+  });
+  if (!videoResp?.results || videoResp.results.length === 0) {
+    videoResp = await fetchTmdbJson<TmdbVideosApiResp>(endpointPrefix, {
+      language: 'en-US',
+    });
+  }
+
+  const seenKeys = new Set<string>();
+  const validYoutube = (videoResp?.results ?? []).filter((v) => {
+    const key = (v.key ?? '').trim();
+    if (v.site !== 'YouTube' || !/^[A-Za-z0-9_-]{6,20}$/.test(key)) return false;
+    if (seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    return true;
+  });
+
+  const typeScore = (t?: string) => (t === 'Trailer' ? 3 : t === 'Teaser' ? 2 : 1);
+  const langScore = (l?: string) => (l === 'de' ? 3 : l === 'en' ? 2 : 1);
+
+  validYoutube.sort((a, b) => {
+    const td = typeScore(b.type) - typeScore(a.type);
+    if (td !== 0) return td;
+    const ld = langScore(b.iso_639_1) - langScore(a.iso_639_1);
+    if (ld !== 0) return ld;
+    return Number(Boolean(b.official)) - Number(Boolean(a.official));
+  });
+
+  const preferred = validYoutube.filter((v) => v.type === 'Trailer' || v.type === 'Teaser');
+  const finalRaw = (preferred.length > 0 ? preferred : validYoutube).slice(0, 8);
+
+  const trailers = finalRaw.map((v, idx) => {
+    const key = v.key!.trim();
+    return {
+      id: v.id || `tmdb-vid-${key}-${idx}`,
+      key,
+      name: v.name?.trim() || 'Offizieller Trailer',
+      type: v.type?.trim() || 'Trailer',
+      language: (v.iso_639_1 || 'en').toUpperCase(),
+      official: Boolean(v.official),
+      embedUrl: `https://www.youtube-nocookie.com/embed/${key}?autoplay=1&rel=0&modestbranding=1`,
+    };
+  });
+
+  res.json({
+    tmdbConfigured: true,
+    tmdbId: resolvedTmdbId,
+    trailers,
+  });
+});
+
 // Admin-Only: Secondary TMDB Metadata Fetcher enriches incomplete or explicitly selected NAS catalog items with German titles & synopses
 app.post('/api/nas/metadata/enrich-catalog', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const adminUser = requireNasAdmin(req, res);
