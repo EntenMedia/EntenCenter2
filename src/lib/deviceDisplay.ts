@@ -333,16 +333,33 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
 
   if (snapshot.isTv) {
     const effH = snapshot.viewportHeight > 0 ? snapshot.viewportHeight : snapshot.screenHeightDp || 720;
-    const footerReserve = snapshot.tvScaleTier === 'compact' ? 74 : 92;
-    const targetCardRatio = snapshot.tvScaleTier === 'compact' ? 0.52 : snapshot.tvScaleTier === 'standard' ? 0.45 : 0.41;
-    const targetCardH = Math.max(228, Math.min(400, Math.round(effH * targetCardRatio)));
-    const posterH = Math.max(170, targetCardH - footerReserve);
-    const adaptiveCardW = Math.max(148, Math.min(238, Math.round(posterH * 0.76)));
+    const footerReserve = snapshot.tvScaleTier === 'compact' ? 104 : 114;
+    const targetCardRatio =
+      snapshot.tvScaleTier === 'compact'
+        ? 0.6
+        : snapshot.tvScaleTier === 'standard'
+          ? 0.58
+          : 0.5;
+    const maxCardH = snapshot.tvScaleTier === 'compact' ? 360 : snapshot.tvScaleTier === 'standard' ? 440 : 500;
+    const targetCardH = Math.max(250, Math.min(maxCardH, Math.round(effH * targetCardRatio)));
+    const posterH = Math.max(185, targetCardH - footerReserve);
+    const maxCardW = snapshot.tvScaleTier === 'compact' ? 196 : snapshot.tvScaleTier === 'standard' ? 236 : 268;
+    const adaptiveCardW = Math.max(158, Math.min(maxCardW, Math.round(posterH * 0.75)));
     root.style.setProperty('--app-tv-card-w', `${adaptiveCardW}px`);
     root.style.setProperty('--app-sticky-header-h', '0px');
+    root.style.setProperty(
+      '--app-tv-section-h',
+      'calc(min(100dvh, var(--app-vh, 100dvh)) - 1.75rem - 2 * var(--app-tv-overscan-y, 0px))'
+    );
+    root.style.setProperty(
+      '--app-tv-first-section-h',
+      'calc(min(100dvh, var(--app-vh, 100dvh)) - 6.75rem - 2 * var(--app-tv-overscan-y, 0px))'
+    );
   } else {
     root.style.setProperty('--app-tv-card-w', '14rem');
     root.style.setProperty('--app-sticky-header-h', '4.5rem');
+    root.style.setProperty('--app-tv-section-h', 'auto');
+    root.style.setProperty('--app-tv-first-section-h', 'auto');
   }
 
   const topClearance =

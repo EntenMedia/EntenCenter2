@@ -2,17 +2,33 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronLeft,
   ChevronRight,
+  Eye,
+  EyeOff,
+  Maximize2,
+  Minimize2,
+  Minus,
   Music,
   Pause,
   Play,
+  Plus,
+  Repeat,
+  RotateCcw,
   Shuffle,
+  SkipForward,
   SlidersHorizontal,
   Sparkles,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
-import { NasMediaItem, NasMusicPlaylist, PhotoSlideshowOptions } from '../types/marcente';
+import {
+  DEFAULT_PHOTO_SLIDESHOW_OPTIONS,
+  NasMediaItem,
+  NasMusicPlaylist,
+  normalizePhotoSlideshowOptions,
+  PhotoSlideshowOptions,
+  PhotoSlideshowTransition,
+} from '../types/marcente';
 import { resolvePlayableNasMediaUrl } from '../lib/nasClient';
 import { MISSING_MEDIA_COVER_URL, resolveEffectiveMediaCoverUrl } from '../data/coverAssets';
 
@@ -22,10 +38,62 @@ export interface PhotoSlideshowModalProps {
   initialIndex?: number;
   musicTracks: NasMediaItem[];
   musicPlaylists?: NasMusicPlaylist[];
+  initialOptions?: Partial<PhotoSlideshowOptions> | null;
+  onSaveOptions?: (nextOptions: PhotoSlideshowOptions) => void;
   onClose: () => void;
 }
 
-const INTERVAL_OPTIONS = [3, 5, 8, 12, 20];
+interface ActiveSlideLayer {
+  photo: NasMediaItem;
+  url: string;
+  renderKey: number;
+  variant: 'a' | 'b';
+}
+
+const INTERVAL_PRESETS = [3, 5, 8, 12, 20, 30, 60];
+
+const TRANSITION_OPTIONS: Array<{
+  id: PhotoSlideshowTransition;
+  label: string;
+  hint: string;
+}> = [
+  { id: 'fade', label: 'Überblenden', hint: 'Sanfter Crossfade' },
+  { id: 'slide', label: 'Gleiten', hint: 'Seitliches Schieben' },
+  { id: 'zoom', label: 'Zoom', hint: 'Dynamische Tiefe' },
+  { id: 'ken_burns', label: 'Ken Burns', hint: 'Kamerafahrt & Blende' },
+  { id: 'blur', label: 'Weichzeichner', hint: 'Filmische Unschärfe' },
+  { id: 'cut', label: 'Harter Schnitt', hint: 'Direkter Wechsel' },
+];
+
+function resolvePhotoUrl(photo: NasMediaItem | null | undefined, useFallbackCover = false): string {
+  if (!photo) return '';
+  if (!useFallbackCover) {
+    return (
+      resolvePlayableNasMediaUrl(photo) ||
+      photo.mediaUrl ||
+      resolveEffectiveMediaCoverUrl(photo) ||
+      MISSING_MEDIA_COVER_URL
+    );
+  }
+  return resolveEffectiveMediaCoverUrl(photo) || MISSING_MEDIA_COVER_URL;
+}
+
+function buildSlideshowOrder(
+  sourceImages: NasMediaItem[],
+  startIndex: number,
+  shuffle: boolean
+): NasMediaItem[] {
+  if (sourceImages.length === 0) return [];
+  const safeStart = Math.max(0, Math.min(sourceImages.length - 1, startIndex));
+  if (!shuffle) return sourceImages;
+  const starter = sourceImages[safeStart];
+  const rest = sourceImages.filter((_, idx) => idx !== safeStart);
+  for (let i = rest.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [rest[i], rest[j]] = [rest[j], rest[i]];
+  }
+  return [starter, ...rest];
+}
 
 export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
   open,
@@ -33,56 +101,150 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
   initialIndex = 0,
   musicTracks,
   musicPlaylists = [],
+  initialOptions,
+  onSaveOptions,
   onClose,
 }) => {
-  const [options, setOptions] = useState<PhotoSlideshowOptions>({
-    intervalSec: 6,
-    shuffle: false,
-    kenBurns: true,
-    transition: 'fade',
-    musicItemId: null,
-  });
+  const [options, setOptions] = useState<PhotoSlideshowOptions>(() =>
+    normalizePhotoSlideshowOptions(initialOptions)
+  );
+  const [orderedImages, setOrderedImages] = useState<NasMediaItem[]>([]);
+  const [currentIdx, setCurrentIdx] = useState<number>(0);
   const [playing, setPlaying] = useState<boolean>(true);
+  const [reachedEnd, setReachedEnd] = useState<boolean>(false);
   const [showHud, setShowHud] = useState<boolean>(true);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [musicMuted, setMusicMuted] = useState<boolean>(false);
   const [bgTrackIdx, setBgTrackIdx] = useState<number>(0);
+  const [direction, setDirection] = useState<'next' | 'prev'>('next');
+  const [slideProgressPct, setSlideProgressPct] = useState<number>(0);
+  const [remainingSecDisplay, setRemainingSecDisplay] = useState<number>(options.intervalSec);
+  const [fallbackImageIds, setFallbackImageIds] = useState<Record<string, boolean>>({});
 
-  const orderedImages = useMemo(() => {
-    if (!options.shuffle) return images;
-    const copy = [...images];
-    for (let i = copy.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
+  const renderCounterRef = useRef<number>(1);
+  const [exitingSlide, setExitingSlide] = useState<ActiveSlideLayer | null>(null);
+  const exitClearTimerRef = useRef<number | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+  const bgAudioRef = useRef<HTMLAudioElement | null>(null);
+  const elapsedMsRef = useRef<number>(0);
+  const lastTickRef = useRef<number>(0);
+
+  // Sync saved preferences when modal opens
+  const prevOpenRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      const normalized = normalizePhotoSlideshowOptions(initialOptions);
+      setOptions(normalized);
+      const nextOrder = buildSlideshowOrder(images, initialIndex, normalized.shuffle);
+      setOrderedImages(nextOrder);
+      setCurrentIdx(
+        normalized.shuffle
+          ? 0
+          : Math.max(0, Math.min(Math.max(0, nextOrder.length - 1), initialIndex))
+      );
+      setPlaying(true);
+      setReachedEnd(false);
+      setShowHud(true);
+      setSettingsOpen(false);
+      setExitingSlide(null);
+      setFallbackImageIds({});
+      elapsedMsRef.current = 0;
+      setSlideProgressPct(0);
+      setRemainingSecDisplay(normalized.intervalSec);
+      renderCounterRef.current += 1;
     }
-    return copy;
-  }, [images, options.shuffle]);
+    prevOpenRef.current = open;
+  }, [open, images, initialIndex, initialOptions]);
 
-  const [currentIdx, setCurrentIdx] = useState<number>(() =>
-    Math.max(0, Math.min(Math.max(0, images.length - 1), initialIndex))
-  );
-
+  // Keep orderedImages updated if source images change while open without reshuffling unpredictably
   useEffect(() => {
     if (!open) return;
-    setCurrentIdx(Math.max(0, Math.min(Math.max(0, orderedImages.length - 1), initialIndex)));
-    setPlaying(true);
-    setShowHud(true);
-  }, [open, initialIndex, orderedImages.length]);
+    setOrderedImages((prev) => {
+      if (prev.length === 0) {
+        return buildSlideshowOrder(images, initialIndex, options.shuffle);
+      }
+      const byId = new Map(images.map((im) => [im.id, im]));
+      const updated = prev
+        .map((old) => byId.get(old.id))
+        .filter((im): im is NasMediaItem => Boolean(im));
+      const seen = new Set(updated.map((im) => im.id));
+      for (const im of images) {
+        if (!seen.has(im.id)) updated.push(im);
+      }
+      return updated;
+    });
+  }, [open, images, initialIndex, options.shuffle]);
+
+  const updateOptions = useCallback(
+    (updater: (prev: PhotoSlideshowOptions) => PhotoSlideshowOptions) => {
+      setOptions((prev) => {
+        const next = normalizePhotoSlideshowOptions(updater(prev));
+        if (next.shuffle !== prev.shuffle) {
+          const currentPhoto = orderedImages[currentIdx];
+          const currentInSourceIdx = currentPhoto
+            ? Math.max(
+                0,
+                images.findIndex((im) => im.id === currentPhoto.id)
+              )
+            : initialIndex;
+          const rebuilt = buildSlideshowOrder(images, currentInSourceIdx, next.shuffle);
+          setOrderedImages(rebuilt);
+          if (next.shuffle) {
+            setCurrentIdx(0);
+          } else if (currentPhoto) {
+            const idx = rebuilt.findIndex((im) => im.id === currentPhoto.id);
+            setCurrentIdx(idx >= 0 ? idx : 0);
+          }
+        }
+        onSaveOptions?.(next);
+        return next;
+      });
+    },
+    [orderedImages, currentIdx, images, initialIndex, onSaveOptions]
+  );
+
+  const resetOptionsToDefault = useCallback(() => {
+    updateOptions(() => DEFAULT_PHOTO_SLIDESHOW_OPTIONS);
+  }, [updateOptions]);
 
   const activePhoto = orderedImages[currentIdx] ?? orderedImages[0] ?? null;
 
-  const activePhotoUrl = useMemo(() => {
-    if (!activePhoto) return '';
-    return (
-      resolvePlayableNasMediaUrl(activePhoto) ||
-      activePhoto.mediaUrl ||
-      resolveEffectiveMediaCoverUrl(activePhoto) ||
-      MISSING_MEDIA_COVER_URL
-    );
-  }, [activePhoto]);
+  const activePhotoUrl = useMemo(
+    () => resolvePhotoUrl(activePhoto, Boolean(activePhoto && fallbackImageIds[activePhoto.id])),
+    [activePhoto, fallbackImageIds]
+  );
 
+  // Preload next & previous images to prevent transition flicker
+  useEffect(() => {
+    if (!open || orderedImages.length <= 1) return;
+    const candidates = [
+      orderedImages[(currentIdx + 1) % orderedImages.length],
+      orderedImages[(currentIdx + 2) % orderedImages.length],
+      orderedImages[(currentIdx - 1 + orderedImages.length) % orderedImages.length],
+    ];
+    candidates.forEach((item) => {
+      if (!item) return;
+      const url = resolvePhotoUrl(item, Boolean(fallbackImageIds[item.id]));
+      if (url && url !== MISSING_MEDIA_COVER_URL) {
+        const img = new Image();
+        img.referrerPolicy = 'no-referrer';
+        img.src = url;
+      }
+    });
+  }, [open, orderedImages, currentIdx, fallbackImageIds]);
+
+  // Background Music Queue (supports random all, playlist:<id>, or single track)
   const bgQueueTracks = useMemo(() => {
-    if (!options.musicItemId) return [];
+    if (!options.musicItemId || musicTracks.length === 0) return [];
+    if (options.musicItemId === 'random_all') {
+      const copy = [...musicTracks];
+      for (let i = copy.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    }
     if (options.musicItemId.startsWith('playlist:')) {
       const pid = options.musicItemId.slice('playlist:'.length);
       const pl = musicPlaylists.find((p) => p.id === pid);
@@ -101,9 +263,6 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     return resolvePlayableNasMediaUrl(activeBgTrack) || activeBgTrack.mediaUrl;
   }, [activeBgTrack]);
 
-  const bgAudioRef = useRef<HTMLAudioElement | null>(null);
-  const hudTimerRef = useRef<number | null>(null);
-
   const bumpHud = useCallback(() => {
     setShowHud(true);
     if (hudTimerRef.current !== null) {
@@ -121,36 +280,147 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
       if (hudTimerRef.current !== null) {
         window.clearTimeout(hudTimerRef.current);
       }
+      if (exitClearTimerRef.current !== null) {
+        window.clearTimeout(exitClearTimerRef.current);
+      }
     };
   }, [open, bumpHud]);
 
-  const goNext = useCallback(() => {
-    if (orderedImages.length === 0) return;
-    setCurrentIdx((prev) => (prev + 1) % orderedImages.length);
-  }, [orderedImages.length]);
+  const transitionToIndex = useCallback(
+    (nextIndex: number, dir: 'next' | 'prev') => {
+      if (orderedImages.length === 0) return;
+      const clampedNext =
+        ((nextIndex % orderedImages.length) + orderedImages.length) % orderedImages.length;
+      if (clampedNext === currentIdx && orderedImages.length > 1) return;
+
+      const outgoingPhoto = orderedImages[currentIdx];
+      if (outgoingPhoto && options.transition !== 'cut') {
+        if (exitClearTimerRef.current !== null) {
+          window.clearTimeout(exitClearTimerRef.current);
+        }
+        setExitingSlide({
+          photo: outgoingPhoto,
+          url: resolvePhotoUrl(outgoingPhoto, Boolean(fallbackImageIds[outgoingPhoto.id])),
+          renderKey: renderCounterRef.current,
+          variant: renderCounterRef.current % 2 === 0 ? 'a' : 'b',
+        });
+        const cleanupDelay = Math.max(200, options.transitionDurationMs) + 60;
+        exitClearTimerRef.current = window.setTimeout(() => {
+          setExitingSlide(null);
+        }, cleanupDelay);
+      } else {
+        setExitingSlide(null);
+      }
+
+      renderCounterRef.current += 1;
+      setDirection(dir);
+      setCurrentIdx(clampedNext);
+      setReachedEnd(false);
+      elapsedMsRef.current = 0;
+      lastTickRef.current = performance.now();
+      setSlideProgressPct(0);
+      setRemainingSecDisplay(options.intervalSec);
+    },
+    [
+      orderedImages,
+      currentIdx,
+      options.transition,
+      options.transitionDurationMs,
+      options.intervalSec,
+      fallbackImageIds,
+    ]
+  );
+
+  const goNext = useCallback(
+    (autoTriggered = false) => {
+      if (orderedImages.length === 0) return;
+      if (currentIdx >= orderedImages.length - 1) {
+        if (!options.loop) {
+          if (autoTriggered) {
+            setPlaying(false);
+            setReachedEnd(true);
+            setSlideProgressPct(100);
+            setRemainingSecDisplay(0);
+            setShowHud(true);
+          }
+          return;
+        }
+        transitionToIndex(0, 'next');
+        return;
+      }
+      transitionToIndex(currentIdx + 1, 'next');
+    },
+    [orderedImages.length, currentIdx, options.loop, transitionToIndex]
+  );
 
   const goPrev = useCallback(() => {
     if (orderedImages.length === 0) return;
-    setCurrentIdx((prev) => (prev - 1 + orderedImages.length) % orderedImages.length);
-  }, [orderedImages.length]);
+    if (currentIdx <= 0) {
+      if (!options.loop) return;
+      transitionToIndex(orderedImages.length - 1, 'prev');
+      return;
+    }
+    transitionToIndex(currentIdx - 1, 'prev');
+  }, [orderedImages.length, currentIdx, options.loop, transitionToIndex]);
 
+  const handleTogglePlay = useCallback(() => {
+    if (reachedEnd && !playing) {
+      setPlaying(true);
+      transitionToIndex(0, 'next');
+      return;
+    }
+    setPlaying((prev) => !prev);
+  }, [reachedEnd, playing, transitionToIndex]);
+
+  // Smooth countdown timer + automatic slide advance
   useEffect(() => {
-    if (!open || !playing || orderedImages.length <= 1) return;
-    const id = window.setInterval(goNext, Math.max(2, options.intervalSec) * 1000);
-    return () => window.clearInterval(id);
+    if (!open || !playing || orderedImages.length <= 1) {
+      return;
+    }
+    const intervalMs = Math.max(2, options.intervalSec) * 1000;
+    lastTickRef.current = performance.now();
+
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      const delta = Math.max(0, now - lastTickRef.current);
+      lastTickRef.current = now;
+      elapsedMsRef.current += delta;
+
+      const pct = Math.min(100, (elapsedMsRef.current / intervalMs) * 100);
+      setSlideProgressPct(pct);
+      setRemainingSecDisplay(Math.max(0, Math.ceil((intervalMs - elapsedMsRef.current) / 1000)));
+
+      if (elapsedMsRef.current >= intervalMs) {
+        elapsedMsRef.current = 0;
+        goNext(true);
+      }
+    }, 100);
+
+    return () => window.clearInterval(timer);
   }, [open, playing, options.intervalSec, orderedImages.length, goNext]);
 
+  // Reset elapsed counter when interval duration changes
+  useEffect(() => {
+    elapsedMsRef.current = 0;
+    lastTickRef.current = performance.now();
+    setSlideProgressPct(0);
+    setRemainingSecDisplay(options.intervalSec);
+  }, [options.intervalSec]);
+
+  // Sync background audio playback & volume
   useEffect(() => {
     const audioEl = bgAudioRef.current;
     if (!audioEl || !activeBgAudioUrl) return;
     audioEl.muted = musicMuted;
+    audioEl.volume = Math.max(0, Math.min(1, options.musicVolume ?? 0.75));
     if (open && playing) {
       void audioEl.play().catch(() => {});
     } else {
       audioEl.pause();
     }
-  }, [open, playing, musicMuted, activeBgAudioUrl]);
+  }, [open, playing, musicMuted, activeBgAudioUrl, options.musicVolume]);
 
+  // Keyboard / TV Remote D-Pad Controls
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -163,17 +433,24 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
         }
         return;
       }
-      if (e.key === 'ArrowRight') {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inInput = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+
+      if (!settingsOpen && (e.key === 'ArrowRight' || e.key === 'MediaTrackNext')) {
         e.preventDefault();
-        goNext();
+        goNext(false);
         bumpHud();
-      } else if (e.key === 'ArrowLeft') {
+      } else if (!settingsOpen && (e.key === 'ArrowLeft' || e.key === 'MediaTrackPrevious')) {
         e.preventDefault();
         goPrev();
         bumpHud();
-      } else if (e.key === ' ' || e.key === 'MediaPlayPause') {
+      } else if (!inInput && (e.key === ' ' || e.key === 'MediaPlayPause')) {
         e.preventDefault();
-        setPlaying((prev) => !prev);
+        handleTogglePlay();
+        bumpHud();
+      } else if (e.key === 'ContextMenu' || e.key === 'Menu') {
+        e.preventDefault();
+        setSettingsOpen((prev) => !prev);
         bumpHud();
       } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
         bumpHud();
@@ -181,17 +458,59 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, settingsOpen, onClose, goNext, goPrev, bumpHud]);
+  }, [open, settingsOpen, onClose, goNext, goPrev, handleTogglePlay, bumpHud]);
 
   if (!open || orderedImages.length === 0 || !activePhoto) return null;
 
+  const isKenBurnsActive = options.kenBurns || options.transition === 'ken_burns';
+  const activeVariant: 'a' | 'b' = renderCounterRef.current % 2 === 0 ? 'a' : 'b';
+  const fitClass = options.fitMode === 'cover' ? 'w-full h-full object-cover' : 'max-w-full max-h-full object-contain';
+
+  const getTransitionClasses = (role: 'enter' | 'exit'): string => {
+    if (options.transition === 'cut') return '';
+    if (options.transition === 'slide') {
+      return `mc-ss-${role}-slide-${direction}`;
+    }
+    if (options.transition === 'ken_burns') {
+      return `mc-ss-${role}-fade`;
+    }
+    return `mc-ss-${role}-${options.transition}`;
+  };
+
+  const stageCssVars = {
+    '--ss-trans-ms': `${options.transition === 'cut' ? 0 : options.transitionDurationMs}ms`,
+    '--ss-dur-ms': `${Math.max(2, options.intervalSec) * 1000}ms`,
+  } as React.CSSProperties;
+
+  const activeTransitionLabel =
+    TRANSITION_OPTIONS.find((t) => t.id === options.transition)?.label ?? 'Überblenden';
+
   return (
     <div
-      className="fixed inset-0 z-[110] bg-black text-white flex flex-col select-none overflow-hidden"
+      className="fixed inset-0 z-[110] bg-[#050505] text-white flex flex-col select-none overflow-hidden"
+      style={stageCssVars}
       role="dialog"
       aria-modal="true"
       aria-label="Foto-Diashow"
       onMouseMove={bumpHud}
+      onTouchStart={(e) => {
+        if (settingsOpen || e.touches.length !== 1) return;
+        touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      }}
+      onTouchEnd={(e) => {
+        if (!touchStartRef.current || settingsOpen || e.changedTouches.length !== 1) {
+          touchStartRef.current = null;
+          return;
+        }
+        const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
+        const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
+        touchStartRef.current = null;
+        if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+          if (dx < 0) goNext(false);
+          else goPrev();
+          bumpHud();
+        }
+      }}
       onClick={() => {
         if (settingsOpen) {
           setSettingsOpen(false);
@@ -200,24 +519,64 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
         }
       }}
     >
-      {/* Foto-Bühne */}
-      <div className="relative flex-1 w-full h-full flex items-center justify-center overflow-hidden bg-black">
-        <img
-          src={activePhotoUrl}
-          alt=""
-          aria-hidden="true"
-          referrerPolicy="no-referrer"
-          className="absolute inset-0 w-full h-full object-cover opacity-20 blur-3xl scale-110 pointer-events-none"
-        />
-        <img
-          key={`${activePhoto.id}-${currentIdx}`}
-          src={activePhotoUrl}
-          alt={activePhoto.title}
-          referrerPolicy="no-referrer"
-          className={`relative z-10 max-w-full max-h-full object-contain transition-all duration-700 ${
-            options.kenBurns ? 'scale-[1.03]' : 'scale-100'
-          }`}
-        />
+      {/* Foto-Bühne (Dual-Layer für nahtlose Übergänge ohne schwarzes Blitzen) */}
+      <div className="relative flex-1 w-full h-full flex items-center justify-center overflow-hidden bg-[#050505]">
+        {/* Dezenter Ambient-Backdrop bei Einpassen-Modus */}
+        {options.fitMode === 'contain' && (
+          <img
+            src={activePhotoUrl}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 w-full h-full object-cover opacity-20 blur-3xl scale-110 pointer-events-none transition-opacity duration-500"
+          />
+        )}
+
+        {/* Ausgehende Ebene (vorheriges Foto während des Übergangs) */}
+        {exitingSlide && (
+          <div
+            key={`exit-${exitingSlide.renderKey}`}
+            className={`absolute inset-0 z-10 flex items-center justify-center pointer-events-none ${getTransitionClasses('exit')}`}
+          >
+            <img
+              src={exitingSlide.url}
+              alt=""
+              aria-hidden="true"
+              referrerPolicy="no-referrer"
+              className={`${fitClass} ${
+                isKenBurnsActive
+                  ? exitingSlide.variant === 'a'
+                    ? 'mc-ss-ken-burns-a mc-ss-paused'
+                    : 'mc-ss-ken-burns-b mc-ss-paused'
+                  : ''
+              }`}
+            />
+          </div>
+        )}
+
+        {/* Aktive Ebene (aktuelles Foto) */}
+        <div
+          key={`active-${renderCounterRef.current}-${activePhoto.id}`}
+          className={`relative z-10 w-full h-full flex items-center justify-center ${getTransitionClasses('enter')}`}
+        >
+          <img
+            src={activePhotoUrl}
+            alt={activePhoto.title}
+            referrerPolicy="no-referrer"
+            onError={() => {
+              if (!fallbackImageIds[activePhoto.id]) {
+                setFallbackImageIds((prev) => ({ ...prev, [activePhoto.id]: true }));
+              }
+            }}
+            className={`${fitClass} ${
+              isKenBurnsActive
+                ? `${activeVariant === 'a' ? 'mc-ss-ken-burns-a' : 'mc-ss-ken-burns-b'}${
+                    !playing ? ' mc-ss-paused' : ''
+                  }`
+                : ''
+            }`}
+          />
+        </div>
 
         {activeBgAudioUrl && (
           <audio
@@ -229,154 +588,305 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
           />
         )}
 
-        {/* Obere Leiste */}
+        {/* Obere Leiste (Kopfzeile mit Bildinfos & Einstellungen-Button) */}
         <div
           onClick={(e) => e.stopPropagation()}
-          className={`absolute top-0 inset-x-0 z-20 p-4 sm:p-6 bg-gradient-to-b from-black/80 to-transparent flex items-center justify-between gap-3 transition-opacity duration-200 ${
+          className={`absolute top-0 inset-x-0 z-20 p-4 sm:p-6 bg-gradient-to-b from-black/85 via-black/45 to-transparent flex items-start justify-between gap-3 transition-opacity duration-200 ${
             showHud || settingsOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
           <div className="min-w-0">
-            <h3 className="font-display text-base sm:text-xl font-bold text-white truncate">
-              {activePhoto.title}
-            </h3>
-            <p className="text-xs font-mono text-slate-300 tabular-nums">
-              Bild {currentIdx + 1} / {orderedImages.length}
-              {activeBgTrack ? ` · Musik: ${activeBgTrack.title}` : ''}
-            </p>
+            {options.showCaptions ? (
+              <>
+                <h3 className="font-display text-base sm:text-xl font-bold text-white truncate">
+                  {activePhoto.title}
+                </h3>
+                <p className="text-xs font-mono text-slate-300 tabular-nums mt-0.5 truncate">
+                  Bild {currentIdx + 1} / {orderedImages.length}
+                  {activePhoto.fileFormat ? ` · ${activePhoto.fileFormat}` : ''}
+                  {activePhoto.fileSize ? ` · ${activePhoto.fileSize}` : ''}
+                  {` · ${activeTransitionLabel} (${options.intervalSec}s)`}
+                  {activeBgTrack ? ` · Musik: ${activeBgTrack.title}` : ''}
+                </p>
+              </>
+            ) : (
+              <p className="text-xs font-mono text-slate-300 tabular-nums pt-2">
+                {currentIdx + 1} / {orderedImages.length}
+              </p>
+            )}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setSettingsOpen((prev) => !prev)}
-              className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+              aria-expanded={settingsOpen}
+              className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors ${
                 settingsOpen
                   ? 'bg-amber-400 border-amber-300 text-slate-950'
-                  : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+                  : 'bg-black/80 hover:bg-slate-900 border-slate-700 text-slate-100'
               }`}
             >
               <SlidersHorizontal className="w-4 h-4" />
-              <span className="hidden sm:inline">Diashow-Optionen</span>
+              <span className="hidden sm:inline">Diashow einstellen</span>
             </button>
             <button
               type="button"
               onClick={onClose}
               aria-label="Diashow schließen"
-              className="min-h-[44px] min-w-[44px] p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 border border-slate-700 text-white flex items-center justify-center"
+              className="min-h-[44px] min-w-[44px] p-2.5 rounded-xl bg-black/80 hover:bg-slate-900 border border-slate-700 text-white flex items-center justify-center"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* Untere Steuerung */}
+        {/* Untere Steuerung + Fortschrittsbalken */}
         <div
           onClick={(e) => e.stopPropagation()}
-          className={`absolute bottom-0 inset-x-0 z-20 p-4 sm:p-6 bg-gradient-to-t from-black/85 to-transparent flex flex-wrap items-center justify-center gap-3 transition-opacity duration-200 ${
+          className={`absolute bottom-0 inset-x-0 z-20 px-4 sm:px-6 pb-4 sm:pb-6 pt-10 bg-gradient-to-t from-black/90 via-black/55 to-transparent space-y-3 transition-opacity duration-200 ${
             showHud || settingsOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
-          <button
-            type="button"
-            onClick={() => {
-              goPrev();
-              bumpHud();
-            }}
-            aria-label="Vorheriges Bild"
-            className="min-h-[44px] min-w-[44px] p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 border border-slate-700 text-white flex items-center justify-center"
-          >
-            <ChevronLeft className="w-5 h-5" />
-          </button>
+          {/* Fortschrittsleiste pro Bild */}
+          {orderedImages.length > 1 && (
+            <div className="max-w-3xl mx-auto flex items-center gap-3">
+              <div className="flex-1 h-1 rounded-full bg-white/15 overflow-hidden">
+                <div
+                  className="h-full bg-amber-400 transition-[width] duration-100 ease-linear"
+                  style={{ width: `${slideProgressPct}%` }}
+                />
+              </div>
+              <span className="text-[11px] font-mono text-slate-300 tabular-nums shrink-0 min-w-[3.5rem] text-right">
+                {reachedEnd ? 'Ende' : playing ? `${remainingSecDisplay}s` : 'Pause'}
+              </span>
+            </div>
+          )}
 
-          <button
-            type="button"
-            onClick={() => {
-              setPlaying((prev) => !prev);
-              bumpHud();
-            }}
-            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-semibold flex items-center gap-2"
-          >
-            {playing ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
-            <span>{playing ? 'Pause' : 'Abspielen'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              goNext();
-              bumpHud();
-            }}
-            aria-label="Nächstes Bild"
-            className="min-h-[44px] min-w-[44px] p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 border border-slate-700 text-white flex items-center justify-center"
-          >
-            <ChevronRight className="w-5 h-5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setOptions((prev) => ({ ...prev, shuffle: !prev.shuffle }))}
-            aria-pressed={options.shuffle}
-            title="Zufällige Reihenfolge"
-            className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-1.5 ${
-              options.shuffle
-                ? 'bg-amber-400/20 border-amber-400 text-amber-300'
-                : 'bg-black/75 border-slate-700 text-slate-200'
-            }`}
-          >
-            <Shuffle className="w-4 h-4" />
-            <span>Shuffle</span>
-          </button>
-
-          {activeBgAudioUrl && (
+          <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-2.5">
             <button
               type="button"
-              onClick={() => setMusicMuted((prev) => !prev)}
-              aria-label={musicMuted ? 'Musik stummgeschaltet' : 'Musik stummschalten'}
-              className="min-h-[44px] px-3 py-2 rounded-xl bg-black/75 border border-slate-700 text-slate-200 flex items-center gap-1.5 text-xs"
+              disabled={!options.loop && currentIdx <= 0}
+              onClick={() => {
+                goPrev();
+                bumpHud();
+              }}
+              aria-label="Vorheriges Bild"
+              className="min-h-[44px] min-w-[44px] p-2.5 rounded-xl bg-black/80 hover:bg-slate-900 disabled:opacity-40 border border-slate-700 text-white flex items-center justify-center"
             >
-              {musicMuted ? (
-                <VolumeX className="w-4 h-4 text-rose-400" />
-              ) : (
-                <Volume2 className="w-4 h-4 text-amber-400" />
-              )}
-              <span>Musik</span>
+              <ChevronLeft className="w-5 h-5" />
             </button>
-          )}
+
+            <button
+              type="button"
+              onClick={() => {
+                handleTogglePlay();
+                bumpHud();
+              }}
+              className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-semibold flex items-center gap-2"
+            >
+              {playing ? (
+                <Pause className="w-4 h-4" />
+              ) : (
+                <Play className="w-4 h-4 fill-current" />
+              )}
+              <span>{playing ? 'Pause' : reachedEnd ? 'Neu starten' : 'Abspielen'}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!options.loop && currentIdx >= orderedImages.length - 1}
+              onClick={() => {
+                goNext(false);
+                bumpHud();
+              }}
+              aria-label="Nächstes Bild"
+              className="min-h-[44px] min-w-[44px] p-2.5 rounded-xl bg-black/80 hover:bg-slate-900 disabled:opacity-40 border border-slate-700 text-white flex items-center justify-center"
+            >
+              <ChevronRight className="w-5 h-5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => updateOptions((prev) => ({ ...prev, shuffle: !prev.shuffle }))}
+              aria-pressed={options.shuffle}
+              title="Zufällige Reihenfolge"
+              className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-1.5 ${
+                options.shuffle
+                  ? 'bg-amber-400/20 border-amber-400 text-amber-300'
+                  : 'bg-black/80 border-slate-700 text-slate-200 hover:border-slate-500'
+              }`}
+            >
+              <Shuffle className="w-4 h-4" />
+              <span className="hidden sm:inline">Zufall</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => updateOptions((prev) => ({ ...prev, loop: !prev.loop }))}
+              aria-pressed={options.loop}
+              title="Endlosschleife"
+              className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-1.5 ${
+                options.loop
+                  ? 'bg-amber-400/20 border-amber-400 text-amber-300'
+                  : 'bg-black/80 border-slate-700 text-slate-200 hover:border-slate-500'
+              }`}
+            >
+              <Repeat className="w-4 h-4" />
+              <span className="hidden sm:inline">Schleife</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                updateOptions((prev) => ({
+                  ...prev,
+                  fitMode: prev.fitMode === 'contain' ? 'cover' : 'contain',
+                }))
+              }
+              aria-pressed={options.fitMode === 'cover'}
+              title={
+                options.fitMode === 'cover'
+                  ? 'Auf ganzes Bild umschalten (Einpassen)'
+                  : 'Auf Bildschirmfüllend umschalten'
+              }
+              className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center gap-1.5 ${
+                options.fitMode === 'cover'
+                  ? 'bg-amber-400/20 border-amber-400 text-amber-300'
+                  : 'bg-black/80 border-slate-700 text-slate-200 hover:border-slate-500'
+              }`}
+            >
+              {options.fitMode === 'cover' ? (
+                <Minimize2 className="w-4 h-4" />
+              ) : (
+                <Maximize2 className="w-4 h-4" />
+              )}
+              <span className="hidden md:inline">
+                {options.fitMode === 'cover' ? 'Füllend' : 'Einpassen'}
+              </span>
+            </button>
+
+            {activeBgAudioUrl && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setMusicMuted((prev) => !prev)}
+                  aria-label={musicMuted ? 'Musik aktivieren' : 'Musik stummschalten'}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-black/80 border border-slate-700 hover:border-slate-500 text-slate-200 flex items-center gap-1.5 text-xs"
+                >
+                  {musicMuted ? (
+                    <VolumeX className="w-4 h-4 text-rose-400" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 text-amber-400" />
+                  )}
+                  <span className="hidden sm:inline">Musik</span>
+                </button>
+                {bgQueueTracks.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setBgTrackIdx((prev) => prev + 1)}
+                    aria-label="Nächstes Hintergrundlied"
+                    title="Nächstes Musikstück"
+                    className="min-h-[44px] min-w-[44px] p-2 rounded-xl bg-black/80 border border-slate-700 hover:border-slate-500 text-slate-200 flex items-center justify-center"
+                  >
+                    <SkipForward className="w-4 h-4 text-amber-400" />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </div>
 
-        {/* Diashow-Optionen Panel */}
+        {/* Einstellungs-Drawer: Anzeigedauer, Übergänge, Timing, Darstellung & Musik */}
         {settingsOpen && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="absolute right-4 sm:right-6 top-20 z-30 w-full max-w-sm rounded-2xl bg-[#121722]/95 border border-slate-700/90 p-4 shadow-2xl space-y-4"
+            className="absolute right-3 sm:right-6 top-18 sm:top-20 z-30 w-[calc(100vw-1.5rem)] max-w-md max-h-[calc(100dvh-7rem)] overflow-y-auto rounded-2xl bg-[#11151f]/95 backdrop-blur-md border border-slate-700/90 p-4 sm:p-5 shadow-2xl space-y-5"
           >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-display text-sm font-bold text-white">
-                Diashow einstellen
-              </span>
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
+              <div>
+                <h4 className="font-display text-sm sm:text-base font-bold text-white">
+                  Diashow einstellen
+                </h4>
+                <p className="text-[11px] text-slate-400">
+                  Einstellungen werden automatisch für dein Profil gespeichert
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setSettingsOpen(false)}
-                className="text-slate-400 hover:text-white"
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-black/50 hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white flex items-center justify-center shrink-0"
                 aria-label="Optionen schließen"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="space-y-1.5">
-              <span className="text-xs text-slate-300">Wechsel-Intervall</span>
+            {/* 1. Anzeigedauer pro Bild */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-200">
+                  Anzeigedauer pro Bild
+                </span>
+                <span className="text-xs font-mono font-bold text-amber-300 tabular-nums">
+                  {options.intervalSec} Sek.
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateOptions((prev) => ({
+                      ...prev,
+                      intervalSec: Math.max(2, prev.intervalSec - 1),
+                    }))
+                  }
+                  aria-label="Anzeigedauer verringern"
+                  className="min-h-[40px] min-w-[40px] rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-amber-400/60 text-white flex items-center justify-center shrink-0"
+                >
+                  <Minus className="w-4 h-4" />
+                </button>
+                <input
+                  type="range"
+                  min={2}
+                  max={120}
+                  step={1}
+                  value={options.intervalSec}
+                  onChange={(e) =>
+                    updateOptions((prev) => ({
+                      ...prev,
+                      intervalSec: Number(e.target.value),
+                    }))
+                  }
+                  aria-label="Anzeigedauer in Sekunden"
+                  className="flex-1 accent-amber-400 cursor-pointer"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateOptions((prev) => ({
+                      ...prev,
+                      intervalSec: Math.min(120, prev.intervalSec + 1),
+                    }))
+                  }
+                  aria-label="Anzeigedauer erhöhen"
+                  className="min-h-[40px] min-w-[40px] rounded-lg bg-[#0B0E14] border border-slate-700 hover:border-amber-400/60 text-white flex items-center justify-center shrink-0"
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+              </div>
+
               <div className="flex flex-wrap gap-1.5">
-                {INTERVAL_OPTIONS.map((sec) => (
+                {INTERVAL_PRESETS.map((sec) => (
                   <button
                     key={sec}
                     type="button"
-                    onClick={() => setOptions((prev) => ({ ...prev, intervalSec: sec }))}
-                    className={`min-h-[36px] px-3 py-1 rounded-lg border text-xs font-mono ${
+                    onClick={() => updateOptions((prev) => ({ ...prev, intervalSec: sec }))}
+                    className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-mono tabular-nums transition-colors ${
                       options.intervalSec === sec
-                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                        : 'bg-[#0B0E14] border-slate-700 text-slate-200'
+                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-bold'
+                        : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:border-slate-500'
                     }`}
                   >
                     {sec}s
@@ -385,35 +895,183 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
               </div>
             </div>
 
-            <label className="flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
-              <span className="flex items-center gap-1.5">
-                <Sparkles className="w-4 h-4 text-amber-400" />
-                <span>Sanfter Zoom-Effekt (Ken Burns)</span>
+            {/* 2. Übergangseffekt */}
+            <div className="space-y-2">
+              <span className="text-xs font-semibold text-slate-200 block">
+                Übergang zwischen Bildern
               </span>
-              <input
-                type="checkbox"
-                checked={options.kenBurns}
-                onChange={(e) => setOptions((prev) => ({ ...prev, kenBurns: e.target.checked }))}
-                className="accent-amber-400 w-4 h-4"
-              />
-            </label>
+              <div className="grid grid-cols-2 gap-2">
+                {TRANSITION_OPTIONS.map((tr) => {
+                  const selected = options.transition === tr.id;
+                  return (
+                    <button
+                      key={tr.id}
+                      type="button"
+                      onClick={() => updateOptions((prev) => ({ ...prev, transition: tr.id }))}
+                      aria-pressed={selected}
+                      className={`min-h-[48px] px-3 py-2 rounded-xl border text-left transition-colors ${
+                        selected
+                          ? 'bg-amber-400/15 border-amber-400 text-amber-200'
+                          : 'bg-[#0B0E14] border-slate-800 text-slate-200 hover:border-slate-600'
+                      }`}
+                    >
+                      <p className="text-xs font-semibold leading-tight">{tr.label}</p>
+                      <p className="text-[10px] text-slate-400 leading-tight mt-0.5">{tr.hint}</p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
-            <div className="space-y-1.5">
-              <span className="text-xs text-slate-300 flex items-center gap-1.5">
+            {/* 3. Übergangsgeschwindigkeit */}
+            {options.transition !== 'cut' && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-200">
+                    Übergangsdauer
+                  </span>
+                  <span className="text-xs font-mono text-amber-300 tabular-nums">
+                    {(options.transitionDurationMs / 1000).toFixed(2).replace('.', ',')} Sek.
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={200}
+                  max={2500}
+                  step={50}
+                  value={options.transitionDurationMs}
+                  onChange={(e) =>
+                    updateOptions((prev) => ({
+                      ...prev,
+                      transitionDurationMs: Number(e.target.value),
+                    }))
+                  }
+                  aria-label="Übergangsdauer in Millisekunden"
+                  className="w-full accent-amber-400 cursor-pointer"
+                />
+              </div>
+            )}
+
+            {/* 4. Darstellung & Wiedergabe */}
+            <div className="space-y-2.5 pt-2 border-t border-slate-800">
+              <span className="text-xs font-semibold text-slate-200 block">
+                Darstellung & Wiedergabe
+              </span>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => updateOptions((prev) => ({ ...prev, fitMode: 'contain' }))}
+                  className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 ${
+                    options.fitMode === 'contain'
+                      ? 'bg-amber-400/15 border-amber-400 text-amber-200'
+                      : 'bg-[#0B0E14] border-slate-800 text-slate-300'
+                  }`}
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>Ganzes Bild</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateOptions((prev) => ({ ...prev, fitMode: 'cover' }))}
+                  className={`min-h-[42px] px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 ${
+                    options.fitMode === 'cover'
+                      ? 'bg-amber-400/15 border-amber-400 text-amber-200'
+                      : 'bg-[#0B0E14] border-slate-800 text-slate-300'
+                  }`}
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span>Bildschirmfüllend</span>
+                </button>
+              </div>
+
+              <label className="min-h-[40px] flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
+                <span className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>Sanfte Kamerafahrt (Ken Burns)</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={isKenBurnsActive}
+                  disabled={options.transition === 'ken_burns'}
+                  onChange={(e) =>
+                    updateOptions((prev) => ({ ...prev, kenBurns: e.target.checked }))
+                  }
+                  className="accent-amber-400 w-4 h-4"
+                />
+              </label>
+
+              <label className="min-h-[40px] flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
+                <span className="flex items-center gap-2">
+                  <Repeat className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>Endlosschleife nach letztem Bild</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={options.loop}
+                  onChange={(e) => updateOptions((prev) => ({ ...prev, loop: e.target.checked }))}
+                  className="accent-amber-400 w-4 h-4"
+                />
+              </label>
+
+              <label className="min-h-[40px] flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
+                <span className="flex items-center gap-2">
+                  <Shuffle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>Zufällige Bildreihenfolge</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={options.shuffle}
+                  onChange={(e) =>
+                    updateOptions((prev) => ({ ...prev, shuffle: e.target.checked }))
+                  }
+                  className="accent-amber-400 w-4 h-4"
+                />
+              </label>
+
+              <label className="min-h-[40px] flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
+                <span className="flex items-center gap-2">
+                  {options.showCaptions ? (
+                    <Eye className="w-4 h-4 text-amber-400 shrink-0" />
+                  ) : (
+                    <EyeOff className="w-4 h-4 text-slate-400 shrink-0" />
+                  )}
+                  <span>Dateinamen & Bildinfos anzeigen</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={options.showCaptions}
+                  onChange={(e) =>
+                    updateOptions((prev) => ({ ...prev, showCaptions: e.target.checked }))
+                  }
+                  className="accent-amber-400 w-4 h-4"
+                />
+              </label>
+            </div>
+
+            {/* 5. Hintergrundmusik */}
+            <div className="space-y-2.5 pt-2 border-t border-slate-800">
+              <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
                 <Music className="w-4 h-4 text-amber-400" />
                 <span>Hintergrundmusik (optional)</span>
               </span>
               <select
                 value={options.musicItemId ?? ''}
-                onChange={(e) =>
-                  setOptions((prev) => ({
+                onChange={(e) => {
+                  setBgTrackIdx(0);
+                  updateOptions((prev) => ({
                     ...prev,
                     musicItemId: e.target.value || null,
-                  }))
-                }
-                className="w-full min-h-[40px] bg-[#0B0E14] border border-slate-700 rounded-xl px-3 py-2 text-xs text-white"
+                  }));
+                }}
+                className="w-full min-h-[44px] bg-[#0B0E14] border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
               >
                 <option value="">Keine Hintergrundmusik</option>
+                {musicTracks.length > 0 && (
+                  <option value="random_all">
+                    Zufällige NAS-Musik ({musicTracks.length} Titel)
+                  </option>
+                )}
                 {musicPlaylists.map((pl) => (
                   <option key={pl.id} value={`playlist:${pl.id}`}>
                     Playlist: {pl.name} ({pl.itemIds.length} Titel)
@@ -425,6 +1083,50 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
                   </option>
                 ))}
               </select>
+
+              {options.musicItemId && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-slate-300">
+                    <span>Musiklautstärke</span>
+                    <span className="font-mono tabular-nums">
+                      {Math.round((options.musicVolume ?? 0.75) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={options.musicVolume ?? 0.75}
+                    onChange={(e) =>
+                      updateOptions((prev) => ({
+                        ...prev,
+                        musicVolume: Number(e.target.value),
+                      }))
+                    }
+                    aria-label="Musiklautstärke"
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="pt-2 border-t border-slate-800 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={resetOptionsToDefault}
+                className="min-h-[40px] px-3 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-300 hover:text-white flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Standard</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(false)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold"
+              >
+                Fertig
+              </button>
             </div>
           </div>
         )}

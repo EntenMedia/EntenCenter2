@@ -826,6 +826,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const duckRadarScrollRafRef = useRef<number | null>(null);
   const duckRadarIndexRef = useRef<number>(0);
   const [duckRadarIndex, setDuckRadarIndex] = useState(0);
+  const design3RowTrackRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [selectedCategory, setSelectedCategory] = useState<CategoryKey>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [sortOption, setSortOption] = useState<SortOption>('alpha_asc');
@@ -2635,6 +2636,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     setDuckRadarIndex(clamped);
     const track = duckRadarTrackRef.current;
     if (!track) return;
+    if (track.scrollWidth <= track.clientWidth + 4) return;
     const cardEl = track.children.item(clamped) as HTMLElement | null;
     if (cardEl) {
       track.scrollTo({
@@ -2642,6 +2644,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         behavior: 'smooth',
       });
     }
+  };
+
+  const scrollHorizontalTrackBy = (track: HTMLDivElement | null, dir: -1 | 1) => {
+    if (!track) return;
+    const step = Math.max(240, Math.round(track.clientWidth * 0.78));
+    track.scrollBy({ left: dir * step, behavior: 'smooth' });
   };
 
   const sortItems = (list: NasMediaItem[], mode: SortOption): NasMediaItem[] => {
@@ -3956,7 +3964,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           className="mc-d3-gold-frame relative rounded-2xl overflow-hidden border bg-[#0B0E16]"
         >
           {heroEntry ? (
-            <div className={`relative ${isCompactTv ? 'min-h-[210px]' : 'min-h-[240px] sm:min-h-[270px]'} flex flex-col justify-between`}>
+            <div className={`relative ${isCompactTv ? 'min-h-[210px]' : displayInfo.isTv ? 'min-h-[320px] lg:min-h-[360px]' : 'min-h-[240px] sm:min-h-[270px]'} flex flex-col justify-between`}>
               <img
                 key={heroEntry.item.id}
                 src={resolveEffectiveMediaCoverUrl(heroEntry.item)}
@@ -4004,39 +4012,24 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
                   {recommendedEntries.length > 1 && (
                     <div className="flex items-center gap-1.5">
-                      <div className="hidden sm:flex items-center gap-1 mr-1">
-                        {recommendedEntries.slice(0, 6).map((entry, idx) => (
-                          <button
-                            key={`d3-slide-${entry.item.id}`}
-                            type="button"
-                            onClick={() => setActiveSlideIndex(idx)}
-                            aria-label={`Empfehlung ${idx + 1}: ${entry.item.title}`}
-                            className={`h-2 rounded-full transition-all ${
-                              idx === safeSlideIndex
-                                ? 'w-5 bg-amber-400'
-                                : 'w-2 bg-slate-500/70 hover:bg-slate-300'
-                            }`}
-                          />
-                        ))}
-                      </div>
                       <button
                         type="button"
                         onClick={() => setIsSliderPaused((prev) => !prev)}
                         title={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
                         aria-label={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
-                        className="w-7 h-7 rounded-full bg-[#07090E]/80 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
                       >
                         {isSliderPaused ? (
-                          <Play className="w-3 h-3 fill-current" />
+                          <Play className="w-3.5 h-3.5 fill-current" />
                         ) : (
-                          <Pause className="w-3 h-3" />
+                          <Pause className="w-3.5 h-3.5" />
                         )}
                       </button>
                       <button
                         type="button"
                         onClick={handlePrevSlide}
                         aria-label="Vorherige Empfehlung"
-                        className="w-7 h-7 rounded-full bg-[#07090E]/80 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
                       >
                         <ChevronLeft className="w-4 h-4" />
                       </button>
@@ -4044,7 +4037,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         type="button"
                         onClick={handleNextSlide}
                         aria-label="Nächste Empfehlung"
-                        className="w-7 h-7 rounded-full bg-[#07090E]/80 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
                       >
                         <ChevronRight className="w-4 h-4" />
                       </button>
@@ -4057,7 +4050,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     disabled={recommendationsLoading}
                     title="Empfehlungen neu analysieren"
                     aria-label="Empfehlungen neu analysieren"
-                    className="w-7 h-7 rounded-full bg-[#07090E]/80 hover:bg-slate-800 border border-slate-700/80 text-amber-400 flex items-center justify-center transition-colors"
+                    className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-amber-400 flex items-center justify-center transition-colors"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${recommendationsLoading ? 'animate-spin' : ''}`} />
                   </button>
@@ -4115,6 +4108,39 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Slide-Indikatorleiste */}
+              {recommendedEntries.length > 1 && (
+                <div className="relative z-10 px-5 sm:px-7 pb-3 pt-2 border-t border-slate-800/70 bg-[#07090E]/75 backdrop-blur-sm flex items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {recommendedEntries.map((entry, idx) => {
+                      const isActive = idx === safeSlideIndex;
+                      return (
+                        <button
+                          key={`d3-slide-${entry.item.id}`}
+                          type="button"
+                          onClick={() => setActiveSlideIndex(idx)}
+                          aria-label={`Empfehlung ${idx + 1}: ${entry.item.title}`}
+                          title={entry.item.title}
+                          className={`h-1.5 rounded-full transition-all duration-300 shrink-0 ${
+                            isActive
+                              ? 'w-8 bg-amber-400'
+                              : 'w-4 bg-slate-600/80 hover:bg-slate-400'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2.5 text-[11px] text-slate-400 shrink-0 tabular-nums">
+                    {isSliderPaused && (
+                      <span className="text-amber-300/90 hidden sm:inline">Pausiert</span>
+                    )}
+                    <span className="font-mono text-slate-200">
+                      {safeSlideIndex + 1} / {recommendedEntries.length}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div className="p-6 text-xs text-slate-400">
@@ -4290,7 +4316,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             onBlurCapture={() => {
               sliderHoverFocusPausedRef.current = false;
             }}
-            className="relative rounded-2xl overflow-hidden border border-slate-800 bg-[#0B0E14] min-h-[260px] sm:min-h-[280px] flex flex-col justify-between group"
+            className={`relative rounded-2xl overflow-hidden border border-slate-800 bg-[#0B0E14] ${
+              isCompactTv ? 'min-h-[205px]' : 'min-h-[260px] sm:min-h-[280px]'
+            } flex flex-col justify-between group`}
             aria-roledescription="carousel"
             aria-label="Dein Enten Assistent empfiehlt"
           >
@@ -4596,12 +4624,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             </div>
           </div>
 
-          {/* 3 kompakte Highlight-Karten */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+          {/* 3 Highlight-Karten (fixe 3er-Anordnung ohne horizontales Scrollen) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
             <button
               type="button"
               onClick={onOpenCalendar}
-              className="relative overflow-hidden rounded-xl border border-violet-400/35 bg-gradient-to-br from-violet-700/40 via-indigo-900/35 to-[#121622] p-4 text-left flex items-center justify-between gap-3 hover:border-violet-300/70 transition-colors group"
+              className="w-full relative overflow-hidden rounded-xl border border-violet-400/35 bg-gradient-to-br from-violet-700/40 via-indigo-900/35 to-[#121622] p-4 text-left flex items-center justify-between gap-3 hover:border-violet-300/70 transition-colors group"
             >
               <div className="flex items-center gap-3.5 min-w-0 relative z-10">
                 <span className="w-11 h-11 rounded-xl bg-violet-500/25 border border-violet-400/40 text-violet-200 flex items-center justify-center shrink-0">
@@ -4638,7 +4666,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             <button
               type="button"
               onClick={onOpenCalendar}
-              className="relative overflow-hidden rounded-xl border border-emerald-400/35 bg-gradient-to-br from-emerald-600/35 via-teal-950/35 to-[#121622] p-4 text-left flex items-center justify-between gap-3 hover:border-emerald-300/70 transition-colors group"
+              className="w-full relative overflow-hidden rounded-xl border border-emerald-400/35 bg-gradient-to-br from-emerald-600/35 via-teal-950/35 to-[#121622] p-4 text-left flex items-center justify-between gap-3 hover:border-emerald-300/70 transition-colors group"
             >
               <div className="flex items-center gap-3.5 min-w-0 relative z-10">
                 <span className="w-11 h-11 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 flex items-center justify-center shrink-0">
@@ -4678,7 +4706,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             <button
               type="button"
               onClick={() => onOpenFilmStarts?.()}
-              className="relative overflow-hidden rounded-xl border border-amber-400/40 bg-gradient-to-br from-amber-600/35 via-amber-950/30 to-[#121622] p-4 text-left flex items-center justify-between gap-3 hover:border-amber-300/75 transition-colors group"
+              className="w-full relative overflow-hidden rounded-xl border border-amber-400/40 bg-gradient-to-br from-amber-600/35 via-amber-950/30 to-[#121622] p-4 text-left flex items-center justify-between gap-3 hover:border-amber-300/75 transition-colors group"
             >
               <div className="flex items-center gap-3.5 min-w-0 relative z-10">
                 <span className="w-11 h-11 rounded-xl bg-amber-500/25 border border-amber-400/45 text-amber-200 flex items-center justify-center shrink-0">
@@ -5286,37 +5314,51 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     };
 
     return (
-      <section aria-label="Rubriken Schnellzugriff" className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        {orderedTiles.map((row) => {
-          const Icon = row.icon;
-          const style = getTileTheme(row.key);
-          return (
-            <button
-              key={`d3-tile-${row.key}`}
-              type="button"
-              onClick={() => setSelectedCategory(row.key)}
-              className={`rounded-2xl border bg-gradient-to-br ${style.box} p-3.5 text-left flex flex-col justify-between gap-3 transition-colors group`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className={`w-10 h-10 rounded-xl ${style.iconWrap} flex items-center justify-center shrink-0 shadow-sm`}>
-                  <Icon className="w-5 h-5" />
-                </span>
-                <span className={`w-7 h-7 rounded-full bg-black/40 border border-white/15 ${style.btn} flex items-center justify-center group-hover:scale-105 transition-transform`}>
-                  <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                </span>
-              </div>
-              <div className="min-w-0">
-                <p className="font-display text-sm font-bold text-white truncate">
-                  {row.shortLabel}
-                </p>
-                <p className="text-[11px] text-slate-300 truncate tabular-nums">
-                  {row.rowItems.length}{' '}
-                  {row.key === 'image' || row.key === 'other' ? 'Dateien' : 'Titel'}
-                </p>
-              </div>
-            </button>
-          );
-        })}
+      <section
+        aria-label="Rubriken Schnellzugriff"
+        data-dp-home-section="true"
+        className="space-y-3"
+      >
+        {displayInfo.isTv && (
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="font-display text-lg font-bold text-white tracking-tight">
+              Rubriken Schnellzugriff
+            </h2>
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          {orderedTiles.map((row) => {
+            const Icon = row.icon;
+            const style = getTileTheme(row.key);
+            return (
+              <button
+                key={`d3-tile-${row.key}`}
+                type="button"
+                onClick={() => setSelectedCategory(row.key)}
+                className={`min-w-0 rounded-2xl border bg-gradient-to-br ${style.box} p-3.5 text-left flex flex-col justify-between gap-3 transition-colors group`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`w-10 h-10 rounded-xl ${style.iconWrap} flex items-center justify-center shrink-0 shadow-sm`}>
+                    <Icon className="w-5 h-5" />
+                  </span>
+                  <span className={`w-7 h-7 rounded-full bg-black/40 border border-white/15 ${style.btn} flex items-center justify-center group-hover:scale-105 transition-transform`}>
+                    <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <p className="font-display text-sm font-bold text-white truncate">
+                    {row.shortLabel}
+                  </p>
+                  <p className="text-[11px] text-slate-300 truncate tabular-nums">
+                    {row.rowItems.length}{' '}
+                    {row.key === 'image' || row.key === 'other' ? 'Dateien' : 'Titel'}
+                  </p>
+                </div>
+              </button>
+            );
+          })}
+        </div>
       </section>
     );
   };
@@ -5324,8 +5366,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const renderDesign3BottomQuickActions = () => (
     <section
       aria-label="Schnellaktionen"
-      className="pt-2 grid grid-cols-2 lg:grid-cols-4 gap-3.5"
+      data-dp-home-section="true"
+      className="pt-2 space-y-3"
     >
+      {displayInfo.isTv && (
+        <h2 className="font-display text-lg font-bold text-white tracking-tight">
+          Schnellaktionen &amp; Werkzeuge
+        </h2>
+      )}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
       <button
         type="button"
         onClick={() => setSelectedCategory('watchlist')}
@@ -5399,10 +5448,42 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             <p className="text-[11px] text-slate-300 truncate">Sehverlauf &amp; Auswertung</p>
           </div>
         </div>
-        <ChevronRight className="w-4 h-4 text-violet-300 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+      <ChevronRight className="w-4 h-4 text-violet-300 shrink-0 group-hover:translate-x-0.5 transition-transform" />
       </button>
+      </div>
     </section>
   );
+
+  const hasTopHomeControls = Boolean(
+    showHomeCategoryTabs ||
+      showHomeFilterSearch ||
+      (isAdmin &&
+        (Boolean(onRunNasScan) ||
+          (onEnrichMetadata && items.length > 0) ||
+          (onBatchEnrichSelectedMetadata && items.length > 0)))
+  );
+  const firstVisibleHomeSectionKey = visibleHomeSections[0] ?? null;
+  const wrapTvSectionStage = (
+    node: React.ReactNode,
+    stageKey: string,
+    isFirst = false
+  ): React.ReactNode => {
+    if (!node || !displayInfo.isTv) return node;
+    const minHeightClass = isFirst
+      ? hasTopHomeControls
+        ? 'min-h-[calc(var(--app-tv-first-section-h)-3.5rem)]'
+        : 'min-h-[var(--app-tv-first-section-h)]'
+      : 'min-h-[var(--app-tv-section-h)]';
+    return (
+      <div
+        key={stageKey}
+        data-dp-tv-stage="true"
+        className={`${minHeightClass} flex flex-col justify-center`}
+      >
+        {node}
+      </div>
+    );
+  };
 
   return (
     <div
@@ -5426,12 +5507,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       )}
 
       {/* Steuerleiste: Rubrikenauswahl sowie Suche, Genre-Filter & Sortierung + Cover/Info-Abruf & NAS-Scan */}
-      {(showHomeCategoryTabs ||
-        showHomeFilterSearch ||
-        (isAdmin &&
-          (Boolean(onRunNasScan) ||
-            (onEnrichMetadata && items.length > 0) ||
-            (onBatchEnrichSelectedMetadata && items.length > 0)))) && (
+      {hasTopHomeControls && (
         <div
           data-dp-home-controls="true"
           className={`flex flex-col md:flex-row md:items-center ${
@@ -5728,13 +5804,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         ) : (
           <div
             className={
-              isCompactTv ? 'space-y-5' : displayInfo.isTv ? 'space-y-6' : 'space-y-8'
+              isCompactTv ? 'space-y-3' : displayInfo.isTv ? 'space-y-4' : 'space-y-8'
             }
           >
             {visibleHomeSections.map((sectionKey) => {
+              const isFirstSection = firstVisibleHomeSectionKey === sectionKey;
               if (sectionKey === 'tv_spotlight') {
                 if (!displayInfo.isTv || !tvSpotlightItem) return null;
-                return (
+                return wrapTvSectionStage(
                   <section
                     key="tv_spotlight"
                     data-dp-home-section="true"
@@ -5870,7 +5947,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         className="w-full h-full max-h-64 object-contain rounded-xl border border-slate-800/80"
                       />
                     </div>
-                  </section>
+                  </section>,
+                  'tv-stage-spotlight',
+                  isFirstSection
                 );
               }
               if (sectionKey === 'ask_duck') {
@@ -5889,21 +5968,40 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     </div>
                   );
                 }
-                return renderAskDuckSection();
+                return wrapTvSectionStage(renderAskDuckSection(), 'tv-stage-ask-duck', isFirstSection);
               }
               if (sectionKey === 'recommendations') {
                 return (
                   <React.Fragment key="d3-rec-wrap">
-                    {renderRecommendationsSection()}
-                    {isDesign3 && !visibleHomeSections.includes('duck_radar') && renderDesign3CategoryQuickTiles()}
+                    {wrapTvSectionStage(
+                      renderRecommendationsSection(),
+                      'tv-stage-recommendations',
+                      isFirstSection
+                    )}
+                    {isDesign3 &&
+                      !visibleHomeSections.includes('duck_radar') &&
+                      wrapTvSectionStage(
+                        renderDesign3CategoryQuickTiles(),
+                        'tv-stage-d3-quick-tiles',
+                        false
+                      )}
                   </React.Fragment>
                 );
               }
               if (sectionKey === 'duck_radar') {
                 return (
                   <React.Fragment key="d3-radar-wrap">
-                    {renderDuckRadarSection()}
-                    {isDesign3 && renderDesign3CategoryQuickTiles()}
+                    {wrapTvSectionStage(
+                      renderDuckRadarSection(),
+                      'tv-stage-duck-radar',
+                      isFirstSection
+                    )}
+                    {isDesign3 &&
+                      wrapTvSectionStage(
+                        renderDesign3CategoryQuickTiles(),
+                        'tv-stage-d3-quick-tiles',
+                        false
+                      )}
                   </React.Fragment>
                 );
               }
@@ -5917,7 +6015,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
               if (isDesign3) {
                 const isContinueLandscape = row.key === 'continue';
-                return (
+                return wrapTvSectionStage(
                   <section
                     key={row.key}
                     data-dp-home-section="true"
@@ -5941,14 +6039,54 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         </span>
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => setSelectedCategory(row.key)}
-                        className="text-xs font-medium text-amber-300 hover:text-amber-200 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
-                      >
-                        <span>Alle anzeigen</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+                        {row.key === 'image' && row.rowItems.length > 0 && onStartPhotoSlideshow && (
+                          <button
+                            type="button"
+                            onClick={() => onStartPhotoSlideshow(row.rowItems, 0)}
+                            className="min-h-[34px] px-3 py-1 rounded-xl bg-[#121622] hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          >
+                            <Images className="w-3.5 h-3.5" />
+                            <span>Diashow starten</span>
+                          </button>
+                        )}
+                        {row.rowItems.length > 1 && (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              data-dp-skip-browse="true"
+                              tabIndex={displayInfo.isTv ? -1 : 0}
+                              onClick={() =>
+                                scrollHorizontalTrackBy(design3RowTrackRefs.current[row.key] ?? null, -1)
+                              }
+                              aria-label={`${row.label} nach links scrollen`}
+                              className="w-7 h-7 rounded-lg bg-[#131722] hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                            >
+                              <ChevronLeft className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              data-dp-skip-browse="true"
+                              tabIndex={displayInfo.isTv ? -1 : 0}
+                              onClick={() =>
+                                scrollHorizontalTrackBy(design3RowTrackRefs.current[row.key] ?? null, 1)
+                              }
+                              aria-label={`${row.label} nach rechts scrollen`}
+                              className="w-7 h-7 rounded-lg bg-[#131722] hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                            >
+                              <ChevronRight className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCategory(row.key)}
+                          className="text-xs font-medium text-amber-300 hover:text-amber-200 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <span>Alle anzeigen</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
 
                     {row.rowItems.length === 0 ? (
@@ -5957,6 +6095,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       </div>
                     ) : (
                       <div
+                        ref={(el) => {
+                          design3RowTrackRefs.current[row.key] = el;
+                        }}
                         data-dp-row-track="true"
                         onFocusCapture={(ev) => {
                           if (!displayInfo.isTv || visibleRowItems.length >= row.rowItems.length) {
@@ -5979,7 +6120,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             expandTvRowLimit(row.key, visibleRowItems.length + 12);
                           }
                         }}
-                        className={`flex overflow-x-auto snap-x ${
+                        className={`flex overflow-x-auto snap-x scroll-smooth ${
                           isCompactTv ? 'gap-3.5 pb-2' : 'gap-4 pb-3'
                         }`}
                       >
@@ -6010,7 +6151,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                               return (
                                 <article
                                   key={`d3-continue-${item.id}`}
-                                  className="mc-card-perf group w-64 sm:w-72 shrink-0 snap-start rounded-xl bg-[#121622] border border-slate-800/85 hover:border-amber-400/65 overflow-hidden flex flex-col justify-between transition-colors"
+                                  className={`mc-card-perf group ${
+                                    displayInfo.isTv
+                                      ? 'w-[calc(var(--app-tv-card-w,12rem)*1.38)]'
+                                      : 'w-64 sm:w-72'
+                                  } shrink-0 snap-start rounded-xl bg-[#121622] border border-slate-800/85 hover:border-amber-400/65 overflow-hidden flex flex-col justify-between transition-colors`}
                                 >
                                   <div
                                     role="button"
@@ -6112,15 +6257,19 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             )}
                       </div>
                     )}
-                  </section>
+                  </section>,
+                  `tv-stage-d3-row-${row.key}`,
+                  isFirstSection
                 );
               }
 
-              return (
+              return wrapTvSectionStage(
                 <section
                   key={row.key}
                   data-dp-home-section="true"
-                  className={`flex flex-row items-stretch border-b border-slate-800/60 last:border-b-0 ${
+                  className={`flex flex-row items-stretch w-full ${
+                    displayInfo.isTv ? 'py-2' : ''
+                  } border-b border-slate-800/60 last:border-b-0 ${
                     isCompactTv
                       ? 'gap-3 pb-4'
                       : displayInfo.isTv
@@ -6233,10 +6382,17 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       </div>
                     )}
                   </div>
-                </section>
+                </section>,
+                `tv-stage-row-${row.key}`,
+                isFirstSection
               );
             })}
-            {isDesign3 && renderDesign3BottomQuickActions()}
+            {isDesign3 &&
+              wrapTvSectionStage(
+                renderDesign3BottomQuickActions(),
+                'tv-stage-d3-bottom-actions',
+                false
+              )}
           </div>
         )
       ) : (

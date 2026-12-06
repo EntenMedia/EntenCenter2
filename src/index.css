@@ -806,8 +806,207 @@ html[data-is-tv='true'] aside[data-app-sidebar] button.bg-amber-400:focus-visibl
   outline-offset: -3px !important;
 }
 
+/* ============================================================
+   Foto-Diashow: GPU-composited Übergänge & Ken-Burns-Bewegung
+   ============================================================ */
 
+@keyframes mc-ss-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
 
+@keyframes mc-ss-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
 
+@keyframes mc-ss-slide-next-in {
+  from {
+    opacity: 0.25;
+    transform: translate3d(6%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
 
+@keyframes mc-ss-slide-next-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-6%, 0, 0);
+  }
+}
 
+@keyframes mc-ss-slide-prev-in {
+  from {
+    opacity: 0.25;
+    transform: translate3d(-6%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes mc-ss-slide-prev-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(6%, 0, 0);
+  }
+}
+
+@keyframes mc-ss-zoom-in {
+  from {
+    opacity: 0;
+    transform: scale(0.93);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes mc-ss-zoom-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes mc-ss-blur-in {
+  from {
+    opacity: 0;
+    filter: blur(14px);
+    transform: scale(1.03);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0px);
+    transform: scale(1);
+  }
+}
+
+@keyframes mc-ss-blur-out {
+  from {
+    opacity: 1;
+    filter: blur(0px);
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    filter: blur(12px);
+    transform: scale(0.98);
+  }
+}
+
+@keyframes mc-ss-ken-burns-a {
+  0% {
+    transform: scale(1) translate3d(0%, 0%, 0);
+  }
+  100% {
+    transform: scale(1.09) translate3d(-1.5%, -1%, 0);
+  }
+}
+
+@keyframes mc-ss-ken-burns-b {
+  0% {
+    transform: scale(1.08) translate3d(1.5%, -1%, 0);
+  }
+  100% {
+    transform: scale(1) translate3d(-0.5%, 1%, 0);
+  }
+}
+
+.mc-ss-enter-fade {
+  animation: mc-ss-fade-in var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.mc-ss-exit-fade {
+  animation: mc-ss-fade-out var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.mc-ss-enter-slide-next {
+  animation: mc-ss-slide-next-in var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.mc-ss-exit-slide-next {
+  animation: mc-ss-slide-next-out var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.mc-ss-enter-slide-prev {
+  animation: mc-ss-slide-prev-in var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.mc-ss-exit-slide-prev {
+  animation: mc-ss-slide-prev-out var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.mc-ss-enter-zoom {
+  animation: mc-ss-zoom-in var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.mc-ss-exit-zoom {
+  animation: mc-ss-zoom-out var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.mc-ss-enter-blur {
+  animation: mc-ss-blur-in var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.mc-ss-exit-blur {
+  animation: mc-ss-blur-out var(--ss-trans-ms, 700ms) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.mc-ss-ken-burns-a {
+  animation: mc-ss-ken-burns-a var(--ss-dur-ms, 6000ms) linear forwards;
+}
+.mc-ss-ken-burns-b {
+  animation: mc-ss-ken-burns-b var(--ss-dur-ms, 6000ms) linear forwards;
+}
+.mc-ss-paused {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-ss-enter-fade,
+  .mc-ss-exit-fade,
+  .mc-ss-enter-slide-next,
+  .mc-ss-exit-slide-next,
+  .mc-ss-enter-slide-prev,
+  .mc-ss-exit-slide-prev,
+  .mc-ss-enter-zoom,
+  .mc-ss-exit-zoom,
+  .mc-ss-enter-blur,
+  .mc-ss-exit-blur {
+    animation-name: mc-ss-fade-in;
+    animation-duration: 180ms;
+  }
+  .mc-ss-exit-fade,
+  .mc-ss-exit-slide-next,
+  .mc-ss-exit-slide-prev,
+  .mc-ss-exit-zoom,
+  .mc-ss-exit-blur {
+    animation-name: mc-ss-fade-out;
+    animation-duration: 180ms;
+  }
+  .mc-ss-ken-burns-a,
+  .mc-ss-ken-burns-b {
+    animation: none !important;
+  }
+}

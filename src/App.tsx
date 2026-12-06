@@ -125,6 +125,7 @@ import {
   WatchStatistics,
   isMediaItemEligibleForRating,
   normalizeMediaStarRating,
+  normalizePhotoSlideshowOptions,
 } from './types/marcente';
 import {
   buildContentAwareRecommendations,
@@ -556,6 +557,9 @@ function readStoredPreferences(): UserPreferences {
       batterySaver: normalizeBatterySaverConfig(
         parsed.batterySaver ?? DEFAULT_BATTERY_SAVER_CONFIG
       ),
+      photoSlideshow: parsed.photoSlideshow
+        ? normalizePhotoSlideshowOptions(parsed.photoSlideshow)
+        : DEFAULT_USER_PREFERENCES.photoSlideshow,
     };
   } catch {
     return DEFAULT_USER_PREFERENCES;
@@ -9197,7 +9201,7 @@ export default function App() {
         </div>
 
         <nav
-          className={`flex-1 ${isDesktopSidebarCollapsed ? 'px-2' : 'px-3'} ${
+          className={`flex-1 min-h-0 ${isDesktopSidebarCollapsed ? 'px-2' : 'px-3'} ${
             displayInfo.isTv
               ? displayInfo.tvScaleTier === 'compact'
                 ? 'py-2.5 space-y-1.5'
@@ -9380,7 +9384,7 @@ export default function App() {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="Mobile Navigation">
+            <nav className="flex-1 min-h-0 p-3 space-y-1 overflow-y-auto" aria-label="Mobile Navigation">
               {renderNavItems(true)}
             </nav>
             <div className="p-4 border-t border-slate-800 space-y-3">
@@ -10935,6 +10939,10 @@ export default function App() {
         initialIndex={slideshowModalState.initialIndex}
         musicTracks={libraryItems.filter((it) => it.kind === 'music')}
         musicPlaylists={musicPlaylists}
+        initialOptions={preferences.photoSlideshow}
+        onSaveOptions={(nextOptions) => {
+          void handleUpdateEntenPlayerPreferences({ photoSlideshow: nextOptions });
+        }}
         onClose={() => setSlideshowModalState((prev) => ({ ...prev, open: false }))}
       />
 

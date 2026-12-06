@@ -620,6 +620,18 @@ interface UserPreferencesRecord {
   calendarNotificationMode: CalendarNotificationMode;
   filmNotificationMode: FilmNotificationMode;
   batterySaver?: BatterySaverConfigRecord;
+  photoSlideshow?: {
+    intervalSec: number;
+    kenBurns: boolean;
+    transition: 'fade' | 'slide' | 'zoom' | 'ken_burns' | 'blur' | 'cut';
+    transitionDurationMs: number;
+    shuffle: boolean;
+    loop: boolean;
+    fitMode: 'contain' | 'cover';
+    showCaptions: boolean;
+    musicItemId?: string | null;
+    musicVolume?: number;
+  };
 }
 
 const DEFAULT_DESIGN1_PALETTE: CustomThemePaletteRecord = {
@@ -813,6 +825,55 @@ function sanitizeBatterySaverConfig(
   };
 }
 
+const VALID_SLIDESHOW_TRANSITIONS = new Set([
+  'fade',
+  'slide',
+  'zoom',
+  'ken_burns',
+  'blur',
+  'cut',
+]);
+
+function sanitizePhotoSlideshowOptions(
+  raw?: UserPreferencesRecord['photoSlideshow'] | null
+): NonNullable<UserPreferencesRecord['photoSlideshow']> {
+  const rawInterval = Number(raw?.intervalSec);
+  const intervalSec =
+    Number.isFinite(rawInterval) && rawInterval >= 2
+      ? Math.max(2, Math.min(120, Math.round(rawInterval)))
+      : 6;
+  const rawTransMs = Number(raw?.transitionDurationMs);
+  const transitionDurationMs =
+    Number.isFinite(rawTransMs) && rawTransMs >= 200
+      ? Math.max(200, Math.min(2500, Math.round(rawTransMs / 50) * 50))
+      : 700;
+  const transition = (
+    raw?.transition && VALID_SLIDESHOW_TRANSITIONS.has(raw.transition) ? raw.transition : 'fade'
+  ) as NonNullable<UserPreferencesRecord['photoSlideshow']>['transition'];
+  const fitMode: 'contain' | 'cover' = raw?.fitMode === 'cover' ? 'cover' : 'contain';
+  const rawVol = Number(raw?.musicVolume);
+  const musicVolume =
+    Number.isFinite(rawVol) && rawVol >= 0 && rawVol <= 1
+      ? Math.round(rawVol * 100) / 100
+      : 0.75;
+  const musicItemId =
+    typeof raw?.musicItemId === 'string' && raw.musicItemId.trim().length > 0
+      ? raw.musicItemId.trim().slice(0, 200)
+      : null;
+  return {
+    intervalSec,
+    kenBurns: raw?.kenBurns !== false,
+    transition,
+    transitionDurationMs,
+    shuffle: raw?.shuffle === true,
+    loop: raw?.loop !== false,
+    fitMode,
+    showCaptions: raw?.showCaptions !== false,
+    musicItemId,
+    musicVolume,
+  };
+}
+
 function normalizeHomeSectionOrder(incomingRaw?: unknown, allowTvSpotlight = false): HomeRowKey[] {
   const baseOrder = allowTvSpotlight ? DEFAULT_TV_HOME_ORDER : DEFAULT_HOME_ORDER;
   const validSet = new Set<HomeRowKey>(baseOrder);
@@ -993,6 +1054,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     calendarNotificationMode,
     filmNotificationMode,
     batterySaver: sanitizeBatterySaverConfig(input?.batterySaver),
+    photoSlideshow: sanitizePhotoSlideshowOptions(input?.photoSlideshow),
   };
 }
 
@@ -5923,6 +5985,8 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
         : existing?.filmNotificationMode,
     batterySaver:
       body.batterySaver !== undefined ? body.batterySaver : existing?.batterySaver,
+    photoSlideshow:
+      body.photoSlideshow !== undefined ? body.photoSlideshow : existing?.photoSlideshow,
   });
   store.users[username] = merged;
   writeJsonAtomic('preferences.json', store);

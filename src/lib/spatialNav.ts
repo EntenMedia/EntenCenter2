@@ -715,6 +715,7 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   }
 
   const inHeader = Boolean(scrollTarget.closest('header[data-app-header="true"]'));
+  const inHomeControls = Boolean(scrollTarget.closest('[data-dp-home-controls="true"]'));
   const headerBottom = inHeader ? 0 : getPinnedHeaderBottom(isTv);
   const topMargin = headerBottom > 0 ? headerBottom + 12 : isTv ? 12 : 16;
   const bottomMargin = isTv ? 14 : 16;
@@ -722,34 +723,72 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
 
   let frameTop = rect.top;
   let frameBottom = rect.bottom;
+  let deltaY = 0;
 
-  // Skip measuring full section height when the target itself is already vertically inside safe bounds
-  const targetOutsideVerticalSafe =
-    rect.top < topMargin || rect.bottom > vh - bottomMargin;
-  if (targetOutsideVerticalSafe) {
-    const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
-    if (
-      homeSection &&
-      (homeSection.dataset.dpTvGateLocked === 'true' ||
-        homeSection.querySelector('[data-dp-row-track="true"]'))
-    ) {
-      const secRect = homeSection.getBoundingClientRect();
-      if (secRect.height > 0 && secRect.height <= safeHeight) {
-        frameTop = Math.min(rect.top, secRect.top);
-        frameBottom = Math.max(rect.bottom, secRect.bottom);
+  const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
+
+  if (isTv && (inHeader || inHomeControls) && window.scrollY > 0) {
+    deltaY = -window.scrollY;
+  } else if (isTv && homeSection) {
+    const secRect = homeSection.getBoundingClientRect();
+    const entenRoot = homeSection.closest<HTMLElement>('[data-ententheke-root="true"]');
+    const firstHomeSection = entenRoot
+      ? entenRoot.querySelector<HTMLElement>('[data-dp-home-section="true"]')
+      : null;
+    const isFirstHomeSection = firstHomeSection === homeSection;
+
+    if (secRect.height > 0 && secRect.height <= safeHeight + 24) {
+      const bottomAtZero = secRect.bottom + window.scrollY;
+      if (isFirstHomeSection && bottomAtZero <= vh - bottomMargin + 10) {
+        deltaY = -window.scrollY;
+      } else {
+        const desiredTop = topMargin + Math.max(0, Math.round((safeHeight - secRect.height) * 0.5));
+        const rawDelta = secRect.top - desiredTop;
+        if (Math.abs(rawDelta) >= 2) {
+          deltaY = rawDelta;
+        }
+      }
+    } else {
+      // Section is taller than viewport (e.g. Frag die Ente with results): ensure focused target stays fully visible
+      if (rect.top - secRect.top <= safeHeight * 0.5 && secRect.top < topMargin && rect.bottom - secRect.top <= safeHeight) {
+        deltaY = secRect.top - topMargin;
+      } else if (frameTop < topMargin) {
+        deltaY = frameTop - topMargin;
+      } else if (frameBottom > vh - bottomMargin) {
+        const pushDown = frameBottom - (vh - bottomMargin);
+        const maxSafeDelta = Math.max(0, frameTop - topMargin);
+        deltaY = Math.min(pushDown, maxSafeDelta);
+        if (deltaY === 0 && rect.top < topMargin) {
+          deltaY = rect.top - topMargin;
+        }
       }
     }
-  }
+  } else {
+    // Skip measuring full section height when the target itself is already vertically inside safe bounds
+    const targetOutsideVerticalSafe =
+      rect.top < topMargin || rect.bottom > vh - bottomMargin;
+    if (targetOutsideVerticalSafe && homeSection) {
+      if (
+        homeSection.dataset.dpTvGateLocked === 'true' ||
+        homeSection.querySelector('[data-dp-row-track="true"]')
+      ) {
+        const secRect = homeSection.getBoundingClientRect();
+        if (secRect.height > 0 && secRect.height <= safeHeight) {
+          frameTop = Math.min(rect.top, secRect.top);
+          frameBottom = Math.max(rect.bottom, secRect.bottom);
+        }
+      }
+    }
 
-  let deltaY = 0;
-  if (frameTop < topMargin) {
-    deltaY = frameTop - topMargin;
-  } else if (frameBottom > vh - bottomMargin) {
-    const pushDown = frameBottom - (vh - bottomMargin);
-    const maxSafeDelta = Math.max(0, frameTop - topMargin);
-    deltaY = Math.min(pushDown, maxSafeDelta);
-    if (deltaY === 0 && rect.top < topMargin) {
-      deltaY = rect.top - topMargin;
+    if (frameTop < topMargin) {
+      deltaY = frameTop - topMargin;
+    } else if (frameBottom > vh - bottomMargin) {
+      const pushDown = frameBottom - (vh - bottomMargin);
+      const maxSafeDelta = Math.max(0, frameTop - topMargin);
+      deltaY = Math.min(pushDown, maxSafeDelta);
+      if (deltaY === 0 && rect.top < topMargin) {
+        deltaY = rect.top - topMargin;
+      }
     }
   }
 

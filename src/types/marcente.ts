@@ -904,6 +904,7 @@ export interface UserPreferences {
   calendarNotificationMode?: CalendarNotificationMode;
   filmNotificationMode?: FilmNotificationMode;
   batterySaver?: BatterySaverConfig;
+  photoSlideshow?: PhotoSlideshowOptions;
 }
 
 export function resolveCalendarNotificationSettings(
@@ -991,6 +992,18 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   calendarNotificationMode: 'favorites_all',
   filmNotificationMode: 'favorites',
   batterySaver: DEFAULT_BATTERY_SAVER_CONFIG,
+  photoSlideshow: {
+    intervalSec: 6,
+    kenBurns: true,
+    transition: 'fade',
+    transitionDurationMs: 700,
+    shuffle: false,
+    loop: true,
+    fitMode: 'contain',
+    showCaptions: true,
+    musicItemId: null,
+    musicVolume: 0.75,
+  },
 };
 
 export interface NasStorageStats {
@@ -2116,10 +2129,97 @@ export interface ExternalSubtitleSearchResult {
   downloadUrl: string;
 }
 
+export type PhotoSlideshowTransition =
+  | 'fade'
+  | 'slide'
+  | 'zoom'
+  | 'ken_burns'
+  | 'blur'
+  | 'cut';
+
+export type PhotoSlideshowFitMode = 'contain' | 'cover';
+
 export interface PhotoSlideshowOptions {
   intervalSec: number;
   kenBurns: boolean;
-  transition: 'fade' | 'slide';
+  transition: PhotoSlideshowTransition;
+  transitionDurationMs: number;
   shuffle: boolean;
+  loop: boolean;
+  fitMode: PhotoSlideshowFitMode;
+  showCaptions: boolean;
   musicItemId?: string | null;
+  musicVolume?: number;
 }
+
+export const DEFAULT_PHOTO_SLIDESHOW_OPTIONS: PhotoSlideshowOptions = {
+  intervalSec: 6,
+  kenBurns: true,
+  transition: 'fade',
+  transitionDurationMs: 700,
+  shuffle: false,
+  loop: true,
+  fitMode: 'contain',
+  showCaptions: true,
+  musicItemId: null,
+  musicVolume: 0.75,
+};
+
+const VALID_SLIDESHOW_TRANSITIONS = new Set<PhotoSlideshowTransition>([
+  'fade',
+  'slide',
+  'zoom',
+  'ken_burns',
+  'blur',
+  'cut',
+]);
+
+export function normalizePhotoSlideshowOptions(
+  raw?: Partial<PhotoSlideshowOptions> | null
+): PhotoSlideshowOptions {
+  const rawInterval = Number(raw?.intervalSec);
+  const intervalSec =
+    Number.isFinite(rawInterval) && rawInterval >= 2
+      ? Math.max(2, Math.min(120, Math.round(rawInterval)))
+      : DEFAULT_PHOTO_SLIDESHOW_OPTIONS.intervalSec;
+
+  const rawTransMs = Number(raw?.transitionDurationMs);
+  const transitionDurationMs =
+    Number.isFinite(rawTransMs) && rawTransMs >= 200
+      ? Math.max(200, Math.min(2500, Math.round(rawTransMs / 50) * 50))
+      : DEFAULT_PHOTO_SLIDESHOW_OPTIONS.transitionDurationMs;
+
+  const transition: PhotoSlideshowTransition =
+    raw?.transition && VALID_SLIDESHOW_TRANSITIONS.has(raw.transition)
+      ? raw.transition
+      : DEFAULT_PHOTO_SLIDESHOW_OPTIONS.transition;
+
+  const fitMode: PhotoSlideshowFitMode =
+    raw?.fitMode === 'cover' ? 'cover' : 'contain';
+
+  const rawVol = Number(raw?.musicVolume);
+  const musicVolume =
+    Number.isFinite(rawVol) && rawVol >= 0 && rawVol <= 1
+      ? Math.round(rawVol * 100) / 100
+      : DEFAULT_PHOTO_SLIDESHOW_OPTIONS.musicVolume ?? 0.75;
+
+  const musicItemId =
+    typeof raw?.musicItemId === 'string' && raw.musicItemId.trim().length > 0
+      ? raw.musicItemId.trim().slice(0, 200)
+      : null;
+
+  return {
+    intervalSec,
+    kenBurns:
+      raw?.kenBurns !== undefined ? Boolean(raw.kenBurns) : transition === 'ken_burns' || true,
+    transition,
+    transitionDurationMs,
+    shuffle: raw?.shuffle === true,
+    loop: raw?.loop !== false,
+    fitMode,
+    showCaptions: raw?.showCaptions !== false,
+    musicItemId,
+    musicVolume,
+  };
+}
+
