@@ -18,4 +18,12 @@
     <string name="action_close">Schließen</string>
     <string name="action_save">Speichern</string>
     <string name="action_cancel">Abbrechen</string>
+    <string name="widget_small_label">EntenCenter · Kompakt</string>
+    <string name="widget_small_desc">Kompaktes Widget zum direkten Weiterschauen oder Schnellstart.</string>
+    <string name="widget_large_label">EntenCenter · Übersicht (Groß)</string>
+    <string name="widget_large_desc">Großes Widget mit bis zu vier aktuellen Filmen, Serien und Weiterschauen-Titeln.</string>
+    <string name="widget_player_label">EntenCenter · Player-Steuerung</string>
+    <string name="widget_player_desc">Direkte Wiedergabesteuerung mit Zurück, Play/Pause und Weiter.</string>
+    <string name="widget_category_label">EntenCenter · Filme, Serien &amp; Weiter schauen</string>
+    <string name="widget_category_desc">Wähle direkt im Widget zwischen Weiter schauen, Filmen und Serien.</string>
 </resources>

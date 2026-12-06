@@ -2098,7 +2098,7 @@ export interface NasMusicPlaylist {
   updatedAt: string;
 }
 
-export type SleepTimerMode = 'off' | '15' | '30' | '45' | '60' | '90' | 'end_of_item';
+export type SleepTimerMode = 'off' | '15' | '30' | '45' | '60' | '90' | 'end_of_item' | 'clock';
 
 export interface ExternalSubtitleCue {
   startSec: number;

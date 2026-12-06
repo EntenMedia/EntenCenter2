@@ -254,6 +254,7 @@ interface AndroidBridgeWindow extends Window {
     setBackgroundAudioActive?: (active: boolean) => void;
     updateMediaSessionMetadata?: (payloadJson: string) => void;
     syncTvWatchNext?: (payloadJson: string) => boolean;
+    syncAndroidWidgets?: (payloadJson: string) => boolean;
     consumePendingDeepLinkMediaId?: () => string;
     createLocalTvRemoteSession?: () => string;
     pollLocalTvRemoteEvents?: (code: string, afterSeq: number) => string;
@@ -6891,6 +6892,7 @@ export function setNativeBackgroundAudioActive(active: boolean): void {
 }
 
 export function updateNativeMediaSession(payload: {
+  mediaId?: string;
   title: string;
   subtitle?: string;
   coverUrl?: string;
@@ -6903,6 +6905,27 @@ export function updateNativeMediaSession(payload: {
     getEntenBridge()?.updateMediaSessionMetadata?.(JSON.stringify(payload));
   } catch {
     // ignore
+  }
+}
+
+export interface NativeWidgetMediaEntry {
+  id: string;
+  title: string;
+  subtitle: string;
+  kind: string;
+  progressPct: number;
+}
+
+export function syncNativeAndroidWidgets(payload: {
+  continueWatching: NativeWidgetMediaEntry[];
+  movies: NativeWidgetMediaEntry[];
+  series: NativeWidgetMediaEntry[];
+  totalCount: number;
+}): boolean {
+  try {
+    return getEntenBridge()?.syncAndroidWidgets?.(JSON.stringify(payload)) === true;
+  } catch {
+    return false;
   }
 }
 

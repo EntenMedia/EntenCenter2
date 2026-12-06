@@ -21,6 +21,7 @@
 -keep class de.entencenter.app.LocalMediaProxyServer$* { *; }
 -keep class de.entencenter.app.NetworkToolsHelper { *; }
 -keep class de.entencenter.app.NetworkToolsHelper$* { *; }
+-keep class de.entencenter.app.widget.** { *; }
 
 # Media3 & NextLib FFmpeg Software-Decoder im Release-Build schützen
 -keep class androidx.media3.decoder.** { *; }

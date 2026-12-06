@@ -192,6 +192,7 @@ import {
   runLocalBridgeAskDuckSearch,
   saveLocalBridgeCatalog,
   saveLocalBridgeCollections,
+  syncNativeAndroidWidgets,
   syncNativeTvWatchNext,
   saveLocalBridgePathSettings,
   saveLocalBridgeScanSettings,
@@ -6649,6 +6650,103 @@ export default function App() {
     syncNativeTvWatchNext(continueItems);
   }, [token, user, displayInfo.isTv, libraryItems]);
 
+  // Android-Startbildschirm-Widgets mit aktuellen FSK-gefilterten Inhalten versorgen
+  useEffect(() => {
+    if (!token || !user || !isNativeAndroidShell()) return;
+    const fsk = user.fskLimit ?? 18;
+    const allowed = libraryItems.filter((it) => Number(it.fsk ?? 0) <= fsk);
+
+    const calcProgressPct = (it: NasMediaItem): number => {
+      if (it.kind === 'series') {
+        const eps = it.episodes ?? [];
+        if (eps.length > 0) {
+          const watchedCount = eps.filter((ep) => ep.watched).length;
+          return Math.min(100, Math.max(0, Math.round((watchedCount / eps.length) * 100)));
+        }
+        return 0;
+      }
+      if (it.totalDurationMinutes > 0 && it.watchedMinutes > 0) {
+        return Math.min(100, Math.max(1, Math.round((it.watchedMinutes / it.totalDurationMinutes) * 100)));
+      }
+      return 0;
+    };
+
+    const formatWidgetSub = (it: NasMediaItem): string => {
+      if (it.kind === 'series' && it.currentEpisode) {
+        return `S${String(it.currentEpisode.season).padStart(2, '0')}E${String(
+          it.currentEpisode.episode
+        ).padStart(2, '0')} · ${it.currentEpisode.title}`;
+      }
+      return [it.year ? String(it.year) : '', it.genre].filter(Boolean).join(' · ') || 'EntenCenter NAS';
+    };
+
+    const continueWatching = allowed
+      .filter((it) => {
+        if (it.kind !== 'movie' && it.kind !== 'series' && it.kind !== 'video') return false;
+        if (it.kind === 'series') {
+          const eps = it.episodes ?? [];
+          return eps.some((ep) => ep.watched) && eps.some((ep) => !ep.watched);
+        }
+        return (
+          it.totalDurationMinutes > 0 &&
+          it.watchedMinutes > 0 &&
+          it.watchedMinutes < it.totalDurationMinutes * 0.95
+        );
+      })
+      .sort((a, b) => {
+        const tsA = Date.parse(a.lastWatchedAt || a.watchUpdatedAt || '') || 0;
+        const tsB = Date.parse(b.lastWatchedAt || b.watchUpdatedAt || '') || 0;
+        return tsB - tsA;
+      })
+      .slice(0, 6)
+      .map((it) => ({
+        id: it.id,
+        title: it.title,
+        subtitle: formatWidgetSub(it),
+        kind: it.kind,
+        progressPct: calcProgressPct(it),
+      }));
+
+    const movies = allowed
+      .filter((it) => it.kind === 'movie')
+      .sort((a, b) => {
+        const tsA = Date.parse(a.lastWatchedAt || a.addedAt || '') || 0;
+        const tsB = Date.parse(b.lastWatchedAt || b.addedAt || '') || 0;
+        return tsB - tsA;
+      })
+      .slice(0, 6)
+      .map((it) => ({
+        id: it.id,
+        title: it.title,
+        subtitle: formatWidgetSub(it),
+        kind: it.kind,
+        progressPct: calcProgressPct(it),
+      }));
+
+    const series = allowed
+      .filter((it) => it.kind === 'series')
+      .sort((a, b) => {
+        const tsA = Date.parse(a.lastWatchedAt || a.addedAt || '') || 0;
+        const tsB = Date.parse(b.lastWatchedAt || b.addedAt || '') || 0;
+        return tsB - tsA;
+      })
+      .slice(0, 6)
+      .map((it) => ({
+        id: it.id,
+        title: it.title,
+        subtitle: formatWidgetSub(it),
+        kind: it.kind,
+        progressPct: calcProgressPct(it),
+      }));
+
+    syncNativeAndroidWidgets({
+      continueWatching,
+      movies,
+      series,
+      totalCount: allowed.length,
+    });
+  }, [token, user, libraryItems]);
+
   useEffect(() => {
     if (!token || !user || libraryItems.length === 0) return;
     const launchMediaId = (mediaId: string | null | undefined) => {
@@ -10749,7 +10847,9 @@ export default function App() {
                     <span>
                       {miniPlayerState.sleepMode === 'end_of_item'
                         ? 'Ende'
-                        : `${Math.max(1, Math.ceil((miniPlayerState.sleepRemainingSec ?? 60) / 60))}m`}
+                        : miniPlayerState.sleepMode === 'clock' && miniPlayerState.sleepTargetTimeLabel
+                          ? `bis ${miniPlayerState.sleepTargetTimeLabel}`
+                          : `${Math.max(1, Math.ceil((miniPlayerState.sleepRemainingSec ?? 60) / 60))}m`}
                     </span>
                   </span>
                 )}

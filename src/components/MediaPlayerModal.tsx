@@ -44,6 +44,7 @@ import {
   Repeat,
   Repeat1,
   LightbulbOff,
+  Clock,
 } from 'lucide-react';
 import {
   DEFAULT_USER_PREFERENCES,
@@ -305,9 +306,47 @@ function formatSubtitleOffset(offsetSec: number): string {
 
 function formatSleepCountdown(seconds: number): string {
   const abs = Math.max(0, Math.floor(seconds));
-  const mins = Math.floor(abs / 60);
+  const hours = Math.floor(abs / 3600);
+  const mins = Math.floor((abs % 3600) / 60);
   const secs = abs % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
   return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatClockHHMM(date: Date): string {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+function getDefaultSleepClockString(offsetMinutes = 30): string {
+  return formatClockHHMM(new Date(Date.now() + offsetMinutes * 60_000));
+}
+
+function shiftClockHHMM(hhmm: string, deltaMinutes: number): string {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  const baseMins = match
+    ? Math.min(23, Math.max(0, Number(match[1]))) * 60 + Math.min(59, Math.max(0, Number(match[2])))
+    : new Date().getHours() * 60 + new Date().getMinutes();
+  const next = ((baseMins + deltaMinutes) % 1440 + 1440) % 1440;
+  const h = Math.floor(next / 60);
+  const m = next % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function getUpcomingHalfHourClockTargets(count = 4): string[] {
+  const now = new Date();
+  const curMins = now.getHours() * 60 + now.getMinutes();
+  let slot = Math.ceil((curMins + 5) / 30) * 30;
+  const out: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const wrapped = ((slot % 1440) + 1440) % 1440;
+    const h = Math.floor(wrapped / 60);
+    const m = wrapped % 60;
+    out.push(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
+    slot += 30;
+  }
+  return out;
 }
 
 function formatSeekBadge(seconds: number): string {
@@ -451,6 +490,7 @@ export interface MiniPlayerLiveState {
   durationSec: number;
   sleepRemainingSec: number | null;
   sleepMode: SleepTimerMode;
+  sleepTargetTimeLabel?: string | null;
 }
 
 interface MediaPlayerModalProps {
@@ -645,6 +685,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   sleepTimerModeRef.current = sleepTimerMode;
   const [sleepTimerEndMs, setSleepTimerEndMs] = useState<number | null>(null);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [sleepTargetTimeLabel, setSleepTargetTimeLabel] = useState<string | null>(null);
+  const [sleepClockInput, setSleepClockInput] = useState<string>(() => getDefaultSleepClockString(30));
   const [sleepTurnOffLights, setSleepTurnOffLights] = useState<boolean>(false);
 
   // Skip Intro & Next Episode Countdown state
@@ -3296,6 +3338,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       ? `S${String(item.currentEpisode.season).padStart(2, '0')}E${String(item.currentEpisode.episode).padStart(2, '0')} · ${item.currentEpisode.title}`
       : item.director || item.studio || item.genre || 'EntenCenter NAS';
     updateNativeMediaSession({
+      mediaId: item.id,
       title: item.title,
       subtitle: subtitleLabel,
       coverUrl: activeFrameUrl || undefined,
@@ -3323,7 +3366,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     const handleSessionAction = (ev: Event) => {
       const detail = (ev as CustomEvent<{ action?: string; positionSec?: number }>).detail;
       if (!detail?.action) return;
-      if (detail.action === 'play') {
+      if (detail.action === 'toggle') {
+        handleTogglePlayPause();
+      } else if (detail.action === 'play') {
         if (!isPlayingRef.current) handleTogglePlayPause();
       } else if (detail.action === 'pause') {
         if (isPlayingRef.current) handleTogglePlayPause();
@@ -3364,18 +3409,48 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
   }, [handleTogglePlayPause, handleSeekAbsolute, onPlayPrevious]);
 
-  // Sleep Timer Auswahl & Ablauf inkl. Sanftem Ausblenden + Smart Home Lichter aus
+  // Sleep Timer Auswahl (Dauer, Titelende oder feste Endzeit) inkl. Smart Home Lichter aus
   const selectSleepTimer = useCallback((mode: SleepTimerMode) => {
     setSleepTimerMode(mode);
     if (mode === 'off' || mode === 'end_of_item') {
       setSleepTimerEndMs(null);
       setSleepRemainingSec(null);
-    } else {
+      setSleepTargetTimeLabel(null);
+    } else if (mode !== 'clock') {
       const mins = Number(mode);
       const endMs = Date.now() + mins * 60_000;
       setSleepTimerEndMs(endMs);
       setSleepRemainingSec(mins * 60);
+      setSleepTargetTimeLabel(formatClockHHMM(new Date(endMs)));
     }
+  }, []);
+
+  const selectSleepTimerClockEnd = useCallback((rawHHMM: string) => {
+    const match = /^(\d{1,2}):(\d{2})$/.exec(rawHHMM.trim());
+    if (!match) return;
+    const hours = Math.min(23, Math.max(0, Number(match[1])));
+    const minutes = Math.min(59, Math.max(0, Number(match[2])));
+    const formatted = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+    const now = new Date();
+    const target = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate(),
+      hours,
+      minutes,
+      0,
+      0
+    );
+    if (target.getTime() <= now.getTime()) {
+      target.setDate(target.getDate() + 1);
+    }
+    const endMs = target.getTime();
+    const remSec = Math.max(1, Math.ceil((endMs - now.getTime()) / 1000));
+    setSleepClockInput(formatted);
+    setSleepTimerMode('clock');
+    setSleepTargetTimeLabel(formatted);
+    setSleepTimerEndMs(endMs);
+    setSleepRemainingSec(remSec);
   }, []);
 
   const cycleSleepTimerQuick = useCallback(() => {
@@ -3388,6 +3463,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setSleepTimerMode('off');
     setSleepTimerEndMs(null);
     setSleepRemainingSec(null);
+    setSleepTargetTimeLabel(null);
     pauseAllInternalPlayback();
     if (sleepTurnOffLights) {
       void onTurnOffSmartHomeLights?.();
@@ -3610,8 +3686,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       durationSec: totalActiveSec,
       sleepRemainingSec,
       sleepMode: sleepTimerMode,
+      sleepTargetTimeLabel,
     });
-  }, [onMiniPlayerStateChange, isPlaying, elapsedActiveSec, totalActiveSec, sleepRemainingSec, sleepTimerMode]);
+  }, [
+    onMiniPlayerStateChange,
+    isPlaying,
+    elapsedActiveSec,
+    totalActiveSec,
+    sleepRemainingSec,
+    sleepTimerMode,
+    sleepTargetTimeLabel,
+  ]);
 
   const scheduleWebVideoHealthCheck = useCallback(
     (videoEl: HTMLVideoElement) => {
@@ -4941,7 +5026,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   <span className="font-mono text-[11px] tabular-nums">
                     {sleepTimerMode === 'end_of_item'
                       ? 'Ende'
-                      : formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}
+                      : sleepTimerMode === 'clock' && sleepTargetTimeLabel
+                        ? `bis ${sleepTargetTimeLabel}`
+                        : formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}
                   </span>
                 )}
               </button>
@@ -5936,17 +6023,105 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#121722] border border-slate-800">
                     <div className="flex items-center gap-2 text-xs">
-                      <Moon className="w-4 h-4 text-indigo-300" />
+                      <Moon className="w-4 h-4 text-indigo-300 shrink-0" />
                       <span className="font-semibold text-white">
                         {sleepTimerMode === 'off'
                           ? 'Sleep-Timer deaktiviert'
                           : sleepTimerMode === 'end_of_item'
                             ? 'Stoppt automatisch nach Ende des aktuellen Titels'
-                            : `Wiedergabe pausiert in ${formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}`}
+                            : sleepTimerMode === 'clock' && sleepTargetTimeLabel
+                              ? `Stoppt um ${sleepTargetTimeLabel} Uhr (noch ${formatSleepCountdown(sleepRemainingSec ?? 0)})`
+                              : `Wiedergabe pausiert in ${formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}${sleepTargetTimeLabel ? ` (um ${sleepTargetTimeLabel} Uhr)` : ''}`}
                       </span>
                     </div>
                   </div>
 
+                  {/* Feste Endzeit (Uhrzeit) */}
+                  <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span className="text-xs font-semibold text-white">
+                          Endzeit per Uhrzeit festlegen
+                        </span>
+                      </div>
+                      {sleepTimerMode === 'clock' && sleepTargetTimeLabel && (
+                        <span className="text-[11px] font-mono text-amber-300">
+                          Aktiv: {sleepTargetTimeLabel} Uhr
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const shifted = shiftClockHHMM(sleepClockInput, -15);
+                          setSleepClockInput(shifted);
+                          if (sleepTimerMode === 'clock') {
+                            selectSleepTimerClockEnd(shifted);
+                          }
+                        }}
+                        className={`${focusRingClass} min-h-[42px] px-3 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 transition-colors`}
+                      >
+                        -15 Min
+                      </button>
+
+                      <input
+                        type="time"
+                        aria-label="Sleep-Timer Endzeit"
+                        value={sleepClockInput}
+                        onChange={(e) => setSleepClockInput(e.target.value)}
+                        style={{ colorScheme: 'dark' }}
+                        className={`${focusRingClass} min-h-[42px] px-3 rounded-xl bg-[#0B0E14] border border-slate-700 text-sm font-mono font-semibold text-white`}
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const shifted = shiftClockHHMM(sleepClockInput, 15);
+                          setSleepClockInput(shifted);
+                          if (sleepTimerMode === 'clock') {
+                            selectSleepTimerClockEnd(shifted);
+                          }
+                        }}
+                        className={`${focusRingClass} min-h-[42px] px-3 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 transition-colors`}
+                      >
+                        +15 Min
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => selectSleepTimerClockEnd(sleepClockInput)}
+                        className={`${focusRingClass} min-h-[42px] px-4 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold transition-colors`}
+                      >
+                        Endzeit aktivieren
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-2 pt-1">
+                      {getUpcomingHalfHourClockTargets(4).map((hhmm) => {
+                        const isSelectedClock =
+                          sleepTimerMode === 'clock' && sleepTargetTimeLabel === hhmm;
+                        return (
+                          <button
+                            key={hhmm}
+                            type="button"
+                            onClick={() => selectSleepTimerClockEnd(hhmm)}
+                            className={`${focusRingClass} min-h-[38px] px-2 py-1.5 rounded-xl border font-mono text-xs font-semibold transition-colors ${
+                              isSelectedClock
+                                ? 'bg-amber-400/20 border-amber-400 text-amber-200'
+                                : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200'
+                            }`}
+                          >
+                            {hhmm}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Schnellwahl nach Minuten oder Titelende */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {(
                       [

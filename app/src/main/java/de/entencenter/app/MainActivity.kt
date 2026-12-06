@@ -118,6 +118,7 @@ import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import de.entencenter.app.widget.EntenWidgetStore
 
 @OptIn(androidx.media3.common.util.UnstableApi::class)
 class MainActivity : ComponentActivity() {
@@ -137,8 +138,10 @@ class MainActivity : ComponentActivity() {
         private const val APP_HOST = "app.entencenter.local"
         private const val MEDIA_CHANNEL_ID = "entencenter_playback_channel"
         private const val MEDIA_NOTIFICATION_ID = 4041
-        private const val ACTION_MEDIA_CONTROL = "de.entencenter.app.ACTION_MEDIA_CONTROL"
-        private const val EXTRA_MEDIA_CMD = "cmd"
+        internal const val ACTION_MEDIA_CONTROL = "de.entencenter.app.ACTION_MEDIA_CONTROL"
+        internal const val EXTRA_MEDIA_CMD = "cmd"
+        @Volatile
+        internal var isMainActivityAlive: Boolean = false
     }
 
     private lateinit var rootContainer: FrameLayout
@@ -383,6 +386,7 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isMainActivityAlive = true
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.parseColor("#030818")
@@ -791,6 +795,8 @@ class MainActivity : ComponentActivity() {
         val isPlaying = obj.optBoolean("isPlaying", false)
         val posMs = (obj.optDouble("positionSec", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
         val durMs = (obj.optDouble("durationSec", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+
+        runCatching { EntenWidgetStore.savePlayerState(applicationContext, payloadJson) }
 
         mainHandler.post {
             if (isDestroyed || isFinishing) return@post
@@ -1238,6 +1244,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        isMainActivityAlive = false
+        runCatching { EntenWidgetStore.setOptimisticPlaying(applicationContext, false) }
         cancelBackLongPressTimer()
         backKeyDownTracking = false
         backLongPressTriggered = false
@@ -3264,5 +3272,12 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun pollLocalTvRemoteEvents(code: String?, afterSeq: Long): String =
             localProxyServer.pollTvRemoteEvents(code ?: "", afterSeq)
+
+        @Keep
+        @JavascriptInterface
+        fun syncAndroidWidgets(payloadJson: String?): Boolean {
+            val clean = payloadJson?.trim() ?: return false
+            return EntenWidgetStore.saveSnapshot(applicationContext, clean)
+        }
     }
 }
