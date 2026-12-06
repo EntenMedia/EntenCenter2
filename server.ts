@@ -62,10 +62,16 @@ import type {
   NasScanFolderSettings,
   NasSecurityCertificateInfo,
   NetworkDiagnosticFinding,
+  MediaChapterItem,
   NetworkHopEntry,
   NetworkPortProbeEntry,
   PhotoExifInfo,
+  PlayerNightMode,
+  PlayerSubtitleBg,
+  PlayerSubtitleColor,
+  PlayerSubtitleSize,
   ProfileFolderInfo,
+  SceneBookmarkItem,
   UniversalNasProbeResponse,
   WatchTogetherParticipant,
   WatchTogetherRoomState,
@@ -80,6 +86,7 @@ import {
   parseId3MetadataFromBuffer,
   parseImageMetadataFromBuffer,
   parseLrcContent,
+  parseMp4ChaptersFromBuffer,
 } from './src/server/mediaMetadataReader.ts';
 
 const execFileAsync = promisify(execFile);
@@ -623,6 +630,10 @@ interface UserPreferencesRecord {
   playerMobileEnhanceFilter?: 'sharpen' | 'contrast';
   playerEqualizerPreset?: PlayerEqualizerPresetId;
   playerEqualizerCustomBands?: number[];
+  playerNightMode?: PlayerNightMode;
+  playerSubtitleSize?: PlayerSubtitleSize;
+  playerSubtitleBg?: PlayerSubtitleBg;
+  playerSubtitleColor?: PlayerSubtitleColor;
   playerCrossfadeSec?: number;
   playerShowSkipIntro?: boolean;
   playerAutoNextCountdownSec?: number;
@@ -1037,6 +1048,26 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
       ? (input.playerEqualizerPreset as PlayerEqualizerPresetId)
       : 'off';
   const playerEqualizerCustomBands = normalizeEqualizerBands(input?.playerEqualizerCustomBands);
+  const playerNightMode: PlayerNightMode =
+    input?.playerNightMode === 'voice' || input?.playerNightMode === 'night'
+      ? input.playerNightMode
+      : 'off';
+  const playerSubtitleSize: PlayerSubtitleSize =
+    input?.playerSubtitleSize === 'small' ||
+    input?.playerSubtitleSize === 'large' ||
+    input?.playerSubtitleSize === 'xlarge'
+      ? input.playerSubtitleSize
+      : 'medium';
+  const playerSubtitleBg: PlayerSubtitleBg =
+    input?.playerSubtitleBg === 'none' ||
+    input?.playerSubtitleBg === 'soft' ||
+    input?.playerSubtitleBg === 'box'
+      ? input.playerSubtitleBg
+      : 'dark';
+  const playerSubtitleColor: PlayerSubtitleColor =
+    input?.playerSubtitleColor === 'amber' || input?.playerSubtitleColor === 'cyan'
+      ? input.playerSubtitleColor
+      : 'white';
   const rawCrossfade = Number(input?.playerCrossfadeSec);
   const playerCrossfadeSec = [0, 2, 4, 6, 8].includes(rawCrossfade) ? rawCrossfade : 0;
   const playerShowSkipIntro = input?.playerShowSkipIntro !== false;
@@ -1070,6 +1101,10 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerMobileEnhanceFilter,
     playerEqualizerPreset,
     playerEqualizerCustomBands,
+    playerNightMode,
+    playerSubtitleSize,
+    playerSubtitleBg,
+    playerSubtitleColor,
     playerCrossfadeSec,
     playerShowSkipIntro,
     playerAutoNextCountdownSec,
@@ -5991,6 +6026,30 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.playerEqualizerCustomBands !== undefined
         ? body.playerEqualizerCustomBands
         : existing?.playerEqualizerCustomBands,
+    playerNightMode:
+      body.playerNightMode !== undefined ? body.playerNightMode : existing?.playerNightMode,
+    playerSubtitleSize:
+      body.playerSubtitleSize !== undefined
+        ? body.playerSubtitleSize
+        : existing?.playerSubtitleSize,
+    playerSubtitleBg:
+      body.playerSubtitleBg !== undefined ? body.playerSubtitleBg : existing?.playerSubtitleBg,
+    playerSubtitleColor:
+      body.playerSubtitleColor !== undefined
+        ? body.playerSubtitleColor
+        : existing?.playerSubtitleColor,
+    playerCrossfadeSec:
+      body.playerCrossfadeSec !== undefined
+        ? body.playerCrossfadeSec
+        : existing?.playerCrossfadeSec,
+    playerShowSkipIntro:
+      body.playerShowSkipIntro !== undefined
+        ? body.playerShowSkipIntro
+        : existing?.playerShowSkipIntro,
+    playerAutoNextCountdownSec:
+      body.playerAutoNextCountdownSec !== undefined
+        ? body.playerAutoNextCountdownSec
+        : existing?.playerAutoNextCountdownSec,
     calendarSeriesStartsScope:
       body.calendarSeriesStartsScope !== undefined
         ? body.calendarSeriesStartsScope
@@ -7856,6 +7915,214 @@ app.post('/api/nas/media/:id/lyrics', requireNasAuth, (req: AuthedRequest, res: 
     rawText,
     cues: parsedLrc.cues,
   });
+});
+
+function buildUserBookmarkStoreKey(
+  username: string,
+  mediaId: string,
+  season?: unknown,
+  episode?: unknown
+): string {
+  const s = Number(season);
+  const e = Number(episode);
+  if (Number.isInteger(s) && s > 0 && Number.isInteger(e) && e > 0) {
+    return `${username}::${mediaId}::S${s}E${e}`;
+  }
+  return `${username}::${mediaId}`;
+}
+
+async function probeChaptersForCatalogItem(
+  item: NasLibraryRecord,
+  username: string
+): Promise<{ chapters: MediaChapterItem[]; source: 'ffprobe' | 'mp4' | 'none' }> {
+  let localFilePath: string | null = null;
+  if (item.uploadedFileName) {
+    const candidate = resolveSafeUploadPath(item.uploadedFileName);
+    if (candidate && fs.existsSync(candidate)) {
+      localFilePath = candidate;
+    }
+  } else if (
+    item.nasPath &&
+    !/^smb:\/\//i.test(item.nasPath.trim()) &&
+    fs.existsSync(item.nasPath.trim())
+  ) {
+    try {
+      const resolvedNasPath = path.resolve(item.nasPath.trim());
+      if (fs.statSync(resolvedNasPath).isFile()) {
+        localFilePath = resolvedNasPath;
+      }
+    } catch {
+      localFilePath = null;
+    }
+  }
+
+  if (localFilePath) {
+    const ffprobeBin = fs.existsSync('/usr/bin/ffprobe') ? '/usr/bin/ffprobe' : 'ffprobe';
+    try {
+      const { stdout } = await execFileAsync(
+        ffprobeBin,
+        ['-v', 'quiet', '-print_format', 'json', '-show_chapters', localFilePath],
+        { timeout: 3500, maxBuffer: 512 * 1024 }
+      );
+      const parsed = JSON.parse(stdout || '{}') as {
+        chapters?: Array<{
+          id?: number | string;
+          start_time?: string | number;
+          end_time?: string | number;
+          tags?: { title?: string };
+        }>;
+      };
+      if (Array.isArray(parsed.chapters) && parsed.chapters.length > 0) {
+        const chapters: MediaChapterItem[] = parsed.chapters
+          .map((ch, idx): MediaChapterItem | null => {
+            const startSec = Number(ch.start_time ?? 0);
+            const endSec = ch.end_time !== undefined ? Number(ch.end_time) : undefined;
+            if (!Number.isFinite(startSec) || startSec < 0) return null;
+            return {
+              id: `ffp-${ch.id ?? idx + 1}`,
+              title: (ch.tags?.title || '').trim() || `Kapitel ${idx + 1}`,
+              startSec: Math.round(startSec * 10) / 10,
+              ...(endSec !== undefined && Number.isFinite(endSec) && endSec > startSec
+                ? { endSec: Math.round(endSec * 10) / 10 }
+                : {}),
+              source: 'file',
+            };
+          })
+          .filter((entry): entry is MediaChapterItem => entry !== null)
+          .sort((a, b) => a.startSec - b.startSec);
+        if (chapters.length > 0) {
+          return { chapters, source: 'ffprobe' };
+        }
+      }
+    } catch {
+      // ffprobe nicht verfügbar oder Format ohne Kapitel -> auf MP4 Header-Parser zurückfallen
+    }
+  }
+
+  const headBuf = await readHeadBytesForCatalogItem(item, username, 262144).catch(() => null);
+  if (headBuf) {
+    const mp4Chapters = parseMp4ChaptersFromBuffer(headBuf);
+    if (mp4Chapters.length > 0) {
+      return { chapters: mp4Chapters, source: 'mp4' };
+    }
+  }
+
+  return { chapters: [], source: 'none' };
+}
+
+app.get('/api/nas/media/:id/chapters', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const item = catalog.find((entry) => entry.id === req.params.id);
+  if (!item) {
+    res.status(404).json({ error: 'Katalogeintrag nicht gefunden.' });
+    return;
+  }
+  if (normalizeFskLimit(item.fsk, 0) > getUserFskLimit(username)) {
+    res.status(403).json({ error: 'Inhalt durch Altersfreigabe (FSK) gesperrt.' });
+    return;
+  }
+
+  const key = buildUserBookmarkStoreKey(
+    username,
+    item.id,
+    req.query.season,
+    req.query.episode
+  );
+  const store = readJsonFile<Record<string, SceneBookmarkItem[]>>('bookmarks.json', {});
+  const bookmarks = Array.isArray(store[key])
+    ? [...store[key]].sort((a, b) => a.timeSec - b.timeSec)
+    : [];
+
+  const probed = await probeChaptersForCatalogItem(item, username);
+  res.json({
+    ok: true,
+    chapters: probed.chapters,
+    bookmarks,
+    source: probed.source,
+  });
+});
+
+app.post('/api/nas/media/:id/bookmarks', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const item = catalog.find((entry) => entry.id === req.params.id);
+  if (!item) {
+    res.status(404).json({ error: 'Katalogeintrag nicht gefunden.' });
+    return;
+  }
+  if (normalizeFskLimit(item.fsk, 0) > getUserFskLimit(username)) {
+    res.status(403).json({ error: 'Inhalt durch Altersfreigabe (FSK) gesperrt.' });
+    return;
+  }
+
+  const body = (req.body || {}) as {
+    timeSec?: unknown;
+    label?: unknown;
+    season?: unknown;
+    episode?: unknown;
+  };
+  const rawTime = Number(body.timeSec);
+  if (!Number.isFinite(rawTime) || rawTime < 0 || rawTime > 86400) {
+    res.status(400).json({ error: 'Ungültige Zeitposition für das Szenen-Lesezeichen.' });
+    return;
+  }
+  const timeSec = Math.round(rawTime * 10) / 10;
+  const rawLabel =
+    typeof body.label === 'string' && body.label.trim()
+      ? body.label.trim().slice(0, 120)
+      : `Szene bei ${Math.floor(timeSec / 60)}:${String(Math.floor(timeSec % 60)).padStart(2, '0')}`;
+
+  const key = buildUserBookmarkStoreKey(username, item.id, body.season, body.episode);
+  const store = readJsonFile<Record<string, SceneBookmarkItem[]>>('bookmarks.json', {});
+  const existing = Array.isArray(store[key]) ? store[key] : [];
+  if (existing.length >= 60) {
+    res.status(400).json({ error: 'Maximal 60 Szenen-Lesezeichen pro Titel erlaubt.' });
+    return;
+  }
+
+  const bookmark: SceneBookmarkItem = {
+    id: `bm-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    timeSec,
+    label: rawLabel,
+    createdAt: new Date().toISOString(),
+  };
+
+  const nextList = [...existing, bookmark].sort((a, b) => a.timeSec - b.timeSec);
+  store[key] = nextList;
+  writeJsonAtomic('bookmarks.json', store, { allowShrink: true });
+  res.json({ ok: true, bookmark, bookmarks: nextList });
+});
+
+app.delete('/api/nas/media/:id/bookmarks/:bookmarkId', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const item = catalog.find((entry) => entry.id === req.params.id);
+  if (!item) {
+    res.status(404).json({ error: 'Katalogeintrag nicht gefunden.' });
+    return;
+  }
+  if (normalizeFskLimit(item.fsk, 0) > getUserFskLimit(username)) {
+    res.status(403).json({ error: 'Inhalt durch Altersfreigabe (FSK) gesperrt.' });
+    return;
+  }
+
+  const key = buildUserBookmarkStoreKey(
+    username,
+    item.id,
+    req.query.season,
+    req.query.episode
+  );
+  const store = readJsonFile<Record<string, SceneBookmarkItem[]>>('bookmarks.json', {});
+  const existing = Array.isArray(store[key]) ? store[key] : [];
+  const nextList = existing.filter((bm) => bm.id !== req.params.bookmarkId);
+  if (nextList.length === 0) {
+    delete store[key];
+  } else {
+    store[key] = nextList;
+  }
+  writeJsonAtomic('bookmarks.json', store, { allowShrink: true, allowEmptyOverwrite: true });
+  res.json({ ok: true, bookmarks: nextList });
 });
 
 // Toggle a movie or series in the user's NAS Watch List

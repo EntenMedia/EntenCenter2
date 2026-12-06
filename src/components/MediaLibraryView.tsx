@@ -322,6 +322,7 @@ interface MediaPosterCardProps {
   mode: 'default' | 'continue';
   nextUnwatched?: NasSeriesEpisode;
   isRecentlyQueued: boolean;
+  isRecentlyNext?: boolean;
   audioPlayerMode: AudioPlayerMode;
   selectionMode?: boolean;
   isSelected?: boolean;
@@ -331,6 +332,7 @@ interface MediaPosterCardProps {
   onPlayItem: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onToggleWatchlist: (mediaId: string) => void;
   onQueueAdd: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onQueuePlayNext?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onMarkWatchedState: (
     mediaId: string,
     scope: 'item' | 'episode',
@@ -349,6 +351,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
     mode,
     nextUnwatched,
     isRecentlyQueued,
+    isRecentlyNext = false,
     audioPlayerMode,
     selectionMode = false,
     isSelected = false,
@@ -358,6 +361,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
     onPlayItem,
     onToggleWatchlist,
     onQueueAdd,
+    onQueuePlayNext,
     onMarkWatchedState,
   }) => {
     const isStreamable =
@@ -482,29 +486,60 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               <>
 
             {isStreamable && (
-              <button
-                type="button"
-                data-dp-skip-browse="true"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onQueueAdd(item, nextUnwatched);
-                }}
-                aria-label={`${item.title} zur Warteschlange hinzufügen`}
-                title="Zur Warteschlange hinzufügen"
+              <div
                 className={`absolute ${
-                  compactTv ? 'top-2 left-2 w-8 h-8' : 'top-3 left-3 w-9 h-9'
-                } rounded-full flex items-center justify-center border transition-colors shadow-md ${
-                  isRecentlyQueued
-                    ? 'bg-emerald-500 border-emerald-400 text-slate-950'
-                    : 'bg-black/75 border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60'
-                }`}
+                  compactTv ? 'top-2 left-2' : 'top-3 left-3'
+                } flex items-center gap-1.5`}
               >
-                {isRecentlyQueued ? (
-                  <Check className="w-4 h-4" />
-                ) : (
-                  <ListPlus className="w-4 h-4" />
+                <button
+                  type="button"
+                  data-dp-skip-browse="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onQueueAdd(item, nextUnwatched);
+                  }}
+                  aria-label={`${item.title} zur Warteschlange hinzufügen`}
+                  title="Zur Warteschlange hinzufügen"
+                  className={`${
+                    compactTv ? 'w-8 h-8' : 'w-9 h-9'
+                  } rounded-full flex items-center justify-center border transition-colors shadow-md ${
+                    isRecentlyQueued
+                      ? 'bg-emerald-500 border-emerald-400 text-slate-950'
+                      : 'bg-black/75 border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60'
+                  }`}
+                >
+                  {isRecentlyQueued ? (
+                    <Check className="w-4 h-4" />
+                  ) : (
+                    <ListPlus className="w-4 h-4" />
+                  )}
+                </button>
+                {item.kind === 'music' && onQueuePlayNext && (
+                  <button
+                    type="button"
+                    data-dp-skip-browse="true"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onQueuePlayNext(item, nextUnwatched);
+                    }}
+                    aria-label={`${item.title} als Nächstes abspielen`}
+                    title="Als Nächstes abspielen"
+                    className={`${
+                      compactTv ? 'w-8 h-8' : 'w-9 h-9'
+                    } rounded-full flex items-center justify-center border transition-colors shadow-md ${
+                      isRecentlyNext
+                        ? 'bg-emerald-500 border-emerald-400 text-slate-950'
+                        : 'bg-black/75 border-white/15 text-amber-300 hover:bg-amber-400 hover:text-slate-950 hover:border-amber-300'
+                    }`}
+                  >
+                    {isRecentlyNext ? (
+                      <Check className="w-4 h-4" />
+                    ) : (
+                      <SkipForward className="w-4 h-4" />
+                    )}
+                  </button>
                 )}
-              </button>
+              </div>
             )}
 
             <button
@@ -1358,6 +1393,20 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       }, 1500);
     },
     [onAddToQueue]
+  );
+
+  const triggerQueuePlayNext = useCallback(
+    (item: NasMediaItem, episode?: NasSeriesEpisode) => {
+      if (!onPrependPlayNext) return;
+      onPrependPlayNext(item, episode);
+      const key = episode ? `${item.id}-S${episode.season}E${episode.episode}` : item.id;
+      setRecentlyNextKey(key);
+      setPlaylistFeedback(`„${item.title}“ wird als Nächstes abgespielt.`);
+      window.setTimeout(() => {
+        setRecentlyNextKey((prev) => (prev === key ? null : prev));
+      }, 1500);
+    },
+    [onPrependPlayNext]
   );
 
   const selectedMedia = useMemo(
@@ -3072,6 +3121,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         mode={mode}
         nextUnwatched={nextUnwatched}
         isRecentlyQueued={recentlyQueuedKey === queuedKey}
+        isRecentlyNext={recentlyNextKey === queuedKey}
         audioPlayerMode={audioPlayerMode}
         selectionMode={isAdmin && selectionMode}
         isSelected={selectedBatchIds.has(item.id)}
@@ -3081,6 +3131,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         onPlayItem={onPlayItem}
         onToggleWatchlist={onToggleWatchlist}
         onQueueAdd={triggerQueueAdd}
+        onQueuePlayNext={onPrependPlayNext ? triggerQueuePlayNext : undefined}
         onMarkWatchedState={handleCardMarkWatchedState}
       />
     );
@@ -6976,21 +7027,34 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                     {plTracks.map((tr) => (
                                       <div
                                         key={tr.id}
-                                        className="flex items-center justify-between gap-1 text-[11px] text-slate-300"
+                                        className="flex items-center justify-between gap-1.5 text-[11px] text-slate-300"
                                       >
-                                        <span className="truncate">{tr.title}</span>
-                                        {onRemoveTrackFromMusicPlaylist && (
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              void onRemoveTrackFromMusicPlaylist(pl.id, tr.id)
-                                            }
-                                            className="text-slate-500 hover:text-rose-300 shrink-0"
-                                            aria-label={`${tr.title} entfernen`}
-                                          >
-                                            <X className="w-3 h-3" />
-                                          </button>
-                                        )}
+                                        <span className="truncate flex-1">{tr.title}</span>
+                                        <div className="flex items-center gap-1 shrink-0">
+                                          {onPrependPlayNext && (
+                                            <button
+                                              type="button"
+                                              onClick={() => triggerQueuePlayNext(tr)}
+                                              title="Als Nächstes abspielen"
+                                              aria-label={`${tr.title} als Nächstes abspielen`}
+                                              className="px-1.5 py-0.5 rounded bg-[#121722] border border-slate-700 text-amber-300 hover:bg-amber-400 hover:text-slate-950 text-[10px] font-medium"
+                                            >
+                                              Als Nächstes
+                                            </button>
+                                          )}
+                                          {onRemoveTrackFromMusicPlaylist && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                void onRemoveTrackFromMusicPlaylist(pl.id, tr.id)
+                                              }
+                                              className="text-slate-500 hover:text-rose-300 shrink-0"
+                                              aria-label={`${tr.title} entfernen`}
+                                            >
+                                              <X className="w-3 h-3" />
+                                            </button>
+                                          )}
+                                        </div>
                                       </div>
                                     ))}
                                   </div>

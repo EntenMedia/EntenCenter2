@@ -1,4 +1,37 @@
-import { PlayerEqualizerPresetId } from '../types/marcente';
+import { PlayerEqualizerPresetId, PlayerNightMode } from '../types/marcente';
+
+export interface NightModePresetDefinition {
+  id: PlayerNightMode;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const NIGHT_MODE_PRESETS: NightModePresetDefinition[] = [
+  {
+    id: 'off',
+    label: 'Aus (Originaldynamik)',
+    shortLabel: 'Aus',
+    description: 'Unveränderte Kino- und Musikdynamik ohne Kompression.',
+  },
+  {
+    id: 'voice',
+    label: 'Stimmen-Boost',
+    shortLabel: 'Stimmen',
+    description: 'Hebt Dialoge & Sprachpräsenz leicht an und glättet Lautstärkesprünge.',
+  },
+  {
+    id: 'night',
+    label: 'Nachtmodus',
+    shortLabel: 'Nacht',
+    description: 'Leise Gespräche werden deutlich hörbar, laute Effekte & Bass sanft gedämpft.',
+  },
+];
+
+export function normalizePlayerNightMode(raw?: unknown): PlayerNightMode {
+  if (raw === 'voice' || raw === 'night' || raw === 'off') return raw;
+  return 'off';
+}
 
 export interface EqualizerBandDefinition {
   index: number;
@@ -287,15 +320,22 @@ export interface MediaAudioGraph {
   ctx: AudioContext;
   source: MediaElementAudioSourceNode;
   filters: BiquadFilterNode[];
+  nightBassTrimFilter: BiquadFilterNode;
+  voiceFilter: BiquadFilterNode;
+  compressor: DynamicsCompressorNode;
+  makeupGain: GainNode;
   analyser: AnalyserNode;
   dataArray: Uint8Array<ArrayBuffer>;
   activeGains: number[];
+  activeNightMode: PlayerNightMode;
 }
 
 const mediaAudioGraphRegistry = new WeakMap<HTMLMediaElement, MediaAudioGraph>();
 const desiredGainsRegistry = new WeakMap<HTMLMediaElement, number[]>();
+const desiredNightModeRegistry = new WeakMap<HTMLMediaElement, PlayerNightMode>();
 let sharedAudioContext: AudioContext | null = null;
 let lastGlobalDesiredGains: number[] = [...EQUALIZER_FLAT_BANDS];
+let lastGlobalDesiredNightMode: PlayerNightMode = 'off';
 
 function getWebAudioContextCtor(): typeof AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -333,6 +373,17 @@ export function setDesiredEqualizerGainsForElement(
   }
 }
 
+export function setDesiredNightModeForElement(
+  el: HTMLMediaElement | null | undefined,
+  mode: PlayerNightMode
+): void {
+  const normalized = normalizePlayerNightMode(mode);
+  lastGlobalDesiredNightMode = normalized;
+  if (el) {
+    desiredNightModeRegistry.set(el, normalized);
+  }
+}
+
 function applyGainsToGraphNodes(graph: MediaAudioGraph, gainsDb: number[]): void {
   const normalized = normalizeEqualizerBands(gainsDb);
   const now = graph.ctx.currentTime;
@@ -347,6 +398,41 @@ function applyGainsToGraphNodes(graph: MediaAudioGraph, gainsDb: number[]): void
   graph.activeGains = normalized;
 }
 
+function applyNightModeToGraphNodes(graph: MediaAudioGraph, mode: PlayerNightMode): void {
+  const normalized = normalizePlayerNightMode(mode);
+  const now = graph.ctx.currentTime;
+
+  const bassTrimDb = normalized === 'night' ? -5.5 : normalized === 'voice' ? -1.5 : 0;
+  const voiceBoostDb = normalized === 'night' ? 3.0 : normalized === 'voice' ? 4.0 : 0;
+  const threshold = normalized === 'night' ? -32 : normalized === 'voice' ? -23 : 0;
+  const knee = normalized === 'night' ? 24 : normalized === 'voice' ? 18 : 0;
+  const ratio = normalized === 'night' ? 8 : normalized === 'voice' ? 3.5 : 1;
+  const attack = normalized === 'night' ? 0.003 : 0.008;
+  const release = normalized === 'night' ? 0.25 : 0.2;
+  const gainVal = normalized === 'night' ? 1.55 : normalized === 'voice' ? 1.22 : 1.0;
+
+  try {
+    graph.nightBassTrimFilter.gain.setTargetAtTime(bassTrimDb, now, 0.04);
+    graph.voiceFilter.gain.setTargetAtTime(voiceBoostDb, now, 0.04);
+    graph.compressor.threshold.setTargetAtTime(threshold, now, 0.04);
+    graph.compressor.knee.setTargetAtTime(knee, now, 0.04);
+    graph.compressor.ratio.setTargetAtTime(ratio, now, 0.04);
+    graph.compressor.attack.setTargetAtTime(attack, now, 0.04);
+    graph.compressor.release.setTargetAtTime(release, now, 0.04);
+    graph.makeupGain.gain.setTargetAtTime(gainVal, now, 0.04);
+  } catch {
+    graph.nightBassTrimFilter.gain.value = bassTrimDb;
+    graph.voiceFilter.gain.value = voiceBoostDb;
+    graph.compressor.threshold.value = threshold;
+    graph.compressor.knee.value = knee;
+    graph.compressor.ratio.value = ratio;
+    graph.compressor.attack.value = attack;
+    graph.compressor.release.value = release;
+    graph.makeupGain.gain.value = gainVal;
+  }
+  graph.activeNightMode = normalized;
+}
+
 export async function ensureMediaAudioGraph(
   el: HTMLMediaElement,
   mediaUrl?: string,
@@ -358,7 +444,9 @@ export async function ensureMediaAudioGraph(
       await existing.ctx.resume().catch(() => null);
     }
     const desired = desiredGainsRegistry.get(el) ?? lastGlobalDesiredGains;
+    const desiredNight = desiredNightModeRegistry.get(el) ?? lastGlobalDesiredNightMode;
     applyGainsToGraphNodes(existing, desired);
+    applyNightModeToGraphNodes(existing, desiredNight);
     return existing.ctx.state === 'running' ? existing : null;
   }
 
@@ -381,6 +469,8 @@ export async function ensureMediaAudioGraph(
   try {
     const source = ctx.createMediaElementSource(el);
     const initialGains = desiredGainsRegistry.get(el) ?? lastGlobalDesiredGains;
+    const initialNight = desiredNightModeRegistry.get(el) ?? lastGlobalDesiredNightMode;
+
     const filters: BiquadFilterNode[] = EQUALIZER_BANDS.map((band, idx) => {
       const biquad = ctx.createBiquadFilter();
       biquad.type = band.filterType;
@@ -389,6 +479,19 @@ export async function ensureMediaAudioGraph(
       biquad.gain.value = initialGains[idx] ?? 0;
       return biquad;
     });
+
+    const nightBassTrimFilter = ctx.createBiquadFilter();
+    nightBassTrimFilter.type = 'lowshelf';
+    nightBassTrimFilter.frequency.value = 95;
+    nightBassTrimFilter.Q.value = 0.7;
+
+    const voiceFilter = ctx.createBiquadFilter();
+    voiceFilter.type = 'peaking';
+    voiceFilter.frequency.value = 1950;
+    voiceFilter.Q.value = 0.9;
+
+    const compressor = ctx.createDynamicsCompressor();
+    const makeupGain = ctx.createGain();
 
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 128;
@@ -401,7 +504,11 @@ export async function ensureMediaAudioGraph(
       head.connect(filter);
       head = filter;
     }
-    head.connect(analyser);
+    head.connect(nightBassTrimFilter);
+    nightBassTrimFilter.connect(voiceFilter);
+    voiceFilter.connect(compressor);
+    compressor.connect(makeupGain);
+    makeupGain.connect(analyser);
     analyser.connect(ctx.destination);
 
     const dataArray = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
@@ -409,10 +516,16 @@ export async function ensureMediaAudioGraph(
       ctx,
       source,
       filters,
+      nightBassTrimFilter,
+      voiceFilter,
+      compressor,
+      makeupGain,
       analyser,
       dataArray,
       activeGains: [...initialGains],
+      activeNightMode: initialNight,
     };
+    applyNightModeToGraphNodes(graph, initialNight);
     mediaAudioGraphRegistry.set(el, graph);
     return graph;
   } catch {
@@ -431,7 +544,9 @@ export async function applyMediaEqualizer(
   if (!el) return false;
 
   const existing = mediaAudioGraphRegistry.get(el);
-  const hasNonZeroGain = normalized.some((gain) => Math.abs(gain) > 0.01);
+  const desiredNight = desiredNightModeRegistry.get(el) ?? lastGlobalDesiredNightMode;
+  const hasNonZeroGain =
+    normalized.some((gain) => Math.abs(gain) > 0.01) || desiredNight !== 'off';
 
   if (!existing) {
     if (!hasNonZeroGain) {
@@ -440,6 +555,7 @@ export async function applyMediaEqualizer(
     const created = await ensureMediaAudioGraph(el, mediaUrl, options);
     if (!created) return false;
     applyGainsToGraphNodes(created, normalized);
+    applyNightModeToGraphNodes(created, desiredNight);
     return true;
   }
 
@@ -447,6 +563,36 @@ export async function applyMediaEqualizer(
     await existing.ctx.resume().catch(() => null);
   }
   applyGainsToGraphNodes(existing, normalized);
+  return existing.ctx.state === 'running';
+}
+
+export async function applyMediaNightMode(
+  el: HTMLMediaElement | null | undefined,
+  mediaUrl: string | undefined,
+  mode: PlayerNightMode,
+  options?: { allowResume?: boolean; nasBaseUrl?: string }
+): Promise<boolean> {
+  const normalized = normalizePlayerNightMode(mode);
+  setDesiredNightModeForElement(el, normalized);
+  if (!el) return false;
+
+  const existing = mediaAudioGraphRegistry.get(el);
+  const desiredGains = desiredGainsRegistry.get(el) ?? lastGlobalDesiredGains;
+  const needsGraph =
+    normalized !== 'off' || desiredGains.some((gain) => Math.abs(gain) > 0.01);
+
+  if (!existing) {
+    if (!needsGraph) return true;
+    const created = await ensureMediaAudioGraph(el, mediaUrl, options);
+    if (!created) return false;
+    applyNightModeToGraphNodes(created, normalized);
+    return true;
+  }
+
+  if (options?.allowResume && existing.ctx.state === 'suspended') {
+    await existing.ctx.resume().catch(() => null);
+  }
+  applyNightModeToGraphNodes(existing, normalized);
   return existing.ctx.state === 'running';
 }
 

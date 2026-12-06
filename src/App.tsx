@@ -547,6 +547,40 @@ function readStoredPreferences(): UserPreferences {
         parsed.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen',
       playerEqualizerPreset: normalizeEqualizerPresetId(parsed.playerEqualizerPreset),
       playerEqualizerCustomBands: normalizeEqualizerBands(parsed.playerEqualizerCustomBands),
+      playerNightMode:
+        parsed.playerNightMode === 'voice' || parsed.playerNightMode === 'night'
+          ? parsed.playerNightMode
+          : 'off',
+      playerSubtitleSize:
+        parsed.playerSubtitleSize === 'small' ||
+        parsed.playerSubtitleSize === 'large' ||
+        parsed.playerSubtitleSize === 'xlarge'
+          ? parsed.playerSubtitleSize
+          : 'medium',
+      playerSubtitleBg:
+        parsed.playerSubtitleBg === 'none' ||
+        parsed.playerSubtitleBg === 'soft' ||
+        parsed.playerSubtitleBg === 'box'
+          ? parsed.playerSubtitleBg
+          : 'dark',
+      playerSubtitleColor:
+        parsed.playerSubtitleColor === 'amber' || parsed.playerSubtitleColor === 'cyan'
+          ? parsed.playerSubtitleColor
+          : 'white',
+      playerCrossfadeSec:
+        typeof parsed.playerCrossfadeSec === 'number' &&
+        [0, 2, 4, 6, 8].includes(parsed.playerCrossfadeSec)
+          ? parsed.playerCrossfadeSec
+          : DEFAULT_USER_PREFERENCES.playerCrossfadeSec,
+      playerShowSkipIntro:
+        parsed.playerShowSkipIntro !== undefined
+          ? parsed.playerShowSkipIntro !== false
+          : DEFAULT_USER_PREFERENCES.playerShowSkipIntro,
+      playerAutoNextCountdownSec:
+        typeof parsed.playerAutoNextCountdownSec === 'number' &&
+        parsed.playerAutoNextCountdownSec >= 0
+          ? parsed.playerAutoNextCountdownSec
+          : DEFAULT_USER_PREFERENCES.playerAutoNextCountdownSec,
       calendarSeriesStartsScope: resolveCalendarNotificationSettings(parsed).seriesStartsScope,
       calendarNewEpisodesScope: resolveCalendarNotificationSettings(parsed).newEpisodesScope,
       calendarNotificationMode: toLegacyCalendarNotificationMode(
@@ -6361,6 +6395,17 @@ export default function App() {
     });
   };
 
+  const handleMoveQueueItemToFront = useCallback((queueId: string) => {
+    setPlaybackQueue((prev) => {
+      const idx = prev.findIndex((q) => q.queueId === queueId);
+      if (idx <= 0) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(idx, 1);
+      copy.unshift(moved);
+      return copy;
+    });
+  }, []);
+
   const handlePlaybackEnded = () => {
     setActivePlayerWithBlobCleanup(null);
     void syncActiveMediaToSmartHome(null, null, 'IDLE');
@@ -10822,8 +10867,10 @@ export default function App() {
               onPlayDirectEpisode={handlePlayDirectSeriesEpisode}
               onPlayQueueIndex={handlePlayQueueIndex}
               onAddToQueue={handleAddToQueue}
+              onPrependPlayNext={handlePrependPlayNext}
               onRemoveFromQueue={handleRemoveFromQueue}
               onMoveQueueItem={handleMoveQueueItem}
+              onMoveQueueItemToFront={handleMoveQueueItemToFront}
               onClearQueue={handleClearQueue}
               onRefreshMediaUrl={(targetItem) =>
                 enrichPlayableItemWithStreamUrl(targetItem, true).mediaUrl

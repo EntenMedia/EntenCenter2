@@ -11,15 +11,21 @@ import {
   SlidersHorizontal,
   Smartphone,
   Sparkles,
+  Subtitles,
   Tablet,
   Tv,
   Volume2,
 } from 'lucide-react';
 import {
   PlayerMobileEnhanceFilter,
+  PlayerNightMode,
+  PlayerSubtitleBg,
+  PlayerSubtitleColor,
+  PlayerSubtitleSize,
   PlayerTvUpscalingFilter,
   UserPreferences,
 } from '../types/marcente';
+import { NIGHT_MODE_PRESETS, normalizePlayerNightMode } from '../lib/audioEqualizer';
 
 export type EntenPlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
 
@@ -135,6 +141,24 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
     preferences.playerAutoNextCountdownSec >= 0
       ? preferences.playerAutoNextCountdownSec
       : 10;
+
+  const currentNightMode: PlayerNightMode = normalizePlayerNightMode(preferences.playerNightMode);
+  const currentSubtitleSize: PlayerSubtitleSize =
+    preferences.playerSubtitleSize === 'small' ||
+    preferences.playerSubtitleSize === 'large' ||
+    preferences.playerSubtitleSize === 'xlarge'
+      ? preferences.playerSubtitleSize
+      : 'medium';
+  const currentSubtitleBg: PlayerSubtitleBg =
+    preferences.playerSubtitleBg === 'none' ||
+    preferences.playerSubtitleBg === 'soft' ||
+    preferences.playerSubtitleBg === 'box'
+      ? preferences.playerSubtitleBg
+      : 'dark';
+  const currentSubtitleColor: PlayerSubtitleColor =
+    preferences.playerSubtitleColor === 'amber' || preferences.playerSubtitleColor === 'cyan'
+      ? preferences.playerSubtitleColor
+      : 'white';
 
   const isTvDevice = deviceMode === 'tv';
   const isMobileOrTablet = deviceMode === 'mobile' || deviceMode === 'tablet';
@@ -740,6 +764,203 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
                 );
               })}
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Stimmen-Boost / Nachtmodus & Untertitel-Styling fürs Wohnzimmer */}
+      <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-4">
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+              <div>
+                <h4 className="text-xs sm:text-sm font-semibold text-white">
+                  Stimmen-Boost &amp; Nachtmodus
+                </h4>
+                <p className="text-[11px] text-slate-400">
+                  Hebt leise Dialoge an und dämpft laute Explosionen oder Bässe bei Nacht.
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-semibold text-amber-300">
+              {NIGHT_MODE_PRESETS.find((n) => n.id === currentNightMode)?.shortLabel ?? 'Aus'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {NIGHT_MODE_PRESETS.map((preset) => {
+              const active = currentNightMode === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    onUpdateSettings(
+                      { playerNightMode: preset.id },
+                      `Klang-Dynamik auf „${preset.label}“ gesetzt.`
+                    )
+                  }
+                  className={`p-2.5 rounded-xl border text-left transition-colors ${
+                    active
+                      ? 'bg-amber-400/15 border-amber-400 text-white'
+                      : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300'
+                  }`}
+                >
+                  <p className="text-xs font-semibold">{preset.label}</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                    {preset.description}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="pt-3 border-t border-slate-800/80 space-y-3">
+          <div className="flex items-center gap-2">
+            <Subtitles className="w-4 h-4 text-amber-400 shrink-0" />
+            <div>
+              <h4 className="text-xs sm:text-sm font-semibold text-white">
+                Untertitel-Styling (Wohnzimmer &amp; TV)
+              </h4>
+              <p className="text-[11px] text-slate-400">
+                Schriftgröße, Hintergrund-Abdunklung und Textfarbe für optimale Lesbarkeit.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="space-y-1.5">
+              <span className="text-[11px] font-medium text-slate-300 block">Schriftgröße</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    { id: 'small', label: 'Klein' },
+                    { id: 'medium', label: 'Normal' },
+                    { id: 'large', label: 'Groß' },
+                    { id: 'xlarge', label: 'TV-XL' },
+                  ] as Array<{ id: PlayerSubtitleSize; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      onUpdateSettings(
+                        { playerSubtitleSize: opt.id },
+                        `Untertitel-Größe auf „${opt.label}“ gesetzt.`
+                      )
+                    }
+                    className={`min-h-[34px] px-2 py-1 rounded-lg border text-xs font-medium transition-colors ${
+                      currentSubtitleSize === opt.id
+                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                        : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="text-[11px] font-medium text-slate-300 block">
+                Hintergrund-Abdunklung
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    { id: 'none', label: 'Ohne' },
+                    { id: 'soft', label: 'Dezent' },
+                    { id: 'dark', label: 'Stark' },
+                    { id: 'box', label: 'Kino-Box' },
+                  ] as Array<{ id: PlayerSubtitleBg; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      onUpdateSettings(
+                        { playerSubtitleBg: opt.id },
+                        `Untertitel-Hintergrund auf „${opt.label}“ gesetzt.`
+                      )
+                    }
+                    className={`min-h-[34px] px-2 py-1 rounded-lg border text-xs font-medium transition-colors ${
+                      currentSubtitleBg === opt.id
+                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                        : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="text-[11px] font-medium text-slate-300 block">Textfarbe</span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'white', label: 'Weiß' },
+                    { id: 'amber', label: 'Amber' },
+                    { id: 'cyan', label: 'Eisblau' },
+                  ] as Array<{ id: PlayerSubtitleColor; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={saving}
+                    onClick={() =>
+                      onUpdateSettings(
+                        { playerSubtitleColor: opt.id },
+                        `Untertitel-Farbe auf „${opt.label}“ gesetzt.`
+                      )
+                    }
+                    className={`min-h-[34px] px-2 py-1 rounded-lg border text-xs font-medium transition-colors ${
+                      currentSubtitleColor === opt.id
+                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                        : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 border border-slate-800 flex items-center justify-center">
+            <span
+              className={`inline-block rounded-md px-3 py-1 text-center font-medium transition-all ${
+                currentSubtitleSize === 'small'
+                  ? 'text-xs'
+                  : currentSubtitleSize === 'large'
+                    ? 'text-base sm:text-lg'
+                    : currentSubtitleSize === 'xlarge'
+                      ? 'text-lg sm:text-xl'
+                      : 'text-sm'
+              } ${
+                currentSubtitleBg === 'none'
+                  ? 'bg-transparent [text-shadow:0_2px_4px_rgba(0,0,0,0.95)]'
+                  : currentSubtitleBg === 'soft'
+                    ? 'bg-black/50'
+                    : currentSubtitleBg === 'box'
+                      ? 'bg-black/95 border border-white/20 px-4 py-1.5 shadow-lg'
+                      : 'bg-black/80'
+              } ${
+                currentSubtitleColor === 'amber'
+                  ? 'text-amber-300'
+                  : currentSubtitleColor === 'cyan'
+                    ? 'text-cyan-200'
+                    : 'text-white'
+              }`}
+            >
+              Beispiel-Untertitel fürs Wohnzimmer
+            </span>
           </div>
         </div>
       </div>

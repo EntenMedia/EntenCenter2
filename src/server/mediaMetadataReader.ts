@@ -1,4 +1,4 @@
-import type { LyricsCue, PhotoExifInfo } from '../types/marcente.ts';
+import type { LyricsCue, MediaChapterItem, PhotoExifInfo } from '../types/marcente.ts';
 
 function readUint16(buf: Buffer, offset: number, littleEndian: boolean): number {
   if (offset < 0 || offset + 2 > buf.length) return 0;
@@ -440,4 +440,59 @@ export function parseLrcContent(rawContent: string): {
 
   cues.sort((a, b) => a.timeSec - b.timeSec);
   return { cues, hasTimestamps };
+}
+
+export function parseMp4ChaptersFromBuffer(buf: Buffer): MediaChapterItem[] {
+  if (!buf || buf.length < 32) return [];
+  const markerIdx = buf.indexOf('chpl');
+  if (markerIdx < 4 || markerIdx + 13 > buf.length) return [];
+
+  const boxStart = markerIdx - 4;
+  const boxSize = buf.readUInt32BE(boxStart);
+  if (boxSize < 14 || boxStart + boxSize > buf.length + 1024) return [];
+
+  // FullBox: 4 bytes size + 4 bytes 'chpl' + 1 byte version + 3 bytes flags
+  const version = buf[markerIdx + 4];
+  let pos = markerIdx + 8;
+  // Nero chpl version 1 has 4 reserved bytes before count (1 byte)
+  if (version === 1) {
+    pos += 4;
+  }
+  if (pos >= buf.length) return [];
+  const entryCount = buf[pos];
+  pos += 1;
+
+  const boxLimit = Math.min(buf.length, boxStart + boxSize);
+  const chapters: MediaChapterItem[] = [];
+
+  for (let i = 0; i < entryCount && pos + 9 <= boxLimit; i += 1) {
+    // Timestamp is 64-bit unsigned in 100-nanosecond ticks
+    const high = buf.readUInt32BE(pos);
+    const low = buf.readUInt32BE(pos + 4);
+    const ticks100Ns = high * 4294967296 + low;
+    const startSec = Math.max(0, Math.round((ticks100Ns / 10_000_000) * 10) / 10);
+    pos += 8;
+    const titleLen = buf[pos];
+    pos += 1;
+    if (pos + titleLen > boxLimit) break;
+    const rawTitle = buf
+      .subarray(pos, pos + titleLen)
+      .toString('utf8')
+      .replace(/\0+$/g, '')
+      .trim();
+    pos += titleLen;
+
+    chapters.push({
+      id: `chpl-${i + 1}`,
+      title: rawTitle || `Kapitel ${i + 1}`,
+      startSec,
+      source: 'file',
+    });
+  }
+
+  chapters.sort((a, b) => a.startSec - b.startSec);
+  return chapters.map((ch, idx) => ({
+    ...ch,
+    endSec: chapters[idx + 1]?.startSec,
+  }));
 }

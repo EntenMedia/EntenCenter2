@@ -13,7 +13,10 @@ import {
   Trash2,
   ArrowUp,
   ArrowDown,
+  Bookmark,
+  BookmarkPlus,
   Cast,
+  ListTree,
   Tv,
   Tablet,
   Smartphone,
@@ -60,12 +63,19 @@ import {
   DEFAULT_USER_PREFERENCES,
   ExternalSubtitleCue,
   ExternalSubtitleSearchResult,
+  MediaChapterItem,
+  MediaChaptersResponse,
   MediaLyricsResponse,
   NasMediaItem,
   NasSeriesEpisode,
   PhotoExifInfo,
   PlaybackQueueItem,
   PlayerEqualizerPresetId,
+  PlayerNightMode,
+  PlayerSubtitleBg,
+  PlayerSubtitleColor,
+  PlayerSubtitleSize,
+  SceneBookmarkItem,
   SleepTimerMode,
   SmartHomeRemoteState,
   UserPreferences,
@@ -134,15 +144,19 @@ import {
   EQUALIZER_MAX_GAIN_DB,
   EQUALIZER_MIN_GAIN_DB,
   EQUALIZER_PRESETS,
+  NIGHT_MODE_PRESETS,
   applyMediaEqualizer,
+  applyMediaNightMode,
   classifyMediaAudioFilterSupport,
   formatEqualizerDb,
   getEqualizerPresetMeta,
   normalizeEqualizerBands,
   normalizeEqualizerPresetId,
+  normalizePlayerNightMode,
   probeExternalStreamCorsSupport,
   resolveEqualizerGains,
   setDesiredEqualizerGainsForElement,
+  setDesiredNightModeForElement,
 } from '../lib/audioEqualizer';
 import {
   extractPhotoAlbumFolder,
@@ -536,8 +550,10 @@ interface MediaPlayerModalProps {
   onPlayDirectEpisode?: (seriesItem: NasMediaItem, episode: NasSeriesEpisode) => void;
   onPlayQueueIndex: (index: number) => void;
   onAddToQueue: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onPrependPlayNext?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onRemoveFromQueue: (queueId: string) => void;
   onMoveQueueItem: (queueId: string, direction: 'up' | 'down') => void;
+  onMoveQueueItemToFront?: (queueId: string) => void;
   onClearQueue: () => void;
   onRefreshMediaUrl?: (item: NasMediaItem) => Promise<string | undefined> | string | undefined;
   smartHomeState?: SmartHomeRemoteState | null;
@@ -618,8 +634,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   onPlayDirectEpisode,
   onPlayQueueIndex,
   onAddToQueue,
+  onPrependPlayNext,
   onRemoveFromQueue,
   onMoveQueueItem,
+  onMoveQueueItemToFront,
   onClearQueue,
   onRefreshMediaUrl,
   smartHomeState = null,
@@ -720,7 +738,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     | 'exif'
     | 'lyrics'
     | 'watch_together'
+    | 'chapters'
   >('none');
+
+  // Kapitelmarken, Szenen-Lesezeichen & Spul-Vorschau
+  const [fileChapters, setFileChapters] = useState<MediaChapterItem[]>([]);
+  const [sceneBookmarks, setSceneBookmarks] = useState<SceneBookmarkItem[]>([]);
+  const [chaptersSource, setChaptersSource] = useState<'ffprobe' | 'mp4' | 'none'>('none');
+  const [chaptersLoading, setChaptersLoading] = useState<boolean>(false);
+  const [bookmarkInputLabel, setBookmarkInputLabel] = useState<string>('');
+  const [bookmarkSaving, setBookmarkSaving] = useState<boolean>(false);
+  const [bookmarkNotice, setBookmarkNotice] = useState<string | null>(null);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewThumbCacheRef = useRef<Map<number, string>>(new Map());
+  const previewSeekTimerRef = useRef<number | null>(null);
+  const previewPendingBucketRef = useRef<number | null>(null);
+  const seekPreviewTargetSecRef = useRef<number | null>(null);
+  const [seekPreview, setSeekPreview] = useState<{
+    hoverSec: number;
+    pct: number;
+    thumbUrl: string | null;
+    chapterLabel: string | null;
+  } | null>(null);
 
   // Sleep Timer state
   const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
@@ -3433,6 +3473,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         return;
       }
 
+      if ((e.key === 'b' || e.key === 'B') && !isSinglePhotoViewRef.current && item.kind !== 'other') {
+        e.preventDefault();
+        void handleQuickBookmarkRef.current();
+        return;
+      }
+
+      if ((e.key === 'k' || e.key === 'K') && !isSinglePhotoViewRef.current && item.kind !== 'music' && item.kind !== 'other') {
+        e.preventDefault();
+        setActiveSheet((prev) => (prev === 'chapters' ? 'none' : 'chapters'));
+        return;
+      }
+
       if (e.key === 'i' || e.key === 'I') {
         if (showSkipIntroButtonRef.current) {
           e.preventDefault();
@@ -3668,6 +3720,22 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       onAddToQueue(quickAddMedia, ep);
     } else {
       onAddToQueue(quickAddMedia);
+    }
+    setActiveSheet('queue');
+  };
+
+  const handleQuickAddNext = () => {
+    if (!quickAddMedia || !onPrependPlayNext) return;
+    if (quickAddMedia.kind === 'series' && quickAddMedia.episodes?.length) {
+      const [sStr, eStr] = quickAddEpisodeKey.split('-');
+      const ep =
+        quickAddMedia.episodes.find(
+          (candidate) =>
+            candidate.season === Number(sStr) && candidate.episode === Number(eStr)
+        ) ?? quickAddMedia.episodes[0];
+      onPrependPlayNext(quickAddMedia, ep);
+    } else {
+      onPrependPlayNext(quickAddMedia);
     }
     setActiveSheet('queue');
   };
@@ -4771,9 +4839,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     () => getEqualizerPresetMeta(equalizerPreset),
     [equalizerPreset]
   );
+  const nightMode: PlayerNightMode = normalizePlayerNightMode(localPreferences.playerNightMode);
   const isEqualizerActive =
-    equalizerPreset !== 'off' &&
-    effectiveEqualizerGains.some((gain) => Math.abs(gain) > 0.01);
+    (equalizerPreset !== 'off' &&
+      effectiveEqualizerGains.some((gain) => Math.abs(gain) > 0.01)) ||
+    nightMode !== 'off';
+
+  const subtitleSize: PlayerSubtitleSize =
+    localPreferences.playerSubtitleSize === 'small' ||
+    localPreferences.playerSubtitleSize === 'large' ||
+    localPreferences.playerSubtitleSize === 'xlarge'
+      ? localPreferences.playerSubtitleSize
+      : 'medium';
+  const subtitleBg: PlayerSubtitleBg =
+    localPreferences.playerSubtitleBg === 'none' ||
+    localPreferences.playerSubtitleBg === 'soft' ||
+    localPreferences.playerSubtitleBg === 'box'
+      ? localPreferences.playerSubtitleBg
+      : 'dark';
+  const subtitleColor: PlayerSubtitleColor =
+    localPreferences.playerSubtitleColor === 'amber' ||
+    localPreferences.playerSubtitleColor === 'cyan'
+      ? localPreferences.playerSubtitleColor
+      : 'white';
 
   const activeNasBaseUrl = getNasBaseUrl();
   const [corsBypassUrls, setCorsBypassUrls] = useState<string[]>([]);
@@ -4874,7 +4962,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   );
 
   const syncEqualizerToActiveElement = useCallback(
-    (allowResume = false, overrideGains?: number[]) => {
+    (allowResume = false, overrideGains?: number[], overrideNightMode?: PlayerNightMode) => {
       if (item.kind === 'image' || item.kind === 'other' || nativeVideoActive) return;
       const targetEl = isUploadedVideo
         ? videoElRef.current
@@ -4882,9 +4970,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           ? audioElRef.current
           : null;
       const gainsToApply = overrideGains ?? effectiveEqualizerGains;
+      const nightToApply = overrideNightMode ?? nightMode;
       setDesiredEqualizerGainsForElement(targetEl, gainsToApply);
+      setDesiredNightModeForElement(targetEl, nightToApply);
       if (targetEl) {
         void applyMediaEqualizer(targetEl, activeMediaUrl, gainsToApply, {
+          allowResume,
+          nasBaseUrl: activeNasBaseUrl,
+        });
+        void applyMediaNightMode(targetEl, activeMediaUrl, nightToApply, {
           allowResume,
           nasBaseUrl: activeNasBaseUrl,
         });
@@ -4898,6 +4992,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       isUploadedVideo,
       item.kind,
       nativeVideoActive,
+      nightMode,
     ]
   );
 
@@ -4972,6 +5067,357 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     syncEqualizerToActiveElement(true, flat);
     scheduleEqPersist(patch, true);
   }, [scheduleEqPersist, syncEqualizerToActiveElement, wakeControls]);
+
+  const handleSelectNightMode = useCallback(
+    (mode: PlayerNightMode) => {
+      wakeControls();
+      const patch: Partial<UserPreferences> = { playerNightMode: mode };
+      setLocalPreferences((prev) => ({ ...prev, ...patch }));
+      syncEqualizerToActiveElement(true, undefined, mode);
+      scheduleEqPersist(patch, true);
+    },
+    [scheduleEqPersist, syncEqualizerToActiveElement, wakeControls]
+  );
+
+  const handleUpdateSubtitleStyle = useCallback(
+    (patch: Partial<UserPreferences>) => {
+      wakeControls();
+      setLocalPreferences((prev) => ({ ...prev, ...patch }));
+      scheduleEqPersist(patch, true);
+    },
+    [scheduleEqPersist, wakeControls]
+  );
+
+  // Kapitel & Szenen-Lesezeichen laden
+  const episodeBookmarkKey = useMemo(
+    () =>
+      item.currentEpisode
+        ? `${item.id}::S${item.currentEpisode.season}E${item.currentEpisode.episode}`
+        : item.id,
+    [item.currentEpisode, item.id]
+  );
+
+  useEffect(() => {
+    setFileChapters([]);
+    setSceneBookmarks([]);
+    setChaptersSource('none');
+    setBookmarkNotice(null);
+    setBookmarkInputLabel('');
+    previewThumbCacheRef.current.clear();
+    setSeekPreview(null);
+    if (item.kind === 'image' || item.kind === 'other' || item.kind === 'music') {
+      return;
+    }
+    if (!authToken || isLocalFallbackToken(authToken)) {
+      try {
+        const raw = window.localStorage.getItem(`entencenter_bookmarks_${episodeBookmarkKey}`);
+        if (raw) {
+          const parsed = JSON.parse(raw) as SceneBookmarkItem[];
+          if (Array.isArray(parsed)) setSceneBookmarks(parsed);
+        }
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    let cancelled = false;
+    setChaptersLoading(true);
+    const params = new URLSearchParams();
+    if (item.currentEpisode) {
+      params.set('season', String(item.currentEpisode.season));
+      params.set('episode', String(item.currentEpisode.episode));
+    }
+    const qs = params.toString();
+    void nasFetch(
+      `/api/nas/media/${encodeURIComponent(item.id)}/chapters${qs ? `?${qs}` : ''}`,
+      { headers: { Authorization: `Bearer ${authToken}` } }
+    )
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json().catch(() => null)) as MediaChaptersResponse | null;
+      })
+      .then((data) => {
+        if (cancelled || !data) return;
+        setFileChapters(Array.isArray(data.chapters) ? data.chapters : []);
+        setSceneBookmarks(Array.isArray(data.bookmarks) ? data.bookmarks : []);
+        setChaptersSource(data.source || 'none');
+      })
+      .catch(() => {
+        // ignore
+      })
+      .finally(() => {
+        if (!cancelled) setChaptersLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, episodeBookmarkKey, item.currentEpisode, item.id, item.kind]);
+
+  const handleAddSceneBookmark = useCallback(
+    async (customLabel?: string) => {
+      wakeControls();
+      const currentSec = Math.max(
+        0,
+        Math.round((hasRealTimeMedia ? realMediaSec : simulatedSec) * 10) / 10
+      );
+      const labelToUse =
+        (customLabel ?? bookmarkInputLabel).trim() ||
+        `Szene bei ${formatDurationClock(currentSec)}`;
+
+      if (!authToken || isLocalFallbackToken(authToken)) {
+        const bm: SceneBookmarkItem = {
+          id: `bm-local-${Date.now()}`,
+          timeSec: currentSec,
+          label: labelToUse.slice(0, 120),
+          createdAt: new Date().toISOString(),
+        };
+        setSceneBookmarks((prev) => {
+          const next = [...prev, bm].sort((a, b) => a.timeSec - b.timeSec);
+          try {
+            window.localStorage.setItem(
+              `entencenter_bookmarks_${episodeBookmarkKey}`,
+              JSON.stringify(next)
+            );
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+        setBookmarkInputLabel('');
+        setBookmarkNotice(`Lesezeichen „${bm.label}“ gespeichert.`);
+        return;
+      }
+
+      setBookmarkSaving(true);
+      try {
+        const res = await nasFetch(
+          `/api/nas/media/${encodeURIComponent(item.id)}/bookmarks`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              timeSec: currentSec,
+              label: labelToUse,
+              ...(item.currentEpisode
+                ? {
+                    season: item.currentEpisode.season,
+                    episode: item.currentEpisode.episode,
+                  }
+                : {}),
+            }),
+          }
+        );
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          bookmarks?: SceneBookmarkItem[];
+          bookmark?: SceneBookmarkItem;
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.ok) {
+          setBookmarkNotice(data?.error || 'Szenen-Lesezeichen konnte nicht gespeichert werden.');
+          return;
+        }
+        if (Array.isArray(data.bookmarks)) {
+          setSceneBookmarks(data.bookmarks);
+        }
+        setBookmarkInputLabel('');
+        setBookmarkNotice(`Lesezeichen „${data.bookmark?.label || labelToUse}“ gespeichert.`);
+      } catch {
+        setBookmarkNotice('Verbindungsfehler beim Speichern des Szenen-Lesezeichens.');
+      } finally {
+        setBookmarkSaving(false);
+      }
+    },
+    [
+      authToken,
+      bookmarkInputLabel,
+      episodeBookmarkKey,
+      hasRealTimeMedia,
+      item.currentEpisode,
+      item.id,
+      realMediaSec,
+      simulatedSec,
+      wakeControls,
+    ]
+  );
+
+  const handleQuickBookmarkRef = useRef<() => Promise<void>>(async () => {});
+  handleQuickBookmarkRef.current = async () => {
+    await handleAddSceneBookmark();
+  };
+
+  const handleDeleteSceneBookmark = useCallback(
+    async (bookmarkId: string) => {
+      if (!authToken || isLocalFallbackToken(authToken)) {
+        setSceneBookmarks((prev) => {
+          const next = prev.filter((b) => b.id !== bookmarkId);
+          try {
+            window.localStorage.setItem(
+              `entencenter_bookmarks_${episodeBookmarkKey}`,
+              JSON.stringify(next)
+            );
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+        return;
+      }
+
+      const params = new URLSearchParams();
+      if (item.currentEpisode) {
+        params.set('season', String(item.currentEpisode.season));
+        params.set('episode', String(item.currentEpisode.episode));
+      }
+      const qs = params.toString();
+      try {
+        const res = await nasFetch(
+          `/api/nas/media/${encodeURIComponent(item.id)}/bookmarks/${encodeURIComponent(bookmarkId)}${qs ? `?${qs}` : ''}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${authToken}` },
+          }
+        );
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          bookmarks?: SceneBookmarkItem[];
+        } | null;
+        if (res.ok && data?.ok && Array.isArray(data.bookmarks)) {
+          setSceneBookmarks(data.bookmarks);
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [authToken, episodeBookmarkKey, item.currentEpisode, item.id]
+  );
+
+  const handleJumpToTimeSec = useCallback(
+    (targetSec: number) => {
+      wakeControls();
+      const clamped = Math.max(0, targetSec);
+      if (hasRealTimeMedia) {
+        const committed = handleSeekAbsolute(clamped, true);
+        if (isCastConnected) syncChromecastPlayback('seek', committed, true);
+      } else {
+        setSimulatedSec(clamped);
+        setCurrentMin(Math.floor(clamped / 60));
+        if (isCastConnected) syncChromecastPlayback('seek', clamped, true);
+      }
+    },
+    [
+      handleSeekAbsolute,
+      hasRealTimeMedia,
+      isCastConnected,
+      wakeControls,
+    ]
+  );
+
+  const findLabelAtTimeSec = useCallback(
+    (sec: number): string | null => {
+      let bestBm: SceneBookmarkItem | null = null;
+      let bestBmDist = 18;
+      for (const bm of sceneBookmarks) {
+        const dist = Math.abs(bm.timeSec - sec);
+        if (dist <= bestBmDist) {
+          bestBmDist = dist;
+          bestBm = bm;
+        }
+      }
+      if (bestBm) return `Lesezeichen: ${bestBm.label}`;
+
+      let activeCh: MediaChapterItem | null = null;
+      for (const ch of fileChapters) {
+        if (ch.startSec <= sec) {
+          activeCh = ch;
+        }
+      }
+      return activeCh ? activeCh.title : null;
+    },
+    [fileChapters, sceneBookmarks]
+  );
+
+  const handleSeekbarHoverMove = useCallback(
+    (clientX: number, targetEl: HTMLElement, maxSec: number) => {
+      if (maxSec <= 0) return;
+      const rect = targetEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const hoverSec = Math.round(pct * maxSec);
+      const bucketStep = Math.max(4, Math.round(maxSec / 70));
+      const bucketSec = Math.min(maxSec, Math.round(hoverSec / bucketStep) * bucketStep);
+      const cachedThumb = previewThumbCacheRef.current.get(bucketSec) ?? null;
+      const chapterLabel = findLabelAtTimeSec(hoverSec);
+      seekPreviewTargetSecRef.current = bucketSec;
+      setSeekPreview((prev) => ({
+        hoverSec,
+        pct: pct * 100,
+        thumbUrl: cachedThumb ?? (prev?.thumbUrl ?? null),
+        chapterLabel,
+      }));
+
+      if (
+        cachedThumb ||
+        !isUploadedVideo ||
+        isTranscodingActive ||
+        mseFallbackActive ||
+        nativeVideoActive ||
+        !previewVideoRef.current
+      ) {
+        return;
+      }
+
+      if (previewSeekTimerRef.current !== null) {
+        window.clearTimeout(previewSeekTimerRef.current);
+      }
+      previewSeekTimerRef.current = window.setTimeout(() => {
+        const pv = previewVideoRef.current;
+        if (!pv || pv.readyState < 1) return;
+        if (previewPendingBucketRef.current === bucketSec) return;
+        previewPendingBucketRef.current = bucketSec;
+        try {
+          pv.currentTime = bucketSec;
+        } catch {
+          previewPendingBucketRef.current = null;
+        }
+      }, 70);
+    },
+    [findLabelAtTimeSec, isTranscodingActive, isUploadedVideo, mseFallbackActive, nativeVideoActive]
+  );
+
+  const handlePreviewVideoSeeked = useCallback(() => {
+    const pv = previewVideoRef.current;
+    const bucketSec = previewPendingBucketRef.current;
+    previewPendingBucketRef.current = null;
+    if (!pv || bucketSec === null) return;
+    try {
+      let canvas = previewCanvasRef.current;
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        canvas.width = 192;
+        canvas.height = 108;
+        previewCanvasRef.current = canvas;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(pv, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.65);
+      if (previewThumbCacheRef.current.size >= 48) {
+        const firstKey = previewThumbCacheRef.current.keys().next().value;
+        if (firstKey !== undefined) previewThumbCacheRef.current.delete(firstKey);
+      }
+      previewThumbCacheRef.current.set(bucketSec, dataUrl);
+      if (seekPreviewTargetSecRef.current === bucketSec) {
+        setSeekPreview((prev) => (prev ? { ...prev, thumbUrl: dataUrl } : prev));
+      }
+    } catch {
+      // CORS oder geschütztes Video: fällt sauber auf Cover-Vorschau zurück
+    }
+  }, []);
 
   const actionMediaUrl = activeMediaUrl || effectiveItemMediaUrl;
 
@@ -5668,7 +6114,27 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           </div>
         )}
 
-        {/* Untertitel im Bild (lokale/online SRT+VTT Cues mit Offset oder Statushinweis) */}
+        {/* Verstecktes Vorschau-Video für Spul-Thumbnails */}
+        {isUploadedVideo &&
+          activeMediaUrl &&
+          !isTranscodingActive &&
+          !mseFallbackActive &&
+          !nativeVideoActive &&
+          !isLocalStoppedForCast && (
+            <video
+              ref={previewVideoRef}
+              src={activeMediaUrl}
+              crossOrigin={shouldUseAnonymousCors ? 'anonymous' : undefined}
+              muted
+              playsInline
+              preload="metadata"
+              onSeeked={handlePreviewVideoSeeked}
+              aria-hidden="true"
+              className="hidden pointer-events-none"
+            />
+          )}
+
+        {/* Untertitel im Bild (lokale/online SRT+VTT Cues mit Offset & Wohnzimmer-Styling) */}
         {(selectedSub !== 'Aus' || activeExternalCueText) && (
           <div
             className={`absolute inset-x-0 flex justify-center px-4 sm:px-8 pointer-events-none transition-all duration-200 ${
@@ -5676,8 +6142,42 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             }`}
           >
             <div
-              className={`px-4 py-1.5 bg-black/80 rounded-md text-white text-center max-w-3xl whitespace-pre-line ${
-                isTv ? 'text-xl sm:text-2xl' : isMobile ? 'text-xs' : 'text-sm sm:text-base'
+              className={`rounded-md text-center max-w-4xl whitespace-pre-line font-medium transition-all ${
+                subtitleSize === 'small'
+                  ? isTv
+                    ? 'text-lg sm:text-xl'
+                    : 'text-xs'
+                  : subtitleSize === 'large'
+                    ? isTv
+                      ? 'text-2xl sm:text-3xl'
+                      : isMobile
+                        ? 'text-sm sm:text-base'
+                        : 'text-base sm:text-xl'
+                    : subtitleSize === 'xlarge'
+                      ? isTv
+                        ? 'text-3xl sm:text-4xl'
+                        : isMobile
+                          ? 'text-base sm:text-lg'
+                          : 'text-xl sm:text-2xl'
+                      : isTv
+                        ? 'text-xl sm:text-2xl'
+                        : isMobile
+                          ? 'text-xs'
+                          : 'text-sm sm:text-base'
+              } ${
+                subtitleBg === 'none'
+                  ? 'px-3 py-1 bg-transparent [text-shadow:0_2px_6px_rgba(0,0,0,0.98)]'
+                  : subtitleBg === 'soft'
+                    ? 'px-4 py-1.5 bg-black/50 [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]'
+                    : subtitleBg === 'box'
+                      ? 'px-5 py-2 bg-black/95 border border-white/25 shadow-2xl'
+                      : 'px-4 py-1.5 bg-black/80'
+              } ${
+                subtitleColor === 'amber'
+                  ? 'text-amber-300'
+                  : subtitleColor === 'cyan'
+                    ? 'text-cyan-200'
+                    : 'text-white'
               }`}
             >
               {activeExternalCueText
@@ -6178,33 +6678,112 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 : 'px-5 sm:px-7 pb-5 pt-4 space-y-3'
           }`}
         >
-          {/* Scrubber / Fortschritt */}
+          {/* Scrubber / Fortschritt mit Spul-Vorschau & Kapitel-/Lesezeichen-Markern */}
           <div className="space-y-1.5">
             {hasRealTimeMedia && castScrubberDurationSec > 0 ? (
               <>
-                <input
-                  type="range"
-                  min={0}
-                  max={castScrubberDurationSec}
-                  value={Math.min(realMediaSec, castScrubberDurationSec)}
-                  onChange={(e) => {
-                    const nextSec = Number(e.target.value);
-                    handleSeekAbsolute(nextSec, false);
-                    wakeControls();
+                <div
+                  className="relative py-1.5"
+                  onMouseMove={(e) =>
+                    handleSeekbarHoverMove(e.clientX, e.currentTarget, castScrubberDurationSec)
+                  }
+                  onMouseLeave={() => setSeekPreview(null)}
+                  onTouchMove={(e) => {
+                    const touch = e.touches[0];
+                    if (touch) {
+                      handleSeekbarHoverMove(
+                        touch.clientX,
+                        e.currentTarget,
+                        castScrubberDurationSec
+                      );
+                    }
                   }}
-                  onMouseUp={() => {
-                    const committed = handleSeekAbsolute(realMediaSec, true);
-                    if (isCastConnected) syncChromecastPlayback('seek', committed, true);
-                    void handleSaveProgress(Math.floor(committed / 60));
-                  }}
-                  onTouchEnd={() => {
-                    const committed = handleSeekAbsolute(realMediaSec, true);
-                    if (isCastConnected) syncChromecastPlayback('seek', committed, true);
-                    void handleSaveProgress(Math.floor(committed / 60));
-                  }}
-                  className={`w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
-                  aria-label="Wiedergabeposition"
-                />
+                  onTouchEnd={() => setSeekPreview(null)}
+                >
+                  {seekPreview && item.kind !== 'music' && (
+                    <div
+                      aria-hidden="true"
+                      style={{ left: `${Math.max(10, Math.min(90, seekPreview.pct))}%` }}
+                      className="absolute bottom-full mb-3 -translate-x-1/2 z-30 pointer-events-none w-44 sm:w-48 rounded-xl bg-[#0D111A]/95 border border-amber-400/60 shadow-2xl overflow-hidden"
+                    >
+                      <div className="aspect-video bg-slate-900 relative overflow-hidden">
+                        <img
+                          src={seekPreview.thumbUrl || resolveEffectiveMediaCoverUrl(item)}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/85 font-mono text-[11px] font-bold text-amber-300 tabular-nums">
+                          {formatDurationClock(seekPreview.hoverSec)}
+                        </span>
+                      </div>
+                      {seekPreview.chapterLabel && (
+                        <p className="px-2 py-1 text-[10px] font-medium text-slate-200 truncate bg-[#0B0E14]">
+                          {seekPreview.chapterLabel}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Kapitel- & Lesezeichen-Marker auf der Zeitleiste */}
+                  {(fileChapters.length > 0 || sceneBookmarks.length > 0) && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 h-3"
+                    >
+                      {fileChapters.map((ch) => {
+                        const pct = Math.max(
+                          0,
+                          Math.min(100, (ch.startSec / Math.max(1, castScrubberDurationSec)) * 100)
+                        );
+                        return (
+                          <span
+                            key={ch.id}
+                            style={{ left: `${pct}%` }}
+                            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-1.5 h-3 rounded-full bg-amber-300/80"
+                          />
+                        );
+                      })}
+                      {sceneBookmarks.map((bm) => {
+                        const pct = Math.max(
+                          0,
+                          Math.min(100, (bm.timeSec / Math.max(1, castScrubberDurationSec)) * 100)
+                        );
+                        return (
+                          <span
+                            key={bm.id}
+                            style={{ left: `${pct}%` }}
+                            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2 h-3.5 rounded-full bg-cyan-400 border border-slate-950"
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <input
+                    type="range"
+                    min={0}
+                    max={castScrubberDurationSec}
+                    value={Math.min(realMediaSec, castScrubberDurationSec)}
+                    onChange={(e) => {
+                      const nextSec = Number(e.target.value);
+                      handleSeekAbsolute(nextSec, false);
+                      wakeControls();
+                    }}
+                    onMouseUp={() => {
+                      const committed = handleSeekAbsolute(realMediaSec, true);
+                      if (isCastConnected) syncChromecastPlayback('seek', committed, true);
+                      void handleSaveProgress(Math.floor(committed / 60));
+                    }}
+                    onTouchEnd={() => {
+                      const committed = handleSeekAbsolute(realMediaSec, true);
+                      if (isCastConnected) syncChromecastPlayback('seek', committed, true);
+                      void handleSaveProgress(Math.floor(committed / 60));
+                    }}
+                    className={`relative z-10 w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
+                    aria-label="Wiedergabeposition"
+                  />
+                </div>
                 <div
                   className={`flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-slate-300 ${
                     isTv ? 'text-sm' : 'text-xs'
@@ -6240,28 +6819,60 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               </div>
             ) : (
               <>
-                <input
-                  type="range"
-                  min={0}
-                  max={totalSimulatedSec}
-                  value={Math.min(simulatedSec, totalSimulatedSec)}
-                  onChange={(e) => {
-                    const nextSec = Number(e.target.value);
-                    setSimulatedSec(nextSec);
-                    setCurrentMin(Math.floor(nextSec / 60));
-                    wakeControls();
-                  }}
-                  onMouseUp={() => {
-                    if (isCastConnected) syncChromecastPlayback('seek', simulatedSec, true);
-                    void handleSaveProgress(Math.floor(simulatedSec / 60));
-                  }}
-                  onTouchEnd={() => {
-                    if (isCastConnected) syncChromecastPlayback('seek', simulatedSec, true);
-                    void handleSaveProgress(Math.floor(simulatedSec / 60));
-                  }}
-                  className={`w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
-                  aria-label="Wiedergabeposition"
-                />
+                <div
+                  className="relative py-1.5"
+                  onMouseMove={(e) =>
+                    handleSeekbarHoverMove(e.clientX, e.currentTarget, totalSimulatedSec)
+                  }
+                  onMouseLeave={() => setSeekPreview(null)}
+                >
+                  {seekPreview && item.kind !== 'music' && (
+                    <div
+                      aria-hidden="true"
+                      style={{ left: `${Math.max(10, Math.min(90, seekPreview.pct))}%` }}
+                      className="absolute bottom-full mb-3 -translate-x-1/2 z-30 pointer-events-none w-44 sm:w-48 rounded-xl bg-[#0D111A]/95 border border-amber-400/60 shadow-2xl overflow-hidden"
+                    >
+                      <div className="aspect-video bg-slate-900 relative overflow-hidden">
+                        <img
+                          src={resolveEffectiveMediaCoverUrl(item)}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/85 font-mono text-[11px] font-bold text-amber-300 tabular-nums">
+                          {formatDurationClock(seekPreview.hoverSec)}
+                        </span>
+                      </div>
+                      {seekPreview.chapterLabel && (
+                        <p className="px-2 py-1 text-[10px] font-medium text-slate-200 truncate bg-[#0B0E14]">
+                          {seekPreview.chapterLabel}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  <input
+                    type="range"
+                    min={0}
+                    max={totalSimulatedSec}
+                    value={Math.min(simulatedSec, totalSimulatedSec)}
+                    onChange={(e) => {
+                      const nextSec = Number(e.target.value);
+                      setSimulatedSec(nextSec);
+                      setCurrentMin(Math.floor(nextSec / 60));
+                      wakeControls();
+                    }}
+                    onMouseUp={() => {
+                      if (isCastConnected) syncChromecastPlayback('seek', simulatedSec, true);
+                      void handleSaveProgress(Math.floor(simulatedSec / 60));
+                    }}
+                    onTouchEnd={() => {
+                      if (isCastConnected) syncChromecastPlayback('seek', simulatedSec, true);
+                      void handleSaveProgress(Math.floor(simulatedSec / 60));
+                    }}
+                    className={`relative z-10 w-full accent-amber-400 cursor-pointer ${isTv ? 'h-2.5' : 'h-1.5'}`}
+                    aria-label="Wiedergabeposition"
+                  />
+                </div>
                 <div
                   className={`flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-slate-300 ${
                     isTv ? 'text-sm' : 'text-xs'
@@ -6661,6 +7272,52 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 </button>
               )}
 
+              {(item.kind === 'movie' || item.kind === 'series' || item.kind === 'video') && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleAddSceneBookmark()}
+                    aria-label="Aktuelle Szene als Lesezeichen speichern (Taste B)"
+                    title="Aktuelle Szene merken (Taste B)"
+                    className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 bg-black/75 hover:bg-slate-900 border-slate-700 text-cyan-200 hover:border-cyan-400/60`}
+                  >
+                    <BookmarkPlus className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                    <span className="hidden lg:inline">Szene</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveSheet((prev) => (prev === 'chapters' ? 'none' : 'chapters'))
+                    }
+                    aria-expanded={activeSheet === 'chapters'}
+                    aria-label="Kapitel und Szenen-Lesezeichen (Taste K)"
+                    title="Kapitel & eigene Szenen-Lesezeichen (Taste K)"
+                    className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                      activeSheet === 'chapters'
+                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                        : fileChapters.length > 0 || sceneBookmarks.length > 0
+                          ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-300 font-semibold'
+                          : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+                    }`}
+                  >
+                    <ListTree className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                    <span>Kapitel</span>
+                    {(fileChapters.length > 0 || sceneBookmarks.length > 0) && (
+                      <span
+                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                          activeSheet === 'chapters'
+                            ? 'bg-slate-950/15 text-slate-950'
+                            : 'bg-amber-400/20 text-amber-200'
+                        }`}
+                      >
+                        {fileChapters.length + sceneBookmarks.length}
+                      </span>
+                    )}
+                  </button>
+                </>
+              )}
+
               {item.kind !== 'image' && item.kind !== 'other' && (
                 <button
                   type="button"
@@ -6669,7 +7326,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   }
                   aria-expanded={activeSheet === 'equalizer'}
                   aria-label={`Equalizer (${activeEqualizerMeta.label})`}
-                  title={`Equalizer · ${activeEqualizerMeta.label}`}
+                  title={`Equalizer · ${activeEqualizerMeta.label}${nightMode !== 'off' ? ` · ${NIGHT_MODE_PRESETS.find((n) => n.id === nightMode)?.shortLabel}` : ''}`}
                   className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                     activeSheet === 'equalizer'
                       ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
@@ -6680,7 +7337,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 >
                   <AudioLines className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
                   <span>EQ</span>
-                  {equalizerPreset !== 'off' && (
+                  {(equalizerPreset !== 'off' || nightMode !== 'off') && (
                     <span
                       className={`hidden sm:inline font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
                         activeSheet === 'equalizer'
@@ -6688,7 +7345,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                           : 'bg-amber-400/20 text-amber-200'
                       }`}
                     >
-                      {activeEqualizerMeta.label}
+                      {nightMode !== 'off'
+                        ? NIGHT_MODE_PRESETS.find((n) => n.id === nightMode)?.shortLabel
+                        : activeEqualizerMeta.label}
                     </span>
                   )}
                 </button>
@@ -6751,7 +7410,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                                 ? `Liedtexte · ${musicTrackMeta.trackTitle || item.title}`
                                 : activeSheet === 'watch_together'
                                   ? 'Watch Together · Heimnetz-Synchronisation'
-                                  : `Wiedergabe-Warteschlange (${queue.length})`}
+                                  : activeSheet === 'chapters'
+                                    ? 'Kapitelmarken & eigene Szenen-Lesezeichen'
+                                    : `Wiedergabe-Warteschlange (${queue.length})`}
                 </h4>
                 <button
                   type="button"
@@ -6969,6 +7630,92 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                           Externe UT entfernen ({externalSubtitleCues.length})
                         </button>
                       )}
+                    </div>
+
+                    {/* Wohnzimmer Untertitel-Styling */}
+                    <div className="pt-2.5 border-t border-slate-800/80 space-y-2.5">
+                      <span className="text-xs font-semibold text-white block">
+                        Untertitel-Darstellung fürs Wohnzimmer
+                      </span>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div className="space-y-1">
+                          <span className="text-[11px] text-slate-400 block">Größe</span>
+                          <div className="grid grid-cols-2 gap-1">
+                            {(
+                              [
+                                { id: 'small', label: 'Klein' },
+                                { id: 'medium', label: 'Normal' },
+                                { id: 'large', label: 'Groß' },
+                                { id: 'xlarge', label: 'TV-XL' },
+                              ] as Array<{ id: PlayerSubtitleSize; label: string }>
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => handleUpdateSubtitleStyle({ playerSubtitleSize: opt.id })}
+                                className={`min-h-[32px] px-2 py-1 rounded-lg border text-[11px] font-medium ${
+                                  subtitleSize === opt.id
+                                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                                    : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:bg-slate-800'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="space-y-1">
+                          <span className="text-[11px] text-slate-400 block">Hintergrund</span>
+                          <div className="grid grid-cols-2 gap-1">
+                            {(
+                              [
+                                { id: 'none', label: 'Ohne' },
+                                { id: 'soft', label: 'Dezent' },
+                                { id: 'dark', label: 'Stark' },
+                                { id: 'box', label: 'Box' },
+                              ] as Array<{ id: PlayerSubtitleBg; label: string }>
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => handleUpdateSubtitleStyle({ playerSubtitleBg: opt.id })}
+                                className={`min-h-[32px] px-2 py-1 rounded-lg border text-[11px] font-medium ${
+                                  subtitleBg === opt.id
+                                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                                    : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:bg-slate-800'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="space-y-1">
+                          <span className="text-[11px] text-slate-400 block">Farbe</span>
+                          <div className="grid grid-cols-3 gap-1">
+                            {(
+                              [
+                                { id: 'white', label: 'Weiß' },
+                                { id: 'amber', label: 'Amber' },
+                                { id: 'cyan', label: 'Blau' },
+                              ] as Array<{ id: PlayerSubtitleColor; label: string }>
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => handleUpdateSubtitleStyle({ playerSubtitleColor: opt.id })}
+                                className={`min-h-[32px] px-2 py-1 rounded-lg border text-[11px] font-medium ${
+                                  subtitleColor === opt.id
+                                    ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                                    : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:bg-slate-800'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   </div>
 
@@ -7204,9 +7951,51 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 </div>
               )}
 
-              {/* Audio-Equalizer Drawer (Presets + 7-Band-Manuell-Einstellung) */}
+              {/* Audio-Equalizer Drawer (Nachtmodus + Stimmen-Boost + Presets + 7-Band-Manuell-Einstellung) */}
               {activeSheet === 'equalizer' && (
                 <div className="space-y-4">
+                  {/* Stimmen-Boost & Nachtmodus direkt im EQ */}
+                  <div className="p-3 rounded-xl bg-[#121722] border border-slate-800/90 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-white">
+                          Stimmen-Boost &amp; Nachtmodus (Dynamik-Ausgleich)
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Hebt leise Gespräche an und dämpft laute Explosionen oder Bässe bei Nacht.
+                        </p>
+                      </div>
+                      <span className="text-[11px] font-mono text-amber-300">
+                        {NIGHT_MODE_PRESETS.find((n) => n.id === nightMode)?.shortLabel ?? 'Aus'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {NIGHT_MODE_PRESETS.map((preset) => {
+                        const isSelected = nightMode === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => handleSelectNightMode(preset.id)}
+                            aria-pressed={isSelected}
+                            className={`${focusRingClass} min-h-[46px] px-3 py-2 rounded-xl border text-left transition-colors ${
+                              isSelected
+                                ? 'bg-amber-400/15 border-amber-400 text-white'
+                                : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-800 text-slate-200'
+                            }`}
+                          >
+                            <p className={`text-xs font-semibold ${isSelected ? 'text-amber-300' : 'text-white'}`}>
+                              {preset.label}
+                            </p>
+                            <p className="text-[10px] text-slate-400 leading-snug mt-0.5">
+                              {preset.description}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {/* Aktives Profil & Reset */}
                   <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#121722] border border-slate-800/90">
                     <div className="min-w-0 space-y-0.5">
@@ -7673,6 +8462,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                           </div>
 
                           <div className="flex items-center gap-1 shrink-0">
+                            {idx > 0 && onMoveQueueItemToFront && (
+                              <button
+                                type="button"
+                                onClick={() => onMoveQueueItemToFront(entry.queueId)}
+                                title="Als Nächstes abspielen"
+                                aria-label={`${entry.media.title} als Nächstes einreihen`}
+                                className="min-h-[36px] px-2 py-1 rounded-lg bg-[#0B0E14] border border-slate-800 text-amber-300 hover:bg-amber-400 hover:text-slate-950 text-[11px] font-medium whitespace-nowrap"
+                              >
+                                Als Nächstes
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => onMoveQueueItem(entry.queueId, 'up')}
@@ -7720,14 +8520,22 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   {libraryItems.length > 0 && (
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <select
-                        aria-label="Film oder Serie für Warteschlange auswählen"
+                        aria-label="Medium für Warteschlange auswählen"
                         value={quickAddMedia?.id ?? ''}
                         onChange={(e) => setQuickAddMediaId(e.target.value)}
                         className="flex-1 min-w-[160px] min-h-[44px] bg-[#121722] border border-slate-800 rounded-xl px-3 py-2 text-xs text-white"
                       >
                         {libraryItems.map((libItem) => (
                           <option key={libItem.id} value={libItem.id}>
-                            {libItem.title} ({libItem.kind === 'series' ? 'Serie' : 'Film'})
+                            {libItem.title} (
+                            {libItem.kind === 'series'
+                              ? 'Serie'
+                              : libItem.kind === 'music'
+                                ? 'Musik'
+                                : libItem.kind === 'video'
+                                  ? 'Video'
+                                  : 'Film'}
+                            )
                           </option>
                         ))}
                       </select>
@@ -7753,6 +8561,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                           </select>
                         )}
 
+                      {onPrependPlayNext && (
+                        <button
+                          type="button"
+                          onClick={handleQuickAddNext}
+                          className="min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-400/15 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <SkipForward className="w-4 h-4" />
+                          <span>Als Nächstes</span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={handleQuickAdd}
@@ -7763,6 +8582,154 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                       </button>
                     </div>
                   )}
+                </div>
+              )}
+
+              {/* Sheet: Kapitelmarken & eigene Szenen-Lesezeichen */}
+              {activeSheet === 'chapters' && (
+                <div className="space-y-4">
+                  <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-white flex items-center gap-1.5">
+                        <BookmarkPlus className="w-4 h-4 text-cyan-300" />
+                        <span>Aktuelle Szene als Lesezeichen speichern</span>
+                      </span>
+                      <span className="font-mono text-amber-300 tabular-nums">
+                        Position: {formatDurationClock(hasRealTimeMedia ? realMediaSec : simulatedSec)}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={bookmarkInputLabel}
+                        onChange={(e) => setBookmarkInputLabel(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleAddSceneBookmark();
+                          }
+                        }}
+                        maxLength={120}
+                        placeholder="z. B. Lieblingsszene, Verfolgungsjagd, Post-Credit…"
+                        className="flex-1 min-w-[200px] min-h-[40px] px-3 py-1.5 rounded-xl bg-[#0B0E14] border border-slate-700 text-xs text-white focus:outline-none focus:border-cyan-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={bookmarkSaving}
+                        onClick={() => void handleAddSceneBookmark()}
+                        className="min-h-[40px] px-4 py-1.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 disabled:opacity-50 text-slate-950 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        {bookmarkSaving ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Bookmark className="w-3.5 h-3.5" />
+                        )}
+                        <span>Szene merken</span>
+                      </button>
+                    </div>
+                    {bookmarkNotice && (
+                      <p className="text-[11px] text-cyan-200">{bookmarkNotice}</p>
+                    )}
+                  </div>
+
+                  {/* Eigene Szenen-Lesezeichen */}
+                  <div className="space-y-2">
+                    <h5 className="text-xs font-semibold text-cyan-300 flex items-center gap-1.5">
+                      <Bookmark className="w-3.5 h-3.5" />
+                      <span>Eigene Szenen-Lesezeichen ({sceneBookmarks.length})</span>
+                    </h5>
+                    {sceneBookmarks.length === 0 ? (
+                      <p className="text-xs text-slate-400">
+                        Noch keine persönlichen Szenen-Lesezeichen gespeichert (Schnelltaste: B).
+                      </p>
+                    ) : (
+                      <div className="max-h-44 overflow-y-auto divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-[#121722]">
+                        {sceneBookmarks.map((bm) => (
+                          <div
+                            key={bm.id}
+                            className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleJumpToTimeSec(bm.timeSec)}
+                              className="flex-1 min-w-0 flex items-center gap-3 text-left hover:text-cyan-300 transition-colors"
+                            >
+                              <span className="font-mono text-cyan-300 tabular-nums shrink-0">
+                                {formatDurationClock(bm.timeSec)}
+                              </span>
+                              <span className="font-medium text-white truncate">{bm.label}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteSceneBookmark(bm.id)}
+                              aria-label={`Lesezeichen ${bm.label} löschen`}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Datei-Kapitel aus Film / Episode */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h5 className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
+                        <ListTree className="w-3.5 h-3.5" />
+                        <span>Film- &amp; Datei-Kapitel ({fileChapters.length})</span>
+                      </h5>
+                      {fileChapters.length > 0 && (
+                        <span className="text-[10px] font-mono text-slate-400">
+                          Quelle: {chaptersSource === 'ffprobe' ? 'Container-Kapitel' : 'MP4-Kapitel'}
+                        </span>
+                      )}
+                    </div>
+
+                    {chaptersLoading ? (
+                      <div className="p-4 rounded-xl bg-[#121722] border border-slate-800 text-xs text-slate-400 flex items-center gap-2">
+                        <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                        <span>Lese Kapitelmarken aus der Videodatei…</span>
+                      </div>
+                    ) : fileChapters.length === 0 ? (
+                      <p className="text-xs text-slate-400">
+                        In dieser Videodatei sind keine eingebetteten Kapitelmarken hinterlegt. Mit eigenen Szenen-Lesezeichen oben kannst du dir trotzdem beliebige Stellen merken.
+                      </p>
+                    ) : (
+                      <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-[#121722]">
+                        {fileChapters.map((ch, idx) => {
+                          const curSec = hasRealTimeMedia ? realMediaSec : simulatedSec;
+                          const nextStart = fileChapters[idx + 1]?.startSec ?? Number.POSITIVE_INFINITY;
+                          const isActiveChapter = curSec >= ch.startSec && curSec < nextStart;
+                          return (
+                            <button
+                              key={ch.id}
+                              type="button"
+                              onClick={() => handleJumpToTimeSec(ch.startSec)}
+                              className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-left transition-colors ${
+                                isActiveChapter
+                                  ? 'bg-amber-400/15 text-amber-200'
+                                  : 'hover:bg-slate-800/70 text-slate-200'
+                              }`}
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <span className="font-mono text-amber-300 tabular-nums shrink-0">
+                                  {formatDurationClock(ch.startSec)}
+                                </span>
+                                <span className="font-semibold truncate">{ch.title}</span>
+                              </div>
+                              {isActiveChapter && (
+                                <span className="text-[10px] font-mono text-amber-300 shrink-0">
+                                  Aktiv
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 

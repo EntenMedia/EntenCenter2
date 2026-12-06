@@ -926,6 +926,33 @@ export const DEFAULT_BATTERY_SAVER_CONFIG: BatterySaverConfig = {
 
 export type PlayerTvUpscalingFilter = 'sharpen' | 'smooth' | 'fallback';
 export type PlayerMobileEnhanceFilter = 'sharpen' | 'contrast';
+export type PlayerNightMode = 'off' | 'voice' | 'night';
+export type PlayerSubtitleSize = 'small' | 'medium' | 'large' | 'xlarge';
+export type PlayerSubtitleBg = 'none' | 'soft' | 'dark' | 'box';
+export type PlayerSubtitleColor = 'white' | 'amber' | 'cyan';
+
+export interface MediaChapterItem {
+  id: string;
+  title: string;
+  startSec: number;
+  endSec?: number;
+  source: 'file' | 'auto';
+}
+
+export interface SceneBookmarkItem {
+  id: string;
+  timeSec: number;
+  label: string;
+  createdAt: string;
+}
+
+export interface MediaChaptersResponse {
+  ok: boolean;
+  chapters: MediaChapterItem[];
+  bookmarks: SceneBookmarkItem[];
+  source: 'ffprobe' | 'mp4' | 'none';
+}
+
 export type PlayerEqualizerPresetId =
   | 'off'
   | 'music'
@@ -962,6 +989,10 @@ export interface UserPreferences {
   playerMobileEnhanceFilter?: PlayerMobileEnhanceFilter;
   playerEqualizerPreset?: PlayerEqualizerPresetId;
   playerEqualizerCustomBands?: number[];
+  playerNightMode?: PlayerNightMode;
+  playerSubtitleSize?: PlayerSubtitleSize;
+  playerSubtitleBg?: PlayerSubtitleBg;
+  playerSubtitleColor?: PlayerSubtitleColor;
   playerCrossfadeSec?: number;
   playerShowSkipIntro?: boolean;
   playerAutoNextCountdownSec?: number;
@@ -1053,6 +1084,10 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerMobileEnhanceFilter: 'sharpen',
   playerEqualizerPreset: 'off',
   playerEqualizerCustomBands: [0, 0, 0, 0, 0, 0, 0],
+  playerNightMode: 'off',
+  playerSubtitleSize: 'medium',
+  playerSubtitleBg: 'dark',
+  playerSubtitleColor: 'white',
   playerCrossfadeSec: 0,
   playerShowSkipIntro: true,
   playerAutoNextCountdownSec: 10,
