@@ -307,16 +307,29 @@ import type {
   NasRegistrationConnectionPayload,
   UserDataStorageConfig,
 } from './types/marcente';
-import {
-  NasBackendProvisionDialog,
-  type NasBackendProvisionTarget,
-} from './components/NasBackendProvisionDialog';
+import type { NasBackendProvisionTarget } from './components/NasBackendProvisionDialog';
 import type {
   MiniPlayerControlHandle,
   MiniPlayerLiveState,
 } from './components/MediaPlayerModal';
-import { PhotoSlideshowModal } from './components/PhotoSlideshowModal';
-import { TvQrInputModal } from './components/TvQrInputModal';
+
+const NasBackendProvisionDialog = lazy(() =>
+  import('./components/NasBackendProvisionDialog').then((m) => ({
+    default: m.NasBackendProvisionDialog,
+  }))
+);
+const PhotoSlideshowModal = lazy(() =>
+  import('./components/PhotoSlideshowModal').then((m) => ({
+    default: m.PhotoSlideshowModal,
+  }))
+);
+const TvQrInputModal = lazy(() =>
+  import('./components/TvQrInputModal').then((m) => ({
+    default: m.TvQrInputModal,
+  }))
+);
+
+const EMPTY_MUSIC_TRACKS: NasMediaItem[] = [];
 
 const LOCAL_PLAYLISTS_STORAGE_KEY = 'entencenter_playlists_v1';
 
@@ -1839,18 +1852,41 @@ export default function App() {
     };
   }, [refreshOfflineDownloads]);
 
+  const autoThemeConfigRef = useRef(preferences.autoTheme);
+  autoThemeConfigRef.current = preferences.autoTheme;
+  const preferencesThemeRef = useRef(preferences.theme);
+  preferencesThemeRef.current = preferences.theme;
+  const lastAutoThemeSignatureRef = useRef<string>('');
+
   useEffect(() => {
     const mode = preferences.autoTheme?.mode ?? 'off';
-    if (mode === 'off') return;
+    if (mode === 'off') {
+      lastAutoThemeSignatureRef.current = '';
+      return;
+    }
     const checkMs = batterySaverStatus.reduceUiPolling ? 120000 : 30000;
     let timerId: number | null = null;
 
+    const evaluateAndCommitIfChanged = () => {
+      const nowMs = Date.now();
+      const nextEval = evaluateAutoTheme(
+        autoThemeConfigRef.current,
+        new Date(nowMs),
+        preferencesThemeRef.current
+      );
+      const nextSig = `${nextEval.isAutoActive ? '1' : '0'}|${nextEval.phase}|${nextEval.targetTheme}`;
+      if (lastAutoThemeSignatureRef.current !== nextSig) {
+        lastAutoThemeSignatureRef.current = nextSig;
+        setAutoThemeNowMs(nowMs);
+      }
+    };
+
     const startAutoThemeTimer = () => {
       if (timerId !== null || document.visibilityState === 'hidden') return;
-      setAutoThemeNowMs(Date.now());
+      evaluateAndCommitIfChanged();
       timerId = window.setInterval(() => {
         if (document.visibilityState !== 'hidden') {
-          setAutoThemeNowMs(Date.now());
+          evaluateAndCommitIfChanged();
         }
       }, checkMs);
     };
@@ -1866,7 +1902,7 @@ export default function App() {
       if (document.visibilityState === 'hidden') {
         stopAutoThemeTimer();
       } else {
-        setAutoThemeNowMs(Date.now());
+        evaluateAndCommitIfChanged();
         startAutoThemeTimer();
       }
     };
@@ -1879,7 +1915,7 @@ export default function App() {
       window.removeEventListener('focus', handleVisibilityOrFocus);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
-  }, [preferences.autoTheme?.mode, batterySaverStatus.reduceUiPolling]);
+  }, [preferences.autoTheme, preferences.theme, batterySaverStatus.reduceUiPolling]);
 
   const autoThemeEvaluation = useMemo(
     () =>
@@ -4062,18 +4098,29 @@ export default function App() {
         }
       };
       const handleBridgeResume = () => {
-        if (!disposedBridge && document.visibilityState !== 'hidden') {
-          void probeBridgeStatusOnce(true).then((online) => {
-            if (online && !disposedBridge) {
-              void syncBridgeCatalogAndHistoryFromRemote(true);
-            }
-          });
+        if (disposedBridge) return;
+        if (document.visibilityState === 'hidden') {
+          if (bridgeTimer !== null) {
+            window.clearTimeout(bridgeTimer);
+            bridgeTimer = null;
+          }
+          return;
         }
+        if (bridgeTimer === null) {
+          scheduleBridgeCheck();
+        }
+        void probeBridgeStatusOnce(true).then((online) => {
+          if (online && !disposedBridge) {
+            void syncBridgeCatalogAndHistoryFromRemote(true);
+          }
+        });
       };
       const scheduleBridgeCheck = () => {
-        if (disposedBridge) return;
+        if (disposedBridge || bridgeTimer !== null || document.visibilityState === 'hidden') return;
         const intervalMs = batterySaverReducePollingRef.current ? 90000 : 25000;
         bridgeTimer = window.setTimeout(() => {
+          bridgeTimer = null;
+          if (disposedBridge || document.visibilityState === 'hidden') return;
           runCheck();
           scheduleBridgeCheck();
         }, intervalMs);
@@ -4112,19 +4159,15 @@ export default function App() {
     };
 
     const startPollingFallback = () => {
-      if (disposed || pollingTimer !== null) return;
-      if (document.visibilityState !== 'hidden') {
-        void pollNasStatusOnce(token);
-      }
+      if (disposed || pollingTimer !== null || document.visibilityState === 'hidden') return;
+      void pollNasStatusOnce(token);
       const scheduleNextPoll = () => {
-        if (disposed) return;
+        if (disposed || document.visibilityState === 'hidden') return;
         const pollMs = batterySaverReducePollingRef.current ? 75000 : 20000;
         pollingTimer = window.setTimeout(() => {
           pollingTimer = null;
-          if (disposed) return;
-          if (document.visibilityState !== 'hidden') {
-            void pollNasStatusOnce(token);
-          }
+          if (disposed || document.visibilityState === 'hidden') return;
+          void pollNasStatusOnce(token);
           scheduleNextPoll();
         }, pollMs);
       };
@@ -4169,17 +4212,28 @@ export default function App() {
         };
 
         const scheduleNextPing = () => {
-          if (disposed || socket.readyState !== WebSocket.OPEN) return;
+          if (
+            disposed ||
+            pingTimer !== null ||
+            socket.readyState !== WebSocket.OPEN ||
+            document.visibilityState === 'hidden'
+          ) {
+            return;
+          }
           const pingMs = batterySaverReducePollingRef.current ? 60000 : 25000;
           pingTimer = window.setTimeout(() => {
             pingTimer = null;
+            if (disposed || document.visibilityState === 'hidden') return;
             sendPing();
             scheduleNextPing();
           }, pingMs);
         };
 
         sendPing();
-        if (pingTimer !== null) window.clearTimeout(pingTimer);
+        if (pingTimer !== null) {
+          window.clearTimeout(pingTimer);
+          pingTimer = null;
+        }
         scheduleNextPing();
       };
 
@@ -4345,11 +4399,31 @@ export default function App() {
     };
 
     const handleVisibilityChange = () => {
-      if (disposed || document.visibilityState === 'hidden') return;
+      if (disposed) return;
+      if (document.visibilityState === 'hidden') {
+        if (pollingTimer !== null) {
+          window.clearTimeout(pollingTimer);
+          pollingTimer = null;
+        }
+        if (pingTimer !== null) {
+          window.clearTimeout(pingTimer);
+          pingTimer = null;
+        }
+        return;
+      }
       const activeSocket = wsRef.current;
       void pollNasStatusOnce(token);
       if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
         activeSocket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
+        if (pingTimer === null) {
+          const pingMs = batterySaverReducePollingRef.current ? 60000 : 25000;
+          pingTimer = window.setTimeout(() => {
+            pingTimer = null;
+            if (!disposed && document.visibilityState !== 'hidden' && activeSocket.readyState === WebSocket.OPEN) {
+              activeSocket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
+            }
+          }, pingMs);
+        }
       } else {
         if (!activeSocket || activeSocket.readyState === WebSocket.CLOSED) {
           retryAttempt = 0;
@@ -4530,8 +4604,14 @@ export default function App() {
     [fallbackBuffer]
   );
 
+  const justAuthenticatedTokenRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (!token || isLocalFallbackToken(token)) return;
+    if (justAuthenticatedTokenRef.current === token) {
+      justAuthenticatedTokenRef.current = null;
+      return;
+    }
     let cancelled = false;
     fetch('/api/nas/session', {
       headers: { Authorization: `Bearer ${token}` },
@@ -4575,6 +4655,7 @@ export default function App() {
           },
         });
         if (res.ok && res.token && res.user) {
+          justAuthenticatedTokenRef.current = res.token;
           persistStoredSession(res.token, res.user);
           setToken(res.token);
           setUser(res.user);
@@ -5171,6 +5252,7 @@ export default function App() {
       nasMacAddress: nasMacInput.trim() || undefined,
       preserveExistingSecrets: true,
     });
+    justAuthenticatedTokenRef.current = newToken;
     persistStoredSession(newToken, loggedInUser);
     setToken(newToken);
     setUser(loggedInUser);
@@ -6265,6 +6347,7 @@ export default function App() {
 
   const handleAdminProfileUpdated = useCallback(
     (newToken: string, updatedUser: NasUser) => {
+      justAuthenticatedTokenRef.current = newToken;
       persistStoredSession(newToken, updatedUser);
       setToken(newToken);
       setUser(updatedUser);
@@ -8810,6 +8893,43 @@ export default function App() {
   const handleOpenProfileSection = useCallback(() => setSection('profile'), []);
   const handleOpenDownloadsSection = useCallback(() => setSection('downloads'), []);
   const handleOpenStatisticsSection = useCallback(() => setSection('statistics'), []);
+  const handleConsumePendingDetailRequest = useCallback(() => setPendingLibraryDetail(null), []);
+  const handleConsumePendingAskDuckRequest = useCallback(() => setPendingAskDuckRequest(null), []);
+  const handleStartPhotoSlideshow = useCallback(
+    (imgs: NasMediaItem[], startIndex = 0, albumTitle: string | null = null) => {
+      setSlideshowModalState({
+        open: true,
+        images: imgs,
+        initialIndex: startIndex,
+        albumTitle,
+      });
+    },
+    []
+  );
+  const handleOpenTvQrInput = useCallback(
+    (target: {
+      fieldLabel?: string;
+      initialText?: string;
+      onText: (text: string) => void;
+      onSubmit?: () => void;
+    }) => {
+      setTvQrModalState({
+        open: true,
+        fieldLabel: target.fieldLabel || 'Texteingabe',
+        initialText: target.initialText,
+        onText: target.onText,
+        onSubmit: target.onSubmit,
+      });
+    },
+    []
+  );
+  const musicTracksForSlideshow = useMemo(
+    () =>
+      slideshowModalState.open
+        ? libraryItems.filter((it) => it.kind === 'music')
+        : EMPTY_MUSIC_TRACKS,
+    [slideshowModalState.open, libraryItems]
+  );
 
   const handleSidebarAskDuckSubmit = useCallback(
     (e: React.FormEvent) => {
@@ -10601,14 +10721,14 @@ export default function App() {
               onDeleteOffline={handleDeleteOffline}
               batterySaverReducePolling={batterySaverStatus.reduceUiPolling}
               pendingDetailRequest={pendingLibraryDetail}
-              onConsumePendingDetailRequest={() => setPendingLibraryDetail(null)}
+              onConsumePendingDetailRequest={handleConsumePendingDetailRequest}
               isDesign3={isDesign3}
               userDisplayName={user.displayName || user.username}
               offlineDownloadsCount={offlineDownloadsList.length}
               onOpenDownloads={handleOpenDownloadsSection}
               onOpenStatistics={handleOpenStatisticsSection}
               pendingAskDuckRequest={pendingAskDuckRequest}
-              onConsumePendingAskDuckRequest={() => setPendingAskDuckRequest(null)}
+              onConsumePendingAskDuckRequest={handleConsumePendingAskDuckRequest}
               musicPlaylists={musicPlaylists}
               onCreateMusicPlaylist={handleCreateMusicPlaylist}
               onDeleteMusicPlaylist={handleDeleteMusicPlaylist}
@@ -10617,23 +10737,8 @@ export default function App() {
               onPlayMusicPlaylist={handlePlayMusicPlaylist}
               onPrependPlayNext={handlePrependPlayNext}
               authToken={token}
-              onStartPhotoSlideshow={(imgs, startIndex = 0, albumTitle = null) =>
-                setSlideshowModalState({
-                  open: true,
-                  images: imgs,
-                  initialIndex: startIndex,
-                  albumTitle,
-                })
-              }
-              onOpenTvQrInput={(target) =>
-                setTvQrModalState({
-                  open: true,
-                  fieldLabel: target.fieldLabel,
-                  initialText: target.initialText,
-                  onText: target.onText,
-                  onSubmit: target.onSubmit,
-                })
-              }
+              onStartPhotoSlideshow={handleStartPhotoSlideshow}
+              onOpenTvQrInput={handleOpenTvQrInput}
             />
           )}
 
@@ -10781,6 +10886,7 @@ export default function App() {
                 onUpdateSyncMode={handleUpdateSyncMode}
                 onRunNasScan={handleRunNasScan}
                 onProfileUpdated={(newToken, updatedUser) => {
+                  justAuthenticatedTokenRef.current = newToken;
                   persistStoredSession(newToken, updatedUser);
                   setToken(newToken);
                   setUser(updatedUser);
@@ -11009,33 +11115,39 @@ export default function App() {
         </div>
       )}
 
-      {/* Foto-Diashow Vollbild-Modus */}
-      <PhotoSlideshowModal
-        open={slideshowModalState.open}
-        authToken={token}
-        albumTitle={slideshowModalState.albumTitle}
-        images={slideshowModalState.images}
-        initialIndex={slideshowModalState.initialIndex}
-        musicTracks={libraryItems.filter((it) => it.kind === 'music')}
-        musicPlaylists={musicPlaylists}
-        initialOptions={preferences.photoSlideshow}
-        onSaveOptions={(nextOptions) => {
-          void handleUpdateEntenPlayerPreferences({ photoSlideshow: nextOptions });
-        }}
-        onClose={() => setSlideshowModalState((prev) => ({ ...prev, open: false }))}
-      />
+      {/* Foto-Diashow Vollbild-Modus (Lazy-Loaded bei Bedarf) */}
+      {slideshowModalState.open && (
+        <Suspense fallback={null}>
+          <PhotoSlideshowModal
+            open={slideshowModalState.open}
+            authToken={token}
+            albumTitle={slideshowModalState.albumTitle}
+            images={slideshowModalState.images}
+            initialIndex={slideshowModalState.initialIndex}
+            musicTracks={musicTracksForSlideshow}
+            musicPlaylists={musicPlaylists}
+            initialOptions={preferences.photoSlideshow}
+            onSaveOptions={(nextOptions) => {
+              void handleUpdateEntenPlayerPreferences({ photoSlideshow: nextOptions });
+            }}
+            onClose={() => setSlideshowModalState((prev) => ({ ...prev, open: false }))}
+          />
+        </Suspense>
+      )}
 
-      {/* Handy QR-Tastatur Modal für Android TV / Browser */}
-      {tvQrModalState && (
-        <TvQrInputModal
-          open={tvQrModalState.open}
-          authToken={token}
-          fieldLabel={tvQrModalState.fieldLabel}
-          initialText={tvQrModalState.initialText}
-          onTextReceived={tvQrModalState.onText}
-          onSubmitAction={tvQrModalState.onSubmit}
-          onClose={() => setTvQrModalState(null)}
-        />
+      {/* Handy QR-Tastatur Modal für Android TV / Browser (Lazy-Loaded bei Bedarf) */}
+      {tvQrModalState?.open && (
+        <Suspense fallback={null}>
+          <TvQrInputModal
+            open={tvQrModalState.open}
+            authToken={token}
+            fieldLabel={tvQrModalState.fieldLabel}
+            initialText={tvQrModalState.initialText}
+            onTextReceived={tvQrModalState.onText}
+            onSubmitAction={tvQrModalState.onSubmit}
+            onClose={() => setTvQrModalState(null)}
+          />
+        </Suspense>
       )}
 
       {/* Echtzeit-NAS-Verbindungsstatus & Netzwerkanalyse (Viewport-gesichertes Modal außerhalb des sticky Headers) */}
@@ -11850,101 +11962,105 @@ export default function App() {
         </div>
       )}
 
-      <NasBackendProvisionDialog
-        open={provisionDialogOpen}
-        target={provisionDialogTarget}
-        onClose={() => setProvisionDialogOpen(false)}
-        onProvisioned={(
-          result: NasProvisionBackendResult,
-          updatedCredentials: {
-            username: string;
-            secret: string;
-            useTls: boolean;
-            fritzPassword?: string;
-          }
-        ) => {
-          const current = fallbackBuffer ?? readLocalOnboardingBuffer();
-          const effectiveHost =
-            result.host || provisionDialogTarget?.host || current?.nasConnection?.host || 'fritz.box';
-          const effectiveProtocol =
-            result.protocol || provisionDialogTarget?.protocol || current?.nasConnection?.protocol || 'fritz_upnp';
-          saveLocalProvisionedBackendFolder(effectiveHost, effectiveProtocol, result.backendPath);
-          if (updatedCredentials.username) {
-            setFallbackFritzUser(updatedCredentials.username);
-          }
-          if (updatedCredentials.fritzPassword || updatedCredentials.secret) {
-            setFallbackFritzPass(updatedCredentials.fritzPassword || updatedCredentials.secret);
-          }
-          if (current) {
-            const safeProvisionPort = String(
-              sanitizeNasPortForProtocol(
-                effectiveProtocol,
-                provisionDialogTarget?.port ||
-                  current.nasConnection?.port ||
-                  (effectiveProtocol === 'fritz_upnp'
-                    ? updatedCredentials.useTls
-                      ? '443'
-                      : '80'
-                    : '445'),
-                updatedCredentials.useTls
-              )
-            );
-            const nowIso = new Date().toISOString();
-            const hasFullSetup = Boolean(
-              result.remoteWriteOk &&
-                effectiveHost &&
-                (updatedCredentials.fritzPassword || updatedCredentials.secret) &&
-                current.user.username.trim()
-            );
-            const updated: LocalOnboardingBuffer = {
-              ...current,
-              mode: result.remoteWriteOk ? 'storage_bridge_active' : current.mode,
-              setupCompleted: hasFullSetup ? true : current.setupCompleted,
-              setupCompletedAt: hasFullSetup ? (current.setupCompletedAt || nowIso) : current.setupCompletedAt,
-              autoBackgroundCheck: hasFullSetup ? false : current.autoBackgroundCheck,
-              ...(result.remoteWriteOk
-                ? {
-                    nasSyncedAt: current.nasSyncedAt || nowIso,
-                    syncedBackendPath: result.backendPath,
-                  }
-                : {}),
-              nasConnection: {
-                protocol: effectiveProtocol,
-                host: effectiveHost,
-                port: safeProvisionPort,
-                shareOrPath: result.backendPath,
-                username: updatedCredentials.username,
-                secret: updatedCredentials.secret,
-                fritzPassword: updatedCredentials.fritzPassword ?? current.nasConnection?.fritzPassword,
-                useTls: effectiveProtocol === 'smb' ? false : updatedCredentials.useTls,
-                backendPath: result.backendPath,
-                backendProvisioned: true,
-                storageBridgeMode: true,
-              },
-              updatedAt: nowIso,
-            };
-            writeLocalOnboardingBuffer(updated);
-            setFallbackBuffer(updated);
-            if (hasFullSetup) {
-              setManualSetupReopen(false);
-              setFallbackCardExpanded(false);
-              setSetupChecklistMissing([]);
-            }
-          }
-          if (result.remoteWriteOk) {
-            setHydratedBackendPath(result.backendPath);
-            setNasMountPath(result.backendPath);
-            setBridgeHealthStatus('online');
-            setNasConnStatus('connected');
-          }
-          setFallbackSyncError(null);
-          setFallbackSyncNotice(
-            result.remoteWriteOk
-              ? `EntenCenter-Backend unter "${result.backendPath}" eingerichtet & Einrichtung abgeschlossen.`
-              : `EntenCenter-Backend unter "${result.backendPath}" vorgemerkt.`
-          );
-        }}
-      />
+      {provisionDialogOpen && (
+        <Suspense fallback={null}>
+          <NasBackendProvisionDialog
+            open={provisionDialogOpen}
+            target={provisionDialogTarget}
+            onClose={() => setProvisionDialogOpen(false)}
+            onProvisioned={(
+              result: NasProvisionBackendResult,
+              updatedCredentials: {
+                username: string;
+                secret: string;
+                useTls: boolean;
+                fritzPassword?: string;
+              }
+            ) => {
+              const current = fallbackBuffer ?? readLocalOnboardingBuffer();
+              const effectiveHost =
+                result.host || provisionDialogTarget?.host || current?.nasConnection?.host || 'fritz.box';
+              const effectiveProtocol =
+                result.protocol || provisionDialogTarget?.protocol || current?.nasConnection?.protocol || 'fritz_upnp';
+              saveLocalProvisionedBackendFolder(effectiveHost, effectiveProtocol, result.backendPath);
+              if (updatedCredentials.username) {
+                setFallbackFritzUser(updatedCredentials.username);
+              }
+              if (updatedCredentials.fritzPassword || updatedCredentials.secret) {
+                setFallbackFritzPass(updatedCredentials.fritzPassword || updatedCredentials.secret);
+              }
+              if (current) {
+                const safeProvisionPort = String(
+                  sanitizeNasPortForProtocol(
+                    effectiveProtocol,
+                    provisionDialogTarget?.port ||
+                      current.nasConnection?.port ||
+                      (effectiveProtocol === 'fritz_upnp'
+                        ? updatedCredentials.useTls
+                          ? '443'
+                          : '80'
+                        : '445'),
+                    updatedCredentials.useTls
+                  )
+                );
+                const nowIso = new Date().toISOString();
+                const hasFullSetup = Boolean(
+                  result.remoteWriteOk &&
+                    effectiveHost &&
+                    (updatedCredentials.fritzPassword || updatedCredentials.secret) &&
+                    current.user.username.trim()
+                );
+                const updated: LocalOnboardingBuffer = {
+                  ...current,
+                  mode: result.remoteWriteOk ? 'storage_bridge_active' : current.mode,
+                  setupCompleted: hasFullSetup ? true : current.setupCompleted,
+                  setupCompletedAt: hasFullSetup ? (current.setupCompletedAt || nowIso) : current.setupCompletedAt,
+                  autoBackgroundCheck: hasFullSetup ? false : current.autoBackgroundCheck,
+                  ...(result.remoteWriteOk
+                    ? {
+                        nasSyncedAt: current.nasSyncedAt || nowIso,
+                        syncedBackendPath: result.backendPath,
+                      }
+                    : {}),
+                  nasConnection: {
+                    protocol: effectiveProtocol,
+                    host: effectiveHost,
+                    port: safeProvisionPort,
+                    shareOrPath: result.backendPath,
+                    username: updatedCredentials.username,
+                    secret: updatedCredentials.secret,
+                    fritzPassword: updatedCredentials.fritzPassword ?? current.nasConnection?.fritzPassword,
+                    useTls: effectiveProtocol === 'smb' ? false : updatedCredentials.useTls,
+                    backendPath: result.backendPath,
+                    backendProvisioned: true,
+                    storageBridgeMode: true,
+                  },
+                  updatedAt: nowIso,
+                };
+                writeLocalOnboardingBuffer(updated);
+                setFallbackBuffer(updated);
+                if (hasFullSetup) {
+                  setManualSetupReopen(false);
+                  setFallbackCardExpanded(false);
+                  setSetupChecklistMissing([]);
+                }
+              }
+              if (result.remoteWriteOk) {
+                setHydratedBackendPath(result.backendPath);
+                setNasMountPath(result.backendPath);
+                setBridgeHealthStatus('online');
+                setNasConnStatus('connected');
+              }
+              setFallbackSyncError(null);
+              setFallbackSyncNotice(
+                result.remoteWriteOk
+                  ? `EntenCenter-Backend unter "${result.backendPath}" eingerichtet & Einrichtung abgeschlossen.`
+                  : `EntenCenter-Backend unter "${result.backendPath}" vorgemerkt.`
+              );
+            }}
+          />
+        </Suspense>
+      )}
 
       {storagePermissionPrompt.open && (
         <div

@@ -476,17 +476,18 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     setPlaying((prev) => !prev);
   }, [reachedEnd, playing, transitionToIndex]);
 
-  // Smooth countdown timer + automatic slide advance (pauses cleanly while zoomed or reading settings/EXIF)
+  // Energiesparender Countdown-Timer + automatischer Bildwechsel (pausiert bei Zoom, Menü oder Hintergrund-Tab)
   useEffect(() => {
     if (!open || !playing || orderedImages.length <= 1 || zoom > 1.01 || settingsOpen) {
       return;
     }
     const intervalMs = Math.max(2, options.intervalSec) * 1000;
-    lastTickRef.current = performance.now();
+    let timer: number | null = null;
 
-    const timer = window.setInterval(() => {
+    const tick = () => {
+      if (document.visibilityState === 'hidden') return;
       const now = performance.now();
-      const delta = Math.max(0, now - lastTickRef.current);
+      const delta = Math.min(2000, Math.max(0, now - lastTickRef.current));
       lastTickRef.current = now;
       elapsedMsRef.current += delta;
 
@@ -498,9 +499,35 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
         elapsedMsRef.current = 0;
         goNext(true);
       }
-    }, 100);
+    };
 
-    return () => window.clearInterval(timer);
+    const startTimer = () => {
+      if (timer !== null || document.visibilityState === 'hidden') return;
+      lastTickRef.current = performance.now();
+      timer = window.setInterval(tick, 500);
+    };
+
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        stopTimer();
+      } else {
+        startTimer();
+      }
+    };
+
+    startTimer();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      stopTimer();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [open, playing, options.intervalSec, orderedImages.length, zoom, settingsOpen, goNext]);
 
   // Reset elapsed counter when interval duration changes
@@ -1018,7 +1045,7 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
             <div className="max-w-3xl mx-auto flex items-center gap-3">
               <div className="flex-1 h-1 rounded-full bg-white/15 overflow-hidden">
                 <div
-                  className="h-full bg-amber-400 transition-[width] duration-100 ease-linear"
+                  className="h-full bg-amber-400 transition-[width] duration-500 ease-linear"
                   style={{ width: `${slideProgressPct}%` }}
                 />
               </div>

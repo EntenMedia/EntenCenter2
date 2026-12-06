@@ -1988,8 +1988,11 @@ export async function runDeepNetworkDiagnostics(options?: {
     { port: 8888, label: 'HTTP-Alt 8888', proto: 'http' },
     { port: 9000, label: 'NAS Service / Alt. 9000', proto: 'http' },
   ];
+  const isHttpsContext = typeof window !== 'undefined' && window.location.protocol === 'https:' && !isNativeAndroidShell();
   const probeSpecs = probeCandidates.filter(
-    (item, idx, arr) => arr.findIndex((x) => x.port === item.port) === idx
+    (item, idx, arr) =>
+      arr.findIndex((x) => x.port === item.port) === idx &&
+      !(isHttpsContext && item.proto === 'http')
   );
 
   const portMatrix: NetworkPortProbeEntry[] = await Promise.all(
@@ -2040,7 +2043,6 @@ export async function runDeepNetworkDiagnostics(options?: {
 
   // FRITZ!Box /login_sid.lua Erkennung im Browser-Fallback
   let fritzBoxInfo: DeepNetworkDiagnosticsResult['fritzBoxInfo'] = null;
-  const isHttpsContext = typeof window !== 'undefined' && window.location.protocol === 'https:' && !isNativeAndroidShell();
   const fritzSchemes: Array<{ scheme: 'http' | 'https'; port: number }> = isHttpsContext
     ? [{ scheme: 'https', port: 443 }]
     : [
@@ -3982,8 +3984,10 @@ export async function wakeNasFromSleep(request: {
   if (typeof window !== 'undefined' && isLocalOrLanHost(cleanHost)) {
     const channels: string[] = [];
     const t0 = performance.now();
+    const scheme =
+      window.location.protocol === 'https:' && !isNativeAndroidShell() ? 'https' : 'http';
     try {
-      await fetch(`http://${cleanHost}/login_sid.lua`, {
+      await fetch(`${scheme}://${cleanHost}/login_sid.lua`, {
         method: 'GET',
         mode: 'no-cors',
         signal: createTimeoutSignal(4000),

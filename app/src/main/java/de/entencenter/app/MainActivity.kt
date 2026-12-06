@@ -213,8 +213,6 @@ class MainActivity : ComponentActivity() {
     private var backLongPressRunnable: Runnable? = null
     @Volatile
     private var cachedTvDeviceFlags: Triple<Boolean, Boolean, Boolean>? = null
-    private var lastDpadRepeatKeyCode: Int = 0
-    private var lastDpadRepeatEventMs: Long = 0L
     private val nasBridgeIoExecutor = Executors.newFixedThreadPool(4)
 
     private val voiceRecognitionLauncher = registerForActivityResult(
@@ -497,6 +495,7 @@ class MainActivity : ComponentActivity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
+            cacheMode = WebSettings.LOAD_DEFAULT
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             allowFileAccess = true
@@ -1124,22 +1123,6 @@ class MainActivity : ComponentActivity() {
                 event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
                 event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
                 event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
-        if (isTvDevice && isDpadDirectional && !nativeVideoActive && customView == null) {
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                val nowMs = event.eventTime
-                if (event.repeatCount > 0) {
-                    if (lastDpadRepeatKeyCode == event.keyCode && (nowMs - lastDpadRepeatEventMs) in 0L until 68L) {
-                        return true
-                    }
-                }
-                lastDpadRepeatKeyCode = event.keyCode
-                lastDpadRepeatEventMs = nowMs
-            } else if (event.action == KeyEvent.ACTION_UP && lastDpadRepeatKeyCode == event.keyCode) {
-                lastDpadRepeatKeyCode = 0
-                lastDpadRepeatEventMs = 0L
-            }
-        }
-
         if (
             event.action == KeyEvent.ACTION_DOWN &&
             !nativeVideoActive &&
@@ -1288,9 +1271,12 @@ class MainActivity : ComponentActivity() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            val clearWebCache =
+                level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
             mainHandler.post {
                 if (!isDestroyed && !isFinishing) {
-                    if (::webView.isInitialized) {
+                    if (clearWebCache && ::webView.isInitialized) {
                         runCatching { webView.clearCache(false) }
                     }
                     if (!nativeVideoActive && exoPlayer != null) {

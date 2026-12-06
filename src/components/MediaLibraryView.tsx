@@ -791,6 +791,781 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
 );
 MediaPosterCard.displayName = 'MediaPosterCard';
 
+interface RecommendedSpotlightEntry {
+  item: NasMediaItem;
+  reason: string;
+  matchedSignals: string[];
+  matchedThemes: string[];
+  matchedReferenceTitles: string[];
+}
+
+interface RecommendationsSpotlightSectionProps {
+  sectionRef: React.RefObject<HTMLElement | null>;
+  isDesign3: boolean;
+  isTv: boolean;
+  isCompactTv: boolean;
+  isTvGateLocked: boolean;
+  isTvGateUnlocked: boolean;
+  onActivateTvGate: () => void;
+  onCloseTvGate: (refocusOuter?: boolean) => void;
+  onClearTvGateOnBlur: () => void;
+  userDisplayName: string;
+  assistantAvatarUrl: string;
+  recommendations: DuckRecommendationData | null;
+  recommendationsLoading: boolean;
+  recommendedEntries: RecommendedSpotlightEntry[];
+  fallbackHeroItem: NasMediaItem | null;
+  batterySaverReducePolling: boolean;
+  recentlyQueuedKey: string | null;
+  onRefreshRecommendations: () => void;
+  onPlayItem: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onOpenDetail: (mediaId: string, intent?: 'auto' | 'play' | 'episodes') => void;
+  onOpenAssistant: () => void;
+  onQueueAdd: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  getNextUnwatchedEpisode: (item: NasMediaItem) => NasSeriesEpisode | undefined;
+}
+
+const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSectionProps>(
+  ({
+    sectionRef,
+    isDesign3,
+    isTv,
+    isCompactTv,
+    isTvGateLocked,
+    isTvGateUnlocked,
+    onActivateTvGate,
+    onCloseTvGate,
+    onClearTvGateOnBlur,
+    userDisplayName,
+    assistantAvatarUrl,
+    recommendations,
+    recommendationsLoading,
+    recommendedEntries,
+    fallbackHeroItem,
+    batterySaverReducePolling,
+    recentlyQueuedKey,
+    onRefreshRecommendations,
+    onPlayItem,
+    onOpenDetail,
+    onOpenAssistant,
+    onQueueAdd,
+    getNextUnwatchedEpisode,
+  }) => {
+    const [activeSlideIndex, setActiveSlideIndex] = useState<number>(0);
+    const [isSliderPaused, setIsSliderPaused] = useState<boolean>(false);
+    const [showRecommendationsInfo, setShowRecommendationsInfo] = useState<boolean>(false);
+    const sliderHoverFocusPausedRef = useRef<boolean>(false);
+
+    useEffect(() => {
+      if (recommendedEntries.length === 0) {
+        setActiveSlideIndex(0);
+        return;
+      }
+      setActiveSlideIndex((prev) => prev % recommendedEntries.length);
+    }, [recommendedEntries.length]);
+
+    useEffect(() => {
+      if (isSliderPaused || recommendedEntries.length <= 1) return;
+      let timer: number | null = null;
+      const intervalMs = batterySaverReducePolling ? 20000 : 5500;
+
+      const startSlider = () => {
+        if (timer !== null || document.visibilityState === 'hidden') return;
+        timer = window.setInterval(() => {
+          if (sliderHoverFocusPausedRef.current) return;
+          setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
+        }, intervalMs);
+      };
+
+      const stopSlider = () => {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+      };
+
+      const handleVisibility = () => {
+        if (document.visibilityState === 'hidden') {
+          stopSlider();
+        } else {
+          startSlider();
+        }
+      };
+
+      startSlider();
+      document.addEventListener('visibilitychange', handleVisibility);
+      return () => {
+        stopSlider();
+        document.removeEventListener('visibilitychange', handleVisibility);
+      };
+    }, [isSliderPaused, recommendedEntries.length, batterySaverReducePolling]);
+
+    const safeSlideIndex =
+      recommendedEntries.length > 0 ? activeSlideIndex % recommendedEntries.length : 0;
+    const currentRecommendedEntry = recommendedEntries[safeSlideIndex] ?? null;
+
+    const handlePrevSlide = () => {
+      if (recommendedEntries.length <= 1) return;
+      setActiveSlideIndex(
+        (prev) => (prev - 1 + recommendedEntries.length) % recommendedEntries.length
+      );
+    };
+
+    const handleNextSlide = () => {
+      if (recommendedEntries.length <= 1) return;
+      setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
+    };
+
+    const tvGateSectionProps = {
+      'data-dp-tv-gate': isTv ? ('recommendations' as const) : undefined,
+      'data-dp-tv-gate-locked': isTvGateLocked ? ('true' as const) : undefined,
+      tabIndex: isTvGateLocked ? 0 : undefined,
+      onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => {
+        if (!isTvGateLocked) return;
+        if (e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select') {
+          e.preventDefault();
+          e.stopPropagation();
+          onActivateTvGate();
+        }
+      },
+      onClick: (e: React.MouseEvent<HTMLElement>) => {
+        if (!isTvGateLocked) return;
+        if (e.target === e.currentTarget) {
+          onActivateTvGate();
+        }
+      },
+      onBlurCapture: (e: React.FocusEvent<HTMLElement>) => {
+        if (!isTvGateUnlocked) return;
+        const nextTarget = e.relatedTarget;
+        if (nextTarget instanceof Node && !e.currentTarget.contains(nextTarget)) {
+          onClearTvGateOnBlur();
+        }
+      },
+    };
+
+    if (isDesign3) {
+      const heroEntry =
+        currentRecommendedEntry ??
+        (fallbackHeroItem
+          ? {
+              item: fallbackHeroItem,
+              reason:
+                fallbackHeroItem.synopsis ||
+                'Empfohlener Titel direkt aus deiner persönlichen EntenCenter-Mediathek.',
+              matchedThemes: [] as string[],
+              matchedReferenceTitles: [] as string[],
+              matchedSignals: [] as string[],
+            }
+          : null);
+      const heroGreeting = userDisplayName.trim()
+        ? `Willkommen zurück, ${userDisplayName.trim()}!`
+        : 'Willkommen zurück!';
+
+      return (
+        <section
+          ref={sectionRef}
+          data-dp-home-section="true"
+          aria-label="Dein Enten Assistent empfiehlt"
+          {...tvGateSectionProps}
+          onMouseEnter={() => {
+            sliderHoverFocusPausedRef.current = true;
+          }}
+          onMouseLeave={() => {
+            sliderHoverFocusPausedRef.current = false;
+          }}
+          onFocusCapture={() => {
+            sliderHoverFocusPausedRef.current = true;
+          }}
+          onBlurCapture={(e) => {
+            sliderHoverFocusPausedRef.current = false;
+            tvGateSectionProps.onBlurCapture(e);
+          }}
+          className="mc-d3-gold-frame relative rounded-2xl overflow-hidden border bg-[#0B0E16]"
+        >
+          {heroEntry ? (
+            <div
+              className={`relative ${
+                isCompactTv
+                  ? 'min-h-[210px]'
+                  : isTv
+                    ? 'min-h-[320px] lg:min-h-[360px]'
+                    : 'min-h-[240px] sm:min-h-[270px]'
+              } flex flex-col justify-between`}
+            >
+              <img
+                key={heroEntry.item.id}
+                src={resolveEffectiveMediaCoverUrl(heroEntry.item)}
+                alt={heroEntry.item.title}
+                referrerPolicy="no-referrer"
+                decoding="async"
+                onError={(e) => {
+                  if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                    e.currentTarget.dataset.coverFallbackApplied = '1';
+                    e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                  }
+                }}
+                className="absolute inset-0 w-full h-full object-cover object-center opacity-55"
+              />
+              <div className="absolute inset-0 bg-gradient-to-r from-[#07090E] via-[#07090E]/90 to-[#07090E]/20" />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#07090E]/90 via-transparent to-[#07090E]/50" />
+
+              <div className="relative z-10 px-5 sm:px-7 pt-5 flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 space-y-0.5">
+                  <p className="font-display text-base sm:text-lg font-bold text-amber-300 tracking-tight">
+                    {heroGreeting}
+                  </p>
+                  <p className="text-xs sm:text-sm text-slate-300">
+                    Hier deine Enten-Assistent Empfehlungen für heute:
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {isTv &&
+                    (isTvGateUnlocked ? (
+                      <button
+                        type="button"
+                        onClick={() => onCloseTvGate(true)}
+                        className="px-3 py-1.5 rounded-lg bg-[#07090E]/90 hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Zurück
+                      </button>
+                    ) : (
+                      <span className="px-2.5 py-1 rounded-lg bg-[#07090E]/85 border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                        OK: Öffnen · ↓ Weiter
+                      </span>
+                    ))}
+
+                  {recommendedEntries.length > 1 && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setIsSliderPaused((prev) => !prev)}
+                        title={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
+                        aria-label={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
+                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                      >
+                        {isSliderPaused ? (
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                        ) : (
+                          <Pause className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handlePrevSlide}
+                        aria-label="Vorherige Empfehlung"
+                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleNextSlide}
+                        aria-label="Nächste Empfehlung"
+                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={onRefreshRecommendations}
+                    disabled={recommendationsLoading}
+                    title="Empfehlungen neu analysieren"
+                    aria-label="Empfehlungen neu analysieren"
+                    className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-amber-400 flex items-center justify-center transition-colors"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${recommendationsLoading ? 'animate-spin' : ''}`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              <div className="relative z-10 px-5 sm:px-7 py-5 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                <div className="min-w-0 max-w-2xl space-y-2">
+                  <h2 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight truncate">
+                    {heroEntry.item.title}
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-300 tabular-nums">
+                    {heroEntry.item.kind === 'series'
+                      ? 'Serie'
+                      : getCardKindLabel(heroEntry.item.kind)}
+                    {heroEntry.item.kind === 'series' && heroEntry.item.episodes?.length
+                      ? ` · ${new Set(heroEntry.item.episodes.map((e) => e.season)).size} Staffeln`
+                      : ''}
+                    {heroEntry.item.year ? ` · ${heroEntry.item.year}` : ''}
+                    {heroEntry.item.genre ? ` · ${heroEntry.item.genre}` : ''}
+                    {heroEntry.item.fsk !== undefined ? ` · FSK ${heroEntry.item.fsk}` : ''}
+                  </p>
+                  {heroEntry.reason && (
+                    <p className="text-xs text-slate-200/90 line-clamp-2 leading-relaxed">
+                      {heroEntry.reason}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onPlayItem(heroEntry.item, getNextUnwatchedEpisode(heroEntry.item))
+                      }
+                      className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-md"
+                    >
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>Jetzt anschauen</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenDetail(heroEntry.item.id, 'auto')}
+                      className="px-4 py-2 rounded-xl bg-[#131722]/90 hover:bg-slate-800 border border-slate-700/80 text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Info className="w-4 h-4 text-amber-400" />
+                      <span>Mehr Infos</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onOpenAssistant}
+                      className="px-3.5 py-2 rounded-xl bg-[#131722]/85 hover:bg-slate-800 border border-slate-700/80 text-xs font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      <span>Assistent</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {recommendedEntries.length > 1 && (
+                <div className="relative z-10 px-5 sm:px-7 pb-3 pt-2 border-t border-slate-800/70 bg-[#07090E]/75 backdrop-blur-sm flex items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {recommendedEntries.map((entry, idx) => {
+                      const isActive = idx === safeSlideIndex;
+                      return (
+                        <button
+                          key={`d3-slide-${entry.item.id}`}
+                          type="button"
+                          onClick={() => setActiveSlideIndex(idx)}
+                          aria-label={`Empfehlung ${idx + 1}: ${entry.item.title}`}
+                          title={entry.item.title}
+                          className={`h-1.5 rounded-full transition-all duration-300 shrink-0 ${
+                            isActive
+                              ? 'w-8 bg-amber-400'
+                              : 'w-4 bg-slate-600/80 hover:bg-slate-400'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2.5 text-[11px] text-slate-400 shrink-0 tabular-nums">
+                    {isSliderPaused && (
+                      <span className="text-amber-300/90 hidden sm:inline">Pausiert</span>
+                    )}
+                    <span className="font-mono text-slate-200">
+                      {safeSlideIndex + 1} / {recommendedEntries.length}
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="p-6 text-xs text-slate-400">
+              Keine passenden Empfehlungen verfügbar.
+            </div>
+          )}
+        </section>
+      );
+    }
+
+    return (
+      <section
+        ref={sectionRef}
+        data-dp-home-section="true"
+        aria-label="Dein Enten Assistent empfiehlt"
+        {...tvGateSectionProps}
+        className={`rounded-2xl border border-slate-800/80 bg-[#121722] ${
+          isCompactTv ? 'p-4 gap-3.5' : 'p-6 sm:p-8 gap-5'
+        } flex flex-col justify-between`}
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <AssistantAvatarImage
+                src={assistantAvatarUrl}
+                alt="EntenCenter Enten-Assistent"
+                sizePx={48}
+                className="w-12 h-12 rounded-xl object-cover border border-amber-400/40 shrink-0"
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-xs font-medium text-amber-400">
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>Analyse deines Nutzungsverhaltens &amp; Sehverlaufs</span>
+                </div>
+                <h2 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight truncate">
+                  Dein Enten Assistent empfiehlt
+                </h2>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {isTv &&
+                (isTvGateUnlocked ? (
+                  <button
+                    type="button"
+                    onClick={() => onCloseTvGate(true)}
+                    className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Zurück
+                  </button>
+                ) : (
+                  <span className="px-2.5 py-1 rounded-lg bg-[#0B0E14] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                    OK: Öffnen · ↓ Weiter
+                  </span>
+                ))}
+              <button
+                type="button"
+                onClick={onRefreshRecommendations}
+                disabled={recommendationsLoading}
+                className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-amber-400 ${
+                    recommendationsLoading ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>{recommendationsLoading ? 'Analysiere...' : 'Neu analysieren'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onOpenAssistant}
+                className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>Assistent</span>
+              </button>
+            </div>
+          </div>
+
+          <p className="text-sm text-slate-200 leading-relaxed">
+            {recommendations?.duckSummary ??
+              'Der Enten-Assistent wertet die konkreten Handlungen und Themen deiner angeschauten Filme und Serien sowie dein Nutzungsverhalten aus und empfiehlt dir darauf basierend passende Inhalte.'}
+          </p>
+          {recommendations?.analysis &&
+            (recommendations.analysis.contentProfileSummary ||
+              (recommendations.analysis.narrativeThemes?.length ?? 0) > 0 ||
+              (recommendations.analysis.watchedContentInsights?.length ?? 0) > 0 ||
+              (recommendations.analysis.threeStarFavorites?.length ?? 0) > 0) && (
+              <div className="space-y-2">
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setShowRecommendationsInfo((prev) => !prev)}
+                    aria-expanded={showRecommendationsInfo}
+                    aria-controls="recommendations-content-info-panel"
+                    title="Details zur Inhalts- & Themenanalyse ein- oder ausblenden"
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                      showRecommendationsInfo
+                        ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
+                        : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>Info</span>
+                  </button>
+                </div>
+
+                {showRecommendationsInfo && (
+                  <div
+                    id="recommendations-content-info-panel"
+                    className="rounded-xl border border-slate-800/80 bg-[#0B0E14]/70 px-3.5 py-2.5 space-y-1.5 text-[11px] text-slate-400 leading-relaxed"
+                  >
+                    {recommendations.analysis.contentProfileSummary && (
+                      <p className="text-slate-300">
+                        <span className="text-amber-300/95 font-medium">Inhaltlicher Fokus:</span>{' '}
+                        {recommendations.analysis.contentProfileSummary}
+                      </p>
+                    )}
+                    {(recommendations.analysis.narrativeThemes?.length ?? 0) > 0 && (
+                      <p>
+                        Erkannte Handlungsthemen:{' '}
+                        <span className="text-slate-200 font-medium">
+                          {recommendations.analysis.narrativeThemes!.slice(0, 5).join(' · ')}
+                        </span>
+                      </p>
+                    )}
+                    {(recommendations.analysis.watchedContentInsights?.length ?? 0) > 0 && (
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 pt-0.5">
+                        {recommendations.analysis.watchedContentInsights!
+                          .slice(0, isCompactTv ? 2 : 3)
+                          .map((insight) => (
+                            <span key={`insight-${insight.title}`} className="text-slate-400">
+                              <span className="text-slate-200 font-medium">„{insight.title}“</span>
+                              {insight.rating === 3 && (
+                                <span className="text-amber-300 font-medium"> (3★)</span>
+                              )}
+                              {insight.themes.length > 0 && (
+                                <span>: {insight.themes.slice(0, 2).join(', ')}</span>
+                              )}
+                            </span>
+                          ))}
+                      </div>
+                    )}
+                    {(recommendations.analysis.threeStarFavorites?.length ?? 0) > 0 &&
+                      (recommendations.analysis.watchedContentInsights?.length ?? 0) === 0 && (
+                        <p>
+                          3-Sterne-Favoriten:{' '}
+                          <span className="text-amber-300 font-medium">
+                            {recommendations.analysis.threeStarFavorites!.slice(0, 3).join(', ')}
+                          </span>
+                        </p>
+                      )}
+                  </div>
+                )}
+              </div>
+            )}
+        </div>
+
+        {currentRecommendedEntry ? (
+          <div
+            data-preserve-dark="true"
+            onMouseEnter={() => {
+              sliderHoverFocusPausedRef.current = true;
+            }}
+            onMouseLeave={() => {
+              sliderHoverFocusPausedRef.current = false;
+            }}
+            onFocusCapture={() => {
+              sliderHoverFocusPausedRef.current = true;
+            }}
+            onBlurCapture={() => {
+              sliderHoverFocusPausedRef.current = false;
+            }}
+            className={`relative rounded-2xl overflow-hidden border border-slate-800 bg-[#0B0E14] ${
+              isCompactTv ? 'min-h-[205px]' : 'min-h-[260px] sm:min-h-[280px]'
+            } flex flex-col justify-between group`}
+            aria-roledescription="carousel"
+            aria-label="Dein Enten Assistent empfiehlt"
+          >
+            <img
+              key={currentRecommendedEntry.item.id}
+              src={resolveEffectiveMediaCoverUrl(currentRecommendedEntry.item)}
+              alt={currentRecommendedEntry.item.title}
+              referrerPolicy="no-referrer"
+              decoding="async"
+              onError={(e) => {
+                if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                  e.currentTarget.dataset.coverFallbackApplied = '1';
+                  e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                }
+              }}
+              className="absolute inset-0 w-full h-full object-cover object-center opacity-55 group-hover:scale-[1.02] transition-all duration-700"
+            />
+            <div className="absolute inset-0 bg-gradient-to-r from-[#0B0E14] via-[#0B0E14]/90 to-[#0B0E14]/25" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#0B0E14] via-transparent to-[#0B0E14]/40" />
+
+            <div className="relative z-10 px-4 sm:px-5 pt-4 flex items-center justify-between gap-3">
+              <p className="text-[11px] font-medium text-slate-300 truncate tabular-nums">
+                <span className="text-amber-400 font-semibold">
+                  Empfehlung {safeSlideIndex + 1} von {recommendedEntries.length}
+                </span>{' '}
+                · {currentRecommendedEntry.item.kind === 'series' ? 'Serie' : 'Film'} ·{' '}
+                {currentRecommendedEntry.item.year} · {currentRecommendedEntry.item.genre}
+              </p>
+
+              {recommendedEntries.length > 1 && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setIsSliderPaused((prev) => !prev)}
+                    title={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
+                    aria-label={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
+                    className="w-7 h-7 rounded-lg bg-[#0B0E14]/80 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0"
+                  >
+                    {isSliderPaused ? (
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                    ) : (
+                      <Pause className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handlePrevSlide}
+                    title="Vorherige Empfehlung"
+                    aria-label="Vorherige Empfehlung"
+                    className="w-7 h-7 rounded-lg bg-[#0B0E14]/80 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleNextSlide}
+                    title="Nächste Empfehlung"
+                    aria-label="Nächste Empfehlung"
+                    className="w-7 h-7 rounded-lg bg-[#0B0E14]/80 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="relative z-10 px-4 sm:px-5 py-4 flex items-end gap-4">
+              <button
+                type="button"
+                onClick={() => onOpenDetail(currentRecommendedEntry.item.id, 'auto')}
+                className="hidden sm:block shrink-0 rounded-lg overflow-hidden border border-slate-700/80 shadow-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
+                aria-label={`${currentRecommendedEntry.item.title} Details öffnen`}
+              >
+                <img
+                  src={resolveEffectiveMediaCoverUrl(currentRecommendedEntry.item)}
+                  alt={currentRecommendedEntry.item.title}
+                  referrerPolicy="no-referrer"
+                  decoding="async"
+                  onError={(e) => {
+                    if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                      e.currentTarget.dataset.coverFallbackApplied = '1';
+                      e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                    }
+                  }}
+                  className="w-20 h-28 object-cover"
+                />
+              </button>
+
+              <div className="min-w-0 flex-1 space-y-2">
+                <h3 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight truncate">
+                  {currentRecommendedEntry.item.title}
+                </h3>
+                <p className="text-xs sm:text-sm font-medium text-amber-300 line-clamp-3 leading-snug">
+                  {currentRecommendedEntry.reason}
+                </p>
+                {(currentRecommendedEntry.matchedThemes.length > 0 ||
+                  currentRecommendedEntry.matchedReferenceTitles.length > 0 ||
+                  currentRecommendedEntry.matchedSignals.length > 0) && (
+                  <p className="text-[11px] text-slate-300/90 truncate">
+                    {currentRecommendedEntry.matchedThemes.length > 0 && (
+                      <span>
+                        Themen-Match:{' '}
+                        <span className="text-slate-100 font-medium">
+                          {currentRecommendedEntry.matchedThemes.slice(0, 2).join(' · ')}
+                        </span>
+                      </span>
+                    )}
+                    {currentRecommendedEntry.matchedThemes.length > 0 &&
+                      currentRecommendedEntry.matchedReferenceTitles.length > 0 &&
+                      ' · '}
+                    {currentRecommendedEntry.matchedReferenceTitles.length > 0 && (
+                      <span>
+                        Bezug zu{' '}
+                        {currentRecommendedEntry.matchedReferenceTitles
+                          .slice(0, 2)
+                          .map((t) => `„${t}“`)
+                          .join(' & ')}
+                      </span>
+                    )}
+                    {currentRecommendedEntry.matchedThemes.length === 0 &&
+                      currentRecommendedEntry.matchedReferenceTitles.length === 0 &&
+                      currentRecommendedEntry.matchedSignals.length > 0 && (
+                        <span>
+                          Analyse-Basis: {currentRecommendedEntry.matchedSignals.join(' · ')}
+                        </span>
+                      )}
+                  </p>
+                )}
+                <p className="text-xs text-slate-300/90 line-clamp-2 leading-relaxed max-w-xl">
+                  {currentRecommendedEntry.item.synopsis}
+                </p>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onPlayItem(
+                        currentRecommendedEntry.item,
+                        getNextUnwatchedEpisode(currentRecommendedEntry.item)
+                      )
+                    }
+                    className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <span>Abspielen</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenDetail(currentRecommendedEntry.item.id, 'auto')}
+                    className="px-3.5 py-2 rounded-lg bg-[#161B26]/90 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Details
+                  </button>
+                  {(() => {
+                    const targetEpisode = getNextUnwatchedEpisode(currentRecommendedEntry.item);
+                    const qKey = targetEpisode
+                      ? `${currentRecommendedEntry.item.id}-S${targetEpisode.season}E${targetEpisode.episode}`
+                      : currentRecommendedEntry.item.id;
+                    const isJustQueued = recentlyQueuedKey === qKey;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => onQueueAdd(currentRecommendedEntry.item, targetEpisode)}
+                        className="px-3 py-2 rounded-lg bg-[#161B26]/90 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {isJustQueued ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                            <span className="text-emerald-300">In Warteschlange</span>
+                          </>
+                        ) : (
+                          <>
+                            <ListPlus className="w-3.5 h-3.5 text-amber-400" />
+                            <span>Zur Warteschlange</span>
+                          </>
+                        )}
+                      </button>
+                    );
+                  })()}
+                </div>
+              </div>
+            </div>
+
+            <div className="relative z-10 px-4 sm:px-5 pb-3.5 pt-2 border-t border-slate-800/70 bg-[#0B0E14]/75 backdrop-blur-sm flex items-center justify-between gap-4">
+              <div className="flex items-center gap-1.5 overflow-x-auto">
+                {recommendedEntries.map((entry, idx) => {
+                  const isActive = idx === safeSlideIndex;
+                  return (
+                    <button
+                      key={`slide-dot-${entry.item.id}`}
+                      type="button"
+                      onClick={() => setActiveSlideIndex(idx)}
+                      aria-label={`Empfehlung ${idx + 1}: ${entry.item.title}`}
+                      title={entry.item.title}
+                      className={`h-1.5 rounded-full transition-all duration-300 ${
+                        isActive ? 'w-8 bg-amber-400' : 'w-4 bg-slate-600/80 hover:bg-slate-400'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-2.5 text-[11px] text-slate-400 shrink-0 tabular-nums">
+                {isSliderPaused && (
+                  <span className="text-amber-300/90 hidden sm:inline">Pausiert</span>
+                )}
+                <span className="font-mono text-slate-200">
+                  {safeSlideIndex + 1} / {recommendedEntries.length}
+                </span>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="p-6 rounded-xl bg-[#0B0E14] border border-slate-800/80 text-xs text-slate-400">
+            Keine passenden Empfehlungen verfügbar.
+          </div>
+        )}
+      </section>
+    );
+  }
+);
+RecommendationsSpotlightSection.displayName = 'RecommendationsSpotlightSection';
+
 const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   items,
   loading,
@@ -914,9 +1689,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const lastOpenedSeasonMediaIdRef = useRef<string | null>(null);
   const [recentlyQueuedKey, setRecentlyQueuedKey] = useState<string | null>(null);
   const [recentlyNextKey, setRecentlyNextKey] = useState<string | null>(null);
-  const [activeSlideIndex, setActiveSlideIndex] = useState<number>(0);
-  const [isSliderPaused, setIsSliderPaused] = useState<boolean>(false);
-  const sliderHoverFocusPausedRef = useRef<boolean>(false);
 
   type TvSectionGateKey = 'ask_duck' | 'recommendations' | 'duck_radar';
   const [activeTvSectionGate, setActiveTvSectionGate] = useState<TvSectionGateKey | null>(null);
@@ -1025,7 +1797,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [askDuckResult, setAskDuckResult] = useState<AskDuckResponse | null>(null);
   const [askDuckActionFeedback, setAskDuckActionFeedback] = useState<string | null>(null);
   const [showAskDuckInfo, setShowAskDuckInfo] = useState(false);
-  const [showRecommendationsInfo, setShowRecommendationsInfo] = useState(false);
   const [showDesign3RadarDetails, setShowDesign3RadarDetails] = useState(false);
   const [showDesign3AskDuckExpanded, setShowDesign3AskDuckExpanded] = useState(false);
   const [savingCollection, setSavingCollection] = useState(false);
@@ -2699,65 +3470,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       );
   }, [recommendations, items]);
 
-  useEffect(() => {
-    if (recommendedEntries.length === 0) {
-      setActiveSlideIndex(0);
-      return;
-    }
-    setActiveSlideIndex((prev) => prev % recommendedEntries.length);
-  }, [recommendedEntries.length]);
+  const handleActivateRecommendationsGate = useCallback(
+    () => activateTvSectionGate('recommendations'),
+    [activateTvSectionGate]
+  );
 
-  useEffect(() => {
-    if (isSliderPaused || recommendedEntries.length <= 1) return;
-    let timer: number | null = null;
-    const intervalMs = batterySaverReducePolling ? 20000 : 5500;
-
-    const startSlider = () => {
-      if (timer !== null || document.visibilityState === 'hidden') return;
-      timer = window.setInterval(() => {
-        if (sliderHoverFocusPausedRef.current) return;
-        setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
-      }, intervalMs);
-    };
-
-    const stopSlider = () => {
-      if (timer !== null) {
-        window.clearInterval(timer);
-        timer = null;
-      }
-    };
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'hidden') {
-        stopSlider();
-      } else {
-        startSlider();
-      }
-    };
-
-    startSlider();
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => {
-      stopSlider();
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
-  }, [isSliderPaused, recommendedEntries.length, batterySaverReducePolling]);
-
-  const safeSlideIndex =
-    recommendedEntries.length > 0 ? activeSlideIndex % recommendedEntries.length : 0;
-  const currentRecommendedEntry = recommendedEntries[safeSlideIndex] ?? null;
-
-  const handlePrevSlide = () => {
-    if (recommendedEntries.length <= 1) return;
-    setActiveSlideIndex(
-      (prev) => (prev - 1 + recommendedEntries.length) % recommendedEntries.length
-    );
-  };
-
-  const handleNextSlide = () => {
-    if (recommendedEntries.length <= 1) return;
-    setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
-  };
+  const handleClearRecommendationsGateOnBlur = useCallback(() => {
+    setActiveTvSectionGate((cur) => (cur === 'recommendations' ? null : cur));
+  }, []);
 
   const resolvedRadarScopes = useMemo(
     () =>
@@ -3401,6 +4121,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     });
     return Array.from(idSet);
   }, [selectedCategory, focusedItems, categoryRows]);
+
+  const fallbackRecommendationHeroItem = useMemo(
+    () => tvSpotlightItem ?? movies[0] ?? series[0] ?? items[0] ?? null,
+    [tvSpotlightItem, movies, series, items]
+  );
 
   if (loading) {
     return (
@@ -4191,621 +4916,34 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     );
   };
 
-  const renderRecommendationsSection = () => {
-    if (isDesign3) {
-      const fallbackHeroItem = tvSpotlightItem ?? movies[0] ?? series[0] ?? items[0] ?? null;
-      const heroEntry = currentRecommendedEntry ?? (fallbackHeroItem
-        ? {
-            item: fallbackHeroItem,
-            reason:
-              fallbackHeroItem.synopsis ||
-              'Empfohlener Titel direkt aus deiner persönlichen EntenCenter-Mediathek.',
-            matchedThemes: [] as string[],
-            matchedReferenceTitles: [] as string[],
-            matchedSignals: [] as string[],
-          }
-        : null);
-      const heroGreeting = userDisplayName.trim()
-        ? `Willkommen zurück, ${userDisplayName.trim()}!`
-        : 'Willkommen zurück!';
-
-      return (
-        <section
-          key="recommendations"
-          ref={recommendationsSectionRef}
-          data-dp-home-section="true"
-          aria-label="Dein Enten Assistent empfiehlt"
-          {...getTvGateSectionProps('recommendations')}
-          onMouseEnter={() => {
-            sliderHoverFocusPausedRef.current = true;
-          }}
-          onMouseLeave={() => {
-            sliderHoverFocusPausedRef.current = false;
-          }}
-          onFocusCapture={() => {
-            sliderHoverFocusPausedRef.current = true;
-          }}
-          onBlurCapture={() => {
-            sliderHoverFocusPausedRef.current = false;
-          }}
-          className="mc-d3-gold-frame relative rounded-2xl overflow-hidden border bg-[#0B0E16]"
-        >
-          {heroEntry ? (
-            <div className={`relative ${isCompactTv ? 'min-h-[210px]' : displayInfo.isTv ? 'min-h-[320px] lg:min-h-[360px]' : 'min-h-[240px] sm:min-h-[270px]'} flex flex-col justify-between`}>
-              <img
-                key={heroEntry.item.id}
-                src={resolveEffectiveMediaCoverUrl(heroEntry.item)}
-                alt={heroEntry.item.title}
-                referrerPolicy="no-referrer"
-                decoding="async"
-                onError={(e) => {
-                  if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
-                    e.currentTarget.dataset.coverFallbackApplied = '1';
-                    e.currentTarget.src = MISSING_MEDIA_COVER_URL;
-                  }
-                }}
-                className="absolute inset-0 w-full h-full object-cover object-center opacity-55"
-              />
-              <div className="absolute inset-0 bg-gradient-to-r from-[#07090E] via-[#07090E]/90 to-[#07090E]/20" />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#07090E]/90 via-transparent to-[#07090E]/50" />
-
-              {/* Obere Begrüßungs- und Slider-Steuerung */}
-              <div className="relative z-10 px-5 sm:px-7 pt-5 flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 space-y-0.5">
-                  <p className="font-display text-base sm:text-lg font-bold text-amber-300 tracking-tight">
-                    {heroGreeting}
-                  </p>
-                  <p className="text-xs sm:text-sm text-slate-300">
-                    Hier deine Enten-Assistent Empfehlungen für heute:
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {displayInfo.isTv && (
-                    activeTvSectionGate === 'recommendations' ? (
-                      <button
-                        type="button"
-                        onClick={() => closeTvSectionGate(true)}
-                        className="px-3 py-1.5 rounded-lg bg-[#07090E]/90 hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
-                      >
-                        Zurück
-                      </button>
-                    ) : (
-                      <span className="px-2.5 py-1 rounded-lg bg-[#07090E]/85 border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
-                        OK: Öffnen · ↓ Weiter
-                      </span>
-                    )
-                  )}
-
-                  {recommendedEntries.length > 1 && (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setIsSliderPaused((prev) => !prev)}
-                        title={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
-                        aria-label={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
-                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
-                      >
-                        {isSliderPaused ? (
-                          <Play className="w-3.5 h-3.5 fill-current" />
-                        ) : (
-                          <Pause className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handlePrevSlide}
-                        aria-label="Vorherige Empfehlung"
-                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
-                      >
-                        <ChevronLeft className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleNextSlide}
-                        aria-label="Nächste Empfehlung"
-                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
-                      >
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={onRefreshRecommendations}
-                    disabled={recommendationsLoading}
-                    title="Empfehlungen neu analysieren"
-                    aria-label="Empfehlungen neu analysieren"
-                    className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-amber-400 flex items-center justify-center transition-colors"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${recommendationsLoading ? 'animate-spin' : ''}`} />
-                  </button>
-                </div>
-              </div>
-
-              {/* Haupt-Spotlight-Inhalt */}
-              <div className="relative z-10 px-5 sm:px-7 py-5 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-                <div className="min-w-0 max-w-2xl space-y-2">
-                  <h2 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight truncate">
-                    {heroEntry.item.title}
-                  </h2>
-                  <p className="text-xs sm:text-sm text-slate-300 tabular-nums">
-                    {heroEntry.item.kind === 'series' ? 'Serie' : getCardKindLabel(heroEntry.item.kind)}
-                    {heroEntry.item.kind === 'series' && heroEntry.item.episodes?.length
-                      ? ` · ${new Set(heroEntry.item.episodes.map((e) => e.season)).size} Staffeln`
-                      : ''}
-                    {heroEntry.item.year ? ` · ${heroEntry.item.year}` : ''}
-                    {heroEntry.item.genre ? ` · ${heroEntry.item.genre}` : ''}
-                    {heroEntry.item.fsk !== undefined ? ` · FSK ${heroEntry.item.fsk}` : ''}
-                  </p>
-                  {heroEntry.reason && (
-                    <p className="text-xs text-slate-200/90 line-clamp-2 leading-relaxed">
-                      {heroEntry.reason}
-                    </p>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-2.5 pt-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onPlayItem(heroEntry.item, getNextUnwatchedEpisode(heroEntry.item))
-                      }
-                      className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-md"
-                    >
-                      <Play className="w-4 h-4 fill-current" />
-                      <span>Jetzt anschauen</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openMediaDetail(heroEntry.item.id, 'auto')}
-                      className="px-4 py-2 rounded-xl bg-[#131722]/90 hover:bg-slate-800 border border-slate-700/80 text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Info className="w-4 h-4 text-amber-400" />
-                      <span>Mehr Infos</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onOpenAssistant}
-                      className="px-3.5 py-2 rounded-xl bg-[#131722]/85 hover:bg-slate-800 border border-slate-700/80 text-xs font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5" />
-                      <span>Assistent</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Slide-Indikatorleiste */}
-              {recommendedEntries.length > 1 && (
-                <div className="relative z-10 px-5 sm:px-7 pb-3 pt-2 border-t border-slate-800/70 bg-[#07090E]/75 backdrop-blur-sm flex items-center justify-between gap-4">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {recommendedEntries.map((entry, idx) => {
-                      const isActive = idx === safeSlideIndex;
-                      return (
-                        <button
-                          key={`d3-slide-${entry.item.id}`}
-                          type="button"
-                          onClick={() => setActiveSlideIndex(idx)}
-                          aria-label={`Empfehlung ${idx + 1}: ${entry.item.title}`}
-                          title={entry.item.title}
-                          className={`h-1.5 rounded-full transition-all duration-300 shrink-0 ${
-                            isActive
-                              ? 'w-8 bg-amber-400'
-                              : 'w-4 bg-slate-600/80 hover:bg-slate-400'
-                          }`}
-                        />
-                      );
-                    })}
-                  </div>
-                  <div className="flex items-center gap-2.5 text-[11px] text-slate-400 shrink-0 tabular-nums">
-                    {isSliderPaused && (
-                      <span className="text-amber-300/90 hidden sm:inline">Pausiert</span>
-                    )}
-                    <span className="font-mono text-slate-200">
-                      {safeSlideIndex + 1} / {recommendedEntries.length}
-                    </span>
-                  </div>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="p-6 text-xs text-slate-400">
-              Keine passenden Empfehlungen verfügbar.
-            </div>
-          )}
-        </section>
-      );
-    }
-
-    return (
-      <section
-        key="recommendations"
-        ref={recommendationsSectionRef}
-        data-dp-home-section="true"
-        aria-label="Dein Enten Assistent empfiehlt"
-        {...getTvGateSectionProps('recommendations')}
-        className={`rounded-2xl border border-slate-800/80 bg-[#121722] ${
-          isCompactTv ? 'p-4 gap-3.5' : 'p-6 sm:p-8 gap-5'
-        } flex flex-col justify-between`}
-      >
-      <div className="space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <AssistantAvatarImage
-              src={assistantAvatarUrl}
-              alt="EntenCenter Enten-Assistent"
-              sizePx={48}
-              className="w-12 h-12 rounded-xl object-cover border border-amber-400/40 shrink-0"
-            />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 text-xs font-medium text-amber-400">
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                <span>Analyse deines Nutzungsverhaltens &amp; Sehverlaufs</span>
-              </div>
-              <h2 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight truncate">
-                Dein Enten Assistent empfiehlt
-              </h2>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {displayInfo.isTv && (
-              activeTvSectionGate === 'recommendations' ? (
-                <button
-                  type="button"
-                  onClick={() => closeTvSectionGate(true)}
-                  className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
-                >
-                  Zurück
-                </button>
-              ) : (
-                <span className="px-2.5 py-1 rounded-lg bg-[#0B0E14] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
-                  OK: Öffnen · ↓ Weiter
-                </span>
-              )
-            )}
-            <button
-              type="button"
-              onClick={onRefreshRecommendations}
-              disabled={recommendationsLoading}
-              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 text-amber-400 ${
-                  recommendationsLoading ? 'animate-spin' : ''
-                }`}
-              />
-              <span>{recommendationsLoading ? 'Analysiere...' : 'Neu analysieren'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onOpenAssistant}
-              className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-            >
-              <MessageSquare className="w-3.5 h-3.5" />
-              <span>Assistent</span>
-            </button>
-          </div>
-        </div>
-
-        <p className="text-sm text-slate-200 leading-relaxed">
-          {recommendations?.duckSummary ??
-            'Der Enten-Assistent wertet die konkreten Handlungen und Themen deiner angeschauten Filme und Serien sowie dein Nutzungsverhalten aus und empfiehlt dir darauf basierend passende Inhalte.'}
-        </p>
-        {recommendations?.analysis &&
-          (recommendations.analysis.contentProfileSummary ||
-            (recommendations.analysis.narrativeThemes?.length ?? 0) > 0 ||
-            (recommendations.analysis.watchedContentInsights?.length ?? 0) > 0 ||
-            (recommendations.analysis.threeStarFavorites?.length ?? 0) > 0) && (
-            <div className="space-y-2">
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  onClick={() => setShowRecommendationsInfo((prev) => !prev)}
-                  aria-expanded={showRecommendationsInfo}
-                  aria-controls="recommendations-content-info-panel"
-                  title="Details zur Inhalts- & Themenanalyse ein- oder ausblenden"
-                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                    showRecommendationsInfo
-                      ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
-                      : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span>Info</span>
-                </button>
-              </div>
-
-              {showRecommendationsInfo && (
-                <div
-                  id="recommendations-content-info-panel"
-                  className="rounded-xl border border-slate-800/80 bg-[#0B0E14]/70 px-3.5 py-2.5 space-y-1.5 text-[11px] text-slate-400 leading-relaxed"
-                >
-                  {recommendations.analysis.contentProfileSummary && (
-                    <p className="text-slate-300">
-                      <span className="text-amber-300/95 font-medium">Inhaltlicher Fokus:</span>{' '}
-                      {recommendations.analysis.contentProfileSummary}
-                    </p>
-                  )}
-                  {(recommendations.analysis.narrativeThemes?.length ?? 0) > 0 && (
-                    <p>
-                      Erkannte Handlungsthemen:{' '}
-                      <span className="text-slate-200 font-medium">
-                        {recommendations.analysis.narrativeThemes!.slice(0, 5).join(' · ')}
-                      </span>
-                    </p>
-                  )}
-                  {(recommendations.analysis.watchedContentInsights?.length ?? 0) > 0 && (
-                    <div className="flex flex-wrap gap-x-4 gap-y-1 pt-0.5">
-                      {recommendations.analysis.watchedContentInsights!
-                        .slice(0, isCompactTv ? 2 : 3)
-                        .map((insight) => (
-                          <span key={`insight-${insight.title}`} className="text-slate-400">
-                            <span className="text-slate-200 font-medium">„{insight.title}“</span>
-                            {insight.rating === 3 && (
-                              <span className="text-amber-300 font-medium"> (3★)</span>
-                            )}
-                            {insight.themes.length > 0 && (
-                              <span>: {insight.themes.slice(0, 2).join(', ')}</span>
-                            )}
-                          </span>
-                        ))}
-                    </div>
-                  )}
-                  {(recommendations.analysis.threeStarFavorites?.length ?? 0) > 0 &&
-                    (recommendations.analysis.watchedContentInsights?.length ?? 0) === 0 && (
-                      <p>
-                        3-Sterne-Favoriten:{' '}
-                        <span className="text-amber-300 font-medium">
-                          {recommendations.analysis.threeStarFavorites!.slice(0, 3).join(', ')}
-                        </span>
-                      </p>
-                    )}
-                </div>
-              )}
-            </div>
-          )}
-      </div>
-
-      {currentRecommendedEntry ? (
-          <div
-            data-preserve-dark="true"
-            onMouseEnter={() => {
-              sliderHoverFocusPausedRef.current = true;
-            }}
-            onMouseLeave={() => {
-              sliderHoverFocusPausedRef.current = false;
-            }}
-            onFocusCapture={() => {
-              sliderHoverFocusPausedRef.current = true;
-            }}
-            onBlurCapture={() => {
-              sliderHoverFocusPausedRef.current = false;
-            }}
-            className={`relative rounded-2xl overflow-hidden border border-slate-800 bg-[#0B0E14] ${
-              isCompactTv ? 'min-h-[205px]' : 'min-h-[260px] sm:min-h-[280px]'
-            } flex flex-col justify-between group`}
-            aria-roledescription="carousel"
-            aria-label="Dein Enten Assistent empfiehlt"
-          >
-          <img
-            key={currentRecommendedEntry.item.id}
-            src={resolveEffectiveMediaCoverUrl(currentRecommendedEntry.item)}
-            alt={currentRecommendedEntry.item.title}
-            referrerPolicy="no-referrer"
-            decoding="async"
-            onError={(e) => {
-              if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
-                e.currentTarget.dataset.coverFallbackApplied = '1';
-                e.currentTarget.src = MISSING_MEDIA_COVER_URL;
-              }
-            }}
-            className="absolute inset-0 w-full h-full object-cover object-center opacity-55 group-hover:scale-[1.02] transition-all duration-700"
-          />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#0B0E14] via-[#0B0E14]/90 to-[#0B0E14]/25" />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#0B0E14] via-transparent to-[#0B0E14]/40" />
-
-          {/* Top Meta & Slider Controls */}
-          <div className="relative z-10 px-4 sm:px-5 pt-4 flex items-center justify-between gap-3">
-            <p className="text-[11px] font-medium text-slate-300 truncate tabular-nums">
-              <span className="text-amber-400 font-semibold">
-                Empfehlung {safeSlideIndex + 1} von {recommendedEntries.length}
-              </span>{' '}
-              · {currentRecommendedEntry.item.kind === 'series' ? 'Serie' : 'Film'} ·{' '}
-              {currentRecommendedEntry.item.year} · {currentRecommendedEntry.item.genre}
-            </p>
-
-            {recommendedEntries.length > 1 && (
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setIsSliderPaused((prev) => !prev)}
-                  title={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
-                  aria-label={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
-                  className="w-7 h-7 rounded-lg bg-[#0B0E14]/80 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0"
-                >
-                  {isSliderPaused ? (
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                  ) : (
-                    <Pause className="w-3.5 h-3.5" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={handlePrevSlide}
-                  title="Vorherige Empfehlung"
-                  aria-label="Vorherige Empfehlung"
-                  className="w-7 h-7 rounded-lg bg-[#0B0E14]/80 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleNextSlide}
-                  title="Nächste Empfehlung"
-                  aria-label="Nächste Empfehlung"
-                  className="w-7 h-7 rounded-lg bg-[#0B0E14]/80 hover:bg-slate-800 border border-slate-700/80 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Spotlight Content */}
-          <div className="relative z-10 px-4 sm:px-5 py-4 flex items-end gap-4">
-            <button
-              type="button"
-              onClick={() => openMediaDetail(currentRecommendedEntry.item.id, 'auto')}
-              className="hidden sm:block shrink-0 rounded-lg overflow-hidden border border-slate-700/80 shadow-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
-              aria-label={`${currentRecommendedEntry.item.title} Details öffnen`}
-            >
-              <img
-                src={resolveEffectiveMediaCoverUrl(currentRecommendedEntry.item)}
-                alt={currentRecommendedEntry.item.title}
-                referrerPolicy="no-referrer"
-                decoding="async"
-                onError={(e) => {
-                  if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
-                    e.currentTarget.dataset.coverFallbackApplied = '1';
-                    e.currentTarget.src = MISSING_MEDIA_COVER_URL;
-                  }
-                }}
-                className="w-20 h-28 object-cover"
-              />
-            </button>
-
-            <div className="min-w-0 flex-1 space-y-2">
-              <h3 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight truncate">
-                {currentRecommendedEntry.item.title}
-              </h3>
-              <p className="text-xs sm:text-sm font-medium text-amber-300 line-clamp-3 leading-snug">
-                {currentRecommendedEntry.reason}
-              </p>
-              {(currentRecommendedEntry.matchedThemes.length > 0 ||
-                currentRecommendedEntry.matchedReferenceTitles.length > 0 ||
-                currentRecommendedEntry.matchedSignals.length > 0) && (
-                <p className="text-[11px] text-slate-300/90 truncate">
-                  {currentRecommendedEntry.matchedThemes.length > 0 && (
-                    <span>
-                      Themen-Match:{' '}
-                      <span className="text-slate-100 font-medium">
-                        {currentRecommendedEntry.matchedThemes.slice(0, 2).join(' · ')}
-                      </span>
-                    </span>
-                  )}
-                  {currentRecommendedEntry.matchedThemes.length > 0 &&
-                    currentRecommendedEntry.matchedReferenceTitles.length > 0 &&
-                    ' · '}
-                  {currentRecommendedEntry.matchedReferenceTitles.length > 0 && (
-                    <span>
-                      Bezug zu{' '}
-                      {currentRecommendedEntry.matchedReferenceTitles
-                        .slice(0, 2)
-                        .map((t) => `„${t}“`)
-                        .join(' & ')}
-                    </span>
-                  )}
-                  {currentRecommendedEntry.matchedThemes.length === 0 &&
-                    currentRecommendedEntry.matchedReferenceTitles.length === 0 &&
-                    currentRecommendedEntry.matchedSignals.length > 0 && (
-                      <span>Analyse-Basis: {currentRecommendedEntry.matchedSignals.join(' · ')}</span>
-                    )}
-                </p>
-              )}
-              <p className="text-xs text-slate-300/90 line-clamp-2 leading-relaxed max-w-xl">
-                {currentRecommendedEntry.item.synopsis}
-              </p>
-
-              <div className="flex flex-wrap items-center gap-2 pt-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onPlayItem(
-                      currentRecommendedEntry.item,
-                      getNextUnwatchedEpisode(currentRecommendedEntry.item)
-                    )
-                  }
-                  className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>Abspielen</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openMediaDetail(currentRecommendedEntry.item.id, 'auto')}
-                  className="px-3.5 py-2 rounded-lg bg-[#161B26]/90 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0"
-                >
-                  Details
-                </button>
-                {(() => {
-                  const targetEpisode = getNextUnwatchedEpisode(currentRecommendedEntry.item);
-                  const qKey = targetEpisode
-                    ? `${currentRecommendedEntry.item.id}-S${targetEpisode.season}E${targetEpisode.episode}`
-                    : currentRecommendedEntry.item.id;
-                  const isJustQueued = recentlyQueuedKey === qKey;
-                  return (
-                    <button
-                      type="button"
-                      onClick={() => triggerQueueAdd(currentRecommendedEntry.item, targetEpisode)}
-                      className="px-3 py-2 rounded-lg bg-[#161B26]/90 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {isJustQueued ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-400" />
-                          <span className="text-emerald-300">In Warteschlange</span>
-                        </>
-                      ) : (
-                        <>
-                          <ListPlus className="w-3.5 h-3.5 text-amber-400" />
-                          <span>Zur Warteschlange</span>
-                        </>
-                      )}
-                    </button>
-                  );
-                })()}
-              </div>
-            </div>
-          </div>
-
-          {/* Google TV / Android TV Slide Indicator Bar */}
-          <div className="relative z-10 px-4 sm:px-5 pb-3.5 pt-2 border-t border-slate-800/70 bg-[#0B0E14]/75 backdrop-blur-sm flex items-center justify-between gap-4">
-            <div className="flex items-center gap-1.5 overflow-x-auto">
-              {recommendedEntries.map((entry, idx) => {
-                const isActive = idx === safeSlideIndex;
-                return (
-                  <button
-                    key={`slide-dot-${entry.item.id}`}
-                    type="button"
-                    onClick={() => setActiveSlideIndex(idx)}
-                    aria-label={`Empfehlung ${idx + 1}: ${entry.item.title}`}
-                    title={entry.item.title}
-                    className={`h-1.5 rounded-full transition-all duration-300 ${
-                      isActive ? 'w-8 bg-amber-400' : 'w-4 bg-slate-600/80 hover:bg-slate-400'
-                    }`}
-                  />
-                );
-              })}
-            </div>
-            <div className="flex items-center gap-2.5 text-[11px] text-slate-400 shrink-0 tabular-nums">
-              {isSliderPaused && (
-                <span className="text-amber-300/90 hidden sm:inline">Pausiert</span>
-              )}
-              <span className="font-mono text-slate-200">
-                {safeSlideIndex + 1} / {recommendedEntries.length}
-              </span>
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className="p-6 rounded-xl bg-[#0B0E14] border border-slate-800/80 text-xs text-slate-400">
-          Keine passenden Empfehlungen verfügbar.
-        </div>
-      )}
-    </section>
-    );
-  };
+  const renderRecommendationsSection = () => (
+    <RecommendationsSpotlightSection
+      key="recommendations"
+      sectionRef={recommendationsSectionRef}
+      isDesign3={isDesign3}
+      isTv={displayInfo.isTv}
+      isCompactTv={isCompactTv}
+      isTvGateLocked={displayInfo.isTv && activeTvSectionGate !== 'recommendations'}
+      isTvGateUnlocked={displayInfo.isTv && activeTvSectionGate === 'recommendations'}
+      onActivateTvGate={handleActivateRecommendationsGate}
+      onCloseTvGate={closeTvSectionGate}
+      onClearTvGateOnBlur={handleClearRecommendationsGateOnBlur}
+      userDisplayName={userDisplayName}
+      assistantAvatarUrl={assistantAvatarUrl}
+      recommendations={recommendations}
+      recommendationsLoading={recommendationsLoading}
+      recommendedEntries={recommendedEntries}
+      fallbackHeroItem={fallbackRecommendationHeroItem}
+      batterySaverReducePolling={batterySaverReducePolling}
+      recentlyQueuedKey={recentlyQueuedKey}
+      onRefreshRecommendations={onRefreshRecommendations}
+      onPlayItem={onPlayItem}
+      onOpenDetail={openMediaDetail}
+      onOpenAssistant={onOpenAssistant}
+      onQueueAdd={triggerQueueAdd}
+      getNextUnwatchedEpisode={getNextUnwatchedEpisode}
+    />
+  );
 
   const renderDuckRadarSection = () => {
     const seriesStartsScopeLabel =
@@ -6459,7 +6597,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             expandTvRowLimit(row.key, visibleRowItems.length + 12);
                           }
                         }}
-                        className={`flex overflow-x-auto snap-x scroll-smooth ${
+                        className={`flex overflow-x-auto snap-x ${displayInfo.isTv ? '' : 'scroll-smooth'} ${
                           isCompactTv ? 'gap-3.5 pb-2' : 'gap-4 pb-3'
                         }`}
                       >

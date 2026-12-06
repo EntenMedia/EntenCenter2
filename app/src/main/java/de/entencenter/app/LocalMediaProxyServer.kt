@@ -66,13 +66,22 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         allowCoreThreadTimeOut(true)
     }
     private val streamRegistryLock = Any()
+    private val streamKeyToToken = HashMap<String, String>()
     private val streamRegistry = object : LinkedHashMap<String, StreamEntry>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StreamEntry>?): Boolean {
-            return size > 2048
+            if (size <= 2048 || eldest == null) return false
+            val evictedUrlKey = "${eldest.value.targetUrl}|${eldest.value.mimeType}|${eldest.value.title}"
+            if (streamKeyToToken[evictedUrlKey] == eldest.key) {
+                streamKeyToToken.remove(evictedUrlKey)
+            }
+            return true
         }
     }
-    private val streamKeyToToken = HashMap<String, String>()
     private val offlineRegistry = ConcurrentHashMap<String, OfflineFileEntry>()
+    @Volatile
+    private var cachedLanIpv4: String? = null
+    @Volatile
+    private var cachedLanIpv4AtMs: Long = 0L
 
     private data class TvRemoteEventEntry(
         val seq: Long,
@@ -885,28 +894,40 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
     }
 
     private fun resolveLanIpv4Address(): String? {
-        return try {
-            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+        val now = System.currentTimeMillis()
+        val cached = cachedLanIpv4
+        if (cached != null && now - cachedLanIpv4AtMs in 0L..15000L) {
+            return cached
+        }
+        val resolved = try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            var preferredPrivate: String? = null
             var fallbackPrivate: String? = null
-            while (ifaces.hasMoreElements()) {
-                val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
-                        val ip = addr.hostAddress ?: continue
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.")) {
-                            return ip
+            if (ifaces != null) {
+                while (ifaces.hasMoreElements() && preferredPrivate == null) {
+                    val iface = ifaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback) continue
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (ip.startsWith("192.168.") || ip.startsWith("10.")) {
+                                preferredPrivate = ip
+                                break
+                            }
+                            if (fallbackPrivate == null) fallbackPrivate = ip
                         }
-                        if (fallbackPrivate == null) fallbackPrivate = ip
                     }
                 }
             }
-            fallbackPrivate
+            preferredPrivate ?: fallbackPrivate
         } catch (_: Exception) {
             null
         }
+        cachedLanIpv4 = resolved
+        cachedLanIpv4AtMs = now
+        return resolved
     }
 
     private fun handleTvInputPost(

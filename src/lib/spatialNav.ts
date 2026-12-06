@@ -34,14 +34,14 @@ let lastRepeatTimestampMs = 0;
  */
 export function shouldThrottleSpatialRepeat(
   e: KeyboardEvent,
-  minIntervalMs = 85
+  minIntervalMs = 36
 ): boolean {
-  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
   if (!e.repeat) {
     lastRepeatDirection = e.key;
-    lastRepeatTimestampMs = now;
+    lastRepeatTimestampMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     return false;
   }
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < minIntervalMs) {
     return true;
   }
@@ -71,10 +71,7 @@ function isElementInteractableStrict(el: HTMLElement): boolean {
     checkVisibility?: (opts?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean;
   }).checkVisibility;
   if (typeof checkVis === 'function') {
-    if (!checkVis.call(el, { checkOpacity: false, checkVisibilityCSS: true })) {
-      return false;
-    }
-    return window.getComputedStyle(el).pointerEvents !== 'none';
+    return Boolean(checkVis.call(el, { checkOpacity: false, checkVisibilityCSS: true }));
   }
   const style = window.getComputedStyle(el);
   if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') {
@@ -297,17 +294,29 @@ function findFastGridNeighbor(
     return { handled: direction === 'right', target: null };
   }
 
-  // Vertical move inside grid: only measure up to 18 siblings in that direction
+  // Vertical move inside grid: stop immediately after measuring the adjacent visual row
   const localCandidates: MeasuredSpatialCandidate[] = [];
   let sibling = direction === 'down' ? article.nextElementSibling : article.previousElementSibling;
   let inspected = 0;
-  while (sibling && inspected < 18) {
+  let adjacentRowTop: number | null = null;
+  while (sibling && inspected < 12) {
     if (sibling instanceof HTMLElement && sibling.tagName === 'ARTICLE') {
       inspected++;
       const primary = sibling.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
       if (primary && !primary.hidden && !primary.hasAttribute('disabled')) {
         const rect = resolveElementRect(primary);
         if (rect.width >= 2 && rect.height >= 2) {
+          const isInAdjacentOrOtherRow =
+            direction === 'down'
+              ? rect.top > curRect.top + curRect.height * 0.45
+              : rect.top < curRect.top - curRect.height * 0.45;
+          if (isInAdjacentOrOtherRow) {
+            if (adjacentRowTop === null) {
+              adjacentRowTop = rect.top;
+            } else if (Math.abs(rect.top - adjacentRowTop) > rect.height * 0.5) {
+              break;
+            }
+          }
           localCandidates.push({
             el: primary,
             rect,
@@ -731,11 +740,19 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     deltaY = -window.scrollY;
   } else if (isTv && homeSection) {
     const secRect = homeSection.getBoundingClientRect();
-    const entenRoot = homeSection.closest<HTMLElement>('[data-ententheke-root="true"]');
-    const firstHomeSection = entenRoot
-      ? entenRoot.querySelector<HTMLElement>('[data-dp-home-section="true"]')
-      : null;
-    const isFirstHomeSection = firstHomeSection === homeSection;
+    let hasPrevHomeSection = false;
+    let prevEl = homeSection.previousElementSibling;
+    while (prevEl) {
+      if (
+        prevEl instanceof HTMLElement &&
+        (prevEl.dataset.dpHomeSection === 'true' || prevEl.querySelector('[data-dp-home-section="true"]'))
+      ) {
+        hasPrevHomeSection = true;
+        break;
+      }
+      prevEl = prevEl.previousElementSibling;
+    }
+    const isFirstHomeSection = !hasPrevHomeSection;
 
     if (secRect.height > 0 && secRect.height <= safeHeight + 24) {
       const bottomAtZero = secRect.bottom + window.scrollY;
