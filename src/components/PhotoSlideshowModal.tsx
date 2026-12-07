@@ -551,21 +551,50 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     }
   }, [open, playing, musicMuted, activeBgAudioUrl, options.musicVolume]);
 
+  const handleSlideshowBackStepRef = useRef<() => boolean>(() => false);
+  handleSlideshowBackStepRef.current = () => {
+    if (!open) return false;
+    if (settingsOpen) {
+      setSettingsOpen(false);
+      return true;
+    }
+    if (exifOpen) {
+      setExifOpen(false);
+      return true;
+    }
+    if (zoom > 1.01) {
+      applyZoom(1);
+      return true;
+    }
+    onClose();
+    return true;
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const win = window as Window & {
+      __entencenterSlideshowBackStep?: () => boolean;
+    };
+    const handler = () => handleSlideshowBackStepRef.current();
+    win.__entencenterSlideshowBackStep = handler;
+    return () => {
+      if (win.__entencenterSlideshowBackStep === handler) {
+        delete win.__entencenterSlideshowBackStep;
+      }
+    };
+  }, [open]);
+
   // Keyboard / TV Remote D-Pad Controls
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === 'BrowserBack' || e.key === 'GoBack') {
-        e.preventDefault();
-        if (settingsOpen) {
-          setSettingsOpen(false);
-        } else if (exifOpen) {
-          setExifOpen(false);
-        } else if (zoom > 1.01) {
-          applyZoom(1);
-        } else {
-          onClose();
+        const win = window as Window & { __entencenterUnifiedBackCaptureActive?: boolean };
+        if (win.__entencenterUnifiedBackCaptureActive) {
+          return;
         }
+        e.preventDefault();
+        handleSlideshowBackStepRef.current();
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName;

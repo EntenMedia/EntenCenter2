@@ -34,15 +34,17 @@ let lastRepeatTimestampMs = 0;
  */
 export function shouldThrottleSpatialRepeat(
   e: KeyboardEvent,
-  minIntervalMs = 36
+  minIntervalMs?: number
 ): boolean {
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
   if (!e.repeat) {
     lastRepeatDirection = e.key;
-    lastRepeatTimestampMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    lastRepeatTimestampMs = now;
     return false;
   }
-  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < minIntervalMs) {
+  const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 72 : 36);
+  if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
     return true;
   }
   lastRepeatDirection = e.key;
@@ -666,6 +668,14 @@ function getPinnedHeaderBottom(isTv: boolean): number {
   return rect.bottom;
 }
 
+let lastTvCenteredSection: HTMLElement | null = null;
+let lastTvCenteredScrollY = -1;
+
+export function resetSpatialTvScrollCache(): void {
+  lastTvCenteredSection = null;
+  lastTvCenteredScrollY = -1;
+}
+
 export function focusSpatialElement(target: HTMLElement, instant = false): void {
   const scrollTarget =
     target.dataset.dpCardPrimary === 'true' ? (target.closest('article') ?? target) : target;
@@ -738,47 +748,59 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
 
   if (isTv && (inHeader || inHomeControls) && window.scrollY > 0) {
     deltaY = -window.scrollY;
+    lastTvCenteredSection = null;
   } else if (isTv && homeSection) {
-    const secRect = homeSection.getBoundingClientRect();
-    let hasPrevHomeSection = false;
-    let prevEl = homeSection.previousElementSibling;
-    while (prevEl) {
-      if (
-        prevEl instanceof HTMLElement &&
-        (prevEl.dataset.dpHomeSection === 'true' || prevEl.querySelector('[data-dp-home-section="true"]'))
-      ) {
-        hasPrevHomeSection = true;
-        break;
-      }
-      prevEl = prevEl.previousElementSibling;
-    }
-    const isFirstHomeSection = !hasPrevHomeSection;
+    const curScrollY = window.scrollY;
+    const sameAlreadyCenteredSection =
+      lastTvCenteredSection === homeSection &&
+      Math.abs(curScrollY - lastTvCenteredScrollY) <= 4 &&
+      rect.top >= topMargin &&
+      rect.bottom <= vh - bottomMargin;
 
-    if (secRect.height > 0 && secRect.height <= safeHeight + 24) {
-      const bottomAtZero = secRect.bottom + window.scrollY;
-      if (isFirstHomeSection && bottomAtZero <= vh - bottomMargin + 10) {
-        deltaY = -window.scrollY;
+    if (!sameAlreadyCenteredSection) {
+      const secRect = homeSection.getBoundingClientRect();
+      let hasPrevHomeSection = false;
+      let prevEl = homeSection.previousElementSibling;
+      while (prevEl) {
+        if (
+          prevEl instanceof HTMLElement &&
+          (prevEl.dataset.dpHomeSection === 'true' || prevEl.querySelector('[data-dp-home-section="true"]'))
+        ) {
+          hasPrevHomeSection = true;
+          break;
+        }
+        prevEl = prevEl.previousElementSibling;
+      }
+      const isFirstHomeSection = !hasPrevHomeSection;
+
+      if (secRect.height > 0 && secRect.height <= safeHeight + 24) {
+        const bottomAtZero = secRect.bottom + curScrollY;
+        if (isFirstHomeSection && bottomAtZero <= vh - bottomMargin + 10) {
+          deltaY = -curScrollY;
+        } else {
+          const desiredTop = topMargin + Math.max(0, Math.round((safeHeight - secRect.height) * 0.5));
+          const rawDelta = secRect.top - desiredTop;
+          if (Math.abs(rawDelta) >= 2) {
+            deltaY = rawDelta;
+          }
+        }
       } else {
-        const desiredTop = topMargin + Math.max(0, Math.round((safeHeight - secRect.height) * 0.5));
-        const rawDelta = secRect.top - desiredTop;
-        if (Math.abs(rawDelta) >= 2) {
-          deltaY = rawDelta;
+        // Section is taller than viewport (e.g. Frag die Ente with results): ensure focused target stays fully visible
+        if (rect.top - secRect.top <= safeHeight * 0.5 && secRect.top < topMargin && rect.bottom - secRect.top <= safeHeight) {
+          deltaY = secRect.top - topMargin;
+        } else if (frameTop < topMargin) {
+          deltaY = frameTop - topMargin;
+        } else if (frameBottom > vh - bottomMargin) {
+          const pushDown = frameBottom - (vh - bottomMargin);
+          const maxSafeDelta = Math.max(0, frameTop - topMargin);
+          deltaY = Math.min(pushDown, maxSafeDelta);
+          if (deltaY === 0 && rect.top < topMargin) {
+            deltaY = rect.top - topMargin;
+          }
         }
       }
-    } else {
-      // Section is taller than viewport (e.g. Frag die Ente with results): ensure focused target stays fully visible
-      if (rect.top - secRect.top <= safeHeight * 0.5 && secRect.top < topMargin && rect.bottom - secRect.top <= safeHeight) {
-        deltaY = secRect.top - topMargin;
-      } else if (frameTop < topMargin) {
-        deltaY = frameTop - topMargin;
-      } else if (frameBottom > vh - bottomMargin) {
-        const pushDown = frameBottom - (vh - bottomMargin);
-        const maxSafeDelta = Math.max(0, frameTop - topMargin);
-        deltaY = Math.min(pushDown, maxSafeDelta);
-        if (deltaY === 0 && rect.top < topMargin) {
-          deltaY = rect.top - topMargin;
-        }
-      }
+      lastTvCenteredSection = homeSection;
+      lastTvCenteredScrollY = curScrollY + deltaY;
     }
   } else {
     // Skip measuring full section height when the target itself is already vertically inside safe bounds
@@ -937,7 +959,7 @@ export function shouldYieldNavigationKey(
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
   const tag = activeEl.tagName;
   if (tag === 'SELECT') {
-    return true;
+    return isTv ? directionOrEnter === 'enter' : true;
   }
 
   if (isTv && isTvTextInputControl(activeEl)) {
@@ -962,6 +984,11 @@ export function shouldYieldNavigationKey(
     const input = activeEl as HTMLInputElement;
     const type = (input.type || 'text').toLowerCase();
 
+    if (type === 'range') {
+      // Seekbar / Slider: horizontal adjustment stays on slider, vertical arrows navigate out spatially
+      return directionOrEnter === 'left' || directionOrEnter === 'right';
+    }
+
     if (directionOrEnter === 'enter') {
       return true;
     }
@@ -976,8 +1003,7 @@ export function shouldYieldNavigationKey(
       type === 'time' ||
       type === 'datetime-local' ||
       type === 'month' ||
-      type === 'week' ||
-      type === 'range'
+      type === 'week'
     ) {
       return true;
     }

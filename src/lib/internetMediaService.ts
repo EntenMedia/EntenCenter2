@@ -707,6 +707,8 @@ export function isPlaceholderCoverUrl(url?: string | null): boolean {
 }
 
 export const RELEASE_DISPLAY_LOOKBACK_DAYS = 7;
+export const FILMSTARTS_MIN_LOOKAHEAD_DAYS = 42;
+export const FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS = 60;
 
 function formatLocalIsoDate(date: Date): string {
   const y = date.getFullYear();
@@ -728,6 +730,15 @@ export function getCalendarFilmMinDateIso(
   return formatLocalIsoDate(d);
 }
 
+export function getCalendarFilmMaxDateIso(
+  daysAhead: number = FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS
+): string {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + Math.max(0, daysAhead));
+  return formatLocalIsoDate(d);
+}
+
 export function isWithinReleaseDisplayWindow(
   releaseDate?: string | null,
   daysBack: number = RELEASE_DISPLAY_LOOKBACK_DAYS
@@ -736,6 +747,29 @@ export function isWithinReleaseDisplayWindow(
   const normalized = releaseDate.trim().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return false;
   return normalized >= getCalendarFilmMinDateIso(daysBack);
+}
+
+export function isWithinFilmStartsDisplayWindow(
+  releaseDate?: string | null,
+  daysBack: number = RELEASE_DISPLAY_LOOKBACK_DAYS,
+  daysAhead: number = FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS
+): boolean {
+  if (!releaseDate) return false;
+  const normalized = releaseDate.trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return false;
+  return (
+    normalized >= getCalendarFilmMinDateIso(daysBack) &&
+    normalized <= getCalendarFilmMaxDateIso(daysAhead)
+  );
+}
+
+export function hasExtendedFilmStartsCoverage(
+  releases: Array<{ releaseDate?: string | null }>,
+  minDaysAhead: number = FILMSTARTS_MIN_LOOKAHEAD_DAYS
+): boolean {
+  if (!Array.isArray(releases) || releases.length === 0) return false;
+  const targetIso = getCalendarFilmMaxDateIso(minDaysAhead);
+  return releases.some((r) => (r.releaseDate ?? '').trim().slice(0, 10) >= targetIso);
 }
 
 function parseGermanDateToIso(raw?: string | null): string | null {
@@ -1576,7 +1610,7 @@ export function parseFilmstartsHtml(html: string): Array<{
         sourceUrl,
       });
     }
-    return results.slice(0, 30);
+    return results.slice(0, 120);
   } catch {
     return [];
   }
@@ -1634,7 +1668,7 @@ export function parseUncutAtHtml(html: string): Array<{
         sourceUrl,
       });
     }
-    return results.slice(0, 20);
+    return results.slice(0, 80);
   } catch {
     return [];
   }
@@ -1689,7 +1723,7 @@ function applyFilmPrefsAndAlerts(
   const todayIso = getTodayLocalIsoDate();
 
   const updated = rawReleases
-    .filter((rel) => isWithinReleaseDisplayWindow(rel.releaseDate))
+    .filter((rel) => isWithinFilmStartsDisplayWindow(rel.releaseDate))
     .map((rel) => {
       const key = normalizeTitleKey(rel.title);
       const isMuted = mutedSet.has(key);
@@ -1764,28 +1798,125 @@ export function readCachedFilmstartsBridge(
   }
 }
 
+const TMDB_BRIDGE_FILM_GENRE_NAMES: Record<number, string> = {
+  28: 'Action',
+  12: 'Abenteuer',
+  16: 'Animation',
+  35: 'Komödie',
+  80: 'Krimi',
+  99: 'Dokumentarfilm',
+  18: 'Drama',
+  10751: 'Familie',
+  14: 'Fantasy',
+  36: 'Historie',
+  27: 'Horror',
+  10402: 'Musik',
+  9648: 'Mystery',
+  10749: 'Liebesfilm',
+  878: 'Science-Fiction',
+  10770: 'TV-Film',
+  53: 'Thriller',
+  10752: 'Kriegsfilm',
+  37: 'Western',
+};
+
 export async function fetchLiveFilmstartsBridge(
   libraryItems: NasMediaItem[],
   notificationMode: FilmNotificationMode = 'favorites'
 ): Promise<FilmStartsResponse> {
-  const [deHtmlRes, atHtmlRes, itunesDe, itunesAt] = await Promise.all([
-    fetchExternalText('https://www.filmstarts.de/filme/vorschau/kinostarts/', 8000),
+  const minIso = getCalendarFilmMinDateIso(RELEASE_DISPLAY_LOOKBACK_DAYS);
+  const maxIso = getCalendarFilmMaxDateIso(FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS);
+
+  type TmdbDiscoverFilmResp = {
+    results?: Array<{
+      id: number;
+      title?: string;
+      original_title?: string;
+      overview?: string;
+      release_date?: string;
+      poster_path?: string | null;
+      genre_ids?: number[];
+      adult?: boolean;
+    }>;
+  };
+
+  const dePreviewUrls = [
+    'https://www.filmstarts.de/filme/vorschau/kinostarts/',
+    'https://www.filmstarts.de/filme/vorschau/kinostarts/?page=2',
+    'https://www.filmstarts.de/filme/vorschau/kinostarts/?page=3',
+    'https://www.filmstarts.de/filme/vorschau/kinostarts/?page=4',
+    'https://www.filmstarts.de/filme-vorschau/de/',
+    'https://www.filmstarts.de/filme-vorschau/de/?page=2',
+    'https://www.filmstarts.de/filme-vorschau/de/?page=3',
+  ];
+
+  const tmdbQueries: Array<{
+    region: 'DE' | 'AT';
+    channel: 'Kino' | 'Streaming';
+    releaseType: string;
+    page: string;
+    label: string;
+  }> = [
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '1', label: 'TMDB Kinostarts (DE)' },
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '2', label: 'TMDB Kinostarts (DE)' },
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '3', label: 'TMDB Kinostarts (DE)' },
+    { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '1', label: 'TMDB Kinostarts (AT)' },
+    { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '2', label: 'TMDB Kinostarts (AT)' },
+    {
+      region: 'DE',
+      channel: 'Streaming',
+      releaseType: '4',
+      page: '1',
+      label: 'TMDB Digital & Streaming (DE)',
+    },
+  ];
+
+  const [deHtmlResults, atHtmlRes, itunesDe, itunesAt, tmdbResults] = await Promise.all([
+    Promise.all(dePreviewUrls.map((u) => fetchExternalText(u, 8000))),
     fetchExternalText('https://www.uncut.at/movies/filmstarts.php', 8000),
     fetchExternalJson<ItunesRssFeed>('https://itunes.apple.com/de/rss/topmovies/limit=25/json', 7500),
     fetchExternalJson<ItunesRssFeed>('https://itunes.apple.com/at/rss/topmovies/limit=15/json', 7500),
+    Promise.all(
+      tmdbQueries.map(async (q) => ({
+        q,
+        data: await fetchDirectTmdbJson<TmdbDiscoverFilmResp>(
+          '/discover/movie',
+          {
+            language: 'de-DE',
+            region: q.region,
+            'release_date.gte': minIso,
+            'release_date.lte': maxIso,
+            with_release_type: q.releaseType,
+            sort_by: 'popularity.desc',
+            include_adult: 'false',
+            page: q.page,
+          },
+          6500
+        ),
+      }))
+    ),
   ]);
 
   const byKey = new Map<string, FilmStartRelease>();
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayLocalIsoDate();
   const sources: FilmStartsResponse['sources'] = [];
 
-  if (deHtmlRes.ok) {
-    const deKino = parseFilmstartsHtml(deHtmlRes.text);
-    if (deKino.length > 0) {
-      sources.push({ title: 'Filmstarts.de Kinostarts (DE)', uri: 'https://www.filmstarts.de/filme/vorschau/kinostarts/' });
+  let anyDeSourceAdded = false;
+  for (const res of deHtmlResults) {
+    if (!res.ok) continue;
+    const deKino = parseFilmstartsHtml(res.text).filter((item) =>
+      isWithinFilmStartsDisplayWindow(item.releaseDate)
+    );
+    if (deKino.length > 0 && !anyDeSourceAdded) {
+      anyDeSourceAdded = true;
+      sources.push({
+        title: 'Filmstarts.de Kinostarts (DE)',
+        uri: 'https://www.filmstarts.de/filme/vorschau/kinostarts/',
+      });
     }
     for (const item of deKino) {
       const k = normalizeTitleKey(item.title);
+      if (!k || byKey.has(k)) continue;
       byKey.set(k, {
         id: `film-de-${k.replace(/\s+/g, '-').slice(0, 32)}`,
         title: item.title,
@@ -1810,12 +1941,15 @@ export async function fetchLiveFilmstartsBridge(
   }
 
   if (atHtmlRes.ok) {
-    const atKino = parseUncutAtHtml(atHtmlRes.text);
+    const atKino = parseUncutAtHtml(atHtmlRes.text).filter((item) =>
+      isWithinFilmStartsDisplayWindow(item.releaseDate)
+    );
     if (atKino.length > 0) {
       sources.push({ title: 'Uncut.at Filmstarts (AT)', uri: 'https://www.uncut.at/movies/filmstarts.php' });
     }
     for (const item of atKino) {
       const k = normalizeTitleKey(item.title);
+      if (!k) continue;
       const existing = byKey.get(k);
       if (existing) {
         existing.region = 'DE/AT';
@@ -1848,6 +1982,75 @@ export async function fetchLiveFilmstartsBridge(
     }
   }
 
+  const tmdbSeenLabels = new Set<string>();
+  for (const { q, data } of tmdbResults) {
+    const rows = data?.results ?? [];
+    if (rows.length > 0 && !tmdbSeenLabels.has(q.label)) {
+      tmdbSeenLabels.add(q.label);
+      sources.push({
+        title: q.label,
+        uri: 'https://www.themoviedb.org/movie/upcoming?language=de-DE',
+      });
+    }
+    for (const m of rows) {
+      const title = (m.title || m.original_title || '').trim();
+      const relDate = (m.release_date || '').trim().slice(0, 10);
+      if (!title || !isWithinFilmStartsDisplayWindow(relDate)) continue;
+      const k = normalizeTitleKey(title);
+      if (!k) continue;
+      const genres = (m.genre_ids ?? [])
+        .map((gid) => TMDB_BRIDGE_FILM_GENRE_NAMES[gid])
+        .filter(Boolean)
+        .slice(0, 3);
+      const genreText = genres.length > 0 ? genres.join(' · ') : 'Spielfilm';
+      const posterUrl = m.poster_path ? `https://image.tmdb.org/t/p/w500${m.poster_path}` : undefined;
+      const synopsis =
+        m.overview?.trim() ||
+        `${q.channel === 'Streaming' ? 'Digital- & Streaming-Start' : 'Kinostart'} in ${q.region} ab ${relDate.split('-').reverse().join('.')} (${genreText}).`;
+
+      const existing = byKey.get(k);
+      if (existing) {
+        if (q.region === 'DE' && !existing.releaseDateDE) existing.releaseDateDE = relDate;
+        if (q.region === 'AT' && !existing.releaseDateAT) existing.releaseDateAT = relDate;
+        if (existing.region !== q.region && existing.region !== 'DE/AT') {
+          existing.region = 'DE/AT';
+        }
+        if (existing.channel !== q.channel) {
+          existing.channel = 'Kino & Streaming';
+        }
+        if (!existing.coverUrl && posterUrl) {
+          existing.coverUrl = posterUrl;
+          existing.posterUrl = posterUrl;
+        }
+        if (synopsis.length > existing.synopsis.length) {
+          existing.synopsis = synopsis;
+        }
+      } else {
+        byKey.set(k, {
+          id: `film-tmdb-${k.replace(/\s+/g, '-').slice(0, 32)}`,
+          title,
+          releaseDate: relDate,
+          ...(q.region === 'DE' ? { releaseDateDE: relDate } : { releaseDateAT: relDate }),
+          region: q.region,
+          channel: q.channel,
+          providerOrDistributor:
+            q.channel === 'Streaming' ? `Digital / Streaming (${q.region})` : `Kino (${q.region})`,
+          genre: genreText,
+          fsk: m.adult ? 18 : 12,
+          cast: [],
+          synopsis,
+          coverUrl: posterUrl,
+          posterUrl,
+          sourceUrl: `https://www.themoviedb.org/movie/${m.id}?language=de-DE`,
+          sourceLabel: 'TMDB',
+          isReleasedNow: relDate <= todayIso,
+          nasMatch: { availableOnNas: false, statusLabel: 'Prüfe…' },
+          favorite: { isFavorite: false, source: 'none', reason: '' },
+        });
+      }
+    }
+  }
+
   const mergeItunesEntries = (feed: ItunesRssFeed | null, region: 'DE' | 'AT', label: string) => {
     const entries = feed?.feed?.entry ?? [];
     if (entries.length > 0) {
@@ -1858,7 +2061,7 @@ export async function fetchLiveFilmstartsBridge(
       if (!title) continue;
       const k = normalizeTitleKey(title);
       const rawDate = entry['im:releaseDate']?.label?.slice(0, 10) || todayIso;
-      if (!isWithinReleaseDisplayWindow(rawDate)) continue;
+      if (!isWithinFilmStartsDisplayWindow(rawDate)) continue;
       const imgs = entry['im:image'] ?? [];
       const bestImg = upscaleArtworkUrl(imgs[imgs.length - 1]?.label);
       const genre = entry.category?.attributes?.label || 'Spielfilm';
@@ -1905,7 +2108,7 @@ export async function fetchLiveFilmstartsBridge(
   mergeItunesEntries(itunesAt, 'AT', 'iTunes Store Charts (AT)');
 
   const list = Array.from(byKey.values())
-    .filter((item) => isWithinReleaseDisplayWindow(item.releaseDate))
+    .filter((item) => isWithinFilmStartsDisplayWindow(item.releaseDate))
     .sort((a, b) => {
       const aUpcoming = a.releaseDate >= todayIso;
       const bUpcoming = b.releaseDate >= todayIso;

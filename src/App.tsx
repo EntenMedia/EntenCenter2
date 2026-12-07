@@ -229,6 +229,7 @@ import {
   enrichNasCatalogFromInternet,
   fetchLiveFilmstartsBridge,
   fetchLiveSeriesCalendarBridge,
+  hasExtendedFilmStartsCoverage,
   isPlaceholderCoverUrl,
   markBridgeNotificationsRead,
   notifyBridgeNewNasItems,
@@ -270,6 +271,7 @@ import {
   focusSpatialElement,
   isTvTextInputControl,
   pickInitialSpatialElementInScope,
+  resetSpatialTvScrollCache,
   shouldThrottleSpatialRepeat,
   shouldYieldNavigationKey,
 } from './lib/spatialNav';
@@ -2055,6 +2057,62 @@ export default function App() {
 
   const lastQuickJumpAtRef = useRef(0);
   const quickJumpLongPressTriggeredRef = useRef(false);
+  const sectionHistoryRef = useRef<SectionId[]>([]);
+  const poppingSectionHistoryRef = useRef(false);
+  const prevTrackedSectionRef = useRef<SectionId>(section);
+  const ignoreSyntheticBackEventRef = useRef(false);
+
+  const tvBackContextRef = useRef({
+    token,
+    user,
+    section,
+    isTv: displayInfo.isTv,
+    activePlayerItem,
+    isPlayerMinimized,
+    slideshowOpen: slideshowModalState.open,
+    tvQrOpen: Boolean(tvQrModalState?.open),
+    storagePromptOpen: storagePermissionPrompt.open,
+    externalAudioOpen: Boolean(externalAudioItem),
+    provisionDialogOpen,
+    mobileMenuOpen,
+    nasStatusMenuOpen,
+    notificationsOpen,
+  });
+  tvBackContextRef.current = {
+    token,
+    user,
+    section,
+    isTv: displayInfo.isTv,
+    activePlayerItem,
+    isPlayerMinimized,
+    slideshowOpen: slideshowModalState.open,
+    tvQrOpen: Boolean(tvQrModalState?.open),
+    storagePromptOpen: storagePermissionPrompt.open,
+    externalAudioOpen: Boolean(externalAudioItem),
+    provisionDialogOpen,
+    mobileMenuOpen,
+    nasStatusMenuOpen,
+    notificationsOpen,
+  };
+
+  useEffect(() => {
+    const prev = prevTrackedSectionRef.current;
+    if (prev !== section) {
+      if (poppingSectionHistoryRef.current) {
+        poppingSectionHistoryRef.current = false;
+      } else {
+        const hist = sectionHistoryRef.current;
+        if (hist[hist.length - 1] !== prev) {
+          hist.push(prev);
+          if (hist.length > 20) {
+            hist.shift();
+          }
+        }
+      }
+      prevTrackedSectionRef.current = section;
+      resetSpatialTvScrollCache();
+    }
+  }, [section]);
 
   const triggerQuickJumpHome = useCallback(() => {
     const now = Date.now();
@@ -2062,6 +2120,8 @@ export default function App() {
       return;
     }
     lastQuickJumpAtRef.current = now;
+    sectionHistoryRef.current = [];
+    resetSpatialTvScrollCache();
 
     setActivePlayerItem(null);
     setExternalAudioItem(null);
@@ -2092,11 +2152,175 @@ export default function App() {
     }
   }, [displayInfo.isTv, scrollViewportToTop]);
 
-  // Android TV 'Quick Jump' gesture: native long-press Back event + Web/HID Back key hold fallback
+  const handleTvBackStepRef = useRef<() => boolean>(() => false);
+  handleTvBackStepRef.current = (): boolean => {
+    const ctx = tvBackContextRef.current;
+    const win = window as Window & {
+      __entencenterPlayerBackStep?: () => boolean;
+      __entencenterLibraryBackStep?: () => boolean;
+      __entencenterSlideshowBackStep?: () => boolean;
+      __entencenterTvQrBackStep?: () => boolean;
+    };
+
+    // 1. Aktive TV-Eingabe in beliebigem Textfeld zuerst beenden
+    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (isTvTextInputControl(activeEl) && activeEl.dataset.tvInputActive === 'true') {
+      deactivateTvTextInput(activeEl);
+      return true;
+    }
+
+    // Hilfsfunktion: beliebigen modalen Dialog schrittweise schließen
+    const closeGenericTopDialog = (dialog: HTMLElement): boolean => {
+      const closeBtn = dialog.querySelector<HTMLButtonElement>(
+        'button[aria-label*="schließen" i], button[aria-label*="Schließen"], button[aria-label*="Abbrechen"], button[aria-label*="Close" i]'
+      );
+      if (closeBtn) {
+        closeBtn.click();
+        return true;
+      }
+      ignoreSyntheticBackEventRef.current = true;
+      try {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+        );
+      } finally {
+        ignoreSyntheticBackEventRef.current = false;
+      }
+      return true;
+    };
+
+    // Nicht eingeloggt (LoginScreen): offene Modals schließen, sonst App auf Root verlassen
+    if (!ctx.token || !ctx.user) {
+      const dialogs = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
+      );
+      const topDialog = dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+      if (topDialog) {
+        return closeGenericTopDialog(topDialog);
+      }
+      return false;
+    }
+
+    // 2. QR-Eingabemodal
+    if (ctx.tvQrOpen) {
+      if (win.__entencenterTvQrBackStep) {
+        return Boolean(win.__entencenterTvQrBackStep());
+      }
+      setTvQrModalState(null);
+      return true;
+    }
+
+    // 3. Interner Media-Player (Sub-Menü -> Player schließen)
+    if (ctx.activePlayerItem && !ctx.isPlayerMinimized) {
+      if (win.__entencenterPlayerBackStep) {
+        return Boolean(win.__entencenterPlayerBackStep());
+      }
+      setActivePlayerItem(null);
+      return true;
+    }
+
+    // 4. Foto-Diashow (Einstellungen -> EXIF -> Zoom -> Schließen)
+    if (ctx.slideshowOpen) {
+      if (win.__entencenterSlideshowBackStep) {
+        return Boolean(win.__entencenterSlideshowBackStep());
+      }
+      setSlideshowModalState((prev) => ({ ...prev, open: false }));
+      return true;
+    }
+
+    // 5. App-weite Overlays & Menüs
+    if (ctx.storagePromptOpen) {
+      setStoragePermissionPrompt({ open: false, pendingAction: null });
+      return true;
+    }
+    if (ctx.externalAudioOpen) {
+      setExternalAudioItem(null);
+      return true;
+    }
+    if (ctx.provisionDialogOpen) {
+      setProvisionDialogOpen(false);
+      return true;
+    }
+    if (ctx.mobileMenuOpen) {
+      setMobileMenuOpen(false);
+      return true;
+    }
+    if (ctx.nasStatusMenuOpen) {
+      setNasStatusMenuOpen(false);
+      return true;
+    }
+    if (ctx.notificationsOpen) {
+      setNotificationsOpen(false);
+      return true;
+    }
+
+    // 6. Modale Dialoge (entweder EntenTheke-intern oder Kalender/FilmStarts/Statistik/Admin/Profil)
+    const entenRoot = document.querySelector<HTMLElement>('[data-ententheke-root="true"]');
+    const allDialogs = Array.from(
+      document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]')
+    );
+    const topDialog = allDialogs.length > 0 ? allDialogs[allDialogs.length - 1] : null;
+    if (topDialog) {
+      if (entenRoot && entenRoot.contains(topDialog)) {
+        if (win.__entencenterLibraryBackStep) {
+          return Boolean(win.__entencenterLibraryBackStep());
+        }
+      }
+      return closeGenericTopDialog(topDialog);
+    }
+
+    // 7. EntenTheke-Stufen (Filter, Suche, Album/Künstler/Musik-Tab, Kategorie -> Startseite -> Top)
+    if (ctx.section === 'library') {
+      if (win.__entencenterLibraryBackStep && win.__entencenterLibraryBackStep()) {
+        return true;
+      }
+      return false;
+    }
+
+    // 8. Andere Hauptbereiche (Kalender, FilmStarts, Statistik, Downloads, Admin, Profil, ...): 1 Schritt zurück
+    let prevSection: SectionId = 'library';
+    while (sectionHistoryRef.current.length > 0) {
+      const candidate = sectionHistoryRef.current.pop();
+      if (candidate && candidate !== ctx.section) {
+        prevSection = candidate;
+        break;
+      }
+    }
+    poppingSectionHistoryRef.current = true;
+    resetSpatialTvScrollCache();
+    setSection(prevSection);
+    scrollViewportToTop();
+    if (ctx.isTv) {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          const scope =
+            (prevSection === 'library'
+              ? document.querySelector<HTMLElement>('[data-ententheke-root="true"]')
+              : document.querySelector<HTMLElement>('main[data-app-main="true"]')) ??
+            document.querySelector<HTMLElement>('main[data-app-main="true"]');
+          if (!scope) return;
+          const first = pickInitialSpatialElementInScope(scope);
+          if (first) {
+            focusSpatialElement(first, true);
+          }
+        });
+      });
+    }
+    return true;
+  };
+
+  // Einheitliche Schritt-für-Schritt Zurück-Navigation + Android-TV Long-Press Quick-Jump zur EntenTheke
   useEffect(() => {
-    if (!token || !user) return;
+    const win = window as Window & {
+      __entencenterHandleTvBackStep?: () => boolean;
+      __entencenterUnifiedBackCaptureActive?: boolean;
+    };
+    const backStepFn = () => handleTvBackStepRef.current();
+    win.__entencenterHandleTvBackStep = backStepFn;
+    win.__entencenterUnifiedBackCaptureActive = true;
 
     const handleNativeQuickJump = () => {
+      if (!tvBackContextRef.current.token || !tvBackContextRef.current.user) return;
       triggerQuickJumpHome();
     };
 
@@ -2111,24 +2335,51 @@ export default function App() {
       trackedKey = null;
     };
 
+    const isEditableElement = (el: HTMLElement | null): boolean => {
+      if (!el) return false;
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'input') {
+        const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
+        if (
+          type === 'button' ||
+          type === 'submit' ||
+          type === 'reset' ||
+          type === 'checkbox' ||
+          type === 'radio' ||
+          type === 'range'
+        ) {
+          return false;
+        }
+        return true;
+      }
+      return tag === 'textarea' || tag === 'select' || Boolean(el.isContentEditable);
+    };
+
     const isBackLongPressCandidate = (e: KeyboardEvent): boolean => {
+      const ctx = tvBackContextRef.current;
+      if (!ctx.token || !ctx.user) return false;
       if (e.metaKey || e.ctrlKey || e.altKey) return false;
       if (e.key === 'GoBack' || e.key === 'BrowserBack') return true;
-      if (displayInfo.isTv && e.key === 'Escape') {
-        const active = document.activeElement as HTMLElement | null;
-        const tag = active?.tagName?.toLowerCase();
-        const isEditable =
-          tag === 'input' ||
-          tag === 'textarea' ||
-          tag === 'select' ||
-          Boolean(active?.isContentEditable);
-        return !isEditable;
+      if (ctx.isTv && e.key === 'Escape') {
+        const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        return !isEditableElement(active);
       }
       return false;
     };
 
-    const handleBackHoldKeyDown = (e: KeyboardEvent) => {
-      if (!isBackLongPressCandidate(e)) return;
+    const isUnifiedBackKey = (e: KeyboardEvent): boolean => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return false;
+      if (e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack') return true;
+      if (tvBackContextRef.current.isTv && e.key === 'Backspace') {
+        const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        return !isEditableElement(active);
+      }
+      return false;
+    };
+
+    const handleUnifiedBackKeyDown = (e: KeyboardEvent) => {
+      if (ignoreSyntheticBackEventRef.current) return;
+      if (!isUnifiedBackKey(e)) return;
 
       if (quickJumpLongPressTriggeredRef.current && trackedKey === e.key) {
         e.preventDefault();
@@ -2137,7 +2388,17 @@ export default function App() {
         return;
       }
 
-      if (!e.repeat) {
+      if (e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        return;
+      }
+
+      if (isBackLongPressCandidate(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         clearHoldTimer();
         quickJumpLongPressTriggeredRef.current = false;
         trackedKey = e.key;
@@ -2146,21 +2407,34 @@ export default function App() {
           quickJumpLongPressTriggeredRef.current = true;
           triggerQuickJumpHome();
         }, 520);
+        return;
       }
-    };
 
-    const handleBackHoldKeyUp = (e: KeyboardEvent) => {
-      const wasTracked = trackedKey === e.key;
-      const wasTriggered = quickJumpLongPressTriggeredRef.current;
-      if (wasTracked || isBackLongPressCandidate(e)) {
-        clearHoldTimer();
-      }
-      if (wasTriggered && (wasTracked || isBackLongPressCandidate(e))) {
-        quickJumpLongPressTriggeredRef.current = false;
+      if (handleTvBackStepRef.current()) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
       }
+    };
+
+    const handleUnifiedBackKeyUp = (e: KeyboardEvent) => {
+      const wasTracked = trackedKey === e.key;
+      const wasTriggered = quickJumpLongPressTriggeredRef.current;
+      const isCandidate = wasTracked || isBackLongPressCandidate(e);
+      if (isCandidate) {
+        clearHoldTimer();
+      }
+      if (!isCandidate) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+
+      if (wasTriggered) {
+        quickJumpLongPressTriggeredRef.current = false;
+        return;
+      }
+      handleTvBackStepRef.current();
     };
 
     const resetHoldState = () => {
@@ -2169,21 +2443,25 @@ export default function App() {
     };
 
     window.addEventListener('entencenter-quick-jump-home', handleNativeQuickJump);
-    window.addEventListener('keydown', handleBackHoldKeyDown, { capture: true });
-    window.addEventListener('keyup', handleBackHoldKeyUp, { capture: true });
+    window.addEventListener('keydown', handleUnifiedBackKeyDown, { capture: true });
+    window.addEventListener('keyup', handleUnifiedBackKeyUp, { capture: true });
     window.addEventListener('blur', resetHoldState);
     document.addEventListener('visibilitychange', resetHoldState);
 
     return () => {
       clearHoldTimer();
       quickJumpLongPressTriggeredRef.current = false;
+      if (win.__entencenterHandleTvBackStep === backStepFn) {
+        delete win.__entencenterHandleTvBackStep;
+      }
+      delete win.__entencenterUnifiedBackCaptureActive;
       window.removeEventListener('entencenter-quick-jump-home', handleNativeQuickJump);
-      window.removeEventListener('keydown', handleBackHoldKeyDown, { capture: true });
-      window.removeEventListener('keyup', handleBackHoldKeyUp, { capture: true });
+      window.removeEventListener('keydown', handleUnifiedBackKeyDown, { capture: true });
+      window.removeEventListener('keyup', handleUnifiedBackKeyUp, { capture: true });
       window.removeEventListener('blur', resetHoldState);
       document.removeEventListener('visibilitychange', resetHoldState);
     };
-  }, [token, user, displayInfo.isTv, triggerQuickJumpHome]);
+  }, [triggerQuickJumpHome]);
 
   // App-wide D-Pad & keyboard navigation across Sidebar, Header, Modals, and all sub-views
   useEffect(() => {
@@ -2199,38 +2477,8 @@ export default function App() {
     const handleAppShellDpad = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.key === 'Escape' || e.key === 'BrowserBack' || e.key === 'GoBack') {
-        if (mobileMenuOpen) {
-          e.preventDefault();
-          setMobileMenuOpen(false);
-          return;
-        }
-        if (nasStatusMenuOpen) {
-          e.preventDefault();
-          setNasStatusMenuOpen(false);
-          return;
-        }
-        if (notificationsOpen) {
-          e.preventDefault();
-          setNotificationsOpen(false);
-          return;
-        }
-      }
-
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const isTvMode = document.documentElement.dataset.isTv === 'true';
-
-      if (
-        isTvMode &&
-        (e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack') &&
-        isTvTextInputControl(activeEl) &&
-        activeEl.dataset.tvInputActive === 'true' &&
-        !activeEl.closest('[data-ententheke-root="true"]')
-      ) {
-        e.preventDefault();
-        deactivateTvTextInput(activeEl);
-        return;
-      }
 
       const direction = KEY_TO_DIRECTION[e.key];
       const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
@@ -2730,7 +2978,11 @@ export default function App() {
             })
             .catch(() => null);
         }
-        if (!batterySaverPauseSyncRef.current || !cachedFilms) {
+        if (
+          !batterySaverPauseSyncRef.current ||
+          !cachedFilms ||
+          !hasExtendedFilmStartsCoverage(cachedFilms.releases)
+        ) {
           setFilmStartsLoading(true);
           void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
             .then((liveFilms) => {

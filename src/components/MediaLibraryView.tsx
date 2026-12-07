@@ -114,6 +114,7 @@ import {
   getSpatialFocusables,
   isTvTextInputControl,
   pickInitialSpatialElementInScope,
+  resetSpatialTvScrollCache,
   shouldThrottleSpatialRepeat,
   shouldYieldNavigationKey,
 } from '../lib/spatialNav';
@@ -137,6 +138,7 @@ import {
   fetchSeriesEpisodesMetadataOnline,
   fetchSeriesMissingSeasonsFromInternet,
   isPlaceholderEpisodeSummary,
+  isWithinFilmStartsDisplayWindow,
   isWithinReleaseDisplayWindow,
   type MediaTrailerOption,
   searchMediaMetadataOnline,
@@ -321,6 +323,7 @@ interface MediaPosterCardProps {
   compactWidth: boolean;
   isTvLayout?: boolean;
   compactTv?: boolean;
+  largeDesign3Tv?: boolean;
   mode: 'default' | 'continue';
   nextUnwatched?: NasSeriesEpisode;
   isRecentlyQueued: boolean;
@@ -350,6 +353,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
     compactWidth,
     isTvLayout = false,
     compactTv = false,
+    largeDesign3Tv = false,
     mode,
     nextUnwatched,
     isRecentlyQueued,
@@ -401,7 +405,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
         } ${
           compactWidth
             ? isTvLayout
-              ? 'w-[var(--app-tv-card-w,11rem)] shrink-0 snap-start'
+              ? largeDesign3Tv
+                ? 'w-[var(--app-tv-d3-card-w,18rem)] shrink-0 snap-start'
+                : 'w-[var(--app-tv-card-w,11rem)] shrink-0 snap-start'
               : 'w-44 sm:w-56 max-w-[75vw] shrink-0 snap-start'
             : 'w-full'
         }`}
@@ -677,27 +683,43 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             )}
           </div>
 
-          <div className={`${isTvLayout ? (compactTv ? 'p-3' : 'p-4') : compactTv ? 'p-2.5' : 'p-3 sm:p-3.5'} min-w-0`}>
+          <div
+            className={`${
+              largeDesign3Tv
+                ? 'p-4'
+                : isTvLayout
+                  ? compactTv
+                    ? 'p-3'
+                    : 'p-4'
+                  : compactTv
+                    ? 'p-2.5'
+                    : 'p-3 sm:p-3.5'
+            } min-w-0`}
+          >
             <h3
               className={`font-display ${
-                isTvLayout
-                  ? compactTv
-                    ? 'text-sm'
-                    : 'text-base'
-                  : compactTv
-                    ? 'text-xs sm:text-sm'
-                    : 'text-sm'
+                largeDesign3Tv
+                  ? 'text-base lg:text-lg'
+                  : isTvLayout
+                    ? compactTv
+                      ? 'text-sm'
+                      : 'text-base'
+                    : compactTv
+                      ? 'text-xs sm:text-sm'
+                      : 'text-sm'
               } font-semibold text-white group-hover:text-amber-300 transition-colors truncate`}
             >
               {item.title}
             </h3>
             <div
               className={`flex items-center gap-1.5 ${
-                isTvLayout
-                  ? 'text-xs mt-1.5'
-                  : compactTv
-                    ? 'text-[11px] mt-0.5'
-                    : 'text-xs mt-1'
+                largeDesign3Tv
+                  ? 'text-xs lg:text-sm mt-1.5'
+                  : isTvLayout
+                    ? 'text-xs mt-1.5'
+                    : compactTv
+                      ? 'text-[11px] mt-0.5'
+                      : 'text-xs mt-1'
               } text-slate-400 min-w-0 overflow-hidden`}
             >
               <span className="shrink-0">{getCardKindLabel(item.kind)}</span>
@@ -985,11 +1007,9 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
           {heroEntry ? (
             <div
               className={`relative ${
-                isCompactTv
-                  ? 'min-h-[210px]'
-                  : isTv
-                    ? 'min-h-[320px] lg:min-h-[360px]'
-                    : 'min-h-[240px] sm:min-h-[270px]'
+                isTv
+                  ? 'min-h-[calc(var(--app-tv-first-section-h,580px)-0.75rem)]'
+                  : 'min-h-[240px] sm:min-h-[270px]'
               } flex flex-col justify-between`}
             >
               <img
@@ -1004,17 +1024,27 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                     e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                   }
                 }}
-                className="absolute inset-0 w-full h-full object-cover object-center opacity-55"
+                className={`absolute inset-0 w-full h-full object-cover object-center ${
+                  isTv ? 'opacity-40' : 'opacity-55'
+                }`}
               />
-              <div className="absolute inset-0 bg-gradient-to-r from-[#07090E] via-[#07090E]/90 to-[#07090E]/20" />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#07090E]/90 via-transparent to-[#07090E]/50" />
+              <div className="absolute inset-0 bg-gradient-to-r from-[#07090E] via-[#07090E]/90 to-[#07090E]/35" />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#07090E]/95 via-transparent to-[#07090E]/55" />
 
-              <div className="relative z-10 px-5 sm:px-7 pt-5 flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 space-y-0.5">
-                  <p className="font-display text-base sm:text-lg font-bold text-amber-300 tracking-tight">
+              <div
+                className={`relative z-10 ${
+                  isTv ? 'px-7 lg:px-10 pt-6' : 'px-5 sm:px-7 pt-5'
+                } flex flex-wrap items-start justify-between gap-3`}
+              >
+                <div className="min-w-0 space-y-1">
+                  <p
+                    className={`font-display ${
+                      isTv ? 'text-xl lg:text-2xl' : 'text-base sm:text-lg'
+                    } font-bold text-amber-300 tracking-tight`}
+                  >
                     {heroGreeting}
                   </p>
-                  <p className="text-xs sm:text-sm text-slate-300">
+                  <p className={`${isTv ? 'text-sm lg:text-base' : 'text-xs sm:text-sm'} text-slate-300`}>
                     Hier deine Enten-Assistent Empfehlungen für heute:
                   </p>
                 </div>
@@ -1025,12 +1055,12 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                       <button
                         type="button"
                         onClick={() => onCloseTvGate(true)}
-                        className="px-3 py-1.5 rounded-lg bg-[#07090E]/90 hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                        className="px-4 py-2 rounded-lg bg-[#07090E]/90 hover:bg-slate-800 border border-amber-400/60 text-sm font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
                       >
                         Zurück
                       </button>
                     ) : (
-                      <span className="px-2.5 py-1 rounded-lg bg-[#07090E]/85 border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                      <span className="px-3 py-1.5 rounded-lg bg-[#07090E]/85 border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
                         OK: Öffnen · ↓ Weiter
                       </span>
                     ))}
@@ -1042,29 +1072,35 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                         onClick={() => setIsSliderPaused((prev) => !prev)}
                         title={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
                         aria-label={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
-                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                        className={`${
+                          isTv ? 'w-10 h-10' : 'w-8 h-8'
+                        } rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors`}
                       >
                         {isSliderPaused ? (
-                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <Play className={`${isTv ? 'w-4 h-4' : 'w-3.5 h-3.5'} fill-current`} />
                         ) : (
-                          <Pause className="w-3.5 h-3.5" />
+                          <Pause className={isTv ? 'w-4 h-4' : 'w-3.5 h-3.5'} />
                         )}
                       </button>
                       <button
                         type="button"
                         onClick={handlePrevSlide}
                         aria-label="Vorherige Empfehlung"
-                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                        className={`${
+                          isTv ? 'w-10 h-10' : 'w-8 h-8'
+                        } rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors`}
                       >
-                        <ChevronLeft className="w-4 h-4" />
+                        <ChevronLeft className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
                       </button>
                       <button
                         type="button"
                         onClick={handleNextSlide}
                         aria-label="Nächste Empfehlung"
-                        className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
+                        className={`${
+                          isTv ? 'w-10 h-10' : 'w-8 h-8'
+                        } rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors`}
                       >
-                        <ChevronRight className="w-4 h-4" />
+                        <ChevronRight className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
                       </button>
                     </div>
                   )}
@@ -1075,21 +1111,37 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                     disabled={recommendationsLoading}
                     title="Empfehlungen neu analysieren"
                     aria-label="Empfehlungen neu analysieren"
-                    className="w-8 h-8 rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-amber-400 flex items-center justify-center transition-colors"
+                    className={`${
+                      isTv ? 'w-10 h-10' : 'w-8 h-8'
+                    } rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-amber-400 flex items-center justify-center transition-colors`}
                   >
                     <RefreshCw
-                      className={`w-3.5 h-3.5 ${recommendationsLoading ? 'animate-spin' : ''}`}
+                      className={`${isTv ? 'w-4 h-4' : 'w-3.5 h-3.5'} ${recommendationsLoading ? 'animate-spin' : ''}`}
                     />
                   </button>
                 </div>
               </div>
 
-              <div className="relative z-10 px-5 sm:px-7 py-5 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-                <div className="min-w-0 max-w-2xl space-y-2">
-                  <h2 className="font-display text-2xl sm:text-3xl font-bold text-white tracking-tight truncate">
+              <div
+                className={`relative z-10 ${
+                  isTv
+                    ? 'px-7 lg:px-10 py-6 flex flex-col md:flex-row md:items-end justify-between gap-8'
+                    : 'px-5 sm:px-7 py-5 flex flex-col sm:flex-row sm:items-end justify-between gap-4'
+                }`}
+              >
+                <div className={`min-w-0 ${isTv ? 'max-w-3xl space-y-3' : 'max-w-2xl space-y-2'}`}>
+                  <h2
+                    className={`font-display ${
+                      isTv
+                        ? isCompactTv
+                          ? 'text-3xl lg:text-4xl'
+                          : 'text-4xl lg:text-5xl'
+                        : 'text-2xl sm:text-3xl'
+                    } font-bold text-white tracking-tight truncate`}
+                  >
                     {heroEntry.item.title}
                   </h2>
-                  <p className="text-xs sm:text-sm text-slate-300 tabular-nums">
+                  <p className={`${isTv ? 'text-sm lg:text-base' : 'text-xs sm:text-sm'} text-slate-300 tabular-nums`}>
                     {heroEntry.item.kind === 'series'
                       ? 'Serie'
                       : getCardKindLabel(heroEntry.item.kind)}
@@ -1101,44 +1153,87 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                     {heroEntry.item.fsk !== undefined ? ` · FSK ${heroEntry.item.fsk}` : ''}
                   </p>
                   {heroEntry.reason && (
-                    <p className="text-xs text-slate-200/90 line-clamp-2 leading-relaxed">
+                    <p
+                      className={`${
+                        isTv ? 'text-sm lg:text-base line-clamp-3' : 'text-xs line-clamp-2'
+                      } text-slate-200/90 leading-relaxed`}
+                    >
                       {heroEntry.reason}
                     </p>
                   )}
 
-                  <div className="flex flex-wrap items-center gap-2.5 pt-1.5">
+                  <div className={`flex flex-wrap items-center ${isTv ? 'gap-3.5 pt-2' : 'gap-2.5 pt-1.5'}`}>
                     <button
                       type="button"
                       onClick={() =>
                         onPlayItem(heroEntry.item, getNextUnwatchedEpisode(heroEntry.item))
                       }
-                      className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-md"
+                      className={`${
+                        isTv
+                          ? 'min-h-[52px] px-6 py-3 text-base'
+                          : 'px-4 py-2 text-xs sm:text-sm'
+                      } rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-md`}
                     >
-                      <Play className="w-4 h-4 fill-current" />
+                      <Play className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} fill-current`} />
                       <span>Jetzt anschauen</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => onOpenDetail(heroEntry.item.id, 'auto')}
-                      className="px-4 py-2 rounded-xl bg-[#131722]/90 hover:bg-slate-800 border border-slate-700/80 text-xs sm:text-sm font-medium text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      className={`${
+                        isTv
+                          ? 'min-h-[52px] px-5 py-3 text-base'
+                          : 'px-4 py-2 text-xs sm:text-sm'
+                      } rounded-xl bg-[#131722]/90 hover:bg-slate-800 border border-slate-700/80 font-medium text-white flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
                     >
-                      <Info className="w-4 h-4 text-amber-400" />
+                      <Info className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
                       <span>Mehr Infos</span>
                     </button>
                     <button
                       type="button"
                       onClick={onOpenAssistant}
-                      className="px-3.5 py-2 rounded-xl bg-[#131722]/85 hover:bg-slate-800 border border-slate-700/80 text-xs font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      className={`${
+                        isTv
+                          ? 'min-h-[52px] px-5 py-3 text-sm lg:text-base'
+                          : 'px-3.5 py-2 text-xs'
+                      } rounded-xl bg-[#131722]/85 hover:bg-slate-800 border border-slate-700/80 font-medium text-amber-300 flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
                     >
-                      <MessageSquare className="w-3.5 h-3.5" />
+                      <MessageSquare className={isTv ? 'w-5 h-5' : 'w-3.5 h-3.5'} />
                       <span>Assistent</span>
                     </button>
                   </div>
                 </div>
+
+                {isTv && (
+                  <div
+                    data-preserve-dark="true"
+                    className={`hidden md:block shrink-0 rounded-2xl overflow-hidden border border-amber-400/40 bg-[#0B0E14] aspect-[3/4] ${
+                      isCompactTv ? 'w-44 lg:w-56' : 'w-56 lg:w-68 xl:w-76'
+                    }`}
+                  >
+                    <img
+                      src={resolveEffectiveMediaCoverUrl(heroEntry.item)}
+                      alt={heroEntry.item.title}
+                      referrerPolicy="no-referrer"
+                      decoding="async"
+                      onError={(e) => {
+                        if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                          e.currentTarget.dataset.coverFallbackApplied = '1';
+                          e.currentTarget.src = MISSING_MEDIA_COVER_URL;
+                        }
+                      }}
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                )}
               </div>
 
               {recommendedEntries.length > 1 && (
-                <div className="relative z-10 px-5 sm:px-7 pb-3 pt-2 border-t border-slate-800/70 bg-[#07090E]/75 backdrop-blur-sm flex items-center justify-between gap-4">
+                <div
+                  className={`relative z-10 ${
+                    isTv ? 'px-7 lg:px-10 pb-4 pt-3' : 'px-5 sm:px-7 pb-3 pt-2'
+                  } border-t border-slate-800/70 bg-[#07090E]/75 backdrop-blur-sm flex items-center justify-between gap-4`}
+                >
                   <div className="flex flex-wrap items-center gap-1.5">
                     {recommendedEntries.map((entry, idx) => {
                       const isActive = idx === safeSlideIndex;
@@ -1747,6 +1842,129 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   activateTvSectionGateRef.current = activateTvSectionGate;
   const closeTvSectionGateRef = useRef(closeTvSectionGate);
   closeTvSectionGateRef.current = closeTvSectionGate;
+  const handleLibraryBackStepRef = useRef<() => boolean>(() => false);
+  handleLibraryBackStepRef.current = () => {
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      isTvTextInputControl(active) &&
+      active.dataset.tvInputActive === 'true'
+    ) {
+      deactivateTvTextInput(active);
+      return true;
+    }
+    if (trailerModalOpen) {
+      setTrailerModalOpen(false);
+      return true;
+    }
+    if (errorReportTarget) {
+      setErrorReportTarget(null);
+      return true;
+    }
+    if (watchDateTarget) {
+      if (watchDateTarget.step === 'custom') {
+        setWatchDateTarget((prev) => (prev ? { ...prev, step: 'choose' } : null));
+      } else {
+        setWatchDateTarget(null);
+      }
+      return true;
+    }
+    if (coverPickerOpen) {
+      setCoverPickerOpen(false);
+      return true;
+    }
+    if (manualSearchOpen) {
+      setManualSearchOpen(false);
+      return true;
+    }
+    if (selectedMediaId) {
+      setSelectedMediaId(null);
+      return true;
+    }
+    if (activeTvSectionGateRef.current) {
+      closeTvSectionGateRef.current(true);
+      return true;
+    }
+    if (showAskDuckInfo) {
+      setShowAskDuckInfo(false);
+      return true;
+    }
+    if (selectionMode) {
+      setSelectionMode(false);
+      setSelectedBatchIds(new Set());
+      return true;
+    }
+    if (entityFilter) {
+      setEntityFilter(null);
+      return true;
+    }
+    if (selectedCategory === 'image' && selectedPhotoAlbumKey) {
+      setSelectedPhotoAlbumKey(null);
+      return true;
+    }
+    if (selectedCategory === 'music') {
+      if (selectedMusicAlbumKey) {
+        setSelectedMusicAlbumKey(null);
+        return true;
+      }
+      if (selectedMusicArtistKey) {
+        setSelectedMusicArtistKey(null);
+        return true;
+      }
+      if (musicSubView !== 'all') {
+        setMusicSubView('all');
+        return true;
+      }
+    }
+    if (selectedGenre !== 'all') {
+      setSelectedGenre('all');
+      return true;
+    }
+    if (searchQuery.trim().length > 0) {
+      setSearchQuery('');
+      return true;
+    }
+    if (selectedCategory !== 'all') {
+      setSelectedCategory('all');
+      resetSpatialTvScrollCache();
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      window.requestAnimationFrame(() => {
+        const curRoot = libraryRootRef.current;
+        if (!curRoot) return;
+        const first = pickInitialSpatialElementInScope(curRoot);
+        if (first) {
+          focusSpatialElement(first, true);
+        }
+      });
+      return true;
+    }
+    if (displayInfo.isTv && window.scrollY > 140) {
+      resetSpatialTvScrollCache();
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      const curRoot = libraryRootRef.current;
+      if (curRoot) {
+        const first = pickInitialSpatialElementInScope(curRoot);
+        if (first) {
+          focusSpatialElement(first, true);
+        }
+      }
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    const win = window as Window & {
+      __entencenterLibraryBackStep?: () => boolean;
+    };
+    const handler = () => handleLibraryBackStepRef.current();
+    win.__entencenterLibraryBackStep = handler;
+    return () => {
+      if (win.__entencenterLibraryBackStep === handler) {
+        delete win.__entencenterLibraryBackStep;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!displayInfo.isTv) {
@@ -2670,17 +2888,17 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       if (!root || !root.isConnected || root.getClientRects().length === 0) return;
 
       const isTvMode = document.documentElement.dataset.isTv === 'true';
+      const win = window as Window & {
+        __entencenterUnifiedBackCaptureActive?: boolean;
+      };
       const isBackKey = e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack';
-      if (isBackKey && isTvMode) {
+      if (isBackKey && isTvMode && !win.__entencenterUnifiedBackCaptureActive) {
         const backScope = resolveActiveEntenScope(root);
         const curActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         if (backScope === root) {
           if (curActive && isTvTextInputControl(curActive) && curActive.dataset.tvInputActive === 'true') {
             e.preventDefault();
             deactivateTvTextInput(curActive);
-            if (activeTvSectionGateRef.current) {
-              closeTvSectionGateRef.current(true);
-            }
             return;
           }
           if (activeTvSectionGateRef.current) {
@@ -2824,6 +3042,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      const win = window as Window & {
+        __entencenterUnifiedBackCaptureActive?: boolean;
+      };
+      if (win.__entencenterUnifiedBackCaptureActive) return;
       if (trailerModalOpen) {
         setTrailerModalOpen(false);
       } else if (errorReportTarget) {
@@ -3522,7 +3744,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     () =>
       filmStarts
         .filter((rel) => {
-          if (!isWithinReleaseDisplayWindow(rel.releaseDate)) return false;
+          if (!isWithinFilmStartsDisplayWindow(rel.releaseDate)) return false;
           if ((rel.fsk ?? 0) > userFskLimit) return false;
           if (filmFavoritesOnly && !rel.favorite.isFavorite) return false;
           return true;
@@ -3927,7 +4149,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     item: NasMediaItem,
     compactWidth = false,
     mode: 'default' | 'continue' = 'default',
-    detailIntent: 'auto' | 'play' | 'episodes' = 'auto'
+    detailIntent: 'auto' | 'play' | 'episodes' = 'auto',
+    largeDesign3Tv = false
   ) => {
     const nextUnwatched = mode === 'continue' ? getNextUnwatchedEpisode(item) : undefined;
     const queuedKey = nextUnwatched
@@ -3940,6 +4163,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         compactWidth={compactWidth}
         isTvLayout={displayInfo.isTv}
         compactTv={isCompactTv}
+        largeDesign3Tv={largeDesign3Tv}
         mode={mode}
         nextUnwatched={nextUnwatched}
         isRecentlyQueued={recentlyQueuedKey === queuedKey}
@@ -4321,6 +4545,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       },
     ];
 
+    const isD3TvAskDuck = Boolean(isDesign3 && displayInfo.isTv);
     return (
       <section
         key="ask_duck"
@@ -4329,23 +4554,33 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         aria-label="Frag die Ente"
         {...getTvGateSectionProps('ask_duck')}
         className={`rounded-2xl border border-slate-800/80 bg-[#121722] ${
-          isCompactTv ? 'p-4 space-y-3.5' : 'p-6 sm:p-8 space-y-5'
+          isD3TvAskDuck
+            ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-center p-7 lg:p-10 space-y-6'
+            : isCompactTv
+              ? 'p-4 space-y-3.5'
+              : 'p-6 sm:p-8 space-y-5'
         }`}
       >
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex items-center gap-3.5 min-w-0">
+          <div className={`flex items-center ${isD3TvAskDuck ? 'gap-5' : 'gap-3.5'} min-w-0`}>
             <AssistantAvatarImage
               src={assistantAvatarUrl}
               alt="Frag die Ente"
-              sizePx={48}
-              className="w-12 h-12 rounded-xl object-cover border border-amber-400/40 shrink-0"
+              sizePx={isD3TvAskDuck ? 68 : 48}
+              className={`${
+                isD3TvAskDuck ? 'w-16 h-16' : 'w-12 h-12'
+              } rounded-xl object-cover border border-amber-400/40 shrink-0`}
             />
             <div className="min-w-0">
-              <div className="flex items-center gap-2 text-xs font-medium text-amber-400">
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <div className={`flex items-center gap-2 ${isD3TvAskDuck ? 'text-sm' : 'text-xs'} font-medium text-amber-400`}>
+                <Sparkles className="w-4 h-4 shrink-0" />
                 <span>Suche, Watchlisten &amp; Playlisten per Sprache oder Text</span>
               </div>
-              <h2 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight truncate">
+              <h2
+                className={`font-display ${
+                  isD3TvAskDuck ? 'text-2xl lg:text-4xl' : 'text-xl sm:text-2xl'
+                } font-bold text-white tracking-tight truncate`}
+              >
                 Frag die Ente
               </h2>
             </div>
@@ -4422,7 +4657,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       : 'z. B. Science-Fiction mit Comedy-Anteil, Künstler, Stimmung oder Herbst-Playlist...'
                 }
                 aria-label="Frag die Ente Suchfeld"
-                className="w-full pl-10 pr-10 py-3 bg-[#0B0E14] border border-slate-700/80 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors"
+                className={`w-full pl-11 pr-10 ${
+                  isD3TvAskDuck ? 'py-4 text-base' : 'py-3 text-sm'
+                } bg-[#0B0E14] border border-slate-700/80 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors`}
               />
               {askDuckQuery && (
                 <button
@@ -4441,7 +4678,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2.5 shrink-0">
               <button
                 type="button"
                 onClick={handleToggleVoiceSearch}
@@ -4451,7 +4688,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     ? 'Spracheingabe stoppen'
                     : 'Per Mikrofon suchen (Deutsch)'
                 }
-                className={`px-4 py-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
+                className={`${
+                  isD3TvAskDuck ? 'min-h-[54px] px-5 py-3 text-sm lg:text-base' : 'px-4 py-3 text-xs'
+                } rounded-xl border font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
                   isVoiceListening
                     ? 'bg-rose-500/20 border-rose-400 text-rose-200'
                     : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700/80 text-slate-200 hover:border-amber-400/60'
@@ -4473,7 +4712,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               <button
                 type="submit"
                 disabled={askDuckLoading}
-                className="px-5 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                className={`${
+                  isD3TvAskDuck ? 'min-h-[54px] px-6 py-3 text-sm lg:text-base' : 'px-5 py-3 text-xs'
+                } rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0`}
               >
                 {askDuckLoading ? (
                   <>
@@ -4969,6 +5210,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           ? 'Nur für Favoriten'
           : 'Alle Titel';
 
+      const isD3TvRadar = displayInfo.isTv;
       return (
         <section
           key="duck_radar"
@@ -4976,17 +5218,29 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           data-dp-home-section="true"
           aria-label="Enten-Radar"
           {...getTvGateSectionProps('duck_radar')}
-          className="rounded-2xl border border-slate-800/85 bg-[#0D111A]/90 p-4 sm:p-5 space-y-4"
+          className={`rounded-2xl border border-slate-800/85 bg-[#0D111A]/90 ${
+            isD3TvRadar
+              ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-between p-6 lg:p-9 space-y-6'
+              : 'p-4 sm:p-5 space-y-4'
+          }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-              <span className="w-7 h-7 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0">
-                <Sparkles className="w-4 h-4" />
+            <div className="flex flex-wrap items-center gap-3 min-w-0">
+              <span
+                className={`${
+                  isD3TvRadar ? 'w-11 h-11 rounded-xl' : 'w-7 h-7 rounded-lg'
+                } bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0`}
+              >
+                <Sparkles className={isD3TvRadar ? 'w-6 h-6' : 'w-4 h-4'} />
               </span>
-              <h2 className="font-display text-base sm:text-lg font-bold text-white">
+              <h2
+                className={`font-display ${
+                  isD3TvRadar ? 'text-2xl lg:text-3xl' : 'text-base sm:text-lg'
+                } font-bold text-white`}
+              >
                 Enten-Radar
               </h2>
-              <span className="text-xs text-slate-400">
+              <span className={`${isD3TvRadar ? 'text-sm lg:text-base' : 'text-xs'} text-slate-400`}>
                 Aktuelle Highlights auf einen Blick
               </span>
             </div>
@@ -4997,12 +5251,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   <button
                     type="button"
                     onClick={() => closeTvSectionGate(true)}
-                    className="px-3 py-1.5 rounded-lg bg-[#07090E] hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                    className="px-4 py-2 rounded-lg bg-[#07090E] hover:bg-slate-800 border border-amber-400/60 text-sm font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
                   >
                     Zurück
                   </button>
                 ) : (
-                  <span className="px-2.5 py-1 rounded-lg bg-[#07090E] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                  <span className="px-3 py-1.5 rounded-lg bg-[#07090E] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
                     OK: Öffnen · ↓ Weiter
                   </span>
                 )
@@ -5011,18 +5265,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               <button
                 type="button"
                 onClick={onOpenCalendar}
-                className="px-2.5 py-1 rounded-lg bg-[#131722] hover:bg-slate-800 border border-amber-400/35 text-[11px] font-medium text-amber-300 flex items-center gap-1 transition-colors whitespace-nowrap"
+                className={`${
+                  isD3TvRadar ? 'min-h-[42px] px-3.5 py-2 text-xs lg:text-sm' : 'px-2.5 py-1 text-[11px]'
+                } rounded-lg bg-[#131722] hover:bg-slate-800 border border-amber-400/35 font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap`}
               >
-                <Star className="w-3 h-3 fill-current" />
+                <Star className="w-3.5 h-3.5 fill-current" />
                 <span>{scopeHint}</span>
-                <ChevronRight className="w-3 h-3" />
+                <ChevronRight className="w-3.5 h-3.5" />
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowDesign3RadarDetails((prev) => !prev)}
                 aria-expanded={showDesign3RadarDetails}
-                className="px-2.5 py-1 rounded-lg bg-[#131722] hover:bg-slate-800 border border-slate-700/80 text-[11px] font-medium text-slate-200 transition-colors whitespace-nowrap"
+                className={`${
+                  isD3TvRadar ? 'min-h-[42px] px-3.5 py-2 text-xs lg:text-sm' : 'px-2.5 py-1 text-[11px]'
+                } rounded-lg bg-[#131722] hover:bg-slate-800 border border-slate-700/80 font-medium text-slate-200 transition-colors whitespace-nowrap`}
               >
                 {showDesign3RadarDetails ? 'Listen ausblenden' : 'Vorschau-Listen'}
               </button>
@@ -5030,119 +5288,198 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           </div>
 
           {/* 3 Highlight-Karten (fixe 3er-Anordnung ohne horizontales Scrollen) */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+          <div
+            className={`grid grid-cols-1 ${
+              isD3TvRadar ? 'md:grid-cols-3 gap-5 flex-1 items-stretch' : 'sm:grid-cols-3 gap-3.5'
+            }`}
+          >
             <button
               type="button"
               onClick={onOpenCalendar}
-              className="w-full relative overflow-hidden rounded-xl border border-violet-400/35 bg-gradient-to-br from-violet-700/40 via-indigo-900/35 to-[#121622] p-4 text-left flex items-center justify-between gap-3 hover:border-violet-300/70 transition-colors group"
+              className={`w-full relative overflow-hidden rounded-2xl border border-violet-400/35 bg-gradient-to-br from-violet-700/40 via-indigo-900/35 to-[#121622] ${
+                isD3TvRadar
+                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 flex-col justify-between gap-4'
+                  : 'p-4 items-center justify-between gap-3'
+              } text-left flex hover:border-violet-300/70 transition-colors group`}
             >
-              <div className="flex items-center gap-3.5 min-w-0 relative z-10">
-                <span className="w-11 h-11 rounded-xl bg-violet-500/25 border border-violet-400/40 text-violet-200 flex items-center justify-center shrink-0">
-                  <CalendarDays className="w-5 h-5" />
-                </span>
-                <div className="min-w-0">
-                  <div className="flex items-baseline gap-2">
-                    <span className="font-display text-2xl font-bold text-white tabular-nums leading-none">
-                      {duckRadarSeriesStarts.length}
-                    </span>
-                    <span className="text-xs font-semibold text-violet-200 flex items-center gap-0.5">
-                      <span>Serienstarts</span>
-                      <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-                    </span>
+              <div className="flex items-start justify-between gap-4 w-full min-w-0 relative z-10">
+                <div className={`flex ${isD3TvRadar ? 'flex-col gap-3' : 'items-center gap-3.5'} min-w-0`}>
+                  <span
+                    className={`${
+                      isD3TvRadar ? 'w-14 h-14' : 'w-11 h-11'
+                    } rounded-xl bg-violet-500/25 border border-violet-400/40 text-violet-200 flex items-center justify-center shrink-0`}
+                  >
+                    <CalendarDays className={isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-baseline gap-2.5">
+                      <span
+                        className={`font-display ${
+                          isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
+                        } font-bold text-white tabular-nums leading-none`}
+                      >
+                        {duckRadarSeriesStarts.length}
+                      </span>
+                      <span
+                        className={`${
+                          isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs'
+                        } font-semibold text-violet-200 flex items-center gap-1`}
+                      >
+                        <span>Serienstarts</span>
+                        <ChevronRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+                      </span>
+                    </div>
                   </div>
-                  <p className="text-[11px] text-slate-300 truncate mt-1">
-                    {nextSeriesStart
-                      ? `${nextSeriesStart.seriesTitle} · ${nextSeriesStart.releaseDate}`
-                      : 'Serienkalender öffnen'}
-                  </p>
                 </div>
+                {nextSeriesStart?.coverUrl && (
+                  <img
+                    src={nextSeriesStart.coverUrl}
+                    alt=""
+                    aria-hidden="true"
+                    referrerPolicy="no-referrer"
+                    className={`${
+                      isD3TvRadar ? 'w-20 lg:w-28 aspect-[2/3]' : 'w-12 h-16'
+                    } rounded-xl object-cover border border-white/15 shrink-0 opacity-90`}
+                  />
+                )}
               </div>
-              {nextSeriesStart?.coverUrl && (
-                <img
-                  src={nextSeriesStart.coverUrl}
-                  alt=""
-                  aria-hidden="true"
-                  referrerPolicy="no-referrer"
-                  className="w-12 h-16 rounded-lg object-cover border border-white/15 shrink-0 opacity-85"
-                />
+              <p
+                className={`${
+                  isD3TvRadar ? 'text-sm lg:text-base line-clamp-2 w-full' : 'text-[11px] truncate mt-1 hidden'
+                } text-slate-200 relative z-10`}
+              >
+                {nextSeriesStart
+                  ? `${nextSeriesStart.seriesTitle} · ${nextSeriesStart.releaseDate}`
+                  : 'Serienkalender öffnen'}
+              </p>
+              {!isD3TvRadar && (
+                <p className="text-[11px] text-slate-300 truncate mt-1 hidden" />
               )}
             </button>
 
             <button
               type="button"
               onClick={onOpenCalendar}
-              className="w-full relative overflow-hidden rounded-xl border border-emerald-400/35 bg-gradient-to-br from-emerald-600/35 via-teal-950/35 to-[#121622] p-4 text-left flex items-center justify-between gap-3 hover:border-emerald-300/70 transition-colors group"
+              className={`w-full relative overflow-hidden rounded-2xl border border-emerald-400/35 bg-gradient-to-br from-emerald-600/35 via-teal-950/35 to-[#121622] ${
+                isD3TvRadar
+                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 flex-col justify-between gap-4'
+                  : 'p-4 items-center justify-between gap-3'
+              } text-left flex hover:border-emerald-300/70 transition-colors group`}
             >
-              <div className="flex items-center gap-3.5 min-w-0 relative z-10">
-                <span className="w-11 h-11 rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 flex items-center justify-center shrink-0">
-                  <Play className="w-5 h-5 fill-current" />
-                </span>
-                <div className="min-w-0">
-                  <div className="flex items-baseline gap-2">
-                    <span className="font-display text-2xl font-bold text-white tabular-nums leading-none">
-                      {duckRadarNewEpisodes.length}
-                    </span>
-                    <span className="text-xs font-semibold text-emerald-200 flex items-center gap-0.5">
-                      <span>Neue Folgen</span>
-                      <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-                    </span>
+              <div className="flex items-start justify-between gap-4 w-full min-w-0 relative z-10">
+                <div className={`flex ${isD3TvRadar ? 'flex-col gap-3' : 'items-center gap-3.5'} min-w-0`}>
+                  <span
+                    className={`${
+                      isD3TvRadar ? 'w-14 h-14' : 'w-11 h-11'
+                    } rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 flex items-center justify-center shrink-0`}
+                  >
+                    <Play className={`${isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} fill-current`} />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-baseline gap-2.5">
+                      <span
+                        className={`font-display ${
+                          isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
+                        } font-bold text-white tabular-nums leading-none`}
+                      >
+                        {duckRadarNewEpisodes.length}
+                      </span>
+                      <span
+                        className={`${
+                          isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs'
+                        } font-semibold text-emerald-200 flex items-center gap-1`}
+                      >
+                        <span>Neue Folgen</span>
+                        <ChevronRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+                      </span>
+                    </div>
                   </div>
-                  <p className="text-[11px] text-slate-300 truncate mt-1">
-                    {nextEpisode
-                      ? `${nextEpisode.seriesTitle} · S${String(nextEpisode.seasonNumber).padStart(
-                          2,
-                          '0'
-                        )}E${String(nextEpisode.episodeNumber).padStart(2, '0')}`
-                      : 'Neue Episoden im Kalender'}
-                  </p>
                 </div>
+                {nextEpisode?.coverUrl && (
+                  <img
+                    src={nextEpisode.coverUrl}
+                    alt=""
+                    aria-hidden="true"
+                    referrerPolicy="no-referrer"
+                    className={`${
+                      isD3TvRadar ? 'w-20 lg:w-28 aspect-[2/3]' : 'w-12 h-16'
+                    } rounded-xl object-cover border border-white/15 shrink-0 opacity-90`}
+                  />
+                )}
               </div>
-              {nextEpisode?.coverUrl && (
-                <img
-                  src={nextEpisode.coverUrl}
-                  alt=""
-                  aria-hidden="true"
-                  referrerPolicy="no-referrer"
-                  className="w-12 h-16 rounded-lg object-cover border border-white/15 shrink-0 opacity-85"
-                />
-              )}
+              <p
+                className={`${
+                  isD3TvRadar ? 'text-sm lg:text-base line-clamp-2 w-full' : 'text-[11px] truncate mt-1'
+                } text-slate-200 relative z-10`}
+              >
+                {nextEpisode
+                  ? `${nextEpisode.seriesTitle} · S${String(nextEpisode.seasonNumber).padStart(
+                      2,
+                      '0'
+                    )}E${String(nextEpisode.episodeNumber).padStart(2, '0')}`
+                  : 'Neue Episoden im Kalender'}
+              </p>
             </button>
 
             <button
               type="button"
               onClick={() => onOpenFilmStarts?.()}
-              className="w-full relative overflow-hidden rounded-xl border border-amber-400/40 bg-gradient-to-br from-amber-600/35 via-amber-950/30 to-[#121622] p-4 text-left flex items-center justify-between gap-3 hover:border-amber-300/75 transition-colors group"
+              className={`w-full relative overflow-hidden rounded-2xl border border-amber-400/40 bg-gradient-to-br from-amber-600/35 via-amber-950/30 to-[#121622] ${
+                isD3TvRadar
+                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 flex-col justify-between gap-4'
+                  : 'p-4 items-center justify-between gap-3'
+              } text-left flex hover:border-amber-300/75 transition-colors group`}
             >
-              <div className="flex items-center gap-3.5 min-w-0 relative z-10">
-                <span className="w-11 h-11 rounded-xl bg-amber-500/25 border border-amber-400/45 text-amber-200 flex items-center justify-center shrink-0">
-                  <Clapperboard className="w-5 h-5" />
-                </span>
-                <div className="min-w-0">
-                  <div className="flex items-baseline gap-2">
-                    <span className="font-display text-2xl font-bold text-white tabular-nums leading-none">
-                      {duckRadarFilmStarts.length}
-                    </span>
-                    <span className="text-xs font-semibold text-amber-200 flex items-center gap-0.5">
-                      <span>Filmstarts</span>
-                      <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-                    </span>
+              <div className="flex items-start justify-between gap-4 w-full min-w-0 relative z-10">
+                <div className={`flex ${isD3TvRadar ? 'flex-col gap-3' : 'items-center gap-3.5'} min-w-0`}>
+                  <span
+                    className={`${
+                      isD3TvRadar ? 'w-14 h-14' : 'w-11 h-11'
+                    } rounded-xl bg-amber-500/25 border border-amber-400/45 text-amber-200 flex items-center justify-center shrink-0`}
+                  >
+                    <Clapperboard className={isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-baseline gap-2.5">
+                      <span
+                        className={`font-display ${
+                          isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
+                        } font-bold text-white tabular-nums leading-none`}
+                      >
+                        {duckRadarFilmStarts.length}
+                      </span>
+                      <span
+                        className={`${
+                          isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs'
+                        } font-semibold text-amber-200 flex items-center gap-1`}
+                      >
+                        <span>Filmstarts</span>
+                        <ChevronRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+                      </span>
+                    </div>
                   </div>
-                  <p className="text-[11px] text-slate-300 truncate mt-1">
-                    {nextFilmStart
-                      ? `${nextFilmStart.title} · ${nextFilmStart.releaseDate}`
-                      : 'Aktuelle Filmstarts öffnen'}
-                  </p>
                 </div>
+                {(nextFilmStart?.coverUrl || nextFilmStart?.posterUrl) && (
+                  <img
+                    src={nextFilmStart.coverUrl || nextFilmStart.posterUrl}
+                    alt=""
+                    aria-hidden="true"
+                    referrerPolicy="no-referrer"
+                    className={`${
+                      isD3TvRadar ? 'w-20 lg:w-28 aspect-[2/3]' : 'w-12 h-16'
+                    } rounded-xl object-cover border border-white/15 shrink-0 opacity-90`}
+                  />
+                )}
               </div>
-              {(nextFilmStart?.coverUrl || nextFilmStart?.posterUrl) && (
-                <img
-                  src={nextFilmStart.coverUrl || nextFilmStart.posterUrl}
-                  alt=""
-                  aria-hidden="true"
-                  referrerPolicy="no-referrer"
-                  className="w-12 h-16 rounded-lg object-cover border border-white/15 shrink-0 opacity-85"
-                />
-              )}
+              <p
+                className={`${
+                  isD3TvRadar ? 'text-sm lg:text-base line-clamp-2 w-full' : 'text-[11px] truncate mt-1'
+                } text-slate-200 relative z-10`}
+              >
+                {nextFilmStart
+                  ? `${nextFilmStart.title} · ${nextFilmStart.releaseDate}`
+                  : 'Aktuelle Filmstarts öffnen'}
+              </p>
             </button>
           </div>
 
@@ -5718,21 +6055,32 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       }
     };
 
+    const isD3TvTiles = displayInfo.isTv;
     return (
       <section
         aria-label="Rubriken Schnellzugriff"
         data-dp-home-section="true"
-        className="space-y-3"
+        className={
+          isD3TvTiles
+            ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-between py-2 space-y-5'
+            : 'space-y-3'
+        }
       >
-        {displayInfo.isTv && (
+        {isD3TvTiles && (
           <div className="flex items-center justify-between gap-3">
-            <h2 className="font-display text-lg font-bold text-white tracking-tight">
+            <h2 className="font-display text-2xl lg:text-3xl font-bold text-white tracking-tight">
               Rubriken Schnellzugriff
             </h2>
           </div>
         )}
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div
+          className={
+            isD3TvTiles
+              ? 'grid grid-cols-2 lg:grid-cols-3 gap-5 flex-1 items-stretch'
+              : 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3'
+          }
+        >
           {orderedTiles.map((row) => {
             const Icon = row.icon;
             const style = getTileTheme(row.key);
@@ -5741,21 +6089,41 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 key={`d3-tile-${row.key}`}
                 type="button"
                 onClick={() => setSelectedCategory(row.key)}
-                className={`min-w-0 rounded-2xl border bg-gradient-to-br ${style.box} p-3.5 text-left flex flex-col justify-between gap-3 transition-colors group`}
+                className={`min-w-0 rounded-2xl border bg-gradient-to-br ${style.box} ${
+                  isD3TvTiles
+                    ? 'p-6 lg:p-7 min-h-[175px] lg:min-h-[225px] gap-4'
+                    : 'p-3.5 gap-3'
+                } text-left flex flex-col justify-between transition-colors group`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className={`w-10 h-10 rounded-xl ${style.iconWrap} flex items-center justify-center shrink-0 shadow-sm`}>
-                    <Icon className="w-5 h-5" />
+                  <span
+                    className={`${
+                      isD3TvTiles ? 'w-14 h-14' : 'w-10 h-10'
+                    } rounded-xl ${style.iconWrap} flex items-center justify-center shrink-0 shadow-sm`}
+                  >
+                    <Icon className={isD3TvTiles ? 'w-7 h-7' : 'w-5 h-5'} />
                   </span>
-                  <span className={`w-7 h-7 rounded-full bg-black/40 border border-white/15 ${style.btn} flex items-center justify-center group-hover:scale-105 transition-transform`}>
-                    <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                  <span
+                    className={`${
+                      isD3TvTiles ? 'w-10 h-10' : 'w-7 h-7'
+                    } rounded-full bg-black/40 border border-white/15 ${style.btn} flex items-center justify-center group-hover:scale-105 transition-transform`}
+                  >
+                    <Play className={`${isD3TvTiles ? 'w-4 h-4' : 'w-3.5 h-3.5'} fill-current ml-0.5`} />
                   </span>
                 </div>
                 <div className="min-w-0">
-                  <p className="font-display text-sm font-bold text-white truncate">
+                  <p
+                    className={`font-display ${
+                      isD3TvTiles ? 'text-xl lg:text-2xl' : 'text-sm'
+                    } font-bold text-white truncate`}
+                  >
                     {row.shortLabel}
                   </p>
-                  <p className="text-[11px] text-slate-300 truncate tabular-nums">
+                  <p
+                    className={`${
+                      isD3TvTiles ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                    } text-slate-300 truncate tabular-nums`}
+                  >
                     {row.rowItems.length}{' '}
                     {row.key === 'image' || row.key === 'other' ? 'Dateien' : 'Titel'}
                   </p>
@@ -5768,96 +6136,191 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     );
   };
 
-  const renderDesign3BottomQuickActions = () => (
-    <section
-      aria-label="Schnellaktionen"
-      data-dp-home-section="true"
-      className="pt-2 space-y-3"
-    >
-      {displayInfo.isTv && (
-        <h2 className="font-display text-lg font-bold text-white tracking-tight">
-          Schnellaktionen &amp; Werkzeuge
-        </h2>
-      )}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-      <button
-        type="button"
-        onClick={() => setSelectedCategory('watchlist')}
-        className="rounded-xl border border-amber-400/40 bg-gradient-to-r from-amber-500/20 via-amber-900/20 to-[#121622] hover:border-amber-300/75 px-4 py-3.5 flex items-center justify-between gap-3 text-left transition-colors group"
+  const renderDesign3BottomQuickActions = () => {
+    const isD3TvBottom = displayInfo.isTv;
+    return (
+      <section
+        aria-label="Schnellaktionen"
+        data-dp-home-section="true"
+        className={
+          isD3TvBottom
+            ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-between py-2 space-y-5'
+            : 'pt-2 space-y-3'
+        }
       >
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-9 h-9 rounded-lg bg-amber-400/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0">
-            <Star className="w-4 h-4 fill-current" />
-          </span>
-          <div className="min-w-0">
-            <p className="font-display text-sm font-bold text-white truncate">Meine Favoriten</p>
-            <p className="text-[11px] text-slate-300 truncate tabular-nums">
-              {watchlistItems.length} Titel auf Watchlist
-            </p>
-          </div>
-        </div>
-        <ChevronRight className="w-4 h-4 text-amber-300 shrink-0 group-hover:translate-x-0.5 transition-transform" />
-      </button>
+        {isD3TvBottom && (
+          <h2 className="font-display text-2xl lg:text-3xl font-bold text-white tracking-tight">
+            Schnellaktionen &amp; Werkzeuge
+          </h2>
+        )}
+        <div
+          className={
+            isD3TvBottom
+              ? 'grid grid-cols-2 gap-5 lg:gap-6 flex-1 items-stretch'
+              : 'grid grid-cols-2 lg:grid-cols-4 gap-3.5'
+          }
+        >
+          <button
+            type="button"
+            onClick={() => setSelectedCategory('watchlist')}
+            className={`rounded-2xl border border-amber-400/40 bg-gradient-to-r from-amber-500/20 via-amber-900/20 to-[#121622] hover:border-amber-300/75 ${
+              isD3TvBottom ? 'p-6 lg:p-8 min-h-[185px] lg:min-h-[240px]' : 'px-4 py-3.5'
+            } flex items-center justify-between gap-4 text-left transition-colors group`}
+          >
+            <div className={`flex items-center ${isD3TvBottom ? 'gap-5' : 'gap-3'} min-w-0`}>
+              <span
+                className={`${
+                  isD3TvBottom ? 'w-14 h-14 rounded-xl' : 'w-9 h-9 rounded-lg'
+                } bg-amber-400/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0`}
+              >
+                <Star className={`${isD3TvBottom ? 'w-7 h-7' : 'w-4 h-4'} fill-current`} />
+              </span>
+              <div className="min-w-0">
+                <p
+                  className={`font-display ${
+                    isD3TvBottom ? 'text-xl lg:text-2xl' : 'text-sm'
+                  } font-bold text-white truncate`}
+                >
+                  Meine Favoriten
+                </p>
+                <p
+                  className={`${
+                    isD3TvBottom ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                  } text-slate-300 truncate tabular-nums`}
+                >
+                  {watchlistItems.length} Titel auf Watchlist
+                </p>
+              </div>
+            </div>
+            <ChevronRight
+              className={`${
+                isD3TvBottom ? 'w-6 h-6' : 'w-4 h-4'
+              } text-amber-300 shrink-0 group-hover:translate-x-0.5 transition-transform`}
+            />
+          </button>
 
-      <button
-        type="button"
-        onClick={onOpenCalendar}
-        className="rounded-xl border border-sky-400/35 bg-gradient-to-r from-sky-500/20 via-indigo-950/25 to-[#121622] hover:border-sky-300/75 px-4 py-3.5 flex items-center justify-between gap-3 text-left transition-colors group"
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-9 h-9 rounded-lg bg-sky-400/20 border border-sky-400/40 text-sky-300 flex items-center justify-center shrink-0">
-            <CalendarDays className="w-4 h-4" />
-          </span>
-          <div className="min-w-0">
-            <p className="font-display text-sm font-bold text-white truncate">Serienkalender</p>
-            <p className="text-[11px] text-slate-300 truncate tabular-nums">
-              {calendarReleases.length} Termine im Überblick
-            </p>
-          </div>
-        </div>
-        <ChevronRight className="w-4 h-4 text-sky-300 shrink-0 group-hover:translate-x-0.5 transition-transform" />
-      </button>
+          <button
+            type="button"
+            onClick={onOpenCalendar}
+            className={`rounded-2xl border border-sky-400/35 bg-gradient-to-r from-sky-500/20 via-indigo-950/25 to-[#121622] hover:border-sky-300/75 ${
+              isD3TvBottom ? 'p-6 lg:p-8 min-h-[185px] lg:min-h-[240px]' : 'px-4 py-3.5'
+            } flex items-center justify-between gap-4 text-left transition-colors group`}
+          >
+            <div className={`flex items-center ${isD3TvBottom ? 'gap-5' : 'gap-3'} min-w-0`}>
+              <span
+                className={`${
+                  isD3TvBottom ? 'w-14 h-14 rounded-xl' : 'w-9 h-9 rounded-lg'
+                } bg-sky-400/20 border border-sky-400/40 text-sky-300 flex items-center justify-center shrink-0`}
+              >
+                <CalendarDays className={isD3TvBottom ? 'w-7 h-7' : 'w-4 h-4'} />
+              </span>
+              <div className="min-w-0">
+                <p
+                  className={`font-display ${
+                    isD3TvBottom ? 'text-xl lg:text-2xl' : 'text-sm'
+                  } font-bold text-white truncate`}
+                >
+                  Serienkalender
+                </p>
+                <p
+                  className={`${
+                    isD3TvBottom ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                  } text-slate-300 truncate tabular-nums`}
+                >
+                  {calendarReleases.length} Termine im Überblick
+                </p>
+              </div>
+            </div>
+            <ChevronRight
+              className={`${
+                isD3TvBottom ? 'w-6 h-6' : 'w-4 h-4'
+              } text-sky-300 shrink-0 group-hover:translate-x-0.5 transition-transform`}
+            />
+          </button>
 
-      <button
-        type="button"
-        onClick={() => onOpenDownloads?.()}
-        disabled={!onOpenDownloads}
-        className="rounded-xl border border-emerald-400/35 bg-gradient-to-r from-emerald-500/20 via-emerald-950/25 to-[#121622] hover:border-emerald-300/75 px-4 py-3.5 flex items-center justify-between gap-3 text-left transition-colors group disabled:opacity-60"
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-9 h-9 rounded-lg bg-emerald-400/20 border border-emerald-400/40 text-emerald-300 flex items-center justify-center shrink-0">
-            <Download className="w-4 h-4" />
-          </span>
-          <div className="min-w-0">
-            <p className="font-display text-sm font-bold text-white truncate">Downloads</p>
-            <p className="text-[11px] text-slate-300 truncate tabular-nums">
-              {offlineDownloadsCount} Offline-Inhalte
-            </p>
-          </div>
-        </div>
-        <ChevronRight className="w-4 h-4 text-emerald-300 shrink-0 group-hover:translate-x-0.5 transition-transform" />
-      </button>
+          <button
+            type="button"
+            onClick={() => onOpenDownloads?.()}
+            disabled={!onOpenDownloads}
+            className={`rounded-2xl border border-emerald-400/35 bg-gradient-to-r from-emerald-500/20 via-emerald-950/25 to-[#121622] hover:border-emerald-300/75 ${
+              isD3TvBottom ? 'p-6 lg:p-8 min-h-[185px] lg:min-h-[240px]' : 'px-4 py-3.5'
+            } flex items-center justify-between gap-4 text-left transition-colors group disabled:opacity-60`}
+          >
+            <div className={`flex items-center ${isD3TvBottom ? 'gap-5' : 'gap-3'} min-w-0`}>
+              <span
+                className={`${
+                  isD3TvBottom ? 'w-14 h-14 rounded-xl' : 'w-9 h-9 rounded-lg'
+                } bg-emerald-400/20 border border-emerald-400/40 text-emerald-300 flex items-center justify-center shrink-0`}
+              >
+                <Download className={isD3TvBottom ? 'w-7 h-7' : 'w-4 h-4'} />
+              </span>
+              <div className="min-w-0">
+                <p
+                  className={`font-display ${
+                    isD3TvBottom ? 'text-xl lg:text-2xl' : 'text-sm'
+                  } font-bold text-white truncate`}
+                >
+                  Downloads
+                </p>
+                <p
+                  className={`${
+                    isD3TvBottom ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                  } text-slate-300 truncate tabular-nums`}
+                >
+                  {offlineDownloadsCount} Offline-Inhalte
+                </p>
+              </div>
+            </div>
+            <ChevronRight
+              className={`${
+                isD3TvBottom ? 'w-6 h-6' : 'w-4 h-4'
+              } text-emerald-300 shrink-0 group-hover:translate-x-0.5 transition-transform`}
+            />
+          </button>
 
-      <button
-        type="button"
-        onClick={() => onOpenStatistics?.()}
-        disabled={!onOpenStatistics}
-        className="rounded-xl border border-violet-400/35 bg-gradient-to-r from-violet-500/20 via-purple-950/25 to-[#121622] hover:border-violet-300/75 px-4 py-3.5 flex items-center justify-between gap-3 text-left transition-colors group disabled:opacity-60"
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-9 h-9 rounded-lg bg-violet-400/20 border border-violet-400/40 text-violet-300 flex items-center justify-center shrink-0">
-            <BarChart3 className="w-4 h-4" />
-          </span>
-          <div className="min-w-0">
-            <p className="font-display text-sm font-bold text-white truncate">Statistiken</p>
-            <p className="text-[11px] text-slate-300 truncate">Sehverlauf &amp; Auswertung</p>
-          </div>
+          <button
+            type="button"
+            onClick={() => onOpenStatistics?.()}
+            disabled={!onOpenStatistics}
+            className={`rounded-2xl border border-violet-400/35 bg-gradient-to-r from-violet-500/20 via-purple-950/25 to-[#121622] hover:border-violet-300/75 ${
+              isD3TvBottom ? 'p-6 lg:p-8 min-h-[185px] lg:min-h-[240px]' : 'px-4 py-3.5'
+            } flex items-center justify-between gap-4 text-left transition-colors group disabled:opacity-60`}
+          >
+            <div className={`flex items-center ${isD3TvBottom ? 'gap-5' : 'gap-3'} min-w-0`}>
+              <span
+                className={`${
+                  isD3TvBottom ? 'w-14 h-14 rounded-xl' : 'w-9 h-9 rounded-lg'
+                } bg-violet-400/20 border border-violet-400/40 text-violet-300 flex items-center justify-center shrink-0`}
+              >
+                <BarChart3 className={isD3TvBottom ? 'w-7 h-7' : 'w-4 h-4'} />
+              </span>
+              <div className="min-w-0">
+                <p
+                  className={`font-display ${
+                    isD3TvBottom ? 'text-xl lg:text-2xl' : 'text-sm'
+                  } font-bold text-white truncate`}
+                >
+                  Statistiken
+                </p>
+                <p
+                  className={`${
+                    isD3TvBottom ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                  } text-slate-300 truncate`}
+                >
+                  Sehverlauf &amp; Auswertung
+                </p>
+              </div>
+            </div>
+            <ChevronRight
+              className={`${
+                isD3TvBottom ? 'w-6 h-6' : 'w-4 h-4'
+              } text-violet-300 shrink-0 group-hover:translate-x-0.5 transition-transform`}
+            />
+          </button>
         </div>
-      <ChevronRight className="w-4 h-4 text-violet-300 shrink-0 group-hover:translate-x-0.5 transition-transform" />
-      </button>
-      </div>
-    </section>
-  );
+      </section>
+    );
+  };
 
   const hasTopHomeControls = Boolean(
     showHomeCategoryTabs ||
@@ -6293,11 +6756,17 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     key="tv_spotlight"
                     data-dp-home-section="true"
                     aria-label="TV-Spotlight Empfehlung"
-                    className="rounded-2xl border border-slate-800/90 bg-[#101622] overflow-hidden flex flex-col md:flex-row items-stretch"
+                    className={`rounded-2xl border border-slate-800/90 bg-[#101622] overflow-hidden flex flex-col md:flex-row items-stretch ${
+                      isDesign3 ? 'min-h-[calc(var(--app-tv-first-section-h,580px)-0.75rem)]' : ''
+                    }`}
                   >
                     <div
                       className={`flex-1 min-w-0 flex flex-col justify-between gap-4 ${
-                        isCompactTv ? 'p-5' : 'p-6 lg:p-8'
+                        isDesign3
+                          ? 'p-7 lg:p-10'
+                          : isCompactTv
+                            ? 'p-5'
+                            : 'p-6 lg:p-8'
                       }`}
                     >
                       <div className="space-y-2.5 min-w-0">
@@ -6312,7 +6781,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
                         <h2
                           className={`font-display font-bold text-white tracking-tight text-balance ${
-                            isCompactTv ? 'text-2xl' : 'text-2xl lg:text-4xl'
+                            isDesign3
+                              ? 'text-3xl lg:text-5xl'
+                              : isCompactTv
+                                ? 'text-2xl'
+                                : 'text-2xl lg:text-4xl'
                           }`}
                         >
                           {tvSpotlightItem.title}
@@ -6339,7 +6812,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         {tvSpotlightItem.synopsis && (
                           <p
                             className={`text-slate-300/95 leading-relaxed max-w-2xl ${
-                              isCompactTv ? 'text-sm line-clamp-2' : 'text-sm lg:text-base line-clamp-3'
+                              isDesign3
+                                ? 'text-sm lg:text-base line-clamp-4'
+                                : isCompactTv
+                                  ? 'text-sm line-clamp-2'
+                                  : 'text-sm lg:text-base line-clamp-3'
                             }`}
                           >
                             {tvSpotlightItem.synopsis}
@@ -6404,7 +6881,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     <div
                       data-preserve-dark="true"
                       className={`hidden md:flex items-center justify-end bg-[#0B0E14] relative shrink-0 ${
-                        isCompactTv ? 'w-52 p-3' : 'w-64 lg:w-72 p-4'
+                        isDesign3
+                          ? 'w-64 lg:w-80 xl:w-96 p-5'
+                          : isCompactTv
+                            ? 'w-52 p-3'
+                            : 'w-64 lg:w-72 p-4'
                       }`}
                     >
                       <img
@@ -6421,7 +6902,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                           }
                         }}
-                        className="w-full h-full max-h-64 object-contain rounded-xl border border-slate-800/80"
+                        className={`w-full h-full ${
+                          isDesign3
+                            ? 'max-h-[calc(var(--app-tv-first-section-h,580px)-3.5rem)]'
+                            : 'max-h-64'
+                        } object-contain rounded-xl border border-slate-800/80`}
                       />
                     </div>
                   </section>,
@@ -6492,26 +6977,43 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
               if (isDesign3) {
                 const isContinueLandscape = row.key === 'continue';
+                const isD3TvRow = displayInfo.isTv;
                 return wrapTvSectionStage(
                   <section
                     key={row.key}
                     data-dp-home-section="true"
-                    className="space-y-3"
+                    className={
+                      isD3TvRow
+                        ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-center space-y-5 py-2'
+                        : 'space-y-3'
+                    }
                   >
                     <div className="flex items-center justify-between gap-3">
                       <button
                         type="button"
                         data-dp-row-opener="true"
                         onClick={() => setSelectedCategory(row.key)}
-                        className="flex items-center gap-2.5 text-left group min-w-0"
+                        className="flex items-center gap-3 text-left group min-w-0"
                       >
-                        <span className="w-8 h-8 rounded-xl bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0">
-                          <Icon className="w-4 h-4" />
+                        <span
+                          className={`${
+                            isD3TvRow ? 'w-11 h-11' : 'w-8 h-8'
+                          } rounded-xl bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0`}
+                        >
+                          <Icon className={isD3TvRow ? 'w-5 h-5' : 'w-4 h-4'} />
                         </span>
-                        <h3 className="font-display text-base sm:text-lg font-bold text-white group-hover:text-amber-300 transition-colors truncate">
+                        <h3
+                          className={`font-display ${
+                            isD3TvRow ? 'text-xl lg:text-3xl' : 'text-base sm:text-lg'
+                          } font-bold text-white group-hover:text-amber-300 transition-colors truncate`}
+                        >
                           {isContinueLandscape ? 'Weiterschauen' : row.label}
                         </h3>
-                        <span className="text-xs font-mono text-slate-400 tabular-nums shrink-0">
+                        <span
+                          className={`${
+                            isD3TvRow ? 'text-sm lg:text-base' : 'text-xs'
+                          } font-mono text-slate-400 tabular-nums shrink-0`}
+                        >
                           ({row.rowItems.length})
                         </span>
                       </button>
@@ -6521,9 +7023,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onStartPhotoSlideshow(row.rowItems, 0)}
-                            className="min-h-[34px] px-3 py-1 rounded-xl bg-[#121622] hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            className={`${
+                              isD3TvRow ? 'min-h-[42px] px-4 py-2 text-sm' : 'min-h-[34px] px-3 py-1 text-xs'
+                            } rounded-xl bg-[#121622] hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap`}
                           >
-                            <Images className="w-3.5 h-3.5" />
+                            <Images className="w-4 h-4" />
                             <span>Diashow starten</span>
                           </button>
                         )}
@@ -6558,16 +7062,18 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         <button
                           type="button"
                           onClick={() => setSelectedCategory(row.key)}
-                          className="text-xs font-medium text-amber-300 hover:text-amber-200 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                          className={`${
+                            isD3TvRow ? 'min-h-[42px] px-3.5 py-2 rounded-xl bg-[#131722] border border-amber-400/35 text-sm' : 'text-xs'
+                          } font-medium text-amber-300 hover:text-amber-200 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors`}
                         >
                           <span>Alle anzeigen</span>
-                          <ChevronRight className="w-3.5 h-3.5" />
+                          <ChevronRight className="w-4 h-4" />
                         </button>
                       </div>
                     </div>
 
                     {row.rowItems.length === 0 ? (
-                      <div className="min-h-[120px] p-5 rounded-xl bg-[#121622] border border-slate-800/80 flex items-center justify-center text-xs text-slate-400">
+                      <div className="min-h-[180px] p-6 rounded-xl bg-[#121622] border border-slate-800/80 flex items-center justify-center text-sm text-slate-400">
                         Keine Einträge in der Kategorie „{row.label}“ gefunden.
                       </div>
                     ) : (
@@ -6598,7 +7104,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           }
                         }}
                         className={`flex overflow-x-auto snap-x ${displayInfo.isTv ? '' : 'scroll-smooth'} ${
-                          isCompactTv ? 'gap-3.5 pb-2' : 'gap-4 pb-3'
+                          isD3TvRow ? 'gap-5 lg:gap-6 pb-3' : isCompactTv ? 'gap-3.5 pb-2' : 'gap-4 pb-3'
                         }`}
                       >
                         {isContinueLandscape
@@ -6629,9 +7135,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 <article
                                   key={`d3-continue-${item.id}`}
                                   className={`mc-card-perf group ${
-                                    displayInfo.isTv
-                                      ? 'w-[calc(var(--app-tv-card-w,12rem)*1.38)]'
-                                      : 'w-64 sm:w-72'
+                                    isD3TvRow
+                                      ? 'w-[var(--app-tv-d3-continue-w,26rem)]'
+                                      : displayInfo.isTv
+                                        ? 'w-[calc(var(--app-tv-card-w,12rem)*1.38)]'
+                                        : 'w-64 sm:w-72'
                                   } shrink-0 snap-start rounded-xl bg-[#121622] border border-slate-800/85 hover:border-amber-400/65 overflow-hidden flex flex-col justify-between transition-colors`}
                                 >
                                   <div
@@ -6667,14 +7175,18 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                       />
                                       <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
                                       {nextUnwatched && (
-                                        <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded bg-black/80 border border-white/15 text-[11px] font-mono font-semibold text-white tabular-nums">
+                                        <span className="absolute top-3 right-3 px-2.5 py-1 rounded bg-black/80 border border-white/15 text-xs font-mono font-semibold text-white tabular-nums">
                                           S{nextUnwatched.season} E{nextUnwatched.episode}
                                         </span>
                                       )}
-                                      <span className="absolute bottom-3 right-3 w-8 h-8 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
-                                        <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                                      <span
+                                        className={`absolute bottom-3 right-3 ${
+                                          isD3TvRow ? 'w-11 h-11' : 'w-8 h-8'
+                                        } rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow-md group-hover:scale-105 transition-transform`}
+                                      >
+                                        <Play className={`${isD3TvRow ? 'w-5 h-5' : 'w-3.5 h-3.5'} fill-current ml-0.5`} />
                                       </span>
-                                      <div className="absolute bottom-0 inset-x-0 h-1 bg-slate-800">
+                                      <div className="absolute bottom-0 inset-x-0 h-1.5 bg-slate-800">
                                         <div
                                           className="h-full bg-amber-400"
                                           style={{ width: `${Math.max(4, pct)}%` }}
@@ -6682,18 +7194,30 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                       </div>
                                     </div>
 
-                                    <div className="p-3 space-y-1 min-w-0">
+                                    <div className={`${isD3TvRow ? 'p-4 space-y-1.5' : 'p-3 space-y-1'} min-w-0`}>
                                       <div className="flex items-center justify-between gap-2 min-w-0">
-                                        <h4 className="font-display text-sm font-bold text-white group-hover:text-amber-300 truncate transition-colors">
+                                        <h4
+                                          className={`font-display ${
+                                            isD3TvRow ? 'text-base lg:text-lg' : 'text-sm'
+                                          } font-bold text-white group-hover:text-amber-300 truncate transition-colors`}
+                                        >
                                           {item.title}
                                         </h4>
-                                        <span className="text-[11px] font-mono text-amber-300 tabular-nums shrink-0">
+                                        <span
+                                          className={`${
+                                            isD3TvRow ? 'text-xs lg:text-sm' : 'text-[11px]'
+                                          } font-mono text-amber-300 tabular-nums shrink-0`}
+                                        >
                                           {pct > 0 ? `${pct} %` : `Noch ${remainingCount}`}
                                         </span>
                                       </div>
                                       {nextUnwatched && (
                                         <div className="flex items-center justify-between gap-2 min-w-0">
-                                          <p className="text-[11px] text-slate-300 truncate tabular-nums">
+                                          <p
+                                            className={`${
+                                              isD3TvRow ? 'text-xs lg:text-sm' : 'text-[11px]'
+                                            } text-slate-300 truncate tabular-nums`}
+                                          >
                                             S{String(nextUnwatched.season).padStart(2, '0')}E
                                             {String(nextUnwatched.episode).padStart(2, '0')} ·{' '}
                                             {nextUnwatched.title}
@@ -6704,14 +7228,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                               e.stopPropagation();
                                               openMediaDetail(item.id, 'play');
                                             }}
-                                            className="text-[11px] text-amber-300 hover:text-amber-200 underline shrink-0"
+                                            className="text-xs text-amber-300 hover:text-amber-200 underline shrink-0"
                                           >
                                             Details
                                           </button>
                                         </div>
                                       )}
                                       {cleanNextSummary && (
-                                        <p className="text-[11px] text-slate-400 line-clamp-1">
+                                        <p className={`${isD3TvRow ? 'text-xs' : 'text-[11px]'} text-slate-400 line-clamp-1`}>
                                           {cleanNextSummary}
                                         </p>
                                       )}
@@ -6729,7 +7253,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                   ? 'episodes'
                                   : row.key === 'recent'
                                     ? 'play'
-                                    : 'auto'
+                                    : 'auto',
+                                isD3TvRow
                               )
                             )}
                       </div>

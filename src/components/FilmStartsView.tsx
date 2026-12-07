@@ -33,7 +33,11 @@ import {
   MISSING_MEDIA_COVER_URL,
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
-import { isWithinReleaseDisplayWindow } from '../lib/internetMediaService';
+import {
+  getCalendarFilmMaxDateIso,
+  getTodayLocalIsoDate,
+  isWithinFilmStartsDisplayWindow,
+} from '../lib/internetMediaService';
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 
 interface FilmStartsViewProps {
@@ -72,6 +76,16 @@ const FILM_NOTIFICATION_OPTIONS: Array<{
 
 type FilmTab = 'all' | 'de' | 'at' | 'nas' | 'favorites' | 'released';
 type ChannelFilter = 'Alle' | FilmReleaseChannel;
+type HorizonFilter = 'all' | 'next2w' | 'week3_5' | 'week6_8';
+
+function addDaysToIso(baseIso: string, days: number): string {
+  const [y, m, d] = baseIso.split('-').map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  dt.setDate(dt.getDate() + days);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
+    dt.getDate()
+  ).padStart(2, '0')}`;
+}
 
 function formatDeDate(isoDate?: string): string {
   if (!isoDate || !/^\d{4}-\d{2}-\d{2}/.test(isoDate)) return isoDate ?? '—';
@@ -123,14 +137,18 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
   const [savingNotifMode, setSavingNotifMode] = useState(false);
   const [tab, setTab] = useState<FilmTab>('all');
   const [channelFilter, setChannelFilter] = useState<ChannelFilter>('Alle');
+  const [horizonFilter, setHorizonFilter] = useState<HorizonFilter>('all');
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [selectedFilmId, setSelectedFilmId] = useState<string | null>(null);
   const [showSources, setShowSources] = useState(false);
 
+  const todayIso = useMemo(() => getTodayLocalIsoDate(), []);
+  const horizonEndIso = useMemo(() => getCalendarFilmMaxDateIso(), []);
+
   const windowedReleases = useMemo(
-    () => releases.filter((rel) => isWithinReleaseDisplayWindow(rel.releaseDate)),
+    () => releases.filter((rel) => isWithinFilmStartsDisplayWindow(rel.releaseDate)),
     [releases]
   );
 
@@ -180,6 +198,15 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
         if (channelFilter === 'Kino & Streaming' && rel.channel !== 'Kino & Streaming') return false;
       }
 
+      if (horizonFilter !== 'all') {
+        const d = rel.releaseDate.slice(0, 10);
+        const week2End = addDaysToIso(todayIso, 14);
+        const week5End = addDaysToIso(todayIso, 35);
+        if (horizonFilter === 'next2w' && d > week2End) return false;
+        if (horizonFilter === 'week3_5' && (d <= week2End || d > week5End)) return false;
+        if (horizonFilter === 'week6_8' && d <= week5End) return false;
+      }
+
       if (q) {
         const hay = [
           rel.title,
@@ -195,7 +222,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
       }
       return true;
     });
-  }, [windowedReleases, tab, onlyFavorites, channelFilter, searchQuery]);
+  }, [windowedReleases, tab, onlyFavorites, channelFilter, horizonFilter, todayIso, searchQuery]);
 
   const handleAction = async (id: string, fn: () => Promise<void>) => {
     setBusyId(id);
@@ -359,6 +386,9 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
             <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[11px] text-emerald-300 font-medium">
               {getFetchMethodLabel(fetchMethod)}
             </span>
+            <span className="px-2 py-0.5 rounded bg-amber-400/10 border border-amber-400/30 text-[11px] text-amber-300 font-medium tabular-nums">
+              Vorschau 6–8 Wochen ({formatDeDate(todayIso)} – {formatDeDate(horizonEndIso)})
+            </span>
           </div>
           <p className="text-xs text-slate-400 tabular-nums">
             {lastFetchedAt
@@ -516,6 +546,20 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
               className="w-full bg-[#121722] border border-slate-800/80 rounded-lg pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
             />
           </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-400">
+            <span>Zeitraum:</span>
+            <select
+              value={horizonFilter}
+              onChange={(e) => setHorizonFilter(e.target.value as HorizonFilter)}
+              className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
+            >
+              <option value="all">Alle (nächste 6–8 Wochen)</option>
+              <option value="next2w">Diese &amp; nächste Woche</option>
+              <option value="week3_5">Woche 3 bis 5</option>
+              <option value="week6_8">Woche 6 bis 8</option>
+            </select>
+          </label>
 
           <label className="flex items-center gap-2 text-xs text-slate-400">
             <span>Format:</span>

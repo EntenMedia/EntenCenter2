@@ -332,6 +332,7 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
   root.style.setProperty('--app-tv-overscan-y', tvOverscanY);
 
   if (snapshot.isTv) {
+    const effW = snapshot.viewportWidth > 0 ? snapshot.viewportWidth : snapshot.screenWidthDp || 1280;
     const effH = snapshot.viewportHeight > 0 ? snapshot.viewportHeight : snapshot.screenHeightDp || 720;
     const footerReserve = snapshot.tvScaleTier === 'compact' ? 104 : 114;
     const targetCardRatio =
@@ -345,7 +346,22 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
     const posterH = Math.max(185, targetCardH - footerReserve);
     const maxCardW = snapshot.tvScaleTier === 'compact' ? 196 : snapshot.tvScaleTier === 'standard' ? 236 : 268;
     const adaptiveCardW = Math.max(158, Math.min(maxCardW, Math.round(posterH * 0.75)));
+
+    // Design 3 TV Vollbild-Rubriken: Karten und Banner füllen den verfügbaren TV-Bildschirm großzügig aus,
+    // ohne dass Hochkant-Poster (3:4) oder Landscape-Thumbnails (16:9) abgeschnitten oder verzerrt werden.
+    const d3VerticalOverhead = snapshot.tvScaleTier === 'compact' ? 200 : 230;
+    const d3MaxPosterH = Math.max(240, Math.round((effH - d3VerticalOverhead) * 0.88));
+    const d3WidthByHeight = Math.round(d3MaxPosterH * 0.75);
+    const d3WidthCap = Math.max(230, Math.min(480, Math.round(effW * 0.245)));
+    const adaptiveD3CardW = Math.max(220, Math.min(d3WidthCap, d3WidthByHeight));
+    const adaptiveD3ContinueW = Math.max(
+      340,
+      Math.min(Math.round(effW * 0.43), Math.round(d3MaxPosterH * 1.18), 720)
+    );
+
     root.style.setProperty('--app-tv-card-w', `${adaptiveCardW}px`);
+    root.style.setProperty('--app-tv-d3-card-w', `${adaptiveD3CardW}px`);
+    root.style.setProperty('--app-tv-d3-continue-w', `${adaptiveD3ContinueW}px`);
     root.style.setProperty('--app-sticky-header-h', '0px');
     root.style.setProperty(
       '--app-tv-section-h',
@@ -357,6 +373,8 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
     );
   } else {
     root.style.setProperty('--app-tv-card-w', '14rem');
+    root.style.setProperty('--app-tv-d3-card-w', '14rem');
+    root.style.setProperty('--app-tv-d3-continue-w', '18rem');
     root.style.setProperty('--app-sticky-header-h', '4.5rem');
     root.style.setProperty('--app-tv-section-h', 'auto');
     root.style.setProperty('--app-tv-first-section-h', 'auto');

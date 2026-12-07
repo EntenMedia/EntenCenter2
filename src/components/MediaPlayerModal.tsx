@@ -740,6 +740,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     | 'watch_together'
     | 'chapters'
   >('none');
+  const activeSheetStateRef = useRef(activeSheet);
+  activeSheetStateRef.current = activeSheet;
 
   // Kapitelmarken, Szenen-Lesezeichen & Spul-Vorschau
   const [fileChapters, setFileChapters] = useState<MediaChapterItem[]>([]);
@@ -805,6 +807,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const [lyricsData, setLyricsData] = useState<MediaLyricsResponse | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState<boolean>(false);
   const [lyricsEditorOpen, setLyricsEditorOpen] = useState<boolean>(false);
+  const lyricsEditorOpenRef = useRef<boolean>(false);
+  lyricsEditorOpenRef.current = lyricsEditorOpen;
   const [lyricsDraftText, setLyricsDraftText] = useState<string>('');
   const [lyricsSaving, setLyricsSaving] = useState<boolean>(false);
   const [lyricsNotice, setLyricsNotice] = useState<string | null>(null);
@@ -887,6 +891,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const playPauseBtnRef = useRef<HTMLButtonElement | null>(null);
   const playerDialogRef = useRef<HTMLDivElement | null>(null);
   const activeSheetRef = useRef<HTMLDivElement | null>(null);
+  const lastSheetTriggerElRef = useRef<HTMLElement | null>(null);
+  const prevActiveSheetValRef = useRef<string>('none');
+  const prevControlsVisibleValRef = useRef<boolean>(true);
+  const lastUiClockCommitMsRef = useRef<number>(0);
   const hideControlsTimerRef = useRef<number | null>(null);
   const screenshotNoticeTimerRef = useRef<number | null>(null);
   const seekIndicatorTimerRef = useRef<number | null>(null);
@@ -1002,9 +1010,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const updatePlaybackClock = useCallback(
     (absSecRaw: number) => {
       const absSec = Math.max(0, Math.floor(absSecRaw));
-      if (lastReportedSecRef.current !== absSec) {
+      const secChanged = lastReportedSecRef.current !== absSec;
+      if (secChanged) {
         lastReportedSecRef.current = absSec;
-        setRealMediaSec(absSec);
+        const hudVisible = controlsVisibleRef.current || activeSheetStateRef.current !== 'none';
+        const nowMs = Date.now();
+        if (hudVisible || nowMs - lastUiClockCommitMsRef.current >= 4500) {
+          lastUiClockCommitMsRef.current = nowMs;
+          setRealMediaSec(absSec);
+        }
       }
       const nextMin = Math.floor(absSec / 60);
       if (lastReportedMinRef.current !== nextMin) {
@@ -1144,6 +1158,57 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [flushPlaybackProgressBeforeExitOrPause, stopAllInternalPlayback]);
 
   handleClosePlayerRef.current = handleClosePlayer;
+
+  const photoZoomRef = useRef(1);
+  const isSinglePhotoViewRef = useRef(false);
+  const handlePlayerBackStepRef = useRef<() => boolean>(() => false);
+  handlePlayerBackStepRef.current = () => {
+    if (minimizedRef.current) return false;
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      isTvTextInputControl(active) &&
+      active.dataset.tvInputActive === 'true'
+    ) {
+      deactivateTvTextInput(active);
+      return true;
+    }
+    if (lyricsEditorOpenRef.current) {
+      setLyricsEditorOpen(false);
+      return true;
+    }
+    if (activeSheetStateRef.current !== 'none') {
+      setActiveSheet('none');
+      return true;
+    }
+    if (isSinglePhotoViewRef.current && photoZoomRef.current > 1.01) {
+      setPhotoZoom(1);
+      setPhotoPan({ x: 0, y: 0 });
+      wakeControls();
+      return true;
+    }
+    handleClosePlayerRef.current();
+    return true;
+  };
+
+  useEffect(() => {
+    const win = window as Window & {
+      __entencenterPlayerBackStep?: () => boolean;
+    };
+    if (minimized) {
+      if (win.__entencenterPlayerBackStep) {
+        delete win.__entencenterPlayerBackStep;
+      }
+      return;
+    }
+    const handler = () => handlePlayerBackStepRef.current();
+    win.__entencenterPlayerBackStep = handler;
+    return () => {
+      if (win.__entencenterPlayerBackStep === handler) {
+        delete win.__entencenterPlayerBackStep;
+      }
+    };
+  }, [minimized]);
 
   const isStaleProxyUrl = (raw?: string | null): boolean => {
     const trimmed = (raw || '').trim();
@@ -1396,14 +1461,73 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [isPlaying, activeSheet, controlsTimeoutSec, wakeControls]);
 
   useEffect(() => {
+    if (controlsVisible || activeSheet !== 'none') {
+      setRealMediaSec((prev) =>
+        prev === lastReportedSecRef.current ? prev : lastReportedSecRef.current
+      );
+    }
+  }, [controlsVisible, activeSheet]);
+
+  useEffect(() => {
+    const prevSheet = prevActiveSheetValRef.current;
+    const prevVisible = prevControlsVisibleValRef.current;
+    prevActiveSheetValRef.current = activeSheet;
+    prevControlsVisibleValRef.current = controlsVisible;
+
     const isTvMode = deviceMode === 'tv' || playerDeviceState.isTv;
     if (!isTvMode || minimized) return;
-    if (controlsVisible && activeSheet === 'none') {
-      playPauseBtnRef.current?.focus();
-    } else if (!controlsVisible && activeSheet === 'none') {
-      const activeEl = document.activeElement;
-      if (activeEl instanceof HTMLElement && playerDialogRef.current?.contains(activeEl)) {
-        activeEl.blur();
+
+    if (prevSheet === 'none' && activeSheet !== 'none') {
+      const curActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (
+        curActive &&
+        playerDialogRef.current?.contains(curActive) &&
+        !activeSheetRef.current?.contains(curActive)
+      ) {
+        lastSheetTriggerElRef.current = curActive;
+      }
+      const rafId = window.requestAnimationFrame(() => {
+        const sheetEl = activeSheetRef.current;
+        if (!sheetEl) return;
+        const activeNow = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (activeNow && sheetEl.contains(activeNow)) return;
+        const firstInSheet = pickInitialSpatialElementInScope(sheetEl);
+        if (firstInSheet) {
+          focusSpatialElement(firstInSheet, true);
+        }
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+
+    if (prevSheet !== 'none' && activeSheet === 'none') {
+      const rafId = window.requestAnimationFrame(() => {
+        const trigger = lastSheetTriggerElRef.current;
+        lastSheetTriggerElRef.current = null;
+        if (trigger && trigger.isConnected && playerDialogRef.current?.contains(trigger)) {
+          focusSpatialElement(trigger, true);
+        } else if (playPauseBtnRef.current) {
+          focusSpatialElement(playPauseBtnRef.current, true);
+        }
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+
+    if (activeSheet === 'none') {
+      if (controlsVisible && !prevVisible) {
+        const activeNow = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (!activeNow || !playerDialogRef.current?.contains(activeNow)) {
+          playPauseBtnRef.current?.focus({ preventScroll: true });
+        }
+      } else if (controlsVisible) {
+        const activeNow = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (!activeNow || activeNow === document.body || !playerDialogRef.current?.contains(activeNow)) {
+          playPauseBtnRef.current?.focus({ preventScroll: true });
+        }
+      } else if (!controlsVisible && prevVisible) {
+        const activeEl = document.activeElement;
+        if (activeEl instanceof HTMLElement && playerDialogRef.current?.contains(activeEl)) {
+          activeEl.blur();
+        }
       }
     }
   }, [deviceMode, playerDeviceState.isTv, controlsVisible, activeSheet, minimized]);
@@ -1925,7 +2049,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       onCloseRef.current();
     };
 
-    // Globaler BackHandler für physische Zurück-Tasten-Ereignisse (Capture-Phase: stoppt Player & gibt Instanz frei)
+    // Globaler BackHandler für physische Zurück-Tasten-Ereignisse (1-Stufen-Zurück oder harter Stop bei releaseInstance)
     const handlePhysicalBackButton = (evt?: Event) => {
       if (minimizedRef.current) return;
       if (evt) {
@@ -1933,16 +2057,36 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         evt.stopPropagation?.();
         evt.stopImmediatePropagation?.();
       }
-      handleClosePlayerRef.current();
+      const forceRelease = Boolean(
+        (evt as CustomEvent<{ releaseInstance?: boolean }> | undefined)?.detail?.releaseInstance
+      );
+      if (forceRelease) {
+        handleClosePlayerRef.current();
+      } else {
+        handlePlayerBackStepRef.current();
+      }
     };
 
     const handleGlobalBackKeyCapture = (evt: KeyboardEvent) => {
       if (minimizedRef.current) return;
       const key = evt.key;
+      if (key === 'MediaStop') {
+        evt.preventDefault();
+        evt.stopPropagation();
+        evt.stopImmediatePropagation();
+        handleClosePlayerRef.current();
+        return;
+      }
+      const win = window as Window & {
+        __entencenterUnifiedBackCaptureActive?: boolean;
+      };
+      if (win.__entencenterUnifiedBackCaptureActive) {
+        // App.tsx koordiniert Back/Escape inkl. Long-Press-Home und delegiert an __entencenterPlayerBackStep()
+        return;
+      }
       const isPhysicalBackKey =
         key === 'BrowserBack' ||
         key === 'GoBack' ||
-        key === 'MediaStop' ||
         key === 'Escape' ||
         key === 'Backspace';
       if (!isPhysicalBackKey) return;
@@ -1955,7 +2099,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         tag === 'select' ||
         Boolean(targetEl?.isContentEditable);
 
-      if (isEditable && (key === 'Backspace' || key === 'Escape')) {
+      if (
+        isEditable &&
+        (key === 'Backspace' ||
+          (key === 'Escape' && (!targetEl || targetEl.dataset.tvInputActive !== 'true')))
+      ) {
         return;
       }
       if (key === 'Backspace' && evt.altKey) {
@@ -1965,7 +2113,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       evt.preventDefault();
       evt.stopPropagation();
       evt.stopImmediatePropagation();
-      handleClosePlayerRef.current();
+      handlePlayerBackStepRef.current();
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -3257,7 +3405,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             deactivateTvTextInput(activeEl);
             return;
           }
-          setActiveSheet('none');
           return;
         }
         if (
@@ -3271,9 +3418,24 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           return;
         }
         if (direction) {
-          const allowSelectHorizontalEscape =
-            targetTag === 'select' && (direction === 'left' || direction === 'right');
-          if (allowSelectHorizontalEscape || !shouldYieldNavigationKey(activeEl, direction)) {
+          const isRangeSlider =
+            targetTag === 'input' &&
+            ((activeEl as HTMLInputElement).type || '').toLowerCase() === 'range';
+          if (
+            isTvRemoteMode &&
+            isRangeSlider &&
+            activeSheet === 'none' &&
+            (direction === 'left' || direction === 'right') &&
+            item.kind !== 'image'
+          ) {
+            e.preventDefault();
+            handleSeekRelative(
+              direction === 'right' ? seekForwardSec : -seekBackwardSec,
+              true
+            );
+            return;
+          }
+          if (!shouldYieldNavigationKey(activeEl, direction)) {
             if (shouldThrottleSpatialRepeat(e)) {
               e.preventDefault();
               return;
@@ -3916,9 +4078,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   showSkipIntroButtonRef.current = showSkipIntroButton;
   const handleSkipIntroRef = useRef(handleSkipIntro);
   handleSkipIntroRef.current = handleSkipIntro;
-  const isSinglePhotoViewRef = useRef(isSinglePhotoView);
   isSinglePhotoViewRef.current = isSinglePhotoView;
-  const photoZoomRef = useRef(photoZoom);
   photoZoomRef.current = photoZoom;
 
   // Automatisches Crossfade-Triggering kurz vor Songende
@@ -6372,7 +6532,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                         : `Vorhandene Tonspur (1 von 1): ${activeAudioDisplayLabel}`
                     }
                     aria-label={`Tonspuren: ${activeAudioTrackOrdinal} von ${totalAudioTrackCount} aktiv, ${activeAudioDisplayLabel}`}
-                    className={`inline-flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-black/75 border shrink-0 transition-colors ${
+                    className={`${btnMinTouch} ${focusRingClass} inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/75 border shrink-0 transition-colors ${
                       totalAudioTrackCount > 1
                         ? 'border-amber-400/55 text-slate-100 hover:bg-slate-900 cursor-pointer'
                         : 'border-slate-700/80 text-slate-200 hover:bg-slate-900/70'
@@ -7410,12 +7570,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               </button>
             </div>
           </div>
-
-          {isTv && activeSheet === 'none' && (
-            <p className="mt-2.5 text-xs text-slate-300/90 tracking-wide">
-              D-Pad: Menüpunkte wählen · OK: Auswählen · Zurück: Schließen (im Vollbild: ←/→ Spulen, OK/↑/↓ Steuerung)
-            </p>
-          )}
         </div>
 
         {/* Slide-Up Sheet / Drawer für Einstellungen, Warteschlange, Chromecast oder Ton/Untertitel */}

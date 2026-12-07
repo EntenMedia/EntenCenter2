@@ -639,11 +639,15 @@ html[data-custom-theme='design2'] .border-slate-700\/90 {
 
 html[data-is-tv='true'] .mc-card-perf {
   content-visibility: visible;
-  contain: layout style;
+  contain: layout style paint;
 }
 
 html[data-is-tv='true'] [data-dp-home-section='true'] {
-  contain: layout style;
+  contain: layout style paint;
+}
+
+html[data-is-tv='true'] .animate-pulse {
+  animation: none !important;
 }
 
 html[data-is-tv='true'] *,

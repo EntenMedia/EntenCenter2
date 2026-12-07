@@ -3052,6 +3052,8 @@ function deleteUserProfileFolder(rawUsername: string): void {
 // --- Core Calendar + Auto-Favorite + Notification Sync Engine (matches Python EntenCenterCalendarManager) ---
 
 const RELEASE_DISPLAY_LOOKBACK_DAYS = 7;
+const FILMSTARTS_MIN_LOOKAHEAD_DAYS = 42;
+const FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS = 60;
 
 function formatLocalIsoDate(date: Date): string {
   const y = date.getFullYear();
@@ -3071,6 +3073,13 @@ function getCalendarFilmMinDateIso(daysBack: number = RELEASE_DISPLAY_LOOKBACK_D
   return formatLocalIsoDate(d);
 }
 
+function getCalendarFilmMaxDateIso(daysAhead: number = FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS): string {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + Math.max(0, daysAhead));
+  return formatLocalIsoDate(d);
+}
+
 function isWithinReleaseDisplayWindow(
   releaseDate?: string | null,
   daysBack: number = RELEASE_DISPLAY_LOOKBACK_DAYS
@@ -3079,6 +3088,29 @@ function isWithinReleaseDisplayWindow(
   const normalized = releaseDate.trim().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return false;
   return normalized >= getCalendarFilmMinDateIso(daysBack);
+}
+
+function isWithinFilmStartsDisplayWindow(
+  releaseDate?: string | null,
+  daysBack: number = RELEASE_DISPLAY_LOOKBACK_DAYS,
+  daysAhead: number = FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS
+): boolean {
+  if (!releaseDate) return false;
+  const normalized = releaseDate.trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return false;
+  return (
+    normalized >= getCalendarFilmMinDateIso(daysBack) &&
+    normalized <= getCalendarFilmMaxDateIso(daysAhead)
+  );
+}
+
+function hasExtendedFilmStartsCoverage(
+  releases: Array<{ releaseDate?: string | null }>,
+  minDaysAhead: number = FILMSTARTS_MIN_LOOKAHEAD_DAYS
+): boolean {
+  if (!Array.isArray(releases) || releases.length === 0) return false;
+  const targetIso = getCalendarFilmMaxDateIso(minDaysAhead);
+  return releases.some((r) => (r.releaseDate ?? '').trim().slice(0, 10) >= targetIso);
 }
 
 function inferCoverKeyForGenre(genre: string): string {
@@ -13173,124 +13205,284 @@ function makeFilmSlug(title: string): string {
   return slug || crypto.randomUUID().slice(0, 8);
 }
 
+const TMDB_FILM_GENRE_NAMES: Record<number, string> = {
+  28: 'Action',
+  12: 'Abenteuer',
+  16: 'Animation',
+  35: 'Komödie',
+  80: 'Krimi',
+  99: 'Dokumentarfilm',
+  18: 'Drama',
+  10751: 'Familie',
+  14: 'Fantasy',
+  36: 'Historie',
+  27: 'Horror',
+  10402: 'Musik',
+  9648: 'Mystery',
+  10749: 'Liebesfilm',
+  878: 'Science-Fiction',
+  10770: 'TV-Film',
+  53: 'Thriller',
+  10752: 'Kriegsfilm',
+  37: 'Western',
+};
+
+async function fetchTmdbFilmStartsReleases(): Promise<{
+  items: FilmStartStoredRecord[];
+  sources: FilmGroundSourceRecord[];
+}> {
+  if (!isTmdbConfigured()) {
+    return { items: [], sources: [] };
+  }
+
+  const minIso = getCalendarFilmMinDateIso(RELEASE_DISPLAY_LOOKBACK_DAYS);
+  const maxIso = getCalendarFilmMaxDateIso(FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS);
+
+  type TmdbDiscoverResponse = {
+    results?: Array<{
+      id: number;
+      title?: string;
+      original_title?: string;
+      overview?: string;
+      release_date?: string;
+      poster_path?: string | null;
+      genre_ids?: number[];
+      adult?: boolean;
+    }>;
+  };
+
+  const queries: Array<{
+    region: 'DE' | 'AT';
+    channel: FilmReleaseChannel;
+    releaseType: string;
+    page: string;
+    label: string;
+  }> = [
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '1', label: 'TMDB Kinostarts (DE)' },
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '2', label: 'TMDB Kinostarts (DE)' },
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '3', label: 'TMDB Kinostarts (DE)' },
+    { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '1', label: 'TMDB Kinostarts (AT)' },
+    { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '2', label: 'TMDB Kinostarts (AT)' },
+    {
+      region: 'DE',
+      channel: 'Streaming',
+      releaseType: '4',
+      page: '1',
+      label: 'TMDB Digital & Streaming-Starts (DE)',
+    },
+  ];
+
+  const responses = await Promise.all(
+    queries.map(async (q) => {
+      const data = await fetchTmdbJson<TmdbDiscoverResponse>(
+        '/discover/movie',
+        {
+          language: 'de-DE',
+          region: q.region,
+          'release_date.gte': minIso,
+          'release_date.lte': maxIso,
+          with_release_type: q.releaseType,
+          sort_by: 'popularity.desc',
+          include_adult: 'false',
+          page: q.page,
+        },
+        6500
+      );
+      return { q, data };
+    })
+  );
+
+  const items: FilmStartStoredRecord[] = [];
+  const usedSources: FilmGroundSourceRecord[] = [];
+  const seenSourceLabels = new Set<string>();
+
+  for (const { q, data } of responses) {
+    const rows = data?.results ?? [];
+    if (rows.length > 0 && !seenSourceLabels.has(q.label)) {
+      seenSourceLabels.add(q.label);
+      usedSources.push({
+        title: q.label,
+        uri: `https://www.themoviedb.org/movie/upcoming?language=de-DE`,
+      });
+    }
+    for (const m of rows) {
+      const title = (m.title || m.original_title || '').trim();
+      const relDate = (m.release_date || '').trim().slice(0, 10);
+      if (!title || !isWithinFilmStartsDisplayWindow(relDate)) continue;
+      const genreNames = (m.genre_ids ?? [])
+        .map((gid) => TMDB_FILM_GENRE_NAMES[gid])
+        .filter(Boolean)
+        .slice(0, 3);
+      const genreText = genreNames.length > 0 ? genreNames.join(' · ') : 'Spielfilm';
+      const posterUrl = m.poster_path ? `https://image.tmdb.org/t/p/w500${m.poster_path}` : undefined;
+      const synopsis =
+        m.overview?.trim() ||
+        `${q.channel === 'Streaming' ? 'Digital- & Streaming-Start' : 'Kinostart'} in ${q.region} ab ${relDate.split('-').reverse().join('.')} (${genreText}).`;
+
+      items.push({
+        id: `film-${makeFilmSlug(title)}`,
+        title,
+        releaseDate: relDate,
+        ...(q.region === 'DE' ? { releaseDateDE: relDate } : { releaseDateAT: relDate }),
+        region: q.region,
+        channel: q.channel,
+        providerOrDistributor:
+          q.channel === 'Streaming' ? `Digital / Streaming (${q.region})` : `Kino (${q.region})`,
+        genre: genreText,
+        fsk: m.adult ? 18 : 12,
+        cast: [],
+        synopsis,
+        posterUrl,
+        coverKey: inferCoverKeyForGenre(genreText),
+        sourceUrl: `https://www.themoviedb.org/movie/${m.id}?language=de-DE`,
+        sourceLabel: 'TMDB',
+      });
+    }
+  }
+
+  return { items, sources: usedSources };
+}
+
 async function fetchFilmstartsDeReleases(): Promise<{
   items: FilmStartStoredRecord[];
   sources: FilmGroundSourceRecord[];
 }> {
   const urls = [
     {
-      url: 'https://www.filmstarts.de/filme-vorschau/de/',
-      label: 'FILMSTARTS.de – Demnächst im Kino (DE)',
-    },
-    {
       url: 'https://www.filmstarts.de/filme-imkino/kinostart/',
       label: 'FILMSTARTS.de – Aktuelle Kinostarts (DE)',
+    },
+    {
+      url: 'https://www.filmstarts.de/filme-vorschau/de/',
+      label: 'FILMSTARTS.de – Demnächst im Kino (DE, Seite 1)',
+    },
+    {
+      url: 'https://www.filmstarts.de/filme-vorschau/de/?page=2',
+      label: 'FILMSTARTS.de – Demnächst im Kino (DE, Seite 2)',
+    },
+    {
+      url: 'https://www.filmstarts.de/filme-vorschau/de/?page=3',
+      label: 'FILMSTARTS.de – Demnächst im Kino (DE, Seite 3)',
+    },
+    {
+      url: 'https://www.filmstarts.de/filme-vorschau/de/?page=4',
+      label: 'FILMSTARTS.de – Demnächst im Kino (DE, Seite 4)',
+    },
+    {
+      url: 'https://www.filmstarts.de/filme-vorschau/de/?page=5',
+      label: 'FILMSTARTS.de – Demnächst im Kino (DE, Seite 5)',
     },
   ];
   const results: FilmStartStoredRecord[] = [];
   const usedSources: FilmGroundSourceRecord[] = [];
 
-  for (const source of urls) {
-    try {
-      const resp = await fetch(source.url, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
-          'Accept-Language': 'de-DE,de;q=0.9',
-        },
-        signal: AbortSignal.timeout(8000),
-      });
-      if (!resp.ok) continue;
-      const html = await resp.text();
-      usedSources.push({ title: source.label, uri: source.url });
-
-      const cards = html.split(/<li class="mdl"[^>]*>/i).slice(1);
-      for (const cardRaw of cards) {
-        const cardEnd = cardRaw.indexOf('</li>');
-        const card = cardEnd >= 0 ? cardRaw.slice(0, cardEnd) : cardRaw.slice(0, 4500);
-
-        const titleMatch = card.match(
-          /<a[^>]*class="[^"]*meta-title-link[^"]*"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i
-        );
-        if (!titleMatch) continue;
-        const relHref = titleMatch[1];
-        const title = stripHtmlTags(titleMatch[2]);
-        if (!title) continue;
-
-        const dateMatch = card.match(/<span[^>]*class="[^"]*\bdate\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
-        const isoDate = dateMatch ? parseGermanDateToIso(stripHtmlTags(dateMatch[1])) : null;
-        if (!isoDate) continue;
-
-        const infoBlock =
-          card.match(/<div[^>]*class="[^"]*meta-body-info[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? '';
-        const genreTokens = Array.from(
-          infoBlock.matchAll(/<[^>]*dark-grey-link[^>]*>([\s\S]*?)<\/[^>]+>/gi)
-        )
-          .map((m) => stripHtmlTags(m[1]))
-          .filter(Boolean);
-
-        const dirBlock =
-          card.match(/<div[^>]*class="[^"]*meta-body-direction[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ??
-          '';
-        const director = Array.from(
-          dirBlock.matchAll(/<[^>]*dark-grey-link[^>]*>([\s\S]*?)<\/[^>]+>/gi)
-        )
-          .map((m) => stripHtmlTags(m[1]))
-          .filter(Boolean)
-          .join(', ');
-
-        const actorBlock =
-          card.match(/<div[^>]*class="[^"]*meta-body-actor[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ??
-          '';
-        const cast = Array.from(
-          actorBlock.matchAll(/<[^>]*dark-grey-link[^>]*>([\s\S]*?)<\/[^>]+>/gi)
-        )
-          .map((m) => stripHtmlTags(m[1]))
-          .filter(Boolean)
-          .slice(0, 5);
-
-        const synopsisRaw =
-          card.match(/<div[^>]*class="[^"]*content-txt[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? '';
-        const synopsis = stripHtmlTags(synopsisRaw);
-
-        const imgDataSrc = card.match(/<img[^>]*data-src="([^"]+)"/i)?.[1];
-        const imgSrc = card.match(/<img[^>]*class="[^"]*thumbnail-img[^"]*"[^>]*src="([^"]+)"/i)?.[1];
-        const rawPoster = imgDataSrc || (imgSrc && !imgSrc.startsWith('data:') ? imgSrc : undefined);
-        const posterUrl = rawPoster
-          ? rawPoster.startsWith('//')
-            ? `https:${rawPoster}`
-            : rawPoster
-          : undefined;
-
-        const genreText = genreTokens.length > 0 ? genreTokens.slice(0, 3).join(' · ') : 'Spielfilm';
-
-        results.push({
-          id: `film-${makeFilmSlug(title)}`,
-          title,
-          releaseDate: isoDate,
-          releaseDateDE: isoDate,
-          region: 'DE',
-          channel: 'Kino',
-          providerOrDistributor: 'Kino (Deutschland)',
-          genre: genreText,
-          fsk: 12,
-          director: director || undefined,
-          cast,
-          synopsis:
-            synopsis ||
-            `Kinostart in Deutschland ab ${isoDate.split('-').reverse().join('.')} (${genreText}).`,
-          posterUrl,
-          coverKey: inferCoverKeyForGenre(genreText),
-          sourceUrl: relHref.startsWith('http')
-            ? relHref
-            : `https://www.filmstarts.de${relHref.startsWith('/') ? '' : '/'}${relHref}`,
-          sourceLabel: 'FILMSTARTS.de',
+  await Promise.all(
+    urls.map(async (source) => {
+      try {
+        const resp = await fetch(source.url, {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36',
+            'Accept-Language': 'de-DE,de;q=0.9',
+          },
+          signal: AbortSignal.timeout(8000),
         });
+        if (!resp.ok) return;
+        const html = await resp.text();
+        let pageItemsCount = 0;
+
+        const cards = html.split(/<li class="mdl"[^>]*>/i).slice(1);
+        for (const cardRaw of cards) {
+          const cardEnd = cardRaw.indexOf('</li>');
+          const card = cardEnd >= 0 ? cardRaw.slice(0, cardEnd) : cardRaw.slice(0, 4500);
+
+          const titleMatch = card.match(
+            /<a[^>]*class="[^"]*meta-title-link[^"]*"[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/i
+          );
+          if (!titleMatch) continue;
+          const relHref = titleMatch[1];
+          const title = stripHtmlTags(titleMatch[2]);
+          if (!title) continue;
+
+          const dateMatch = card.match(/<span[^>]*class="[^"]*\bdate\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+          const isoDate = dateMatch ? parseGermanDateToIso(stripHtmlTags(dateMatch[1])) : null;
+          if (!isoDate || !isWithinFilmStartsDisplayWindow(isoDate)) continue;
+
+          const infoBlock =
+            card.match(/<div[^>]*class="[^"]*meta-body-info[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? '';
+          const genreTokens = Array.from(
+            infoBlock.matchAll(/<[^>]*dark-grey-link[^>]*>([\s\S]*?)<\/[^>]+>/gi)
+          )
+            .map((m) => stripHtmlTags(m[1]))
+            .filter(Boolean);
+
+          const dirBlock =
+            card.match(/<div[^>]*class="[^"]*meta-body-direction[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ??
+            '';
+          const director = Array.from(
+            dirBlock.matchAll(/<[^>]*dark-grey-link[^>]*>([\s\S]*?)<\/[^>]+>/gi)
+          )
+            .map((m) => stripHtmlTags(m[1]))
+            .filter(Boolean)
+            .join(', ');
+
+          const actorBlock =
+            card.match(/<div[^>]*class="[^"]*meta-body-actor[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ??
+            '';
+          const cast = Array.from(
+            actorBlock.matchAll(/<[^>]*dark-grey-link[^>]*>([\s\S]*?)<\/[^>]+>/gi)
+          )
+            .map((m) => stripHtmlTags(m[1]))
+            .filter(Boolean)
+            .slice(0, 5);
+
+          const synopsisRaw =
+            card.match(/<div[^>]*class="[^"]*content-txt[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ?? '';
+          const synopsis = stripHtmlTags(synopsisRaw);
+
+          const imgDataSrc = card.match(/<img[^>]*data-src="([^"]+)"/i)?.[1];
+          const imgSrc = card.match(/<img[^>]*class="[^"]*thumbnail-img[^"]*"[^>]*src="([^"]+)"/i)?.[1];
+          const rawPoster = imgDataSrc || (imgSrc && !imgSrc.startsWith('data:') ? imgSrc : undefined);
+          const posterUrl = rawPoster
+            ? rawPoster.startsWith('//')
+              ? `https:${rawPoster}`
+              : rawPoster
+            : undefined;
+
+          const genreText = genreTokens.length > 0 ? genreTokens.slice(0, 3).join(' · ') : 'Spielfilm';
+
+          results.push({
+            id: `film-${makeFilmSlug(title)}`,
+            title,
+            releaseDate: isoDate,
+            releaseDateDE: isoDate,
+            region: 'DE',
+            channel: 'Kino',
+            providerOrDistributor: 'Kino (Deutschland)',
+            genre: genreText,
+            fsk: 12,
+            director: director || undefined,
+            cast,
+            synopsis:
+              synopsis ||
+              `Kinostart in Deutschland ab ${isoDate.split('-').reverse().join('.')} (${genreText}).`,
+            posterUrl,
+            coverKey: inferCoverKeyForGenre(genreText),
+            sourceUrl: relHref.startsWith('http')
+              ? relHref
+              : `https://www.filmstarts.de${relHref.startsWith('/') ? '' : '/'}${relHref}`,
+            sourceLabel: 'FILMSTARTS.de',
+          });
+          pageItemsCount += 1;
+        }
+        if (pageItemsCount > 0) {
+          usedSources.push({ title: source.label, uri: source.url });
+        }
+      } catch {
+        // Nächste Seite versuchen
       }
-    } catch {
-      // Nächste Quelle versuchen
-    }
-  }
+    })
+  );
 
   return { items: results, sources: usedSources };
 }
@@ -13478,7 +13670,8 @@ async function fetchGeminiGroundedFilmStarts(): Promise<{
   try {
     const ai = getGeminiClient();
     const todayIso = new Date().toISOString().slice(0, 10);
-    const prompt = `Recherchiere über die Google-Suche die wichtigsten aktuellen und kommenden Filmstarts (Kino und Streaming) in Deutschland (DE) und Österreich (AT) rund um das heutige Datum ${todayIso} (diesen und nächsten Monat).
+    const maxHorizonIso = getCalendarFilmMaxDateIso(FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS);
+    const prompt = `Recherchiere über die Google-Suche die wichtigsten aktuellen und kommenden Filmstarts (Kino und Streaming) in Deutschland (DE) und Österreich (AT) für die nächsten 6 bis 8 Wochen vom ${todayIso} bis mindestens ${maxHorizonIso}.
 Antworte ausschließlich als valides JSON-Array ohne erklärenden Text davor oder danach. Jedes Objekt muss genau diese Felder haben:
 {
   "title": "Deutscher Filmtitel",
@@ -13493,7 +13686,7 @@ Antworte ausschließlich als valides JSON-Array ohne erklärenden Text davor ode
   "cast": ["Name 1", "Name 2"],
   "synopsis": "Kurze deutsche Beschreibung (1-2 Sätze)"
 }
-Gib 8 bis 14 reale, verifizierte Titel zurück.`;
+Gib 20 bis 35 reale, verifizierte Titel zurück, die gleichmäßig über alle kommenden 6 bis 8 Wochen verteilt sind (nicht nur die nächsten zwei Wochen).`;
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
@@ -13679,7 +13872,7 @@ function mergeFilmStartRecords(lists: FilmStartStoredRecord[]): FilmStartStoredR
   const todayStr = getTodayLocalIsoDate();
 
   return Array.from(byKey.values())
-    .filter((item) => isWithinReleaseDisplayWindow(item.releaseDate))
+    .filter((item) => isWithinFilmStartsDisplayWindow(item.releaseDate))
     .sort((a, b) => {
       const aUpcoming = a.releaseDate >= todayStr;
       const bUpcoming = b.releaseDate >= todayStr;
@@ -13693,10 +13886,11 @@ function mergeFilmStartRecords(lists: FilmStartStoredRecord[]): FilmStartStoredR
 }
 
 async function fetchAndPersistFilmStartsFromInternet(): Promise<FilmStartsStore> {
-  const [deResult, atResult, appleResult, geminiResult] = await Promise.all([
+  const [deResult, atResult, appleResult, tmdbResult, geminiResult] = await Promise.all([
     fetchFilmstartsDeReleases(),
     fetchUncutAtReleases(),
     fetchAppleStoreFilmReleases(),
+    fetchTmdbFilmStartsReleases(),
     fetchGeminiGroundedFilmStarts(),
   ]);
 
@@ -13704,6 +13898,7 @@ async function fetchAndPersistFilmStartsFromInternet(): Promise<FilmStartsStore>
     ...geminiResult.items,
     ...deResult.items,
     ...atResult.items,
+    ...tmdbResult.items,
     ...appleResult.items,
   ]);
 
@@ -13717,6 +13912,7 @@ async function fetchAndPersistFilmStartsFromInternet(): Promise<FilmStartsStore>
     ...geminiResult.sources,
     ...deResult.sources,
     ...atResult.sources,
+    ...tmdbResult.sources,
     ...appleResult.sources,
   ];
   const seenSourceUrls = new Set<string>();
@@ -13729,7 +13925,11 @@ async function fetchAndPersistFilmStartsFromInternet(): Promise<FilmStartsStore>
   }
 
   const hasGemini = geminiResult.items.length > 0;
-  const hasWeb = deResult.items.length > 0 || atResult.items.length > 0 || appleResult.items.length > 0;
+  const hasWeb =
+    deResult.items.length > 0 ||
+    atResult.items.length > 0 ||
+    tmdbResult.items.length > 0 ||
+    appleResult.items.length > 0;
   const fetchMethod: FilmStartsStore['fetchMethod'] =
     hasGemini && hasWeb ? 'mixed' : hasGemini ? 'gemini-search' : 'live-web';
 
@@ -13825,7 +14025,7 @@ function syncFilmStartAlerts(username: string, fetchWarning: string | null = nul
     .filter(
       (rel) =>
         normalizeFskLimit(rel.fsk, 12) <= userFskLimit &&
-        isWithinReleaseDisplayWindow(rel.releaseDate)
+        isWithinFilmStartsDisplayWindow(rel.releaseDate)
     )
     .sort((a, b) => {
       const aUpcoming = a.releaseDate >= todayStr;
@@ -13907,13 +14107,19 @@ app.get('/api/nas/filmstarts', requireNasAuth, async (req: AuthedRequest, res: R
     fetchMethod: 'cache',
   });
 
-  // Beim ersten Öffnen (oder falls Cache > 6h alt) automatisch live aus dem Internet laden
+  // Beim ersten Öffnen, falls Cache > 6h alt oder noch nicht mind. 6 Wochen abdeckt -> automatisch live laden
   const cacheAgeMs = existing.lastFetchedAt
     ? Date.now() - Date.parse(existing.lastFetchedAt)
     : Number.POSITIVE_INFINITY;
+  const lacksExtendedRange = !hasExtendedFilmStartsCoverage(existing.releases);
   let fetchWarning: string | null = null;
 
-  if (existing.releases.length === 0 || Number.isNaN(cacheAgeMs) || cacheAgeMs > 6 * 60 * 60 * 1000) {
+  if (
+    existing.releases.length === 0 ||
+    Number.isNaN(cacheAgeMs) ||
+    cacheAgeMs > 6 * 60 * 60 * 1000 ||
+    lacksExtendedRange
+  ) {
     try {
       await fetchAndPersistFilmStartsFromInternet();
     } catch (err) {

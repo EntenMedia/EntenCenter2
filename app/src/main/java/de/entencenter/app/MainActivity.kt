@@ -409,6 +409,9 @@ class MainActivity : ComponentActivity() {
         nativeVideoContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -416,6 +419,8 @@ class MainActivity : ComponentActivity() {
         }
         nativeAspectFrame = AspectRatioFrameLayout(this).apply {
             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -423,6 +428,8 @@ class MainActivity : ComponentActivity() {
             )
         }
         nativeTextureView = TextureView(this).apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -648,15 +655,7 @@ class MainActivity : ComponentActivity() {
                     backLongPressTriggered = false
                     return
                 }
-                if (handleBackStopAndReleasePlayer()) {
-                    return
-                }
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
-                }
+                dispatchSingleStepBackToWebView(allowActivityExitFallback = true)
             }
         })
 
@@ -1028,6 +1027,33 @@ class MainActivity : ComponentActivity() {
         return false
     }
 
+    private fun dispatchSingleStepBackToWebView(allowActivityExitFallback: Boolean) {
+        if (customView != null) {
+            hideCustomView()
+            return
+        }
+        if (!::webView.isInitialized || isDestroyed || isFinishing) {
+            if (allowActivityExitFallback && !isFinishing) {
+                finish()
+            }
+            return
+        }
+        val js =
+            "(function(){try{if(typeof window.__entencenterHandleTvBackStep==='function'){return Boolean(window.__entencenterHandleTvBackStep());}}catch(e){}return false;})()"
+        webView.evaluateJavascript(js) { rawResult ->
+            if (isDestroyed || isFinishing) return@evaluateJavascript
+            val handled = rawResult?.trim() == "true"
+            if (!handled && allowActivityExitFallback) {
+                val isTvDevice = getCachedTvDeviceFlags().first
+                if (!isTvDevice && ::webView.isInitialized && webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    finish()
+                }
+            }
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val isTvDevice = getCachedTvDeviceFlags().first
         val isTvBackKey =
@@ -1049,9 +1075,7 @@ class MainActivity : ComponentActivity() {
                     }
                     backLongPressRunnable = runnable
                     mainHandler.postDelayed(runnable, longPressTimeoutMs)
-                    if (handleBackStopAndReleasePlayer()) {
-                        return true
-                    }
+                    return true
                 } else {
                     if (backLongPressTriggered) {
                         return true
@@ -1062,26 +1086,27 @@ class MainActivity : ComponentActivity() {
                     ) {
                         backLongPressTriggered = true
                         triggerQuickJumpToEntenTheke()
-                        return true
                     }
+                    return true
                 }
             } else if (event.action == KeyEvent.ACTION_UP) {
                 val wasLongPress = backLongPressTriggered
                 cancelBackLongPressTimer()
                 backKeyDownTracking = false
                 backLongPressTriggered = false
-                if (wasLongPress) {
-                    return true
+                if (!wasLongPress) {
+                    dispatchSingleStepBackToWebView(allowActivityExitFallback = true)
                 }
+                return true
             }
         } else if (
             event.action == KeyEvent.ACTION_DOWN &&
             event.repeatCount == 0 &&
-            (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_ESCAPE)
+            event.keyCode == KeyEvent.KEYCODE_ESCAPE &&
+            customView != null
         ) {
-            if (handleBackStopAndReleasePlayer()) {
-                return true
-            }
+            hideCustomView()
+            return true
         }
 
         if (
@@ -1125,7 +1150,6 @@ class MainActivity : ComponentActivity() {
                 event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
         if (
             event.action == KeyEvent.ACTION_DOWN &&
-            !nativeVideoActive &&
             customView == null &&
             ::webView.isInitialized &&
             !webView.hasFocus() &&
@@ -3007,6 +3031,9 @@ class MainActivity : ComponentActivity() {
                 nativeVideoContainer.visibility = View.VISIBLE
                 rootContainer.setBackgroundColor(Color.BLACK)
                 webView.setBackgroundColor(Color.TRANSPARENT)
+                if (!webView.hasFocus()) {
+                    webView.requestFocus()
+                }
 
                 player.setMediaItem(buildMediaItemForNativePlayback(url, safeMime))
                 player.playbackParameters = PlaybackParameters(playbackRate)

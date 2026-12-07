@@ -223,14 +223,29 @@ export const TvQrInputModal: React.FC<TvQrInputModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
+    const win = window as Window & {
+      __entencenterTvQrBackStep?: () => boolean;
+      __entencenterUnifiedBackCaptureActive?: boolean;
+    };
+    const backHandler = () => {
+      onClose();
+      return true;
+    };
+    win.__entencenterTvQrBackStep = backHandler;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === 'BrowserBack' || e.key === 'GoBack') {
+        if (win.__entencenterUnifiedBackCaptureActive) return;
         e.preventDefault();
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      if (win.__entencenterTvQrBackStep === backHandler) {
+        delete win.__entencenterTvQrBackStep;
+      }
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [open, onClose]);
 
   if (!open) return null;
