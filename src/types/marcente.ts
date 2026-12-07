@@ -969,6 +969,7 @@ export type PlayerEqualizerPresetId =
 
 export interface UserPreferences {
   theme: ThemePresetId;
+  tvTheme?: ThemePresetId | null;
   customTheme?: CustomThemeSettings;
   autoTheme?: AutoThemeConfig;
   homeSectionOrder: HomeRowKey[];
@@ -1002,6 +1003,7 @@ export interface UserPreferences {
   filmNotificationMode?: FilmNotificationMode;
   batterySaver?: BatterySaverConfig;
   photoSlideshow?: PhotoSlideshowOptions;
+  updatedAt?: string;
 }
 
 export function resolveCalendarNotificationSettings(

@@ -165,15 +165,15 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
 
   const deviceBannerText = isTvDevice
     ? isGoogleTv
-      ? 'Google TV / Android TV erkannt — TV-Upscaling-Option verfügbar (Standard: Aus).'
+      ? 'Google TV / Android TV erkannt — Änderungen gelten hier sofort und werden synchronisiert.'
       : isAndroidTv
-        ? 'Android TV erkannt — TV-Upscaling-Option verfügbar (Standard: Aus).'
-        : 'Fernseher-Modus erkannt — TV-Upscaling-Option verfügbar (Standard: Aus).'
+        ? 'Android TV erkannt — Änderungen gelten hier sofort und werden synchronisiert.'
+        : 'Fernseher-Modus erkannt — Änderungen gelten hier sofort und werden synchronisiert.'
     : deviceMode === 'tablet'
-      ? 'Tablet erkannt — Leichte, akkuschonende Bildverbesserung verfügbar (Standard: Aus).'
+      ? 'Tablet erkannt — Alle Einstellungen inkl. Android TV / Google TV Upscaling lassen sich hier direkt festlegen und synchronisieren.'
       : deviceMode === 'mobile'
-        ? 'Smartphone erkannt — Leichte, akkuschonende Bildverbesserung verfügbar (Standard: Aus).'
-        : 'Desktop / Kino-Modus erkannt — Leichte Bildverbesserung verfügbar (TV-Upscaling erscheint auf Android TV / Google TV).';
+        ? 'Smartphone erkannt — Alle Einstellungen inkl. Android TV / Google TV Upscaling lassen sich hier direkt festlegen und synchronisieren.'
+        : 'Desktop / Kino-Modus erkannt — Alle Einstellungen inkl. Android TV / Google TV Upscaling lassen sich hier direkt festlegen und synchronisieren.';
 
   const DeviceIcon =
     deviceMode === 'tv'
@@ -183,6 +183,221 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
         : deviceMode === 'mobile'
           ? Smartphone
           : Monitor;
+
+  const tvUpscalingCard = (
+    <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3.5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+          <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 className="text-xs sm:text-sm font-semibold text-white">
+                TV-Upscaling / Upsampling (Android TV &amp; Google TV)
+              </h4>
+              <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold border bg-[#121722] border-slate-700 text-sky-300">
+                {isTvDevice ? 'Auf diesem TV aktiv' : 'Gilt für TV-Geräte'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                  tvUpscalingEnabled
+                    ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
+                    : 'bg-[#121722] border-slate-700 text-slate-400'
+                }`}
+              >
+                {tvUpscalingEnabled ? 'Aktiv (Manuell)' : 'Aus (Standard)'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+              Hebt die Wiedergabe auf Android TV / Google TV auf die nächsthöhere Stufe an
+              (z. B. 720p → 1080p oder 1080p → 4K) mittels leichtem Schärfe- oder Glättungsfilter
+              inkl. Rückfalloption. Kann von jedem Gerät aus festgelegt werden.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          role="switch"
+          aria-checked={tvUpscalingEnabled}
+          disabled={saving}
+          onClick={() =>
+            onUpdateSettings(
+              { playerTvUpscalingEnabled: !tvUpscalingEnabled },
+              !tvUpscalingEnabled
+                ? 'TV-Upscaling auf nächsthöhere Stufe manuell aktiviert.'
+                : 'TV-Upscaling deaktiviert.'
+            )
+          }
+          className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            tvUpscalingEnabled
+              ? 'bg-amber-400 border-amber-300 text-slate-950'
+              : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+          }`}
+        >
+          {tvUpscalingEnabled ? 'Ein · Ausschalten' : 'Aus · Einschalten'}
+        </button>
+      </div>
+
+      <div className="space-y-2 pt-1">
+        <p className="text-[11px] font-medium text-slate-300">
+          Upscaling-Filter (mit automatischer Rückfalloption)
+        </p>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          {[
+            {
+              id: 'sharpen' as const,
+              title: 'Schärfe-Filter',
+              desc: 'Leichte Kontur- & Detailschärfung',
+            },
+            {
+              id: 'smooth' as const,
+              title: 'Glättungsfilter',
+              desc: 'Sanfte Kompressions-Glättung',
+            },
+            {
+              id: 'fallback' as const,
+              title: 'Rückfalloption',
+              desc: 'Sicherer Basis-Kontrastfilter',
+            },
+          ].map((opt) => {
+            const active = tvUpscalingFilter === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={saving}
+                onClick={() =>
+                  onUpdateSettings(
+                    { playerTvUpscalingFilter: opt.id },
+                    `TV-Upscaling-Filter auf „${opt.title}“ gesetzt.`
+                  )
+                }
+                className={`p-2.5 rounded-xl border text-left transition-colors ${
+                  active
+                    ? 'bg-amber-400/15 border-amber-400 text-white'
+                    : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300'
+                }`}
+              >
+                <p className="text-xs font-semibold">{opt.title}</p>
+                <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</p>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {isTvDevice && tvUpscalingEnabled && filterFallbackNotice && (
+        <div className="p-2.5 rounded-lg bg-[#121722] border border-amber-400/40 text-[11px] text-amber-200">
+          {filterFallbackNotice}
+        </div>
+      )}
+    </div>
+  );
+
+  const mobileEnhanceCard = (
+    <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3.5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+          <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 className="text-xs sm:text-sm font-semibold text-white">
+                Leichte Bildverbesserung (Tablet, Smartphone &amp; Desktop)
+              </h4>
+              <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold border bg-[#121722] border-slate-700 text-slate-300">
+                {!isTvDevice ? 'Auf diesem Gerät aktiv' : 'Für Mobilgeräte & Desktop'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                  mobileEnhanceEnabled
+                    ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
+                    : 'bg-[#121722] border-slate-700 text-slate-400'
+                }`}
+              >
+                {mobileEnhanceEnabled ? 'Aktiv (Manuell)' : 'Aus (Standard)'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+              {isMobileOrTablet
+                ? 'Hebt Schärfe oder Kontrast auf Smartphones und Tablets nur dezent an — hardwarebeschleunigt, ohne Akku und Prozessor stark zu belasten.'
+                : 'Hebt Schärfe oder Kontrast auf Tablets, Smartphones und Desktop dezent an (akkuschonend).'}
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          role="switch"
+          aria-checked={mobileEnhanceEnabled}
+          disabled={saving}
+          onClick={() =>
+            onUpdateSettings(
+              { playerMobileEnhanceEnabled: !mobileEnhanceEnabled },
+              !mobileEnhanceEnabled
+                ? 'Leichte Bildverbesserung manuell aktiviert.'
+                : 'Leichte Bildverbesserung deaktiviert.'
+            )
+          }
+          className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            mobileEnhanceEnabled
+              ? 'bg-amber-400 border-amber-300 text-slate-950'
+              : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+          }`}
+        >
+          {mobileEnhanceEnabled ? 'Ein · Ausschalten' : 'Aus · Einschalten'}
+        </button>
+      </div>
+
+      <div className="space-y-2 pt-1">
+        <p className="text-[11px] font-medium text-slate-300">
+          Art der leichten Bildverbesserung
+        </p>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {[
+            {
+              id: 'sharpen' as const,
+              title: 'Dezente Schärfe',
+              desc: 'Leichte Konturbetonung ohne CPU-Pixel-Schleifen',
+            },
+            {
+              id: 'contrast' as const,
+              title: 'Dezenter Kontrast',
+              desc: 'Sanfte Kontrast- und Klarheitsanhebung (akku-schonend)',
+            },
+          ].map((opt) => {
+            const active = mobileEnhanceFilter === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={saving}
+                onClick={() =>
+                  onUpdateSettings(
+                    { playerMobileEnhanceFilter: opt.id },
+                    `Leichte Bildverbesserung auf „${opt.title}“ gesetzt.`
+                  )
+                }
+                className={`p-2.5 rounded-xl border text-left transition-colors ${
+                  active
+                    ? 'bg-amber-400/15 border-amber-400 text-white'
+                    : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300'
+                }`}
+              >
+                <p className="text-xs font-semibold">{opt.title}</p>
+                <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</p>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {!isTvDevice && mobileEnhanceEnabled && filterFallbackNotice && (
+        <div className="p-2.5 rounded-lg bg-[#121722] border border-amber-400/40 text-[11px] text-amber-200">
+          {filterFallbackNotice}
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div className={compact ? 'space-y-4' : 'space-y-5'}>
@@ -261,212 +476,17 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
         </div>
       )}
 
-      {/* Bildverarbeitung / Upscaling (Standardmäßig Aus — manuelle Aktivierung) */}
+      {/* Bildverarbeitung / Upscaling (für alle Geräte geräteunabhängig konfigurierbar) */}
       {isTvDevice ? (
-        <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3.5">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-              <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h4 className="text-xs sm:text-sm font-semibold text-white">
-                    Upscaling auf nächsthöhere Stufe
-                  </h4>
-                  <span
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
-                      tvUpscalingEnabled
-                        ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
-                        : 'bg-[#121722] border-slate-700 text-slate-400'
-                    }`}
-                  >
-                    {tvUpscalingEnabled ? 'Aktiv (Manuell)' : 'Aus (Standard)'}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                  Hebt die Wiedergabe auf Android TV / Google TV auf die nächsthöhere Stufe an
-                  (z. B. 720p → 1080p oder 1080p → 4K) mittels leichtem Schärfe- oder Glättungsfilter
-                  inkl. Rückfalloption.
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              role="switch"
-              aria-checked={tvUpscalingEnabled}
-              disabled={saving}
-              onClick={() =>
-                onUpdateSettings(
-                  { playerTvUpscalingEnabled: !tvUpscalingEnabled },
-                  !tvUpscalingEnabled
-                    ? 'TV-Upscaling auf nächsthöhere Stufe manuell aktiviert.'
-                    : 'TV-Upscaling deaktiviert.'
-                )
-              }
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                tvUpscalingEnabled
-                  ? 'bg-amber-400 border-amber-300 text-slate-950'
-                  : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
-              }`}
-            >
-              {tvUpscalingEnabled ? 'Ein · Ausschalten' : 'Aus · Einschalten'}
-            </button>
-          </div>
-
-          <div className="space-y-2 pt-1">
-            <p className="text-[11px] font-medium text-slate-300">
-              Upscaling-Filter (mit automatischer Rückfalloption)
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              {[
-                {
-                  id: 'sharpen' as const,
-                  title: 'Schärfe-Filter',
-                  desc: 'Leichte Kontur- & Detailschärfung',
-                },
-                {
-                  id: 'smooth' as const,
-                  title: 'Glättungsfilter',
-                  desc: 'Sanfte Kompressions-Glättung',
-                },
-                {
-                  id: 'fallback' as const,
-                  title: 'Rückfalloption',
-                  desc: 'Sicherer Basis-Kontrastfilter',
-                },
-              ].map((opt) => {
-                const active = tvUpscalingFilter === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    disabled={saving}
-                    onClick={() =>
-                      onUpdateSettings(
-                        { playerTvUpscalingFilter: opt.id },
-                        `TV-Upscaling-Filter auf „${opt.title}“ gesetzt.`
-                      )
-                    }
-                    className={`p-2.5 rounded-xl border text-left transition-colors ${
-                      active
-                        ? 'bg-amber-400/15 border-amber-400 text-white'
-                        : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300'
-                    }`}
-                  >
-                    <p className="text-xs font-semibold">{opt.title}</p>
-                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</p>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {tvUpscalingEnabled && filterFallbackNotice && (
-            <div className="p-2.5 rounded-lg bg-[#121722] border border-amber-400/40 text-[11px] text-amber-200">
-              {filterFallbackNotice}
-            </div>
-          )}
-        </div>
+        <>
+          {tvUpscalingCard}
+          {mobileEnhanceCard}
+        </>
       ) : (
-        <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3.5">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-              <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h4 className="text-xs sm:text-sm font-semibold text-white">
-                    Leichte Bildverbesserung
-                  </h4>
-                  <span
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
-                      mobileEnhanceEnabled
-                        ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
-                        : 'bg-[#121722] border-slate-700 text-slate-400'
-                    }`}
-                  >
-                    {mobileEnhanceEnabled ? 'Aktiv (Manuell)' : 'Aus (Standard)'}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                  {isMobileOrTablet
-                    ? 'Hebt Schärfe oder Kontrast auf Smartphones und Tablets nur dezent an — hardwarebeschleunigt, ohne Akku und Prozessor stark zu belasten.'
-                    : 'Hebt Schärfe oder Kontrast dezent an. Auf Android TV / Google TV steht an dieser Stelle das TV-Upscaling auf die nächsthöhere Stufe.'}
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              role="switch"
-              aria-checked={mobileEnhanceEnabled}
-              disabled={saving}
-              onClick={() =>
-                onUpdateSettings(
-                  { playerMobileEnhanceEnabled: !mobileEnhanceEnabled },
-                  !mobileEnhanceEnabled
-                    ? 'Leichte Bildverbesserung manuell aktiviert.'
-                    : 'Leichte Bildverbesserung deaktiviert.'
-                )
-              }
-              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                mobileEnhanceEnabled
-                  ? 'bg-amber-400 border-amber-300 text-slate-950'
-                  : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
-              }`}
-            >
-              {mobileEnhanceEnabled ? 'Ein · Ausschalten' : 'Aus · Einschalten'}
-            </button>
-          </div>
-
-          <div className="space-y-2 pt-1">
-            <p className="text-[11px] font-medium text-slate-300">
-              Art der leichten Bildverbesserung
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {[
-                {
-                  id: 'sharpen' as const,
-                  title: 'Dezente Schärfe',
-                  desc: 'Leichte Konturbetonung ohne CPU-Pixel-Schleifen',
-                },
-                {
-                  id: 'contrast' as const,
-                  title: 'Dezenter Kontrast',
-                  desc: 'Sanfte Kontrast- und Klarheitsanhebung (akku-schonend)',
-                },
-              ].map((opt) => {
-                const active = mobileEnhanceFilter === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    disabled={saving}
-                    onClick={() =>
-                      onUpdateSettings(
-                        { playerMobileEnhanceFilter: opt.id },
-                        `Leichte Bildverbesserung auf „${opt.title}“ gesetzt.`
-                      )
-                    }
-                    className={`p-2.5 rounded-xl border text-left transition-colors ${
-                      active
-                        ? 'bg-amber-400/15 border-amber-400 text-white'
-                        : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300'
-                    }`}
-                  >
-                    <p className="text-xs font-semibold">{opt.title}</p>
-                    <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">{opt.desc}</p>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {mobileEnhanceEnabled && filterFallbackNotice && (
-            <div className="p-2.5 rounded-lg bg-[#121722] border border-amber-400/40 text-[11px] text-amber-200">
-              {filterFallbackNotice}
-            </div>
-          )}
-        </div>
+        <>
+          {mobileEnhanceCard}
+          {tvUpscalingCard}
+        </>
       )}
 
       {/* Anzeigedauer der Bedienelemente */}

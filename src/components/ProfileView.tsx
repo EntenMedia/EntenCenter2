@@ -2128,19 +2128,40 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const persistPreferences = async (nextPrefs: UserPreferences, noticeText: string) => {
+    const stampedPrefs: UserPreferences = {
+      ...nextPrefs,
+      updatedAt: new Date().toISOString(),
+    };
     // Sofort lokal anwenden für unmittelbares visuelles Feedback
-    onPreferencesUpdated(nextPrefs);
+    onPreferencesUpdated(stampedPrefs);
     setPrefsError(null);
     if (isLocalFallbackToken(token)) {
       const { backendRoot, target } = resolveProfileBridgeContext();
       if (target) {
-        void writeFileToNasBridge({
-          ...target,
-          targetPath: `${backendRoot}/config/preferences-${user.username}.json`,
-          content: JSON.stringify(nextPrefs, null, 2),
-          contentType: 'application/json; charset=utf-8',
-        }).catch(() => null);
-        setPrefsNotice(`${noticeText} (In Storage-Bridge auf NAS & Gerät gespeichert)`);
+        const safeBridgeUser =
+          user.username.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+        setSavingPrefs(true);
+        try {
+          const bridgeRes = await writeFileToNasBridge({
+            ...target,
+            targetPath: `${backendRoot}/config/preferences-${safeBridgeUser}.json`,
+            content: JSON.stringify(stampedPrefs, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          });
+          if (!bridgeRes?.ok) {
+            setPrefsError(
+              'Einstellungen lokal gespeichert, konnten aber aktuell nicht in die NAS Storage-Bridge geschrieben werden.'
+            );
+            return;
+          }
+          setPrefsNotice(`${noticeText} (Auf NAS & Gerät gespeichert)`);
+        } catch {
+          setPrefsError(
+            'Einstellungen lokal gespeichert — NAS Storage-Bridge ist aktuell nicht erreichbar.'
+          );
+        } finally {
+          setSavingPrefs(false);
+        }
       } else {
         setPrefsNotice(`${noticeText} (Lokal auf diesem Gerät gespeichert)`);
       }
@@ -2154,7 +2175,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify(nextPrefs),
+        body: JSON.stringify(stampedPrefs),
       });
       if (!res.ok) {
         setPrefsError('Einstellungen konnten nicht auf dem NAS gespeichert werden.');
@@ -2368,6 +2389,27 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         },
       },
       `Design „${label}“ manuell aktiviert und gespeichert.`
+    );
+  };
+
+  const handleSelectTvTheme = (tvThemeId: ThemePresetId | null) => {
+    if (!tvThemeId) {
+      void persistPreferences(
+        {
+          ...preferences,
+          tvTheme: null,
+        },
+        'Android TV & Google TV übernehmen jetzt wieder das allgemeine Design.'
+      );
+      return;
+    }
+    const label = THEME_OPTIONS.find((t) => t.id === tvThemeId)?.name ?? tvThemeId;
+    void persistPreferences(
+      {
+        ...preferences,
+        tvTheme: tvThemeId,
+      },
+      `Design für Android TV & Google TV auf „${label}“ gesetzt und gespeichert.`
     );
   };
 
@@ -2839,6 +2881,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     void persistPreferences(
       {
         ...DEFAULT_USER_PREFERENCES,
+        ...(preferences.tvTheme ? { tvTheme: preferences.tvTheme } : {}),
         ...(preferences.tvHomeSectionOrder
           ? { tvHomeSectionOrder: preferences.tvHomeSectionOrder }
           : {}),
@@ -2864,6 +2907,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const resolvedActiveThemeLabel =
     THEME_OPTIONS.find((t) => t.id === autoThemeEval.targetTheme)?.name ??
     autoThemeEval.targetTheme;
+
+  const activeTvThemeLabel = preferences.tvTheme
+    ? (THEME_OPTIONS.find((t) => t.id === preferences.tvTheme)?.name ?? preferences.tvTheme)
+    : null;
 
   const activeThemeName = autoThemeEval.isAutoActive
     ? `Automatik (${autoThemeConfig.mode === 'location' ? 'Standort' : 'Zeit'}) · ${resolvedActiveThemeLabel}`
@@ -3530,7 +3577,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 Design &amp; Farbthema
               </h3>
               <p className="text-xs text-slate-400 truncate mt-0.5">
-                Aktives Design: <span className="text-amber-300 font-medium">{activeThemeName}</span>{' '}
+                Aktives Design: <span className="text-amber-300 font-medium">{activeThemeName}</span>
+                {activeTvThemeLabel ? (
+                  <>
+                    {' '}
+                    · TV: <span className="text-sky-300 font-medium">{activeTvThemeLabel}</span>
+                  </>
+                ) : null}{' '}
                 · {THEME_OPTIONS.length} Themen verfügbar
               </p>
             </div>
@@ -3550,9 +3603,104 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         {openSections.theme && (
           <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-5">
             <p className="text-xs text-slate-400">
-              Passe Hintergrund, Kartenoberflächen und Akzentfarbe manuell an oder aktiviere die
-              automatische Tag-/Nacht-Umschaltung nach Systemzeit oder Gerätestandort.
+              Passe Hintergrund, Kartenoberflächen und Akzentfarbe manuell an, lege optional ein
+              eigenes Design speziell für Android TV &amp; Google TV fest oder aktiviere die
+              automatische Tag-/Nacht-Umschaltung. Alle Änderungen werden zwischen deinen Geräten
+              synchronisiert.
             </p>
+
+            {/* Separates Design speziell für Android TV & Google TV (von jedem Gerät aus einstellbar) */}
+            <div className="rounded-xl bg-[#0B0E14]/70 border border-slate-800/80 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0">
+                  <span className="w-9 h-9 rounded-xl bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                    <Tv className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h4 className="font-display text-xs sm:text-sm font-semibold text-white">
+                      Design für Android TV &amp; Google TV (geräteunabhängig festlegen)
+                    </h4>
+                    <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                      Standardmäßig übernimmt dein Fernseher dein allgemeines Design. Optional kannst
+                      du hier (z. B. direkt vom Tablet) ein eigenes Design nur für Android TV &amp;
+                      Google TV wählen.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingPrefs}
+                  onClick={() => handleSelectTvTheme(null)}
+                  aria-pressed={!preferences.tvTheme}
+                  className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    !preferences.tvTheme
+                      ? 'bg-amber-400 border-amber-300 text-slate-950'
+                      : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  {!preferences.tvTheme
+                    ? 'Übernimmt allgemeines Design (Aktiv)'
+                    : 'Allgemeines Design übernehmen'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {THEME_OPTIONS.filter(
+                  (t) => t.id !== 'light' && t.id !== 'high-contrast'
+                ).map((themeOpt) => {
+                  const isTvSelected = preferences.tvTheme === themeOpt.id;
+                  const designGroupLabel =
+                    themeOpt.group === 'design3'
+                      ? 'Design 3'
+                      : themeOpt.group === 'design2'
+                        ? 'Design 2'
+                        : 'Design 1';
+                  return (
+                    <button
+                      key={`tv_theme_${themeOpt.id}`}
+                      type="button"
+                      disabled={savingPrefs}
+                      onClick={() => handleSelectTvTheme(themeOpt.id)}
+                      aria-pressed={isTvSelected}
+                      className={`p-3 rounded-xl border text-left flex items-center justify-between gap-2.5 transition-colors ${
+                        isTvSelected
+                          ? 'bg-amber-400/15 border-amber-400 text-white'
+                          : 'bg-[#121722] hover:bg-slate-800/80 border-slate-800 text-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className="flex items-center gap-1 p-1 rounded-md border border-slate-700/80 shrink-0"
+                          style={{ backgroundColor: themeOpt.bgHex }}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: themeOpt.surfaceHex }}
+                          />
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: themeOpt.accentHex }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {themeOpt.name}
+                          </p>
+                          <p className="text-[10px] text-slate-400 truncate">
+                            {designGroupLabel} · {themeOpt.description}
+                          </p>
+                        </div>
+                      </div>
+                      {isTvSelected && (
+                        <span className="text-[10px] font-semibold text-amber-300 shrink-0">
+                          TV Aktiv
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
 
             {/* Automatische Theme-Umschaltung (Systemzeit & Gerätestandort) */}
             <div className="rounded-xl bg-[#0B0E14]/70 border border-slate-800/80 p-4 space-y-4">
@@ -5289,10 +5437,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   ? 'Dauerhaft'
                   : `${currentControlsTimeoutSec} Sek.`}{' '}
                 · Zurück: {formatPlayerSeekDurationLabel(currentSeekBackwardSec)} · Vor:{' '}
-                {formatPlayerSeekDurationLabel(currentSeekForwardSec)} ·{' '}
-                {playerDeviceMode === 'tv'
-                  ? `TV-Upscaling: ${preferences.playerTvUpscalingEnabled === true ? 'Ein' : 'Aus'}`
-                  : `Bildverbesserung: ${preferences.playerMobileEnhanceEnabled === true ? 'Ein' : 'Aus'}`}
+                {formatPlayerSeekDurationLabel(currentSeekForwardSec)} · TV-Upscaling:{' '}
+                {preferences.playerTvUpscalingEnabled === true ? 'Ein' : 'Aus'} · Bildverbesserung:{' '}
+                {preferences.playerMobileEnhanceEnabled === true ? 'Ein' : 'Aus'}
               </p>
             </div>
           </div>

@@ -610,6 +610,7 @@ interface BatterySaverConfigRecord {
 
 interface UserPreferencesRecord {
   theme: ThemePresetId;
+  tvTheme?: ThemePresetId | null;
   customTheme?: CustomThemeSettingsRecord;
   autoTheme?: AutoThemeConfigRecord;
   homeSectionOrder: HomeRowKey[];
@@ -654,6 +655,7 @@ interface UserPreferencesRecord {
     musicItemId?: string | null;
     musicVolume?: number;
   };
+  updatedAt?: string;
 }
 
 const DEFAULT_DESIGN1_PALETTE: CustomThemePaletteRecord = {
@@ -965,6 +967,8 @@ function normalizeHiddenHomeSections(
 function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): UserPreferencesRecord {
   const theme: ThemePresetId =
     input?.theme && VALID_THEMES.has(input.theme) ? input.theme : 'cinema-amber';
+  const tvTheme: ThemePresetId | undefined =
+    input?.tvTheme && VALID_THEMES.has(input.tvTheme) ? input.tvTheme : undefined;
   const ordered = normalizeHomeSectionOrder(input?.homeSectionOrder, false);
   const hiddenHomeSections = normalizeHiddenHomeSections(input?.hiddenHomeSections, false);
   const tvHomeSectionOrder =
@@ -1079,8 +1083,14 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
         ? Math.round(rawAutoNextSec)
         : 10;
 
+  const updatedAt =
+    typeof input?.updatedAt === 'string' && input.updatedAt.trim().length > 0
+      ? input.updatedAt.trim().slice(0, 64)
+      : undefined;
+
   return {
     theme,
+    ...(tvTheme ? { tvTheme } : {}),
     customTheme: sanitizeCustomTheme(input?.customTheme),
     autoTheme: sanitizeAutoTheme(input?.autoTheme, theme),
     homeSectionOrder: ordered,
@@ -1114,6 +1124,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     filmNotificationMode,
     batterySaver: sanitizeBatterySaverConfig(input?.batterySaver),
     photoSlideshow: sanitizePhotoSlideshowOptions(input?.photoSlideshow),
+    ...(updatedAt ? { updatedAt } : {}),
   };
 }
 
@@ -5988,8 +5999,15 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
   const body = req.body as Partial<UserPreferencesRecord>;
   const store = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
   const existing = store.users[username];
+  const nowIso = new Date().toISOString();
   const merged = sanitizePreferences({
     theme: body.theme ?? existing?.theme,
+    tvTheme:
+      body.tvTheme === null
+        ? null
+        : body.tvTheme !== undefined
+          ? body.tvTheme
+          : existing?.tvTheme,
     customTheme: body.customTheme ?? existing?.customTheme,
     autoTheme: body.autoTheme !== undefined ? body.autoTheme : existing?.autoTheme,
     homeSectionOrder: body.homeSectionOrder ?? existing?.homeSectionOrder,
@@ -6102,12 +6120,15 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.batterySaver !== undefined ? body.batterySaver : existing?.batterySaver,
     photoSlideshow:
       body.photoSlideshow !== undefined ? body.photoSlideshow : existing?.photoSlideshow,
+    updatedAt: nowIso,
   });
   store.users[username] = merged;
   writeJsonAtomic('preferences.json', store);
   syncUserProfileDataSnapshot(username);
+  bumpNasSyncRevision('preferences', username);
   appendWal('USER_PREFERENCES_UPDATED', username, {
     theme: merged.theme,
+    ...(merged.tvTheme ? { tvTheme: merged.tvTheme } : {}),
     autoThemeMode: merged.autoTheme?.mode ?? 'off',
     homeSectionOrder: merged.homeSectionOrder,
     hiddenHomeSections: merged.hiddenHomeSections,
@@ -6141,6 +6162,7 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
   if (body.filmNotificationMode !== undefined) {
     syncFilmStartAlerts(username);
   }
+  broadcastNasStatus('nas:preferences_updated', username);
   res.json(merged);
 });
 
@@ -17010,13 +17032,27 @@ const nasStatusClients = new Set<WebSocket>();
 const nasStatusClientUsers = new WeakMap<WebSocket, string>();
 let serverCatalogUpdatedAt = new Date().toISOString();
 const serverHistoryUpdatedAtByUser = new Map<string, string>();
+const serverPreferencesUpdatedAtByUser = new Map<string, string | null>();
 
-function bumpNasSyncRevision(kind: 'catalog' | 'history', username?: string): void {
+function getServerPreferencesUpdatedAt(username?: string): string | null {
+  if (!username) return null;
+  if (serverPreferencesUpdatedAtByUser.has(username)) {
+    return serverPreferencesUpdatedAtByUser.get(username) ?? null;
+  }
+  const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const initialTs = prefsStore.users[username]?.updatedAt ?? null;
+  serverPreferencesUpdatedAtByUser.set(username, initialTs);
+  return initialTs;
+}
+
+function bumpNasSyncRevision(kind: 'catalog' | 'history' | 'preferences', username?: string): void {
   const nowIso = new Date().toISOString();
   if (kind === 'catalog') {
     serverCatalogUpdatedAt = nowIso;
-  } else if (username) {
+  } else if (kind === 'history' && username) {
     serverHistoryUpdatedAtByUser.set(username, nowIso);
+  } else if (kind === 'preferences' && username) {
+    serverPreferencesUpdatedAtByUser.set(username, nowIso);
   }
 }
 
@@ -17035,6 +17071,7 @@ function buildNasStatusPayload(username?: string) {
     catalogCount: catalog.length,
     catalogUpdatedAt: serverCatalogUpdatedAt,
     historyUpdatedAt: username ? (serverHistoryUpdatedAtByUser.get(username) ?? null) : null,
+    preferencesUpdatedAt: getServerPreferencesUpdatedAt(username),
     syncMode: settings.syncMode,
     lastScanTimestamp: settings.lastScanTimestamp,
     userDataStorageMode: settings.userDataStorage?.mode ?? 'nas',
@@ -17045,12 +17082,15 @@ function buildNasStatusPayload(username?: string) {
   };
 }
 
-function broadcastNasStatus(eventType: string): void {
+function broadcastNasStatus(eventType: string, targetUsername?: string): void {
   if (nasStatusClients.size === 0) return;
   const cachedByUser = new Map<string, string>();
   for (const client of nasStatusClients) {
     if (client.readyState === WebSocket.OPEN) {
       const clientUser = nasStatusClientUsers.get(client) ?? '';
+      if (targetUsername && clientUser !== targetUsername) {
+        continue;
+      }
       let serialized = cachedByUser.get(clientUser);
       if (!serialized) {
         serialized = JSON.stringify({

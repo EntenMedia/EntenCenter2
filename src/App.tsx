@@ -120,6 +120,7 @@ import {
   SleepTimerMode,
   SmartHomeRemoteState,
   SyncMode,
+  ThemePresetId,
   toLegacyCalendarNotificationMode,
   UserPreferences,
   WatchStatistics,
@@ -483,6 +484,146 @@ const SESSION_STORAGE_KEY = 'entencenter_auth_session';
 const LEGACY_SESSION_STORAGE_KEY = 'marcente_auth_session';
 const PREFS_STORAGE_KEY = 'entencenter_user_preferences';
 const LEGACY_PREFS_STORAGE_KEY = 'marcente_user_preferences';
+const PREFS_UPDATED_AT_STORAGE_KEY = 'entencenter_user_preferences_updated_at';
+
+function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): UserPreferences {
+  if (!parsed || typeof parsed !== 'object') {
+    return DEFAULT_USER_PREFERENCES;
+  }
+  const theme: ThemePresetId = parsed.theme ?? DEFAULT_USER_PREFERENCES.theme;
+  const tvTheme: ThemePresetId | undefined =
+    typeof parsed.tvTheme === 'string' && parsed.tvTheme.trim().length > 0
+      ? (parsed.tvTheme as ThemePresetId)
+      : undefined;
+  return {
+    theme,
+    ...(tvTheme ? { tvTheme } : {}),
+    customTheme: parsed.customTheme
+      ? {
+          activeFor:
+            parsed.customTheme.activeFor === 'design1' ||
+            parsed.customTheme.activeFor === 'design2' ||
+            parsed.customTheme.activeFor === 'design3'
+              ? parsed.customTheme.activeFor
+              : 'none',
+          design1: {
+            ...DEFAULT_CUSTOM_THEME_SETTINGS.design1,
+            ...(parsed.customTheme.design1 ?? {}),
+          },
+          design2: {
+            ...DEFAULT_CUSTOM_THEME_SETTINGS.design2,
+            ...(parsed.customTheme.design2 ?? {}),
+          },
+          design3: {
+            ...DEFAULT_CUSTOM_THEME_SETTINGS.design3,
+            ...(parsed.customTheme.design3 ?? {}),
+          },
+        }
+      : DEFAULT_CUSTOM_THEME_SETTINGS,
+    autoTheme: normalizeAutoThemeConfig(
+      parsed.autoTheme ?? DEFAULT_AUTO_THEME_CONFIG,
+      theme
+    ),
+    homeSectionOrder:
+      Array.isArray(parsed.homeSectionOrder) && parsed.homeSectionOrder.length > 0
+        ? parsed.homeSectionOrder
+        : DEFAULT_USER_PREFERENCES.homeSectionOrder,
+    hiddenHomeSections: Array.isArray(parsed.hiddenHomeSections)
+      ? parsed.hiddenHomeSections
+      : DEFAULT_USER_PREFERENCES.hiddenHomeSections,
+    tvHomeSectionOrder:
+      Array.isArray(parsed.tvHomeSectionOrder) && parsed.tvHomeSectionOrder.length > 0
+        ? parsed.tvHomeSectionOrder
+        : undefined,
+    tvHiddenHomeSections: Array.isArray(parsed.tvHiddenHomeSections)
+      ? parsed.tvHiddenHomeSections
+      : undefined,
+    showHomeCategoryTabs: parsed.showHomeCategoryTabs === true,
+    showHomeFilterSearch: parsed.showHomeFilterSearch === true,
+    showHeaderDpadIndicator: parsed.showHeaderDpadIndicator === true,
+    audioPlayerMode:
+      parsed.audioPlayerMode === 'external' ? 'external' : DEFAULT_USER_PREFERENCES.audioPlayerMode,
+    duckAssistantEnabled: parsed.duckAssistantEnabled !== false,
+    playerControlsTimeoutSec:
+      typeof parsed.playerControlsTimeoutSec === 'number' && parsed.playerControlsTimeoutSec >= 0
+        ? parsed.playerControlsTimeoutSec
+        : DEFAULT_USER_PREFERENCES.playerControlsTimeoutSec,
+    playerSeekBackwardSec:
+      typeof parsed.playerSeekBackwardSec === 'number' && parsed.playerSeekBackwardSec >= 5
+        ? parsed.playerSeekBackwardSec
+        : DEFAULT_USER_PREFERENCES.playerSeekBackwardSec,
+    playerSeekForwardSec:
+      typeof parsed.playerSeekForwardSec === 'number' && parsed.playerSeekForwardSec >= 5
+        ? parsed.playerSeekForwardSec
+        : DEFAULT_USER_PREFERENCES.playerSeekForwardSec,
+    playerTvUpscalingEnabled: parsed.playerTvUpscalingEnabled === true,
+    playerTvUpscalingFilter:
+      parsed.playerTvUpscalingFilter === 'smooth' ||
+      parsed.playerTvUpscalingFilter === 'fallback'
+        ? parsed.playerTvUpscalingFilter
+        : 'sharpen',
+    playerMobileEnhanceEnabled: parsed.playerMobileEnhanceEnabled === true,
+    playerMobileEnhanceFilter:
+      parsed.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen',
+    playerEqualizerPreset: normalizeEqualizerPresetId(parsed.playerEqualizerPreset),
+    playerEqualizerCustomBands: normalizeEqualizerBands(parsed.playerEqualizerCustomBands),
+    playerNightMode:
+      parsed.playerNightMode === 'voice' || parsed.playerNightMode === 'night'
+        ? parsed.playerNightMode
+        : 'off',
+    playerSubtitleSize:
+      parsed.playerSubtitleSize === 'small' ||
+      parsed.playerSubtitleSize === 'large' ||
+      parsed.playerSubtitleSize === 'xlarge'
+        ? parsed.playerSubtitleSize
+        : 'medium',
+    playerSubtitleBg:
+      parsed.playerSubtitleBg === 'none' ||
+      parsed.playerSubtitleBg === 'soft' ||
+      parsed.playerSubtitleBg === 'box'
+        ? parsed.playerSubtitleBg
+        : 'dark',
+    playerSubtitleColor:
+      parsed.playerSubtitleColor === 'amber' || parsed.playerSubtitleColor === 'cyan'
+        ? parsed.playerSubtitleColor
+        : 'white',
+    playerCrossfadeSec:
+      typeof parsed.playerCrossfadeSec === 'number' &&
+      [0, 2, 4, 6, 8].includes(parsed.playerCrossfadeSec)
+        ? parsed.playerCrossfadeSec
+        : DEFAULT_USER_PREFERENCES.playerCrossfadeSec,
+    playerShowSkipIntro:
+      parsed.playerShowSkipIntro !== undefined
+        ? parsed.playerShowSkipIntro !== false
+        : DEFAULT_USER_PREFERENCES.playerShowSkipIntro,
+    playerAutoNextCountdownSec:
+      typeof parsed.playerAutoNextCountdownSec === 'number' &&
+      parsed.playerAutoNextCountdownSec >= 0
+        ? parsed.playerAutoNextCountdownSec
+        : DEFAULT_USER_PREFERENCES.playerAutoNextCountdownSec,
+    calendarSeriesStartsScope: resolveCalendarNotificationSettings(parsed).seriesStartsScope,
+    calendarNewEpisodesScope: resolveCalendarNotificationSettings(parsed).newEpisodesScope,
+    calendarNotificationMode: toLegacyCalendarNotificationMode(
+      resolveCalendarNotificationSettings(parsed)
+    ),
+    filmNotificationMode:
+      parsed.filmNotificationMode ?? DEFAULT_USER_PREFERENCES.filmNotificationMode,
+    batterySaver: normalizeBatterySaverConfig(
+      parsed.batterySaver ?? DEFAULT_BATTERY_SAVER_CONFIG
+    ),
+    photoSlideshow: parsed.photoSlideshow
+      ? normalizePhotoSlideshowOptions(parsed.photoSlideshow)
+      : DEFAULT_USER_PREFERENCES.photoSlideshow,
+    ...(typeof parsed.updatedAt === 'string' && parsed.updatedAt.trim()
+      ? { updatedAt: parsed.updatedAt.trim() }
+      : {}),
+  };
+}
+
+function buildPreferencesSignature(prefs: UserPreferences): string {
+  const { updatedAt: _omitUpdatedAt, ...rest } = prefs;
+  return JSON.stringify(rest);
+}
 
 function readStoredPreferences(): UserPreferences {
   try {
@@ -491,127 +632,30 @@ function readStoredPreferences(): UserPreferences {
       window.localStorage.getItem(LEGACY_PREFS_STORAGE_KEY);
     if (!raw) return DEFAULT_USER_PREFERENCES;
     const parsed = JSON.parse(raw) as Partial<UserPreferences>;
-    return {
-      theme: parsed.theme ?? DEFAULT_USER_PREFERENCES.theme,
-      customTheme: parsed.customTheme
-        ? {
-            activeFor:
-              parsed.customTheme.activeFor === 'design1' ||
-              parsed.customTheme.activeFor === 'design2' ||
-              parsed.customTheme.activeFor === 'design3'
-                ? parsed.customTheme.activeFor
-                : 'none',
-            design1: {
-              ...DEFAULT_CUSTOM_THEME_SETTINGS.design1,
-              ...(parsed.customTheme.design1 ?? {}),
-            },
-            design2: {
-              ...DEFAULT_CUSTOM_THEME_SETTINGS.design2,
-              ...(parsed.customTheme.design2 ?? {}),
-            },
-            design3: {
-              ...DEFAULT_CUSTOM_THEME_SETTINGS.design3,
-              ...(parsed.customTheme.design3 ?? {}),
-            },
-          }
-        : DEFAULT_CUSTOM_THEME_SETTINGS,
-      autoTheme: normalizeAutoThemeConfig(
-        parsed.autoTheme ?? DEFAULT_AUTO_THEME_CONFIG,
-        parsed.theme ?? DEFAULT_USER_PREFERENCES.theme
-      ),
-      homeSectionOrder:
-        Array.isArray(parsed.homeSectionOrder) && parsed.homeSectionOrder.length > 0
-          ? parsed.homeSectionOrder
-          : DEFAULT_USER_PREFERENCES.homeSectionOrder,
-      hiddenHomeSections: Array.isArray(parsed.hiddenHomeSections)
-        ? parsed.hiddenHomeSections
-        : DEFAULT_USER_PREFERENCES.hiddenHomeSections,
-      tvHomeSectionOrder:
-        Array.isArray(parsed.tvHomeSectionOrder) && parsed.tvHomeSectionOrder.length > 0
-          ? parsed.tvHomeSectionOrder
-          : undefined,
-      tvHiddenHomeSections: Array.isArray(parsed.tvHiddenHomeSections)
-        ? parsed.tvHiddenHomeSections
-        : undefined,
-      showHomeCategoryTabs: parsed.showHomeCategoryTabs === true,
-      showHomeFilterSearch: parsed.showHomeFilterSearch === true,
-      showHeaderDpadIndicator: parsed.showHeaderDpadIndicator === true,
-      audioPlayerMode:
-        parsed.audioPlayerMode === 'external' ? 'external' : DEFAULT_USER_PREFERENCES.audioPlayerMode,
-      duckAssistantEnabled: parsed.duckAssistantEnabled !== false,
-      playerControlsTimeoutSec:
-        typeof parsed.playerControlsTimeoutSec === 'number' && parsed.playerControlsTimeoutSec >= 0
-          ? parsed.playerControlsTimeoutSec
-          : DEFAULT_USER_PREFERENCES.playerControlsTimeoutSec,
-      playerSeekBackwardSec:
-        typeof parsed.playerSeekBackwardSec === 'number' && parsed.playerSeekBackwardSec >= 5
-          ? parsed.playerSeekBackwardSec
-          : DEFAULT_USER_PREFERENCES.playerSeekBackwardSec,
-      playerSeekForwardSec:
-        typeof parsed.playerSeekForwardSec === 'number' && parsed.playerSeekForwardSec >= 5
-          ? parsed.playerSeekForwardSec
-          : DEFAULT_USER_PREFERENCES.playerSeekForwardSec,
-      playerTvUpscalingEnabled: parsed.playerTvUpscalingEnabled === true,
-      playerTvUpscalingFilter:
-        parsed.playerTvUpscalingFilter === 'smooth' ||
-        parsed.playerTvUpscalingFilter === 'fallback'
-          ? parsed.playerTvUpscalingFilter
-          : 'sharpen',
-      playerMobileEnhanceEnabled: parsed.playerMobileEnhanceEnabled === true,
-      playerMobileEnhanceFilter:
-        parsed.playerMobileEnhanceFilter === 'contrast' ? 'contrast' : 'sharpen',
-      playerEqualizerPreset: normalizeEqualizerPresetId(parsed.playerEqualizerPreset),
-      playerEqualizerCustomBands: normalizeEqualizerBands(parsed.playerEqualizerCustomBands),
-      playerNightMode:
-        parsed.playerNightMode === 'voice' || parsed.playerNightMode === 'night'
-          ? parsed.playerNightMode
-          : 'off',
-      playerSubtitleSize:
-        parsed.playerSubtitleSize === 'small' ||
-        parsed.playerSubtitleSize === 'large' ||
-        parsed.playerSubtitleSize === 'xlarge'
-          ? parsed.playerSubtitleSize
-          : 'medium',
-      playerSubtitleBg:
-        parsed.playerSubtitleBg === 'none' ||
-        parsed.playerSubtitleBg === 'soft' ||
-        parsed.playerSubtitleBg === 'box'
-          ? parsed.playerSubtitleBg
-          : 'dark',
-      playerSubtitleColor:
-        parsed.playerSubtitleColor === 'amber' || parsed.playerSubtitleColor === 'cyan'
-          ? parsed.playerSubtitleColor
-          : 'white',
-      playerCrossfadeSec:
-        typeof parsed.playerCrossfadeSec === 'number' &&
-        [0, 2, 4, 6, 8].includes(parsed.playerCrossfadeSec)
-          ? parsed.playerCrossfadeSec
-          : DEFAULT_USER_PREFERENCES.playerCrossfadeSec,
-      playerShowSkipIntro:
-        parsed.playerShowSkipIntro !== undefined
-          ? parsed.playerShowSkipIntro !== false
-          : DEFAULT_USER_PREFERENCES.playerShowSkipIntro,
-      playerAutoNextCountdownSec:
-        typeof parsed.playerAutoNextCountdownSec === 'number' &&
-        parsed.playerAutoNextCountdownSec >= 0
-          ? parsed.playerAutoNextCountdownSec
-          : DEFAULT_USER_PREFERENCES.playerAutoNextCountdownSec,
-      calendarSeriesStartsScope: resolveCalendarNotificationSettings(parsed).seriesStartsScope,
-      calendarNewEpisodesScope: resolveCalendarNotificationSettings(parsed).newEpisodesScope,
-      calendarNotificationMode: toLegacyCalendarNotificationMode(
-        resolveCalendarNotificationSettings(parsed)
-      ),
-      filmNotificationMode:
-        parsed.filmNotificationMode ?? DEFAULT_USER_PREFERENCES.filmNotificationMode,
-      batterySaver: normalizeBatterySaverConfig(
-        parsed.batterySaver ?? DEFAULT_BATTERY_SAVER_CONFIG
-      ),
-      photoSlideshow: parsed.photoSlideshow
-        ? normalizePhotoSlideshowOptions(parsed.photoSlideshow)
-        : DEFAULT_USER_PREFERENCES.photoSlideshow,
-    };
+    return normalizeUserPreferences(parsed);
   } catch {
     return DEFAULT_USER_PREFERENCES;
+  }
+}
+
+function readStoredPreferencesUpdatedAt(): string | null {
+  try {
+    const val = window.localStorage.getItem(PREFS_UPDATED_AT_STORAGE_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistStoredPreferencesUpdatedAt(updatedAt?: string | null): void {
+  try {
+    if (updatedAt && updatedAt.trim()) {
+      window.localStorage.setItem(PREFS_UPDATED_AT_STORAGE_KEY, updatedAt.trim());
+    } else {
+      window.localStorage.removeItem(PREFS_UPDATED_AT_STORAGE_KEY);
+    }
+  } catch {
+    // Speicherfehler ignorieren
   }
 }
 
@@ -619,9 +663,27 @@ function persistStoredPreferences(prefs: UserPreferences): void {
   try {
     window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
     window.localStorage.removeItem(LEGACY_PREFS_STORAGE_KEY);
+    if (prefs.updatedAt) {
+      window.localStorage.setItem(PREFS_UPDATED_AT_STORAGE_KEY, prefs.updatedAt);
+    }
   } catch {
     // Speicherfehler ignorieren
   }
+}
+
+function isThemeInCustomGroup(
+  themeId: ThemePresetId,
+  group: 'design1' | 'design2' | 'design3'
+): boolean {
+  if (group === 'design3') return themeId === 'obsidian-gold';
+  if (group === 'design2') return themeId === 'silver-glass';
+  return (
+    themeId === 'cinema-amber' ||
+    themeId === 'nordic-cyan' ||
+    themeId === 'emerald-vault' ||
+    themeId === 'crimson-premiere' ||
+    themeId === 'amethyst-studio'
+  );
 }
 
 const BRIDGE_SYNC_MODE_KEY = 'entencenter_bridge_sync_mode';
@@ -1747,6 +1809,9 @@ export default function App() {
   const bridgeEnrichInFlightRef = useRef(false);
   const lastKnownCatalogUpdatedAtRef = useRef<string | null>(null);
   const lastKnownHistoryUpdatedAtRef = useRef<string | null>(null);
+  const lastKnownPreferencesUpdatedAtRef = useRef<string | null>(null);
+  const lastLocalPreferencesWriteMsRef = useRef<number>(0);
+  const serverPrefsRefreshInFlightRef = useRef(false);
   const silentServerRefreshInFlightRef = useRef(false);
   const silentServerRefreshDeferredTimerRef = useRef<number | null>(null);
   const bridgeRemoteSyncInFlightRef = useRef(false);
@@ -1796,6 +1861,33 @@ export default function App() {
   const [playbackQueue, setPlaybackQueue] = useState<PlaybackQueueItem[]>([]);
   const [savedCollections, setSavedCollections] = useState<NasSavedCollection[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(() => readStoredPreferences());
+  const preferencesSignatureRef = useRef<string>(buildPreferencesSignature(preferences));
+  preferencesSignatureRef.current = buildPreferencesSignature(preferences);
+
+  const applyRemoteSyncedPreferences = useCallback(
+    (incomingRaw: Partial<UserPreferences> | UserPreferences | null | undefined, remoteUpdatedAt?: string | null) => {
+      if (!incomingRaw) return false;
+      const normalized = normalizeUserPreferences({
+        ...incomingRaw,
+        ...(remoteUpdatedAt && !incomingRaw.updatedAt ? { updatedAt: remoteUpdatedAt } : {}),
+      });
+      const effectiveUpdatedAt = normalized.updatedAt ?? remoteUpdatedAt ?? null;
+      if (effectiveUpdatedAt) {
+        lastKnownPreferencesUpdatedAtRef.current = effectiveUpdatedAt;
+        persistStoredPreferencesUpdatedAt(effectiveUpdatedAt);
+      }
+      const nextSig = buildPreferencesSignature(normalized);
+      if (nextSig === preferencesSignatureRef.current) {
+        return false;
+      }
+      preferencesSignatureRef.current = nextSig;
+      persistStoredPreferences(normalized);
+      setPreferences(normalized);
+      return true;
+    },
+    []
+  );
+
   const batteryTelemetry = useDeviceBatteryTelemetry();
   const batterySaverStatus = useMemo(
     () =>
@@ -1929,32 +2021,48 @@ export default function App() {
     [preferences.autoTheme, preferences.theme, autoThemeNowMs]
   );
 
+  const hasExplicitTvTheme = Boolean(displayInfo.isTv && preferences.tvTheme);
+  const resolvedTargetTheme: ThemePresetId = hasExplicitTvTheme
+    ? (preferences.tvTheme as ThemePresetId)
+    : autoThemeEvaluation.targetTheme;
+
+  const customActiveForDevice = useMemo(() => {
+    const activeFor = preferences.customTheme?.activeFor ?? 'none';
+    if (activeFor === 'none') return 'none' as const;
+    if (hasExplicitTvTheme) {
+      return isThemeInCustomGroup(resolvedTargetTheme, activeFor) ? activeFor : ('none' as const);
+    }
+    return autoThemeEvaluation.isAutoActive ? ('none' as const) : activeFor;
+  }, [
+    autoThemeEvaluation.isAutoActive,
+    hasExplicitTvTheme,
+    preferences.customTheme?.activeFor,
+    resolvedTargetTheme,
+  ]);
+
   const isDesign3 = useMemo(
-    () =>
-      autoThemeEvaluation.targetTheme === 'obsidian-gold' ||
-      (!autoThemeEvaluation.isAutoActive && preferences.customTheme?.activeFor === 'design3'),
-    [autoThemeEvaluation, preferences.customTheme?.activeFor]
+    () => resolvedTargetTheme === 'obsidian-gold' || customActiveForDevice === 'design3',
+    [resolvedTargetTheme, customActiveForDevice]
   );
 
   useEffect(() => {
     const root = document.documentElement;
-    root.dataset.theme = autoThemeEvaluation.targetTheme;
+    root.dataset.theme = resolvedTargetTheme;
     root.dataset.designVariant = isDesign3 ? 'design3' : 'default';
     const custom = preferences.customTheme;
     if (
-      !autoThemeEvaluation.isAutoActive &&
       custom &&
-      (custom.activeFor === 'design1' ||
-        custom.activeFor === 'design2' ||
-        custom.activeFor === 'design3')
+      (customActiveForDevice === 'design1' ||
+        customActiveForDevice === 'design2' ||
+        customActiveForDevice === 'design3')
     ) {
       const activePalette =
-        custom.activeFor === 'design3'
+        customActiveForDevice === 'design3'
           ? custom.design3
-          : custom.activeFor === 'design2'
+          : customActiveForDevice === 'design2'
             ? custom.design2
             : custom.design1;
-      root.dataset.customTheme = custom.activeFor;
+      root.dataset.customTheme = customActiveForDevice;
       root.style.setProperty('--mc-custom-bg', activePalette.background);
       root.style.setProperty('--mc-custom-sidebar', activePalette.sidebar);
       root.style.setProperty('--mc-custom-surface', activePalette.surface);
@@ -1970,7 +2078,7 @@ export default function App() {
       root.style.removeProperty('--mc-custom-text');
       root.style.removeProperty('--mc-custom-border');
     }
-  }, [autoThemeEvaluation, preferences.customTheme, isDesign3]);
+  }, [resolvedTargetTheme, customActiveForDevice, preferences.customTheme, isDesign3]);
 
   // Device display & TV overscan CSS vars are synced automatically via useDeviceDisplay() above.
 
@@ -3311,6 +3419,35 @@ export default function App() {
                   }
                 })
                 .catch(() => null);
+              void (async () => {
+                let prefRes = await readFileFromNasBridge({
+                  ...bridgeTargetForLoad,
+                  targetPath: `${discovered.backendPath}/config/preferences-${safeBridgeUser}.json`,
+                }).catch(() => null);
+                if ((!prefRes?.ok || !prefRes.content) && safeBridgeUser !== effectiveUsername) {
+                  prefRes = await readFileFromNasBridge({
+                    ...bridgeTargetForLoad,
+                    targetPath: `${discovered.backendPath}/config/preferences-${effectiveUsername}.json`,
+                  }).catch(() => null);
+                }
+                if (!prefRes?.ok || !prefRes.content) return;
+                const parsedRemote = JSON.parse(prefRes.content) as Partial<UserPreferences>;
+                if (!parsedRemote || typeof parsedRemote !== 'object') return;
+                if (Date.now() - lastLocalPreferencesWriteMsRef.current < 2500) return;
+                const remoteTsMs =
+                  typeof parsedRemote.updatedAt === 'string'
+                    ? Date.parse(parsedRemote.updatedAt)
+                    : NaN;
+                const localTsRaw = readStoredPreferencesUpdatedAt();
+                const localTsMs = localTsRaw ? Date.parse(localTsRaw) : NaN;
+                const shouldApply =
+                  (Number.isFinite(remoteTsMs) &&
+                    (!Number.isFinite(localTsMs) || remoteTsMs >= localTsMs)) ||
+                  (!Number.isFinite(remoteTsMs) && !Number.isFinite(localTsMs));
+                if (shouldApply) {
+                  applyRemoteSyncedPreferences(parsedRemote, parsedRemote.updatedAt ?? null);
+                }
+              })().catch(() => null);
 
               const latestBuf = readLocalOnboardingBuffer();
               if (
@@ -3424,12 +3561,16 @@ export default function App() {
           const statusPayload = (await statusRes.json().catch(() => null)) as {
             catalogUpdatedAt?: string | null;
             historyUpdatedAt?: string | null;
+            preferencesUpdatedAt?: string | null;
           } | null;
           if (statusPayload?.catalogUpdatedAt) {
             lastKnownCatalogUpdatedAtRef.current = statusPayload.catalogUpdatedAt;
           }
           if (statusPayload?.historyUpdatedAt) {
             lastKnownHistoryUpdatedAtRef.current = statusPayload.historyUpdatedAt;
+          }
+          if (statusPayload?.preferencesUpdatedAt) {
+            lastKnownPreferencesUpdatedAtRef.current = statusPayload.preferencesUpdatedAt;
           }
         }
 
@@ -3603,8 +3744,9 @@ export default function App() {
 
         if (prefRes.ok) {
           const prefData = (await prefRes.json()) as UserPreferences;
-          setPreferences(prefData);
-          persistStoredPreferences(prefData);
+          if (Date.now() - lastLocalPreferencesWriteMsRef.current >= 1500) {
+            applyRemoteSyncedPreferences(prefData, prefData.updatedAt ?? null);
+          }
         }
 
         if (storageRes.ok) {
@@ -3980,12 +4122,44 @@ export default function App() {
     [loadAllNasData]
   );
 
+  const refreshServerPreferencesSilently = useCallback(
+    async (activeToken: string, expectedUpdatedAt?: string | null) => {
+      if (!activeToken || isLocalFallbackToken(activeToken)) return;
+      if (Date.now() - lastLocalPreferencesWriteMsRef.current < 1200) {
+        if (expectedUpdatedAt) {
+          lastKnownPreferencesUpdatedAtRef.current = expectedUpdatedAt;
+        }
+        return;
+      }
+      if (serverPrefsRefreshInFlightRef.current) return;
+      serverPrefsRefreshInFlightRef.current = true;
+      try {
+        const res = await fetch('/api/nas/preferences', {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        if (!res.ok) return;
+        const prefData = (await res.json()) as UserPreferences;
+        applyRemoteSyncedPreferences(
+          prefData,
+          expectedUpdatedAt ?? prefData.updatedAt ?? null
+        );
+      } catch {
+        // Hintergrund-Sync toleriert temporäre Lesefehler
+      } finally {
+        serverPrefsRefreshInFlightRef.current = false;
+      }
+    },
+    [applyRemoteSyncedPreferences]
+  );
+
   const syncServerIfRevisionChanged = useCallback(
     (
       activeToken: string,
       nextCatalogTs?: string | null,
       nextHistoryTs?: string | null,
-      forceRefresh = false
+      forceRefresh = false,
+      nextPreferencesTs?: string | null,
+      forcePrefsRefresh = false
     ) => {
       if (!activeToken || isLocalFallbackToken(activeToken)) return;
       const catalogChanged = Boolean(
@@ -3998,6 +4172,10 @@ export default function App() {
           lastKnownHistoryUpdatedAtRef.current !== null &&
           nextHistoryTs !== lastKnownHistoryUpdatedAtRef.current
       );
+      const prefsChanged = Boolean(
+        nextPreferencesTs &&
+          nextPreferencesTs !== lastKnownPreferencesUpdatedAtRef.current
+      );
       if (nextCatalogTs) {
         lastKnownCatalogUpdatedAtRef.current = nextCatalogTs;
       }
@@ -4006,16 +4184,18 @@ export default function App() {
       }
       if (forceRefresh || catalogChanged || historyChanged) {
         triggerSilentServerSync(activeToken);
+      } else if (forcePrefsRefresh || prefsChanged) {
+        void refreshServerPreferencesSilently(activeToken, nextPreferencesTs ?? null);
       }
     },
-    [triggerSilentServerSync]
+    [refreshServerPreferencesSilently, triggerSilentServerSync]
   );
 
   const syncBridgeCatalogAndHistoryFromRemote = useCallback(
     async (force = false) => {
       if (!token || !isLocalFallbackToken(token) || batterySaverPauseSyncRef.current) return;
       const nowMs = Date.now();
-      if (!force && nowMs - lastBridgeRemoteSyncAtRef.current < 18000) return;
+      if (!force && nowMs - lastBridgeRemoteSyncAtRef.current < 9000) return;
       if (performance.now() - lastDpadActivityMsRef.current < 1200) return;
       if (bridgeRemoteSyncInFlightRef.current) return;
 
@@ -4069,7 +4249,7 @@ export default function App() {
       bridgeRemoteSyncInFlightRef.current = true;
       lastBridgeRemoteSyncAtRef.current = nowMs;
       try {
-        const [catRes, histRes] = await Promise.all([
+        const [catRes, histRes, prefResPrimary] = await Promise.all([
           readFileFromNasBridge({
             ...bridgeTarget,
             targetPath: `${backendRoot}/config/catalog.json`,
@@ -4078,7 +4258,49 @@ export default function App() {
             ...bridgeTarget,
             targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
           }).catch(() => null),
+          readFileFromNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/preferences-${safeBridgeUser}.json`,
+          }).catch(() => null),
         ]);
+
+        let prefRes = prefResPrimary;
+        if ((!prefRes?.ok || !prefRes.content) && safeBridgeUser !== effectiveUsername) {
+          prefRes = await readFileFromNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/preferences-${effectiveUsername}.json`,
+          }).catch(() => null);
+        }
+
+        if (
+          prefRes?.ok &&
+          prefRes.content &&
+          Date.now() - lastLocalPreferencesWriteMsRef.current >= 2500
+        ) {
+          try {
+            const parsedRemotePrefs = JSON.parse(prefRes.content) as Partial<UserPreferences>;
+            if (parsedRemotePrefs && typeof parsedRemotePrefs === 'object') {
+              const remoteTsMs =
+                typeof parsedRemotePrefs.updatedAt === 'string'
+                  ? Date.parse(parsedRemotePrefs.updatedAt)
+                  : NaN;
+              const localTsRaw = readStoredPreferencesUpdatedAt();
+              const localTsMs = localTsRaw ? Date.parse(localTsRaw) : NaN;
+              const shouldApply =
+                (Number.isFinite(remoteTsMs) &&
+                  (!Number.isFinite(localTsMs) || remoteTsMs > localTsMs)) ||
+                (!Number.isFinite(remoteTsMs) && !Number.isFinite(localTsMs));
+              if (shouldApply) {
+                applyRemoteSyncedPreferences(
+                  parsedRemotePrefs,
+                  parsedRemotePrefs.updatedAt ?? null
+                );
+              }
+            }
+          } catch {
+            // Ungültige Remote-Preferences ignorieren
+          }
+        }
 
         let workingItems = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
         let updatedAnything = false;
@@ -4140,6 +4362,7 @@ export default function App() {
       hydratedBackendPath,
       user?.username,
       savedCollections,
+      applyRemoteSyncedPreferences,
     ]
   );
 
@@ -4162,6 +4385,7 @@ export default function App() {
           lastScanTimestamp?: string | null;
           catalogUpdatedAt?: string | null;
           historyUpdatedAt?: string | null;
+          preferencesUpdatedAt?: string | null;
           assistantAvatarUrl?: string;
           smartHomeState?: SmartHomeRemoteState;
           serverTime?: string;
@@ -4180,6 +4404,8 @@ export default function App() {
           activeToken,
           data.catalogUpdatedAt,
           data.historyUpdatedAt,
+          false,
+          data.preferencesUpdatedAt,
           false
         );
         return true;
@@ -4369,7 +4595,7 @@ export default function App() {
       };
       const scheduleBridgeCheck = () => {
         if (disposedBridge || bridgeTimer !== null || document.visibilityState === 'hidden') return;
-        const intervalMs = batterySaverReducePollingRef.current ? 90000 : 25000;
+        const intervalMs = batterySaverReducePollingRef.current ? 90000 : 12000;
         bridgeTimer = window.setTimeout(() => {
           bridgeTimer = null;
           if (disposedBridge || document.visibilityState === 'hidden') return;
@@ -4501,6 +4727,7 @@ export default function App() {
             lastScanTimestamp?: string | null;
             catalogUpdatedAt?: string | null;
             historyUpdatedAt?: string | null;
+            preferencesUpdatedAt?: string | null;
             assistantAvatarUrl?: string;
             smartHomeState?: SmartHomeRemoteState;
             remoteState?: SmartHomeRemoteState;
@@ -4531,12 +4758,21 @@ export default function App() {
             msg.type === 'nas:catalog_updated' ||
             msg.type === 'nas:history_updated' ||
             msg.type === 'nas:scan_completed';
-          if (msg.catalogUpdatedAt || msg.historyUpdatedAt || isExplicitCatalogOrHistoryPush) {
+          const isExplicitPreferencesPush = msg.type === 'nas:preferences_updated';
+          if (
+            msg.catalogUpdatedAt ||
+            msg.historyUpdatedAt ||
+            msg.preferencesUpdatedAt ||
+            isExplicitCatalogOrHistoryPush ||
+            isExplicitPreferencesPush
+          ) {
             syncServerIfRevisionChanged(
               token,
               msg.catalogUpdatedAt,
               msg.historyUpdatedAt,
-              isExplicitCatalogOrHistoryPush
+              isExplicitCatalogOrHistoryPush,
+              msg.preferencesUpdatedAt,
+              isExplicitPreferencesPush
             );
           }
 
@@ -5595,6 +5831,11 @@ export default function App() {
     autoSecondaryEnrichSessionRef.current = false;
     justAuthenticatedLoginRef.current = false;
     activeServerNasConnectionRef.current = null;
+    lastKnownCatalogUpdatedAtRef.current = null;
+    lastKnownHistoryUpdatedAtRef.current = null;
+    lastKnownPreferencesUpdatedAtRef.current = null;
+    lastLocalPreferencesWriteMsRef.current = 0;
+    persistStoredPreferencesUpdatedAt(null);
     userRoleRef.current = null;
     setExplicitLogoutFlag(true);
     setNasLoginRedirectError(null);
@@ -7425,20 +7666,43 @@ export default function App() {
     }
   };
 
+  const persistBridgePreferencesToNas = useCallback(
+    (nextPrefs: UserPreferences) => {
+      if (!activeBridgeTarget || !user?.username) return;
+      const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+        /\/+$/,
+        ''
+      );
+      const safeBridgeUser =
+        user.username.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+      void writeFileToNasBridge({
+        ...activeBridgeTarget,
+        targetPath: `${backendRoot}/config/preferences-${safeBridgeUser}.json`,
+        content: JSON.stringify(nextPrefs, null, 2),
+        contentType: 'application/json; charset=utf-8',
+      }).catch(() => null);
+    },
+    [activeBridgeTarget, effectiveSyncedBackendPath, user?.username]
+  );
+
   const handleUpdateCalendarNotificationScopes = async (
     nextScopes: CalendarNotificationSettings
   ) => {
     if (!token) return;
     const legacyMode = toLegacyCalendarNotificationMode(nextScopes);
+    const nowIso = new Date().toISOString();
+    lastLocalPreferencesWriteMsRef.current = Date.now();
     if (isLocalFallbackToken(token)) {
       const updatedPrefs: UserPreferences = {
         ...preferences,
         calendarSeriesStartsScope: nextScopes.seriesStartsScope,
         calendarNewEpisodesScope: nextScopes.newEpisodesScope,
         calendarNotificationMode: legacyMode,
+        updatedAt: nowIso,
       };
       persistStoredPreferences(updatedPrefs);
       setPreferences(updatedPrefs);
+      persistBridgePreferencesToNas(updatedPrefs);
       const next = readCachedSeriesCalendarBridge(libraryItems, nextScopes);
       applySeriesCalendarPayload(next);
       return;
@@ -7454,6 +7718,9 @@ export default function App() {
     });
     if (res.ok) {
       const savedPrefs = (await res.json()) as UserPreferences;
+      if (savedPrefs.updatedAt) {
+        lastKnownPreferencesUpdatedAtRef.current = savedPrefs.updatedAt;
+      }
       persistStoredPreferences(savedPrefs);
       setPreferences(savedPrefs);
       const calRes = await fetch('/api/nas/calendar', { headers: authHeaders });
@@ -7466,10 +7733,17 @@ export default function App() {
 
   const handleUpdateFilmNotificationMode = async (mode: FilmNotificationMode) => {
     if (!token) return;
+    const nowIso = new Date().toISOString();
+    lastLocalPreferencesWriteMsRef.current = Date.now();
     if (isLocalFallbackToken(token)) {
-      const updatedPrefs = { ...preferences, filmNotificationMode: mode };
+      const updatedPrefs: UserPreferences = {
+        ...preferences,
+        filmNotificationMode: mode,
+        updatedAt: nowIso,
+      };
       persistStoredPreferences(updatedPrefs);
       setPreferences(updatedPrefs);
+      persistBridgePreferencesToNas(updatedPrefs);
       const next = readCachedFilmstartsBridge(libraryItems, mode);
       if (next) {
         applyFilmStartsPayload(next);
@@ -7483,6 +7757,9 @@ export default function App() {
     });
     if (res.ok) {
       const savedPrefs = (await res.json()) as UserPreferences;
+      if (savedPrefs.updatedAt) {
+        lastKnownPreferencesUpdatedAtRef.current = savedPrefs.updatedAt;
+      }
       persistStoredPreferences(savedPrefs);
       setPreferences(savedPrefs);
       const filmRes = await fetch('/api/nas/filmstarts', { headers: authHeaders });
@@ -7498,23 +7775,14 @@ export default function App() {
       const updatedPrefs: UserPreferences = {
         ...preferences,
         ...patch,
+        updatedAt: new Date().toISOString(),
       };
+      lastLocalPreferencesWriteMsRef.current = Date.now();
       persistStoredPreferences(updatedPrefs);
       setPreferences(updatedPrefs);
       if (!token) return true;
       if (isLocalFallbackToken(token)) {
-        if (activeBridgeTarget && user?.username) {
-          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
-            /\/+$/,
-            ''
-          );
-          void writeFileToNasBridge({
-            ...activeBridgeTarget,
-            targetPath: `${backendRoot}/config/preferences-${user.username}.json`,
-            content: JSON.stringify(updatedPrefs, null, 2),
-            contentType: 'application/json; charset=utf-8',
-          }).catch(() => null);
-        }
+        persistBridgePreferencesToNas(updatedPrefs);
         return true;
       }
       try {
@@ -7525,6 +7793,9 @@ export default function App() {
         });
         if (res.ok) {
           const savedPrefs = (await res.json()) as UserPreferences;
+          if (savedPrefs.updatedAt) {
+            lastKnownPreferencesUpdatedAtRef.current = savedPrefs.updatedAt;
+          }
           persistStoredPreferences(savedPrefs);
           setPreferences(savedPrefs);
           return true;
@@ -7534,7 +7805,7 @@ export default function App() {
       }
       return false;
     },
-    [activeBridgeTarget, authHeaders, effectiveSyncedBackendPath, preferences, token, user?.username]
+    [authHeaders, persistBridgePreferencesToNas, preferences, token]
   );
 
   const handleRefreshFilmStarts = async () => {
@@ -11145,6 +11416,10 @@ export default function App() {
                   void loadAllNasData(newToken);
                 }}
                 onPreferencesUpdated={(updatedPrefs) => {
+                  lastLocalPreferencesWriteMsRef.current = Date.now();
+                  if (updatedPrefs.updatedAt) {
+                    lastKnownPreferencesUpdatedAtRef.current = updatedPrefs.updatedAt;
+                  }
                   persistStoredPreferences(updatedPrefs);
                   setPreferences(updatedPrefs);
                 }}
