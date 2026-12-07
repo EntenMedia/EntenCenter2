@@ -2,6 +2,7 @@ package de.entencenter.app
 
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -322,8 +323,12 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         try {
             socket.soTimeout = 45000
             socket.tcpNoDelay = true
-            val input = BufferedInputStream(socket.getInputStream())
-            val output = socket.getOutputStream()
+            runCatching {
+                socket.sendBufferSize = 262144
+                socket.receiveBufferSize = 131072
+            }
+            val input = BufferedInputStream(socket.getInputStream(), 65536)
+            val output = BufferedOutputStream(socket.getOutputStream(), 262144)
 
             val headerBlock = readHttpHeaderBlock(input) ?: return
             val lines = headerBlock.split("\r\n")
@@ -442,6 +447,9 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                             endByte = endByte,
                             hasRange = rangeHeader != null
                         )
+                        if (isHead) {
+                            output.flush()
+                        }
                         true
                     },
                     onChunk = { buffer, length ->
@@ -570,9 +578,10 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                         sb.append("Connection: close\r\n\r\n")
                         output.write(sb.toString().toByteArray(Charsets.UTF_8))
                         if (!isHead && upstreamStream != null) {
-                            val buf = ByteArray(65536)
+                            val bufferedUpstream = BufferedInputStream(upstreamStream, 131072)
+                            val buf = ByteArray(131072)
                             while (true) {
-                                val read = upstreamStream.read(buf)
+                                val read = bufferedUpstream.read(buf)
                                 if (read <= 0) break
                                 output.write(buf, 0, read)
                             }

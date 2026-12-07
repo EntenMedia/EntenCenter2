@@ -2,6 +2,7 @@ package de.entencenter.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -37,7 +38,8 @@ import android.util.Rational
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
-import android.view.TextureView
+import android.view.PixelCopy
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -89,6 +91,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -96,6 +99,7 @@ import androidx.webkit.WebViewAssetLoader
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -149,7 +153,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var rootContainer: FrameLayout
     private lateinit var nativeVideoContainer: FrameLayout
     private lateinit var nativeAspectFrame: AspectRatioFrameLayout
-    private lateinit var nativeTextureView: TextureView
+    private lateinit var nativeSurfaceView: SurfaceView
     private lateinit var webView: WebView
     private lateinit var assetLoader: WebViewAssetLoader
     private lateinit var localProxyServer: LocalMediaProxyServer
@@ -429,7 +433,8 @@ class MainActivity : ComponentActivity() {
                 Gravity.CENTER
             )
         }
-        nativeTextureView = TextureView(this).apply {
+        nativeSurfaceView = SurfaceView(this).apply {
+            visibility = View.GONE
             isFocusable = false
             isFocusableInTouchMode = false
             layoutParams = FrameLayout.LayoutParams(
@@ -437,7 +442,7 @@ class MainActivity : ComponentActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-        nativeAspectFrame.addView(nativeTextureView)
+        nativeAspectFrame.addView(nativeSurfaceView)
         nativeVideoContainer.addView(nativeAspectFrame)
         rootContainer.addView(nativeVideoContainer)
 
@@ -1501,7 +1506,7 @@ class MainActivity : ComponentActivity() {
             }
 
             try {
-                inputStream = conn.inputStream
+                inputStream = BufferedInputStream(conn.inputStream, 131072)
             } catch (e: IOException) {
                 closeConnectionQuietly()
                 throw HttpDataSource.HttpDataSourceException.createForIOException(
@@ -1522,7 +1527,7 @@ class MainActivity : ComponentActivity() {
             val spec = currentDataSpec
             try {
                 if (bytesToSkip > 0L) {
-                    val skipBuf = ByteArray(4096)
+                    val skipBuf = ByteArray(65536)
                     while (bytesToSkip > 0L) {
                         if (Thread.currentThread().isInterrupted) {
                             throw InterruptedIOException()
@@ -1649,6 +1654,8 @@ class MainActivity : ComponentActivity() {
                 .setExceedVideoConstraintsIfNecessary(true)
                 .setExceedAudioConstraintsIfNecessary(true)
                 .setExceedRendererCapabilitiesIfNecessary(true)
+                .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                .setAllowVideoNonSeamlessAdaptiveness(true)
                 .setTunnelingEnabled(false)
                 .build()
         }
@@ -1658,11 +1665,35 @@ class MainActivity : ComponentActivity() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val (isTvDevice, _, _) = getCachedTvDeviceFlags()
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val isLowRam = activityManager?.isLowRamDevice == true
+        val memClassMb = activityManager?.memoryClass ?: 256
+        val minBufMs = when {
+            isLowRam -> 15_000
+            isTvDevice -> 26_000
+            else -> 16_000
+        }
+        val maxBufMs = when {
+            isLowRam -> 38_000
+            isTvDevice -> 75_000
+            else -> 50_000
+        }
+        val playBufMs = if (isTvDevice && !isLowRam) 2_500 else 1_500
+        val rebufMs = if (isTvDevice && !isLowRam) 5_000 else 3_000
+        val targetBufferBytes = when {
+            isLowRam -> 28 * 1024 * 1024
+            isTvDevice -> (if (memClassMb >= 256) 64 else 48) * 1024 * 1024
+            else -> 36 * 1024 * 1024
+        }
+        val backBufMs = if (isTvDevice && !isLowRam) 15_000 else 10_000
+
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(12_000, 40_000, 1_500, 3_000)
-            .setTargetBufferBytes(28 * 1024 * 1024)
+            .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+            .setBufferDurationsMs(minBufMs, maxBufMs, playBufMs, rebufMs)
+            .setTargetBufferBytes(targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(10_000, false)
+            .setBackBuffer(backBufMs, false)
             .build()
 
         val created = ExoPlayer.Builder(this, renderersFactory)
@@ -1671,8 +1702,9 @@ class MainActivity : ComponentActivity() {
             .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build().apply {
-            setVideoTextureView(nativeTextureView)
+            setVideoSurfaceView(nativeSurfaceView)
             addListener(object : Player.Listener {
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
                     if (videoSize.width > 0 && videoSize.height > 0) {
@@ -1775,6 +1807,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (nativeProgressRunnable != null) return
+        val isTvDevice = getCachedTvDeviceFlags().first
         val task = object : Runnable {
             override fun run() {
                 val p = exoPlayer
@@ -1785,11 +1818,16 @@ class MainActivity : ComponentActivity() {
                     return
                 }
                 dispatchNativePlayerState()
-                mainHandler.postDelayed(this, 450L)
+                val nextDelayMs = when {
+                    p.playbackState == Player.STATE_BUFFERING -> 350L
+                    isTvDevice -> 750L
+                    else -> 450L
+                }
+                mainHandler.postDelayed(this, nextDelayMs)
             }
         }
         nativeProgressRunnable = task
-        mainHandler.postDelayed(task, 450L)
+        mainHandler.postDelayed(task, if (isTvDevice) 650L else 450L)
     }
 
     private fun stopNativeProgressLoop() {
@@ -1917,6 +1955,9 @@ class MainActivity : ComponentActivity() {
                 p.clearMediaItems()
             }
         }
+        if (::nativeSurfaceView.isInitialized) {
+            nativeSurfaceView.visibility = View.GONE
+        }
         if (::nativeVideoContainer.isInitialized) {
             nativeVideoContainer.visibility = View.GONE
         }
@@ -1940,8 +1981,9 @@ class MainActivity : ComponentActivity() {
                 p.playWhenReady = false
                 p.stop()
                 p.clearMediaItems()
-                if (::nativeTextureView.isInitialized) {
-                    p.clearVideoTextureView(nativeTextureView)
+                if (::nativeSurfaceView.isInitialized) {
+                    p.clearVideoSurfaceView(nativeSurfaceView)
+                    nativeSurfaceView.visibility = View.GONE
                 }
                 p.release()
             }
@@ -3030,6 +3072,9 @@ class MainActivity : ComponentActivity() {
                 cachedAudioTracksJson = JSONArray()
                 cachedSubtitleTracksJson = JSONArray()
 
+                if (::nativeSurfaceView.isInitialized) {
+                    nativeSurfaceView.visibility = View.VISIBLE
+                }
                 nativeVideoContainer.visibility = View.VISIBLE
                 rootContainer.setBackgroundColor(Color.BLACK)
                 webView.setBackgroundColor(Color.TRANSPARENT)
@@ -3154,12 +3199,44 @@ class MainActivity : ComponentActivity() {
         @Keep
         @JavascriptInterface
         fun captureNativeVideoFrame(): String {
-            if (!nativeVideoActive || !::nativeTextureView.isInitialized) return ""
+            if (!nativeVideoActive || !::nativeSurfaceView.isInitialized) return ""
             var bitmap: Bitmap? = null
             val latch = CountDownLatch(1)
             mainHandler.post {
-                bitmap = runCatching { nativeTextureView.bitmap }.getOrNull()
-                latch.countDown()
+                val sv = nativeSurfaceView
+                val w = sv.width
+                val h = sv.height
+                val surface = sv.holder?.surface
+                if (w <= 0 || h <= 0 || surface == null || !surface.isValid) {
+                    latch.countDown()
+                    return@post
+                }
+                val targetBmp = try {
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                } catch (_: Throwable) {
+                    latch.countDown()
+                    return@post
+                }
+                val requested = runCatching {
+                    PixelCopy.request(
+                        sv,
+                        targetBmp,
+                        { copyResult ->
+                            if (copyResult == PixelCopy.SUCCESS) {
+                                bitmap = targetBmp
+                            } else {
+                                targetBmp.recycle()
+                            }
+                            latch.countDown()
+                        },
+                        mainHandler
+                    )
+                    true
+                }.getOrDefault(false)
+                if (!requested) {
+                    targetBmp.recycle()
+                    latch.countDown()
+                }
             }
             runCatching { latch.await(1500L, TimeUnit.MILLISECONDS) }
             val captured = bitmap ?: return ""

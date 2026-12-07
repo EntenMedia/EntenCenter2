@@ -515,7 +515,7 @@ function buildSmb2Header(params: {
   hdr.writeUInt16LE(params.creditCharge ?? 1, 6); // CreditCharge
   hdr.writeUInt32LE(0, 8); // Status
   hdr.writeUInt16LE(params.command, 12);
-  hdr.writeUInt16LE(params.creditsRequested ?? 1, 14); // CreditRequest
+  hdr.writeUInt16LE(params.creditsRequested ?? 32, 14); // CreditRequest
   hdr.writeUInt32LE(0, 16); // Flags
   hdr.writeUInt32LE(0, 20); // NextCommand
   hdr.writeBigUInt64LE(params.messageId, 24);
@@ -1159,6 +1159,9 @@ interface OpenSmb2Session {
   dialectCode: number;
   creditCharge: number;
   maxTransactSize: number;
+  maxReadSize: number;
+  supportsLargeMtu: boolean;
+  availableCredits: number;
   effectiveUser: string;
 }
 
@@ -1175,6 +1178,7 @@ async function openAuthenticatedSmb2Session(params: {
   const timeoutMs = params.timeoutMs ?? 4000;
   const smbPort = sanitizeSmbPort(params.port);
   const socket = new net.Socket();
+  socket.setNoDelay(true);
   const state = { buf: Buffer.alloc(0) };
 
   const connected = await new Promise<boolean>((resolve) => {
@@ -1213,8 +1217,12 @@ async function openAuthenticatedSmb2Session(params: {
     }
     const dialectCode = negResp.readUInt16LE(68);
     const creditCharge = dialectCode === 0x0202 ? 0 : 1;
-    const rawMaxTransact = negResp.length >= 96 ? negResp.readUInt32LE(92) : 32768;
+    const serverCaps = negResp.length >= 76 ? negResp.readUInt32LE(72) >>> 0 : 0;
+    const supportsLargeMtu = dialectCode >= 0x0210 && (serverCaps & 0x04) !== 0;
+    const rawMaxTransact = negResp.length >= 96 ? negResp.readUInt32LE(92) : 65536;
     const maxTransactSize = Math.max(8192, Math.min(65536, rawMaxTransact || 32768));
+    const rawMaxRead = negResp.length >= 100 ? negResp.readUInt32LE(96) : maxTransactSize;
+    const maxReadSize = Math.max(8192, Math.min(1048576, rawMaxRead || maxTransactSize));
 
     const spnego1 = wrapSpnegoNegTokenInit(buildNtlmType1Message(params.domainOrWorkgroup || ''));
     socket.write(buildSmb2SessionSetupPacket(1n, 0n, spnego1, creditCharge));
@@ -1225,6 +1233,7 @@ async function openAuthenticatedSmb2Session(params: {
     }
     const status1 = setupResp1.readUInt32LE(8) >>> 0;
     const sessionId = setupResp1.readBigUInt64LE(40);
+    const credits1 = Math.max(1, setupResp1.readUInt16LE(14));
     if (status1 !== 0xc0000016) {
       if (status1 === 0) {
         return {
@@ -1237,6 +1246,9 @@ async function openAuthenticatedSmb2Session(params: {
             dialectCode,
             creditCharge,
             maxTransactSize,
+            maxReadSize,
+            supportsLargeMtu,
+            availableCredits: credits1,
             effectiveUser: params.username,
           },
         };
@@ -1273,6 +1285,7 @@ async function openAuthenticatedSmb2Session(params: {
       socket.destroy();
       return { session: null, status: status2, error: explainNtStatusGerman(status2, '') };
     }
+    const credits2 = Math.max(credits1, setupResp2.readUInt16LE(14));
     return {
       session: {
         socket,
@@ -1283,6 +1296,9 @@ async function openAuthenticatedSmb2Session(params: {
         dialectCode,
         creditCharge,
         maxTransactSize,
+        maxReadSize,
+        supportsLargeMtu,
+        availableCredits: credits2,
         effectiveUser: params.username,
       },
     };
@@ -2651,10 +2667,23 @@ export async function statAndStreamSmbFileRange(params: {
         return { ok: true };
       }
 
-      const chunkSize = Math.max(4096, Math.min(sess.maxTransactSize || 32768, 65536));
+      let chunkSize =
+        sess.supportsLargeMtu && sess.availableCredits >= 4
+          ? Math.max(65536, Math.min(sess.maxReadSize || 262144, 524288))
+          : Math.max(4096, Math.min(sess.maxReadSize || sess.maxTransactSize || 32768, 65536));
       let offset = startByte;
       while (offset <= endByte) {
-        const reqLen = Math.min(chunkSize, endByte - offset + 1);
+        const effectiveCap =
+          sess.supportsLargeMtu && chunkSize > 65536
+            ? Math.max(65536, Math.min(chunkSize, Math.max(1, sess.availableCredits) * 65536))
+            : Math.min(chunkSize, 65536);
+        const reqLen = Math.min(effectiveCap, endByte - offset + 1);
+        const readCreditCharge =
+          sess.dialectCode === 0x0202
+            ? 0
+            : sess.supportsLargeMtu
+              ? Math.floor((reqLen - 1) / 65536) + 1
+              : 1;
         const msgId = sess.nextMsgId++;
         const body = Buffer.alloc(49);
         body.writeUInt16LE(49, 0);
@@ -2668,12 +2697,19 @@ export async function statAndStreamSmbFileRange(params: {
           messageId: msgId,
           sessionId: sess.sessionId,
           treeId: resolved.treeId,
-          creditCharge: sess.creditCharge,
+          creditsRequested: 64,
+          creditCharge: readCreditCharge,
         });
         sess.socket.write(wrapNetBiosFrame(Buffer.concat([hdr, body])));
         const resp = await readNextNetBiosFrame(sess.socket, sess.state, sess.timeoutMs);
         if (resp.length < 64) return { ok: false, error: 'SMB2 Read Timeout.' };
+        const granted = resp.readUInt16LE(14);
+        sess.availableCredits = Math.max(1, Math.min(512, sess.availableCredits - readCreditCharge + granted));
         const status = resp.readUInt32LE(8) >>> 0;
+        if ((status === 0xc000000d || status === 0xc000009a) && reqLen > 65536) {
+          chunkSize = 65536;
+          continue;
+        }
         if (status === 0xc0000011) break;
         if (status !== 0 || resp.length < 80) {
           return { ok: false, error: explainNtStatusGerman(status, resolved.shareName) };

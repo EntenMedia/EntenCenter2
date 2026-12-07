@@ -503,8 +503,10 @@ object NasProtocolProbeHelper {
         val dialectCode: Int,
         val maxTransactSize: Int,
         val maxReadSize: Int,
+        val supportsLargeMtu: Boolean,
         val effectiveUser: String,
-        var nextMsgId: Long
+        var nextMsgId: Long,
+        var availableCredits: Int = 16
     ) : java.io.Closeable {
         val cmdCreditCharge: Int get() = if (dialectCode == 0x0202) 0 else 1
         override fun close() {
@@ -526,10 +528,19 @@ object NasProtocolProbeHelper {
         return try {
             sock = Socket().apply {
                 soTimeout = timeoutMs
+                runCatching {
+                    receiveBufferSize = 262144
+                    sendBufferSize = 131072
+                }
                 connect(InetSocketAddress(resolvedIp, smbPort), timeoutMs)
+                runCatching {
+                    tcpNoDelay = true
+                    receiveBufferSize = 262144
+                    sendBufferSize = 131072
+                }
             }
             val output = sock.getOutputStream()
-            val input = BufferedInputStream(sock.getInputStream())
+            val input = BufferedInputStream(sock.getInputStream(), 262144)
 
             // SMB 2.0.2 - 3.0.2 ohne SMB 3.1.1-Preauth-Contexts (0x0311 ohne Contexts erzeugt 0xC000000D)
             val dialects = intArrayOf(0x0202, 0x0210, 0x0300, 0x0302)
@@ -563,11 +574,13 @@ object NasProtocolProbeHelper {
             }
             val dialectCode = readUInt16LE(resp, 68)
             val dialect = formatDialect(dialectCode)
+            val serverCaps = if (resp.size >= 76) readUInt32LE(resp, 72) else 0L
+            val supportsLargeMtu = dialectCode >= 0x0210 && (serverCaps and 0x04L) != 0L
             val maxTransact = if (resp.size >= 96) {
-                readUInt32LE(resp, 92).toInt().coerceIn(8192, 65536)
-            } else 32768
+                readUInt32LE(resp, 92).coerceIn(8192L, 1048576L).toInt()
+            } else 65536
             val maxRead = if (resp.size >= 100) {
-                readUInt32LE(resp, 96).toInt().coerceIn(8192, 65536)
+                readUInt32LE(resp, 96).coerceIn(8192L, 1048576L).toInt()
             } else maxTransact
             val charge = if (dialectCode == 0x0202) 0 else 1
 
@@ -595,8 +608,13 @@ object NasProtocolProbeHelper {
             }
             val status1 = readUInt32LE(resp1, 8)
             val sessionId = readUInt64LE(resp1, 40)
+            val credits1 = readUInt16LE(resp1, 14).coerceAtLeast(1)
             if (status1 == 0L) {
-                return Triple(SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, maxRead, username, 2L), 0L, null)
+                return Triple(
+                    SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, maxRead, supportsLargeMtu, username, 2L, credits1),
+                    0L,
+                    null
+                )
             }
             if (status1 != 0xC0000016L) {
                 sock.close()
@@ -624,7 +642,7 @@ object NasProtocolProbeHelper {
             val ss3 = ByteArray(24)
             writeUInt16LE(ss3, 0, 25); ss3[3] = 1
             writeUInt16LE(ss3, 12, 88); writeUInt16LE(ss3, 14, spnego3.size)
-            output.write(wrapNetBios(buildSmb2Header(1, 2L, sessionId, creditCharge = charge) + ss3 + spnego3))
+            output.write(wrapNetBios(buildSmb2Header(1, 2L, sessionId, creditsRequested = 64, creditCharge = charge) + ss3 + spnego3))
             output.flush()
 
             val resp2 = readNetBiosFrame(input) ?: run {
@@ -636,7 +654,12 @@ object NasProtocolProbeHelper {
                 sock.close()
                 return Triple(null, status2, explainNtStatus(status2, ""))
             }
-            Triple(SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, maxRead, username.trim(), 3L), 0L, null)
+            val credits2 = maxOf(credits1, readUInt16LE(resp2, 14)).coerceAtLeast(1)
+            Triple(
+                SmbSessionConn(sock, output, input, sessionId, dialect, dialectCode, maxTransact, maxRead, supportsLargeMtu, username.trim(), 3L, credits2),
+                0L,
+                null
+            )
         } catch (e: Exception) {
             try { sock?.close() } catch (_: Exception) {}
             Triple(null, 0xC0000001L, e.message ?: "SMB-Verbindungsfehler")
@@ -3597,10 +3620,27 @@ object NasProtocolProbeHelper {
                     return@use null
                 }
 
-                val chunkMax = minOf(s.maxReadSize, 65536).coerceIn(4096, 65536)
+                var chunkMax = if (s.supportsLargeMtu && s.availableCredits >= 4) {
+                    minOf(s.maxReadSize, 524288).coerceIn(65536, 524288)
+                } else {
+                    minOf(s.maxReadSize, 65536).coerceIn(4096, 65536)
+                }
                 var offset = startByte
                 while (offset <= endByte) {
-                    val remaining = (endByte - offset + 1L).coerceAtMost(chunkMax.toLong()).toInt()
+                    val effectiveMax = if (s.supportsLargeMtu && chunkMax > 65536) {
+                        val creditLimited = maxOf(1, s.availableCredits) * 65536
+                        minOf(chunkMax, creditLimited).coerceAtLeast(minOf(s.maxReadSize, 65536))
+                    } else {
+                        minOf(chunkMax, 65536).coerceIn(4096, 65536)
+                    }
+                    val remaining = (endByte - offset + 1L).coerceAtMost(effectiveMax.toLong()).toInt()
+                    val readCreditCharge = if (s.dialectCode == 0x0202) {
+                        0
+                    } else if (s.supportsLargeMtu) {
+                        ((remaining - 1) / 65536) + 1
+                    } else {
+                        1
+                    }
                     val body = ByteArray(49)
                     writeUInt16LE(body, 0, 49)
                     body[2] = 0x50
@@ -3610,12 +3650,29 @@ object NasProtocolProbeHelper {
                     writeUInt32LE(body, 32, 1L)
 
                     val msgId = s.nextMsgId++
-                    s.output.write(wrapNetBios(buildSmb2Header(8, msgId, s.sessionId, treeId, creditCharge = s.cmdCreditCharge) + body))
+                    s.output.write(
+                        wrapNetBios(
+                            buildSmb2Header(
+                                8,
+                                msgId,
+                                s.sessionId,
+                                treeId,
+                                creditsRequested = 64,
+                                creditCharge = readCreditCharge
+                            ) + body
+                        )
+                    )
                     s.output.flush()
 
                     val resp = readNetBiosFrame(s.input) ?: return@use "SMB2 Lese-Timeout während Stream."
                     if (resp.size < 64) return@use "Ungültige SMB2 Read-Antwort."
+                    val grantedCredits = readUInt16LE(resp, 14)
+                    s.availableCredits = (s.availableCredits - readCreditCharge + grantedCredits).coerceIn(1, 512)
                     val rSt = readUInt32LE(resp, 8)
+                    if ((rSt == 0xC000000DL || rSt == 0xC000009AL) && remaining > 65536) {
+                        chunkMax = 65536
+                        continue
+                    }
                     if (rSt == 0xC0000011L) break
                     if (rSt != 0L || resp.size < 80) return@use explainNtStatus(rSt, shareName)
                     val dataOff = (resp[64 + 2].toInt() and 0xFF)

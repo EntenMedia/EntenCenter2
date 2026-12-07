@@ -4926,17 +4926,30 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const pictureProcessingState = useMemo(() => {
     if (tvUpscalingActive) {
       const chosenFilter = localPreferences.playerTvUpscalingFilter ?? 'sharpen';
-      if (chosenFilter === 'fallback' || !svgFilterSupported || nativeVideoActive) {
+      const useHardwareSafeFilter =
+        chosenFilter === 'fallback' ||
+        !svgFilterSupported ||
+        nativeVideoActive ||
+        deviceMode === 'tv' ||
+        playerDeviceState.isAndroidTv ||
+        playerDeviceState.isGoogleTv;
+      if (useHardwareSafeFilter) {
         return {
           active: true,
-          filterCss: 'contrast(1.07) saturate(1.04)',
-          shortBadge: 'Upscaling (Basis-Fallback)',
+          filterCss:
+            chosenFilter === 'smooth'
+              ? 'contrast(1.04) saturate(1.03)'
+              : 'contrast(1.07) saturate(1.04)',
+          shortBadge:
+            chosenFilter === 'smooth'
+              ? 'Upscaling · Glättung (TV-Opt.)'
+              : 'Upscaling (TV-Basis)',
           fallbackNotice:
             chosenFilter === 'fallback'
               ? 'Rückfalloption aktiv: Sicherer Basis-Kontrastfilter wird verwendet.'
               : nativeVideoActive
                 ? 'Nativer Android-TV-Player nutzt Hardware-Skalierung + Rückfalloption.'
-                : 'SVG-Filter auf diesem Gerät nicht verfügbar — sichere Rückfalloption aktiv.',
+                : 'TV-Performance-Modus aktiv: Hardware-Kontrastfilter vermeidet Ruckler durch SVG-Shader.',
         };
       }
       if (chosenFilter === 'smooth') {
@@ -5554,6 +5567,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
       if (
         cachedThumb ||
+        isTv ||
         !isUploadedVideo ||
         isTranscodingActive ||
         mseFallbackActive ||
@@ -5578,7 +5592,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
       }, 70);
     },
-    [findLabelAtTimeSec, isTranscodingActive, isUploadedVideo, mseFallbackActive, nativeVideoActive]
+    [findLabelAtTimeSec, isTranscodingActive, isTv, isUploadedVideo, mseFallbackActive, nativeVideoActive]
   );
 
   const handlePreviewVideoSeeked = useCallback(() => {
@@ -6306,9 +6320,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           </div>
         )}
 
-        {/* Verstecktes Vorschau-Video für Spul-Thumbnails */}
+        {/* Verstecktes Vorschau-Video für Spul-Thumbnails (auf TV deaktiviert, um Decoder-/Bandbreitenkonflikte zu vermeiden) */}
         {isUploadedVideo &&
           activeMediaUrl &&
+          !isTv &&
           !isTranscodingActive &&
           !mseFallbackActive &&
           !nativeVideoActive &&
