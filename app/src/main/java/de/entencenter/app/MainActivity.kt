@@ -8,6 +8,8 @@ import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.ContentUris
 import android.content.Context
@@ -3291,6 +3293,27 @@ class MainActivity : ComponentActivity() {
         fun syncAndroidWidgets(payloadJson: String?): Boolean {
             val clean = payloadJson?.trim() ?: return false
             return EntenWidgetStore.saveSnapshot(applicationContext, clean)
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun copyToClipboard(text: String?, label: String?): Boolean {
+            val value = text ?: return false
+            val clipLabel = label?.trim()?.takeIf { it.isNotEmpty() } ?: "EntenCenter"
+            val copied = AtomicBoolean(false)
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                runCatching {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(clipLabel, value))
+                        copied.set(true)
+                    }
+                }
+                latch.countDown()
+            }
+            runCatching { latch.await(1000L, TimeUnit.MILLISECONDS) }
+            return copied.get()
         }
     }
 }

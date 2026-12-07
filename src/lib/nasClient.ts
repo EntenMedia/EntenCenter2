@@ -38,6 +38,9 @@ import type {
   NetworkNasDiscoveryResponse,
   NetworkPortProbeEntry,
   SeriesProductionStatus,
+  SmartHomeCommandLogEntry,
+  SmartHomeRemoteState,
+  SmartHomeSnapshot,
   UniversalNasProbeResponse,
 } from '../types/marcente';
 import { normalizeMediaStarRating } from '../types/marcente';
@@ -255,6 +258,7 @@ interface AndroidBridgeWindow extends Window {
     updateMediaSessionMetadata?: (payloadJson: string) => void;
     syncTvWatchNext?: (payloadJson: string) => boolean;
     syncAndroidWidgets?: (payloadJson: string) => boolean;
+    copyToClipboard?: (text: string, label?: string) => boolean;
     consumePendingDeepLinkMediaId?: () => string;
     createLocalTvRemoteSession?: () => string;
     pollLocalTvRemoteEvents?: (code: string, afterSeq: number) => string;
@@ -7005,4 +7009,244 @@ export function pollNativeLocalTvRemoteEvents(
   } catch {
     return [];
   }
+}
+
+export async function copyTextToClipboard(
+  text: string,
+  label = 'EntenCenter'
+): Promise<boolean> {
+  if (!text) return false;
+
+  // 1. In der nativen Android-App direkt über den System-ClipboardManager kopieren
+  if (isNativeAndroidShell()) {
+    try {
+      if (getEntenBridge()?.copyToClipboard?.(text, label) === true) {
+        return true;
+      }
+    } catch {
+      // Weiter mit Web-Fallbacks
+    }
+  }
+
+  // 2. Moderne Clipboard API (nur in sicheren Kontexten verfügbar)
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function' &&
+    (typeof window === 'undefined' || window.isSecureContext !== false)
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback auf execCommand / Android Bridge
+    }
+  }
+
+  // 3. Synchroner DOM-Textarea-Fallback für HTTP-LAN-Zugriffe & ältere Tablet-WebViews
+  if (typeof document !== 'undefined' && document.body) {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.top = '-9999px';
+      textarea.style.left = '-9999px';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      textarea.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      if (ok) return true;
+    } catch {
+      // Fallback fehlgeschlagen
+    }
+  }
+
+  // 4. Letzter Versuch über native Bridge, falls Shell-Erkennung abwich
+  try {
+    if (getEntenBridge()?.copyToClipboard?.(text, label) === true) {
+      return true;
+    }
+  } catch {
+    // ignorieren
+  }
+
+  return false;
+}
+
+const BRIDGE_SMARTHOME_STORAGE_KEY = 'entencenter_bridge_smarthome_v1';
+
+export interface SmartHomeBridgeStoreRecord {
+  googleHomeEnabled: boolean;
+  alexaEnabled: boolean;
+  deviceName: string;
+  roomName: string;
+  alexaInvocationName: string;
+  googleAgentUserId: string;
+  webhookToken: string;
+  updatedAt: string | null;
+  remoteState: SmartHomeRemoteState;
+  recentLogs: SmartHomeCommandLogEntry[];
+}
+
+export function generateSmartHomeWebhookToken(): string {
+  const bytes = new Uint8Array(20);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `mc_sh_${hex}`;
+}
+
+export function maskSmartHomeWebhookToken(token: string): string {
+  const clean = (token || '').trim();
+  if (clean.length <= 12) return '••••••••';
+  return `${clean.slice(0, 9)}••••••••${clean.slice(-4)}`;
+}
+
+export function normalizeSmartHomeBridgeStore(
+  raw?: Partial<SmartHomeBridgeStoreRecord> | null
+): SmartHomeBridgeStoreRecord {
+  const existing = raw && typeof raw === 'object' ? raw : {};
+  const rawToken =
+    typeof existing.webhookToken === 'string' ? existing.webhookToken.trim() : '';
+  const rawState: Partial<SmartHomeRemoteState> =
+    existing.remoteState && typeof existing.remoteState === 'object'
+      ? existing.remoteState
+      : {};
+  const rawPlayback = rawState.playbackState;
+  const playbackState: SmartHomeRemoteState['playbackState'] =
+    rawPlayback === 'PLAYING' || rawPlayback === 'PAUSED' || rawPlayback === 'IDLE'
+      ? rawPlayback
+      : 'IDLE';
+  const rawRate =
+    typeof rawState.playbackRate === 'number' && Number.isFinite(rawState.playbackRate)
+      ? Math.max(0.5, Math.min(2, Math.round(rawState.playbackRate * 100) / 100))
+      : 1;
+  const rawVol =
+    typeof rawState.volume === 'number' && Number.isFinite(rawState.volume)
+      ? Math.max(0, Math.min(100, Math.round(rawState.volume)))
+      : 70;
+
+  return {
+    googleHomeEnabled:
+      typeof existing.googleHomeEnabled === 'boolean' ? existing.googleHomeEnabled : true,
+    alexaEnabled: typeof existing.alexaEnabled === 'boolean' ? existing.alexaEnabled : true,
+    deviceName:
+      typeof existing.deviceName === 'string' &&
+      existing.deviceName.trim() &&
+      existing.deviceName.trim() !== 'MarCente NAS Player'
+        ? existing.deviceName.trim().slice(0, 60)
+        : 'EntenCenter NAS Player',
+    roomName:
+      typeof existing.roomName === 'string' && existing.roomName.trim()
+        ? existing.roomName.trim().slice(0, 40)
+        : 'Wohnzimmer',
+    alexaInvocationName:
+      typeof existing.alexaInvocationName === 'string' &&
+      existing.alexaInvocationName.trim() &&
+      existing.alexaInvocationName.trim().toLowerCase() !== 'marcente'
+        ? existing.alexaInvocationName
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9äöüß -]/gi, '')
+            .slice(0, 32) || 'entencenter'
+        : 'entencenter',
+    googleAgentUserId:
+      typeof existing.googleAgentUserId === 'string' &&
+      existing.googleAgentUserId.trim() &&
+      existing.googleAgentUserId !== 'marcente-home'
+        ? existing.googleAgentUserId.trim()
+        : 'entencenter-home',
+    webhookToken: rawToken || generateSmartHomeWebhookToken(),
+    updatedAt: typeof existing.updatedAt === 'string' ? existing.updatedAt : null,
+    remoteState: {
+      powerOn: typeof rawState.powerOn === 'boolean' ? rawState.powerOn : true,
+      playbackState,
+      volume: rawVol,
+      muted: typeof rawState.muted === 'boolean' ? rawState.muted : false,
+      playbackRate: rawRate,
+      activeMediaId: typeof rawState.activeMediaId === 'string' ? rawState.activeMediaId : null,
+      activeTitle: typeof rawState.activeTitle === 'string' ? rawState.activeTitle : null,
+      activeInput:
+        typeof rawState.activeInput === 'string' && rawState.activeInput.trim()
+          ? rawState.activeInput
+          : 'EntenTheke',
+      lastCommand: typeof rawState.lastCommand === 'string' ? rawState.lastCommand : null,
+      lastCommandSource: rawState.lastCommandSource ?? null,
+      lastCommandAt: typeof rawState.lastCommandAt === 'string' ? rawState.lastCommandAt : null,
+      commandSeq:
+        typeof rawState.commandSeq === 'number' && Number.isFinite(rawState.commandSeq)
+          ? rawState.commandSeq
+          : 0,
+    },
+    recentLogs: Array.isArray(existing.recentLogs) ? existing.recentLogs.slice(0, 20) : [],
+  };
+}
+
+export function readLocalBridgeSmartHomeStore(): SmartHomeBridgeStoreRecord {
+  if (typeof window === 'undefined') {
+    return normalizeSmartHomeBridgeStore(null);
+  }
+  try {
+    const raw = window.localStorage.getItem(BRIDGE_SMARTHOME_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SmartHomeBridgeStoreRecord>;
+      const normalized = normalizeSmartHomeBridgeStore(parsed);
+      if (!parsed.webhookToken || !parsed.remoteState) {
+        window.localStorage.setItem(BRIDGE_SMARTHOME_STORAGE_KEY, JSON.stringify(normalized));
+      }
+      return normalized;
+    }
+  } catch {
+    // Speicherfehler ignorieren
+  }
+  const initialized = normalizeSmartHomeBridgeStore(null);
+  try {
+    window.localStorage.setItem(BRIDGE_SMARTHOME_STORAGE_KEY, JSON.stringify(initialized));
+  } catch {
+    // Speicherfehler ignorieren
+  }
+  return initialized;
+}
+
+export function saveLocalBridgeSmartHomeStore(
+  store: Partial<SmartHomeBridgeStoreRecord>
+): SmartHomeBridgeStoreRecord {
+  const normalized = normalizeSmartHomeBridgeStore(store);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(BRIDGE_SMARTHOME_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // Speicherfehler ignorieren
+    }
+  }
+  return normalized;
+}
+
+export function toPublicSmartHomeSnapshotFromBridge(
+  store: SmartHomeBridgeStoreRecord
+): SmartHomeSnapshot {
+  return {
+    config: {
+      googleHomeEnabled: store.googleHomeEnabled,
+      alexaEnabled: store.alexaEnabled,
+      deviceName: store.deviceName,
+      roomName: store.roomName,
+      alexaInvocationName: store.alexaInvocationName,
+      googleAgentUserId: store.googleAgentUserId,
+      webhookTokenPreview: maskSmartHomeWebhookToken(store.webhookToken),
+      hasWebhookToken: Boolean(store.webhookToken),
+      updatedAt: store.updatedAt,
+    },
+    remoteState: store.remoteState,
+    recentLogs: store.recentLogs.slice(0, 10),
+  };
 }

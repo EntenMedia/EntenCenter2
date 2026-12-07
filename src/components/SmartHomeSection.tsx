@@ -1,6 +1,22 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { getEffectiveNasOrigin } from '../lib/nasClient';
-import { isLocalFallbackToken } from '../lib/localBufferStore';
+import {
+  cleanHostOnly,
+  copyTextToClipboard,
+  generateSmartHomeWebhookToken,
+  getEffectiveNasOrigin,
+  getNasBaseUrl,
+  nasFetch,
+  readAllLocalProvisionedBackends,
+  readFileFromNasBridge,
+  readLocalBridgeSmartHomeStore,
+  readLocalProvisionedBackendForHost,
+  sanitizeNasPortForProtocol,
+  saveLocalBridgeSmartHomeStore,
+  type SmartHomeBridgeStoreRecord,
+  toPublicSmartHomeSnapshotFromBridge,
+  writeFileToNasBridge,
+} from '../lib/nasClient';
+import { isLocalFallbackToken, readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import {
   AlertCircle,
   CheckCircle2,
@@ -50,6 +66,17 @@ function formatSpeedLabel(rate: number): string {
   return `${Number.isInteger(rounded) ? `${rounded}.0` : rounded}x`;
 }
 
+async function safeParseJsonResponse<T>(res: Response): Promise<T | null> {
+  try {
+    const raw = await res.text();
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('<')) return null;
+    return JSON.parse(trimmed) as T;
+  } catch {
+    return null;
+  }
+}
+
 const SOURCE_LABELS: Record<SmartHomeSource, string> = {
   google_home: 'Google Home',
   alexa: 'Amazon Alexa',
@@ -69,6 +96,7 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
   const [snapshot, setSnapshot] = useState<SmartHomeSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [tokenBusy, setTokenBusy] = useState<'reveal' | 'copy' | 'rotate' | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -87,7 +115,48 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
   );
 
   const isAdmin = user.role === 'admin';
-  const originUrl = getEffectiveNasOrigin();
+  const isBridgeMode = isLocalFallbackToken(token);
+
+  const resolveBridgeForSmartHome = useCallback(() => {
+    const buf = readLocalOnboardingBuffer();
+    const conn = buf?.nasConnection;
+    const provisioned =
+      readLocalProvisionedBackendForHost(conn?.host || buf?.serverUrl || '') ??
+      readAllLocalProvisionedBackends()[0] ??
+      null;
+    const host =
+      cleanHostOnly(conn?.host) ||
+      cleanHostOnly(buf?.serverUrl) ||
+      cleanHostOnly(provisioned?.host) ||
+      '';
+    const pass = conn?.fritzPassword || conn?.secret || '';
+    const protocol = conn?.protocol ?? provisioned?.protocol ?? 'fritz_upnp';
+    const useTls = protocol === 'smb' ? false : Boolean(conn?.useTls);
+    const port = String(
+      sanitizeNasPortForProtocol(
+        protocol,
+        conn?.port || (protocol === 'smb' ? '445' : useTls ? '443' : '80'),
+        useTls
+      )
+    );
+    const backendRoot = (
+      buf?.syncedBackendPath ||
+      conn?.backendPath ||
+      provisioned?.backendPath ||
+      '/EntenCenter-Backend'
+    ).replace(/\/+$/, '');
+    return { conn, host, pass, protocol, useTls, port, backendRoot };
+  }, []);
+
+  const originUrl = (() => {
+    const savedBase = getNasBaseUrl();
+    if (savedBase) return savedBase;
+    if (isBridgeMode) {
+      const { host } = resolveBridgeForSmartHome();
+      if (host) return `http://${host}:3000`;
+    }
+    return getEffectiveNasOrigin();
+  })();
   const googleEndpointUrl = `${originUrl}/api/smarthome/google`;
   const alexaEndpointUrl = `${originUrl}/api/smarthome/alexa`;
 
@@ -100,26 +169,119 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
     setInvocationName(data.config.alexaInvocationName);
   }, []);
 
+  const readOrInitBridgeSmartHomeStore = useCallback(async (): Promise<SmartHomeBridgeStoreRecord> => {
+    let localStore = readLocalBridgeSmartHomeStore();
+    const { conn, host, pass, protocol, useTls, port, backendRoot } = resolveBridgeForSmartHome();
+    if (host && pass) {
+      const remoteRes = await readFileFromNasBridge({
+        protocol,
+        host,
+        port,
+        shareOrPath: protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+        username: conn?.username || '',
+        password: pass,
+        fritzPassword: pass,
+        useTls,
+        targetPath: `${backendRoot}/config/smarthome.json`,
+      }).catch(() => null);
+      if (remoteRes?.ok && remoteRes.content) {
+        try {
+          const parsed = JSON.parse(remoteRes.content) as Partial<SmartHomeBridgeStoreRecord>;
+          if (parsed && typeof parsed.webhookToken === 'string' && parsed.webhookToken.trim()) {
+            localStore = saveLocalBridgeSmartHomeStore(parsed);
+            return localStore;
+          }
+        } catch {
+          // Fehlerhafte Remote-Datei ignorieren und lokalen Stand sichern
+        }
+      } else {
+        // Noch keine smarthome.json auf dem NAS vorhanden -> initialen Stand auf dem NAS anlegen
+        await writeFileToNasBridge({
+          protocol,
+          host,
+          port,
+          shareOrPath: protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+          username: conn?.username || '',
+          password: pass,
+          fritzPassword: pass,
+          useTls,
+          targetPath: `${backendRoot}/config/smarthome.json`,
+          content: JSON.stringify(localStore, null, 2),
+          contentType: 'application/json; charset=utf-8',
+          createParentDirs: true,
+        }).catch(() => null);
+      }
+    }
+    return localStore;
+  }, [resolveBridgeForSmartHome]);
+
+  const persistBridgeSmartHomeStore = useCallback(
+    async (
+      nextStore: SmartHomeBridgeStoreRecord
+    ): Promise<{ savedRemote: boolean; remoteError?: string }> => {
+      const savedLocal = saveLocalBridgeSmartHomeStore(nextStore);
+      const { conn, host, pass, protocol, useTls, port, backendRoot } = resolveBridgeForSmartHome();
+      if (!host || !pass) {
+        return { savedRemote: false };
+      }
+      const wr = await writeFileToNasBridge({
+        protocol,
+        host,
+        port,
+        shareOrPath: protocol === 'fritz_upnp' ? 'FRITZ.NAS' : conn?.shareOrPath || '/',
+        username: conn?.username || '',
+        password: pass,
+        fritzPassword: pass,
+        useTls,
+        targetPath: `${backendRoot}/config/smarthome.json`,
+        content: JSON.stringify(savedLocal, null, 2),
+        contentType: 'application/json; charset=utf-8',
+        createParentDirs: true,
+      }).catch(() => null);
+      if (!wr?.ok) {
+        return {
+          savedRemote: false,
+          remoteError: wr?.error || 'Konnte Smart-Home-Daten nicht direkt auf das NAS schreiben.',
+        };
+      }
+      return { savedRemote: true };
+    },
+    [resolveBridgeForSmartHome]
+  );
+
   const loadSmartHome = useCallback(async () => {
-    if (isLocalFallbackToken(token)) {
-      setLoading(false);
+    if (isBridgeMode) {
+      setLoading(true);
+      try {
+        const localImmediate = readLocalBridgeSmartHomeStore();
+        applySnapshot(toPublicSmartHomeSnapshotFromBridge(localImmediate));
+        const synced = await readOrInitBridgeSmartHomeStore();
+        applySnapshot(toPublicSmartHomeSnapshotFromBridge(synced));
+      } catch {
+        applySnapshot(toPublicSmartHomeSnapshotFromBridge(readLocalBridgeSmartHomeStore()));
+      } finally {
+        setLoading(false);
+      }
       return;
     }
+
     setLoading(true);
     try {
-      const res = await fetch('/api/nas/smarthome', {
+      const res = await nasFetch('/api/nas/smarthome', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
-        const data = (await res.json()) as SmartHomeSnapshot;
-        applySnapshot(data);
+        const data = await safeParseJsonResponse<SmartHomeSnapshot>(res);
+        if (data?.config && data?.remoteState) {
+          applySnapshot(data);
+        }
       }
     } catch {
       // Netzwerkfehler still tolerieren
     } finally {
       setLoading(false);
     }
-  }, [token, applySnapshot]);
+  }, [isBridgeMode, token, applySnapshot, readOrInitBridgeSmartHomeStore]);
 
   useEffect(() => {
     void loadSmartHome();
@@ -133,10 +295,10 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
 
   // Wenn via WebSocket ein neuer Smart-Home-Befehl eintrifft, Logliste und Status synchron halten
   useEffect(() => {
-    if (liveRemoteState?.commandSeq) {
+    if (!isBridgeMode && liveRemoteState?.commandSeq) {
       void loadSmartHome();
     }
-  }, [liveRemoteState?.commandSeq, loadSmartHome]);
+  }, [isBridgeMode, liveRemoteState?.commandSeq, loadSmartHome]);
 
   const effectiveState = liveRemoteState ?? snapshot?.remoteState ?? null;
   const syncedVolume = effectiveState?.volume ?? 70;
@@ -159,15 +321,84 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
     payload: Record<string, unknown>,
     successLabel?: string
   ) => {
-    if (isLocalFallbackToken(token)) {
-      setNotice('Smart-Home-Steuerung im Storage-Bridge-Modus lokal vorgemerkt (erfordert optionalen :3000-Server).');
+    if (isBridgeMode) {
+      setTesting(commandKey);
+      setError(null);
+      if (successLabel) setNotice(null);
+      try {
+        const current = readLocalBridgeSmartHomeStore();
+        const now = new Date().toISOString();
+        const nextState: SmartHomeRemoteState = { ...current.remoteState };
+        let cmdLabel = 'Steuerung';
+        let cmdDetail = 'App-Steuerung';
+        const action = String(payload.action || '');
+        if (action === 'play') {
+          nextState.powerOn = true;
+          nextState.playbackState = 'PLAYING';
+          cmdLabel = 'PLAY';
+          cmdDetail = 'Wiedergabe gestartet';
+        } else if (action === 'pause') {
+          nextState.playbackState = 'PAUSED';
+          cmdLabel = 'PAUSE';
+          cmdDetail = 'Wiedergabe pausiert';
+        } else if (action === 'volume_set' && typeof payload.volume === 'number') {
+          const vol = Math.max(0, Math.min(100, Math.round(payload.volume)));
+          nextState.volume = vol;
+          nextState.muted = vol === 0 ? true : false;
+          cmdLabel = 'VOLUME';
+          cmdDetail = `Lautstärke ${vol}%`;
+        } else if (action === 'mute') {
+          const muted = Boolean(payload.muted);
+          nextState.muted = muted;
+          cmdLabel = muted ? 'MUTE' : 'UNMUTE';
+          cmdDetail = muted ? 'Stummgeschaltet' : 'Ton aktiviert';
+        } else if (action === 'speed_set' && typeof payload.playbackRate === 'number') {
+          const rate = Math.max(0.5, Math.min(2, Math.round(payload.playbackRate * 100) / 100));
+          nextState.playbackRate = rate;
+          cmdLabel = 'SPEED';
+          cmdDetail = `Geschwindigkeit ${formatSpeedLabel(rate)}`;
+        }
+        nextState.lastCommand = cmdDetail;
+        nextState.lastCommandSource = 'app';
+        nextState.lastCommandAt = now;
+        nextState.commandSeq = (nextState.commandSeq ?? 0) + 1;
+
+        const nextStore: SmartHomeBridgeStoreRecord = {
+          ...current,
+          updatedAt: now,
+          remoteState: nextState,
+          recentLogs: [
+            {
+              id: `sh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              source: 'app' as const,
+              intent: `app.${action || 'command'}`,
+              command: cmdLabel,
+              detail: cmdDetail,
+              timestamp: now,
+            },
+            ...current.recentLogs,
+          ].slice(0, 20),
+        };
+        const saved = saveLocalBridgeSmartHomeStore(nextStore);
+        applySnapshot(toPublicSmartHomeSnapshotFromBridge(saved));
+        onRemoteStateChange?.(saved.remoteState);
+        void persistBridgeSmartHomeStore(saved);
+        if (successLabel) {
+          setNotice(successLabel);
+        }
+      } catch {
+        setError('Smart-Home-Status konnte lokal nicht aktualisiert werden.');
+      } finally {
+        setTesting(null);
+      }
       return;
     }
+
     setTesting(commandKey);
     setError(null);
     if (successLabel) setNotice(null);
     try {
-      const res = await fetch('/api/nas/smarthome/command', {
+      const res = await nasFetch('/api/nas/smarthome/command', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -175,9 +406,9 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
         },
         body: JSON.stringify({ source: 'app', ...payload }),
       });
-      const data = (await res.json()) as SmartHomeSnapshot & { error?: string };
-      if (!res.ok) {
-        setError(data.error || 'Smart-Home-Befehl konnte nicht ausgeführt werden.');
+      const data = await safeParseJsonResponse<SmartHomeSnapshot & { error?: string }>(res);
+      if (!res.ok || !data) {
+        setError(data?.error || 'Smart-Home-Befehl konnte nicht ausgeführt werden.');
         return;
       }
       if (data.config && data.remoteState) {
@@ -195,19 +426,50 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
   };
 
   const copyText = async (key: string, value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    setError(null);
+    const ok = await copyTextToClipboard(value, 'EntenCenter SmartHome');
+    if (ok) {
       setCopiedKey(key);
       window.setTimeout(() => {
         setCopiedKey((prev) => (prev === key ? null : prev));
       }, 2000);
-    } catch {
-      setError('Kopieren in die Zwischenablage wurde vom Browser blockiert.');
+      return;
+    }
+    if (key === 'webhookToken') {
+      setShowWebhookToken(true);
+      setError('Automatisches Kopieren blockiert — Token wurde zum Markieren eingeblendet.');
+    } else {
+      setError('Kopieren in die Zwischenablage wurde vom Gerät blockiert.');
     }
   };
 
+  const resolveWebhookToken = useCallback(async (): Promise<string | null> => {
+    if (fullWebhookToken) return fullWebhookToken;
+
+    if (isBridgeMode) {
+      const store = await readOrInitBridgeSmartHomeStore();
+      setFullWebhookToken(store.webhookToken);
+      applySnapshot(toPublicSmartHomeSnapshotFromBridge(store));
+      return store.webhookToken;
+    }
+
+    const res = await nasFetch('/api/nas/smarthome/token', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await safeParseJsonResponse<{ webhookToken?: string; error?: string }>(res);
+    if (!res.ok || !data?.webhookToken) {
+      throw new Error(
+        data?.error ||
+          'Webhook-Token konnte vom NAS-Server nicht abgerufen werden (Server-Verbindung oder Admin-Rechte prüfen).'
+      );
+    }
+    setFullWebhookToken(data.webhookToken);
+    return data.webhookToken;
+  }, [fullWebhookToken, isBridgeMode, token, readOrInitBridgeSmartHomeStore, applySnapshot]);
+
   const handleRevealToken = async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || tokenBusy) return;
+    setError(null);
     if (showWebhookToken && fullWebhookToken) {
       setShowWebhookToken(false);
       return;
@@ -216,36 +478,97 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
       setShowWebhookToken(true);
       return;
     }
+    setTokenBusy('reveal');
     try {
-      const res = await fetch('/api/nas/smarthome/token', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { webhookToken: string };
-        setFullWebhookToken(data.webhookToken);
+      const resolved = await resolveWebhookToken();
+      if (resolved) {
         setShowWebhookToken(true);
       }
-    } catch {
-      setError('Webhook-Token konnte nicht geladen werden.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Webhook-Token konnte nicht geladen werden.');
+    } finally {
+      setTokenBusy(null);
+    }
+  };
+
+  const handleCopyWebhookToken = async () => {
+    if (!isAdmin || tokenBusy) return;
+    setError(null);
+    if (fullWebhookToken) {
+      await copyText('webhookToken', fullWebhookToken);
+      return;
+    }
+    setTokenBusy('copy');
+    try {
+      const resolved = await resolveWebhookToken();
+      if (resolved) {
+        await copyText('webhookToken', resolved);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Webhook-Token konnte zum Kopieren nicht geladen werden.'
+      );
+    } finally {
+      setTokenBusy(null);
     }
   };
 
   const handleRotateToken = async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || tokenBusy) return;
     setError(null);
     setNotice(null);
+    setTokenBusy('rotate');
+
+    if (isBridgeMode) {
+      try {
+        const current = await readOrInitBridgeSmartHomeStore();
+        const nextToken = generateSmartHomeWebhookToken();
+        const nextStore: SmartHomeBridgeStoreRecord = {
+          ...current,
+          webhookToken: nextToken,
+          updatedAt: new Date().toISOString(),
+        };
+        const { savedRemote, remoteError } = await persistBridgeSmartHomeStore(nextStore);
+        setFullWebhookToken(nextToken);
+        setShowWebhookToken(true);
+        applySnapshot(toPublicSmartHomeSnapshotFromBridge(nextStore));
+        if (remoteError) {
+          setNotice(
+            'Neuer Bearer-Token lokal generiert (Hinweis: NAS-Synchronisation aktuell nicht bestätigt).'
+          );
+        } else {
+          setNotice(
+            savedRemote
+              ? 'Neuer Smart-Home Bearer-Token generiert und auf dem NAS gespeichert.'
+              : 'Neuer Smart-Home Bearer-Token generiert.'
+          );
+        }
+      } catch {
+        setError('Neuer Smart-Home Bearer-Token konnte nicht generiert werden.');
+      } finally {
+        setTokenBusy(null);
+      }
+      return;
+    }
+
     try {
-      const res = await fetch('/api/nas/smarthome/rotate-token', {
+      const res = await nasFetch('/api/nas/smarthome/rotate-token', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: '{}',
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJsonResponse<{
         webhookToken?: string;
         snapshot?: SmartHomeSnapshot;
         error?: string;
-      };
-      if (!res.ok || !data.webhookToken || !data.snapshot) {
-        setError(data.error || 'Token konnte nicht erneuert werden.');
+      }>(res);
+      if (!res.ok || !data?.webhookToken || !data?.snapshot) {
+        setError(data?.error || 'Token konnte nicht erneuert werden.');
         return;
       }
       setFullWebhookToken(data.webhookToken);
@@ -254,21 +577,56 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
       setNotice('Neuer Smart-Home Bearer-Token generiert. Bitte in Google Home / Alexa aktualisieren.');
     } catch {
       setError('Verbindung zum NAS beim Token-Wechsel fehlgeschlagen.');
+    } finally {
+      setTokenBusy(null);
     }
   };
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAdmin) return;
-    if (isLocalFallbackToken(token)) {
-      setNotice('Smart-Home-Gerätenamen für Storage-Bridge lokal übernommen.');
-      return;
-    }
     setSaving(true);
     setError(null);
     setNotice(null);
+
+    if (isBridgeMode) {
+      try {
+        const current = await readOrInitBridgeSmartHomeStore();
+        const nextStore: SmartHomeBridgeStoreRecord = {
+          ...current,
+          googleHomeEnabled: googleEnabled,
+          alexaEnabled,
+          deviceName: deviceName.trim() || 'EntenCenter NAS Player',
+          roomName: roomName.trim() || 'Wohnzimmer',
+          alexaInvocationName:
+            invocationName
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9äöüß -]/gi, '')
+              .slice(0, 32) || 'entencenter',
+          updatedAt: new Date().toISOString(),
+        };
+        const { savedRemote, remoteError } = await persistBridgeSmartHomeStore(nextStore);
+        applySnapshot(toPublicSmartHomeSnapshotFromBridge(nextStore));
+        if (remoteError) {
+          setError(remoteError);
+        } else {
+          setNotice(
+            savedRemote
+              ? 'Smart-Home-Konfiguration im Storage-Bridge-Modus auf dem NAS gespeichert.'
+              : 'Smart-Home-Gerätenamen für Storage-Bridge lokal übernommen.'
+          );
+        }
+      } catch {
+        setError('Smart-Home-Einstellungen konnten nicht gespeichert werden.');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     try {
-      const res = await fetch('/api/nas/smarthome/config', {
+      const res = await nasFetch('/api/nas/smarthome/config', {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -282,9 +640,9 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
           alexaInvocationName: invocationName.trim() || 'entencenter',
         }),
       });
-      const data = (await res.json()) as { snapshot?: SmartHomeSnapshot; error?: string };
-      if (!res.ok || !data.snapshot) {
-        setError(data.error || 'Smart-Home-Einstellungen konnten nicht gespeichert werden.');
+      const data = await safeParseJsonResponse<{ snapshot?: SmartHomeSnapshot; error?: string }>(res);
+      if (!res.ok || !data?.snapshot) {
+        setError(data?.error || 'Smart-Home-Einstellungen konnten nicht gespeichert werden.');
         return;
       }
       applySnapshot(data.snapshot);
@@ -301,11 +659,15 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
     bodyPayload: Record<string, unknown>,
     successLabel: string
   ) => {
+    if (isBridgeMode) {
+      setNotice('Live-Webhook-Tests für Google Home benötigen den optionalen EntenCenter :3000-Server.');
+      return;
+    }
     setTesting(testId);
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch('/api/smarthome/google', {
+      const res = await nasFetch('/api/smarthome/google', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -313,9 +675,9 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
         },
         body: JSON.stringify(bodyPayload),
       });
-      const data = (await res.json()) as { error?: string };
+      const data = await safeParseJsonResponse<{ error?: string }>(res);
       if (!res.ok) {
-        setError(data.error || 'Google Home Testbefehl fehlgeschlagen.');
+        setError(data?.error || 'Google Home Testbefehl fehlgeschlagen.');
         return;
       }
       setNotice(successLabel);
@@ -332,11 +694,15 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
     directive: Record<string, unknown>,
     successLabel: string
   ) => {
+    if (isBridgeMode) {
+      setNotice('Live-Webhook-Tests für Amazon Alexa benötigen den optionalen EntenCenter :3000-Server.');
+      return;
+    }
     setTesting(testId);
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch('/api/smarthome/alexa', {
+      const res = await nasFetch('/api/smarthome/alexa', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -344,10 +710,10 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
         },
         body: JSON.stringify({ directive }),
       });
-      const data = (await res.json()) as { event?: { payload?: { message?: string } } };
+      const data = await safeParseJsonResponse<{ event?: { payload?: { message?: string } } }>(res);
       if (!res.ok) {
         setError(
-          data.event?.payload?.message || 'Amazon Alexa Test-Direktive fehlgeschlagen.'
+          data?.event?.payload?.message || 'Amazon Alexa Test-Direktive fehlgeschlagen.'
         );
         return;
       }
@@ -913,44 +1279,67 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
 
             {isAdmin && (
               <div className="p-3 rounded-lg bg-[#121722] border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <p className="text-[11px] text-slate-400">Bearer Webhook-Token (OAuth/Skill)</p>
-                  <p className="font-mono text-slate-200 truncate">
-                    {showWebhookToken && fullWebhookToken
-                      ? fullWebhookToken
-                      : snapshot?.config.webhookTokenPreview || 'mc_sh_••••••••'}
-                  </p>
+                  {showWebhookToken && fullWebhookToken ? (
+                    <input
+                      type="text"
+                      readOnly
+                      aria-label="Bearer Webhook-Token"
+                      value={fullWebhookToken}
+                      onFocus={(e) => e.currentTarget.select()}
+                      onClick={(e) => e.currentTarget.select()}
+                      className="mt-0.5 w-full bg-[#0B0E14] border border-slate-700/80 rounded px-2 py-1 font-mono text-xs text-amber-200 select-all focus:outline-none focus:border-amber-400"
+                    />
+                  ) : (
+                    <p className="font-mono text-slate-200 truncate mt-0.5">
+                      {snapshot?.config.webhookTokenPreview || 'mc_sh_••••••••'}
+                    </p>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    disabled={Boolean(tokenBusy)}
                     onClick={() => void handleRevealToken()}
-                    className="px-2.5 py-1.5 rounded-md bg-[#0B0E14] border border-slate-700 text-[11px] text-slate-200 hover:text-white flex items-center gap-1 whitespace-nowrap"
+                    className="px-2.5 py-1.5 rounded-md bg-[#0B0E14] border border-slate-700 text-[11px] text-slate-200 hover:text-white disabled:opacity-50 flex items-center gap-1 whitespace-nowrap"
                   >
                     {showWebhookToken ? (
                       <EyeOff className="w-3 h-3 text-slate-400" />
                     ) : (
                       <Eye className="w-3 h-3 text-amber-400" />
                     )}
-                    <span>{showWebhookToken ? 'Verbergen' : 'Anzeigen'}</span>
+                    <span>
+                      {tokenBusy === 'reveal'
+                        ? 'Lade...'
+                        : showWebhookToken
+                          ? 'Verbergen'
+                          : 'Anzeigen'}
+                    </span>
                   </button>
-                  {fullWebhookToken && (
-                    <button
-                      type="button"
-                      onClick={() => void copyText('webhookToken', fullWebhookToken)}
-                      className="px-2.5 py-1.5 rounded-md bg-[#0B0E14] border border-slate-700 text-[11px] text-slate-200 hover:text-white flex items-center gap-1 whitespace-nowrap"
-                    >
-                      <Copy className="w-3 h-3 text-amber-400" />
-                      <span>{copiedKey === 'webhookToken' ? 'Kopiert' : 'Kopieren'}</span>
-                    </button>
-                  )}
                   <button
                     type="button"
-                    onClick={() => void handleRotateToken()}
-                    className="px-2.5 py-1.5 rounded-md bg-[#0B0E14] border border-amber-400/50 text-[11px] text-amber-300 hover:bg-slate-800 flex items-center gap-1 whitespace-nowrap"
+                    disabled={Boolean(tokenBusy)}
+                    onClick={() => void handleCopyWebhookToken()}
+                    className="px-2.5 py-1.5 rounded-md bg-[#0B0E14] border border-slate-700 text-[11px] text-slate-200 hover:text-white disabled:opacity-50 flex items-center gap-1 whitespace-nowrap"
                   >
-                    <RotateCw className="w-3 h-3" />
-                    <span>Neu generieren</span>
+                    <Copy className="w-3 h-3 text-amber-400" />
+                    <span>
+                      {tokenBusy === 'copy'
+                        ? 'Kopiere...'
+                        : copiedKey === 'webhookToken'
+                          ? 'Kopiert'
+                          : 'Kopieren'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(tokenBusy)}
+                    onClick={() => void handleRotateToken()}
+                    className="px-2.5 py-1.5 rounded-md bg-[#0B0E14] border border-amber-400/50 text-[11px] text-amber-300 hover:bg-slate-800 disabled:opacity-50 flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <RotateCw className={`w-3 h-3 ${tokenBusy === 'rotate' ? 'animate-spin' : ''}`} />
+                    <span>{tokenBusy === 'rotate' ? 'Generiere...' : 'Neu generieren'}</span>
                   </button>
                 </div>
               </div>
