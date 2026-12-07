@@ -66,6 +66,10 @@ import {
   Maximize2,
   Moon,
   Music,
+  MonitorSmartphone,
+  Tablet,
+  Smartphone,
+  Monitor,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -95,6 +99,7 @@ import {
   FilmNotificationMode,
   FilmStartRelease,
   FilmStartsResponse,
+  HouseholdDevicePresence,
   MarkWatchedDateOptions,
   MEDIA_ERROR_REASON_OPTIONS,
   MediaErrorReportPayload,
@@ -113,6 +118,8 @@ import {
   NasUser,
   OfflineDownloadEntry,
   OfflineDownloadProgress,
+  PlaybackDeviceKind,
+  PlaybackHandoverPayload,
   PlaybackQueueItem,
   resolveCalendarNotificationSettings,
   SeriesCalendarResponse,
@@ -148,12 +155,14 @@ import {
   addLocalBridgeCollection,
   applyBridgeHistoryRatingsToItems,
   cleanHostOnly,
+  clearPlaybackHandover,
   computeBridgeEffectiveWatchMinutes,
   consumePendingNativeTvDeepLink,
   controlNativeInAppVideoPlayback,
   deleteLocalBridgeCollection,
   discoverAndHydrateBackendFromNasBridge,
   fetchNasStorageStatsBridge,
+  fetchPlaybackDevicesAndHandover,
   formatEpisodeWatchKey,
   fritzBoxChallengeLoginNative,
   fritzBoxDirectLoginWithSession,
@@ -194,6 +203,7 @@ import {
   runLocalBridgeAskDuckSearch,
   saveLocalBridgeCatalog,
   saveLocalBridgeCollections,
+  sendPlaybackHandover,
   syncNativeAndroidWidgets,
   syncNativeTvWatchNext,
   saveLocalBridgePathSettings,
@@ -1822,6 +1832,84 @@ export default function App() {
   const [isPlayerMinimized, setIsPlayerMinimized] = useState<boolean>(false);
   const [miniPlayerState, setMiniPlayerState] = useState<MiniPlayerLiveState | null>(null);
   const miniPlayerControlRef = useRef<MiniPlayerControlHandle | null>(null);
+  const [playerResumeSpec, setPlayerResumeSpec] = useState<{ sec: number; paused: boolean } | null>(
+    null
+  );
+  const [openHandoverSheetSignal, setOpenHandoverSheetSignal] = useState<number>(0);
+
+  const myDeviceId = useMemo(() => {
+    if (typeof window === 'undefined') return 'device-web';
+    const storageKey = 'entencenter_device_id';
+    try {
+      const existing = window.localStorage.getItem(storageKey);
+      if (existing && existing.trim()) return existing.trim();
+      const generated =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `dev-${crypto.randomUUID()}`
+          : `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      window.localStorage.setItem(storageKey, generated);
+      return generated;
+    } catch {
+      return `dev-${Math.random().toString(36).slice(2, 10)}`;
+    }
+  }, []);
+
+  const myDeviceKind: PlaybackDeviceKind = useMemo(() => {
+    if (displayInfo.isTv) return 'tv';
+    if (displayInfo.deviceForm === 'tablet') return 'tablet';
+    if (displayInfo.deviceForm === 'phone') return 'mobile';
+    return 'desktop';
+  }, [displayInfo.deviceForm, displayInfo.isTv]);
+
+  const myDeviceName = useMemo(() => {
+    if (displayInfo.isGoogleTv) return 'Google TV';
+    if (displayInfo.isAndroidTv || displayInfo.isTv) return 'Android TV';
+    if (displayInfo.deviceForm === 'tablet') {
+      return isNativeAndroidShell() ? 'Android Tablet' : 'Tablet-Browser';
+    }
+    if (displayInfo.deviceForm === 'phone') {
+      return isNativeAndroidShell() ? 'Android Handy' : 'Smartphone-Browser';
+    }
+    return 'Desktop-Browser';
+  }, [displayInfo.deviceForm, displayInfo.isAndroidTv, displayInfo.isGoogleTv, displayInfo.isTv]);
+
+  const [householdDevices, setHouseholdDevices] = useState<HouseholdDevicePresence[]>([]);
+  const [incomingHandover, setIncomingHandover] = useState<PlaybackHandoverPayload | null>(null);
+  const dismissedHandoverIdsRef = useRef<Set<string>>(new Set());
+  const [handoverBannerNotice, setHandoverBannerNotice] = useState<string | null>(null);
+  const deviceRegistrationPayloadRef = useRef<{
+    deviceId: string;
+    deviceName: string;
+    deviceKind: PlaybackDeviceKind;
+    isTv: boolean;
+    activeMediaId: string | null;
+    activeMediaTitle: string | null;
+    activeMediaKind: MediaKind | null;
+    positionSec: number;
+    status: 'playing' | 'paused' | 'idle';
+  }>({
+    deviceId: 'device-web',
+    deviceName: 'Desktop-Browser',
+    deviceKind: 'desktop',
+    isTv: false,
+    activeMediaId: null,
+    activeMediaTitle: null,
+    activeMediaKind: null,
+    positionSec: 0,
+    status: 'idle',
+  });
+  deviceRegistrationPayloadRef.current = {
+    deviceId: myDeviceId,
+    deviceName: myDeviceName,
+    deviceKind: myDeviceKind,
+    isTv: displayInfo.isTv,
+    activeMediaId: activePlayerItem?.id ?? null,
+    activeMediaTitle: activePlayerItem?.title ?? null,
+    activeMediaKind: activePlayerItem?.kind ?? null,
+    positionSec: Math.max(0, Math.round(miniPlayerState?.currentSec ?? 0)),
+    status: activePlayerItem ? (miniPlayerState?.isPlaying ? 'playing' : 'paused') : 'idle',
+  };
+  const applyPlaybackHandoverRef = useRef<(handover: PlaybackHandoverPayload) => void>(() => {});
   const [playbackHistory, setPlaybackHistory] = useState<NasMediaItem[]>([]);
   const [shuffleEnabled, setShuffleEnabled] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<'off' | 'all' | 'one'>('off');
@@ -4713,6 +4801,15 @@ export default function App() {
           pingTimer = null;
         }
         scheduleNextPing();
+
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(
+            JSON.stringify({
+              type: 'device:register',
+              ...deviceRegistrationPayloadRef.current,
+            })
+          );
+        }
       };
 
       socket.onmessage = (event) => {
@@ -4732,7 +4829,40 @@ export default function App() {
             smartHomeState?: SmartHomeRemoteState;
             remoteState?: SmartHomeRemoteState;
             serverTime?: string;
+            devices?: HouseholdDevicePresence[];
+            handover?: PlaybackHandoverPayload | null;
+            handoverId?: string;
           };
+
+          if ((msg.type === 'devices:list' || msg.type === 'devices:update') && Array.isArray(msg.devices)) {
+            setHouseholdDevices(msg.devices);
+            return;
+          }
+          if (msg.type === 'playback:handover' || msg.type === 'playback:handover_state') {
+            const incoming = msg.handover ?? null;
+            if (!incoming) {
+              setIncomingHandover(null);
+              return;
+            }
+            if (incoming.fromDeviceId === myDeviceId && incoming.targetDeviceId !== myDeviceId) {
+              return;
+            }
+            if (dismissedHandoverIdsRef.current.has(incoming.handoverId)) {
+              return;
+            }
+            if (incoming.targetDeviceId === myDeviceId && msg.type === 'playback:handover') {
+              applyPlaybackHandoverRef.current(incoming);
+            } else {
+              setIncomingHandover(incoming);
+            }
+            return;
+          }
+          if (msg.type === 'playback:handover_cleared') {
+            setIncomingHandover((prev) =>
+              prev && (!msg.handoverId || prev.handoverId === msg.handoverId) ? null : prev
+            );
+            return;
+          }
 
           if (msg.type === 'smarthome:state' && msg.remoteState) {
             setSmartHomeState(msg.remoteState);
@@ -6524,6 +6654,8 @@ export default function App() {
         mediaUrl: resolvedBlob?.url,
         isOfflinePlayback: true,
       };
+      setPlayerResumeSpec(null);
+      setIsPlayerMinimized(false);
       setActivePlayerWithBlobCleanup(playableOffline);
       void syncActiveMediaToSmartHome(playableOffline.id, playableOffline.title, 'PLAYING');
     },
@@ -6766,6 +6898,8 @@ export default function App() {
         setExternalAudioItem(playable);
         return;
       }
+      setPlayerResumeSpec(null);
+      setIsPlayerMinimized(false);
       setActivePlayerWithBlobCleanup(playable);
       void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
     },
@@ -6778,6 +6912,128 @@ export default function App() {
       syncActiveMediaToSmartHome,
     ]
   );
+
+  const applyPlaybackHandover = useCallback(
+    (handover: PlaybackHandoverPayload) => {
+      const targetMedia = libraryItemsRef.current.find((m) => m.id === handover.mediaId);
+      if (!targetMedia) {
+        setIncomingHandover(handover);
+        setHandoverBannerNotice(
+          `Übergabe für „${handover.mediaTitle}“ wartet noch auf den Mediathek-Abgleich.`
+        );
+        return;
+      }
+      const matchedEp =
+        handover.episodeSeason !== undefined &&
+        handover.episodeNumber !== undefined &&
+        targetMedia.episodes?.length
+          ? targetMedia.episodes.find(
+              (ep) =>
+                ep.season === handover.episodeSeason && ep.episode === handover.episodeNumber
+            )
+          : undefined;
+      const built = buildPlayableMediaItem(targetMedia, matchedEp);
+      const playable = enrichPlayableItemWithStreamUrl(built, true);
+      const resumeSec = Math.max(0, Math.floor(handover.positionSec || 0));
+      setPlayerResumeSpec({
+        sec: resumeSec,
+        paused: handover.status === 'paused',
+      });
+      setIsPlayerMinimized(false);
+      setActivePlayerWithBlobCleanup(playable);
+      void syncActiveMediaToSmartHome(
+        playable.id,
+        playable.title,
+        handover.status === 'paused' ? 'PAUSED' : 'PLAYING'
+      );
+      dismissedHandoverIdsRef.current.add(handover.handoverId);
+      setIncomingHandover(null);
+      const mm = Math.floor(resumeSec / 60);
+      const ss = String(resumeSec % 60).padStart(2, '0');
+      setHandoverBannerNotice(
+        `Wiedergabe von ${handover.fromDeviceName} bei ${mm}:${ss} übernommen.`
+      );
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'handover:ack',
+            handoverId: handover.handoverId,
+            consume: true,
+          })
+        );
+      }
+      if (token && !isLocalFallbackToken(token)) {
+        void clearPlaybackHandover(token);
+      }
+    },
+    [enrichPlayableItemWithStreamUrl, setActivePlayerWithBlobCleanup, syncActiveMediaToSmartHome, token]
+  );
+  applyPlaybackHandoverRef.current = applyPlaybackHandover;
+
+  useEffect(() => {
+    if (!token || isLocalFallbackToken(token)) {
+      setHouseholdDevices([]);
+      setIncomingHandover(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchPlaybackDevicesAndHandover(token)
+      .then(({ devices, handover }) => {
+        if (cancelled) return;
+        setHouseholdDevices(devices);
+        if (
+          handover &&
+          !dismissedHandoverIdsRef.current.has(handover.handoverId) &&
+          (handover.fromDeviceId !== myDeviceId || handover.targetDeviceId === myDeviceId)
+        ) {
+          setIncomingHandover(handover);
+        }
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
+  }, [myDeviceId, token]);
+
+  useEffect(() => {
+    if (!incomingHandover || libraryItems.length === 0) return;
+    if (incomingHandover.targetDeviceId === myDeviceId) {
+      applyPlaybackHandover(incomingHandover);
+    }
+  }, [applyPlaybackHandover, incomingHandover, libraryItems.length, myDeviceId]);
+
+  useEffect(() => {
+    if (!token || isLocalFallbackToken(token)) return;
+    const sendPresence = () => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'device:playback',
+            ...deviceRegistrationPayloadRef.current,
+          })
+        );
+      }
+    };
+    sendPresence();
+    if (!activePlayerItem) return;
+    const timer = window.setInterval(sendPresence, 10000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [
+    activePlayerItem,
+    displayInfo.isTv,
+    miniPlayerState?.isPlaying,
+    myDeviceKind,
+    myDeviceName,
+    token,
+  ]);
+
+  useEffect(() => {
+    if (!handoverBannerNotice) return;
+    const timer = window.setTimeout(() => setHandoverBannerNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [handoverBannerNotice]);
 
   const libraryItemsRef = useRef<NasMediaItem[]>(libraryItems);
   libraryItemsRef.current = libraryItems;
@@ -10567,6 +10823,88 @@ export default function App() {
               : 'px-4 sm:px-8 pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-7xl'
           } w-full mx-auto`}
         >
+          {handoverBannerNotice && (
+            <div
+              role="status"
+              className="rounded-xl bg-sky-500/10 border border-sky-400/40 px-4 py-3 text-xs text-sky-100 flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <MonitorSmartphone className="w-4 h-4 text-sky-400 shrink-0" />
+                <span>{handoverBannerNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHandoverBannerNotice(null)}
+                className="text-sky-300 hover:text-white text-[11px] font-medium shrink-0"
+              >
+                Schließen
+              </button>
+            </div>
+          )}
+
+          {incomingHandover && (
+            <section
+              aria-label="Wiedergabe von anderem Gerät weiterführen"
+              className="rounded-2xl bg-[#121722] border border-amber-400/55 px-4 py-3.5 shadow-xl flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/45 text-amber-300 flex items-center justify-center shrink-0">
+                  {incomingHandover.fromDeviceKind === 'tv' ? (
+                    <Tv className="w-5 h-5" />
+                  ) : incomingHandover.fromDeviceKind === 'tablet' ? (
+                    <Tablet className="w-5 h-5" />
+                  ) : incomingHandover.fromDeviceKind === 'mobile' ? (
+                    <Smartphone className="w-5 h-5" />
+                  ) : (
+                    <Monitor className="w-5 h-5" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-amber-300 truncate">
+                    Auf diesem Gerät weiterschauen · von {incomingHandover.fromDeviceName}
+                  </p>
+                  <p className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                    {incomingHandover.mediaTitle}
+                    {incomingHandover.episodeSeason !== undefined &&
+                    incomingHandover.episodeNumber !== undefined
+                      ? ` · S${String(incomingHandover.episodeSeason).padStart(2, '0')}E${String(
+                          incomingHandover.episodeNumber
+                        ).padStart(2, '0')}`
+                      : ''}
+                    <span className="ml-2 font-mono text-xs text-slate-300 tabular-nums">
+                      ({Math.floor((incomingHandover.positionSec || 0) / 60)}:
+                      {String(Math.floor((incomingHandover.positionSec || 0) % 60)).padStart(2, '0')})
+                    </span>
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => applyPlaybackHandover(incomingHandover)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>Jetzt übernehmen</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    dismissedHandoverIdsRef.current.add(incomingHandover.handoverId);
+                    setIncomingHandover(null);
+                    if (token && !isLocalFallbackToken(token)) {
+                      void clearPlaybackHandover(token);
+                    }
+                  }}
+                  aria-label="Übergabe verwerfen"
+                  className="min-h-[42px] px-3 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-300 hover:text-white text-xs font-medium transition-colors"
+                >
+                  Verwerfen
+                </button>
+              </div>
+            </section>
+          )}
+
           {fallbackSyncNotice && (
             <div
               role="status"
@@ -11489,6 +11827,7 @@ export default function App() {
               authToken={token}
               onTurnOffSmartHomeLights={handleTurnOffSmartHomeLights}
               onClose={() => {
+                setPlayerResumeSpec(null);
                 setActivePlayerWithBlobCleanup(null);
                 void syncActiveMediaToSmartHome(null, null, 'IDLE');
               }}
@@ -11508,6 +11847,42 @@ export default function App() {
               onRefreshMediaUrl={(targetItem) =>
                 enrichPlayableItemWithStreamUrl(targetItem, true).mediaUrl
               }
+              initialResumeSec={playerResumeSpec?.sec ?? null}
+              initialStartPaused={playerResumeSpec?.paused ?? false}
+              handoverDevices={householdDevices}
+              myDeviceId={myDeviceId}
+              openHandoverSheetSignal={openHandoverSheetSignal}
+              onSendHandover={async (targetDeviceId, opts) => {
+                if (!activePlayerItem || !token || isLocalFallbackToken(token)) {
+                  return false;
+                }
+                try {
+                  await sendPlaybackHandover(token, {
+                    fromDeviceId: myDeviceId,
+                    fromDeviceName: myDeviceName,
+                    fromDeviceKind: myDeviceKind,
+                    targetDeviceId,
+                    mediaId: activePlayerItem.id,
+                    mediaTitle: activePlayerItem.title,
+                    mediaKind: activePlayerItem.kind,
+                    coverUrl: activePlayerItem.coverUrl,
+                    episodeSeason: activePlayerItem.currentEpisode?.season,
+                    episodeNumber: activePlayerItem.currentEpisode?.episode,
+                    episodeTitle: activePlayerItem.currentEpisode?.title,
+                    positionSec: Math.max(0, Math.round(opts.positionSec)),
+                    status: opts.isPlaying ? 'playing' : 'paused',
+                    playbackRate: opts.playbackRate,
+                  });
+                  if (opts.closeAfter) {
+                    setPlayerResumeSpec(null);
+                    setActivePlayerWithBlobCleanup(null);
+                    void syncActiveMediaToSmartHome(null, null, 'IDLE');
+                  }
+                  return true;
+                } catch {
+                  return false;
+                }
+              }}
               onPlayWatchTogetherMedia={(mediaId, season, episode, resumeSec) => {
                 const targetMedia = libraryItems.find((m) => m.id === mediaId);
                 if (!targetMedia) return;
@@ -11518,16 +11893,13 @@ export default function App() {
                       )
                     : undefined;
                 const built = buildPlayableMediaItem(targetMedia, matchedEp);
-                const playable = enrichPlayableItemWithStreamUrl(
-                  {
-                    ...built,
-                    watchedMinutes:
-                      typeof resumeSec === 'number' && Number.isFinite(resumeSec) && resumeSec > 0
-                        ? Math.floor(resumeSec / 60)
-                        : built.watchedMinutes,
-                  },
-                  true
+                const playable = enrichPlayableItemWithStreamUrl(built, true);
+                setPlayerResumeSpec(
+                  typeof resumeSec === 'number' && Number.isFinite(resumeSec) && resumeSec > 0
+                    ? { sec: Math.floor(resumeSec), paused: false }
+                    : null
                 );
+                setIsPlayerMinimized(false);
                 setActivePlayerWithBlobCleanup(playable);
                 void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
               }}
@@ -11537,7 +11909,7 @@ export default function App() {
       )}
 
       {/* Persistenter Docked Audio Mini-Player beim Stöbern */}
-      {activePlayerItem && isPlayerMinimized && (
+      {activePlayerItem && isPlayerMinimized && activePlayerItem.kind === 'music' && (
         <div
           data-preserve-dark="true"
           className="fixed bottom-[calc(0.75rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] right-4 left-4 lg:left-72 z-40 rounded-2xl bg-[#121722]/95 backdrop-blur-md border border-amber-400/55 shadow-2xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-white"
@@ -11620,6 +11992,18 @@ export default function App() {
                 <SkipForward className="w-4 h-4" />
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                setIsPlayerMinimized(false);
+                setOpenHandoverSheetSignal((prev) => prev + 1);
+              }}
+              aria-label="Auf anderem Gerät weiterführen"
+              title="Auf TV / Tablet / Handy weiterführen"
+              className="min-h-[40px] min-w-[40px] rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-sky-300 flex items-center justify-center"
+            >
+              <MonitorSmartphone className="w-4 h-4" />
+            </button>
             <button
               type="button"
               onClick={() => setIsPlayerMinimized(false)}

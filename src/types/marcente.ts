@@ -665,6 +665,92 @@ export interface WatchStatistics {
     userRating?: MediaStarRating | null;
     userRatedAt?: string | null;
   }>;
+  wrapped?: Record<EntenWrappedPeriod, EntenWrappedSummary>;
+}
+
+export type EntenWrappedPeriod = 'week' | 'month' | 'year';
+
+export interface EntenWrappedTopItem {
+  mediaId: string;
+  title: string;
+  mediaType: MediaKind;
+  genre: string;
+  year?: number;
+  coverKey?: string;
+  coverUrl?: string;
+  minutes: number;
+  episodesWatched: number;
+  userRating?: MediaStarRating | null;
+}
+
+export interface EntenWrappedSummary {
+  period: EntenWrappedPeriod;
+  periodLabel: string;
+  dateRangeLabel: string;
+  totalMinutes: number;
+  totalHours: number;
+  movieMinutes: number;
+  seriesMinutes: number;
+  musicMinutes: number;
+  titlesCount: number;
+  moviesCount: number;
+  episodesCount: number;
+  activeDays: number;
+  longestStreakDays: number;
+  peakWeekday: string;
+  peakTimeWindow: string;
+  topGenres: Array<{
+    genre: string;
+    minutes: number;
+    hours: number;
+    percentage: number;
+  }>;
+  topItems: EntenWrappedTopItem[];
+  dayBars: Array<{
+    label: string;
+    minutes: number;
+  }>;
+  archetypeTitle: string;
+  archetypeSubtitle: string;
+  archetypeTag: string;
+  undatedIncludedCount?: number;
+  highlights: string[];
+}
+
+export type PlaybackDeviceKind = 'tv' | 'tablet' | 'mobile' | 'desktop';
+
+export interface HouseholdDevicePresence {
+  deviceId: string;
+  deviceName: string;
+  deviceKind: PlaybackDeviceKind;
+  isTv: boolean;
+  online: boolean;
+  lastSeenAt: string;
+  activeMediaId?: string | null;
+  activeMediaTitle?: string | null;
+  activeMediaKind?: MediaKind | null;
+  positionSec?: number;
+  status?: 'playing' | 'paused' | 'idle';
+}
+
+export interface PlaybackHandoverPayload {
+  handoverId: string;
+  fromDeviceId: string;
+  fromDeviceName: string;
+  fromDeviceKind: PlaybackDeviceKind;
+  targetDeviceId: string | null;
+  mediaId: string;
+  mediaTitle: string;
+  mediaKind: MediaKind;
+  coverUrl?: string;
+  episodeSeason?: number;
+  episodeNumber?: number;
+  episodeTitle?: string;
+  positionSec: number;
+  status: 'playing' | 'paused';
+  playbackRate?: number;
+  createdAt: string;
+  expiresAt: string;
 }
 
 export type GeminiModelId =

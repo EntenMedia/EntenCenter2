@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import {
   DuckRecommendationData,
+  EntenWrappedPeriod,
   MediaStarRating,
   NasMediaItem,
   WatchStatistics,
@@ -38,6 +39,7 @@ import {
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
 import { StarRatingControl } from './StarRatingControl';
+import { EntenWrappedModal } from './EntenWrappedModal';
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 
 type HistoryEntryItem = WatchStatistics['historyItems'][number];
@@ -150,6 +152,7 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   const [historySectionOpen, setHistorySectionOpen] = useState(false);
   const [brokenCovers, setBrokenCovers] = useState<Record<string, boolean>>({});
   const [selectedInfoEntry, setSelectedInfoEntry] = useState<HistoryEntryItem | null>(null);
+  const [wrappedModalPeriod, setWrappedModalPeriod] = useState<EntenWrappedPeriod | null>(null);
 
   useEffect(() => {
     if (!selectedInfoEntry) return;
@@ -685,6 +688,95 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
   return (
     <div className="space-y-8">
+      {/* Enten Wrapped · Grafischer Wochen-, Monats- und Jahresrückblick */}
+      <section
+        aria-label="Enten Wrapped Rückblick"
+        style={{
+          backgroundColor: '#0A0F1A',
+          backgroundImage:
+            'radial-gradient(ellipse 75% 95% at 10% 18%, rgba(245, 158, 11, 0.24), transparent 62%), radial-gradient(ellipse 70% 85% at 92% 82%, rgba(16, 185, 129, 0.22), transparent 60%), radial-gradient(ellipse 55% 75% at 62% 15%, rgba(99, 102, 241, 0.20), transparent 60%)',
+        }}
+        className="relative overflow-hidden rounded-2xl border border-amber-400/35 p-5 sm:p-6 shadow-xl"
+      >
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 800 220"
+          preserveAspectRatio="none"
+          className="absolute inset-0 w-full h-full pointer-events-none opacity-35"
+        >
+          <circle
+            cx="735"
+            cy="35"
+            r="95"
+            fill="none"
+            stroke="rgba(255,255,255,0.14)"
+            strokeWidth="1.5"
+          />
+          <circle
+            cx="735"
+            cy="35"
+            r="145"
+            fill="none"
+            stroke="rgba(255,255,255,0.08)"
+            strokeWidth="1"
+          />
+          <path
+            d="M0,185 C190,140 360,210 560,160 C675,132 745,155 800,145 L800,220 L0,220 Z"
+            fill="rgba(245,158,11,0.10)"
+          />
+        </svg>
+
+        <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+          <div className="space-y-1.5 max-w-xl">
+            <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-amber-300">
+              <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>Enten Wrapped</span>
+            </div>
+            <h2 className="font-display text-xl sm:text-2xl font-bold text-white tracking-tight">
+              Dein persönlicher Kino- &amp; Serienrückblick
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+              Erlebe deine Highlights, Top-Genres, Spitzenreiter und deinen Binge-Rhythmus als
+              grafische Story-Karten für Woche, Monat oder das ganze Jahr.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setWrappedModalPeriod('week')}
+              className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0B0E14]/90 hover:bg-slate-900 border border-sky-400/45 text-white text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors"
+            >
+              <span>Wochenrückblick</span>
+              <span className="font-mono text-[11px] text-sky-300 tabular-nums">
+                {stats.totals.weekHours}h
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWrappedModalPeriod('month')}
+              className="min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0B0E14]/90 hover:bg-slate-900 border border-emerald-400/45 text-white text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors"
+            >
+              <span>Monatsrückblick</span>
+              <span className="font-mono text-[11px] text-emerald-300 tabular-nums">
+                {stats.totals.monthHours}h
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setWrappedModalPeriod('year')}
+              className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-semibold flex items-center gap-2 shadow-lg transition-colors"
+            >
+              <Sparkles className="w-4 h-4 shrink-0" />
+              <span>Jahresrückblick</span>
+              <span className="font-mono text-[11px] text-slate-900 tabular-nums">
+                {stats.totals.yearHours}h
+              </span>
+            </button>
+          </div>
+        </div>
+      </section>
+
       {/* KPI-Zeile */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-5 bg-[#121722] border border-slate-800/80 rounded-xl">
@@ -2015,6 +2107,15 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             </div>
           );
         })()}
+
+      <EntenWrappedModal
+        open={wrappedModalPeriod !== null}
+        initialPeriod={wrappedModalPeriod ?? 'year'}
+        stats={stats}
+        libraryItems={libraryItems}
+        onClose={() => setWrappedModalPeriod(null)}
+        onPlayMediaId={onPlayMediaId ? (id) => onPlayMediaId(id) : undefined}
+      />
     </div>
   );
 };

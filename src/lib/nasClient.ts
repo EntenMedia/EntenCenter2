@@ -13,6 +13,7 @@ import type {
   FritzUpnpDiscoveredDevice,
   FritzUpnpProbeResult,
   FskLevel,
+  HouseholdDevicePresence,
   Http400DiagnosticDetail,
   MediaKind,
   MediaStarRating,
@@ -37,6 +38,8 @@ import type {
   NetworkDiscoveryMethod,
   NetworkNasDiscoveryResponse,
   NetworkPortProbeEntry,
+  PlaybackDeviceKind,
+  PlaybackHandoverPayload,
   SeriesProductionStatus,
   SmartHomeCommandLogEntry,
   SmartHomeRemoteState,
@@ -277,6 +280,15 @@ interface AndroidBridgeWindow extends Window {
     getNativeVideoPlaybackState?: () => string;
     captureNativeVideoFrame?: () => string;
     setInternalMediaPlayerOpen?: (open: boolean) => void;
+    setNativeMiniPlayerRect?: (
+      active: boolean,
+      leftCss: number,
+      topCss: number,
+      widthCss: number,
+      heightCss: number,
+      vwCss: number,
+      vhCss: number
+    ) => void;
     startAsyncNasBridgeOp?: (callId: string, op: string, requestJson: string) => boolean;
   };
   __entencenterResolveNasBridgeOp?: (callId: string, resultJson: string) => void;
@@ -4323,6 +4335,92 @@ export function notifyNativeInternalMediaPlayerOpen(open: boolean): void {
   } catch {
     // ignore native bridge error
   }
+}
+
+export function setNativeMiniPlayerRect(
+  active: boolean,
+  rect?: { left: number; top: number; width: number; height: number } | null
+): void {
+  if (!isNativeAndroidShell()) return;
+  try {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    const vw = typeof window !== 'undefined' ? Math.max(1, window.innerWidth) : 1280;
+    const vh = typeof window !== 'undefined' ? Math.max(1, window.innerHeight) : 720;
+    bridge?.setNativeMiniPlayerRect?.(
+      Boolean(active),
+      rect?.left ?? 0,
+      rect?.top ?? 0,
+      rect?.width ?? 0,
+      rect?.height ?? 0,
+      vw,
+      vh
+    );
+  } catch {
+    // ignore native bridge error
+  }
+}
+
+export async function fetchPlaybackDevicesAndHandover(
+  token: string
+): Promise<{ devices: HouseholdDevicePresence[]; handover: PlaybackHandoverPayload | null }> {
+  const res = await nasFetch('/api/playback/devices', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    throw new Error('Geräteliste konnte nicht geladen werden.');
+  }
+  const data = (await res.json()) as {
+    devices?: HouseholdDevicePresence[];
+    handover?: PlaybackHandoverPayload | null;
+  };
+  return {
+    devices: Array.isArray(data.devices) ? data.devices : [],
+    handover: data.handover ?? null,
+  };
+}
+
+export async function sendPlaybackHandover(
+  token: string,
+  payload: {
+    fromDeviceId: string;
+    fromDeviceName: string;
+    fromDeviceKind: PlaybackDeviceKind;
+    targetDeviceId: string | null;
+    mediaId: string;
+    mediaTitle: string;
+    mediaKind: MediaKind;
+    coverUrl?: string;
+    episodeSeason?: number;
+    episodeNumber?: number;
+    episodeTitle?: string;
+    positionSec: number;
+    status: 'playing' | 'paused';
+    playbackRate?: number;
+  }
+): Promise<PlaybackHandoverPayload> {
+  const res = await nasFetch('/api/playback/handover', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    handover?: PlaybackHandoverPayload;
+    error?: string;
+  };
+  if (!res.ok || !data.handover) {
+    throw new Error(data.error || 'Wiedergabe konnte nicht übergeben werden.');
+  }
+  return data.handover;
+}
+
+export async function clearPlaybackHandover(token: string): Promise<void> {
+  await nasFetch('/api/playback/handover', {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` },
+  }).catch(() => null);
 }
 
 const CATALOG_IDB_NAME = 'entencenter_catalog_db';

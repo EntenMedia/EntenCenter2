@@ -51,7 +51,12 @@ import type {
   AlternativePortScanEntry,
   AlternativePortScanResult,
   DeepNetworkDiagnosticsResult,
+  EntenWrappedPeriod,
+  EntenWrappedSummary,
+  EntenWrappedTopItem,
+  HouseholdDevicePresence,
   Http400DiagnosticDetail,
+  MediaStarRating,
   NasBrowseTreeResult,
   NasConnectionProfile,
   NasConnectionScope,
@@ -66,6 +71,8 @@ import type {
   NetworkHopEntry,
   NetworkPortProbeEntry,
   PhotoExifInfo,
+  PlaybackDeviceKind,
+  PlaybackHandoverPayload,
   PlayerNightMode,
   PlayerSubtitleBg,
   PlayerSubtitleColor,
@@ -15175,138 +15182,594 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
     }))
     .sort((a, b) => b.hours - a.hours);
 
+  const historyRows = userWatches
+    .flatMap((w) => {
+      const media =
+        catalogById.get(w.mediaId) ?? catalogByTitle.get(w.title.toLowerCase());
+      const resolvedCoverUrl =
+        sanitizeSafeCoverUrl(media?.customCoverUrl) ??
+        sanitizeSafeCoverUrl(media?.coverUrl) ??
+        w.coverUrl;
+      const resolvedSnapshot = buildWatchHistoryMediaSnapshot(media ?? w);
+      const ratingRec = userRatingsMap.get(media?.id ?? w.mediaId);
+      const baseMeta = {
+        mediaId: w.mediaId,
+        title: w.title,
+        mediaType: w.mediaType,
+        genre: media?.genre ?? w.genre,
+        year: media?.year ?? w.year,
+        coverKey: media?.coverKey ?? w.coverKey ?? 'missingMediaCover',
+        ...(resolvedCoverUrl ? { coverUrl: resolvedCoverUrl } : {}),
+        fsk: media ? normalizeFskLimit(media.fsk, 0) : normalizeFskLimit(w.fsk, 0),
+        deletedFromNas: !media,
+        userRating: ratingRec ? normalizeServerStarRating(ratingRec.rating) : null,
+        userRatedAt: ratingRec?.ratedAt ?? null,
+        ...resolvedSnapshot,
+      };
+
+      type StatsHistoryRow = typeof baseMeta & {
+        watchedMinutes: number;
+        episodesWatched: number;
+        seasonNumber?: number;
+        episodeNumber?: number;
+        episodeTitle?: string;
+        episodeSummary?: string;
+        isEpisodeEntry?: boolean;
+        timestamp: string | null;
+        watchedWithoutDate: boolean;
+      };
+
+      const epEntries =
+        w.mediaType === 'series' && w.episodeWatches
+          ? Object.values(w.episodeWatches)
+          : [];
+      if (w.mediaType === 'series' && epEntries.length > 0) {
+        const nasEpisodes = media ? buildNasEpisodesForSeries(media, w) ?? [] : [];
+        const rows: StatsHistoryRow[] = epEntries.map((epRec) => {
+          const epMeta = nasEpisodes.find(
+            (ep) => ep.season === epRec.season && ep.episode === epRec.episode
+          );
+          return {
+            ...baseMeta,
+            watchedMinutes: Math.max(1, epRec.watchedMinutes || epMeta?.durationMinutes || 42),
+            episodesWatched: 1,
+            seasonNumber: epRec.season,
+            episodeNumber: epRec.episode,
+            episodeTitle: epRec.episodeTitle || epMeta?.title || `Folge ${epRec.episode}`,
+            ...(epRec.episodeSummary || epMeta?.summary
+              ? { episodeSummary: epRec.episodeSummary || epMeta?.summary }
+              : {}),
+            isEpisodeEntry: true,
+            timestamp: epRec.watchedWithoutDate ? null : (epRec.watchedAt ?? null),
+            watchedWithoutDate: Boolean(epRec.watchedWithoutDate || !epRec.watchedAt),
+          };
+        });
+        const remainingBulkEpisodes = Math.max(0, (w.episodesWatched ?? 0) - epEntries.length);
+        if (remainingBulkEpisodes > 0) {
+          rows.push({
+            ...baseMeta,
+            watchedMinutes: Math.max(
+              1,
+              w.watchedMinutes - epEntries.reduce((s, r) => s + (r.watchedMinutes || 42), 0)
+            ),
+            episodesWatched: remainingBulkEpisodes,
+            isEpisodeEntry: false,
+            timestamp: w.lastWatchedAt ?? null,
+            watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
+          });
+        }
+        return rows;
+      }
+
+      const singleRow: StatsHistoryRow = {
+        ...baseMeta,
+        watchedMinutes: w.watchedMinutes,
+        episodesWatched: w.episodesWatched,
+        timestamp: w.lastWatchedAt ?? null,
+        watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
+      };
+      return [singleRow];
+    })
+    .sort((a, b) => {
+      const ta = a.timestamp ? Date.parse(a.timestamp) : Number.NaN;
+      const tb = b.timestamp ? Date.parse(b.timestamp) : Number.NaN;
+      if (!Number.isNaN(ta) && !Number.isNaN(tb) && tb !== ta) return tb - ta;
+      if (!Number.isNaN(tb) && Number.isNaN(ta)) return 1;
+      if (!Number.isNaN(ta) && Number.isNaN(tb)) return -1;
+      const titleCmp = a.title.localeCompare(b.title, 'de');
+      if (titleCmp !== 0) return titleCmp;
+      const sA = a.seasonNumber ?? 0;
+      const sB = b.seasonNumber ?? 0;
+      if (sA !== sB) return sB - sA;
+      return (b.episodeNumber ?? 0) - (a.episodeNumber ?? 0);
+    });
+
+  const nowDate = new Date();
+  const nowMs = nowDate.getTime();
+  const weekStartMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+  const monthStartDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1);
+  const monthStartMs = monthStartDate.getTime();
+  const yearStartDate = new Date(nowDate.getFullYear(), 0, 1);
+  const yearStartMs = yearStartDate.getTime();
+
+  const WEEKDAY_NAMES_DE = [
+    'Sonntag',
+    'Montag',
+    'Dienstag',
+    'Mittwoch',
+    'Donnerstag',
+    'Freitag',
+    'Samstag',
+  ];
+  const WEEKDAY_SHORT_MON_FIRST = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+  const MONTH_SHORT_DE = [
+    'Jan',
+    'Feb',
+    'Mär',
+    'Apr',
+    'Mai',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Okt',
+    'Nov',
+    'Dez',
+  ];
+
+  const buildWrappedForPeriod = (period: EntenWrappedPeriod): EntenWrappedSummary => {
+    const startMs =
+      period === 'week' ? weekStartMs : period === 'month' ? monthStartMs : yearStartMs;
+    const datedInWindow = historyRows.filter((row) => {
+      if (row.watchedWithoutDate || !row.timestamp) return false;
+      const ts = Date.parse(row.timestamp);
+      return !Number.isNaN(ts) && ts >= startMs && ts <= nowMs + 60_000;
+    });
+    const undatedRows = historyRows.filter((row) => row.watchedWithoutDate || !row.timestamp);
+    // Im Jahresrückblick fließen undatierte Einträge mit ein, falls sonst kaum datierte Einträge vorhanden sind
+    const includeUndated = period === 'year' && (datedInWindow.length === 0 || undatedRows.length > 0);
+    const activeRows = includeUndated ? [...datedInWindow, ...undatedRows] : datedInWindow;
+
+    let totalMinutes = 0;
+    let movieMinutes = 0;
+    let seriesMinutes = 0;
+    let musicMinutes = 0;
+    let episodesCount = 0;
+    const titleIds = new Set<string>();
+    const movieIds = new Set<string>();
+    const activeDayKeys = new Set<string>();
+    const weekdayMins = [0, 0, 0, 0, 0, 0, 0]; // 0=So..6=Sa
+    const timeBuckets = { morning: 0, afternoon: 0, evening: 0, night: 0 };
+    const genreMap = new Map<string, number>();
+    const itemMap = new Map<string, EntenWrappedTopItem>();
+
+    const barBuckets =
+      period === 'week'
+        ? WEEKDAY_SHORT_MON_FIRST.map((label) => ({ label, minutes: 0 }))
+        : period === 'month'
+          ? ['Woche 1', 'Woche 2', 'Woche 3', 'Woche 4', 'Woche 5'].map((label) => ({
+              label,
+              minutes: 0,
+            }))
+          : MONTH_SHORT_DE.map((label) => ({ label, minutes: 0 }));
+
+    for (const row of activeRows) {
+      const mins = Math.max(1, row.watchedMinutes || 1);
+      totalMinutes += mins;
+      titleIds.add(row.mediaId);
+      if (row.mediaType === 'series') {
+        seriesMinutes += mins;
+        episodesCount += Math.max(1, row.episodesWatched || 1);
+      } else if (row.mediaType === 'music') {
+        musicMinutes += mins;
+      } else {
+        movieMinutes += mins;
+        movieIds.add(row.mediaId);
+      }
+
+      const tokens = (row.genre || 'Allgemein')
+        .split(/[&,\/]+/)
+        .map((g) => g.trim())
+        .filter(Boolean);
+      const genreList = tokens.length > 0 ? tokens : ['Allgemein'];
+      const gShare = Math.max(1, Math.round(mins / genreList.length));
+      for (const g of genreList) {
+        genreMap.set(g, (genreMap.get(g) ?? 0) + gShare);
+      }
+
+      const prevTop = itemMap.get(row.mediaId);
+      if (prevTop) {
+        prevTop.minutes += mins;
+        prevTop.episodesWatched += row.mediaType === 'series' ? Math.max(1, row.episodesWatched || 1) : 0;
+      } else {
+        itemMap.set(row.mediaId, {
+          mediaId: row.mediaId,
+          title: row.title,
+          mediaType: row.mediaType,
+          genre: row.genre || 'Allgemein',
+          year: row.year,
+          coverKey: row.coverKey,
+          coverUrl: row.coverUrl,
+          minutes: mins,
+          episodesWatched: row.mediaType === 'series' ? Math.max(1, row.episodesWatched || 1) : 0,
+          userRating: row.userRating ?? null,
+        });
+      }
+
+      if (!row.watchedWithoutDate && row.timestamp) {
+        const d = new Date(row.timestamp);
+        if (!Number.isNaN(d.getTime())) {
+          const dayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+            d.getDate()
+          ).padStart(2, '0')}`;
+          activeDayKeys.add(dayKey);
+          const jsDay = d.getDay();
+          weekdayMins[jsDay] += mins;
+          const hr = d.getHours();
+          if (hr >= 6 && hr < 12) timeBuckets.morning += mins;
+          else if (hr >= 12 && hr < 18) timeBuckets.afternoon += mins;
+          else if (hr >= 18 && hr < 23) timeBuckets.evening += mins;
+          else timeBuckets.night += mins;
+
+          if (period === 'week') {
+            const monIdx = (jsDay + 6) % 7;
+            barBuckets[monIdx].minutes += mins;
+          } else if (period === 'month') {
+            const weekIdx = Math.min(4, Math.floor((d.getDate() - 1) / 7));
+            barBuckets[weekIdx].minutes += mins;
+          } else {
+            barBuckets[d.getMonth()].minutes += mins;
+          }
+        }
+      }
+    }
+
+    // Längste zusammenhängende Tages-Serie berechnen
+    let longestStreakDays = activeDayKeys.size > 0 ? 1 : 0;
+    if (activeDayKeys.size > 1) {
+      const sortedDayMs = Array.from(activeDayKeys)
+        .map((k) => {
+          const [y, m, d] = k.split('-').map(Number);
+          return new Date(y, (m || 1) - 1, d || 1).getTime();
+        })
+        .sort((a, b) => a - b);
+      let currentRun = 1;
+      for (let i = 1; i < sortedDayMs.length; i += 1) {
+        const diffDays = Math.round((sortedDayMs[i] - sortedDayMs[i - 1]) / (24 * 60 * 60 * 1000));
+        if (diffDays === 1) {
+          currentRun += 1;
+          if (currentRun > longestStreakDays) longestStreakDays = currentRun;
+        } else if (diffDays > 1) {
+          currentRun = 1;
+        }
+      }
+    }
+
+    const totalGenreMins = Array.from(genreMap.values()).reduce((a, b) => a + b, 0) || 1;
+    const topGenres = Array.from(genreMap.entries())
+      .map(([genre, minutes]) => ({
+        genre,
+        minutes,
+        hours: Number((minutes / 60).toFixed(1)),
+        percentage: Math.max(1, Math.round((minutes / totalGenreMins) * 100)),
+      }))
+      .sort((a, b) => b.minutes - a.minutes)
+      .slice(0, 5);
+
+    const topItems = Array.from(itemMap.values())
+      .sort((a, b) => b.minutes - a.minutes)
+      .slice(0, 5);
+
+    let peakDayIdx = 5; // Standard Freitag
+    let peakDayVal = -1;
+    weekdayMins.forEach((v, idx) => {
+      if (v > peakDayVal) {
+        peakDayVal = v;
+        peakDayIdx = idx;
+      }
+    });
+    const peakWeekday = peakDayVal > 0 ? WEEKDAY_NAMES_DE[peakDayIdx] : 'Wochenende';
+
+    const timeLabels: Array<{ key: keyof typeof timeBuckets; label: string }> = [
+      { key: 'evening', label: 'Abendkino (18–23 Uhr)' },
+      { key: 'night', label: 'Nachteule (23–06 Uhr)' },
+      { key: 'afternoon', label: 'Nachmittags-Session (12–18 Uhr)' },
+      { key: 'morning', label: 'Frühaufsteher (06–12 Uhr)' },
+    ];
+    let peakTimeWindow = 'Abendkino (18–23 Uhr)';
+    let bestTimeVal = 0;
+    for (const entry of timeLabels) {
+      if (timeBuckets[entry.key] > bestTimeVal) {
+        bestTimeVal = timeBuckets[entry.key];
+        peakTimeWindow = entry.label;
+      }
+    }
+
+    let archetypeTitle = 'Heimkino-Entdecker';
+    let archetypeSubtitle = 'Vielseitig unterwegs zwischen spannenden Filmen und Serien.';
+    let archetypeTag = 'Allrounder';
+    if (totalMinutes === 0) {
+      archetypeTitle = 'Bereit für Film ab';
+      archetypeSubtitle = 'Sobald du deine ersten Titel anschaust, entsteht hier dein persönlicher Rückblick.';
+      archetypeTag = 'Startklar';
+    } else if (timeBuckets.night >= totalMinutes * 0.35) {
+      archetypeTitle = 'Mitternachts-Cineast';
+      archetypeSubtitle = 'Wenn alle anderen schlafen, läuft dein Heimkino zur Höchstform auf.';
+      archetypeTag = 'Nacht-Modus';
+    } else if (seriesMinutes > movieMinutes * 1.8 && episodesCount >= 4) {
+      archetypeTitle = 'Binge-Marathon-Profi';
+      archetypeSubtitle = 'Cliffhanger? Keine Chance — „Nächste Folge“ ist dein zweiter Vorname.';
+      archetypeTag = 'Serien-Fan';
+    } else if (movieMinutes > seriesMinutes * 1.8) {
+      archetypeTitle = 'Blockbuster-Purist';
+      archetypeSubtitle = 'Du liebst abgeschlossene Kinoerlebnisse mit voller Spielfilmlänge.';
+      archetypeTag = 'Kino-Fan';
+    } else if ((weekdayMins[5] + weekdayMins[6] + weekdayMins[0]) >= totalMinutes * 0.55) {
+      archetypeTitle = 'Wochenend-Genießer';
+      archetypeSubtitle = 'Freitagabend bis Sonntag gehört das Wohnzimmer ganz deinem NAS-Programm.';
+      archetypeTag = 'Weekend';
+    } else if (topGenres[0]) {
+      archetypeTitle = `${topGenres[0].genre}-Spezialist`;
+      archetypeSubtitle = `Dein klares Lieblingsgenre: ${topGenres[0].genre} führt deine Charts souverän an.`;
+      archetypeTag = topGenres[0].genre;
+    }
+
+    const periodLabel =
+      period === 'week'
+        ? 'Wochenrückblick'
+        : period === 'month'
+          ? 'Monatsrückblick'
+          : 'Jahresrückblick';
+    const dateRangeLabel =
+      period === 'week'
+        ? 'Letzte 7 Tage'
+        : period === 'month'
+          ? nowDate.toLocaleDateString('de-DE', { month: 'long', year: 'numeric' })
+          : `Jahr ${nowDate.getFullYear()}`;
+
+    const highlights: string[] = [];
+    if (topItems[0]) {
+      highlights.push(
+        `Platz 1: „${topItems[0].title}“ (${Math.round(topItems[0].minutes)} Min.)`
+      );
+    }
+    if (topGenres[0]) {
+      highlights.push(`Top-Genre: ${topGenres[0].genre} (${topGenres[0].percentage}%)`);
+    }
+    if (longestStreakDays >= 2) {
+      highlights.push(`Längste Serie: ${longestStreakDays} Tage am Stück geschaut`);
+    } else if (activeDayKeys.size > 0) {
+      highlights.push(`Aktiv an ${activeDayKeys.size} ${activeDayKeys.size === 1 ? 'Tag' : 'Tagen'}`);
+    }
+
+    return {
+      period,
+      periodLabel,
+      dateRangeLabel,
+      totalMinutes,
+      totalHours: Number((totalMinutes / 60).toFixed(1)),
+      movieMinutes,
+      seriesMinutes,
+      musicMinutes,
+      titlesCount: titleIds.size,
+      moviesCount: movieIds.size,
+      episodesCount,
+      activeDays: activeDayKeys.size,
+      longestStreakDays,
+      peakWeekday,
+      peakTimeWindow,
+      topGenres,
+      topItems,
+      dayBars: period === 'month' ? barBuckets.filter((b, i) => i < 4 || b.minutes > 0) : barBuckets,
+      archetypeTitle,
+      archetypeSubtitle,
+      archetypeTag,
+      ...(includeUndated && undatedRows.length > 0
+        ? { undatedIncludedCount: undatedRows.length }
+        : {}),
+      highlights,
+    };
+  };
+
+  const wrapped: Record<EntenWrappedPeriod, EntenWrappedSummary> = {
+    week: buildWrappedForPeriod('week'),
+    month: buildWrappedForPeriod('month'),
+    year: buildWrappedForPeriod('year'),
+  };
+
+  const realWeekHours = wrapped.week.totalHours;
+  const realMonthHours = wrapped.month.totalHours;
+  const realYearHours =
+    wrapped.year.totalHours > 0 ? wrapped.year.totalHours : Number((totalMinutes / 60).toFixed(1));
+
+  // Echte Trends berechnen (Fallback auf Gesamtzahlen nur wenn noch keine datierten Sessions vorliegen)
+  const weeklyTrend = wrapped.week.dayBars.map((b) => ({
+    label: b.label,
+    hours: Number((b.minutes / 60).toFixed(1)),
+    episodes: Math.max(0, Math.round(b.minutes / 42)),
+  }));
+  const monthlyTrend = [
+    ...[-3, -2, -1, 0].map((offset) => {
+      const d = new Date(nowDate.getFullYear(), nowDate.getMonth() + offset, 1);
+      const label = MONTH_SHORT_DE[d.getMonth()];
+      const mStart = d.getTime();
+      const mEnd = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
+      const mins = historyRows.reduce((sum, row) => {
+        if (row.watchedWithoutDate || !row.timestamp) return sum;
+        const ts = Date.parse(row.timestamp);
+        if (!Number.isNaN(ts) && ts >= mStart && ts < mEnd) {
+          return sum + Math.max(1, row.watchedMinutes || 1);
+        }
+        return sum;
+      }, 0);
+      return { label, hours: Number((mins / 60).toFixed(1)) };
+    }),
+  ];
+  const quarterTotals = [0, 0, 0, 0];
+  for (const row of historyRows) {
+    if (row.watchedWithoutDate || !row.timestamp) continue;
+    const d = new Date(row.timestamp);
+    if (!Number.isNaN(d.getTime()) && d.getFullYear() === nowDate.getFullYear()) {
+      const q = Math.min(3, Math.floor(d.getMonth() / 3));
+      quarterTotals[q] += Math.max(1, row.watchedMinutes || 1);
+    }
+  }
+  const yearlyTrend = quarterTotals.map((mins, idx) => ({
+    label: `Q${idx + 1}`,
+    hours: Number((mins / 60).toFixed(1)),
+  }));
+
   res.json({
     totals: {
-      weekHours,
-      monthHours,
-      yearHours,
+      weekHours: realWeekHours > 0 ? realWeekHours : weekHours,
+      monthHours: realMonthHours > 0 ? realMonthHours : Number((totalMinutes / 60).toFixed(1)),
+      yearHours: realYearHours > 0 ? realYearHours : Number((totalMinutes / 60).toFixed(1)),
       completedTitles: userWatches.length,
       activeSeriesCount: userWatches.filter((w) => w.mediaType === 'series').length,
     },
-    weeklyTrend: [
-      { label: 'Mo', hours: 1.8, episodes: 2 },
-      { label: 'Di', hours: 2.4, episodes: 3 },
-      { label: 'Mi', hours: 1.1, episodes: 1 },
-      { label: 'Do', hours: 3.2, episodes: 4 },
-      { label: 'Fr', hours: 4.5, episodes: 5 },
-      { label: 'Sa', hours: Math.max(3.0, Number((weekHours * 0.25).toFixed(1))), episodes: 4 },
-      { label: 'So', hours: 2.9, episodes: 3 },
-    ],
-    monthlyTrend: [
-      { label: 'Aug', hours: 14.2 },
-      { label: 'Sep', hours: 18.6 },
-      { label: 'Okt', hours: 21.4 },
-      { label: 'Nov', hours: weekHours },
-    ],
-    yearlyTrend: [
-      { label: 'Q1', hours: 94.0 },
-      { label: 'Q2', hours: 112.5 },
-      { label: 'Q3', hours: 88.2 },
-      { label: 'Q4', hours: Number((monthHours * 2.1).toFixed(1)) },
-    ],
+    weeklyTrend,
+    monthlyTrend,
+    yearlyTrend,
     genreBreakdown,
-    historyItems: userWatches
-      .flatMap((w) => {
-        const media =
-          catalogById.get(w.mediaId) ?? catalogByTitle.get(w.title.toLowerCase());
-        const resolvedCoverUrl =
-          sanitizeSafeCoverUrl(media?.customCoverUrl) ??
-          sanitizeSafeCoverUrl(media?.coverUrl) ??
-          w.coverUrl;
-        const resolvedSnapshot = buildWatchHistoryMediaSnapshot(media ?? w);
-        const ratingRec = userRatingsMap.get(media?.id ?? w.mediaId);
-        const baseMeta = {
-          mediaId: w.mediaId,
-          title: w.title,
-          mediaType: w.mediaType,
-          genre: media?.genre ?? w.genre,
-          year: media?.year ?? w.year,
-          coverKey: media?.coverKey ?? w.coverKey ?? 'missingMediaCover',
-          ...(resolvedCoverUrl ? { coverUrl: resolvedCoverUrl } : {}),
-          fsk: media ? normalizeFskLimit(media.fsk, 0) : normalizeFskLimit(w.fsk, 0),
-          deletedFromNas: !media,
-          userRating: ratingRec ? normalizeServerStarRating(ratingRec.rating) : null,
-          userRatedAt: ratingRec?.ratedAt ?? null,
-          ...resolvedSnapshot,
-        };
-
-        type StatsHistoryRow = typeof baseMeta & {
-          watchedMinutes: number;
-          episodesWatched: number;
-          seasonNumber?: number;
-          episodeNumber?: number;
-          episodeTitle?: string;
-          episodeSummary?: string;
-          isEpisodeEntry?: boolean;
-          timestamp: string | null;
-          watchedWithoutDate: boolean;
-        };
-
-        const epEntries =
-          w.mediaType === 'series' && w.episodeWatches
-            ? Object.values(w.episodeWatches)
-            : [];
-        if (w.mediaType === 'series' && epEntries.length > 0) {
-          const nasEpisodes = media ? buildNasEpisodesForSeries(media, w) ?? [] : [];
-          const rows: StatsHistoryRow[] = epEntries.map((epRec) => {
-            const epMeta = nasEpisodes.find(
-              (ep) => ep.season === epRec.season && ep.episode === epRec.episode
-            );
-            return {
-              ...baseMeta,
-              watchedMinutes: Math.max(1, epRec.watchedMinutes || epMeta?.durationMinutes || 42),
-              episodesWatched: 1,
-              seasonNumber: epRec.season,
-              episodeNumber: epRec.episode,
-              episodeTitle: epRec.episodeTitle || epMeta?.title || `Folge ${epRec.episode}`,
-              ...(epRec.episodeSummary || epMeta?.summary
-                ? { episodeSummary: epRec.episodeSummary || epMeta?.summary }
-                : {}),
-              isEpisodeEntry: true,
-              timestamp: epRec.watchedWithoutDate ? null : (epRec.watchedAt ?? null),
-              watchedWithoutDate: Boolean(epRec.watchedWithoutDate || !epRec.watchedAt),
-            };
-          });
-          const remainingBulkEpisodes = Math.max(0, (w.episodesWatched ?? 0) - epEntries.length);
-          if (remainingBulkEpisodes > 0) {
-            rows.push({
-              ...baseMeta,
-              watchedMinutes: Math.max(
-                1,
-                w.watchedMinutes - epEntries.reduce((s, r) => s + (r.watchedMinutes || 42), 0)
-              ),
-              episodesWatched: remainingBulkEpisodes,
-              isEpisodeEntry: false,
-              timestamp: w.lastWatchedAt ?? null,
-              watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
-            });
-          }
-          return rows;
-        }
-
-        const singleRow: StatsHistoryRow = {
-          ...baseMeta,
-          watchedMinutes: w.watchedMinutes,
-          episodesWatched: w.episodesWatched,
-          timestamp: w.lastWatchedAt ?? null,
-          watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
-        };
-        return [singleRow];
-      })
-      .sort((a, b) => {
-        const ta = a.timestamp ? Date.parse(a.timestamp) : Number.NaN;
-        const tb = b.timestamp ? Date.parse(b.timestamp) : Number.NaN;
-        if (!Number.isNaN(ta) && !Number.isNaN(tb) && tb !== ta) return tb - ta;
-        if (!Number.isNaN(tb) && Number.isNaN(ta)) return 1;
-        if (!Number.isNaN(ta) && Number.isNaN(tb)) return -1;
-        const titleCmp = a.title.localeCompare(b.title, 'de');
-        if (titleCmp !== 0) return titleCmp;
-        const sA = a.seasonNumber ?? 0;
-        const sB = b.seasonNumber ?? 0;
-        if (sA !== sB) return sB - sA;
-        return (b.episodeNumber ?? 0) - (a.episodeNumber ?? 0);
-      }),
+    historyItems: historyRows,
+    wrapped,
   });
+});
+
+// Multi-Device Presence & Seamless Playback Handover
+app.get('/api/playback/devices', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  res.json({
+    devices: getActiveHouseholdDevicesForUser(username),
+    handover: getValidPlaybackHandoverForUser(username),
+  });
+});
+
+app.get('/api/playback/handover', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  res.json({
+    handover: getValidPlaybackHandoverForUser(username),
+  });
+});
+
+app.post('/api/playback/handover', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const body = (req.body ?? {}) as Partial<PlaybackHandoverPayload>;
+  const mediaId = typeof body.mediaId === 'string' ? body.mediaId.trim().slice(0, 180) : '';
+  if (!mediaId) {
+    res.status(400).json({ error: 'Keine Medien-ID für die Übergabe angegeben.' });
+    return;
+  }
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const mediaRec = catalog.find((c) => c.id === mediaId);
+  const userFskLimit = getUserFskLimit(username);
+  if (mediaRec && normalizeFskLimit(mediaRec.fsk, 0) > userFskLimit) {
+    res.status(403).json({
+      error: 'Dieses Medium ist durch die FSK-Freigabe deines Profils gesperrt.',
+    });
+    return;
+  }
+
+  const validKinds = new Set<PlaybackDeviceKind>(['tv', 'tablet', 'mobile', 'desktop']);
+  const fromDeviceId =
+    typeof body.fromDeviceId === 'string' && body.fromDeviceId.trim()
+      ? body.fromDeviceId.trim().slice(0, 80)
+      : 'unknown';
+  const fromDeviceName =
+    typeof body.fromDeviceName === 'string' && body.fromDeviceName.trim()
+      ? body.fromDeviceName.trim().slice(0, 80)
+      : 'EntenCenter Gerät';
+  const fromDeviceKind: PlaybackDeviceKind =
+    body.fromDeviceKind && validKinds.has(body.fromDeviceKind) ? body.fromDeviceKind : 'desktop';
+  const targetDeviceId =
+    typeof body.targetDeviceId === 'string' && body.targetDeviceId.trim()
+      ? body.targetDeviceId.trim().slice(0, 80)
+      : null;
+
+  const allowedMediaKinds = new Set<MediaKind>([
+    'movie',
+    'series',
+    'image',
+    'music',
+    'video',
+    'other',
+  ]);
+  const mediaKind: MediaKind =
+    mediaRec?.kind ??
+    (body.mediaKind && allowedMediaKinds.has(body.mediaKind) ? body.mediaKind : 'movie');
+
+  const nowMs = Date.now();
+  const handover: PlaybackHandoverPayload = {
+    handoverId: crypto.randomBytes(8).toString('hex'),
+    fromDeviceId,
+    fromDeviceName,
+    fromDeviceKind,
+    targetDeviceId,
+    mediaId,
+    mediaTitle:
+      (typeof body.mediaTitle === 'string' && body.mediaTitle.trim()
+        ? body.mediaTitle.trim().slice(0, 180)
+        : mediaRec?.title) || 'Wiedergabe',
+    mediaKind,
+    ...(sanitizeSafeCoverUrl(mediaRec?.customCoverUrl ?? mediaRec?.coverUrl ?? body.coverUrl)
+      ? {
+          coverUrl:
+            sanitizeSafeCoverUrl(mediaRec?.customCoverUrl ?? mediaRec?.coverUrl ?? body.coverUrl) ??
+            undefined,
+        }
+      : {}),
+    ...(typeof body.episodeSeason === 'number' && Number.isFinite(body.episodeSeason)
+      ? { episodeSeason: Math.max(1, Math.trunc(body.episodeSeason)) }
+      : {}),
+    ...(typeof body.episodeNumber === 'number' && Number.isFinite(body.episodeNumber)
+      ? { episodeNumber: Math.max(1, Math.trunc(body.episodeNumber)) }
+      : {}),
+    ...(typeof body.episodeTitle === 'string' && body.episodeTitle.trim()
+      ? { episodeTitle: body.episodeTitle.trim().slice(0, 140) }
+      : {}),
+    positionSec:
+      typeof body.positionSec === 'number' && Number.isFinite(body.positionSec)
+        ? Math.max(0, Math.round(body.positionSec))
+        : 0,
+    status: body.status === 'paused' ? 'paused' : 'playing',
+    playbackRate:
+      typeof body.playbackRate === 'number' && Number.isFinite(body.playbackRate)
+        ? Math.max(0.5, Math.min(2, body.playbackRate))
+        : 1,
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + 30 * 60 * 1000).toISOString(),
+  };
+
+  const store = readJsonFile<{ byUser: Record<string, PlaybackHandoverPayload> }>('handovers.json', {
+    byUser: {},
+  });
+  store.byUser[username] = handover;
+  writeJsonAtomic('handovers.json', store, { allowEmptyOverwrite: true, allowShrink: true });
+
+  broadcastToUserSockets(username, {
+    type: 'playback:handover',
+    handover,
+  });
+
+  res.json({ handover });
+});
+
+app.delete('/api/playback/handover', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const store = readJsonFile<{ byUser: Record<string, PlaybackHandoverPayload> }>('handovers.json', {
+    byUser: {},
+  });
+  const existing = store.byUser[username];
+  if (existing) {
+    delete store.byUser[username];
+    writeJsonAtomic('handovers.json', store, { allowEmptyOverwrite: true, allowShrink: true });
+    broadcastToUserSockets(username, {
+      type: 'playback:handover_cleared',
+      handoverId: existing.handoverId,
+    });
+  }
+  res.json({ cleared: true });
 });
 
 type UserDataStorageMode = 'nas' | 'cloud';
@@ -17046,6 +17509,59 @@ function scheduleAutoCloudVaultEncryption(changedFile: string): void {
 
 const nasStatusClients = new Set<WebSocket>();
 const nasStatusClientUsers = new WeakMap<WebSocket, string>();
+interface ConnectedHouseholdDevice {
+  presence: HouseholdDevicePresence;
+  sockets: Set<WebSocket>;
+}
+const householdDevicesByUser = new Map<string, Map<string, ConnectedHouseholdDevice>>();
+const wsToDeviceRegistration = new WeakMap<WebSocket, { username: string; deviceId: string }>();
+
+function getActiveHouseholdDevicesForUser(username: string): HouseholdDevicePresence[] {
+  const userMap = householdDevicesByUser.get(username);
+  if (!userMap) return [];
+  return Array.from(userMap.values())
+    .map((entry) => entry.presence)
+    .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
+}
+
+function getValidPlaybackHandoverForUser(username: string): PlaybackHandoverPayload | null {
+  const store = readJsonFile<{ byUser: Record<string, PlaybackHandoverPayload> }>('handovers.json', {
+    byUser: {},
+  });
+  const entry = store.byUser[username];
+  if (!entry) return null;
+  const expiresMs = Date.parse(entry.expiresAt);
+  if (Number.isNaN(expiresMs) || expiresMs <= Date.now()) {
+    delete store.byUser[username];
+    writeJsonAtomic('handovers.json', store, { allowEmptyOverwrite: true, allowShrink: true });
+    return null;
+  }
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const mediaRec = catalog.find((c) => c.id === entry.mediaId);
+  if (mediaRec && normalizeFskLimit(mediaRec.fsk, 0) > getUserFskLimit(username)) {
+    return null;
+  }
+  return entry;
+}
+
+function broadcastToUserSockets(
+  username: string,
+  payloadObj: unknown,
+  excludeWs?: WebSocket
+): void {
+  if (!username || nasStatusClients.size === 0) return;
+  const raw = JSON.stringify(payloadObj);
+  for (const client of nasStatusClients) {
+    if (
+      client !== excludeWs &&
+      client.readyState === WebSocket.OPEN &&
+      nasStatusClientUsers.get(client) === username
+    ) {
+      client.send(raw);
+    }
+  }
+}
+
 let serverCatalogUpdatedAt = new Date().toISOString();
 const serverHistoryUpdatedAtByUser = new Map<string, string>();
 const serverPreferencesUpdatedAtByUser = new Map<string, string | null>();
@@ -26275,20 +26791,144 @@ async function startServer() {
           ...buildNasStatusPayload(clientUser),
         })
       );
+      if (clientUser) {
+        ws.send(
+          JSON.stringify({
+            type: 'devices:list',
+            devices: getActiveHouseholdDevicesForUser(clientUser),
+          })
+        );
+        const pendingHandover = getValidPlaybackHandoverForUser(clientUser);
+        if (pendingHandover) {
+          ws.send(
+            JSON.stringify({
+              type: 'playback:handover_state',
+              handover: pendingHandover,
+            })
+          );
+        }
+      }
     }
 
     ws.on('message', (rawMsg) => {
       try {
-        const parsed = JSON.parse(rawMsg.toString()) as { type?: string; clientTs?: number };
+        const parsed = JSON.parse(rawMsg.toString()) as {
+          type?: string;
+          clientTs?: number;
+          deviceId?: string;
+          deviceName?: string;
+          deviceKind?: PlaybackDeviceKind;
+          isTv?: boolean;
+          activeMediaId?: string | null;
+          activeMediaTitle?: string | null;
+          activeMediaKind?: MediaKind | null;
+          positionSec?: number;
+          status?: 'playing' | 'paused' | 'idle';
+          handoverId?: string;
+          consume?: boolean;
+        };
+        const wsUser = nasStatusClientUsers.get(ws);
         if (parsed.type === 'ping' && ws.readyState === WebSocket.OPEN) {
           ws.send(
             JSON.stringify({
               type: 'pong',
               clientTs: parsed.clientTs,
               transport: 'websocket',
-              ...buildNasStatusPayload(nasStatusClientUsers.get(ws)),
+              ...buildNasStatusPayload(wsUser),
             })
           );
+          return;
+        }
+
+        if (!wsUser) return;
+
+        if (parsed.type === 'device:register' || parsed.type === 'device:playback') {
+          const deviceId =
+            typeof parsed.deviceId === 'string' && parsed.deviceId.trim()
+              ? parsed.deviceId.trim().slice(0, 80)
+              : '';
+          if (!deviceId) return;
+          const validKinds = new Set<PlaybackDeviceKind>(['tv', 'tablet', 'mobile', 'desktop']);
+          let userDevices = householdDevicesByUser.get(wsUser);
+          if (!userDevices) {
+            userDevices = new Map<string, ConnectedHouseholdDevice>();
+            householdDevicesByUser.set(wsUser, userDevices);
+          }
+          const prevReg = wsToDeviceRegistration.get(ws);
+          if (prevReg && prevReg.deviceId !== deviceId) {
+            const oldEntry = userDevices.get(prevReg.deviceId);
+            oldEntry?.sockets.delete(ws);
+            if (oldEntry && oldEntry.sockets.size === 0) {
+              userDevices.delete(prevReg.deviceId);
+            }
+          }
+          const existing = userDevices.get(deviceId);
+          const nextKind: PlaybackDeviceKind =
+            parsed.deviceKind && validKinds.has(parsed.deviceKind)
+              ? parsed.deviceKind
+              : existing?.presence.deviceKind ?? 'desktop';
+          const nextPresence: HouseholdDevicePresence = {
+            deviceId,
+            deviceName:
+              typeof parsed.deviceName === 'string' && parsed.deviceName.trim()
+                ? parsed.deviceName.trim().slice(0, 80)
+                : existing?.presence.deviceName ?? 'EntenCenter Gerät',
+            deviceKind: nextKind,
+            isTv:
+              typeof parsed.isTv === 'boolean'
+                ? parsed.isTv
+                : existing?.presence.isTv ?? nextKind === 'tv',
+            online: true,
+            lastSeenAt: new Date().toISOString(),
+            activeMediaId:
+              parsed.activeMediaId !== undefined
+                ? parsed.activeMediaId
+                : existing?.presence.activeMediaId ?? null,
+            activeMediaTitle:
+              parsed.activeMediaTitle !== undefined
+                ? parsed.activeMediaTitle
+                : existing?.presence.activeMediaTitle ?? null,
+            activeMediaKind:
+              parsed.activeMediaKind !== undefined
+                ? parsed.activeMediaKind
+                : existing?.presence.activeMediaKind ?? null,
+            positionSec:
+              typeof parsed.positionSec === 'number' && Number.isFinite(parsed.positionSec)
+                ? Math.max(0, Math.round(parsed.positionSec))
+                : existing?.presence.positionSec ?? 0,
+            status:
+              parsed.status === 'playing' || parsed.status === 'paused' || parsed.status === 'idle'
+                ? parsed.status
+                : existing?.presence.status ?? 'idle',
+          };
+          const sockets = existing?.sockets ?? new Set<WebSocket>();
+          sockets.add(ws);
+          userDevices.set(deviceId, { presence: nextPresence, sockets });
+          wsToDeviceRegistration.set(ws, { username: wsUser, deviceId });
+          broadcastToUserSockets(wsUser, {
+            type: 'devices:update',
+            devices: getActiveHouseholdDevicesForUser(wsUser),
+          });
+          return;
+        }
+
+        if (parsed.type === 'handover:ack' && parsed.consume) {
+          const store = readJsonFile<{ byUser: Record<string, PlaybackHandoverPayload> }>(
+            'handovers.json',
+            { byUser: {} }
+          );
+          const existing = store.byUser[wsUser];
+          if (existing && (!parsed.handoverId || existing.handoverId === parsed.handoverId)) {
+            delete store.byUser[wsUser];
+            writeJsonAtomic('handovers.json', store, {
+              allowEmptyOverwrite: true,
+              allowShrink: true,
+            });
+            broadcastToUserSockets(wsUser, {
+              type: 'playback:handover_cleared',
+              handoverId: existing.handoverId,
+            });
+          }
         }
       } catch {
         // Ungültige Client-Nachrichten ignorieren
@@ -26297,6 +26937,21 @@ async function startServer() {
 
     const cleanup = () => {
       nasStatusClients.delete(ws);
+      const reg = wsToDeviceRegistration.get(ws);
+      if (reg) {
+        const userDevices = householdDevicesByUser.get(reg.username);
+        const entry = userDevices?.get(reg.deviceId);
+        if (entry) {
+          entry.sockets.delete(ws);
+          if (entry.sockets.size === 0) {
+            userDevices?.delete(reg.deviceId);
+          }
+          broadcastToUserSockets(reg.username, {
+            type: 'devices:update',
+            devices: getActiveHouseholdDevicesForUser(reg.username),
+          });
+        }
+      }
     };
 
     ws.on('close', cleanup);

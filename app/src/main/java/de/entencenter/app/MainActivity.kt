@@ -174,6 +174,8 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var webMediaPlayerOpen: Boolean = false
     @Volatile
+    private var nativeMiniPlayerActive: Boolean = false
+    @Volatile
     private var nativeVideoUrl: String = ""
     @Volatile
     private var nativeVideoLastError: String? = null
@@ -1936,8 +1938,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun resetNativeVideoBoundsOnMain() {
+        nativeMiniPlayerActive = false
+        if (::nativeSurfaceView.isInitialized) {
+            nativeSurfaceView.setZOrderMediaOverlay(false)
+        }
+        if (::nativeVideoContainer.isInitialized) {
+            nativeVideoContainer.layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            nativeVideoContainer.elevation = 0f
+        }
+        if (::webView.isInitialized) {
+            webView.bringToFront()
+        }
+    }
+
     private fun stopNativeVideoPlaybackInternal(releaseInstance: Boolean = false) {
         nativeVideoActive = false
+        resetNativeVideoBoundsOnMain()
         updateKeepScreenOn(webMediaPlayerOpen)
         nativeVideoUrl = ""
         nativeVideoLastError = null
@@ -3193,6 +3213,57 @@ class MainActivity : ComponentActivity() {
                         stopNativeVideoPlaybackInternal(releaseInstance = true)
                     }
                 }
+            }
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun setNativeMiniPlayerRect(
+            active: Boolean,
+            leftCss: Double,
+            topCss: Double,
+            widthCss: Double,
+            heightCss: Double,
+            vwCss: Double,
+            vhCss: Double
+        ) {
+            mainHandler.post {
+                if (isDestroyed || isFinishing) return@post
+                if (!::nativeVideoContainer.isInitialized || !::webView.isInitialized) return@post
+                if (!active || !nativeVideoActive) {
+                    resetNativeVideoBoundsOnMain()
+                    if (nativeVideoActive) {
+                        rootContainer.setBackgroundColor(Color.BLACK)
+                        webView.setBackgroundColor(Color.TRANSPARENT)
+                    } else {
+                        rootContainer.setBackgroundColor(Color.parseColor("#030818"))
+                        webView.setBackgroundColor(Color.parseColor("#030818"))
+                    }
+                    return@post
+                }
+
+                val webW = webView.width.coerceAtLeast(1)
+                val webH = webView.height.coerceAtLeast(1)
+                val safeVw = vwCss.coerceAtLeast(1.0)
+                val safeVh = vhCss.coerceAtLeast(1.0)
+                val pxW = ((widthCss / safeVw) * webW).toInt().coerceIn(120, webW)
+                val pxH = ((heightCss / safeVh) * webH).toInt().coerceIn(68, webH)
+                val pxLeft = ((leftCss / safeVw) * webW).toInt().coerceIn(0, (webW - pxW).coerceAtLeast(0))
+                val pxTop = ((topCss / safeVh) * webH).toInt().coerceIn(0, (webH - pxH).coerceAtLeast(0))
+
+                nativeMiniPlayerActive = true
+                rootContainer.setBackgroundColor(Color.parseColor("#030818"))
+                webView.setBackgroundColor(Color.parseColor("#030818"))
+                if (::nativeSurfaceView.isInitialized) {
+                    nativeSurfaceView.setZOrderMediaOverlay(true)
+                }
+                nativeVideoContainer.layoutParams = FrameLayout.LayoutParams(pxW, pxH).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    leftMargin = pxLeft
+                    topMargin = pxTop
+                }
+                nativeVideoContainer.elevation = 24f
+                nativeVideoContainer.bringToFront()
             }
         }
 

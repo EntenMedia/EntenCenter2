@@ -52,7 +52,9 @@ import {
   Disc,
   FolderOpen,
   Info,
+  Maximize2,
   Mic2,
+  MonitorSmartphone,
   Radio,
   RotateCw,
   Users,
@@ -63,6 +65,7 @@ import {
   DEFAULT_USER_PREFERENCES,
   ExternalSubtitleCue,
   ExternalSubtitleSearchResult,
+  HouseholdDevicePresence,
   MediaChapterItem,
   MediaChaptersResponse,
   MediaLyricsResponse,
@@ -117,6 +120,7 @@ import {
   openNativeExternalPlayer,
   resolvePlayableNasMediaUrl,
   setNativeBackgroundAudioActive,
+  setNativeMiniPlayerRect,
   setNativeVideoPipEligible,
   startNativeInAppVideoPlayback,
   updateNativeMediaSession,
@@ -579,6 +583,20 @@ interface MediaPlayerModalProps {
     episode?: number,
     resumeSec?: number
   ) => void;
+  initialResumeSec?: number | null;
+  initialStartPaused?: boolean;
+  handoverDevices?: HouseholdDevicePresence[];
+  myDeviceId?: string;
+  onSendHandover?: (
+    targetDeviceId: string | null,
+    opts: {
+      positionSec: number;
+      isPlaying: boolean;
+      playbackRate: number;
+      closeAfter?: boolean;
+    }
+  ) => Promise<boolean>;
+  openHandoverSheetSignal?: number;
 }
 
 function isConnectionOrStreamExpiredError(msg?: string | null): boolean {
@@ -658,6 +676,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   authToken = null,
   onTurnOffSmartHomeLights,
   onPlayWatchTogetherMedia,
+  initialResumeSec = null,
+  initialStartPaused = false,
+  handoverDevices = [],
+  myDeviceId = '',
+  onSendHandover,
+  openHandoverSheetSignal = 0,
 }) => {
   const onPlayWatchTogetherMediaRef = useRef(onPlayWatchTogetherMedia);
   onPlayWatchTogetherMediaRef.current = onPlayWatchTogetherMedia;
@@ -670,6 +694,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     item.watchedMinutes >= item.totalDurationMinutes * 0.95
       ? 0
       : item.watchedMinutes;
+  const resolvedInitialStartSec =
+    typeof initialResumeSec === 'number' &&
+    Number.isFinite(initialResumeSec) &&
+    initialResumeSec > 0
+      ? Math.max(0, Math.round(initialResumeSec))
+      : initialStartMin * 60;
 
   const [playerDeviceState, setPlayerDeviceState] = useState<PlayerDeviceState>(() =>
     detectPlayerDeviceState()
@@ -739,9 +769,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     | 'lyrics'
     | 'watch_together'
     | 'chapters'
+    | 'handover'
   >('none');
   const activeSheetStateRef = useRef(activeSheet);
   activeSheetStateRef.current = activeSheet;
+  const [localMuted, setLocalMuted] = useState(false);
+  const [handoverBusyTarget, setHandoverBusyTarget] = useState<string | null>(null);
+  const [handoverFeedback, setHandoverFeedback] = useState<string | null>(null);
+  const [handoverError, setHandoverError] = useState<string | null>(null);
 
   // Kapitelmarken, Szenen-Lesezeichen & Spul-Vorschau
   const [fileChapters, setFileChapters] = useState<MediaChapterItem[]>([]);
@@ -877,6 +912,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const lastCastLoadedKeyRef = useRef<string | null>(null);
   const initialStartMinRef = useRef<number>(initialStartMin);
   initialStartMinRef.current = initialStartMin;
+  const initialStartSecRef = useRef<number>(resolvedInitialStartSec);
+  initialStartSecRef.current = resolvedInitialStartSec;
+  const initialStartPausedRef = useRef<boolean>(initialStartPaused);
+  initialStartPausedRef.current = initialStartPaused;
   const castDeviceNameRef = useRef<string | null>(castSnapshot.deviceName);
   castDeviceNameRef.current = castSnapshot.deviceName;
 
@@ -888,6 +927,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const mediaImgRef = useRef<HTMLImageElement | null>(null);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const miniVideoSlotRef = useRef<HTMLDivElement | null>(null);
   const playPauseBtnRef = useRef<HTMLButtonElement | null>(null);
   const playerDialogRef = useRef<HTMLDivElement | null>(null);
   const activeSheetRef = useRef<HTMLDivElement | null>(null);
@@ -1376,14 +1416,25 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
   }, []);
 
-  // Body-Scroll sperren, solange der Player geöffnet ist (damit nichts aus der App durchscheint)
+  // Body-Scroll sperren, solange der Player im Vollbild geöffnet ist (im Mini-Player bleibt Stöbern scrollbar)
   useEffect(() => {
+    if (minimized) {
+      return;
+    }
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
       document.body.style.overflow = prevOverflow;
     };
-  }, []);
+  }, [minimized]);
+
+  useEffect(() => {
+    if (openHandoverSheetSignal > 0) {
+      setHandoverFeedback(null);
+      setHandoverError(null);
+      setActiveSheet('handover');
+    }
+  }, [openHandoverSheetSignal]);
 
   useEffect(() => {
     return subscribeCastState((next) => {
@@ -1642,21 +1693,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       setResolvedMediaUrl(rawItemUrl);
     }
 
+    const startAtSec =
+      typeof initialResumeSec === 'number' &&
+      Number.isFinite(initialResumeSec) &&
+      initialResumeSec > 0
+        ? Math.max(0, Math.round(initialResumeSec))
+        : startAt * 60;
+    const startAtRoundedMin = Math.floor(startAtSec / 60);
+
     setPlaybackErrorDetail(null);
     setNativeVideoTracks({ audio: [], subtitle: [] });
-    setIsPlaying(true);
-    lastReportedSecRef.current = startAt * 60;
-    lastReportedMinRef.current = startAt;
+    setIsPlaying(!initialStartPausedRef.current);
+    lastReportedSecRef.current = startAtSec;
+    lastReportedMinRef.current = startAtRoundedMin;
     lastNativeTracksKeyRef.current = '';
-    setCurrentMin(startAt);
-    setSimulatedSec(startAt * 60);
-    setRealMediaSec(startAt * 60);
+    setCurrentMin(startAtRoundedMin);
+    setSimulatedSec(startAtSec);
+    setRealMediaSec(startAtSec);
     setRealMediaDurationSec(
       startsWithTranscode && item.totalDurationMinutes > 0 ? item.totalDurationMinutes * 60 : 0
     );
     setRealMediaFallback(false);
     setTranscodeMode('auto');
-    setTranscodeStartSec(startsWithTranscode && startAt > 0 ? startAt * 60 : 0);
+    setTranscodeStartSec(startsWithTranscode && startAtSec > 0 ? startAtSec : 0);
     initialSeekAppliedRef.current = null;
     setMediaBuffering(false);
     setImageProxyFailed(false);
@@ -1716,7 +1775,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [item, onRefreshMediaUrl, refreshLiveStreamUrl, smartHomeState?.playbackRate]);
 
   const smartVolume = Math.max(0, Math.min(100, smartHomeState?.volume ?? 70));
-  const smartMuted = smartHomeState?.muted ?? false;
+  const smartMuted = (smartHomeState?.muted ?? false) || localMuted;
   const smartPlaybackRate = Math.max(0.5, Math.min(2, smartHomeState?.playbackRate ?? 1));
   const smartVolumeRef = useRef(smartVolume);
   smartVolumeRef.current = smartVolume;
@@ -2230,8 +2289,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     const resumeSec =
       realMediaSecRef.current > 5
         ? realMediaSecRef.current
-        : initialStartMinRef.current > 0
-          ? initialStartMinRef.current * 60
+        : initialStartSecRef.current > 0
+          ? initialStartSecRef.current
           : 0;
     setMediaBuffering(true);
     const { cleanup } = startMp4MsePlayback({
@@ -2264,8 +2323,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           const nextResume =
             realMediaSecRef.current > 5
               ? realMediaSecRef.current
-              : initialStartMinRef.current > 0
-                ? initialStartMinRef.current * 60
+              : initialStartSecRef.current > 0
+                ? initialStartSecRef.current
                 : 0;
           setMediaBuffering(true);
           setRealMediaFallback(false);
@@ -2320,8 +2379,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       const resumeSec =
         realMediaSecRef.current > 0
           ? realMediaSecRef.current
-          : initialStartMinRef.current > 0
-            ? initialStartMinRef.current * 60
+          : initialStartSecRef.current > 0
+            ? initialStartSecRef.current
             : 0;
       startNativePlaybackForUrl(activeMediaUrl, resumeSec);
       return;
@@ -2879,8 +2938,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           const resumeAfter =
             realMediaSecRef.current > 5
               ? realMediaSecRef.current
-              : initialStartMinRef.current > 0
-                ? initialStartMinRef.current * 60
+              : initialStartSecRef.current > 0
+                ? initialStartSecRef.current
                 : 0;
           if (
             activeMediaUrl &&
@@ -2913,8 +2972,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       const resumeSec =
         realMediaSec > 5
           ? realMediaSec
-          : initialStartMinRef.current > 0
-            ? initialStartMinRef.current * 60
+          : initialStartSecRef.current > 0
+            ? initialStartSecRef.current
             : 0;
 
       if (
@@ -3051,8 +3110,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           const resumeSec =
             realMediaSecRef.current > 5
               ? realMediaSecRef.current
-              : initialStartMinRef.current > 0
-                ? initialStartMinRef.current * 60
+              : initialStartSecRef.current > 0
+                ? initialStartSecRef.current
                 : 0;
           setMediaBuffering(true);
           setRealMediaFallback(false);
@@ -5625,6 +5684,86 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
   }, []);
 
+  // Android Nativen ExoPlayer sauber ins Mini-Player-Eckfenster einpassen, wenn Video minimiert wird
+  useEffect(() => {
+    const isCornerVideoMini = Boolean(minimized && item.kind !== 'music');
+    if (!nativeVideoActive || !isCornerVideoMini) {
+      setNativeMiniPlayerRect(false);
+      return;
+    }
+    const syncNativeCornerRect = () => {
+      const slot = miniVideoSlotRef.current;
+      if (!slot) return;
+      const rect = slot.getBoundingClientRect();
+      if (rect.width >= 80 && rect.height >= 45) {
+        setNativeMiniPlayerRect(true, {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        });
+      }
+    };
+    const rafId = window.requestAnimationFrame(syncNativeCornerRect);
+    const delayTimer = window.setTimeout(syncNativeCornerRect, 90);
+    window.addEventListener('resize', syncNativeCornerRect);
+    const slotEl = miniVideoSlotRef.current;
+    const ro =
+      typeof ResizeObserver !== 'undefined' && slotEl
+        ? new ResizeObserver(() => syncNativeCornerRect())
+        : null;
+    if (ro && slotEl) {
+      ro.observe(slotEl);
+    }
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(delayTimer);
+      window.removeEventListener('resize', syncNativeCornerRect);
+      ro?.disconnect();
+      setNativeMiniPlayerRect(false);
+    };
+  }, [minimized, item.kind, nativeVideoActive]);
+
+  const isAudioMiniBarMode = Boolean(minimized && item.kind === 'music');
+  const isCornerVideoMiniMode = Boolean(minimized && item.kind !== 'music');
+
+  const handleSendHandoverToDevice = useCallback(
+    async (targetDeviceId: string | null, closeAfter = true) => {
+      if (!onSendHandover) return;
+      setHandoverBusyTarget(targetDeviceId ?? '__parked__');
+      setHandoverError(null);
+      setHandoverFeedback(null);
+      try {
+        const ok = await onSendHandover(targetDeviceId, {
+          positionSec: Math.max(0, Math.round(elapsedActiveSec)),
+          isPlaying,
+          playbackRate: smartPlaybackRate,
+          closeAfter,
+        });
+        if (ok) {
+          if (closeAfter) {
+            handleClosePlayerRef.current();
+          } else {
+            setHandoverFeedback(
+              targetDeviceId
+                ? 'Wiedergabeposition direkt an Zielgerät gesendet.'
+                : 'Wiedergabe zum Weiterführen im Haushalt bereitgehalten.'
+            );
+          }
+        } else {
+          setHandoverError('Übergabe konnte nicht gesendet werden.');
+        }
+      } catch (err) {
+        setHandoverError(
+          err instanceof Error ? err.message : 'Übergabe fehlgeschlagen.'
+        );
+      } finally {
+        setHandoverBusyTarget(null);
+      }
+    },
+    [elapsedActiveSec, isPlaying, onSendHandover, smartPlaybackRate]
+  );
+
   const actionMediaUrl = activeMediaUrl || effectiveItemMediaUrl;
 
   return (
@@ -5635,15 +5774,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       data-player-android-tv={playerDeviceState.isAndroidTv ? 'true' : 'false'}
       data-player-google-tv={playerDeviceState.isGoogleTv ? 'true' : 'false'}
       className={
-        minimized
+        isAudioMiniBarMode
           ? 'hidden'
-          : `fixed inset-0 z-[100] ${
-              nativeVideoActive ? 'bg-transparent' : 'bg-black'
-            } text-white flex flex-col overflow-hidden select-none`
+          : isCornerVideoMiniMode
+            ? 'fixed bottom-[calc(0.85rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] right-3 sm:right-5 z-40 w-[276px] sm:w-[344px] rounded-2xl bg-[#121722]/95 backdrop-blur-md border border-amber-400/60 shadow-2xl overflow-hidden text-white flex flex-col select-none'
+            : `fixed inset-0 z-[100] ${
+                nativeVideoActive ? 'bg-transparent' : 'bg-black'
+              } text-white flex flex-col overflow-hidden select-none`
       }
       role={minimized ? undefined : 'dialog'}
       aria-modal={minimized ? undefined : true}
-      aria-hidden={minimized ? true : undefined}
+      aria-hidden={isAudioMiniBarMode ? true : undefined}
       aria-label={`Enten Player für ${item.title}`}
       onMouseMove={() => {
         if (!isTouchDevice && !minimized) wakeControls();
@@ -5678,12 +5819,23 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         </defs>
       </svg>
 
-      {/* Vollbild-Medienfläche ohne störende App-Anzeigen oder Werbung */}
+      {/* Vollbild-Medienfläche bzw. kompaktes Mini-Player-Videofenster */}
       <div
-        className={`relative flex-1 w-full h-full ${
-          nativeVideoActive ? 'bg-transparent' : 'bg-black'
-        } flex items-center justify-center overflow-hidden`}
-        onClick={handleStageTap}
+        ref={miniVideoSlotRef}
+        className={
+          isCornerVideoMiniMode
+            ? `relative w-full aspect-video ${
+                nativeVideoActive ? 'bg-transparent' : 'bg-black'
+              } flex items-center justify-center overflow-hidden shrink-0 cursor-pointer group`
+            : `relative flex-1 w-full h-full ${
+                nativeVideoActive ? 'bg-transparent' : 'bg-black'
+              } flex items-center justify-center overflow-hidden`
+        }
+        onClick={
+          isCornerVideoMiniMode
+            ? () => onToggleMinimize?.()
+            : handleStageTap
+        }
       >
         {isUploadedVideo && activeMediaUrl ? (
           isLocalStoppedForCast ? (
@@ -5802,7 +5954,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   const resumeSec =
                     realMediaSecRef.current > 0
                       ? realMediaSecRef.current
-                      : initialStartMinRef.current * 60;
+                      : initialStartSecRef.current;
                   if (
                     resumeSec > 0 &&
                     initialSeekAppliedRef.current !== activeMediaUrl &&
@@ -6053,19 +6205,25 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         )}
 
         {(isUploadedVideo || isUploadedAudio) && mediaBuffering && !realMediaFallback && (
-          <div className="absolute top-20 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-xl bg-black/80 border border-amber-400/40 text-xs text-amber-200 pointer-events-none flex items-center gap-2">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
-            <span>
-              {mseFallbackActive
-                ? 'MP4-Container wird per MSE vorbereitet…'
-                : isTranscodingActive
-                  ? 'Live-Konvertierung für Player wird gepuffert…'
-                  : 'NAS-Stream wird gepuffert…'}
-            </span>
-          </div>
+          isCornerVideoMiniMode ? (
+            <div className="absolute top-2 right-2 z-20 p-1.5 rounded-lg bg-black/80 border border-amber-400/40 pointer-events-none flex items-center justify-center">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+            </div>
+          ) : (
+            <div className="absolute top-20 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-xl bg-black/80 border border-amber-400/40 text-xs text-amber-200 pointer-events-none flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+              <span>
+                {mseFallbackActive
+                  ? 'MP4-Container wird per MSE vorbereitet…'
+                  : isTranscodingActive
+                    ? 'Live-Konvertierung für Player wird gepuffert…'
+                    : 'NAS-Stream wird gepuffert…'}
+              </span>
+            </div>
+          )
         )}
 
-        {actionMediaUrl && realMediaFallback && !isUploadedOtherFile && (
+        {!isCornerVideoMiniMode && actionMediaUrl && realMediaFallback && !isUploadedOtherFile && (
           <div
             onClick={(e) => e.stopPropagation()}
             className="absolute bottom-32 inset-x-4 max-w-lg mx-auto z-20 p-4 rounded-2xl bg-[#121722]/95 border border-amber-400/50 shadow-2xl text-center space-y-3"
@@ -6175,7 +6333,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 const resumeSec =
                   realMediaSecRef.current > 0
                     ? realMediaSecRef.current
-                    : initialStartMinRef.current * 60;
+                    : initialStartSecRef.current;
                 if (
                   resumeSec > 0 &&
                   initialSeekAppliedRef.current !== activeMediaUrl &&
@@ -6298,12 +6456,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         <div
           aria-hidden="true"
           className={`absolute inset-0 pointer-events-none transition-opacity duration-200 ${
-            controlsVisible ? 'opacity-100' : 'opacity-0'
+            !isCornerVideoMiniMode && controlsVisible ? 'opacity-100' : 'opacity-0'
           } bg-gradient-to-b from-black/75 via-transparent to-black/85`}
         />
 
         {/* Kurze nicht-interaktive Seek-Einblendung beim Spulen mit Pfeiltasten links/rechts */}
-        {seekIndicator && !controlsVisible && (
+        {!isCornerVideoMiniMode && seekIndicator && !controlsVisible && (
           <div
             aria-hidden="true"
             className="absolute bottom-10 left-1/2 -translate-x-1/2 z-20 pointer-events-none px-4 py-2 rounded-xl bg-black/80 border border-amber-400/50 text-white font-mono text-sm sm:text-base font-semibold tabular-nums flex items-center gap-2.5 shadow-xl"
@@ -6342,7 +6500,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           )}
 
         {/* Untertitel im Bild (lokale/online SRT+VTT Cues mit Offset & Wohnzimmer-Styling) */}
-        {(selectedSub !== 'Aus' || activeExternalCueText) && (
+        {!isCornerVideoMiniMode && (selectedSub !== 'Aus' || activeExternalCueText) && (
           <div
             className={`absolute inset-x-0 flex justify-center px-4 sm:px-8 pointer-events-none transition-all duration-200 ${
               controlsVisible ? (isMobile ? 'bottom-44' : 'bottom-36') : 'bottom-8 sm:bottom-12'
@@ -6399,7 +6557,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         )}
 
         {/* Intro überspringen Button (bei Serien im konfigurierbaren Intro-Fenster, Taste I) */}
-        {showSkipIntroButton && (
+        {!isCornerVideoMiniMode && showSkipIntroButton && (
           <div
             onClick={(e) => e.stopPropagation()}
             className={`absolute right-4 sm:right-8 z-25 transition-all duration-200 ${
@@ -6424,7 +6582,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         )}
 
         {/* Nächste Folge Vorschaukarte & Countdown am Abspann */}
-        {nextEpisodeRemainingSec !== null && (
+        {!isCornerVideoMiniMode && nextEpisodeRemainingSec !== null && (
           <div
             onClick={(e) => e.stopPropagation()}
             className={`absolute right-4 sm:right-8 z-25 w-80 sm:w-96 rounded-2xl bg-[#0D111A]/95 backdrop-blur-md border border-amber-400/60 overflow-hidden shadow-2xl transition-all duration-200 ${
@@ -6495,11 +6653,34 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           </div>
         )}
 
-        {/* Obere Player-Leiste (blendet bei Wiedergabe automatisch aus) */}
+        {/* Mini-Player Hover-Hinweis & Fortschrittsbalken im Eck-Fenster */}
+        {isCornerVideoMiniMode && (
+          <>
+            <div className="absolute inset-0 pointer-events-none bg-black/0 group-hover:bg-black/35 transition-colors flex items-center justify-center">
+              <span className="opacity-0 group-hover:opacity-100 transition-opacity px-2.5 py-1 rounded-lg bg-black/80 border border-white/20 text-[11px] font-medium text-white flex items-center gap-1.5">
+                <Maximize2 className="w-3.5 h-3.5 text-amber-400" />
+                <span>Vollbild</span>
+              </span>
+            </div>
+            <div className="absolute inset-x-0 bottom-0 h-1 bg-slate-900/80 pointer-events-none">
+              <div
+                className="h-full bg-amber-400 transition-all duration-300"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round((elapsedActiveSec / Math.max(1, totalActiveSec)) * 100)
+                  )}%`,
+                }}
+              />
+            </div>
+          </>
+        )}
+
+        {/* Obere Player-Leiste (blendet bei Wiedergabe automatisch aus; im Mini-Player ausgeblendet) */}
         <div
           onClick={(e) => e.stopPropagation()}
           className={`absolute top-0 inset-x-0 z-20 transition-all duration-200 ${
-            controlsVisible
+            !isCornerVideoMiniMode && controlsVisible
               ? 'opacity-100 translate-y-0'
               : 'opacity-0 -translate-y-3 pointer-events-none'
           } ${
@@ -6678,12 +6859,38 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               </button>
             )}
 
-            {item.kind === 'music' && onToggleMinimize && (
+            {item.kind !== 'image' && item.kind !== 'other' && onSendHandover && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHandoverFeedback(null);
+                  setHandoverError(null);
+                  setActiveSheet((prev) =>
+                    prev === 'handover' ? 'none' : 'handover'
+                  );
+                }}
+                aria-expanded={activeSheet === 'handover'}
+                aria-label="Auf anderem Gerät weiterführen"
+                title="Auf TV, Tablet oder Handy weiterführen"
+                className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  activeSheet === 'handover'
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
+                    : handoverDevices.filter((d) => d.deviceId !== myDeviceId).length > 0
+                      ? 'bg-sky-500/20 border-sky-400/60 text-sky-200 hover:bg-sky-500/30'
+                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                }`}
+              >
+                <MonitorSmartphone className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                <span className="hidden md:inline">Weiterführen</span>
+              </button>
+            )}
+
+            {item.kind !== 'image' && item.kind !== 'other' && onToggleMinimize && (
               <button
                 type="button"
                 onClick={onToggleMinimize}
-                aria-label="Als Mini-Player minimieren"
-                title="Als Mini-Player minimieren (Musik läuft weiter)"
+                aria-label="Als Mini-Player beim Stöbern minimieren"
+                title="Als Mini-Player minimieren (Wiedergabe läuft beim Stöbern weiter)"
                 className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 flex items-center justify-center transition-colors`}
               >
                 <Minimize2 className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
@@ -6865,7 +7072,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         <div
           onClick={(e) => e.stopPropagation()}
           className={`absolute bottom-0 inset-x-0 z-20 transition-all duration-200 ${
-            controlsVisible
+            !isCornerVideoMiniMode && controlsVisible
               ? 'opacity-100 translate-y-0'
               : 'opacity-0 translate-y-3 pointer-events-none'
           } ${
@@ -7588,7 +7795,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         </div>
 
         {/* Slide-Up Sheet / Drawer für Einstellungen, Warteschlange, Chromecast oder Ton/Untertitel */}
-        {activeSheet !== 'none' && (
+        {!isCornerVideoMiniMode && activeSheet !== 'none' && (
           <div
             ref={activeSheetRef}
             onClick={(e) => e.stopPropagation()}
@@ -7620,9 +7827,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                                 ? `Liedtexte · ${musicTrackMeta.trackTitle || item.title}`
                                 : activeSheet === 'watch_together'
                                   ? 'Watch Together · Heimnetz-Synchronisation'
-                                  : activeSheet === 'chapters'
-                                    ? 'Kapitelmarken & eigene Szenen-Lesezeichen'
-                                    : `Wiedergabe-Warteschlange (${queue.length})`}
+                                  : activeSheet === 'handover'
+                                    ? 'Nahtlose Geräte-Übergabe'
+                                    : activeSheet === 'chapters'
+                                      ? 'Kapitelmarken & eigene Szenen-Lesezeichen'
+                                      : `Wiedergabe-Warteschlange (${queue.length})`}
                 </h4>
                 <button
                   type="button"
@@ -9356,10 +9565,194 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   )}
                 </div>
               )}
+              {/* Sheet: Nahtlose Geräte-Übergabe */}
+              {activeSheet === 'handover' && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <p className="text-slate-300">
+                      Übertrage „{playerBarTitle}“ exakt bei{' '}
+                      <span className="font-mono font-semibold text-amber-300 tabular-nums">
+                        {formatDurationClock(Math.floor(elapsedActiveSec))}
+                      </span>{' '}
+                      nahtlos auf dein Wohnzimmer-TV, Tablet oder Handy.
+                    </p>
+                  </div>
+
+                  {handoverError && (
+                    <div className="px-3 py-2 rounded-xl bg-rose-950/70 border border-rose-700/70 text-xs text-rose-200">
+                      {handoverError}
+                    </div>
+                  )}
+                  {handoverFeedback && (
+                    <div className="px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-700/60 text-xs text-emerald-200">
+                      {handoverFeedback}
+                    </div>
+                  )}
+
+                  {(() => {
+                    const otherDevices = handoverDevices.filter((d) => d.deviceId !== myDeviceId);
+                    return (
+                      <div className="space-y-3">
+                        {otherDevices.length > 0 ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {otherDevices.map((dev) => {
+                              const DevIcon =
+                                dev.deviceKind === 'tv'
+                                  ? Tv
+                                  : dev.deviceKind === 'tablet'
+                                    ? Tablet
+                                    : dev.deviceKind === 'mobile'
+                                      ? Smartphone
+                                      : Monitor;
+                              const isBusy = handoverBusyTarget === dev.deviceId;
+                              return (
+                                <button
+                                  key={dev.deviceId}
+                                  type="button"
+                                  disabled={handoverBusyTarget !== null}
+                                  onClick={() => void handleSendHandoverToDevice(dev.deviceId, true)}
+                                  className={`${focusRingClass} p-3.5 rounded-2xl bg-[#121722] hover:bg-slate-800/90 border border-slate-700/80 hover:border-amber-400/70 text-left flex items-center justify-between gap-3 transition-colors`}
+                                >
+                                  <div className="flex items-center gap-3 min-w-0">
+                                    <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/35 text-amber-300 flex items-center justify-center shrink-0">
+                                      <DevIcon className="w-5 h-5" />
+                                    </div>
+                                    <div className="min-w-0">
+                                      <p className="text-sm font-semibold text-white truncate">
+                                        {dev.deviceName}
+                                      </p>
+                                      <p className="text-[11px] text-slate-400 truncate">
+                                        {dev.activeMediaTitle
+                                          ? `Gerade: ${dev.activeMediaTitle}`
+                                          : dev.deviceKind === 'tv'
+                                            ? 'Bereit am Fernseher'
+                                            : 'Online im Haushalt'}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <span className="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-950 text-xs font-semibold shrink-0">
+                                    {isBusy ? 'Sende…' : 'Weiterführen'}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="rounded-xl bg-[#121722] border border-slate-800 p-4 text-xs text-slate-400">
+                            Gerade ist kein weiteres Gerät direkt im selben Konto geöffnet. Du kannst den Stand trotzdem im Haushalt parken — sobald du Tablet, Handy oder TV öffnest, erscheint dort mit einem Klick „Hier weiterschauen“.
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={handoverBusyTarget !== null}
+                            onClick={() => void handleSendHandoverToDevice(null, true)}
+                            className={`${focusRingClass} min-h-[44px] px-4 py-2 rounded-xl bg-[#121722] hover:bg-slate-800 border border-amber-400/50 text-amber-300 text-xs font-semibold flex items-center gap-2 transition-colors`}
+                          >
+                            <MonitorSmartphone className="w-4 h-4" />
+                            <span>
+                              {handoverBusyTarget === '__parked__'
+                                ? 'Speichere Stand…'
+                                : 'Für anderes Gerät bereithalten & hier beenden'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={handoverBusyTarget !== null}
+                            onClick={() => void handleSendHandoverToDevice(null, false)}
+                            className={`${focusRingClass} min-h-[44px] px-3.5 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors`}
+                          >
+                            Nur Stand teilen (weiterlaufen lassen)
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
             </div>
           </div>
         )}
       </div>
+
+      {/* Kompakte Steuerleiste unter dem schwebenden Video-Mini-Player */}
+      {isCornerVideoMiniMode && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="px-3 py-2 bg-[#0F141E] border-t border-slate-800/90 flex items-center justify-between gap-2"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-white truncate">{playerBarTitle}</p>
+            <p className="text-[11px] font-mono text-slate-400 tabular-nums truncate">
+              {item.currentEpisode
+                ? `S${String(item.currentEpisode.season).padStart(2, '0')}E${String(
+                    item.currentEpisode.episode
+                  ).padStart(2, '0')} · `
+                : ''}
+              {formatDurationClock(Math.floor(elapsedActiveSec))}
+            </p>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleTogglePlayPause}
+              aria-label={isPlaying ? 'Pause' : 'Abspielen'}
+              title={isPlaying ? 'Pause' : 'Abspielen'}
+              className="min-h-[36px] min-w-[36px] rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 flex items-center justify-center transition-colors"
+            >
+              {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 fill-current" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLocalMuted((prev) => !prev)}
+              aria-label={smartMuted ? 'Ton aktivieren' : 'Stummschalten'}
+              title={smartMuted ? 'Ton an' : 'Stumm'}
+              className="min-h-[36px] min-w-[36px] rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 flex items-center justify-center transition-colors"
+            >
+              {smartMuted ? (
+                <VolumeX className="w-4 h-4 text-rose-400" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-slate-200" />
+              )}
+            </button>
+            {onSendHandover && (
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleMinimize?.();
+                  setHandoverFeedback(null);
+                  setHandoverError(null);
+                  setActiveSheet('handover');
+                }}
+                aria-label="Auf anderem Gerät weiterführen"
+                title="Auf TV / Tablet / Handy weiterführen"
+                className="min-h-[36px] min-w-[36px] rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-sky-300 flex items-center justify-center transition-colors"
+              >
+                <MonitorSmartphone className="w-4 h-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onToggleMinimize?.()}
+              aria-label="Vollbild-Player wiederherstellen"
+              title="Wieder vergrößern"
+              className="min-h-[36px] min-w-[36px] rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-amber-300 flex items-center justify-center transition-colors"
+            >
+              <Maximize2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleClosePlayerRef.current()}
+              aria-label="Mini-Player schließen"
+              title="Wiedergabe beenden"
+              className="min-h-[36px] min-w-[36px] rounded-lg bg-[#0B0E14] hover:bg-rose-950/60 border border-slate-700 text-slate-300 hover:text-rose-200 flex items-center justify-center transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
