@@ -108,6 +108,11 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
     return { cleanup: () => {} };
   }
 
+  const isTvMseDevice =
+    typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+  const maxQueuePendingBytes = isTvMseDevice ? 4 * 1024 * 1024 : MAX_QUEUE_PENDING_BYTES;
+  const backBufferKeepSeconds = isTvMseDevice ? 12 : MSE_BACK_BUFFER_SECONDS;
+
   let disposed = false;
   const abortController = new AbortController();
   const mediaSource = new MediaSource();
@@ -137,7 +142,7 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
   };
 
   const waitForBufferDrain = async (): Promise<void> => {
-    while (!disposed && getTotalQueuedBytes() > MAX_QUEUE_PENDING_BYTES) {
+    while (!disposed && getTotalQueuedBytes() > maxQueuePendingBytes) {
       await new Promise<void>((resolve) => {
         drainResolvers.push(resolve);
         window.setTimeout(resolve, 180);
@@ -173,12 +178,12 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
     const currentSec = videoEl.currentTime;
     if (
       Number.isFinite(currentSec) &&
-      currentSec > MSE_BACK_BUFFER_SECONDS + 12 &&
+      currentSec > backBufferKeepSeconds + 12 &&
       q.sb.buffered.length > 0
     ) {
       try {
         const bufferedStart = q.sb.buffered.start(0);
-        const pruneEnd = Math.floor(currentSec - MSE_BACK_BUFFER_SECONDS);
+        const pruneEnd = Math.floor(currentSec - backBufferKeepSeconds);
         if (pruneEnd > bufferedStart + 8) {
           q.sb.remove(0, pruneEnd);
           return;

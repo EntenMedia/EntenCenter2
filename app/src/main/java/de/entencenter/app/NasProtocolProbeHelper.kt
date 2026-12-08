@@ -29,6 +29,82 @@ import javax.crypto.spec.SecretKeySpec
 
 object NasProtocolProbeHelper {
     private val cachedWorkingSmbUser = ConcurrentHashMap<String, String>()
+    private val cachedDnsIps = ConcurrentHashMap<String, Pair<String, Long>>()
+
+    private data class PooledSmbStream(
+        val key: String,
+        val sess: SmbSessionConn,
+        val shareName: String,
+        val treeId: Long,
+        val fid: ByteArray,
+        val endOfFile: Long,
+        val isFritz: Boolean,
+        var lastUsedMs: Long
+    )
+
+    private val smbStreamPoolLock = Any()
+    private val smbStreamPool = ArrayDeque<PooledSmbStream>()
+
+    private fun resolveHostIpCached(hostname: String): String {
+        val now = System.currentTimeMillis()
+        val cached = cachedDnsIps[hostname]
+        if (cached != null && now - cached.second in 0L..30_000L) {
+            return cached.first
+        }
+        val ip = InetAddress.getByName(hostname).hostAddress ?: hostname
+        cachedDnsIps[hostname] = ip to now
+        return ip
+    }
+
+    private fun takePooledSmbStream(key: String): PooledSmbStream? {
+        val now = System.currentTimeMillis()
+        synchronized(smbStreamPoolLock) {
+            val it = smbStreamPool.iterator()
+            var match: PooledSmbStream? = null
+            while (it.hasNext()) {
+                val item = it.next()
+                val expired = (now - item.lastUsedMs) > 25_000L ||
+                    item.sess.socket.isClosed ||
+                    !item.sess.socket.isConnected
+                if (expired) {
+                    it.remove()
+                    runCatching {
+                        smb2Close(item.sess, item.treeId, item.fid)
+                        item.sess.close()
+                    }
+                } else if (match == null && item.key == key) {
+                    it.remove()
+                    match = item
+                }
+            }
+            return match
+        }
+    }
+
+    private fun returnPooledSmbStream(entry: PooledSmbStream) {
+        if (entry.sess.socket.isClosed || !entry.sess.socket.isConnected) {
+            runCatching {
+                smb2Close(entry.sess, entry.treeId, entry.fid)
+                entry.sess.close()
+            }
+            return
+        }
+        entry.lastUsedMs = System.currentTimeMillis()
+        var evicted: PooledSmbStream? = null
+        synchronized(smbStreamPoolLock) {
+            while (smbStreamPool.size >= 2) {
+                evicted = smbStreamPool.removeFirstOrNull()
+                break
+            }
+            smbStreamPool.addLast(entry)
+        }
+        evicted?.let { old ->
+            runCatching {
+                smb2Close(old.sess, old.treeId, old.fid)
+                old.sess.close()
+            }
+        }
+    }
 
     fun cleanHost(raw: String): String {
         val trimmed = raw.trim()
@@ -392,6 +468,31 @@ object NasProtocolProbeHelper {
             got += r
         }
         return body
+    }
+
+    private fun readNetBiosFrameInto(
+        input: InputStream,
+        hdrScratch: ByteArray,
+        currentBuf: ByteArray
+    ): Pair<ByteArray, Int>? {
+        var read = 0
+        while (read < 4) {
+            val r = input.read(hdrScratch, read, 4 - read)
+            if (r <= 0) return null
+            read += r
+        }
+        val len = ((hdrScratch[1].toInt() and 0xFF) shl 16) or
+            ((hdrScratch[2].toInt() and 0xFF) shl 8) or
+            (hdrScratch[3].toInt() and 0xFF)
+        if (len <= 0 || len > 4 * 1024 * 1024) return null
+        val target = if (len <= currentBuf.size) currentBuf else ByteArray(len)
+        var got = 0
+        while (got < len) {
+            val r = input.read(target, got, len - got)
+            if (r <= 0) return null
+            got += r
+        }
+        return target to len
     }
 
     private fun buildSmb2Header(
@@ -3513,6 +3614,7 @@ object NasProtocolProbeHelper {
 
     /**
      * Streamt eine beliebige Datei direkt über SMB 2/3 mit Byte-Range-Support (ohne Komplett-Pufferung im RAM).
+     * Verwendet gepoolte SMB-Handles und vorallozierte Lese-/Sendepuffer zur Vermeidung von GC-Pausen bei Langfilmen.
      * Gibt `null` bei Erfolg zurück oder eine Fehlermeldung, falls SMB nicht öffnen/lesen konnte.
      */
     fun statAndStreamSmbFileRange(
@@ -3523,7 +3625,7 @@ object NasProtocolProbeHelper {
         allowLocalSelfSignedTls: Boolean,
         configureTrust: ((HttpURLConnection) -> Unit)? = null,
         onMetadata: (totalSize: Long, startByte: Long, endByte: Long) -> Boolean,
-        onChunk: (buffer: ByteArray, length: Int) -> Boolean
+        onChunk: (buffer: ByteArray, offset: Int, length: Int) -> Boolean
     ): String? {
         val req = try { JSONObject(requestJson) } catch (_: Exception) { JSONObject() }
         val hostname = cleanHost(req.optString("host", "fritz.box"))
@@ -3539,10 +3641,28 @@ object NasProtocolProbeHelper {
             return "SMB Host, Dateipfad und Passwort erforderlich."
         }
         val resolvedIp = try {
-            InetAddress.getByName(hostname).hostAddress ?: hostname
+            resolveHostIpCached(hostname)
         } catch (e: Exception) {
             return "DNS fehlgeschlagen: ${e.message}"
         }
+        val poolKey = "$resolvedIp|$port|$username|${password.hashCode()}|$shareHint|$targetPath"
+        val pooled = takePooledSmbStream(poolKey)
+        if (pooled != null) {
+            val res = streamUsingOpenedSmbHandle(
+                entry = pooled,
+                rangeStart = rangeStart,
+                rangeEnd = rangeEnd,
+                isHeadOnly = isHeadOnly,
+                allowPoolReturnOnCleanFinish = true,
+                onMetadata = onMetadata,
+                onChunk = onChunk
+            )
+            if (res == null || res == STREAM_ABORTED_AFTER_METADATA) {
+                return null
+            }
+            // Falls der gepoolte Handle vor Metadaten-Senden abgelaufen war, frisch öffnen
+        }
+
         var (sess, authStatus, authErr) = openBestSmbSessionWithRetries(
             hostname, resolvedIp, port, username, password, domain, 6000, allowLocalSelfSignedTls, configureTrust
         )
@@ -3558,134 +3678,220 @@ object NasProtocolProbeHelper {
         if (sess == null) {
             return authErr ?: explainNtStatus(authStatus, shareHint)
         }
-        return sess.use { s ->
-            runCatching {
-                s.socket.soTimeout = 25000
-                s.socket.tcpNoDelay = true
-            }
-            val isFritz = hostname.contains("fritz", true) ||
-                req.optBoolean("isFritzBox", false) ||
-                req.optString("protocol", "").equals("fritz_upnp", true) ||
-                shareHint.contains("FRITZ", true)
-            val resolved = resolveSmbShareAndRelPath(s, hostname, resolvedIp, targetPath, shareHint, isFritz)
-                ?: return@use "SMB-Freigabe nicht erreichbar."
-            val (shareName, tidAndRel) = resolved
-            val (treeId, relWinPath) = tidAndRel
 
-            var statRes = smb2CreateStat(
-                sess = s,
-                treeId = treeId,
-                relWinPath = relWinPath,
-                desiredAccess = 0x00120089L,
-                fileAttributes = 0x00000080L,
-                shareAccess = 0x00000007L,
-                createDisposition = 1L,
-                createOptions = 0x00000060L
-            )
-            if ((statRes.fileId == null || statRes.status != 0L) &&
-                isFritz &&
-                (relWinPath.startsWith("FRITZ\\", true))
-            ) {
-                val altRel = relWinPath.removePrefix("FRITZ\\").removePrefix("fritz\\").trimStart('\\')
-                if (altRel.isNotEmpty()) {
-                    val altStat = smb2CreateStat(
-                        sess = s,
-                        treeId = treeId,
-                        relWinPath = altRel,
-                        desiredAccess = 0x00120089L,
-                        fileAttributes = 0x00000080L,
-                        shareAccess = 0x00000007L,
-                        createDisposition = 1L,
-                        createOptions = 0x00000060L
-                    )
-                    if (altStat.fileId != null && altStat.status == 0L) {
-                        statRes = altStat
-                    }
+        runCatching {
+            sess.socket.soTimeout = 25000
+            sess.socket.tcpNoDelay = true
+        }
+        val isFritz = hostname.contains("fritz", true) ||
+            req.optBoolean("isFritzBox", false) ||
+            req.optString("protocol", "").equals("fritz_upnp", true) ||
+            shareHint.contains("FRITZ", true)
+        val resolved = resolveSmbShareAndRelPath(sess, hostname, resolvedIp, targetPath, shareHint, isFritz)
+        if (resolved == null) {
+            sess.close()
+            return "SMB-Freigabe nicht erreichbar."
+        }
+        val (shareName, tidAndRel) = resolved
+        val (treeId, relWinPath) = tidAndRel
+
+        var statRes = smb2CreateStat(
+            sess = sess,
+            treeId = treeId,
+            relWinPath = relWinPath,
+            desiredAccess = 0x00120089L,
+            fileAttributes = 0x00000080L,
+            shareAccess = 0x00000007L,
+            createDisposition = 1L,
+            createOptions = 0x00000060L
+        )
+        if ((statRes.fileId == null || statRes.status != 0L) &&
+            isFritz &&
+            (relWinPath.startsWith("FRITZ\\", true))
+        ) {
+            val altRel = relWinPath.removePrefix("FRITZ\\").removePrefix("fritz\\").trimStart('\\')
+            if (altRel.isNotEmpty()) {
+                val altStat = smb2CreateStat(
+                    sess = sess,
+                    treeId = treeId,
+                    relWinPath = altRel,
+                    desiredAccess = 0x00120089L,
+                    fileAttributes = 0x00000080L,
+                    shareAccess = 0x00000007L,
+                    createDisposition = 1L,
+                    createOptions = 0x00000060L
+                )
+                if (altStat.fileId != null && altStat.status == 0L) {
+                    statRes = altStat
                 }
             }
-            val fid = statRes.fileId
-            if (fid == null || statRes.status != 0L) {
-                return@use explainNtStatus(statRes.status, shareName)
+        }
+        val fid = statRes.fileId
+        if (fid == null || statRes.status != 0L) {
+            sess.close()
+            return explainNtStatus(statRes.status, shareName)
+        }
+
+        val freshEntry = PooledSmbStream(
+            key = poolKey,
+            sess = sess,
+            shareName = shareName,
+            treeId = treeId,
+            fid = fid,
+            endOfFile = statRes.endOfFile,
+            isFritz = isFritz,
+            lastUsedMs = System.currentTimeMillis()
+        )
+        val result = streamUsingOpenedSmbHandle(
+            entry = freshEntry,
+            rangeStart = rangeStart,
+            rangeEnd = rangeEnd,
+            isHeadOnly = isHeadOnly,
+            allowPoolReturnOnCleanFinish = true,
+            onMetadata = onMetadata,
+            onChunk = onChunk
+        )
+        return if (result == STREAM_ABORTED_AFTER_METADATA) null else result
+    }
+
+    private const val STREAM_ABORTED_AFTER_METADATA = "__ABORTED_AFTER_METADATA__"
+
+    private fun streamUsingOpenedSmbHandle(
+        entry: PooledSmbStream,
+        rangeStart: Long?,
+        rangeEnd: Long?,
+        isHeadOnly: Boolean,
+        allowPoolReturnOnCleanFinish: Boolean,
+        onMetadata: (totalSize: Long, startByte: Long, endByte: Long) -> Boolean,
+        onChunk: (buffer: ByteArray, offset: Int, length: Int) -> Boolean
+    ): String? {
+        val s = entry.sess
+        val treeId = entry.treeId
+        val fid = entry.fid
+        val shareName = entry.shareName
+        var metadataSent = false
+        var handleHealthyForPool = false
+
+        try {
+            val totalSize = entry.endOfFile
+            val startByte = (rangeStart ?: 0L).coerceAtLeast(0L)
+            val endByte = if (totalSize <= 0L) {
+                -1L
+            } else {
+                (rangeEnd ?: (totalSize - 1L)).coerceAtMost(totalSize - 1L)
             }
-            try {
-                val totalSize = statRes.endOfFile
-                val startByte = (rangeStart ?: 0L).coerceAtLeast(0L)
-                val endByte = if (totalSize <= 0L) {
-                    -1L
+            val shouldStream = onMetadata(totalSize, startByte, endByte)
+            metadataSent = true
+            if (!shouldStream || isHeadOnly || totalSize <= 0L || endByte < startByte) {
+                handleHealthyForPool = true
+                return null
+            }
+
+            var chunkMax = if (s.supportsLargeMtu && s.availableCredits >= 4) {
+                minOf(s.maxReadSize, 262144).coerceIn(65536, 262144)
+            } else {
+                minOf(s.maxReadSize, 65536).coerceIn(4096, 65536)
+            }
+
+            // Vorallozierter SMB2 READ Request-Buffer (4 Bytes NetBIOS + 64 Bytes SMB2 Header + 49 Bytes READ Body = 117 Bytes)
+            val pkt = ByteArray(117)
+            val smbFrameLen = 113
+            pkt[0] = 0x00
+            pkt[1] = 0x00
+            pkt[2] = 0x00
+            pkt[3] = smbFrameLen.toByte()
+            // SMB2 Header ab Offset 4
+            pkt[4] = 0xFE.toByte(); pkt[5] = 'S'.code.toByte(); pkt[6] = 'M'.code.toByte(); pkt[7] = 'B'.code.toByte()
+            writeUInt16LE(pkt, 4 + 4, 64)
+            writeUInt16LE(pkt, 4 + 12, 8) // SMB2_READ
+            writeUInt16LE(pkt, 4 + 14, 64) // Credits requested
+            writeUInt32LE(pkt, 4 + 36, treeId)
+            writeUInt64LE(pkt, 4 + 40, s.sessionId)
+            // SMB2 READ Body ab Offset 68
+            writeUInt16LE(pkt, 68 + 0, 49)
+            pkt[68 + 2] = 0x50
+            fid.copyInto(pkt, 68 + 16, 0, 16)
+            writeUInt32LE(pkt, 68 + 32, 1L)
+
+            val hdrScratch = ByteArray(4)
+            var readScratch = ByteArray(chunkMax + 256)
+
+            var offset = startByte
+            while (offset <= endByte) {
+                val effectiveMax = if (s.supportsLargeMtu && chunkMax > 65536) {
+                    val creditLimited = maxOf(1, s.availableCredits) * 65536
+                    minOf(chunkMax, creditLimited).coerceAtLeast(minOf(s.maxReadSize, 65536))
                 } else {
-                    (rangeEnd ?: (totalSize - 1L)).coerceAtMost(totalSize - 1L)
+                    minOf(chunkMax, 65536).coerceIn(4096, 65536)
                 }
-                val shouldStream = onMetadata(totalSize, startByte, endByte)
-                if (!shouldStream || isHeadOnly || totalSize <= 0L || endByte < startByte) {
-                    return@use null
-                }
-
-                var chunkMax = if (s.supportsLargeMtu && s.availableCredits >= 4) {
-                    minOf(s.maxReadSize, 524288).coerceIn(65536, 524288)
+                val remaining = (endByte - offset + 1L).coerceAtMost(effectiveMax.toLong()).toInt()
+                val readCreditCharge = if (s.dialectCode == 0x0202) {
+                    0
+                } else if (s.supportsLargeMtu) {
+                    ((remaining - 1) / 65536) + 1
                 } else {
-                    minOf(s.maxReadSize, 65536).coerceIn(4096, 65536)
+                    1
                 }
-                var offset = startByte
-                while (offset <= endByte) {
-                    val effectiveMax = if (s.supportsLargeMtu && chunkMax > 65536) {
-                        val creditLimited = maxOf(1, s.availableCredits) * 65536
-                        minOf(chunkMax, creditLimited).coerceAtLeast(minOf(s.maxReadSize, 65536))
-                    } else {
-                        minOf(chunkMax, 65536).coerceIn(4096, 65536)
-                    }
-                    val remaining = (endByte - offset + 1L).coerceAtMost(effectiveMax.toLong()).toInt()
-                    val readCreditCharge = if (s.dialectCode == 0x0202) {
-                        0
-                    } else if (s.supportsLargeMtu) {
-                        ((remaining - 1) / 65536) + 1
-                    } else {
-                        1
-                    }
-                    val body = ByteArray(49)
-                    writeUInt16LE(body, 0, 49)
-                    body[2] = 0x50
-                    writeUInt32LE(body, 4, remaining.toLong())
-                    writeUInt64LE(body, 8, offset)
-                    fid.copyInto(body, 16, 0, 16)
-                    writeUInt32LE(body, 32, 1L)
+                writeUInt16LE(pkt, 4 + 6, readCreditCharge)
+                val msgId = s.nextMsgId++
+                writeUInt64LE(pkt, 4 + 24, msgId)
+                writeUInt32LE(pkt, 68 + 4, remaining.toLong())
+                writeUInt64LE(pkt, 68 + 8, offset)
 
-                    val msgId = s.nextMsgId++
-                    s.output.write(
-                        wrapNetBios(
-                            buildSmb2Header(
-                                8,
-                                msgId,
-                                s.sessionId,
-                                treeId,
-                                creditsRequested = 64,
-                                creditCharge = readCreditCharge
-                            ) + body
-                        )
-                    )
-                    s.output.flush()
+                s.output.write(pkt)
+                s.output.flush()
 
-                    val resp = readNetBiosFrame(s.input) ?: return@use "SMB2 Lese-Timeout während Stream."
-                    if (resp.size < 64) return@use "Ungültige SMB2 Read-Antwort."
-                    val grantedCredits = readUInt16LE(resp, 14)
-                    s.availableCredits = (s.availableCredits - readCreditCharge + grantedCredits).coerceIn(1, 512)
-                    val rSt = readUInt32LE(resp, 8)
-                    if ((rSt == 0xC000000DL || rSt == 0xC000009AL) && remaining > 65536) {
-                        chunkMax = 65536
-                        continue
-                    }
-                    if (rSt == 0xC0000011L) break
-                    if (rSt != 0L || resp.size < 80) return@use explainNtStatus(rSt, shareName)
-                    val dataOff = (resp[64 + 2].toInt() and 0xFF)
-                    val dataLen = readUInt32LE(resp, 64 + 4).toInt()
-                    if (dataLen <= 0 || dataOff < 64 || dataOff + dataLen > resp.size) break
-                    val slice = resp.copyOfRange(dataOff, dataOff + dataLen)
-                    if (!onChunk(slice, dataLen)) break
-                    offset += dataLen.toLong()
-                    if (dataLen < remaining) break
+                val framePair = readNetBiosFrameInto(s.input, hdrScratch, readScratch)
+                    ?: return if (metadataSent) STREAM_ABORTED_AFTER_METADATA else "SMB2 Lese-Timeout während Stream."
+                readScratch = framePair.first
+                val respLen = framePair.second
+                if (respLen < 64) {
+                    return if (metadataSent) STREAM_ABORTED_AFTER_METADATA else "Ungültige SMB2 Read-Antwort."
                 }
-                null
-            } finally {
-                smb2Close(s, treeId, fid)
+                val grantedCredits = readUInt16LE(readScratch, 14)
+                s.availableCredits = (s.availableCredits - readCreditCharge + grantedCredits).coerceIn(1, 512)
+                val rSt = readUInt32LE(readScratch, 8)
+                if ((rSt == 0xC000000DL || rSt == 0xC000009AL) && remaining > 65536) {
+                    chunkMax = 65536
+                    continue
+                }
+                if (rSt == 0xC0000011L) {
+                    handleHealthyForPool = true
+                    break
+                }
+                if (rSt != 0L || respLen < 80) {
+                    return if (metadataSent) STREAM_ABORTED_AFTER_METADATA else explainNtStatus(rSt, shareName)
+                }
+                val dataOff = (readScratch[64 + 2].toInt() and 0xFF)
+                val dataLen = readUInt32LE(readScratch, 64 + 4).toInt()
+                if (dataLen <= 0 || dataOff < 64 || dataOff + dataLen > respLen) {
+                    handleHealthyForPool = true
+                    break
+                }
+                if (!onChunk(readScratch, dataOff, dataLen)) {
+                    // HTTP-Client (ExoPlayer Seek) hat Socket geschlossen; SMB-TCP-Frame wurde vollständig konsumiert -> Socket bleibt nutzbar
+                    handleHealthyForPool = true
+                    break
+                }
+                offset += dataLen.toLong()
+                if (dataLen < remaining) {
+                    handleHealthyForPool = true
+                    break
+                }
+            }
+            handleHealthyForPool = true
+            return null
+        } catch (e: Exception) {
+            handleHealthyForPool = false
+            return if (metadataSent) STREAM_ABORTED_AFTER_METADATA else (e.message ?: "SMB2 Streamfehler")
+        } finally {
+            if (handleHealthyForPool && allowPoolReturnOnCleanFinish) {
+                returnPooledSmbStream(entry)
+            } else {
+                runCatching {
+                    smb2Close(s, treeId, fid)
+                    s.close()
+                }
             }
         }
     }

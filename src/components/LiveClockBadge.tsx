@@ -22,20 +22,34 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
   const [now, setNow] = useState<Date>(() => new Date());
 
   useEffect(() => {
+    const isTvClock =
+      sizeMode === 'tv' ||
+      (typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true');
     const tickMs = reducePolling
       ? variant === 'player' && sizeMode === 'mobile'
         ? 30000
-        : 15000
-      : variant === 'player' && sizeMode === 'mobile'
+        : 20000
+      : isTvClock
         ? 15000
-        : 5000;
+        : variant === 'player' && sizeMode === 'mobile'
+          ? 15000
+          : 5000;
     let intervalId: number | null = null;
+
+    const isPausedByFullscreenPlayer = () =>
+      variant === 'header' &&
+      typeof document !== 'undefined' &&
+      document.documentElement.dataset.fullscreenPlayer === 'true';
 
     const startClock = () => {
       if (intervalId !== null || document.visibilityState === 'hidden') return;
-      setNow(new Date());
-      intervalId = window.setInterval(() => {
+      if (!isPausedByFullscreenPlayer()) {
         setNow(new Date());
+      }
+      intervalId = window.setInterval(() => {
+        if (!isPausedByFullscreenPlayer()) {
+          setNow(new Date());
+        }
       }, tickMs);
     };
 
@@ -54,11 +68,19 @@ export const LiveClockBadge: React.FC<LiveClockBadgeProps> = React.memo(({
       }
     };
 
+    const handleFullscreenChange = () => {
+      if (variant === 'header' && !isPausedByFullscreenPlayer() && document.visibilityState !== 'hidden') {
+        setNow(new Date());
+      }
+    };
+
     startClock();
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('entencenter-fullscreen-player-change', handleFullscreenChange);
     return () => {
       stopClock();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('entencenter-fullscreen-player-change', handleFullscreenChange);
     };
   }, [variant, sizeMode, reducePolling]);
 

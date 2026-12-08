@@ -4287,6 +4287,7 @@ export function controlNativeInAppVideoPlayback(request: {
     | 'seek'
     | 'rate'
     | 'volume'
+    | 'hud'
     | 'selectaudiotrack'
     | 'selectsubtitletrack'
     | 'stop'
@@ -4295,6 +4296,7 @@ export function controlNativeInAppVideoPlayback(request: {
   playbackRate?: number;
   muted?: boolean;
   volume?: number;
+  visible?: boolean;
   groupIndex?: number;
   trackIndex?: number;
 }): boolean {

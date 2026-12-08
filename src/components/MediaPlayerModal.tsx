@@ -998,6 +998,21 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const prevActiveSheetValRef = useRef<string>('none');
   const prevControlsVisibleValRef = useRef<boolean>(true);
   const lastUiClockCommitMsRef = useRef<number>(0);
+  const liveWindowBoundsRef = useRef<{
+    introEnabled: boolean;
+    introStart: number;
+    introEnd: number;
+    creditsEnabled: boolean;
+    creditsStart: number;
+    hasExternalSubs: boolean;
+  }>({
+    introEnabled: false,
+    introStart: 5,
+    introEnd: 150,
+    creditsEnabled: false,
+    creditsStart: 0,
+    hasExternalSubs: false,
+  });
   const hideControlsTimerRef = useRef<number | null>(null);
   const screenshotNoticeTimerRef = useRef<number | null>(null);
   const seekIndicatorTimerRef = useRef<number | null>(null);
@@ -1150,19 +1165,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     (absSecRaw: number) => {
       const absSec = Math.max(0, Math.floor(absSecRaw));
       const secChanged = lastReportedSecRef.current !== absSec;
+      const nextMin = Math.floor(absSec / 60);
+      const hudVisible =
+        controlsVisibleRef.current || activeSheetStateRef.current !== 'none' || minimizedRef.current;
+      const bounds = liveWindowBoundsRef.current;
+      const inIntroOrCreditsWindow =
+        (bounds.introEnabled &&
+          absSec >= Math.max(0, bounds.introStart - 2) &&
+          absSec <= bounds.introEnd + 2) ||
+        (bounds.creditsEnabled && absSec >= Math.max(0, bounds.creditsStart - 3));
+      const needsUiClockUpdate = hudVisible || bounds.hasExternalSubs || inIntroOrCreditsWindow;
+
       if (secChanged) {
         lastReportedSecRef.current = absSec;
-        const hudVisible = controlsVisibleRef.current || activeSheetStateRef.current !== 'none';
-        const nowMs = Date.now();
-        if (hudVisible || nowMs - lastUiClockCommitMsRef.current >= 4500) {
-          lastUiClockCommitMsRef.current = nowMs;
+        if (needsUiClockUpdate) {
+          lastUiClockCommitMsRef.current = Date.now();
           setRealMediaSec(absSec);
         }
       }
-      const nextMin = Math.floor(absSec / 60);
       if (lastReportedMinRef.current !== nextMin) {
         lastReportedMinRef.current = nextMin;
-        setCurrentMin(nextMin);
+        if (needsUiClockUpdate) {
+          setCurrentMin(nextMin);
+        }
       }
       maybeCheck95Completion(absSec);
     },
@@ -1628,12 +1653,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [isPlaying, activeSheet, controlsTimeoutSec, wakeControls]);
 
   useEffect(() => {
-    if (controlsVisible || activeSheet !== 'none') {
-      setRealMediaSec((prev) =>
-        prev === lastReportedSecRef.current ? prev : lastReportedSecRef.current
-      );
+    const hudOpen = controlsVisible || activeSheet !== 'none' || minimized;
+    if (hudOpen) {
+      const curSec = lastReportedSecRef.current;
+      const curMin = Math.floor(Math.max(0, curSec) / 60);
+      setRealMediaSec((prev) => (prev === curSec ? prev : curSec));
+      setCurrentMin((prev) => (prev === curMin ? prev : curMin));
     }
-  }, [controlsVisible, activeSheet]);
+    if (nativeVideoActive) {
+      controlNativeInAppVideoPlayback({
+        action: 'hud',
+        visible: controlsVisible || activeSheet !== 'none',
+      });
+    }
+  }, [controlsVisible, activeSheet, minimized, nativeVideoActive]);
 
   useEffect(() => {
     const prevSheet = prevActiveSheetValRef.current;
@@ -4343,6 +4376,24 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       ? Math.max(1, Math.ceil(totalActiveSec - elapsedActiveSec))
       : null;
 
+  liveWindowBoundsRef.current = {
+    introEnabled:
+      localPreferences.playerShowSkipIntro !== false &&
+      item.kind === 'series' &&
+      !skipIntroDismissed,
+    introStart: introWindowStartSec,
+    introEnd: introWindowEndSec,
+    creditsEnabled:
+      autoNextWindowSec > 0 &&
+      item.kind === 'series' &&
+      autoPlayNext &&
+      !nextEpisodeDismissed &&
+      (queue.length > 0 || Boolean(nextSeriesEpisode)) &&
+      totalActiveSec >= 30,
+    creditsStart: creditsWindowStartSec,
+    hasExternalSubs: selectedSub !== 'Aus' && externalSubtitleCues.length > 0,
+  };
+
   const handleSkipIntro = useCallback(() => {
     setSkipIntroDismissed(true);
     const jumpTarget =
@@ -4615,7 +4666,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [item.kind, isPlaying, isLocalStoppedForCast]);
 
   const lastMediaSessionMetaKeyRef = useRef<string>('');
-  const mediaSessionBucket5s = Math.floor(elapsedActiveSec / 5);
+  const mediaSessionStepSec = isTv && !minimized ? 20 : 5;
+  const mediaSessionBucket5s = Math.floor(elapsedActiveSec / mediaSessionStepSec);
   useEffect(() => {
     const subtitleLabel = item.currentEpisode
       ? `S${String(item.currentEpisode.season).padStart(2, '0')}E${String(item.currentEpisode.episode).padStart(2, '0')} · ${item.currentEpisode.title}`
@@ -5005,9 +5057,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [miniPlayerControlRef, handleTogglePlayPause, onPlayPrevious, handleSeekAbsolute, cycleSleepTimerQuick]);
 
   const lastMiniExportSecRef = useRef<number>(-1);
-  const miniExportSecBucket = minimized
-    ? Math.floor(elapsedActiveSec)
-    : Math.floor(elapsedActiveSec / 5) * 5;
+  // Im Vollbild KEINE 5-Sekunden-Positionsexporte an App.tsx senden (verhindert unnötige Root-Re-Renders hinter dem Player)
+  const miniExportSecBucket = minimized ? Math.floor(elapsedActiveSec) : -1;
   useEffect(() => {
     if (!onMiniPlayerStateChange) return;
     lastMiniExportSecRef.current = elapsedActiveSec;
@@ -6742,34 +6793,36 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         if (!isTouchDevice && !minimized) wakeControls();
       }}
     >
-      {/* Hardwarebeschleunigte SVG-Bildfilter (nur aktiv, wenn vom Benutzer manuell eingeschaltet) */}
-      <svg
-        aria-hidden="true"
-        width="0"
-        height="0"
-        className="absolute w-0 h-0 overflow-hidden pointer-events-none"
-      >
-        <defs>
-          <filter id="enten-player-tv-sharpen" colorInterpolationFilters="sRGB">
-            <feConvolveMatrix
-              order="3"
-              kernelMatrix="0 -0.22 0 -0.22 1.88 -0.22 0 -0.22 0"
-              preserveAlpha="true"
-            />
-          </filter>
-          <filter id="enten-player-tv-smooth" colorInterpolationFilters="sRGB">
-            <feGaussianBlur in="SourceGraphic" stdDeviation="0.45" result="blurred" />
-            <feBlend in="SourceGraphic" in2="blurred" mode="normal" />
-          </filter>
-          <filter id="enten-player-mobile-sharpen" colorInterpolationFilters="sRGB">
-            <feConvolveMatrix
-              order="3"
-              kernelMatrix="0 -0.12 0 -0.12 1.48 -0.12 0 -0.12 0"
-              preserveAlpha="true"
-            />
-          </filter>
-        </defs>
-      </svg>
+      {/* Hardwarebeschleunigte SVG-Bildfilter (nur im DOM, wenn ein SVG-Filter aktiv ist) */}
+      {Boolean(pictureProcessingState.filterCss?.includes('url(#')) && (
+        <svg
+          aria-hidden="true"
+          width="0"
+          height="0"
+          className="absolute w-0 h-0 overflow-hidden pointer-events-none"
+        >
+          <defs>
+            <filter id="enten-player-tv-sharpen" colorInterpolationFilters="sRGB">
+              <feConvolveMatrix
+                order="3"
+                kernelMatrix="0 -0.22 0 -0.22 1.88 -0.22 0 -0.22 0"
+                preserveAlpha="true"
+              />
+            </filter>
+            <filter id="enten-player-tv-smooth" colorInterpolationFilters="sRGB">
+              <feGaussianBlur in="SourceGraphic" stdDeviation="0.45" result="blurred" />
+              <feBlend in="SourceGraphic" in2="blurred" mode="normal" />
+            </filter>
+            <filter id="enten-player-mobile-sharpen" colorInterpolationFilters="sRGB">
+              <feConvolveMatrix
+                order="3"
+                kernelMatrix="0 -0.12 0 -0.12 1.48 -0.12 0 -0.12 0"
+                preserveAlpha="true"
+              />
+            </filter>
+          </defs>
+        </svg>
+      )}
 
       {/* Vollbild-Medienfläche bzw. kompaktes Mini-Player-Videofenster */}
       <div
@@ -7433,7 +7486,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         <div
           aria-hidden="true"
           className={`absolute inset-0 pointer-events-none transition-opacity duration-200 ${
-            !isCornerVideoMiniMode && controlsVisible ? 'opacity-100' : 'opacity-0'
+            !isCornerVideoMiniMode && controlsVisible
+              ? 'opacity-100'
+              : isTv && nativeVideoActive && activeSheet === 'none'
+                ? 'hidden'
+                : 'opacity-0'
           } bg-gradient-to-b from-black/75 via-transparent to-black/85`}
         />
 
@@ -7659,7 +7716,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           className={`absolute top-0 inset-x-0 z-20 transition-all duration-200 ${
             !isCornerVideoMiniMode && controlsVisible
               ? 'opacity-100 translate-y-0'
-              : 'opacity-0 -translate-y-3 pointer-events-none'
+              : isTv && nativeVideoActive && activeSheet === 'none'
+                ? 'hidden'
+                : 'opacity-0 -translate-y-3 pointer-events-none'
           } ${
             isTv
               ? 'px-10 pt-8 pb-6'
@@ -7770,11 +7829,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   <Cast className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
                 </button>
 
-                <LiveClockBadge
-                  variant="player"
-                  sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
-                  remainingSeconds={remainingRealSec}
-                />
+                {(!isTv || !nativeVideoActive || controlsVisible) && (
+                  <LiveClockBadge
+                    variant="player"
+                    sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
+                    remainingSeconds={remainingRealSec}
+                  />
+                )}
 
                 <button
                   type="button"
@@ -7918,7 +7979,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           className={`absolute bottom-0 inset-x-0 z-20 transition-all duration-200 ${
             !isCornerVideoMiniMode && controlsVisible
               ? 'opacity-100 translate-y-0'
-              : 'opacity-0 translate-y-3 pointer-events-none'
+              : isTv && nativeVideoActive && activeSheet === 'none'
+                ? 'hidden'
+                : 'opacity-0 translate-y-3 pointer-events-none'
           } ${
             isTv
               ? 'px-10 pb-8 pt-6 space-y-4'

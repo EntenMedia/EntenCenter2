@@ -452,9 +452,9 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
                         }
                         true
                     },
-                    onChunk = { buffer, length ->
+                    onChunk = { buffer, offset, length ->
                         try {
-                            output.write(buffer, 0, length)
+                            output.write(buffer, offset, length)
                             true
                         } catch (_: Exception) {
                             false

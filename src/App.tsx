@@ -2114,6 +2114,9 @@ export default function App() {
       evaluateAndCommitIfChanged();
       timerId = window.setInterval(() => {
         if (document.visibilityState !== 'hidden') {
+          if (document.documentElement.dataset.fullscreenPlayer === 'true') {
+            return;
+          }
           if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) {
             return;
           }
@@ -4896,6 +4899,10 @@ export default function App() {
         pollingTimer = window.setTimeout(() => {
           pollingTimer = null;
           if (disposed || document.visibilityState === 'hidden') return;
+          if (document.documentElement.dataset.fullscreenPlayer === 'true') {
+            scheduleNextPoll();
+            return;
+          }
           if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) {
             scheduleNextPoll();
             return;
@@ -5957,6 +5964,7 @@ export default function App() {
     }
     const timerId = window.setInterval(() => {
       if (document.visibilityState !== 'hidden' && !fallbackSyncBusy) {
+        if (document.documentElement.dataset.fullscreenPlayer === 'true') return;
         if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) return;
         void handleSyncFallbackBufferToNas(true);
       }
@@ -7252,10 +7260,11 @@ export default function App() {
     };
     sendPresence();
     if (!activePlayerItem) return;
+    const presenceIntervalMs = displayInfo.isTv ? 30000 : 10000;
     const timer = window.setInterval(() => {
       if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) return;
       sendPresence();
-    }, 10000);
+    }, presenceIntervalMs);
     return () => {
       window.clearInterval(timer);
     };
@@ -10456,6 +10465,16 @@ export default function App() {
   const meta = SECTION_META[section];
 
   const playerFullscreenActive = Boolean(activePlayerItem && !isPlayerMinimized);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.dataset.fullscreenPlayer = playerFullscreenActive ? 'true' : 'false';
+    window.dispatchEvent(new Event('entencenter-fullscreen-player-change'));
+    return () => {
+      document.documentElement.dataset.fullscreenPlayer = 'false';
+      window.dispatchEvent(new Event('entencenter-fullscreen-player-change'));
+    };
+  }, [playerFullscreenActive]);
 
   return (
     <div

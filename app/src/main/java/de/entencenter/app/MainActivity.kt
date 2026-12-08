@@ -89,6 +89,7 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
@@ -190,7 +191,32 @@ class MainActivity : ComponentActivity() {
     private var cachedAudioTracksJson: JSONArray = JSONArray()
     @Volatile
     private var cachedSubtitleTracksJson: JSONArray = JSONArray()
+    @Volatile
+    private var lastTracksSignature: String = ""
+    @Volatile
+    private var tracksRevision: Int = 0
+    @Volatile
+    private var lastDispatchedTracksRevision: Int = -1
+    @Volatile
+    private var nativeHudVisible: Boolean = true
     private var nativeProgressRunnable: Runnable? = null
+
+    @Volatile
+    private var lastWidgetSyncSignature: String = ""
+    @Volatile
+    private var lastWidgetSyncPosSec: Long = -1000L
+    @Volatile
+    private var lastMediaMetaSignature: String = ""
+    @Volatile
+    private var lastMediaNotifSignature: String = ""
+
+    @Volatile
+    private var cachedTlsKey: String? = null
+    @Volatile
+    private var cachedCustomSocketFactory: javax.net.ssl.SSLSocketFactory? = null
+    @Volatile
+    private var cachedTrustAllSocketFactory: javax.net.ssl.SSLSocketFactory? = null
+    private val permissiveLanHostnameVerifier = HostnameVerifier { _, _ -> true }
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -801,13 +827,23 @@ class MainActivity : ComponentActivity() {
 
     private fun updateMediaSessionMetadataInternal(payloadJson: String) {
         val obj = try { JSONObject(payloadJson) } catch (_: Exception) { return }
+        val mediaId = obj.optString("mediaId", "")
         val title = obj.optString("title", "EntenCenter").ifBlank { "EntenCenter" }
         val subtitle = obj.optString("subtitle", "")
         val isPlaying = obj.optBoolean("isPlaying", false)
-        val posMs = (obj.optDouble("positionSec", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+        val posSec = obj.optDouble("positionSec", 0.0).coerceAtLeast(0.0)
+        val posMs = (posSec * 1000.0).toLong().coerceAtLeast(0L)
         val durMs = (obj.optDouble("durationSec", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
 
-        runCatching { EntenWidgetStore.savePlayerState(applicationContext, payloadJson) }
+        val posSecRounded = posSec.toLong()
+        val widgetSig = "$mediaId|$title|$subtitle|$isPlaying|$durMs"
+        val isTvDevice = getCachedTvDeviceFlags().first
+        val minWidgetPosStepSec = if (isTvDevice) 120L else 30L
+        if (lastWidgetSyncSignature != widgetSig || kotlin.math.abs(posSecRounded - lastWidgetSyncPosSec) >= minWidgetPosStepSec) {
+            lastWidgetSyncSignature = widgetSig
+            lastWidgetSyncPosSec = posSecRounded
+            runCatching { EntenWidgetStore.savePlayerState(applicationContext, payloadJson) }
+        }
 
         mainHandler.post {
             if (isDestroyed || isFinishing) return@post
@@ -828,12 +864,25 @@ class MainActivity : ComponentActivity() {
                 .build()
             session.setPlaybackState(state)
 
-            val metaBuilder = MediaMetadataCompat.Builder()
-                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitle.ifBlank { "EntenCenter NAS" })
-                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durMs)
-            session.setMetadata(metaBuilder.build())
-            session.isActive = isPlaying || backgroundAudioActive
+            val metaSig = "$mediaId|$title|$subtitle|$durMs"
+            if (lastMediaMetaSignature != metaSig) {
+                lastMediaMetaSignature = metaSig
+                val metaBuilder = MediaMetadataCompat.Builder()
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                    .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitle.ifBlank { "EntenCenter NAS" })
+                    .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durMs)
+                session.setMetadata(metaBuilder.build())
+            }
+            val shouldSessionBeActive = isPlaying || backgroundAudioActive
+            if (session.isActive != shouldSessionBeActive) {
+                session.isActive = shouldSessionBeActive
+            }
+
+            val notifSig = if (!isPlaying && !backgroundAudioActive) "cancelled" else "$title|$subtitle|$isPlaying|$backgroundAudioActive"
+            if (lastMediaNotifSignature == notifSig) {
+                return@post
+            }
+            lastMediaNotifSignature = notifSig
 
             val notifMgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             if (!isPlaying && !backgroundAudioActive) {
@@ -1374,6 +1423,7 @@ class MainActivity : ComponentActivity() {
         private var bytesToSkip = 0L
         private var bytesToRead = 0L
         private var bytesRead = 0L
+        private var skipBuf: ByteArray? = null
 
         override fun setRequestProperty(name: String, value: String) {
             synchronized(requestProps) { requestProps[name] = value }
@@ -1549,13 +1599,13 @@ class MainActivity : ComponentActivity() {
             val spec = currentDataSpec
             try {
                 if (bytesToSkip > 0L) {
-                    val skipBuf = ByteArray(65536)
+                    val buf = skipBuf ?: ByteArray(65536).also { skipBuf = it }
                     while (bytesToSkip > 0L) {
                         if (Thread.currentThread().isInterrupted) {
                             throw InterruptedIOException()
                         }
-                        val toRead = minOf(bytesToSkip, skipBuf.size.toLong()).toInt()
-                        val read = stream.read(skipBuf, 0, toRead)
+                        val toRead = minOf(bytesToSkip, buf.size.toLong()).toInt()
+                        val read = stream.read(buf, 0, toRead)
                         if (read == -1) {
                             throw HttpDataSource.HttpDataSourceException(
                                 IOException("Unerwartetes Stream-Ende beim Überspringen"),
@@ -1692,23 +1742,27 @@ class MainActivity : ComponentActivity() {
         val isLowRam = activityManager?.isLowRamDevice == true
         val memClassMb = activityManager?.memoryClass ?: 256
         val minBufMs = when {
-            isLowRam -> 15_000
-            isTvDevice -> 26_000
-            else -> 16_000
+            isLowRam -> 12_000
+            isTvDevice -> 15_000
+            else -> 15_000
         }
         val maxBufMs = when {
-            isLowRam -> 38_000
-            isTvDevice -> 75_000
-            else -> 50_000
+            isLowRam -> 28_000
+            isTvDevice -> 38_000
+            else -> 42_000
         }
-        val playBufMs = if (isTvDevice && !isLowRam) 2_500 else 1_500
-        val rebufMs = if (isTvDevice && !isLowRam) 5_000 else 3_000
+        val playBufMs = 1_500
+        val rebufMs = if (isTvDevice && !isLowRam) 3_500 else 3_000
         val targetBufferBytes = when {
-            isLowRam -> 28 * 1024 * 1024
-            isTvDevice -> (if (memClassMb >= 256) 64 else 48) * 1024 * 1024
-            else -> 36 * 1024 * 1024
+            isLowRam -> 20 * 1024 * 1024
+            isTvDevice -> (if (memClassMb >= 256) 32 else 24) * 1024 * 1024
+            else -> 32 * 1024 * 1024
         }
-        val backBufMs = if (isTvDevice && !isLowRam) 15_000 else 10_000
+        val backBufMs = when {
+            isLowRam -> 4_000
+            isTvDevice -> 6_000
+            else -> 8_000
+        }
 
         val loadControl = DefaultLoadControl.Builder()
             .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
@@ -1726,6 +1780,8 @@ class MainActivity : ComponentActivity() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build().apply {
+            setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
             setVideoSurfaceView(nativeSurfaceView)
             addListener(object : Player.Listener {
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -1766,7 +1822,7 @@ class MainActivity : ComponentActivity() {
 
                 override fun onTracksChanged(tracks: Tracks) {
                     refreshCachedTracksJson(tracks)
-                    dispatchNativePlayerState()
+                    dispatchNativePlayerState(includeTracks = true)
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
@@ -1789,7 +1845,7 @@ class MainActivity : ComponentActivity() {
                                 swPlayer.seekTo(resumeAtMs)
                             }
                             swPlayer.playWhenReady = true
-                            dispatchNativePlayerState()
+                            dispatchNativePlayerState(includeTracks = true)
                         }
                         return
                     }
@@ -1809,7 +1865,7 @@ class MainActivity : ComponentActivity() {
                     val detailed = chain.joinToString(" · ").ifBlank { error.errorCodeName }
                     nativeVideoLastError = detailed
                     nativeVideoErrorDispatched = true
-                    dispatchNativePlayerState(errorMessage = detailed)
+                    dispatchNativePlayerState(errorMessage = detailed, includeTracks = true)
                 }
             })
         }
@@ -1839,17 +1895,19 @@ class MainActivity : ComponentActivity() {
                     nativeProgressRunnable = null
                     return
                 }
-                dispatchNativePlayerState()
+                dispatchNativePlayerState(includeTracks = false)
                 val nextDelayMs = when {
-                    p.playbackState == Player.STATE_BUFFERING -> 350L
-                    isTvDevice -> 750L
-                    else -> 450L
+                    p.playbackState == Player.STATE_BUFFERING -> 450L
+                    isTvDevice && !nativeHudVisible -> 2500L
+                    isTvDevice -> 850L
+                    !nativeHudVisible -> 1500L
+                    else -> 550L
                 }
                 mainHandler.postDelayed(this, nextDelayMs)
             }
         }
         nativeProgressRunnable = task
-        mainHandler.postDelayed(task, if (isTvDevice) 650L else 450L)
+        mainHandler.postDelayed(task, if (isTvDevice) 750L else 500L)
     }
 
     private fun stopNativeProgressLoop() {
@@ -1902,11 +1960,17 @@ class MainActivity : ComponentActivity() {
         }
         cachedAudioTracksJson = audioTracksJson
         cachedSubtitleTracksJson = subtitleTracksJson
+        val sig = "${audioTracksJson}|${subtitleTracksJson}"
+        if (lastTracksSignature != sig) {
+            lastTracksSignature = sig
+            tracksRevision += 1
+        }
     }
 
     private fun buildNativePlayerStateJsonObj(
         ended: Boolean = false,
-        errorMessage: String? = nativeVideoLastError
+        errorMessage: String? = nativeVideoLastError,
+        includeTracks: Boolean = true
     ): JSONObject {
         val player = exoPlayer
         val durationMs = player?.duration ?: C.TIME_UNSET
@@ -1925,8 +1989,10 @@ class MainActivity : ComponentActivity() {
             .put("videoWidth", player?.videoSize?.width ?: 0)
             .put("videoHeight", player?.videoSize?.height ?: 0)
             .put("ended", ended)
-            .put("audioTracks", cachedAudioTracksJson)
-            .put("subtitleTracks", cachedSubtitleTracksJson)
+        if (includeTracks) {
+            obj.put("audioTracks", cachedAudioTracksJson)
+                .put("subtitleTracks", cachedSubtitleTracksJson)
+        }
         if (!errorMessage.isNullOrBlank()) {
             obj.put("error", errorMessage)
         }
@@ -1935,10 +2001,28 @@ class MainActivity : ComponentActivity() {
 
     private fun dispatchNativePlayerState(
         ended: Boolean = false,
-        errorMessage: String? = nativeVideoLastError
+        errorMessage: String? = nativeVideoLastError,
+        includeTracks: Boolean = false
     ) {
-        val payload = buildNativePlayerStateJsonObj(ended = ended, errorMessage = errorMessage).toString()
-        lastNativePlayerStateJson = payload
+        val rev = tracksRevision
+        val attachTracks = includeTracks || rev != lastDispatchedTracksRevision
+        if (attachTracks) {
+            lastDispatchedTracksRevision = rev
+        }
+        val payload = buildNativePlayerStateJsonObj(
+            ended = ended,
+            errorMessage = errorMessage,
+            includeTracks = attachTracks
+        ).toString()
+        lastNativePlayerStateJson = if (attachTracks) {
+            payload
+        } else {
+            buildNativePlayerStateJsonObj(
+                ended = ended,
+                errorMessage = errorMessage,
+                includeTracks = true
+            ).toString()
+        }
         if (::webView.isInitialized && !isDestroyed && !isFinishing) {
             webView.post {
                 if (!isDestroyed && !isFinishing) {
@@ -2343,87 +2427,109 @@ class MainActivity : ComponentActivity() {
     private fun getSharedPem(): String =
         prefs().getString(KEY_SHARED_CERT_PEM, "") ?: ""
 
+    private fun ensureCachedTlsSocketFactories(allowSelfSigned: Boolean, pem: String) {
+        val key = "$allowSelfSigned|${pem.hashCode()}|${pem.length}"
+        if (cachedTlsKey == key) return
+        synchronized(this) {
+            if (cachedTlsKey == key) return
+            var customFactory: javax.net.ssl.SSLSocketFactory? = null
+            if (pem.isNotEmpty()) {
+                try {
+                    val cf = CertificateFactory.getInstance("X.509")
+                    val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
+                    val certs = cf.generateCertificates(ByteArrayInputStream(pem.toByteArray(Charsets.UTF_8)))
+                    var idx = 0
+                    for (cert in certs) {
+                        ks.setCertificateEntry("nas-cert-${idx++}", cert)
+                    }
+                    if (idx > 0) {
+                        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+                        tmf.init(ks)
+                        val sysTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                            init(null as KeyStore?)
+                        }
+                        val customTm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+                        val systemTm = sysTmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+                        val combinedTm = object : X509TrustManager {
+                            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                                systemTm?.checkClientTrusted(chain, authType)
+                            }
+
+                            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                                if (customTm != null) {
+                                    try {
+                                        customTm.checkServerTrusted(chain, authType)
+                                        return
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                                if (systemTm != null) {
+                                    try {
+                                        systemTm.checkServerTrusted(chain, authType)
+                                        return
+                                    } catch (e: Exception) {
+                                        if (!allowSelfSigned) throw e
+                                    }
+                                } else if (!allowSelfSigned) {
+                                    throw java.security.cert.CertificateException("No TrustManager")
+                                }
+                            }
+
+                            override fun getAcceptedIssuers(): Array<X509Certificate> {
+                                val list = mutableListOf<X509Certificate>()
+                                customTm?.acceptedIssuers?.let { list.addAll(it) }
+                                systemTm?.acceptedIssuers?.let { list.addAll(it) }
+                                return list.toTypedArray()
+                            }
+                        }
+                        val ctx = SSLContext.getInstance("TLS")
+                        ctx.init(null, arrayOf(combinedTm), SecureRandom())
+                        customFactory = ctx.socketFactory
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            var trustAllFactory: javax.net.ssl.SSLSocketFactory? = null
+            if (allowSelfSigned) {
+                try {
+                    val trustAllLocal = arrayOf(object : X509TrustManager {
+                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                    })
+                    val ctx = SSLContext.getInstance("TLS")
+                    ctx.init(null, trustAllLocal, SecureRandom())
+                    trustAllFactory = ctx.socketFactory
+                } catch (_: Exception) {
+                }
+            }
+            cachedCustomSocketFactory = customFactory
+            cachedTrustAllSocketFactory = trustAllFactory
+            cachedTlsKey = key
+        }
+    }
+
     private fun configureHttpUrlConnectionTrust(conn: HttpURLConnection) {
         if (conn !is HttpsURLConnection) return
         val allowSelfSigned = getAllowSelfSignedFlag()
         val pem = getSharedPem().trim()
         val host = conn.url?.host ?: ""
         val isLan = NasProtocolProbeHelper.isLocalLanTargetStrict(host, host)
+        if (pem.isEmpty() && !(allowSelfSigned && isLan)) return
 
-        if (pem.isNotEmpty()) {
-            try {
-                val cf = CertificateFactory.getInstance("X.509")
-                val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
-                val certs = cf.generateCertificates(ByteArrayInputStream(pem.toByteArray(Charsets.UTF_8)))
-                var idx = 0
-                for (cert in certs) {
-                    ks.setCertificateEntry("nas-cert-${idx++}", cert)
-                }
-                if (idx > 0) {
-                    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-                    tmf.init(ks)
-                    val sysTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-                        init(null as KeyStore?)
-                    }
-                    val customTm = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
-                    val systemTm = sysTmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
-                    val combinedTm = object : X509TrustManager {
-                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                            systemTm?.checkClientTrusted(chain, authType)
-                        }
-
-                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                            if (customTm != null) {
-                                try {
-                                    customTm.checkServerTrusted(chain, authType)
-                                    return
-                                } catch (_: Exception) {
-                                }
-                            }
-                            if (systemTm != null) {
-                                try {
-                                    systemTm.checkServerTrusted(chain, authType)
-                                    return
-                                } catch (e: Exception) {
-                                    if (!(allowSelfSigned && isLan)) throw e
-                                }
-                            } else if (!(allowSelfSigned && isLan)) {
-                                throw java.security.cert.CertificateException("No TrustManager")
-                            }
-                        }
-
-                        override fun getAcceptedIssuers(): Array<X509Certificate> {
-                            val list = mutableListOf<X509Certificate>()
-                            customTm?.acceptedIssuers?.let { list.addAll(it) }
-                            systemTm?.acceptedIssuers?.let { list.addAll(it) }
-                            return list.toTypedArray()
-                        }
-                    }
-                    val ctx = SSLContext.getInstance("TLS")
-                    ctx.init(null, arrayOf(combinedTm), SecureRandom())
-                    conn.sslSocketFactory = ctx.socketFactory
-                    if (isLan) {
-                        conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
-                    }
-                    return
-                }
-            } catch (_: Exception) {
+        ensureCachedTlsSocketFactories(allowSelfSigned && isLan, pem)
+        val customFactory = cachedCustomSocketFactory
+        if (customFactory != null) {
+            conn.sslSocketFactory = customFactory
+            if (isLan) {
+                conn.hostnameVerifier = permissiveLanHostnameVerifier
             }
+            return
         }
-
-        if (allowSelfSigned && isLan) {
-            try {
-                val trustAllLocal = arrayOf(object : X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                })
-                val ctx = SSLContext.getInstance("TLS")
-                ctx.init(null, trustAllLocal, SecureRandom())
-                conn.sslSocketFactory = ctx.socketFactory
-                conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
-            } catch (_: Exception) {
-            }
+        val trustAllFactory = cachedTrustAllSocketFactory
+        if (allowSelfSigned && isLan && trustAllFactory != null) {
+            conn.sslSocketFactory = trustAllFactory
+            conn.hostnameVerifier = permissiveLanHostnameVerifier
         }
     }
 
@@ -3198,6 +3304,17 @@ class MainActivity : ComponentActivity() {
                             dispatchNativePlayerState()
                         }
                     }
+                    "hud" -> {
+                        val nextVisible = req.optBoolean("visible", true)
+                        if (nativeHudVisible != nextVisible) {
+                            nativeHudVisible = nextVisible
+                            if (nextVisible && nativeVideoActive) {
+                                dispatchNativePlayerState(includeTracks = false)
+                                stopNativeProgressLoop()
+                                startNativeProgressLoop()
+                            }
+                        }
+                    }
                     "selectsubtitletrack" -> {
                         val groupIdx = req.optInt("groupIndex", -1)
                         val trackIdx = req.optInt("trackIndex", -1)
@@ -3207,7 +3324,7 @@ class MainActivity : ComponentActivity() {
                                 .buildUpon()
                                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                                 .build()
-                            dispatchNativePlayerState()
+                            dispatchNativePlayerState(includeTracks = true)
                         } else {
                             val groups = p.currentTracks.groups
                             if (groupIdx in 0 until groups.size) {
@@ -3217,7 +3334,7 @@ class MainActivity : ComponentActivity() {
                                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                                     .setOverrideForType(TrackSelectionOverride(grp.mediaTrackGroup, listOf(trackIdx.coerceAtLeast(0))))
                                     .build()
-                                dispatchNativePlayerState()
+                                dispatchNativePlayerState(includeTracks = true)
                             }
                         }
                     }
