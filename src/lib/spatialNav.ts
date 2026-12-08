@@ -27,10 +27,28 @@ interface MeasuredSpatialCandidate {
 
 let lastRepeatDirection = '';
 let lastRepeatTimestampMs = 0;
+let lastTvRemoteActivityMs = 0;
+
+export function markTvRemoteActivity(): number {
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  lastTvRemoteActivityMs = now;
+  return now;
+}
+
+export function getMsSinceTvRemoteActivity(): number {
+  if (lastTvRemoteActivityMs <= 0) return Number.POSITIVE_INFINITY;
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  return Math.max(0, now - lastTvRemoteActivityMs);
+}
+
+export function isTvRemoteBusy(idleWindowMs = 4000): boolean {
+  if (lastTvRemoteActivityMs <= 0) return false;
+  return getMsSinceTvRemoteActivity() < idleWindowMs;
+}
 
 /**
- * Throttles held D-Pad / arrow key auto-repeat events so rapid remote repeats never build a
- * multi-second input queue on Android TV / Google TV WebViews, while initial taps execute immediately.
+ * Throttles held D-Pad / arrow key auto-repeat events while keeping TV response snappy
+ * and preventing multi-second event backlogs on Android TV / Google TV WebViews.
  */
 export function shouldThrottleSpatialRepeat(
   e: KeyboardEvent,
@@ -40,15 +58,17 @@ export function shouldThrottleSpatialRepeat(
   if (!e.repeat) {
     lastRepeatDirection = e.key;
     lastRepeatTimestampMs = now;
+    lastTvRemoteActivityMs = now;
     return false;
   }
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-  const effectiveMinMs = minIntervalMs ?? (isTv ? 72 : 36);
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 34 : 36);
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
     return true;
   }
   lastRepeatDirection = e.key;
   lastRepeatTimestampMs = now;
+  lastTvRemoteActivityMs = now;
   return false;
 }
 
@@ -253,6 +273,39 @@ function findFastRowHorizontalNeighbor(
   return null;
 }
 
+function computeGridColumnCount(
+  items: HTMLElement[],
+  referenceParent: HTMLElement
+): number {
+  if (items.length <= 1) return 1;
+  // Determine column count by scanning only the first visual row via offsetTop
+  const firstItem = items[0];
+  if (firstItem.offsetParent !== referenceParent && firstItem.offsetParent !== items[0].parentElement) {
+    const firstTop = firstItem.getBoundingClientRect().top;
+    let cols = 1;
+    const limit = Math.min(items.length, 10);
+    for (let i = 1; i < limit; i++) {
+      if (Math.abs(items[i].getBoundingClientRect().top - firstTop) <= 14) {
+        cols++;
+      } else {
+        break;
+      }
+    }
+    return cols;
+  }
+  const firstTop = firstItem.offsetTop;
+  let cols = 1;
+  const limit = Math.min(items.length, 10);
+  for (let i = 1; i < limit; i++) {
+    if (Math.abs(items[i].offsetTop - firstTop) <= 14) {
+      cols++;
+    } else {
+      break;
+    }
+  }
+  return cols;
+}
+
 function findFastGridNeighbor(
   current: HTMLElement,
   direction: SpatialDirection,
@@ -267,92 +320,163 @@ function findFastGridNeighbor(
     return { handled: false, target: null };
   }
 
-  const curRect = resolveElementRect(current);
-  if (curRect.width < 2 || curRect.height < 2) {
+  const articles: HTMLElement[] = [];
+  const primaries: HTMLElement[] = [];
+  const children = grid.children;
+  let curIdx = -1;
+
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (!(child instanceof HTMLElement) || child.tagName !== 'ARTICLE' || child.hidden) continue;
+    const primary = child.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
+    if (!primary || primary.hidden || primary.hasAttribute('disabled')) continue;
+    if (child === article) {
+      curIdx = articles.length;
+    }
+    articles.push(child);
+    primaries.push(primary);
+  }
+
+  if (curIdx === -1) {
     return { handled: false, target: null };
   }
 
-  if (direction === 'left' || direction === 'right') {
-    let sibling =
-      direction === 'right' ? article.nextElementSibling : article.previousElementSibling;
-    while (sibling) {
-      if (sibling instanceof HTMLElement && sibling.tagName === 'ARTICLE') {
-        const primary = sibling.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
-        if (primary && !primary.hidden && !primary.hasAttribute('disabled')) {
-          const sibRect = resolveElementRect(primary);
-          if (Math.abs(sibRect.top - curRect.top) < Math.max(curRect.height, sibRect.height) * 0.5) {
-            return { handled: true, target: primary };
-          }
-          // Reached start/end of visual row in grid
-          if (direction === 'left') {
-            return { handled: false, target: null };
-          }
-          return { handled: true, target: null };
-        }
-      }
-      sibling =
-        direction === 'right' ? sibling.nextElementSibling : sibling.previousElementSibling;
+  const cols = computeGridColumnCount(articles, grid);
+
+  if (direction === 'right') {
+    if ((curIdx + 1) % cols === 0 || curIdx + 1 >= primaries.length) {
+      return { handled: true, target: null };
     }
-    return { handled: direction === 'right', target: null };
+    return { handled: true, target: primaries[curIdx + 1] };
   }
 
-  // Vertical move inside grid: stop immediately after measuring the adjacent visual row
-  const localCandidates: MeasuredSpatialCandidate[] = [];
-  let sibling = direction === 'down' ? article.nextElementSibling : article.previousElementSibling;
-  let inspected = 0;
-  let adjacentRowTop: number | null = null;
-  while (sibling && inspected < 12) {
-    if (sibling instanceof HTMLElement && sibling.tagName === 'ARTICLE') {
-      inspected++;
-      const primary = sibling.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
-      if (primary && !primary.hidden && !primary.hasAttribute('disabled')) {
-        const rect = resolveElementRect(primary);
-        if (rect.width >= 2 && rect.height >= 2) {
-          const isInAdjacentOrOtherRow =
-            direction === 'down'
-              ? rect.top > curRect.top + curRect.height * 0.45
-              : rect.top < curRect.top - curRect.height * 0.45;
-          if (isInAdjacentOrOtherRow) {
-            if (adjacentRowTop === null) {
-              adjacentRowTop = rect.top;
-            } else if (Math.abs(rect.top - adjacentRowTop) > rect.height * 0.5) {
-              break;
-            }
-          }
-          localCandidates.push({
-            el: primary,
-            rect,
-            cx: rect.left + rect.width * 0.5,
-            cy: rect.top + rect.height * 0.5,
-          });
-        }
-      }
+  if (direction === 'left') {
+    if (curIdx % cols === 0) {
+      return { handled: false, target: null };
     }
-    sibling = direction === 'down' ? sibling.nextElementSibling : sibling.previousElementSibling;
+    return { handled: true, target: primaries[curIdx - 1] };
   }
 
-  const match = scoreCandidatesFromRect(localCandidates, current, curRect, direction);
-  if (match) {
-    return { handled: true, target: match };
+  if (direction === 'down') {
+    const nextIdx = curIdx + cols;
+    if (nextIdx < primaries.length) {
+      return { handled: true, target: primaries[nextIdx] };
+    }
+    const curRow = Math.floor(curIdx / cols);
+    const lastRow = Math.floor((primaries.length - 1) / cols);
+    if (curRow < lastRow) {
+      return { handled: true, target: primaries[primaries.length - 1] };
+    }
+    return { handled: true, target: null };
   }
 
-  if (direction === 'up') {
-    const controls = scopeRoot.querySelector<HTMLElement>('[data-dp-home-controls="true"]');
-    if (controls) {
-      const controlsMatch = scoreCandidatesFromRect(
-        collectMeasuredCandidates(controls),
-        current,
-        curRect,
-        'up'
-      );
-      if (controlsMatch) {
-        return { handled: true, target: controlsMatch };
-      }
+  // Up
+  const prevIdx = curIdx - cols;
+  if (prevIdx >= 0) {
+    return { handled: true, target: primaries[prevIdx] };
+  }
+
+  const controls = scopeRoot.querySelector<HTMLElement>('[data-dp-home-controls="true"]');
+  if (controls) {
+    const ctrl = pickFastFocusTargetInContainer(controls);
+    if (ctrl) {
+      return { handled: true, target: ctrl };
+    }
+  }
+  return { handled: false, target: null };
+}
+
+function findFastStructuralGridNeighbor(
+  current: HTMLElement,
+  direction: SpatialDirection
+): { handled: boolean; target: HTMLElement | null } {
+  const sGrid = current.closest<HTMLElement>('[data-dp-structural-grid="true"]');
+  if (!sGrid) {
+    return { handled: false, target: null };
+  }
+
+  const items: HTMLElement[] = [];
+  const raw = sGrid.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR_BROWSE);
+  let curIdx = -1;
+
+  for (let i = 0; i < raw.length; i++) {
+    const el = raw[i];
+    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+      continue;
+    }
+    if (isInsideLockedTvGate(el)) continue;
+    if (el === current) {
+      curIdx = items.length;
+    }
+    items.push(el);
+  }
+
+  if (curIdx === -1 || items.length <= 1) {
+    return { handled: false, target: null };
+  }
+
+  const cols = computeGridColumnCount(items, sGrid);
+
+  if (direction === 'right') {
+    if ((curIdx + 1) % cols === 0 || curIdx + 1 >= items.length) {
+      return { handled: true, target: null };
+    }
+    return { handled: true, target: items[curIdx + 1] };
+  }
+
+  if (direction === 'left') {
+    if (curIdx % cols === 0) {
+      return { handled: false, target: null };
+    }
+    return { handled: true, target: items[curIdx - 1] };
+  }
+
+  if (direction === 'down') {
+    const nextIdx = curIdx + cols;
+    if (nextIdx < items.length) {
+      return { handled: true, target: items[nextIdx] };
     }
     return { handled: false, target: null };
   }
 
-  return { handled: true, target: null };
+  const prevIdx = curIdx - cols;
+  if (prevIdx >= 0) {
+    return { handled: true, target: items[prevIdx] };
+  }
+  return { handled: false, target: null };
+}
+
+function pickFastFocusTargetInContainer(container: HTMLElement): HTMLElement | null {
+  if (container.dataset.dpTvGateLocked === 'true') {
+    return !container.hidden && container.tabIndex >= 0 ? container : null;
+  }
+  const track = container.querySelector<HTMLElement>('[data-dp-row-track="true"]');
+  if (track) {
+    const scrollLeft = track.scrollLeft;
+    const children = track.children;
+    let firstPrimary: HTMLElement | null = null;
+    for (let i = 0; i < children.length; i++) {
+      const art = children[i];
+      if (!(art instanceof HTMLElement) || art.tagName !== 'ARTICLE' || art.hidden) continue;
+      const primary = art.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
+      if (!primary || primary.hidden || primary.hasAttribute('disabled')) continue;
+      if (!firstPrimary) firstPrimary = primary;
+      if (art.offsetLeft + art.offsetWidth > scrollLeft + 8) {
+        return primary;
+      }
+    }
+    if (firstPrimary) return firstPrimary;
+  }
+  const raw = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR_BROWSE);
+  for (let i = 0; i < raw.length; i++) {
+    const el = raw[i];
+    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+      continue;
+    }
+    if (isInsideLockedTvGate(el)) continue;
+    return el;
+  }
+  return null;
 }
 
 function scoreCandidatesFromRect(
@@ -448,6 +572,8 @@ export function findNextSpatialElement(
   direction: SpatialDirection,
   scopeRoot: HTMLElement
 ): HTMLElement | null {
+  const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+
   if (current && scopeRoot.contains(current)) {
     // 1. O(1) fast path along horizontal poster rows & row opener buttons
     if (direction === 'left' || direction === 'right') {
@@ -464,34 +590,56 @@ export function findNextSpatialElement(
       }
     }
 
-    // 2. O(1) / local-window fast path inside Category Grid view
+    // 2. O(1) structural path inside Category Grid view
     if (scopeRoot.dataset.ententhekeRoot === 'true') {
       const gridResult = findFastGridNeighbor(current, direction, scopeRoot);
       if (gridResult.handled) {
         return gridResult.target;
       }
+      const structResult = findFastStructuralGridNeighbor(current, direction);
+      if (structResult.handled) {
+        return structResult.target;
+      }
     }
 
-    // 3. Section-scoped vertical fast path on EntenTheke home rows (only measures visible horizontal slice)
+    // 3. Structural section-scoped vertical fast path on EntenTheke home rows (zero coordinate-scan on TV)
     if (
       (direction === 'up' || direction === 'down') &&
       scopeRoot.dataset.ententhekeRoot === 'true'
     ) {
       const homeSections = scopeRoot.querySelectorAll<HTMLElement>('[data-dp-home-section="true"]');
       if (homeSections.length > 0) {
-        const curRect = resolveElementRect(current);
-        if (curRect.width >= 2 && curRect.height >= 2) {
-          const curSection = current.closest<HTMLElement>('[data-dp-home-section="true"]');
-          if (curSection) {
+        const curSection = current.closest<HTMLElement>('[data-dp-home-section="true"]');
+        if (curSection) {
+          if (isTv) {
+            // Fast TV structural intra-section check (skip if already handled by structural grid above)
+            const inStructGrid = Boolean(current.closest('[data-dp-structural-grid="true"]'));
             const isMediaRow = Boolean(curSection.querySelector('[data-dp-row-track="true"]'));
-            if (!isMediaRow && curSection.dataset.dpTvGateLocked !== 'true') {
-              const insideMatch = scoreCandidatesFromRect(
-                collectMeasuredCandidates(curSection),
-                current,
-                curRect,
-                direction
-              );
-              if (insideMatch) return insideMatch;
+            if (!isMediaRow && !inStructGrid && curSection.dataset.dpTvGateLocked !== 'true') {
+              const sectionFocusables = curSection.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR_BROWSE);
+              if (sectionFocusables.length > 1 && sectionFocusables.length <= 14) {
+                let insideCurIdx = -1;
+                const enabledList: HTMLElement[] = [];
+                for (let i = 0; i < sectionFocusables.length; i++) {
+                  const el = sectionFocusables[i];
+                  if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+                    continue;
+                  }
+                  if (isInsideLockedTvGate(el)) continue;
+                  if (el === current) insideCurIdx = enabledList.length;
+                  enabledList.push(el);
+                }
+                const nextInsideIdx = direction === 'down' ? insideCurIdx + 1 : insideCurIdx - 1;
+                if (insideCurIdx !== -1 && nextInsideIdx >= 0 && nextInsideIdx < enabledList.length) {
+                  // Only move within section when crossing between structural regions (e.g. header button -> cards)
+                  const nextEl = enabledList[nextInsideIdx];
+                  const curInGrid = current.closest('[data-dp-structural-grid="true"]');
+                  const nextInGrid = nextEl.closest('[data-dp-structural-grid="true"]');
+                  if (curInGrid !== nextInGrid) {
+                    return nextEl;
+                  }
+                }
+              }
             }
 
             let curIdx = -1;
@@ -503,31 +651,91 @@ export function findNextSpatialElement(
             }
 
             if (curIdx !== -1) {
+              const preferOpener = current.dataset.dpRowOpener === 'true';
               const step = direction === 'down' ? 1 : -1;
               for (let i = curIdx + step; i >= 0 && i < homeSections.length; i += step) {
-                const match = scoreCandidatesFromRect(
-                  collectVisibleRowSectionCandidates(homeSections[i]),
-                  current,
-                  curRect,
-                  direction
-                );
-                if (match) return match;
+                const targetSec = homeSections[i];
+                if (targetSec.hidden) continue;
+                if (targetSec.dataset.dpTvGateLocked === 'true') {
+                  if (targetSec.tabIndex >= 0) return targetSec;
+                  continue;
+                }
+                if (preferOpener) {
+                  const nextOpener = targetSec.querySelector<HTMLElement>('[data-dp-row-opener="true"]');
+                  if (nextOpener && !nextOpener.hidden && !nextOpener.hasAttribute('disabled')) {
+                    return nextOpener;
+                  }
+                }
+                const fastTarget = pickFastFocusTargetInContainer(targetSec);
+                if (fastTarget) return fastTarget;
               }
               if (direction === 'up') {
                 const controls = scopeRoot.querySelector<HTMLElement>('[data-dp-home-controls="true"]');
                 if (controls) {
-                  const controlsMatch = scoreCandidatesFromRect(
-                    collectMeasuredCandidates(controls),
-                    current,
-                    curRect,
-                    direction
-                  );
-                  if (controlsMatch) return controlsMatch;
+                  const ctrl = pickFastFocusTargetInContainer(controls);
+                  if (ctrl) return ctrl;
                 }
               }
               return null;
             }
-          } else if (current.closest('[data-dp-home-controls="true"]') && direction === 'down') {
+          } else {
+            const curRect = resolveElementRect(current);
+            if (curRect.width >= 2 && curRect.height >= 2) {
+              const isMediaRow = Boolean(curSection.querySelector('[data-dp-row-track="true"]'));
+              if (!isMediaRow && curSection.dataset.dpTvGateLocked !== 'true') {
+                const insideMatch = scoreCandidatesFromRect(
+                  collectMeasuredCandidates(curSection),
+                  current,
+                  curRect,
+                  direction
+                );
+                if (insideMatch) return insideMatch;
+              }
+
+              let curIdx = -1;
+              for (let i = 0; i < homeSections.length; i++) {
+                if (homeSections[i] === curSection) {
+                  curIdx = i;
+                  break;
+                }
+              }
+
+              if (curIdx !== -1) {
+                const step = direction === 'down' ? 1 : -1;
+                for (let i = curIdx + step; i >= 0 && i < homeSections.length; i += step) {
+                  const match = scoreCandidatesFromRect(
+                    collectVisibleRowSectionCandidates(homeSections[i]),
+                    current,
+                    curRect,
+                    direction
+                  );
+                  if (match) return match;
+                }
+                if (direction === 'up') {
+                  const controls = scopeRoot.querySelector<HTMLElement>('[data-dp-home-controls="true"]');
+                  if (controls) {
+                    const controlsMatch = scoreCandidatesFromRect(
+                      collectMeasuredCandidates(controls),
+                      current,
+                      curRect,
+                      direction
+                    );
+                    if (controlsMatch) return controlsMatch;
+                  }
+                }
+                return null;
+              }
+            }
+          }
+        } else if (current.closest('[data-dp-home-controls="true"]') && direction === 'down') {
+          if (isTv) {
+            for (let i = 0; i < homeSections.length; i++) {
+              if (homeSections[i].hidden) continue;
+              const fastTarget = pickFastFocusTargetInContainer(homeSections[i]);
+              if (fastTarget) return fastTarget;
+            }
+          } else {
+            const curRect = resolveElementRect(current);
             for (let i = 0; i < homeSections.length; i++) {
               const match = scoreCandidatesFromRect(
                 collectVisibleRowSectionCandidates(homeSections[i]),
@@ -683,10 +891,8 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
   const scrollBehavior: ScrollBehavior = isTv || instant ? 'auto' : 'smooth';
 
-  // Read all layout metrics BEFORE mutating focus so Blink never suffers synchronous reflow after style dirtying
   const dialogEl = scrollTarget.closest<HTMLElement>('[role="dialog"]');
   const inSidebar = !dialogEl && Boolean(scrollTarget.closest('aside'));
-  const rect = scrollTarget.getBoundingClientRect();
 
   // On TV, keep text inputs highlighted without immediately popping open the on-screen keyboard
   // until the user explicitly confirms with OK (Enter / Select) or taps/clicks directly.
@@ -695,6 +901,7 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   }
 
   if (dialogEl || inSidebar) {
+    const rect = scrollTarget.getBoundingClientRect();
     try {
       target.focus({ preventScroll: true });
     } catch {
@@ -720,8 +927,99 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     return;
   }
 
-  const vh = window.innerHeight || document.documentElement.clientHeight || 720;
   const hScroller = scrollTarget.closest<HTMLElement>('.overflow-x-auto');
+  const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
+
+  // Fast TV path: avoid reading getBoundingClientRect() on sections/cards when staying in the same
+  // section, and use direct native scrollIntoView when entering a new section.
+  if (isTv) {
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+
+    if (hScroller) {
+      const hPad = 16;
+      if (scrollTarget.offsetParent === hScroller) {
+        const left = scrollTarget.offsetLeft;
+        const right = left + scrollTarget.offsetWidth;
+        const sl = hScroller.scrollLeft;
+        const cw = hScroller.clientWidth;
+        if (left < sl + hPad) {
+          hScroller.scrollLeft = Math.max(0, left - hPad);
+        } else if (right > sl + cw - hPad) {
+          hScroller.scrollLeft = right - cw + hPad;
+        }
+      } else {
+        const tRect = scrollTarget.getBoundingClientRect();
+        const pRect = hScroller.getBoundingClientRect();
+        if (tRect.left < pRect.left + hPad) {
+          hScroller.scrollLeft += tRect.left - (pRect.left + hPad);
+        } else if (tRect.right > pRect.right - hPad) {
+          hScroller.scrollLeft += tRect.right - (pRect.right - hPad);
+        }
+      }
+    }
+
+    const inHeader = Boolean(scrollTarget.closest('header[data-app-header="true"]'));
+    const inHomeControls = Boolean(scrollTarget.closest('[data-dp-home-controls="true"]'));
+
+    if (inHeader || inHomeControls) {
+      if (window.scrollY > 0) {
+        window.scrollTo(0, 0);
+      }
+      lastTvCenteredSection = null;
+      return;
+    }
+
+    if (homeSection) {
+      // Moving horizontally inside an already-positioned home section needs zero vertical layout checks
+      if (homeSection === lastTvCenteredSection) {
+        if (homeSection.offsetHeight > (window.innerHeight || 720) - 26) {
+          try {
+            scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
+      const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+      const safeHeight = Math.max(120, vh - 26);
+      if (homeSection.offsetTop <= safeHeight * 0.45 && homeSection.offsetTop + homeSection.offsetHeight <= vh - 4) {
+        if (window.scrollY > 0) {
+          window.scrollTo(0, 0);
+        }
+      } else {
+        try {
+          if (homeSection.offsetHeight <= safeHeight + 24) {
+            homeSection.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
+          } else {
+            scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
+          }
+        } catch {
+          scrollTarget.scrollIntoView();
+        }
+      }
+      lastTvCenteredSection = homeSection;
+      lastTvCenteredScrollY = window.scrollY;
+      return;
+    }
+
+    lastTvCenteredSection = null;
+    try {
+      scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
+    } catch {
+      scrollTarget.scrollIntoView();
+    }
+    return;
+  }
+
+  // Non-TV smooth layout path
+  const rect = scrollTarget.getBoundingClientRect();
+  const vh = window.innerHeight || document.documentElement.clientHeight || 720;
   let deltaX = 0;
   if (hScroller) {
     const pRect = hScroller.getBoundingClientRect();
@@ -734,104 +1032,40 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   }
 
   const inHeader = Boolean(scrollTarget.closest('header[data-app-header="true"]'));
-  const inHomeControls = Boolean(scrollTarget.closest('[data-dp-home-controls="true"]'));
-  const headerBottom = inHeader ? 0 : getPinnedHeaderBottom(isTv);
-  const topMargin = headerBottom > 0 ? headerBottom + 12 : isTv ? 12 : 16;
-  const bottomMargin = isTv ? 14 : 16;
+  const headerBottom = inHeader ? 0 : getPinnedHeaderBottom(false);
+  const topMargin = headerBottom > 0 ? headerBottom + 12 : 16;
+  const bottomMargin = 16;
   const safeHeight = Math.max(120, vh - topMargin - bottomMargin);
 
   let frameTop = rect.top;
   let frameBottom = rect.bottom;
   let deltaY = 0;
 
-  const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
-
-  if (isTv && (inHeader || inHomeControls) && window.scrollY > 0) {
-    deltaY = -window.scrollY;
-    lastTvCenteredSection = null;
-  } else if (isTv && homeSection) {
-    const curScrollY = window.scrollY;
-    const sameAlreadyCenteredSection =
-      lastTvCenteredSection === homeSection &&
-      Math.abs(curScrollY - lastTvCenteredScrollY) <= 4 &&
-      rect.top >= topMargin &&
-      rect.bottom <= vh - bottomMargin;
-
-    if (!sameAlreadyCenteredSection) {
+  const targetOutsideVerticalSafe = rect.top < topMargin || rect.bottom > vh - bottomMargin;
+  if (targetOutsideVerticalSafe && homeSection) {
+    if (
+      homeSection.dataset.dpTvGateLocked === 'true' ||
+      homeSection.querySelector('[data-dp-row-track="true"]')
+    ) {
       const secRect = homeSection.getBoundingClientRect();
-      let hasPrevHomeSection = false;
-      let prevEl = homeSection.previousElementSibling;
-      while (prevEl) {
-        if (
-          prevEl instanceof HTMLElement &&
-          (prevEl.dataset.dpHomeSection === 'true' || prevEl.querySelector('[data-dp-home-section="true"]'))
-        ) {
-          hasPrevHomeSection = true;
-          break;
-        }
-        prevEl = prevEl.previousElementSibling;
-      }
-      const isFirstHomeSection = !hasPrevHomeSection;
-
-      if (secRect.height > 0 && secRect.height <= safeHeight + 24) {
-        const bottomAtZero = secRect.bottom + curScrollY;
-        if (isFirstHomeSection && bottomAtZero <= vh - bottomMargin + 10) {
-          deltaY = -curScrollY;
-        } else {
-          const desiredTop = topMargin + Math.max(0, Math.round((safeHeight - secRect.height) * 0.5));
-          const rawDelta = secRect.top - desiredTop;
-          if (Math.abs(rawDelta) >= 2) {
-            deltaY = rawDelta;
-          }
-        }
-      } else {
-        // Section is taller than viewport (e.g. Frag die Ente with results): ensure focused target stays fully visible
-        if (rect.top - secRect.top <= safeHeight * 0.5 && secRect.top < topMargin && rect.bottom - secRect.top <= safeHeight) {
-          deltaY = secRect.top - topMargin;
-        } else if (frameTop < topMargin) {
-          deltaY = frameTop - topMargin;
-        } else if (frameBottom > vh - bottomMargin) {
-          const pushDown = frameBottom - (vh - bottomMargin);
-          const maxSafeDelta = Math.max(0, frameTop - topMargin);
-          deltaY = Math.min(pushDown, maxSafeDelta);
-          if (deltaY === 0 && rect.top < topMargin) {
-            deltaY = rect.top - topMargin;
-          }
-        }
-      }
-      lastTvCenteredSection = homeSection;
-      lastTvCenteredScrollY = curScrollY + deltaY;
-    }
-  } else {
-    // Skip measuring full section height when the target itself is already vertically inside safe bounds
-    const targetOutsideVerticalSafe =
-      rect.top < topMargin || rect.bottom > vh - bottomMargin;
-    if (targetOutsideVerticalSafe && homeSection) {
-      if (
-        homeSection.dataset.dpTvGateLocked === 'true' ||
-        homeSection.querySelector('[data-dp-row-track="true"]')
-      ) {
-        const secRect = homeSection.getBoundingClientRect();
-        if (secRect.height > 0 && secRect.height <= safeHeight) {
-          frameTop = Math.min(rect.top, secRect.top);
-          frameBottom = Math.max(rect.bottom, secRect.bottom);
-        }
-      }
-    }
-
-    if (frameTop < topMargin) {
-      deltaY = frameTop - topMargin;
-    } else if (frameBottom > vh - bottomMargin) {
-      const pushDown = frameBottom - (vh - bottomMargin);
-      const maxSafeDelta = Math.max(0, frameTop - topMargin);
-      deltaY = Math.min(pushDown, maxSafeDelta);
-      if (deltaY === 0 && rect.top < topMargin) {
-        deltaY = rect.top - topMargin;
+      if (secRect.height > 0 && secRect.height <= safeHeight) {
+        frameTop = Math.min(rect.top, secRect.top);
+        frameBottom = Math.max(rect.bottom, secRect.bottom);
       }
     }
   }
 
-  // Now perform all DOM/focus/scroll writes together
+  if (frameTop < topMargin) {
+    deltaY = frameTop - topMargin;
+  } else if (frameBottom > vh - bottomMargin) {
+    const pushDown = frameBottom - (vh - bottomMargin);
+    const maxSafeDelta = Math.max(0, frameTop - topMargin);
+    deltaY = Math.min(pushDown, maxSafeDelta);
+    if (deltaY === 0 && rect.top < topMargin) {
+      deltaY = rect.top - topMargin;
+    }
+  }
+
   try {
     target.focus({ preventScroll: true });
   } catch {
@@ -839,19 +1073,11 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   }
 
   if (hScroller && Math.abs(deltaX) > 1) {
-    if (scrollBehavior === 'auto') {
-      hScroller.scrollLeft += deltaX;
-    } else {
-      hScroller.scrollBy({ left: deltaX, behavior: scrollBehavior });
-    }
+    hScroller.scrollBy({ left: deltaX, behavior: scrollBehavior });
   }
 
   if (Math.abs(deltaY) > 1) {
-    if (scrollBehavior === 'auto') {
-      window.scrollBy(0, deltaY);
-    } else {
-      window.scrollBy({ top: deltaY, behavior: scrollBehavior });
-    }
+    window.scrollBy({ top: deltaY, behavior: scrollBehavior });
   }
 }
 

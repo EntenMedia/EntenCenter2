@@ -288,7 +288,10 @@ import {
   findCrossRegionSpatialTarget,
   findNextSpatialElement,
   focusSpatialElement,
+  getMsSinceTvRemoteActivity,
+  isTvRemoteBusy,
   isTvTextInputControl,
+  markTvRemoteActivity,
   pickInitialSpatialElementInScope,
   resetSpatialTvScrollCache,
   shouldThrottleSpatialRepeat,
@@ -559,6 +562,7 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
     showHomeCategoryTabs: parsed.showHomeCategoryTabs === true,
     showHomeFilterSearch: parsed.showHomeFilterSearch === true,
     showHeaderDpadIndicator: parsed.showHeaderDpadIndicator === true,
+    tvBackLongPressMode: parsed.tvBackLongPressMode === 'fast' ? 'fast' : 'off',
     audioPlayerMode:
       parsed.audioPlayerMode === 'external' ? 'external' : DEFAULT_USER_PREFERENCES.audioPlayerMode,
     duckAssistantEnabled: parsed.duckAssistantEnabled !== false,
@@ -2110,6 +2114,9 @@ export default function App() {
       evaluateAndCommitIfChanged();
       timerId = window.setInterval(() => {
         if (document.visibilityState !== 'hidden') {
+          if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) {
+            return;
+          }
           evaluateAndCommitIfChanged();
         }
       }, checkMs);
@@ -2305,6 +2312,7 @@ export default function App() {
     user,
     section,
     isTv: displayInfo.isTv,
+    tvBackLongPressMode: preferences.tvBackLongPressMode ?? 'off',
     activePlayerItem,
     isPlayerMinimized,
     slideshowOpen: slideshowModalState.open,
@@ -2321,6 +2329,7 @@ export default function App() {
     user,
     section,
     isTv: displayInfo.isTv,
+    tvBackLongPressMode: preferences.tvBackLongPressMode ?? 'off',
     activePlayerItem,
     isPlayerMinimized,
     slideshowOpen: slideshowModalState.open,
@@ -2332,6 +2341,21 @@ export default function App() {
     nasStatusMenuOpen,
     notificationsOpen,
   };
+
+  useEffect(() => {
+    try {
+      const bridge = (
+        window as Window & {
+          EntenCenterAndroid?: {
+            setTvBackLongPressEnabled?: (enabled: boolean) => boolean;
+          };
+        }
+      ).EntenCenterAndroid;
+      bridge?.setTvBackLongPressEnabled?.(preferences.tvBackLongPressMode === 'fast');
+    } catch {
+      // ignore bridge errors outside native Android shell
+    }
+  }, [preferences.tvBackLongPressMode]);
 
   useEffect(() => {
     const prev = prevTrackedSectionRef.current;
@@ -2597,6 +2621,7 @@ export default function App() {
       const ctx = tvBackContextRef.current;
       if (!ctx.token || !ctx.user) return false;
       if (e.metaKey || e.ctrlKey || e.altKey) return false;
+      if (ctx.isTv && ctx.tvBackLongPressMode !== 'fast') return false;
       if (e.key === 'GoBack' || e.key === 'BrowserBack') return true;
       if (ctx.isTv && e.key === 'Escape') {
         const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -2618,6 +2643,11 @@ export default function App() {
     const handleUnifiedBackKeyDown = (e: KeyboardEvent) => {
       if (ignoreSyntheticBackEventRef.current) return;
       if (!isUnifiedBackKey(e)) return;
+
+      if (tvBackContextRef.current.isTv) {
+        markTvRemoteActivity();
+        lastDpadActivityMsRef.current = performance.now();
+      }
 
       if (quickJumpLongPressTriggeredRef.current && trackedKey === e.key) {
         e.preventDefault();
@@ -2644,7 +2674,7 @@ export default function App() {
           holdTimer = null;
           quickJumpLongPressTriggeredRef.current = true;
           triggerQuickJumpHome();
-        }, 520);
+        }, 280);
         return;
       }
 
@@ -2700,6 +2730,31 @@ export default function App() {
       document.removeEventListener('visibilitychange', resetHoldState);
     };
   }, [triggerQuickJumpHome]);
+
+  // Lightweight capture listener so remote activity always updates idle tracking even when Views call preventDefault()
+  useEffect(() => {
+    const trackRemoteKey = (e: KeyboardEvent) => {
+      if (document.documentElement.dataset.isTv !== 'true') return;
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'Enter' ||
+        e.key === 'NumpadEnter' ||
+        e.key === 'Select' ||
+        e.key === 'Escape' ||
+        e.key === 'GoBack' ||
+        e.key === 'BrowserBack'
+      ) {
+        lastDpadActivityMsRef.current = markTvRemoteActivity();
+      }
+    };
+    window.addEventListener('keydown', trackRemoteKey, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener('keydown', trackRemoteKey, { capture: true });
+    };
+  }, []);
 
   // App-wide D-Pad & keyboard navigation across Sidebar, Header, Modals, and all sub-views
   useEffect(() => {
@@ -2842,7 +2897,7 @@ export default function App() {
           if (target) {
             e.preventDefault();
             focusSpatialElement(target, isTvMode || e.repeat);
-            if (section === 'library' && entenRoot?.contains(target)) {
+            if (!isTvMode && section === 'library' && entenRoot?.contains(target)) {
               window.dispatchEvent(
                 new CustomEvent('entencenter-dpad-activity', {
                   detail: { direction: 'right', moved: true },
@@ -2878,7 +2933,7 @@ export default function App() {
           if (target) {
             e.preventDefault();
             focusSpatialElement(target, isTvMode || e.repeat);
-            if (section === 'library' && entenRoot?.contains(target)) {
+            if (!isTvMode && section === 'library' && entenRoot?.contains(target)) {
               window.dispatchEvent(
                 new CustomEvent('entencenter-dpad-activity', {
                   detail: { direction: 'down', moved: true },
@@ -3251,6 +3306,15 @@ export default function App() {
               let workingCatalog = sourceItems;
               for (let batchIdx = 0; batchIdx < 12; batchIdx++) {
                 if (batterySaverPauseSyncRef.current) break;
+                if (document.documentElement.dataset.isTv === 'true') {
+                  let waitedMs = 0;
+                  while (isTvRemoteBusy(4000) && waitedMs < 20000) {
+                    if (batterySaverPauseSyncRef.current) break;
+                    await new Promise((resolve) => window.setTimeout(resolve, 600));
+                    waitedMs += 600;
+                  }
+                  if (batterySaverPauseSyncRef.current || isTvRemoteBusy(4000)) break;
+                }
                 const res = await enrichNasCatalogFromInternet(workingCatalog, 24);
                 if (res.enrichedCount > 0) {
                   workingCatalog = groupAndNormalizeNasCatalog(res.items).items;
@@ -3848,6 +3912,13 @@ export default function App() {
                     );
                     setLibraryItems((prev) => prev.map((it) => updatedMap.get(it.id) ?? it));
                   } else if (!srvRes.tmdbConfigured) {
+                    if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) {
+                      let waitedMs = 0;
+                      while (isTvRemoteBusy(4000) && waitedMs < 16000) {
+                        await new Promise((r) => window.setTimeout(r, 600));
+                        waitedMs += 600;
+                      }
+                    }
                     const fallbackBatch = await runSecondaryTmdbMetadataBatch(incompleteItems, {
                       maxItems: 10,
                     });
@@ -4248,15 +4319,19 @@ export default function App() {
   const triggerSilentServerSync = useCallback(
     (activeToken: string, watchStateOnly = false) => {
       if (!activeToken || isLocalFallbackToken(activeToken)) return;
-      const msSinceDpad = performance.now() - lastDpadActivityMsRef.current;
-      if (msSinceDpad < 1200) {
+      const isTvMode = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+      const idleWindowMs = isTvMode ? 4000 : 1200;
+      const msSinceRemote = isTvMode
+        ? Math.min(getMsSinceTvRemoteActivity(), performance.now() - lastDpadActivityMsRef.current)
+        : performance.now() - lastDpadActivityMsRef.current;
+      if (msSinceRemote < idleWindowMs) {
         if (silentServerRefreshDeferredTimerRef.current !== null) {
           window.clearTimeout(silentServerRefreshDeferredTimerRef.current);
         }
         silentServerRefreshDeferredTimerRef.current = window.setTimeout(() => {
           silentServerRefreshDeferredTimerRef.current = null;
           triggerSilentServerSync(activeToken, watchStateOnly);
-        }, Math.max(150, 1300 - Math.round(msSinceDpad)));
+        }, Math.max(250, idleWindowMs + 150 - Math.round(msSinceRemote)));
         return;
       }
       if (silentServerRefreshInFlightRef.current) {
@@ -4359,7 +4434,15 @@ export default function App() {
       if (!token || !isLocalFallbackToken(token) || batterySaverPauseSyncRef.current) return;
       const nowMs = Date.now();
       if (!force && nowMs - lastBridgeRemoteSyncAtRef.current < 4000) return;
-      if (performance.now() - lastDpadActivityMsRef.current < 1200) return;
+      const isTvMode = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+      if (
+        !force &&
+        (isTvMode
+          ? isTvRemoteBusy(4000)
+          : performance.now() - lastDpadActivityMsRef.current < 1200)
+      ) {
+        return;
+      }
       if (bridgeRemoteSyncInFlightRef.current) return;
 
       const buf = readLocalOnboardingBuffer();
@@ -4733,13 +4816,15 @@ export default function App() {
       let disposedBridge = false;
       let bridgeTimer: number | null = null;
       const runCheck = () => {
-        if (!disposedBridge && document.visibilityState !== 'hidden') {
-          void probeBridgeStatusOnce(true).then((online) => {
-            if (online && !disposedBridge) {
-              void syncBridgeCatalogAndHistoryFromRemote(false);
-            }
-          });
+        if (disposedBridge || document.visibilityState === 'hidden') return;
+        if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) {
+          return;
         }
+        void probeBridgeStatusOnce(true).then((online) => {
+          if (online && !disposedBridge) {
+            void syncBridgeCatalogAndHistoryFromRemote(false);
+          }
+        });
       };
       const handleBridgeResume = () => {
         if (disposedBridge) return;
@@ -4811,6 +4896,10 @@ export default function App() {
         pollingTimer = window.setTimeout(() => {
           pollingTimer = null;
           if (disposed || document.visibilityState === 'hidden') return;
+          if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) {
+            scheduleNextPoll();
+            return;
+          }
           void pollNasStatusOnce(token);
           scheduleNextPoll();
         }, pollMs);
@@ -5868,6 +5957,7 @@ export default function App() {
     }
     const timerId = window.setInterval(() => {
       if (document.visibilityState !== 'hidden' && !fallbackSyncBusy) {
+        if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) return;
         void handleSyncFallbackBufferToNas(true);
       }
     }, 10000);
@@ -7162,7 +7252,10 @@ export default function App() {
     };
     sendPresence();
     if (!activePlayerItem) return;
-    const timer = window.setInterval(sendPresence, 10000);
+    const timer = window.setInterval(() => {
+      if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) return;
+      sendPresence();
+    }, 10000);
     return () => {
       window.clearInterval(timer);
     };
@@ -8791,6 +8884,15 @@ export default function App() {
                 let working = cleanMerged;
                 for (let b = 0; b < 10; b++) {
                   if (batterySaverPauseSyncRef.current) break;
+                  if (document.documentElement.dataset.isTv === 'true') {
+                    let waitedMs = 0;
+                    while (isTvRemoteBusy(4000) && waitedMs < 20000) {
+                      if (batterySaverPauseSyncRef.current) break;
+                      await new Promise((r) => window.setTimeout(r, 600));
+                      waitedMs += 600;
+                    }
+                    if (batterySaverPauseSyncRef.current || isTvRemoteBusy(4000)) break;
+                  }
                   const nextBatch = await enrichNasCatalogFromInternet(working, 24);
                   if (nextBatch.enrichedCount > 0) {
                     working = groupAndNormalizeNasCatalog(
@@ -10717,7 +10819,9 @@ export default function App() {
             </div>
           </div>
 
-          {section === 'library' && preferences.showHeaderDpadIndicator === true && (
+          {!displayInfo.isTv &&
+            section === 'library' &&
+            preferences.showHeaderDpadIndicator === true && (
             <EntenDpadHeaderIndicator
               isTv={displayInfo.isTv}
               isAndroidTv={displayInfo.isAndroidTv}

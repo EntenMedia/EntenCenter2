@@ -2615,6 +2615,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const showHomeCategoryTabs = preferences.showHomeCategoryTabs === true;
   const showHomeFilterSearch = preferences.showHomeFilterSearch === true;
   const showHeaderDpadIndicator = preferences.showHeaderDpadIndicator === true;
+  const tvBackLongPressMode: 'off' | 'fast' =
+    preferences.tvBackLongPressMode === 'fast' ? 'fast' : 'off';
 
   const handleToggleHomeCategoryTabs = () => {
     const nextValue = !showHomeCategoryTabs;
@@ -2665,6 +2667,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       nextEnabled
         ? 'D-Pad-Anzeige in der oberen Leiste aktiviert.'
         : 'D-Pad-Anzeige in der oberen Leiste deaktiviert.'
+    );
+  };
+
+  const handleToggleTvBackLongPressMode = () => {
+    const nextMode: 'off' | 'fast' = tvBackLongPressMode === 'fast' ? 'off' : 'fast';
+    void persistPreferences(
+      {
+        ...preferences,
+        tvBackLongPressMode: nextMode,
+      },
+      nextMode === 'off'
+        ? 'TV-Zurück-Taste reagiert ab sofort direkt beim Klick ohne Wartezeit.'
+        : 'Schneller TV-Langdruck (280 ms) für Sprung zur Startseite aktiviert.'
     );
   };
 
@@ -3185,7 +3200,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 Einstellungen
               </h3>
               <p className="text-xs text-slate-400 truncate mt-0.5">
-                Enten-Assistent ({duckAssistantEnabled ? 'Ein' : 'Aus'}) · D-Pad-Anzeige in der oberen Leiste ({showHeaderDpadIndicator ? 'Ein' : 'Aus'})
+                Enten-Assistent ({duckAssistantEnabled ? 'Ein' : 'Aus'}) · TV-Zurück-Langdruck ({tvBackLongPressMode === 'fast' ? '280 ms' : 'Sofort-Klick'})
               </p>
             </div>
           </div>
@@ -3278,10 +3293,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </span>
                 <div className="min-w-0 space-y-1">
                   <h4 className="text-xs sm:text-sm font-semibold text-white">
-                    D-Pad-Anzeige in der oberen Leiste
+                    D-Pad-Anzeige in der oberen Leiste (Desktop/Test)
                   </h4>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Standardmäßig auf <strong className="text-slate-200">Aus</strong> gestellt. Wenn aktiviert, wird oben in der Kopfzeile der EntenTheke die aktuelle D-Pad-Richtung für TV- und Fernbedienungs-Steuerung angezeigt.
+                    Auf Android TV &amp; Google TV automatisch deaktiviert, damit jeder Tastendruck ohne Verzögerung verarbeitet wird. Auf anderen Geräten optional zum Testen zuschaltbar.
                   </p>
                 </div>
               </div>
@@ -3289,28 +3304,72 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <button
                 type="button"
                 role="switch"
-                aria-checked={showHeaderDpadIndicator}
+                aria-checked={displayInfo.isTv ? false : showHeaderDpadIndicator}
                 aria-label="D-Pad-Anzeige in der oberen Leiste ein- oder ausschalten"
-                disabled={savingPrefs}
+                disabled={savingPrefs || displayInfo.isTv}
                 onClick={handleToggleHeaderDpadIndicator}
-                className={`inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  showHeaderDpadIndicator
+                className={`inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                  !displayInfo.isTv && showHeaderDpadIndicator
                     ? 'bg-amber-400/15 border-amber-400/60 text-amber-300 hover:bg-amber-400/25'
                     : 'bg-[#121722] border-slate-700 text-slate-300 hover:border-slate-600'
                 }`}
               >
                 <span
                   className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
-                    showHeaderDpadIndicator ? 'bg-amber-400' : 'bg-slate-700'
+                    !displayInfo.isTv && showHeaderDpadIndicator ? 'bg-amber-400' : 'bg-slate-700'
                   }`}
                 >
                   <span
                     className={`inline-block h-3.5 w-3.5 transform rounded-full bg-slate-950 transition-transform ${
-                      showHeaderDpadIndicator ? 'translate-x-4.5' : 'translate-x-1'
+                      !displayInfo.isTv && showHeaderDpadIndicator ? 'translate-x-4.5' : 'translate-x-1'
                     }`}
                   />
                 </span>
-                <span>{showHeaderDpadIndicator ? 'Ein' : 'Aus'}</span>
+                <span>{displayInfo.isTv ? 'Aus (TV)' : showHeaderDpadIndicator ? 'Ein' : 'Aus'}</span>
+              </button>
+            </div>
+
+            {/* Menüpunkt: Zurück-Taste auf TV (Sofort-Klick vs. schneller Langdruck) */}
+            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/90 flex items-center justify-between gap-4">
+              <div className="flex items-start gap-3 min-w-0">
+                <span className="w-8 h-8 rounded-lg bg-[#121722] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0 mt-0.5">
+                  <Tv className="w-4 h-4" />
+                </span>
+                <div className="min-w-0 space-y-1">
+                  <h4 className="text-xs sm:text-sm font-semibold text-white">
+                    TV-Zurück-Taste: Langdruck zur Startseite
+                  </h4>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Standardmäßig <strong className="text-slate-200">Aus (Sofort-Klick)</strong>: Jeder Druck auf Zurück greift sofort ohne Wartezeit. Optional als <strong className="text-slate-200">Schneller Langdruck (280 ms)</strong> aktivierbar, um durch kurzes Halten direkt zur EntenTheke zu springen.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={tvBackLongPressMode === 'fast'}
+                aria-label="Schnellen Langdruck für TV-Zurück-Taste umschalten"
+                disabled={savingPrefs}
+                onClick={handleToggleTvBackLongPressMode}
+                className={`inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  tvBackLongPressMode === 'fast'
+                    ? 'bg-amber-400/15 border-amber-400/60 text-amber-300 hover:bg-amber-400/25'
+                    : 'bg-[#121722] border-slate-700 text-slate-300 hover:border-slate-600'
+                }`}
+              >
+                <span
+                  className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                    tvBackLongPressMode === 'fast' ? 'bg-amber-400' : 'bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-slate-950 transition-transform ${
+                      tvBackLongPressMode === 'fast' ? 'translate-x-4.5' : 'translate-x-1'
+                    }`}
+                  />
+                </span>
+                <span>{tvBackLongPressMode === 'fast' ? '280 ms' : 'Sofort (Aus)'}</span>
               </button>
             </div>
 

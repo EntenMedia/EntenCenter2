@@ -113,7 +113,9 @@ import {
   findNextSpatialElement,
   focusSpatialElement,
   getSpatialFocusables,
+  isTvRemoteBusy,
   isTvTextInputControl,
+  markTvRemoteActivity,
   pickInitialSpatialElementInScope,
   resetSpatialTvScrollCache,
   shouldThrottleSpatialRepeat,
@@ -169,6 +171,10 @@ function emitEntenDpadActivity(
   isRepeat = false
 ): void {
   if (typeof window === 'undefined') return;
+  if (document.documentElement.dataset.isTv === 'true') {
+    markTvRemoteActivity();
+    return;
+  }
   if (isRepeat && moved) return;
   window.dispatchEvent(
     new CustomEvent<EntenDpadActivityDetail>('entencenter-dpad-activity', {
@@ -465,8 +471,14 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                   e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                 }
               }}
-              className={`w-full h-full object-cover transition-transform duration-300 ${
-                selectionMode && isSelected ? 'scale-[1.02] brightness-95' : 'group-hover:scale-[1.03]'
+              className={`w-full h-full object-cover ${
+                isTvLayout
+                  ? selectionMode && isSelected
+                    ? 'brightness-95'
+                    : ''
+                  : `transition-transform duration-300 ${
+                      selectionMode && isSelected ? 'scale-[1.02] brightness-95' : 'group-hover:scale-[1.03]'
+                    }`
               }`}
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
@@ -810,16 +822,18 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                         Folge S{String(nextUnwatched.season).padStart(2, '0')}E
                         {String(nextUnwatched.episode).padStart(2, '0')} · {nextUnwatched.title}
                       </p>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenDetail(item.id);
-                        }}
-                        className="text-[11px] text-slate-400 hover:text-white underline shrink-0"
-                      >
-                        Details
-                      </button>
+                      {!isTvLayout && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenDetail(item.id);
+                          }}
+                          className="text-[11px] text-slate-400 hover:text-white underline shrink-0"
+                        >
+                          Details
+                        </button>
+                      )}
                     </div>
                     {cleanNextSummary && (
                       <p className="text-[11px] text-slate-300 leading-snug line-clamp-2 break-words [overflow-wrap:anywhere]">
@@ -956,6 +970,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
         if (timer !== null || document.visibilityState === 'hidden') return;
         timer = window.setInterval(() => {
           if (sliderHoverFocusPausedRef.current) return;
+          if (isTv && isTvRemoteBusy(4000)) return;
           setActiveSlideIndex((prev) => (prev + 1) % recommendedEntries.length);
         }, intervalMs);
       };
@@ -981,7 +996,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
         stopSlider();
         document.removeEventListener('visibilitychange', handleVisibility);
       };
-    }, [isSliderPaused, recommendedEntries.length, batterySaverReducePolling]);
+    }, [isSliderPaused, recommendedEntries.length, batterySaverReducePolling, isTv]);
 
     const safeSlideIndex =
       recommendedEntries.length > 0 ? activeSlideIndex % recommendedEntries.length : 0;
@@ -2964,6 +2979,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         __entencenterUnifiedBackCaptureActive?: boolean;
       };
       const isBackKey = e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack';
+      if (isTvMode && (isBackKey || KEY_TO_DIRECTION[e.key] || e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select')) {
+        markTvRemoteActivity();
+      }
       if (isBackKey && isTvMode && !win.__entencenterUnifiedBackCaptureActive) {
         const backScope = resolveActiveEntenScope(root);
         const curActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -5412,7 +5430,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
           {/* 3 Highlight-Karten (fixe 3er-Anordnung ohne horizontales Scrollen) */}
           <div
-            className={`grid grid-cols-1 ${
+            data-dp-structural-grid="true"
+            className={`relative grid grid-cols-1 ${
               isD3TvRadar ? 'md:grid-cols-3 gap-5 flex-1 items-stretch' : 'sm:grid-cols-3 gap-3.5'
             }`}
           >
@@ -5607,7 +5626,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           </div>
 
           {showDesign3RadarDetails && (
-            <div className="pt-2 border-t border-slate-800/80 grid grid-cols-1 lg:grid-cols-3 gap-3">
+            <div
+              data-dp-structural-grid="true"
+              className="relative pt-2 border-t border-slate-800/80 grid grid-cols-1 lg:grid-cols-3 gap-3"
+            >
               <div className="rounded-xl bg-[#07090E]/80 border border-slate-800/80 p-3 space-y-2">
                 <p className="text-xs font-semibold text-violet-300">Nächste Serienstarts</p>
                 {duckRadarSeriesStarts.length === 0 ? (
@@ -6228,10 +6250,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         )}
 
         <div
+          data-dp-structural-grid="true"
           className={
             isD3TvTiles
-              ? 'grid grid-cols-2 lg:grid-cols-3 gap-5 flex-1 items-stretch'
-              : 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3'
+              ? 'relative grid grid-cols-2 lg:grid-cols-3 gap-5 flex-1 items-stretch'
+              : 'relative grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3'
           }
         >
           {orderedTiles.map((row) => {
@@ -6259,7 +6282,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   <span
                     className={`${
                       isD3TvTiles ? 'w-10 h-10' : 'w-7 h-7'
-                    } rounded-full bg-black/40 border border-white/15 ${style.btn} flex items-center justify-center group-hover:scale-105 transition-transform`}
+                    } rounded-full bg-black/40 border border-white/15 ${style.btn} flex items-center justify-center ${
+                      isD3TvTiles ? '' : 'group-hover:scale-105 transition-transform'
+                    }`}
                   >
                     <Play className={`${isD3TvTiles ? 'w-4 h-4' : 'w-3.5 h-3.5'} fill-current ml-0.5`} />
                   </span>
@@ -6307,10 +6332,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           </h2>
         )}
         <div
+          data-dp-structural-grid="true"
           className={
             isD3TvBottom
-              ? 'grid grid-cols-2 gap-5 lg:gap-6 flex-1 items-stretch'
-              : 'grid grid-cols-2 lg:grid-cols-4 gap-3.5'
+              ? 'relative grid grid-cols-2 gap-5 lg:gap-6 flex-1 items-stretch'
+              : 'relative grid grid-cols-2 lg:grid-cols-4 gap-3.5'
           }
         >
           <button
@@ -6862,7 +6888,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         ) : (
           <div
             data-dp-grid="true"
-            className={`grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
+            className={`relative grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
               isCompactTv ? 'gap-3' : 'gap-3 sm:gap-5'
             }`}
           >
@@ -7184,12 +7210,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             <span>Diashow starten</span>
                           </button>
                         )}
-                        {row.rowItems.length > 1 && (
+                        {!displayInfo.isTv && row.rowItems.length > 1 && (
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
                               data-dp-skip-browse="true"
-                              tabIndex={displayInfo.isTv ? -1 : 0}
                               onClick={() =>
                                 scrollHorizontalTrackBy(design3RowTrackRefs.current[row.key] ?? null, -1)
                               }
@@ -7201,7 +7226,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             <button
                               type="button"
                               data-dp-skip-browse="true"
-                              tabIndex={displayInfo.isTv ? -1 : 0}
                               onClick={() =>
                                 scrollHorizontalTrackBy(design3RowTrackRefs.current[row.key] ?? null, 1)
                               }
@@ -7256,7 +7280,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             expandTvRowLimit(row.key, visibleRowItems.length + 12);
                           }
                         }}
-                        className={`flex overflow-x-auto snap-x ${displayInfo.isTv ? '' : 'scroll-smooth'} ${
+                        className={`relative flex overflow-x-auto snap-x ${displayInfo.isTv ? '' : 'scroll-smooth'} ${
                           isD3TvRow ? 'gap-5 lg:gap-6 pb-3' : isCompactTv ? 'gap-3.5 pb-2' : 'gap-4 pb-3'
                         }`}
                       >
@@ -7324,7 +7348,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                             e.currentTarget.src = resolveEffectiveMediaCoverUrl(item);
                                           }
                                         }}
-                                        className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                                        className={`w-full h-full object-cover ${
+                                          displayInfo.isTv ? '' : 'group-hover:scale-[1.03] transition-transform duration-300'
+                                        }`}
                                       />
                                       <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
                                       {nextUnwatched && (
@@ -7335,7 +7361,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                       <span
                                         className={`absolute bottom-3 right-3 ${
                                           isD3TvRow ? 'w-11 h-11' : 'w-8 h-8'
-                                        } rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow-md group-hover:scale-105 transition-transform`}
+                                        } rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow-md ${
+                                          displayInfo.isTv ? '' : 'group-hover:scale-105 transition-transform'
+                                        }`}
                                       >
                                         <Play className={`${isD3TvRow ? 'w-5 h-5' : 'w-3.5 h-3.5'} fill-current ml-0.5`} />
                                       </span>
@@ -7375,16 +7403,18 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                             {String(nextUnwatched.episode).padStart(2, '0')} ·{' '}
                                             {nextUnwatched.title}
                                           </p>
-                                          <button
-                                            type="button"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              openMediaDetail(item.id, 'play');
-                                            }}
-                                            className="text-xs text-amber-300 hover:text-amber-200 underline shrink-0"
-                                          >
-                                            Details
-                                          </button>
+                                          {!displayInfo.isTv && (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                openMediaDetail(item.id, 'play');
+                                              }}
+                                              className="text-xs text-amber-300 hover:text-amber-200 underline shrink-0"
+                                            >
+                                              Details
+                                            </button>
+                                          )}
                                         </div>
                                       )}
                                       {cleanNextSummary && (
@@ -7518,7 +7548,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             expandTvRowLimit(row.key, visibleRowItems.length + 12);
                           }
                         }}
-                        className={`flex overflow-x-auto snap-x ${
+                        className={`relative flex overflow-x-auto snap-x ${
                           isCompactTv ? 'gap-3.5 pb-2' : displayInfo.isTv ? 'gap-5 pb-3' : 'gap-4 pb-3'
                         }`}
                       >
@@ -8479,7 +8509,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             setTvGridLimit((prev) => Math.max(prev + 24, idx + 24));
                           }
                         }}
-                        className={`grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
+                        className={`relative grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
                           isCompactTv ? 'gap-3' : 'gap-3 sm:gap-5'
                         }`}
                       >

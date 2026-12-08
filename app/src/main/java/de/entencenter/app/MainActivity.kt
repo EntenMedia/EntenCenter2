@@ -141,6 +141,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_STORAGE_MODE = "device_storage_mode"
         private const val KEY_STORAGE_TREE_URI = "device_storage_tree_uri"
         private const val KEY_STORAGE_FOLDER_LABEL = "device_storage_folder_label"
+        private const val KEY_TV_BACK_LONG_PRESS_ENABLED = "tv_back_long_press_enabled"
         private const val APP_HOST = "app.entencenter.local"
         private const val MEDIA_CHANNEL_ID = "entencenter_playback_channel"
         private const val MEDIA_NOTIFICATION_ID = 4041
@@ -219,6 +220,8 @@ class MainActivity : ComponentActivity() {
     private var backKeyDownTracking: Boolean = false
     private var backLongPressTriggered: Boolean = false
     private var backLongPressRunnable: Runnable? = null
+    @Volatile
+    private var tvBackLongPressEnabled: Boolean = false
     @Volatile
     private var cachedTvDeviceFlags: Triple<Boolean, Boolean, Boolean>? = null
     private val nasBridgeIoExecutor = Executors.newFixedThreadPool(4)
@@ -393,6 +396,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         isMainActivityAlive = true
+        tvBackLongPressEnabled = prefs().getBoolean(KEY_TV_BACK_LONG_PRESS_ENABLED, false)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.parseColor("#030818")
@@ -1070,7 +1074,23 @@ class MainActivity : ComponentActivity() {
                 (isTvDevice && event.keyCode == KeyEvent.KEYCODE_ESCAPE)
 
         if (isTvBackKey && isTvDevice) {
-            val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong().coerceIn(450L, 650L)
+            if (!tvBackLongPressEnabled) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.repeatCount == 0) {
+                        cancelBackLongPressTimer()
+                        backKeyDownTracking = false
+                        backLongPressTriggered = false
+                        dispatchSingleStepBackToWebView(allowActivityExitFallback = true)
+                    }
+                    return true
+                } else if (event.action == KeyEvent.ACTION_UP) {
+                    cancelBackLongPressTimer()
+                    backKeyDownTracking = false
+                    backLongPressTriggered = false
+                    return true
+                }
+            }
+            val longPressTimeoutMs = 280L
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (event.repeatCount == 0) {
                     cancelBackLongPressTimer()
@@ -2532,6 +2552,18 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun setAllowLocalSelfSignedTls(enabled: Boolean): Boolean {
             prefs().edit().putBoolean(KEY_ALLOW_LOCAL_SELF_SIGNED_TLS, enabled).apply()
+            return true
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun getTvBackLongPressEnabled(): Boolean = tvBackLongPressEnabled
+
+        @Keep
+        @JavascriptInterface
+        fun setTvBackLongPressEnabled(enabled: Boolean): Boolean {
+            tvBackLongPressEnabled = enabled
+            prefs().edit().putBoolean(KEY_TV_BACK_LONG_PRESS_ENABLED, enabled).apply()
             return true
         }
 

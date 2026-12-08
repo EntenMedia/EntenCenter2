@@ -1187,6 +1187,7 @@ export interface UserPreferences {
   showHomeCategoryTabs?: boolean;
   showHomeFilterSearch?: boolean;
   showHeaderDpadIndicator?: boolean;
+  tvBackLongPressMode?: 'off' | 'fast';
   audioPlayerMode: AudioPlayerMode;
   duckAssistantEnabled: boolean;
   playerControlsTimeoutSec?: number;
@@ -1307,6 +1308,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   showHomeCategoryTabs: false,
   showHomeFilterSearch: false,
   showHeaderDpadIndicator: false,
+  tvBackLongPressMode: 'off',
   audioPlayerMode: 'internal',
   duckAssistantEnabled: true,
   playerControlsTimeoutSec: 3,

@@ -234,6 +234,8 @@ interface AndroidBridgeWindow extends Window {
     getSharedNasCertificate?: () => string;
     getAllowLocalSelfSignedTls?: () => boolean;
     setAllowLocalSelfSignedTls?: (enabled: boolean) => boolean;
+    getTvBackLongPressEnabled?: () => boolean;
+    setTvBackLongPressEnabled?: (enabled: boolean) => boolean;
     fritzBoxChallengeLogin?: (requestJson: string) => string;
     browseFritzNasDirectories?: (requestJson: string) => string;
     provisionFritzNasBackend?: (requestJson: string) => string;
