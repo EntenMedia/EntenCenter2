@@ -86,6 +86,8 @@ import type {
   WatchTogetherRoomState,
 } from './src/types/marcente.ts';
 import {
+  normalizeAlbumSoundtracksMap,
+  normalizeFavoritePhotoIds,
   normalizePlayerBottomBarDisplayMode,
   normalizePlayerBottomBarLayout,
   normalizePlayerTopRow2,
@@ -658,6 +660,9 @@ interface UserPreferencesRecord {
   playerBottomBarDisplayMode?: PlayerBottomBarDisplayMode;
   playerTopRow2?: PlayerBottomBarItemId[];
   playerTopRow2DisplayMode?: PlayerBottomBarDisplayMode;
+  playerEndlessMixEnabled?: boolean;
+  playerReplayGainEnabled?: boolean;
+  favoritePhotoIds?: string[];
   calendarSeriesStartsScope: CalendarNotificationScope;
   calendarNewEpisodesScope: CalendarNotificationScope;
   calendarNotificationMode: CalendarNotificationMode;
@@ -674,6 +679,7 @@ interface UserPreferencesRecord {
     showCaptions: boolean;
     musicItemId?: string | null;
     musicVolume?: number;
+    albumSoundtracks?: Record<string, string>;
   };
   updatedAt?: string;
 }
@@ -904,6 +910,7 @@ function sanitizePhotoSlideshowOptions(
     typeof raw?.musicItemId === 'string' && raw.musicItemId.trim().length > 0
       ? raw.musicItemId.trim().slice(0, 200)
       : null;
+  const albumSoundtracks = normalizeAlbumSoundtracksMap(raw?.albumSoundtracks);
   return {
     intervalSec,
     kenBurns: raw?.kenBurns !== false,
@@ -915,6 +922,7 @@ function sanitizePhotoSlideshowOptions(
     showCaptions: raw?.showCaptions !== false,
     musicItemId,
     musicVolume,
+    albumSoundtracks,
   };
 }
 
@@ -1114,6 +1122,9 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   const playerTopRow2DisplayMode = normalizePlayerTopRow2DisplayMode(
     input?.playerTopRow2DisplayMode
   );
+  const playerEndlessMixEnabled = input?.playerEndlessMixEnabled !== false;
+  const playerReplayGainEnabled = input?.playerReplayGainEnabled !== false;
+  const favoritePhotoIds = normalizeFavoritePhotoIds(input?.favoritePhotoIds);
 
   const updatedAt =
     typeof input?.updatedAt === 'string' && input.updatedAt.trim().length > 0
@@ -1155,6 +1166,9 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerBottomBarDisplayMode,
     playerTopRow2,
     playerTopRow2DisplayMode,
+    playerEndlessMixEnabled,
+    playerReplayGainEnabled,
+    favoritePhotoIds,
     calendarSeriesStartsScope,
     calendarNewEpisodesScope,
     calendarNotificationMode,
@@ -6173,6 +6187,18 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.playerTopRow2DisplayMode !== undefined
         ? body.playerTopRow2DisplayMode
         : existing?.playerTopRow2DisplayMode,
+    playerEndlessMixEnabled:
+      body.playerEndlessMixEnabled !== undefined
+        ? body.playerEndlessMixEnabled
+        : existing?.playerEndlessMixEnabled,
+    playerReplayGainEnabled:
+      body.playerReplayGainEnabled !== undefined
+        ? body.playerReplayGainEnabled
+        : existing?.playerReplayGainEnabled,
+    favoritePhotoIds:
+      body.favoritePhotoIds !== undefined
+        ? body.favoritePhotoIds
+        : existing?.favoritePhotoIds,
     calendarSeriesStartsScope:
       body.calendarSeriesStartsScope !== undefined
         ? body.calendarSeriesStartsScope
@@ -7979,6 +8005,7 @@ app.get('/api/nas/media/:id/lyrics', requireNasAuth, async (req: AuthedRequest, 
       id3Artist: id3.artist,
       id3Album: id3.album,
       id3Title: id3.title,
+      ...(typeof id3.replayGainDb === 'number' ? { replayGainDb: id3.replayGainDb } : {}),
     });
     return;
   }
@@ -7994,6 +8021,7 @@ app.get('/api/nas/media/:id/lyrics', requireNasAuth, async (req: AuthedRequest, 
       id3Artist: id3.artist,
       id3Album: id3.album,
       id3Title: id3.title,
+      ...(typeof id3.replayGainDb === 'number' ? { replayGainDb: id3.replayGainDb } : {}),
     });
     return;
   }
@@ -8007,6 +8035,7 @@ app.get('/api/nas/media/:id/lyrics', requireNasAuth, async (req: AuthedRequest, 
     id3Artist: id3.artist,
     id3Album: id3.album,
     id3Title: id3.title,
+    ...(typeof id3.replayGainDb === 'number' ? { replayGainDb: id3.replayGainDb } : {}),
   });
 });
 

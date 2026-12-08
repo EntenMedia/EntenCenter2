@@ -114,6 +114,7 @@ export interface MediaLyricsResponse {
   id3Artist?: string;
   id3Album?: string;
   id3Title?: string;
+  replayGainDb?: number;
 }
 
 export interface WatchTogetherParticipant {
@@ -196,6 +197,7 @@ export interface NasMediaItem {
   exif?: PhotoExifInfo;
   musicArtist?: string;
   musicAlbum?: string;
+  replayGainDb?: number;
   introStartSec?: number;
   introEndSec?: number;
   creditsStartSec?: number;
@@ -1208,6 +1210,9 @@ export interface UserPreferences {
   playerBottomBarDisplayMode?: PlayerBottomBarDisplayMode;
   playerTopRow2?: PlayerBottomBarItemId[];
   playerTopRow2DisplayMode?: PlayerBottomBarDisplayMode;
+  playerEndlessMixEnabled?: boolean;
+  playerReplayGainEnabled?: boolean;
+  favoritePhotoIds?: string[];
   calendarSeriesStartsScope?: CalendarNotificationScope;
   calendarNewEpisodesScope?: CalendarNotificationScope;
   calendarNotificationMode?: CalendarNotificationMode;
@@ -1215,6 +1220,22 @@ export interface UserPreferences {
   batterySaver?: BatterySaverConfig;
   photoSlideshow?: PhotoSlideshowOptions;
   updatedAt?: string;
+}
+
+export function normalizeFavoritePhotoIds(raw?: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const val of raw) {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length > 0 && trimmed.length <= 200 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+  }
+  return out;
 }
 
 export function resolveCalendarNotificationSettings(
@@ -1309,6 +1330,9 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerBottomBarDisplayMode: 'icons_and_labels',
   playerTopRow2: DEFAULT_PLAYER_TOP_ROW2,
   playerTopRow2DisplayMode: 'icons_only',
+  playerEndlessMixEnabled: true,
+  playerReplayGainEnabled: true,
+  favoritePhotoIds: [],
   calendarSeriesStartsScope: 'favorites',
   calendarNewEpisodesScope: 'favorites',
   calendarNotificationMode: 'favorites_all',
@@ -1325,6 +1349,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
     showCaptions: true,
     musicItemId: null,
     musicVolume: 0.75,
+    albumSoundtracks: {},
   },
 };
 
@@ -2472,6 +2497,7 @@ export interface PhotoSlideshowOptions {
   showCaptions: boolean;
   musicItemId?: string | null;
   musicVolume?: number;
+  albumSoundtracks?: Record<string, string>;
 }
 
 export const DEFAULT_PHOTO_SLIDESHOW_OPTIONS: PhotoSlideshowOptions = {
@@ -2485,6 +2511,7 @@ export const DEFAULT_PHOTO_SLIDESHOW_OPTIONS: PhotoSlideshowOptions = {
   showCaptions: true,
   musicItemId: null,
   musicVolume: 0.75,
+  albumSoundtracks: {},
 };
 
 const VALID_SLIDESHOW_TRANSITIONS = new Set<PhotoSlideshowTransition>([
@@ -2495,6 +2522,21 @@ const VALID_SLIDESHOW_TRANSITIONS = new Set<PhotoSlideshowTransition>([
   'blur',
   'cut',
 ]);
+
+export function normalizeAlbumSoundtracksMap(raw?: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = Object.entries(raw as Record<string, unknown>);
+  const out: Record<string, string> = {};
+  for (const [k, v] of entries.slice(0, 200)) {
+    const cleanKey = k.trim().slice(0, 180);
+    if (!cleanKey || typeof v !== 'string') continue;
+    const cleanVal = v.trim().slice(0, 200);
+    if (cleanVal) {
+      out[cleanKey] = cleanVal;
+    }
+  }
+  return out;
+}
 
 export function normalizePhotoSlideshowOptions(
   raw?: Partial<PhotoSlideshowOptions> | null
@@ -2530,6 +2572,8 @@ export function normalizePhotoSlideshowOptions(
       ? raw.musicItemId.trim().slice(0, 200)
       : null;
 
+  const albumSoundtracks = normalizeAlbumSoundtracksMap(raw?.albumSoundtracks);
+
   return {
     intervalSec,
     kenBurns:
@@ -2542,6 +2586,7 @@ export function normalizePhotoSlideshowOptions(
     showCaptions: raw?.showCaptions !== false,
     musicItemId,
     musicVolume,
+    albumSoundtracks,
   };
 }
 

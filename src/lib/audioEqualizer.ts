@@ -316,9 +316,26 @@ function canConnectWebAudioForElement(
   return false;
 }
 
+export type ReplayGainSourceKind = 'off' | 'tag' | 'cached' | 'measured' | 'analyzing';
+
+export interface ReplayGainConfig {
+  enabled: boolean;
+  mediaKey?: string;
+  tagGainDb?: number | null;
+}
+
+export interface ReplayGainStatusSnapshot {
+  enabled: boolean;
+  active: boolean;
+  appliedDb: number;
+  source: ReplayGainSourceKind;
+  measuredRmsDbfs: number | null;
+}
+
 export interface MediaAudioGraph {
   ctx: AudioContext;
   source: MediaElementAudioSourceNode;
+  replayGainNode: GainNode;
   filters: BiquadFilterNode[];
   nightBassTrimFilter: BiquadFilterNode;
   voiceFilter: BiquadFilterNode;
@@ -326,16 +343,77 @@ export interface MediaAudioGraph {
   makeupGain: GainNode;
   analyser: AnalyserNode;
   dataArray: Uint8Array<ArrayBuffer>;
+  floatTimeArray: Float32Array<ArrayBuffer>;
   activeGains: number[];
   activeNightMode: PlayerNightMode;
+  activeReplayGainDb: number;
+  replayGainSource: ReplayGainSourceKind;
+  measuredRmsDbfs: number | null;
+  lastSampleKey: string | null;
+  rmsAccumSquares: number;
+  rmsSampleFrames: number;
+  meterTimerId: number | null;
 }
+
+const REPLAYGAIN_TARGET_RMS_DBFS = -16.5;
+const REPLAYGAIN_MIN_GAIN_DB = -10;
+const REPLAYGAIN_MAX_GAIN_DB = 8.5;
+const REPLAYGAIN_STORAGE_KEY = 'entencenter_replaygain_rms_cache_v1';
 
 const mediaAudioGraphRegistry = new WeakMap<HTMLMediaElement, MediaAudioGraph>();
 const desiredGainsRegistry = new WeakMap<HTMLMediaElement, number[]>();
 const desiredNightModeRegistry = new WeakMap<HTMLMediaElement, PlayerNightMode>();
+const desiredReplayGainRegistry = new WeakMap<HTMLMediaElement, ReplayGainConfig>();
+const replayGainCacheMemory = new Map<string, number>();
+let replayGainCacheHydrated = false;
 let sharedAudioContext: AudioContext | null = null;
 let lastGlobalDesiredGains: number[] = [...EQUALIZER_FLAT_BANDS];
 let lastGlobalDesiredNightMode: PlayerNightMode = 'off';
+let lastGlobalDesiredReplayGain: ReplayGainConfig = { enabled: true };
+
+function hydrateReplayGainCache(): void {
+  if (replayGainCacheHydrated || typeof window === 'undefined') return;
+  replayGainCacheHydrated = true;
+  try {
+    const raw = window.localStorage.getItem(REPLAYGAIN_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, number>;
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [key, val] of Object.entries(parsed)) {
+      if (typeof val === 'number' && Number.isFinite(val) && val >= -45 && val <= 0) {
+        replayGainCacheMemory.set(key, val);
+      }
+    }
+  } catch {
+    // Cache optional
+  }
+}
+
+function persistMeasuredRmsDbfs(mediaKey: string, rmsDbfs: number): void {
+  if (!mediaKey || !Number.isFinite(rmsDbfs)) return;
+  hydrateReplayGainCache();
+  replayGainCacheMemory.set(mediaKey, rmsDbfs);
+  if (typeof window === 'undefined') return;
+  try {
+    const entries = Array.from(replayGainCacheMemory.entries()).slice(-250);
+    const out: Record<string, number> = {};
+    for (const [k, v] of entries) {
+      out[k] = Number(v.toFixed(2));
+    }
+    window.localStorage.setItem(REPLAYGAIN_STORAGE_KEY, JSON.stringify(out));
+  } catch {
+    // localStorage quota ignore
+  }
+}
+
+export function clampReplayGainDb(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(REPLAYGAIN_MIN_GAIN_DB, Math.min(REPLAYGAIN_MAX_GAIN_DB, Number(value.toFixed(2))));
+}
+
+export function dbToLinearGain(db: number): number {
+  return Math.pow(10, db / 20);
+}
 
 function getWebAudioContextCtor(): typeof AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -381,6 +459,24 @@ export function setDesiredNightModeForElement(
   lastGlobalDesiredNightMode = normalized;
   if (el) {
     desiredNightModeRegistry.set(el, normalized);
+  }
+}
+
+export function setDesiredReplayGainForElement(
+  el: HTMLMediaElement | null | undefined,
+  config: ReplayGainConfig
+): void {
+  const normalized: ReplayGainConfig = {
+    enabled: Boolean(config.enabled),
+    mediaKey: config.mediaKey?.trim() || undefined,
+    tagGainDb:
+      typeof config.tagGainDb === 'number' && Number.isFinite(config.tagGainDb)
+        ? clampReplayGainDb(config.tagGainDb)
+        : null,
+  };
+  lastGlobalDesiredReplayGain = normalized;
+  if (el) {
+    desiredReplayGainRegistry.set(el, normalized);
   }
 }
 
@@ -433,6 +529,198 @@ function applyNightModeToGraphNodes(graph: MediaAudioGraph, mode: PlayerNightMod
   graph.activeNightMode = normalized;
 }
 
+function setReplayGainLinearOnNode(graph: MediaAudioGraph, gainDb: number): void {
+  const clamped = clampReplayGainDb(gainDb);
+  const linear = dbToLinearGain(clamped);
+  const now = graph.ctx.currentTime;
+  try {
+    graph.replayGainNode.gain.setTargetAtTime(linear, now, 0.08);
+  } catch {
+    graph.replayGainNode.gain.value = linear;
+  }
+  graph.activeReplayGainDb = clamped;
+}
+
+function stopReplayGainMeter(graph: MediaAudioGraph): void {
+  if (graph.meterTimerId !== null && typeof window !== 'undefined') {
+    window.clearInterval(graph.meterTimerId);
+    graph.meterTimerId = null;
+  }
+}
+
+function startReplayGainMeterIfNeeded(
+  graph: MediaAudioGraph,
+  el: HTMLMediaElement,
+  cfg: ReplayGainConfig
+): void {
+  if (!cfg.enabled) {
+    stopReplayGainMeter(graph);
+    return;
+  }
+  if (cfg.tagGainDb !== null && cfg.tagGainDb !== undefined) {
+    stopReplayGainMeter(graph);
+    return;
+  }
+  if (graph.meterTimerId !== null || typeof window === 'undefined') return;
+
+  graph.meterTimerId = window.setInterval(() => {
+    const latestCfg = desiredReplayGainRegistry.get(el) ?? lastGlobalDesiredReplayGain;
+    if (!latestCfg.enabled || el.paused || el.ended || graph.ctx.state !== 'running') {
+      return;
+    }
+    if (latestCfg.tagGainDb !== null && latestCfg.tagGainDb !== undefined) {
+      stopReplayGainMeter(graph);
+      return;
+    }
+
+    const buf = graph.floatTimeArray;
+    if (typeof graph.analyser.getFloatTimeDomainData === 'function') {
+      graph.analyser.getFloatTimeDomainData(buf);
+    } else {
+      const byteBuf = graph.dataArray;
+      graph.analyser.getByteTimeDomainData(byteBuf);
+      for (let i = 0; i < Math.min(buf.length, byteBuf.length); i += 1) {
+        buf[i] = (byteBuf[i] - 128) / 128;
+      }
+    }
+
+    let sumSq = 0;
+    for (let i = 0; i < buf.length; i += 1) {
+      const s = buf[i];
+      sumSq += s * s;
+    }
+    const meanSq = sumSq / Math.max(1, buf.length);
+    const frameRms = Math.sqrt(meanSq);
+    if (frameRms < 0.008) {
+      // Stille / leise Intro-Passagen nicht in die Lautheitsmessung einbeziehen
+      return;
+    }
+
+    // Da das Analysegerät hinter replayGainNode sitzt, aktuelle Verstärkung herausrechnen,
+    // um die unkompensierte Original-Lautheit des Tracks sauber zu bestimmen
+    const appliedLinear = Math.max(0.15, dbToLinearGain(graph.activeReplayGainDb));
+    const uncompensatedRms = frameRms / appliedLinear;
+
+    graph.rmsAccumSquares += uncompensatedRms * uncompensatedRms;
+    graph.rmsSampleFrames += 1;
+
+    if (graph.rmsSampleFrames >= 4) {
+      const avgRms = Math.sqrt(graph.rmsAccumSquares / graph.rmsSampleFrames);
+      const rmsDbfs = 20 * Math.log10(Math.max(1e-5, avgRms));
+      const compensationDb = clampReplayGainDb(REPLAYGAIN_TARGET_RMS_DBFS - rmsDbfs);
+      graph.measuredRmsDbfs = rmsDbfs;
+      graph.replayGainSource = 'measured';
+      setReplayGainLinearOnNode(graph, compensationDb);
+      if (latestCfg.mediaKey && graph.rmsSampleFrames >= 8) {
+        persistMeasuredRmsDbfs(latestCfg.mediaKey, rmsDbfs);
+      }
+    }
+  }, 350);
+}
+
+function applyReplayGainToGraphNodes(
+  graph: MediaAudioGraph,
+  el: HTMLMediaElement,
+  config: ReplayGainConfig
+): void {
+  const sampleKey = `${config.mediaKey ?? ''}::${config.tagGainDb ?? 'auto'}`;
+  if (graph.lastSampleKey !== sampleKey) {
+    graph.lastSampleKey = sampleKey;
+    graph.rmsAccumSquares = 0;
+    graph.rmsSampleFrames = 0;
+    graph.measuredRmsDbfs = null;
+  }
+
+  if (!config.enabled) {
+    stopReplayGainMeter(graph);
+    graph.replayGainSource = 'off';
+    setReplayGainLinearOnNode(graph, 0);
+    return;
+  }
+
+  if (typeof config.tagGainDb === 'number' && Number.isFinite(config.tagGainDb)) {
+    stopReplayGainMeter(graph);
+    graph.replayGainSource = 'tag';
+    setReplayGainLinearOnNode(graph, config.tagGainDb);
+    return;
+  }
+
+  hydrateReplayGainCache();
+  if (config.mediaKey && replayGainCacheMemory.has(config.mediaKey)) {
+    const cachedRmsDbfs = replayGainCacheMemory.get(config.mediaKey)!;
+    const compDb = clampReplayGainDb(REPLAYGAIN_TARGET_RMS_DBFS - cachedRmsDbfs);
+    graph.measuredRmsDbfs = cachedRmsDbfs;
+    graph.replayGainSource = 'cached';
+    setReplayGainLinearOnNode(graph, compDb);
+    startReplayGainMeterIfNeeded(graph, el, config);
+    return;
+  }
+
+  if (graph.measuredRmsDbfs !== null) {
+    const compDb = clampReplayGainDb(REPLAYGAIN_TARGET_RMS_DBFS - graph.measuredRmsDbfs);
+    graph.replayGainSource = 'measured';
+    setReplayGainLinearOnNode(graph, compDb);
+  } else {
+    graph.replayGainSource = 'analyzing';
+    setReplayGainLinearOnNode(graph, 0);
+  }
+  startReplayGainMeterIfNeeded(graph, el, config);
+}
+
+export function getReplayGainStatusForElement(
+  el: HTMLMediaElement | null | undefined,
+  enabledHint = true
+): ReplayGainStatusSnapshot {
+  const desired = (el ? desiredReplayGainRegistry.get(el) : undefined) ?? lastGlobalDesiredReplayGain;
+  const enabled = enabledHint && desired.enabled;
+  if (!enabled) {
+    return {
+      enabled: false,
+      active: false,
+      appliedDb: 0,
+      source: 'off',
+      measuredRmsDbfs: null,
+    };
+  }
+  const graph = el ? mediaAudioGraphRegistry.get(el) : undefined;
+  if (!graph) {
+    if (typeof desired.tagGainDb === 'number') {
+      return {
+        enabled: true,
+        active: true,
+        appliedDb: desired.tagGainDb,
+        source: 'tag',
+        measuredRmsDbfs: null,
+      };
+    }
+    hydrateReplayGainCache();
+    if (desired.mediaKey && replayGainCacheMemory.has(desired.mediaKey)) {
+      const rms = replayGainCacheMemory.get(desired.mediaKey)!;
+      return {
+        enabled: true,
+        active: false,
+        appliedDb: clampReplayGainDb(REPLAYGAIN_TARGET_RMS_DBFS - rms),
+        source: 'cached',
+        measuredRmsDbfs: rms,
+      };
+    }
+    return {
+      enabled: true,
+      active: false,
+      appliedDb: 0,
+      source: 'analyzing',
+      measuredRmsDbfs: null,
+    };
+  }
+  return {
+    enabled: true,
+    active: graph.ctx.state === 'running',
+    appliedDb: graph.activeReplayGainDb,
+    source: graph.replayGainSource,
+    measuredRmsDbfs: graph.measuredRmsDbfs,
+  };
+}
+
 export async function ensureMediaAudioGraph(
   el: HTMLMediaElement,
   mediaUrl?: string,
@@ -445,8 +733,10 @@ export async function ensureMediaAudioGraph(
     }
     const desired = desiredGainsRegistry.get(el) ?? lastGlobalDesiredGains;
     const desiredNight = desiredNightModeRegistry.get(el) ?? lastGlobalDesiredNightMode;
+    const desiredRg = desiredReplayGainRegistry.get(el) ?? lastGlobalDesiredReplayGain;
     applyGainsToGraphNodes(existing, desired);
     applyNightModeToGraphNodes(existing, desiredNight);
+    applyReplayGainToGraphNodes(existing, el, desiredRg);
     return existing.ctx.state === 'running' ? existing : null;
   }
 
@@ -468,8 +758,10 @@ export async function ensureMediaAudioGraph(
 
   try {
     const source = ctx.createMediaElementSource(el);
+    const replayGainNode = ctx.createGain();
     const initialGains = desiredGainsRegistry.get(el) ?? lastGlobalDesiredGains;
     const initialNight = desiredNightModeRegistry.get(el) ?? lastGlobalDesiredNightMode;
+    const initialRg = desiredReplayGainRegistry.get(el) ?? lastGlobalDesiredReplayGain;
 
     const filters: BiquadFilterNode[] = EQUALIZER_BANDS.map((band, idx) => {
       const biquad = ctx.createBiquadFilter();
@@ -500,6 +792,8 @@ export async function ensureMediaAudioGraph(
     analyser.maxDecibels = -18;
 
     let head: AudioNode = source;
+    head.connect(replayGainNode);
+    head = replayGainNode;
     for (const filter of filters) {
       head.connect(filter);
       head = filter;
@@ -512,9 +806,11 @@ export async function ensureMediaAudioGraph(
     analyser.connect(ctx.destination);
 
     const dataArray = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+    const floatTimeArray = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
     const graph: MediaAudioGraph = {
       ctx,
       source,
+      replayGainNode,
       filters,
       nightBassTrimFilter,
       voiceFilter,
@@ -522,10 +818,19 @@ export async function ensureMediaAudioGraph(
       makeupGain,
       analyser,
       dataArray,
+      floatTimeArray,
       activeGains: [...initialGains],
       activeNightMode: initialNight,
+      activeReplayGainDb: 0,
+      replayGainSource: 'off',
+      measuredRmsDbfs: null,
+      lastSampleKey: null,
+      rmsAccumSquares: 0,
+      rmsSampleFrames: 0,
+      meterTimerId: null,
     };
     applyNightModeToGraphNodes(graph, initialNight);
+    applyReplayGainToGraphNodes(graph, el, initialRg);
     mediaAudioGraphRegistry.set(el, graph);
     return graph;
   } catch {
@@ -545,8 +850,11 @@ export async function applyMediaEqualizer(
 
   const existing = mediaAudioGraphRegistry.get(el);
   const desiredNight = desiredNightModeRegistry.get(el) ?? lastGlobalDesiredNightMode;
+  const desiredRg = desiredReplayGainRegistry.get(el) ?? lastGlobalDesiredReplayGain;
   const hasNonZeroGain =
-    normalized.some((gain) => Math.abs(gain) > 0.01) || desiredNight !== 'off';
+    normalized.some((gain) => Math.abs(gain) > 0.01) ||
+    desiredNight !== 'off' ||
+    desiredRg.enabled;
 
   if (!existing) {
     if (!hasNonZeroGain) {
@@ -556,6 +864,7 @@ export async function applyMediaEqualizer(
     if (!created) return false;
     applyGainsToGraphNodes(created, normalized);
     applyNightModeToGraphNodes(created, desiredNight);
+    applyReplayGainToGraphNodes(created, el, desiredRg);
     return true;
   }
 
@@ -578,8 +887,11 @@ export async function applyMediaNightMode(
 
   const existing = mediaAudioGraphRegistry.get(el);
   const desiredGains = desiredGainsRegistry.get(el) ?? lastGlobalDesiredGains;
+  const desiredRg = desiredReplayGainRegistry.get(el) ?? lastGlobalDesiredReplayGain;
   const needsGraph =
-    normalized !== 'off' || desiredGains.some((gain) => Math.abs(gain) > 0.01);
+    normalized !== 'off' ||
+    desiredGains.some((gain) => Math.abs(gain) > 0.01) ||
+    desiredRg.enabled;
 
   if (!existing) {
     if (!needsGraph) return true;
@@ -593,6 +905,38 @@ export async function applyMediaNightMode(
     await existing.ctx.resume().catch(() => null);
   }
   applyNightModeToGraphNodes(existing, normalized);
+  return existing.ctx.state === 'running';
+}
+
+export async function applyMediaReplayGain(
+  el: HTMLMediaElement | null | undefined,
+  mediaUrl: string | undefined,
+  config: ReplayGainConfig,
+  options?: { allowResume?: boolean; nasBaseUrl?: string }
+): Promise<boolean> {
+  setDesiredReplayGainForElement(el, config);
+  if (!el) return false;
+
+  const existing = mediaAudioGraphRegistry.get(el);
+  const desiredGains = desiredGainsRegistry.get(el) ?? lastGlobalDesiredGains;
+  const desiredNight = desiredNightModeRegistry.get(el) ?? lastGlobalDesiredNightMode;
+  const needsGraph =
+    Boolean(config.enabled) ||
+    desiredNight !== 'off' ||
+    desiredGains.some((gain) => Math.abs(gain) > 0.01);
+
+  if (!existing) {
+    if (!needsGraph) return true;
+    const created = await ensureMediaAudioGraph(el, mediaUrl, options);
+    if (!created) return false;
+    applyReplayGainToGraphNodes(created, el, desiredReplayGainRegistry.get(el) ?? config);
+    return true;
+  }
+
+  if (options?.allowResume && existing.ctx.state === 'suspended') {
+    await existing.ctx.resume().catch(() => null);
+  }
+  applyReplayGainToGraphNodes(existing, el, desiredReplayGainRegistry.get(el) ?? config);
   return existing.ctx.state === 'running';
 }
 

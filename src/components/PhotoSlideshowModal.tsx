@@ -21,6 +21,7 @@ import {
   SkipForward,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Volume2,
   VolumeX,
   X,
@@ -37,12 +38,18 @@ import {
   PhotoSlideshowTransition,
 } from '../types/marcente';
 import { isLocalFallbackToken } from '../lib/localBufferStore';
-import { nasFetch, resolvePlayableNasMediaUrl } from '../lib/nasClient';
+import { getNasBaseUrl, nasFetch, resolvePlayableNasMediaUrl } from '../lib/nasClient';
+import {
+  applyMediaReplayGain,
+  classifyMediaAudioFilterSupport,
+  setDesiredReplayGainForElement,
+} from '../lib/audioEqualizer';
 import {
   extractPhotoAlbumFolder,
   formatExifCameraLabel,
   formatExifDateGerman,
   formatExifExposureLine,
+  normalizeSlideshowAlbumKey,
 } from '../lib/photoAlbums';
 import { MISSING_MEDIA_COVER_URL, resolveEffectiveMediaCoverUrl } from '../data/coverAssets';
 
@@ -53,6 +60,10 @@ export interface PhotoSlideshowModalProps {
   musicTracks: NasMediaItem[];
   musicPlaylists?: NasMusicPlaylist[];
   initialOptions?: Partial<PhotoSlideshowOptions> | null;
+  initialMusicItemId?: string | null;
+  favoritePhotoIds?: string[];
+  onToggleFavoritePhoto?: (photoId: string) => void;
+  replayGainEnabled?: boolean;
   authToken?: string | null;
   albumTitle?: string | null;
   onSaveOptions?: (nextOptions: PhotoSlideshowOptions) => void;
@@ -118,6 +129,10 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
   musicTracks,
   musicPlaylists = [],
   initialOptions,
+  initialMusicItemId = undefined,
+  favoritePhotoIds = [],
+  onToggleFavoritePhoto,
+  replayGainEnabled = true,
   authToken = null,
   albumTitle = null,
   onSaveOptions,
@@ -168,11 +183,25 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
   useEffect(() => {
     if (open && !prevOpenRef.current) {
       const normalized = normalizePhotoSlideshowOptions(initialOptions);
-      setOptions(normalized);
-      const nextOrder = buildSlideshowOrder(images, initialIndex, normalized.shuffle);
+      const albumKey = normalizeSlideshowAlbumKey(albumTitle);
+      const coupledForAlbum =
+        albumKey && normalized.albumSoundtracks?.[albumKey]
+          ? normalized.albumSoundtracks[albumKey]
+          : undefined;
+      const resolvedMusicId =
+        initialMusicItemId !== undefined
+          ? initialMusicItemId
+          : coupledForAlbum ?? normalized.musicItemId ?? null;
+      const mergedOptions = normalizePhotoSlideshowOptions({
+        ...normalized,
+        musicItemId: resolvedMusicId,
+      });
+      setOptions(mergedOptions);
+      setBgTrackIdx(0);
+      const nextOrder = buildSlideshowOrder(images, initialIndex, mergedOptions.shuffle);
       setOrderedImages(nextOrder);
       setCurrentIdx(
-        normalized.shuffle
+        mergedOptions.shuffle
           ? 0
           : Math.max(0, Math.min(Math.max(0, nextOrder.length - 1), initialIndex))
       );
@@ -187,11 +216,11 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
       setFallbackImageIds({});
       elapsedMsRef.current = 0;
       setSlideProgressPct(0);
-      setRemainingSecDisplay(normalized.intervalSec);
+      setRemainingSecDisplay(mergedOptions.intervalSec);
       renderCounterRef.current += 1;
     }
     prevOpenRef.current = open;
-  }, [open, images, initialIndex, initialOptions]);
+  }, [open, images, initialIndex, initialOptions, initialMusicItemId, albumTitle]);
 
   // Keep orderedImages updated if source images change while open without reshuffling unpredictably
   useEffect(() => {
@@ -259,6 +288,34 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
   const activeAlbumFolder = activePhoto
     ? albumTitle || activeExif?.albumName || extractPhotoAlbumFolder(activePhoto).albumName
     : null;
+  const favoritePhotoSet = useMemo(() => new Set(favoritePhotoIds), [favoritePhotoIds]);
+  const isActivePhotoFavorite = Boolean(activePhotoId && favoritePhotoSet.has(activePhotoId));
+  const activeAlbumSoundtrackKey = useMemo(
+    () => normalizeSlideshowAlbumKey(albumTitle || activeAlbumFolder),
+    [albumTitle, activeAlbumFolder]
+  );
+
+  const handleSelectSlideshowSoundtrack = useCallback(
+    (nextMusicId: string | null) => {
+      setBgTrackIdx(0);
+      updateOptions((prev) => {
+        const nextMap = { ...(prev.albumSoundtracks ?? {}) };
+        if (activeAlbumSoundtrackKey) {
+          if (nextMusicId) {
+            nextMap[activeAlbumSoundtrackKey] = nextMusicId;
+          } else {
+            delete nextMap[activeAlbumSoundtrackKey];
+          }
+        }
+        return {
+          ...prev,
+          musicItemId: nextMusicId,
+          albumSoundtracks: nextMap,
+        };
+      });
+    },
+    [activeAlbumSoundtrackKey, updateOptions]
+  );
 
   // Reset zoom/pan when switching slide
   useEffect(() => {
@@ -366,6 +423,11 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     if (!activeBgTrack) return undefined;
     return resolvePlayableNasMediaUrl(activeBgTrack) || activeBgTrack.mediaUrl;
   }, [activeBgTrack]);
+  const bgAudioNasBase = getNasBaseUrl();
+  const bgAudioCorsAnonymous = useMemo(() => {
+    if (!activeBgAudioUrl) return false;
+    return classifyMediaAudioFilterSupport(activeBgAudioUrl, bgAudioNasBase) === 'cors_anonymous';
+  }, [activeBgAudioUrl, bgAudioNasBase]);
 
   const bumpHud = useCallback(() => {
     setShowHud(true);
@@ -538,18 +600,40 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     setRemainingSecDisplay(options.intervalSec);
   }, [options.intervalSec]);
 
-  // Sync background audio playback & volume
+  // Sync background audio playback, volume & ReplayGain loudness normalization
   useEffect(() => {
     const audioEl = bgAudioRef.current;
     if (!audioEl || !activeBgAudioUrl) return;
     audioEl.muted = musicMuted;
     audioEl.volume = Math.max(0, Math.min(1, options.musicVolume ?? 0.75));
+    const rgConfig = {
+      enabled: Boolean(replayGainEnabled),
+      mediaKey: activeBgTrack?.id || activeBgTrack?.nasPath || activeBgAudioUrl,
+      tagGainDb:
+        typeof activeBgTrack?.replayGainDb === 'number' && Number.isFinite(activeBgTrack.replayGainDb)
+          ? activeBgTrack.replayGainDb
+          : null,
+    };
+    setDesiredReplayGainForElement(audioEl, rgConfig);
+    void applyMediaReplayGain(audioEl, activeBgAudioUrl, rgConfig, {
+      allowResume: open && playing,
+      nasBaseUrl: bgAudioNasBase,
+    });
     if (open && playing) {
       void audioEl.play().catch(() => {});
     } else {
       audioEl.pause();
     }
-  }, [open, playing, musicMuted, activeBgAudioUrl, options.musicVolume]);
+  }, [
+    open,
+    playing,
+    musicMuted,
+    activeBgAudioUrl,
+    activeBgTrack,
+    bgAudioNasBase,
+    options.musicVolume,
+    replayGainEnabled,
+  ]);
 
   const handleSlideshowBackStepRef = useRef<() => boolean>(() => false);
   handleSlideshowBackStepRef.current = () => {
@@ -604,6 +688,12 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
         e.preventDefault();
         handleRotateActive(90);
         bumpHud();
+      } else if (!inInput && (e.key === 'f' || e.key === 'F')) {
+        if (activePhotoId && onToggleFavoritePhoto) {
+          e.preventDefault();
+          onToggleFavoritePhoto(activePhotoId);
+          bumpHud();
+        }
       } else if (!inInput && (e.key === 'i' || e.key === 'I')) {
         e.preventDefault();
         setExifOpen((prev) => !prev);
@@ -647,6 +737,8 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     settingsOpen,
     exifOpen,
     zoom,
+    activePhotoId,
+    onToggleFavoritePhoto,
     onClose,
     goNext,
     goPrev,
@@ -897,6 +989,7 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
           <audio
             ref={bgAudioRef}
             src={activeBgAudioUrl}
+            crossOrigin={bgAudioCorsAnonymous ? 'anonymous' : undefined}
             autoPlay={playing}
             muted={musicMuted}
             onEnded={() => setBgTrackIdx((prev) => prev + 1)}
@@ -945,6 +1038,31 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {onToggleFavoritePhoto && activePhoto && (
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleFavoritePhoto(activePhoto.id);
+                  bumpHud();
+                }}
+                aria-pressed={isActivePhotoFavorite}
+                title={
+                  isActivePhotoFavorite
+                    ? 'Aus Favoriten entfernen (Taste F)'
+                    : 'Als bestes Bild favorisieren (Taste F)'
+                }
+                className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  isActivePhotoFavorite
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
+                    : 'bg-black/80 hover:bg-slate-900 border-slate-700 text-slate-100'
+                }`}
+              >
+                <Star className={`w-4 h-4 ${isActivePhotoFavorite ? 'fill-current' : ''}`} />
+                <span className="hidden sm:inline">
+                  {isActivePhotoFavorite ? 'Favorit' : 'Merken'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setExifOpen((prev) => !prev)}
@@ -1252,6 +1370,40 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
               </button>
             </div>
 
+            {(musicPlaylists.length > 0 || musicTracks.length > 0) && (
+              <div className="inline-flex items-center gap-1.5 rounded-xl bg-black/80 border border-slate-700 px-2.5 min-h-[44px] shrink-0">
+                <Music className="w-4 h-4 text-amber-400 shrink-0" />
+                <select
+                  aria-label="Soundtrack-Playlist direkt koppeln"
+                  value={options.musicItemId ?? ''}
+                  onChange={(e) => {
+                    handleSelectSlideshowSoundtrack(e.target.value || null);
+                    bumpHud();
+                  }}
+                  className="bg-transparent text-xs text-slate-100 focus:outline-none max-w-[140px] sm:max-w-[190px] truncate cursor-pointer"
+                >
+                  <option value="" className="bg-[#11151f] text-slate-200">
+                    Kein Soundtrack
+                  </option>
+                  {musicTracks.length > 0 && (
+                    <option value="random_all" className="bg-[#11151f] text-slate-100">
+                      Zufällige Musik ({musicTracks.length})
+                    </option>
+                  )}
+                  {musicPlaylists.map((pl) => (
+                    <option key={pl.id} value={`playlist:${pl.id}`} className="bg-[#11151f] text-amber-300">
+                      Playlist: {pl.name} ({pl.itemIds.length})
+                    </option>
+                  ))}
+                  {musicTracks.map((track) => (
+                    <option key={track.id} value={track.id} className="bg-[#11151f] text-slate-200">
+                      Titel: {track.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             {activeBgAudioUrl && (
               <>
                 <button
@@ -1535,20 +1687,23 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
               </label>
             </div>
 
-            {/* 5. Hintergrundmusik */}
+            {/* 5. Hintergrundmusik / Eigener Soundtrack */}
             <div className="space-y-2.5 pt-2 border-t border-slate-800">
-              <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                <Music className="w-4 h-4 text-amber-400" />
-                <span>Hintergrundmusik (optional)</span>
-              </span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Music className="w-4 h-4 text-amber-400" />
+                  <span>Eigener Soundtrack &amp; Playlist</span>
+                </span>
+                {activeAlbumFolder && (
+                  <span className="text-[10px] text-amber-300 truncate max-w-[180px]">
+                    für „{albumTitle || activeAlbumFolder}“
+                  </span>
+                )}
+              </div>
               <select
                 value={options.musicItemId ?? ''}
                 onChange={(e) => {
-                  setBgTrackIdx(0);
-                  updateOptions((prev) => ({
-                    ...prev,
-                    musicItemId: e.target.value || null,
-                  }));
+                  handleSelectSlideshowSoundtrack(e.target.value || null);
                 }}
                 className="w-full min-h-[44px] bg-[#0B0E14] border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
               >
@@ -1569,6 +1724,11 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
                   </option>
                 ))}
               </select>
+              {activeAlbumFolder && options.musicItemId && (
+                <p className="text-[11px] text-slate-400">
+                  Dieser Soundtrack wird automatisch fest mit diesem Foto-Album gekoppelt.
+                </p>
+              )}
 
               {options.musicItemId && (
                 <div className="space-y-1">

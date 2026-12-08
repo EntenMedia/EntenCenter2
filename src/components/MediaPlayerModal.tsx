@@ -154,11 +154,14 @@ import {
   EQUALIZER_MIN_GAIN_DB,
   EQUALIZER_PRESETS,
   NIGHT_MODE_PRESETS,
+  type ReplayGainStatusSnapshot,
   applyMediaEqualizer,
   applyMediaNightMode,
+  applyMediaReplayGain,
   classifyMediaAudioFilterSupport,
   formatEqualizerDb,
   getEqualizerPresetMeta,
+  getReplayGainStatusForElement,
   normalizeEqualizerBands,
   normalizeEqualizerPresetId,
   normalizePlayerNightMode,
@@ -166,6 +169,7 @@ import {
   resolveEqualizerGains,
   setDesiredEqualizerGainsForElement,
   setDesiredNightModeForElement,
+  setDesiredReplayGainForElement,
 } from '../lib/audioEqualizer';
 import {
   extractPhotoAlbumFolder,
@@ -581,6 +585,8 @@ interface MediaPlayerModalProps {
   onMoveQueueItem: (queueId: string, direction: 'up' | 'down') => void;
   onMoveQueueItemToFront?: (queueId: string) => void;
   onClearQueue: () => void;
+  endlessMixNotice?: string | null;
+  onFillEndlessMixNow?: () => void;
   onRefreshMediaUrl?: (item: NasMediaItem) => Promise<string | undefined> | string | undefined;
   smartHomeState?: SmartHomeRemoteState | null;
   preferences?: UserPreferences;
@@ -680,6 +686,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   onMoveQueueItem,
   onMoveQueueItemToFront,
   onClearQueue,
+  endlessMixNotice = null,
+  onFillEndlessMixNow,
   onRefreshMediaUrl,
   smartHomeState = null,
   preferences,
@@ -744,6 +752,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     playerTopRow2DisplayMode: normalizePlayerTopRow2DisplayMode(
       preferences?.playerTopRow2DisplayMode
     ),
+    playerEndlessMixEnabled: preferences?.playerEndlessMixEnabled !== false,
+    playerReplayGainEnabled: preferences?.playerReplayGainEnabled !== false,
   }));
 
   useEffect(() => {
@@ -759,6 +769,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       playerTopRow2DisplayMode: normalizePlayerTopRow2DisplayMode(
         preferences.playerTopRow2DisplayMode
       ),
+      playerEndlessMixEnabled: preferences.playerEndlessMixEnabled !== false,
+      playerReplayGainEnabled: preferences.playerReplayGainEnabled !== false,
     });
   }, [preferences]);
 
@@ -3980,14 +3992,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const handleAdvanceToNext = async () => {
     if (syncing) return;
+    const canEndlessMixMusic =
+      item.kind === 'music' &&
+      localPreferences.playerEndlessMixEnabled !== false &&
+      repeatMode === 'off';
     if (
       isUploadedAudio &&
       crossfadeSec > 0 &&
-      (queue.length > 0 || Boolean(nextLibrarySibling && onPlayLibraryItem))
+      (queue.length > 0 || canEndlessMixMusic || Boolean(nextLibrarySibling && onPlayLibraryItem))
     ) {
       startOutgoingAudioFade(Math.min(2.5, crossfadeSec));
     }
-    if (queue.length > 0) {
+    if (queue.length > 0 || canEndlessMixMusic) {
       setSyncing(true);
       try {
         await onSyncProgress(item.id, currentMin, false, { keepPlayerOpen: true });
@@ -5187,10 +5203,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     [equalizerPreset]
   );
   const nightMode: PlayerNightMode = normalizePlayerNightMode(localPreferences.playerNightMode);
+  const endlessMixEnabled = localPreferences.playerEndlessMixEnabled !== false;
+  const replayGainEnabled = localPreferences.playerReplayGainEnabled !== false;
+  const activeTrackReplayGainDb =
+    typeof lyricsData?.replayGainDb === 'number' && Number.isFinite(lyricsData.replayGainDb)
+      ? lyricsData.replayGainDb
+      : typeof item.replayGainDb === 'number' && Number.isFinite(item.replayGainDb)
+        ? item.replayGainDb
+        : null;
+  const [replayGainStatus, setReplayGainStatus] = useState<ReplayGainStatusSnapshot>(() => ({
+    enabled: replayGainEnabled,
+    active: false,
+    appliedDb: 0,
+    source: replayGainEnabled ? 'analyzing' : 'off',
+    measuredRmsDbfs: null,
+  }));
   const isEqualizerActive =
     (equalizerPreset !== 'off' &&
       effectiveEqualizerGains.some((gain) => Math.abs(gain) > 0.01)) ||
-    nightMode !== 'off';
+    nightMode !== 'off' ||
+    (replayGainEnabled && (item.kind === 'music' || isAudioByExtOrMime || isUploadedVideo));
 
   const subtitleSize: PlayerSubtitleSize =
     localPreferences.playerSubtitleSize === 'small' ||
@@ -5309,7 +5341,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   );
 
   const syncEqualizerToActiveElement = useCallback(
-    (allowResume = false, overrideGains?: number[], overrideNightMode?: PlayerNightMode) => {
+    (
+      allowResume = false,
+      overrideGains?: number[],
+      overrideNightMode?: PlayerNightMode,
+      overrideReplayGainEnabled?: boolean
+    ) => {
       if (item.kind === 'image' || item.kind === 'other' || nativeVideoActive) return;
       const targetEl = isUploadedVideo
         ? videoElRef.current
@@ -5318,8 +5355,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           : null;
       const gainsToApply = overrideGains ?? effectiveEqualizerGains;
       const nightToApply = overrideNightMode ?? nightMode;
+      const rgEnabledToApply = overrideReplayGainEnabled ?? replayGainEnabled;
+      const rgConfig = {
+        enabled: rgEnabledToApply,
+        mediaKey: item.id || item.nasPath || activeMediaUrl,
+        tagGainDb: activeTrackReplayGainDb,
+      };
       setDesiredEqualizerGainsForElement(targetEl, gainsToApply);
       setDesiredNightModeForElement(targetEl, nightToApply);
+      setDesiredReplayGainForElement(targetEl, rgConfig);
       if (targetEl) {
         void applyMediaEqualizer(targetEl, activeMediaUrl, gainsToApply, {
           allowResume,
@@ -5329,17 +5373,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           allowResume,
           nasBaseUrl: activeNasBaseUrl,
         });
+        void applyMediaReplayGain(targetEl, activeMediaUrl, rgConfig, {
+          allowResume,
+          nasBaseUrl: activeNasBaseUrl,
+        }).then(() => {
+          setReplayGainStatus(getReplayGainStatusForElement(targetEl, rgEnabledToApply));
+        });
+      } else {
+        setReplayGainStatus(getReplayGainStatusForElement(null, rgEnabledToApply));
       }
     },
     [
       activeMediaUrl,
       activeNasBaseUrl,
+      activeTrackReplayGainDb,
       effectiveEqualizerGains,
       isUploadedAudio,
       isUploadedVideo,
+      item.id,
       item.kind,
+      item.nasPath,
       nativeVideoActive,
       nightMode,
+      replayGainEnabled,
     ]
   );
 
@@ -5356,6 +5412,40 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       window.removeEventListener('keydown', handleGestureUnlock);
     };
   }, [isEqualizerActive, syncEqualizerToActiveElement]);
+
+  useEffect(() => {
+    const targetEl = isUploadedVideo
+      ? videoElRef.current
+      : isUploadedAudio
+        ? audioElRef.current
+        : null;
+    setReplayGainStatus(getReplayGainStatusForElement(targetEl, replayGainEnabled));
+    if (!replayGainEnabled || !targetEl) return;
+    const intervalMs = activeSheet === 'equalizer' ? 500 : 1800;
+    const timer = window.setInterval(() => {
+      setReplayGainStatus(getReplayGainStatusForElement(targetEl, replayGainEnabled));
+    }, intervalMs);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [activeSheet, isUploadedAudio, isUploadedVideo, item.id, replayGainEnabled, activeTrackReplayGainDb]);
+
+  const handleToggleReplayGain = useCallback(() => {
+    wakeControls();
+    const nextEnabled = !replayGainEnabled;
+    const patch: Partial<UserPreferences> = { playerReplayGainEnabled: nextEnabled };
+    setLocalPreferences((prev) => ({ ...prev, ...patch }));
+    syncEqualizerToActiveElement(true, undefined, undefined, nextEnabled);
+    scheduleEqPersist(patch, true);
+  }, [replayGainEnabled, scheduleEqPersist, syncEqualizerToActiveElement, wakeControls]);
+
+  const handleToggleEndlessMix = useCallback(() => {
+    wakeControls();
+    const nextEnabled = !endlessMixEnabled;
+    const patch: Partial<UserPreferences> = { playerEndlessMixEnabled: nextEnabled };
+    setLocalPreferences((prev) => ({ ...prev, ...patch }));
+    scheduleEqPersist(patch, true);
+  }, [endlessMixEnabled, scheduleEqPersist, wakeControls]);
 
   const handleSelectEqualizerPreset = useCallback(
     (presetId: PlayerEqualizerPresetId) => {
@@ -6638,6 +6728,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                         ? 'Live-Transkodierung'
                         : 'NAS-Audio'}
                     {crossfadeSec > 0 ? ` · Crossfade ${crossfadeSec}s` : ''}
+                    {replayGainEnabled
+                      ? ` · ReplayGain${
+                          Math.abs(replayGainStatus.appliedDb) >= 0.1
+                            ? ` ${replayGainStatus.appliedDb > 0 ? '+' : ''}${replayGainStatus.appliedDb.toFixed(1).replace('.', ',')} dB`
+                            : ''
+                        }`
+                      : ''}
                   </span>
                 </div>
                 <h4 className="font-display text-lg font-bold text-white truncate px-2">
@@ -6647,6 +6744,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   {musicTrackMeta.artist} · {musicTrackMeta.album}
                   {item.fileSize ? ` · ${item.fileSize}` : ''}
                 </p>
+                {endlessMixNotice && (
+                  <p className="text-[11px] text-emerald-300 font-medium pt-0.5 truncate">
+                    {endlessMixNotice}
+                  </p>
+                )}
               </div>
               {lyricsData && lyricsData.cues.length > 0 && activeLyricsCueIndex >= 0 && (
                 <button
@@ -7918,6 +8020,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               <div className="flex items-center justify-end gap-2 min-w-0">
                 {(queue.length > 0 ||
                   (item.kind === 'series' && Boolean(nextSeriesEpisode)) ||
+                  (item.kind === 'music' && endlessMixEnabled && repeatMode === 'off') ||
                   Boolean(nextLibrarySibling && onPlayLibraryItem)) && (
                   <button
                     type="button"
@@ -8955,6 +9058,46 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     </div>
                   </div>
 
+                  {/* Lautstärke-Normalisierung (ReplayGain) */}
+                  <div className="p-3 rounded-xl bg-[#121722] border border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-xs font-semibold text-white">
+                          Lautstärke-Normalisierung (ReplayGain)
+                        </p>
+                        <span
+                          className={`text-[11px] font-mono tabular-nums ${
+                            replayGainEnabled ? 'text-emerald-300' : 'text-slate-400'
+                          }`}
+                        >
+                          {!replayGainEnabled
+                            ? 'Aus'
+                            : replayGainStatus.source === 'tag'
+                              ? `ID3-Tag: ${replayGainStatus.appliedDb > 0 ? '+' : ''}${replayGainStatus.appliedDb.toFixed(1).replace('.', ',')} dB`
+                              : replayGainStatus.source === 'cached' || replayGainStatus.source === 'measured'
+                                ? `Pegel: ${replayGainStatus.appliedDb > 0 ? '+' : ''}${replayGainStatus.appliedDb.toFixed(1).replace('.', ',')} dB`
+                                : 'Auto-Pegel aktiv'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        Gleicht Lautstärke-Sprünge zwischen älteren leisen und modernen lauten Aufnahmen automatisch an.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={replayGainEnabled}
+                      onClick={handleToggleReplayGain}
+                      className={`${btnMinTouch} ${focusRingClass} px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        replayGainEnabled
+                          ? 'bg-amber-400 border-amber-300 text-slate-950'
+                          : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200'
+                      }`}
+                    >
+                      {replayGainEnabled ? 'Aktiv' : 'Aus'}
+                    </button>
+                  </div>
+
                   {/* Aktives Profil & Reset */}
                   <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#121722] border border-slate-800/90">
                     <div className="min-w-0 space-y-0.5">
@@ -9349,30 +9492,64 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               {activeSheet === 'queue' && (
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
-                    <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={autoPlayNext}
-                        onChange={(e) => setAutoPlayNext(e.target.checked)}
-                        className="accent-amber-400 rounded w-4 h-4"
-                      />
-                      <span>Automatisch nacheinander abspielen</span>
-                    </label>
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={autoPlayNext}
+                          onChange={(e) => setAutoPlayNext(e.target.checked)}
+                          className="accent-amber-400 rounded w-4 h-4"
+                        />
+                        <span>Automatisch nacheinander abspielen</span>
+                      </label>
 
-                    {queue.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={onClearQueue}
-                        className="text-xs text-slate-400 hover:text-red-300 transition-colors whitespace-nowrap"
-                      >
-                        Warteschlange leeren
-                      </button>
-                    )}
+                      {item.kind === 'music' && (
+                        <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={endlessMixEnabled}
+                            onChange={handleToggleEndlessMix}
+                            className="accent-amber-400 rounded w-4 h-4"
+                          />
+                          <span>Endlos-Mix (Genre &amp; Jahrzehnt)</span>
+                        </label>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      {item.kind === 'music' && onFillEndlessMixNow && (
+                        <button
+                          type="button"
+                          onClick={onFillEndlessMixNow}
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg bg-amber-400/15 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/45 text-xs font-semibold transition-colors whitespace-nowrap"
+                        >
+                          Passende Songs nachladen
+                        </button>
+                      )}
+                      {queue.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={onClearQueue}
+                          className="text-xs text-slate-400 hover:text-red-300 transition-colors whitespace-nowrap"
+                        >
+                          Warteschlange leeren
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  {endlessMixNotice && (
+                    <div className="p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-700/50 text-xs text-emerald-200 flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>{endlessMixNotice}</span>
+                    </div>
+                  )}
 
                   {queue.length === 0 ? (
                     <p className="text-xs text-slate-400 py-1">
-                      Noch keine weiteren Titel eingereiht. Nach Ende dieser Datei kehrt der Player automatisch zur Startseite zurück.
+                      {item.kind === 'music' && endlessMixEnabled && repeatMode === 'off'
+                        ? 'Keine weiteren Titel manuell eingereiht — der Endlos-Mix schiebt am Track-Ende automatisch passende Songs nach Genre & Jahrzehnt nach.'
+                        : 'Noch keine weiteren Titel eingereiht. Nach Ende dieser Datei kehrt der Player automatisch zur Startseite zurück.'}
                     </p>
                   ) : (
                     <div className="max-h-52 overflow-y-auto divide-y divide-slate-800/80 rounded-xl border border-slate-800/80 bg-[#121722]">

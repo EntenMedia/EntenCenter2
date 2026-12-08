@@ -159,6 +159,8 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
     preferences.playerAutoNextCountdownSec >= 0
       ? preferences.playerAutoNextCountdownSec
       : 10;
+  const endlessMixEnabled = preferences.playerEndlessMixEnabled !== false;
+  const replayGainEnabled = preferences.playerReplayGainEnabled !== false;
 
   const currentNightMode: PlayerNightMode = normalizePlayerNightMode(preferences.playerNightMode);
   const currentSubtitleSize: PlayerSubtitleSize =
@@ -1640,6 +1642,78 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
                 </button>
               );
             })}
+          </div>
+        </div>
+
+        <div className="pt-3 border-t border-slate-800/80 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+              <div>
+                <h4 className="text-xs sm:text-sm font-semibold text-white">
+                  Endlos-Mix nach Album/Playlist-Ende
+                </h4>
+                <p className="text-[11px] text-slate-400">
+                  Schiebt nach Ende eines Musik-Albums oder einer Playlist automatisch passende Songs nach Genre &amp; Jahrzehnt nach.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={endlessMixEnabled}
+              disabled={saving}
+              onClick={() =>
+                onUpdateSettings(
+                  { playerEndlessMixEnabled: !endlessMixEnabled },
+                  !endlessMixEnabled
+                    ? 'Endlos-Mix nach Genre & Jahrzehnt aktiviert.'
+                    : 'Endlos-Mix deaktiviert.'
+                )
+              }
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                endlessMixEnabled
+                  ? 'bg-amber-400 border-amber-300 text-slate-950'
+                  : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+            >
+              {endlessMixEnabled ? 'Ein' : 'Aus'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <AudioLines className="w-4 h-4 text-amber-400 shrink-0" />
+              <div>
+                <h4 className="text-xs sm:text-sm font-semibold text-white">
+                  Lautstärke-Normalisierung (ReplayGain)
+                </h4>
+                <p className="text-[11px] text-slate-400">
+                  Gleicht Lautstärke-Sprünge zwischen älteren leisen und modernen lauten Tracks automatisch an.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={replayGainEnabled}
+              disabled={saving}
+              onClick={() =>
+                onUpdateSettings(
+                  { playerReplayGainEnabled: !replayGainEnabled },
+                  !replayGainEnabled
+                    ? 'ReplayGain Lautstärke-Normalisierung aktiviert.'
+                    : 'ReplayGain Lautstärke-Normalisierung deaktiviert.'
+                )
+              }
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                replayGainEnabled
+                  ? 'bg-amber-400 border-amber-300 text-slate-950'
+                  : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+            >
+              {replayGainEnabled ? 'Ein' : 'Aus'}
+            </button>
           </div>
         </div>
 

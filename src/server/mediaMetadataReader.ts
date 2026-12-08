@@ -277,6 +277,33 @@ export interface ParsedId3Metadata {
   artist?: string;
   album?: string;
   lyrics?: string;
+  replayGainDb?: number;
+}
+
+function decodeId3TxxxFrame(frameBuf: Buffer): { description: string; value: string } | null {
+  if (frameBuf.length < 3) return null;
+  const enc = frameBuf[0];
+  let idx = 1;
+  if (enc === 1 || enc === 2) {
+    while (idx + 1 < frameBuf.length) {
+      if (frameBuf[idx] === 0 && frameBuf[idx + 1] === 0) {
+        const desc = decodeId3TextPayload(frameBuf.subarray(1, idx), enc);
+        const val = decodeId3TextPayload(frameBuf.subarray(idx + 2), enc);
+        return { description: desc, value: val };
+      }
+      idx += 2;
+    }
+  } else {
+    while (idx < frameBuf.length) {
+      if (frameBuf[idx] === 0) {
+        const desc = decodeId3TextPayload(frameBuf.subarray(1, idx), enc);
+        const val = decodeId3TextPayload(frameBuf.subarray(idx + 1), enc);
+        return { description: desc, value: val };
+      }
+      idx += 1;
+    }
+  }
+  return null;
 }
 
 function decodeId3TextPayload(raw: Buffer, encodingByte: number): string {
@@ -384,6 +411,27 @@ export function parseId3MetadataFromBuffer(buf: Buffer): ParsedId3Metadata {
       } else if (frameId === 'USLT' && !out.lyrics) {
         const text = decodeId3UsltFrame(frameData);
         if (text) out.lyrics = text;
+      } else if (frameId === 'TXXX' && out.replayGainDb === undefined) {
+        const txxx = decodeId3TxxxFrame(frameData);
+        if (txxx) {
+          const descNorm = txxx.description.trim().toLowerCase();
+          if (
+            descNorm === 'replaygain_track_gain' ||
+            descNorm === 'r128_track_gain' ||
+            descNorm === 'replaygain_album_gain'
+          ) {
+            const match = /([+-]?\d+(?:[.,]\d+)?)/.exec(txxx.value);
+            if (match) {
+              const parsed = Number(match[1].replace(',', '.'));
+              if (Number.isFinite(parsed) && parsed >= -24 && parsed <= 24) {
+                out.replayGainDb =
+                  descNorm === 'r128_track_gain' && Math.abs(parsed) > 30
+                    ? Math.round((parsed / 256) * 10) / 10
+                    : Math.round(parsed * 10) / 10;
+              }
+            }
+          }
+        }
       }
     }
 

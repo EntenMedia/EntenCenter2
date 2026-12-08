@@ -137,6 +137,7 @@ import {
   normalizePlayerBottomBarDisplayMode,
   normalizePlayerBottomBarLayout,
   normalizePlayerTopRow2,
+  normalizeFavoritePhotoIds,
   normalizePlayerTopRow2DisplayMode,
 } from './types/marcente';
 import {
@@ -232,6 +233,8 @@ import {
   classifyMediaKind,
   groupAndNormalizeNasCatalog,
 } from './lib/mediaGrouping';
+import { pickEndlessMixTracks } from './lib/musicMix';
+import { normalizeSlideshowAlbumKey } from './lib/photoAlbums';
 import {
   addManualSeriesBridge,
   applyBridgeAdminBroadcastsToNotifications,
@@ -632,6 +635,9 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
         ),
       };
     })(),
+    playerEndlessMixEnabled: parsed.playerEndlessMixEnabled !== false,
+    playerReplayGainEnabled: parsed.playerReplayGainEnabled !== false,
+    favoritePhotoIds: normalizeFavoritePhotoIds(parsed.favoritePhotoIds),
     calendarSeriesStartsScope: resolveCalendarNotificationSettings(parsed).seriesStartsScope,
     calendarNewEpisodesScope: resolveCalendarNotificationSettings(parsed).newEpisodesScope,
     calendarNotificationMode: toLegacyCalendarNotificationMode(
@@ -1932,6 +1938,8 @@ export default function App() {
   };
   const applyPlaybackHandoverRef = useRef<(handover: PlaybackHandoverPayload) => void>(() => {});
   const [playbackHistory, setPlaybackHistory] = useState<NasMediaItem[]>([]);
+  const playbackHistoryRef = useRef<NasMediaItem[]>(playbackHistory);
+  playbackHistoryRef.current = playbackHistory;
   const [shuffleEnabled, setShuffleEnabled] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<'off' | 'all' | 'one'>('off');
   const [musicPlaylists, setMusicPlaylists] = useState<NasMusicPlaylist[]>(() =>
@@ -1942,7 +1950,8 @@ export default function App() {
     images: NasMediaItem[];
     initialIndex: number;
     albumTitle?: string | null;
-  }>({ open: false, images: [], initialIndex: 0, albumTitle: null });
+    musicItemId?: string | null;
+  }>({ open: false, images: [], initialIndex: 0, albumTitle: null, musicItemId: undefined });
   const [tvQrModalState, setTvQrModalState] = useState<{
     open: boolean;
     fieldLabel: string;
@@ -1968,6 +1977,11 @@ export default function App() {
   const [externalAudioItem, setExternalAudioItem] = useState<NasMediaItem | null>(null);
   const [copiedAudioPath, setCopiedAudioPath] = useState(false);
   const [playbackQueue, setPlaybackQueue] = useState<PlaybackQueueItem[]>([]);
+  const playbackQueueRef = useRef<PlaybackQueueItem[]>(playbackQueue);
+  playbackQueueRef.current = playbackQueue;
+  const [endlessMixNotice, setEndlessMixNotice] = useState<string | null>(null);
+  const endlessMixNoticeTimerRef = useRef<number | null>(null);
+  const recentEndlessMixIdsRef = useRef<string[]>([]);
   const [savedCollections, setSavedCollections] = useState<NasSavedCollection[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(() => readStoredPreferences());
   const preferencesSignatureRef = useRef<string>(buildPreferencesSignature(preferences));
@@ -7259,46 +7273,141 @@ export default function App() {
     });
   }, []);
 
-  const handlePlaybackEnded = () => {
+  const showEndlessMixNotice = useCallback((message: string) => {
+    setEndlessMixNotice(message);
+    if (endlessMixNoticeTimerRef.current !== null) {
+      window.clearTimeout(endlessMixNoticeTimerRef.current);
+    }
+    endlessMixNoticeTimerRef.current = window.setTimeout(() => {
+      setEndlessMixNotice(null);
+      endlessMixNoticeTimerRef.current = null;
+    }, 6500);
+  }, []);
+
+  const tryStartEndlessMix = useCallback(
+    (seedItem: NasMediaItem | null | undefined, startFirstImmediately: boolean): boolean => {
+      if (!seedItem || seedItem.kind !== 'music') return false;
+      const excludeIds = new Set<string>([
+        seedItem.id,
+        ...playbackHistoryRef.current.slice(-18).map((h) => h.id),
+        ...playbackQueueRef.current.map((q) => q.media.id),
+        ...recentEndlessMixIdsRef.current.slice(-16),
+      ]);
+      const pick = pickEndlessMixTracks(seedItem, libraryItemsRef.current, excludeIds, 6);
+      if (pick.tracks.length === 0) return false;
+
+      const ts = Date.now();
+      recentEndlessMixIdsRef.current = [
+        ...recentEndlessMixIdsRef.current.slice(-24),
+        ...pick.tracks.map((t) => t.id),
+      ];
+
+      if (startFirstImmediately) {
+        const [first, ...rest] = pick.tracks;
+        const enrichedFirst = enrichPlayableItemWithStreamUrl(first, true);
+        setPlaybackQueue(
+          rest.map((track, idx) => ({
+            queueId: `q-mix-${ts}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            media: track,
+          }))
+        );
+        setActivePlayerWithBlobCleanup(enrichedFirst);
+        void syncActiveMediaToSmartHome(enrichedFirst.id, enrichedFirst.title, 'PLAYING');
+      } else {
+        setPlaybackQueue((prev) => [
+          ...prev,
+          ...pick.tracks.map((track, idx) => ({
+            queueId: `q-mix-${ts}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            media: track,
+          })),
+        ]);
+      }
+
+      showEndlessMixNotice(
+        `${pick.reason} · ${pick.tracks.length} passende Titel ${
+          startFirstImmediately ? 'gestartet & eingereiht' : 'hinzugefügt'
+        }`
+      );
+      return true;
+    },
+    [enrichPlayableItemWithStreamUrl, setActivePlayerWithBlobCleanup, showEndlessMixNotice, syncActiveMediaToSmartHome]
+  );
+
+  const handleFillEndlessMixNow = useCallback(() => {
+    if (!activePlayerItem || activePlayerItem.kind !== 'music') return;
+    tryStartEndlessMix(activePlayerItem, false);
+  }, [activePlayerItem, tryStartEndlessMix]);
+
+  const handlePlaybackEnded = useCallback(() => {
+    if (
+      activePlayerItem?.kind === 'music' &&
+      repeatMode === 'off' &&
+      preferences.playerEndlessMixEnabled !== false &&
+      playbackQueueRef.current.length === 0
+    ) {
+      if (tryStartEndlessMix(activePlayerItem, true)) {
+        return;
+      }
+    }
     setActivePlayerWithBlobCleanup(null);
     void syncActiveMediaToSmartHome(null, null, 'IDLE');
     setSection('library');
     setHomeResetSignal((n) => n + 1);
-  };
+  }, [
+    activePlayerItem,
+    preferences.playerEndlessMixEnabled,
+    repeatMode,
+    setActivePlayerWithBlobCleanup,
+    syncActiveMediaToSmartHome,
+    tryStartEndlessMix,
+  ]);
 
   const handlePlayNextInQueue = useCallback(() => {
-    setPlaybackQueue((prev) => {
-      if (prev.length === 0) {
-        if (repeatMode === 'all' && activePlayerItem) {
-          const replayList = [...playbackHistory, activePlayerItem];
-          const [first, ...rest] = replayList;
-          if (first) {
-            setPlaybackHistory([]);
-            setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(first, true));
-            return rest.map((m, idx) => ({
+    const currentQueue = playbackQueueRef.current;
+    if (currentQueue.length === 0) {
+      if (repeatMode === 'all' && activePlayerItem) {
+        const replayList = [...playbackHistoryRef.current, activePlayerItem];
+        const [first, ...rest] = replayList;
+        if (first) {
+          setPlaybackHistory([]);
+          setPlaybackQueue(
+            rest.map((m, idx) => ({
               queueId: `q-rep-${Date.now()}-${idx}`,
               media: m,
-            }));
-          }
+            }))
+          );
+          setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(first, true));
+          return;
         }
-        setActivePlayerWithBlobCleanup(null);
-        setSection('library');
-        setHomeResetSignal((n) => n + 1);
-        return prev;
       }
-      const nextIdx = shuffleEnabled ? Math.floor(Math.random() * prev.length) : 0;
-      const target = prev[nextIdx];
-      const remaining = prev.filter((_, idx) => idx !== nextIdx);
-      setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(target.media, true));
-      return remaining;
-    });
+      if (
+        activePlayerItem?.kind === 'music' &&
+        repeatMode === 'off' &&
+        preferences.playerEndlessMixEnabled !== false
+      ) {
+        if (tryStartEndlessMix(activePlayerItem, true)) {
+          return;
+        }
+      }
+      setActivePlayerWithBlobCleanup(null);
+      setSection('library');
+      setHomeResetSignal((n) => n + 1);
+      return;
+    }
+
+    const nextIdx = shuffleEnabled ? Math.floor(Math.random() * currentQueue.length) : 0;
+    const target = currentQueue[nextIdx];
+    const remaining = currentQueue.filter((_, idx) => idx !== nextIdx);
+    setPlaybackQueue(remaining);
+    setActivePlayerWithBlobCleanup(enrichPlayableItemWithStreamUrl(target.media, true));
   }, [
     repeatMode,
     activePlayerItem,
-    playbackHistory,
     shuffleEnabled,
+    preferences.playerEndlessMixEnabled,
     enrichPlayableItemWithStreamUrl,
     setActivePlayerWithBlobCleanup,
+    tryStartEndlessMix,
   ]);
 
   const handlePlayPreviousInQueue = useCallback(() => {
@@ -9696,15 +9805,59 @@ export default function App() {
   const handleConsumePendingDetailRequest = useCallback(() => setPendingLibraryDetail(null), []);
   const handleConsumePendingAskDuckRequest = useCallback(() => setPendingAskDuckRequest(null), []);
   const handleStartPhotoSlideshow = useCallback(
-    (imgs: NasMediaItem[], startIndex = 0, albumTitle: string | null = null) => {
+    (
+      imgs: NasMediaItem[],
+      startIndex = 0,
+      albumTitle: string | null = null,
+      musicItemId?: string | null
+    ) => {
       setSlideshowModalState({
         open: true,
         images: imgs,
         initialIndex: startIndex,
         albumTitle,
+        musicItemId,
       });
     },
     []
+  );
+
+  const handleToggleFavoritePhoto = useCallback(
+    (photoId: string) => {
+      const cleanId = photoId.trim();
+      if (!cleanId) return;
+      const prevIds = normalizeFavoritePhotoIds(preferences.favoritePhotoIds);
+      const exists = prevIds.includes(cleanId);
+      const nextIds = exists
+        ? prevIds.filter((id) => id !== cleanId)
+        : [cleanId, ...prevIds];
+      void handleUpdateEntenPlayerPreferences({ favoritePhotoIds: nextIds });
+    },
+    [handleUpdateEntenPlayerPreferences, preferences.favoritePhotoIds]
+  );
+
+  const handleCouplePhotoAlbumPlaylist = useCallback(
+    (albumKey: string | null, musicItemId: string | null) => {
+      const currentSlideshow = normalizePhotoSlideshowOptions(preferences.photoSlideshow);
+      const nextSoundtracks = { ...(currentSlideshow.albumSoundtracks ?? {}) };
+      const normalizedKey = normalizeSlideshowAlbumKey(albumKey);
+      const cleanMusicId = musicItemId && musicItemId.trim() ? musicItemId.trim() : null;
+      if (normalizedKey) {
+        if (cleanMusicId) {
+          nextSoundtracks[normalizedKey] = cleanMusicId;
+        } else {
+          delete nextSoundtracks[normalizedKey];
+        }
+      }
+      const nextSlideshow = normalizePhotoSlideshowOptions({
+        ...currentSlideshow,
+        ...(normalizedKey ? {} : { musicItemId: cleanMusicId }),
+        ...(cleanMusicId && normalizedKey ? { musicItemId: cleanMusicId } : {}),
+        albumSoundtracks: nextSoundtracks,
+      });
+      void handleUpdateEntenPlayerPreferences({ photoSlideshow: nextSlideshow });
+    },
+    [handleUpdateEntenPlayerPreferences, preferences.photoSlideshow]
   );
   const handleOpenTvQrInput = useCallback(
     (target: {
@@ -11618,6 +11771,10 @@ export default function App() {
               onRemoveTrackFromMusicPlaylist={handleRemoveTrackFromMusicPlaylist}
               onPlayMusicPlaylist={handlePlayMusicPlaylist}
               onPrependPlayNext={handlePrependPlayNext}
+              favoritePhotoIds={preferences.favoritePhotoIds ?? []}
+              onToggleFavoritePhoto={handleToggleFavoritePhoto}
+              photoSlideshowOptions={preferences.photoSlideshow}
+              onCouplePhotoAlbumPlaylist={handleCouplePhotoAlbumPlaylist}
               authToken={token}
               onStartPhotoSlideshow={handleStartPhotoSlideshow}
               onOpenTvQrInput={handleOpenTvQrInput}
@@ -11866,6 +12023,8 @@ export default function App() {
               onMoveQueueItem={handleMoveQueueItem}
               onMoveQueueItemToFront={handleMoveQueueItemToFront}
               onClearQueue={handleClearQueue}
+              endlessMixNotice={endlessMixNotice}
+              onFillEndlessMixNow={handleFillEndlessMixNow}
               onRefreshMediaUrl={(targetItem) =>
                 enrichPlayableItemWithStreamUrl(targetItem, true).mediaUrl
               }
@@ -12004,7 +12163,8 @@ export default function App() {
                 <Play className="w-4 h-4 fill-current" />
               )}
             </button>
-            {playbackQueue.length > 0 && (
+            {(playbackQueue.length > 0 ||
+              (preferences.playerEndlessMixEnabled !== false && repeatMode === 'off')) && (
               <button
                 type="button"
                 onClick={() => miniPlayerControlRef.current?.next()}
@@ -12057,8 +12217,12 @@ export default function App() {
             albumTitle={slideshowModalState.albumTitle}
             images={slideshowModalState.images}
             initialIndex={slideshowModalState.initialIndex}
+            initialMusicItemId={slideshowModalState.musicItemId}
             musicTracks={musicTracksForSlideshow}
             musicPlaylists={musicPlaylists}
+            favoritePhotoIds={preferences.favoritePhotoIds ?? []}
+            onToggleFavoritePhoto={handleToggleFavoritePhoto}
+            replayGainEnabled={preferences.playerReplayGainEnabled !== false}
             initialOptions={preferences.photoSlideshow}
             onSaveOptions={(nextOptions) => {
               void handleUpdateEntenPlayerPreferences({ photoSlideshow: nextOptions });

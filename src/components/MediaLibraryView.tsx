@@ -98,6 +98,7 @@ import {
   OfflineDownloadEntry,
   OfflineDownloadProgress,
   PhotoExifInfo,
+  PhotoSlideshowOptions,
   SeriesMissingSeasonInfo,
   isMediaItemEligibleForRating,
   normalizeMediaStarRating,
@@ -123,11 +124,13 @@ import { formatOfflineBytes, makeOfflineDownloadKey } from '../lib/offlineDownlo
 import { isLocalFallbackToken } from '../lib/localBufferStore';
 import { nasFetch } from '../lib/nasClient';
 import {
+  buildOnThisDayMemoryAlbums,
   extractPhotoAlbumFolder,
   formatExifCameraLabel,
   formatExifDateGerman,
   formatExifExposureLine,
   groupPhotosByFolderAlbum,
+  normalizeSlideshowAlbumKey,
 } from '../lib/photoAlbums';
 import { groupMusicLibrary } from '../lib/musicLibrary';
 import {
@@ -256,10 +259,15 @@ interface MediaLibraryViewProps {
   onRemoveTrackFromMusicPlaylist?: (playlistId: string, mediaId: string) => Promise<void> | void;
   onPlayMusicPlaylist?: (playlist: NasMusicPlaylist) => void;
   onPrependPlayNext?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  favoritePhotoIds?: string[];
+  onToggleFavoritePhoto?: (photoId: string) => void;
+  photoSlideshowOptions?: PhotoSlideshowOptions | null;
+  onCouplePhotoAlbumPlaylist?: (albumKey: string | null, musicItemId: string | null) => void;
   onStartPhotoSlideshow?: (
     images: NasMediaItem[],
     startIndex?: number,
-    albumTitle?: string | null
+    albumTitle?: string | null,
+    musicItemId?: string | null
   ) => void;
   authToken?: string | null;
   onOpenTvQrInput?: (target: {
@@ -336,6 +344,8 @@ interface MediaPosterCardProps {
   detailIntent?: 'auto' | 'play' | 'episodes';
   onPlayItem: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onToggleWatchlist: (mediaId: string) => void;
+  isPhotoFavorite?: boolean;
+  onToggleFavoritePhoto?: (photoId: string) => void;
   onQueueAdd: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onQueuePlayNext?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onMarkWatchedState: (
@@ -366,6 +376,8 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
     detailIntent = 'auto',
     onPlayItem,
     onToggleWatchlist,
+    isPhotoFavorite = false,
+    onToggleFavoritePhoto,
     onQueueAdd,
     onQueuePlayNext,
     onMarkWatchedState,
@@ -475,14 +487,21 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             ) : isTvLayout ? (
               /* TV-Design: Sauberes Poster ohne kleine Maus-/Touch-Eckenbuttons; OK öffnet Details bzw. Fortsetzen */
               <>
-                {item.inWatchlist && (
+                {item.kind === 'image' && isPhotoFavorite ? (
+                  <span
+                    aria-label="Bestes Bild (Favorit)"
+                    className="absolute top-2.5 right-2.5 w-7 h-7 rounded-lg bg-amber-400 text-slate-950 flex items-center justify-center"
+                  >
+                    <Star className="w-4 h-4 fill-current" />
+                  </span>
+                ) : item.inWatchlist ? (
                   <span
                     aria-label="Auf der Watchlist"
                     className="absolute top-2.5 right-2.5 w-7 h-7 rounded-lg bg-amber-400 text-slate-950 flex items-center justify-center"
                   >
                     <Bookmark className="w-4 h-4 fill-current" />
                   </span>
-                )}
+                ) : null}
                 {mode === 'continue' && nextUnwatched && (
                   <span className="absolute bottom-3 left-3 px-2 py-0.5 rounded bg-black/85 border border-amber-400/50 text-[11px] font-mono font-semibold text-amber-300 tabular-nums">
                     S{String(nextUnwatched.season).padStart(2, '0')}E
@@ -492,6 +511,43 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               </>
             ) : (
               <>
+
+            {item.kind === 'image' && onToggleFavoritePhoto && (
+              <div
+                className={`absolute ${
+                  compactTv ? 'top-2 left-2' : 'top-3 left-3'
+                } flex items-center`}
+              >
+                <button
+                  type="button"
+                  data-dp-skip-browse="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleFavoritePhoto(item.id);
+                  }}
+                  aria-pressed={isPhotoFavorite}
+                  aria-label={
+                    isPhotoFavorite
+                      ? `${item.title} aus Foto-Favoriten entfernen`
+                      : `${item.title} als bestes Bild markieren`
+                  }
+                  title={
+                    isPhotoFavorite
+                      ? 'Aus den besten Bildern entfernen'
+                      : 'Als bestes Bild (Favorit) markieren'
+                  }
+                  className={`${
+                    compactTv ? 'w-8 h-8' : 'w-9 h-9'
+                  } rounded-full flex items-center justify-center border transition-colors shadow-md ${
+                    isPhotoFavorite
+                      ? 'bg-amber-400 border-amber-300 text-slate-950 hover:bg-amber-300'
+                      : 'bg-black/75 border-white/15 text-slate-200 hover:text-amber-300 hover:border-amber-400/60'
+                  }`}
+                >
+                  <Star className={`w-4 h-4 ${isPhotoFavorite ? 'fill-current' : ''}`} />
+                </button>
+              </div>
+            )}
 
             {isStreamable && (
               <div
@@ -1730,6 +1786,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   onRemoveTrackFromMusicPlaylist,
   onPlayMusicPlaylist,
   onPrependPlayNext,
+  favoritePhotoIds = [],
+  onToggleFavoritePhoto,
+  photoSlideshowOptions = null,
+  onCouplePhotoAlbumPlaylist,
   onStartPhotoSlideshow,
   authToken = null,
   onOpenTvQrInput,
@@ -1766,6 +1826,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [newMusicPlaylistName, setNewMusicPlaylistName] = useState('');
   const [playlistFeedback, setPlaylistFeedback] = useState<string | null>(null);
   const [selectedPhotoAlbumKey, setSelectedPhotoAlbumKey] = useState<string | null>(null);
+  const [selectedMemoryAlbumKey, setSelectedMemoryAlbumKey] = useState<string | null>(null);
+  const [photoFilterFavoritesOnly, setPhotoFilterFavoritesOnly] = useState<boolean>(false);
   const [musicSubView, setMusicSubView] = useState<'all' | 'artists' | 'albums' | 'playlists'>(
     'all'
   );
@@ -3938,6 +4000,20 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [searchedItems, sortOption]
   );
 
+  const favoritePhotoSet = useMemo(() => new Set(favoritePhotoIds), [favoritePhotoIds]);
+  const favoritePhotos = useMemo(
+    () => images.filter((img) => favoritePhotoSet.has(img.id)),
+    [images, favoritePhotoSet]
+  );
+  const memoryAlbums = useMemo(() => buildOnThisDayMemoryAlbums(images), [images]);
+  const activeMemoryAlbum = useMemo(
+    () =>
+      selectedMemoryAlbumKey
+        ? memoryAlbums.find((alb) => alb.id === selectedMemoryAlbumKey) ?? null
+        : null,
+    [memoryAlbums, selectedMemoryAlbumKey]
+  );
+
   const photoAlbums = useMemo(() => groupPhotosByFolderAlbum(images), [images]);
   const activePhotoAlbum = useMemo(
     () =>
@@ -3945,6 +4021,18 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         ? photoAlbums.find((alb) => alb.id === selectedPhotoAlbumKey) ?? null
         : null,
     [photoAlbums, selectedPhotoAlbumKey]
+  );
+
+  const resolveCoupledSoundtrackId = useCallback(
+    (albumTitleOrKey?: string | null): string => {
+      const normalizedKey = normalizeSlideshowAlbumKey(albumTitleOrKey);
+      const map = photoSlideshowOptions?.albumSoundtracks;
+      if (normalizedKey && map && typeof map[normalizedKey] === 'string') {
+        return map[normalizedKey];
+      }
+      return photoSlideshowOptions?.musicItemId ?? '';
+    },
+    [photoSlideshowOptions]
   );
 
   const musicItems = useMemo(
@@ -3979,8 +4067,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   );
 
   useEffect(() => {
-    if (selectedCategory !== 'image' && selectedPhotoAlbumKey !== null) {
-      setSelectedPhotoAlbumKey(null);
+    if (selectedCategory !== 'image') {
+      if (selectedPhotoAlbumKey !== null) setSelectedPhotoAlbumKey(null);
+      if (selectedMemoryAlbumKey !== null) setSelectedMemoryAlbumKey(null);
+      if (photoFilterFavoritesOnly) setPhotoFilterFavoritesOnly(false);
     }
     if (selectedCategory !== 'music') {
       if (selectedMusicArtistKey !== null) setSelectedMusicArtistKey(null);
@@ -3990,6 +4080,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   }, [
     selectedCategory,
     selectedPhotoAlbumKey,
+    selectedMemoryAlbumKey,
+    photoFilterFavoritesOnly,
     selectedMusicArtistKey,
     selectedMusicAlbumKey,
     musicSubView,
@@ -4002,7 +4094,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     if (selectedCategory === 'recent') return recentlyWatched;
     if (selectedCategory === 'watchlist') return watchlistItems;
     if (selectedCategory === 'recently_added') return recentlyAdded;
-    if (selectedCategory === 'image') return activePhotoAlbum ? activePhotoAlbum.photos : images;
+    if (selectedCategory === 'image') {
+      if (photoFilterFavoritesOnly) return favoritePhotos;
+      if (activeMemoryAlbum) return activeMemoryAlbum.photos;
+      if (activePhotoAlbum) return activePhotoAlbum.photos;
+      return images;
+    }
     if (selectedCategory === 'music') {
       if (activeMusicAlbum) return activeMusicAlbum.tracks;
       if (activeMusicArtist) return activeMusicArtist.tracks;
@@ -4020,6 +4117,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     watchlistItems,
     recentlyAdded,
     images,
+    favoritePhotos,
+    photoFilterFavoritesOnly,
+    activeMemoryAlbum,
     activePhotoAlbum,
     musicItems,
     activeMusicAlbum,
@@ -4176,6 +4276,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         detailIntent={detailIntent}
         onPlayItem={onPlayItem}
         onToggleWatchlist={onToggleWatchlist}
+        isPhotoFavorite={item.kind === 'image' && favoritePhotoSet.has(item.id)}
+        onToggleFavoritePhoto={onToggleFavoritePhoto}
         onQueueAdd={triggerQueueAdd}
         onQueuePlayNext={onPrependPlayNext ? triggerQueuePlayNext : undefined}
         onMarkWatchedState={handleCardMarkWatchedState}
@@ -7453,61 +7555,277 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
           <div className="flex-1 min-w-0 space-y-4">
             {selectedCategory === 'image' && images.length > 0 && (
-              <div className="space-y-4">
-                <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 text-xs text-slate-200 min-w-0">
-                    <Images className="w-4 h-4 text-amber-400 shrink-0" />
-                    <span className="truncate">
-                      {activePhotoAlbum ? (
-                        <>
-                          Album <strong className="text-white">{activePhotoAlbum.name}</strong> ·{' '}
-                          <span className="tabular-nums">{activePhotoAlbum.photos.length}</span>{' '}
-                          {activePhotoAlbum.photos.length === 1 ? 'Foto' : 'Fotos'}
-                        </>
-                      ) : (
-                        <>
-                          <strong className="text-white">{images.length} Fotos</strong> in{' '}
-                          <strong className="text-amber-300">{photoAlbums.length}</strong>{' '}
-                          {photoAlbums.length === 1 ? 'NAS-Ordner' : 'NAS-Ordnern'}
-                        </>
-                      )}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {activePhotoAlbum && (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedPhotoAlbumKey(null)}
-                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <ChevronLeft className="w-3.5 h-3.5" />
-                        <span>Alle Alben</span>
-                      </button>
-                    )}
-                    {onStartPhotoSlideshow && focusedItems.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onStartPhotoSlideshow(
-                            focusedItems,
-                            0,
-                            activePhotoAlbum ? activePhotoAlbum.name : null
-                          )
-                        }
-                        className={`${
-                          displayInfo.isTv ? 'min-h-[44px] px-4 py-2 text-sm' : 'min-h-[38px] px-3.5 py-2 text-xs'
-                        } rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap`}
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current" />
-                        <span>
-                          {activePhotoAlbum ? 'Album-Diashow starten' : 'Diashow starten'}
-                        </span>
-                      </button>
-                    )}
-                  </div>
-                </div>
+              <div className="space-y-5">
+                {(() => {
+                  const activePhotoContextTitle = photoFilterFavoritesOnly
+                    ? 'Beste Bilder (Favoriten)'
+                    : activeMemoryAlbum
+                      ? activeMemoryAlbum.title
+                      : activePhotoAlbum
+                        ? activePhotoAlbum.name
+                        : null;
+                  const activeCoupledMusicId = resolveCoupledSoundtrackId(activePhotoContextTitle);
 
-                {!activePhotoAlbum && photoAlbums.length > 0 && (
+                  return (
+                    <div className="p-3.5 rounded-xl bg-[#121722] border border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-200 min-w-0">
+                        <Images className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span className="truncate">
+                          {photoFilterFavoritesOnly ? (
+                            <>
+                              <strong className="text-white">Beste Bilder (Favoriten)</strong> ·{' '}
+                              <span className="tabular-nums">{favoritePhotos.length}</span>{' '}
+                              {favoritePhotos.length === 1 ? 'Foto' : 'Fotos'}
+                            </>
+                          ) : activeMemoryAlbum ? (
+                            <>
+                              Erinnerung <strong className="text-white">{activeMemoryAlbum.title}</strong> ·{' '}
+                              <span className="tabular-nums">{activeMemoryAlbum.photos.length}</span>{' '}
+                              {activeMemoryAlbum.photos.length === 1 ? 'Foto' : 'Fotos'}
+                            </>
+                          ) : activePhotoAlbum ? (
+                            <>
+                              Album <strong className="text-white">{activePhotoAlbum.name}</strong> ·{' '}
+                              <span className="tabular-nums">{activePhotoAlbum.photos.length}</span>{' '}
+                              {activePhotoAlbum.photos.length === 1 ? 'Foto' : 'Fotos'}
+                            </>
+                          ) : (
+                            <>
+                              <strong className="text-white">{images.length} Fotos</strong> in{' '}
+                              <strong className="text-amber-300">{photoAlbums.length}</strong>{' '}
+                              {photoAlbums.length === 1 ? 'NAS-Ordner' : 'NAS-Ordnern'}
+                              {favoritePhotos.length > 0
+                                ? ` · ${favoritePhotos.length} Favoriten`
+                                : ''}
+                            </>
+                          )}
+                        </span>
+
+                        {/* Filter-Tabs: Alle vs Beste Bilder */}
+                        <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#0B0E14] border border-slate-800">
+                          <button
+                            type="button"
+                            onClick={() => setPhotoFilterFavoritesOnly(false)}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                              !photoFilterFavoritesOnly
+                                ? 'bg-amber-400 text-slate-950 font-semibold'
+                                : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            Alle ({images.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedPhotoAlbumKey(null);
+                              setSelectedMemoryAlbumKey(null);
+                              setPhotoFilterFavoritesOnly(true);
+                            }}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+                              photoFilterFavoritesOnly
+                                ? 'bg-amber-400 text-slate-950 font-semibold'
+                                : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            <Star className={`w-3 h-3 ${photoFilterFavoritesOnly ? 'fill-current' : 'text-amber-400'}`} />
+                            <span>Beste Bilder ({favoritePhotos.length})</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {(activePhotoAlbum || activeMemoryAlbum || photoFilterFavoritesOnly) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedPhotoAlbumKey(null);
+                              setSelectedMemoryAlbumKey(null);
+                              setPhotoFilterFavoritesOnly(false);
+                            }}
+                            className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" />
+                            <span>Alle Alben</span>
+                          </button>
+                        )}
+
+                        {onCouplePhotoAlbumPlaylist && (musicPlaylists.length > 0 || musicItems.length > 0) && (
+                          <div className="inline-flex items-center gap-1.5 min-h-[38px] px-2.5 py-1 rounded-xl bg-[#0B0E14] border border-slate-700 text-xs">
+                            <Music className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <select
+                              aria-label="Soundtrack-Playlist mit Diashow koppeln"
+                              value={activeCoupledMusicId}
+                              onChange={(e) =>
+                                onCouplePhotoAlbumPlaylist(
+                                  activePhotoContextTitle,
+                                  e.target.value || null
+                                )
+                              }
+                              className="bg-transparent text-xs text-slate-100 focus:outline-none max-w-[165px] sm:max-w-[210px] truncate cursor-pointer"
+                            >
+                              <option value="" className="bg-[#121722] text-slate-300">
+                                Soundtrack koppeln…
+                              </option>
+                              {musicItems.length > 0 && (
+                                <option value="random_all" className="bg-[#121722] text-slate-100">
+                                  Zufällige NAS-Musik ({musicItems.length})
+                                </option>
+                              )}
+                              {musicPlaylists.map((pl) => (
+                                <option
+                                  key={pl.id}
+                                  value={`playlist:${pl.id}`}
+                                  className="bg-[#121722] text-amber-300"
+                                >
+                                  Playlist: {pl.name} ({pl.itemIds.length})
+                                </option>
+                              ))}
+                              {musicItems.map((tr) => (
+                                <option key={tr.id} value={tr.id} className="bg-[#121722] text-slate-200">
+                                  Titel: {tr.title}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        {onStartPhotoSlideshow && focusedItems.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onStartPhotoSlideshow(
+                                focusedItems,
+                                0,
+                                activePhotoContextTitle,
+                                activeCoupledMusicId || null
+                              )
+                            }
+                            className={`${
+                              displayInfo.isTv ? 'min-h-[44px] px-4 py-2 text-sm' : 'min-h-[38px] px-3.5 py-2 text-xs'
+                            } rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap`}
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            <span>
+                              {activePhotoContextTitle ? 'Album-Diashow starten' : 'Diashow starten'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Automatische Erinnerungs-Alben („Heute vor X Jahren“) */}
+                {!activePhotoAlbum && !activeMemoryAlbum && !photoFilterFavoritesOnly && memoryAlbums.length > 0 && (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="font-display text-sm font-bold text-white flex items-center gap-2">
+                        <Calendar className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>Heute vor X Jahren · Erinnerungs-Alben ({memoryAlbums.length})</span>
+                      </h4>
+                      <span className="text-[11px] text-slate-400">
+                        Automatisch aus Aufnahmedatum &amp; Foto-Ordnern erstellt
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {memoryAlbums.map((mem) => {
+                        const coupledId = resolveCoupledSoundtrackId(mem.title);
+                        return (
+                          <div
+                            key={mem.id}
+                            className="rounded-xl bg-[#121722] border border-slate-800/90 hover:border-amber-400/50 overflow-hidden flex flex-col transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setSelectedMemoryAlbumKey(mem.id)}
+                              className="relative aspect-[16/10] w-full bg-[#0B0E14] overflow-hidden text-left group"
+                            >
+                              <img
+                                src={mem.coverUrl}
+                                alt={mem.title}
+                                referrerPolicy="no-referrer"
+                                loading="lazy"
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              />
+                              <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
+                              <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
+                                <p className="text-[11px] text-amber-300 font-medium truncate tabular-nums">
+                                  {mem.kicker} · {mem.dateRangeLabel} · {mem.photos.length}{' '}
+                                  {mem.photos.length === 1 ? 'Foto' : 'Fotos'}
+                                </p>
+                                <p className="text-sm font-bold text-white truncate">
+                                  {mem.title}
+                                </p>
+                              </div>
+                            </button>
+                            <div className="p-2.5 space-y-2">
+                              {(musicPlaylists.length > 0 || musicItems.length > 0) && onCouplePhotoAlbumPlaylist && (
+                                <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-800 text-[11px]">
+                                  <Music className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                  <select
+                                    aria-label={`Soundtrack für ${mem.title} koppeln`}
+                                    value={coupledId}
+                                    onChange={(e) =>
+                                      onCouplePhotoAlbumPlaylist(mem.title, e.target.value || null)
+                                    }
+                                    className="flex-1 min-w-0 bg-transparent text-slate-200 focus:outline-none truncate cursor-pointer"
+                                  >
+                                    <option value="" className="bg-[#121722] text-slate-300">
+                                      Eigene Musik-Playlist koppeln…
+                                    </option>
+                                    {musicItems.length > 0 && (
+                                      <option value="random_all" className="bg-[#121722] text-slate-100">
+                                        Zufällige NAS-Musik
+                                      </option>
+                                    )}
+                                    {musicPlaylists.map((pl) => (
+                                      <option
+                                        key={pl.id}
+                                        value={`playlist:${pl.id}`}
+                                        className="bg-[#121722] text-amber-300"
+                                      >
+                                        Playlist: {pl.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedMemoryAlbumKey(mem.id)}
+                                  className="flex-1 min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                >
+                                  <Calendar className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                  <span>Erinnerung öffnen</span>
+                                </button>
+                                {onStartPhotoSlideshow && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onStartPhotoSlideshow(
+                                        mem.photos,
+                                        0,
+                                        mem.title,
+                                        coupledId || null
+                                      )
+                                    }
+                                    className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
+                                  >
+                                    <Play className="w-3.5 h-3.5 fill-current" />
+                                    <span>Diashow</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {!activePhotoAlbum && !activeMemoryAlbum && !photoFilterFavoritesOnly && (photoAlbums.length > 0 || favoritePhotos.length > 0) && (
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="font-display text-sm font-bold text-white flex items-center gap-2">
@@ -7516,58 +7834,192 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       </h4>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-                      {photoAlbums.map((album) => (
-                        <div
-                          key={album.id}
-                          className="rounded-xl bg-[#121722] border border-slate-800/90 hover:border-amber-400/50 overflow-hidden flex flex-col transition-colors"
-                        >
+                      {favoritePhotos.length > 0 && (
+                        <div className="rounded-xl bg-[#121722] border border-amber-400/50 overflow-hidden flex flex-col transition-colors">
                           <button
                             type="button"
-                            onClick={() => setSelectedPhotoAlbumKey(album.id)}
+                            onClick={() => setPhotoFilterFavoritesOnly(true)}
                             className="relative aspect-[16/10] w-full bg-[#0B0E14] overflow-hidden text-left group"
                           >
                             <img
-                              src={album.coverUrl}
-                              alt={album.name}
+                              src={resolveEffectiveMediaCoverUrl(favoritePhotos[0])}
+                              alt="Beste Bilder (Favoriten)"
                               referrerPolicy="no-referrer"
                               loading="lazy"
                               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                             />
-                            <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
-                            <div className="absolute bottom-2.5 inset-x-3 flex items-end justify-between gap-2">
-                              <div className="min-w-0">
-                                <p className="text-xs sm:text-sm font-bold text-white truncate">
-                                  {album.name}
-                                </p>
-                                <p className="text-[11px] font-mono text-amber-300 tabular-nums">
-                                  {album.photos.length} {album.photos.length === 1 ? 'Foto' : 'Fotos'}
-                                </p>
-                              </div>
+                            <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent" />
+                            <div className="absolute bottom-2.5 inset-x-3 space-y-0.5">
+                              <p className="text-[11px] font-mono text-amber-300 tabular-nums flex items-center gap-1">
+                                <Star className="w-3 h-3 fill-current" />
+                                <span>Favoriten-Auswahl · {favoritePhotos.length} {favoritePhotos.length === 1 ? 'Foto' : 'Fotos'}</span>
+                              </p>
+                              <p className="text-xs sm:text-sm font-bold text-white truncate">
+                                Beste Bilder (Favoriten)
+                              </p>
                             </div>
                           </button>
-                          <div className="p-2.5 flex items-center gap-2">
+                          <div className="p-2.5 space-y-2">
+                            {(musicPlaylists.length > 0 || musicItems.length > 0) && onCouplePhotoAlbumPlaylist && (
+                              <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0B0E14] border border-slate-800 text-[11px]">
+                                <Music className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                <select
+                                  aria-label="Soundtrack für Beste Bilder koppeln"
+                                  value={resolveCoupledSoundtrackId('Beste Bilder (Favoriten)')}
+                                  onChange={(e) =>
+                                    onCouplePhotoAlbumPlaylist(
+                                      'Beste Bilder (Favoriten)',
+                                      e.target.value || null
+                                    )
+                                  }
+                                  className="flex-1 min-w-0 bg-transparent text-slate-200 focus:outline-none truncate cursor-pointer"
+                                >
+                                  <option value="" className="bg-[#121722] text-slate-300">
+                                    Soundtrack wählen…
+                                  </option>
+                                  {musicItems.length > 0 && (
+                                    <option value="random_all" className="bg-[#121722] text-slate-100">
+                                      Zufällige NAS-Musik
+                                    </option>
+                                  )}
+                                  {musicPlaylists.map((pl) => (
+                                    <option
+                                      key={pl.id}
+                                      value={`playlist:${pl.id}`}
+                                      className="bg-[#121722] text-amber-300"
+                                    >
+                                      Playlist: {pl.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setPhotoFilterFavoritesOnly(true)}
+                                className="flex-1 min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 whitespace-nowrap"
+                              >
+                                <Star className="w-3.5 h-3.5 text-amber-400 shrink-0 fill-current" />
+                                <span>Auswahl öffnen</span>
+                              </button>
+                              {onStartPhotoSlideshow && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onStartPhotoSlideshow(
+                                      favoritePhotos,
+                                      0,
+                                      'Beste Bilder (Favoriten)',
+                                      resolveCoupledSoundtrackId('Beste Bilder (Favoriten)') || null
+                                    )
+                                  }
+                                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
+                                >
+                                  <Play className="w-3.5 h-3.5 fill-current" />
+                                  <span>Diashow</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {photoAlbums.map((album) => {
+                        const coupledId = resolveCoupledSoundtrackId(album.name);
+                        return (
+                          <div
+                            key={album.id}
+                            className="rounded-xl bg-[#121722] border border-slate-800/90 hover:border-amber-400/50 overflow-hidden flex flex-col transition-colors"
+                          >
                             <button
                               type="button"
                               onClick={() => setSelectedPhotoAlbumKey(album.id)}
-                              className="flex-1 min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 whitespace-nowrap"
+                              className="relative aspect-[16/10] w-full bg-[#0B0E14] overflow-hidden text-left group"
                             >
-                              <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                              <span>Album öffnen</span>
+                              <img
+                                src={album.coverUrl}
+                                alt={album.name}
+                                referrerPolicy="no-referrer"
+                                loading="lazy"
+                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              />
+                              <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
+                              <div className="absolute bottom-2.5 inset-x-3 flex items-end justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-xs sm:text-sm font-bold text-white truncate">
+                                    {album.name}
+                                  </p>
+                                  <p className="text-[11px] font-mono text-amber-300 tabular-nums">
+                                    {album.photos.length} {album.photos.length === 1 ? 'Foto' : 'Fotos'}
+                                  </p>
+                                </div>
+                              </div>
                             </button>
-                            {onStartPhotoSlideshow && (
-                              <button
-                                type="button"
-                                onClick={() => onStartPhotoSlideshow(album.photos, 0, album.name)}
-                                title={`Diashow für „${album.name}“ starten`}
-                                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
-                              >
-                                <Play className="w-3.5 h-3.5 fill-current" />
-                                <span>Diashow</span>
-                              </button>
-                            )}
+                            <div className="p-2.5 space-y-2">
+                              {(musicPlaylists.length > 0 || musicItems.length > 0) && onCouplePhotoAlbumPlaylist && (
+                                <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0B0E14] border border-slate-800 text-[11px]">
+                                  <Music className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                  <select
+                                    aria-label={`Soundtrack für Album ${album.name} koppeln`}
+                                    value={coupledId}
+                                    onChange={(e) =>
+                                      onCouplePhotoAlbumPlaylist(album.name, e.target.value || null)
+                                    }
+                                    className="flex-1 min-w-0 bg-transparent text-slate-200 focus:outline-none truncate cursor-pointer"
+                                  >
+                                    <option value="" className="bg-[#121722] text-slate-300">
+                                      Soundtrack wählen…
+                                    </option>
+                                    {musicItems.length > 0 && (
+                                      <option value="random_all" className="bg-[#121722] text-slate-100">
+                                        Zufällige NAS-Musik
+                                      </option>
+                                    )}
+                                    {musicPlaylists.map((pl) => (
+                                      <option
+                                        key={pl.id}
+                                        value={`playlist:${pl.id}`}
+                                        className="bg-[#121722] text-amber-300"
+                                      >
+                                        Playlist: {pl.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedPhotoAlbumKey(album.id)}
+                                  className="flex-1 min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                >
+                                  <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                  <span>Album öffnen</span>
+                                </button>
+                                {onStartPhotoSlideshow && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onStartPhotoSlideshow(
+                                        album.photos,
+                                        0,
+                                        album.name,
+                                        coupledId || null
+                                      )
+                                    }
+                                    title={`Diashow für „${album.name}“ starten`}
+                                    className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
+                                  >
+                                    <Play className="w-3.5 h-3.5 fill-current" />
+                                    <span>Diashow</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -8888,17 +9340,54 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       </button>
                     )}
 
+                    {selectedMedia.kind === 'image' && onToggleFavoritePhoto && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleFavoritePhoto(selectedMedia.id)}
+                        aria-pressed={favoritePhotoSet.has(selectedMedia.id)}
+                        className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                          favoritePhotoSet.has(selectedMedia.id)
+                            ? 'bg-amber-400/20 border-amber-400 text-amber-300 hover:bg-amber-400/30'
+                            : 'bg-[#0B0E14] border-slate-700 text-slate-200 hover:border-amber-400/60 hover:text-white'
+                        }`}
+                      >
+                        <Star
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            favoritePhotoSet.has(selectedMedia.id) ? 'fill-current text-amber-400' : ''
+                          }`}
+                        />
+                        <span>
+                          {favoritePhotoSet.has(selectedMedia.id)
+                            ? 'Bestes Bild (Favorit)'
+                            : 'Als Favorit markieren'}
+                        </span>
+                      </button>
+                    )}
+
                     {selectedMedia.kind === 'image' && onStartPhotoSlideshow && (
                       <button
                         type="button"
                         onClick={() => {
-                          const targetList = activePhotoAlbum ? activePhotoAlbum.photos : images;
+                          const targetList = activeMemoryAlbum
+                            ? activeMemoryAlbum.photos
+                            : activePhotoAlbum
+                              ? activePhotoAlbum.photos
+                              : photoFilterFavoritesOnly
+                                ? favoritePhotos
+                                : images;
                           const idx = targetList.findIndex((img) => img.id === selectedMedia.id);
+                          const albName =
+                            activeMemoryAlbum?.title ??
+                            activePhotoAlbum?.name ??
+                            (photoFilterFavoritesOnly
+                              ? 'Beste Bilder (Favoriten)'
+                              : extractPhotoAlbumFolder(selectedMedia).albumName);
                           setSelectedMediaId(null);
                           onStartPhotoSlideshow(
                             targetList.length > 0 ? targetList : [selectedMedia],
                             Math.max(0, idx),
-                            activePhotoAlbum?.name ?? extractPhotoAlbumFolder(selectedMedia).albumName
+                            albName,
+                            resolveCoupledSoundtrackId(albName) || null
                           );
                         }}
                         className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-amber-400/50 hover:bg-amber-400/15 text-amber-300 text-xs font-medium flex items-center gap-1.5 transition-colors"
