@@ -83,7 +83,38 @@ const SCOPE_CHOICE_LABELS: Record<CalendarNotificationScope, string> = {
 };
 
 type CalendarTab = 'all' | 'nas' | 'favorites' | 'available';
-type CalendarDisplayFilter = 'all' | 'new_series' | 'new_seasons' | 'new_episodes';
+type CalendarDisplayScope = 'all' | 'favorites';
+type CalendarDisplayCategoryKey = 'newSeries' | 'newSeasons' | 'newEpisodes';
+
+interface CalendarCategoryDisplaySettings {
+  newSeries: CalendarDisplayScope;
+  newSeasons: CalendarDisplayScope;
+  newEpisodes: CalendarDisplayScope;
+}
+
+const CALENDAR_DISPLAY_STORAGE_KEY = 'entencenter_series_calendar_display_scopes_v1';
+
+const DEFAULT_CALENDAR_DISPLAY_SETTINGS: CalendarCategoryDisplaySettings = {
+  newSeries: 'all',
+  newSeasons: 'all',
+  newEpisodes: 'all',
+};
+
+function readStoredCalendarDisplaySettings(): CalendarCategoryDisplaySettings {
+  if (typeof window === 'undefined') return { ...DEFAULT_CALENDAR_DISPLAY_SETTINGS };
+  try {
+    const raw = window.localStorage.getItem(CALENDAR_DISPLAY_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_CALENDAR_DISPLAY_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<CalendarCategoryDisplaySettings>;
+    return {
+      newSeries: parsed?.newSeries === 'favorites' ? 'favorites' : 'all',
+      newSeasons: parsed?.newSeasons === 'favorites' ? 'favorites' : 'all',
+      newEpisodes: parsed?.newEpisodes === 'favorites' ? 'favorites' : 'all',
+    };
+  } catch {
+    return { ...DEFAULT_CALENDAR_DISPLAY_SETTINGS };
+  }
+}
 
 function getSeriesFetchMethodLabel(method?: SeriesCalendarResponse['fetchMethod']): string {
   switch (method) {
@@ -126,11 +157,30 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   const [savingNotifMode, setSavingNotifMode] = useState(false);
   const [showSources, setShowSources] = useState(false);
   const [tab, setTab] = useState<CalendarTab>('all');
-  const [displayFilter, setDisplayFilter] = useState<CalendarDisplayFilter>('all');
+  const [displaySettings, setDisplaySettings] = useState<CalendarCategoryDisplaySettings>(() =>
+    readStoredCalendarDisplaySettings()
+  );
   const [providerFilter, setProviderFilter] = useState<'Alle' | StreamingProviderDE>('Alle');
-  const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [selectedReleaseId, setSelectedReleaseId] = useState<string | null>(null);
+
+  const updateCategoryDisplayScope = (
+    category: CalendarDisplayCategoryKey,
+    scope: CalendarDisplayScope
+  ) => {
+    setDisplaySettings((prev) => {
+      if (prev[category] === scope) return prev;
+      const next = { ...prev, [category]: scope };
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem(CALENDAR_DISPLAY_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // Speicherfehler ignorieren
+        }
+      }
+      return next;
+    });
+  };
 
   const [showAddForm, setShowAddForm] = useState(false);
   const [newTitle, setNewTitle] = useState('');
@@ -170,19 +220,19 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       if (tab === 'nas' && !rel.nasMatch.availableOnNas && !rel.nasMatch.matched) return false;
       if (tab === 'favorites' && !rel.favorite.isFavorite) return false;
       if (tab === 'available' && !rel.isAvailableNow) return false;
-      if (onlyFavorites && !rel.favorite.isFavorite) return false;
       if (providerFilter !== 'Alle' && rel.provider !== providerFilter) return false;
-      if (displayFilter !== 'all') {
-        const isNewSeries = rel.seasonNumber === 1 && rel.episodeNumber <= 1;
-        const isNewSeason =
-          rel.seasonNumber > 1 && (rel.isSeasonPremiere || rel.episodeNumber <= 1);
-        if (displayFilter === 'new_series' && !isNewSeries) return false;
-        if (displayFilter === 'new_seasons' && !isNewSeason) return false;
-        if (displayFilter === 'new_episodes' && (isNewSeries || isNewSeason)) return false;
-      }
+      const isNewSeries = rel.seasonNumber === 1 && rel.episodeNumber <= 1;
+      const isNewSeason =
+        !isNewSeries && rel.seasonNumber > 1 && (rel.isSeasonPremiere || rel.episodeNumber <= 1);
+      const categoryScope = isNewSeries
+        ? displaySettings.newSeries
+        : isNewSeason
+          ? displaySettings.newSeasons
+          : displaySettings.newEpisodes;
+      if (categoryScope === 'favorites' && !rel.favorite.isFavorite) return false;
       return true;
     });
-  }, [windowedReleases, tab, displayFilter, onlyFavorites, providerFilter]);
+  }, [windowedReleases, tab, displaySettings, providerFilter]);
 
   const stats = useMemo(() => {
     const matched = windowedReleases.filter(
@@ -614,8 +664,8 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       </div>
 
       {/* Filterleiste + Manuell-Hinzufügen-Button */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
+      <div className="space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-1 p-1 bg-[#121722] border border-slate-800/80 rounded-lg w-fit">
             {(
               [
@@ -640,77 +690,103 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
             ))}
           </div>
 
-          <label className="flex items-center gap-2 text-xs text-slate-400">
-            <span>Anzeigen:</span>
-            <select
-              aria-label="Anzeigen"
-              value={displayFilter}
-              onChange={(e) =>
-                setDisplayFilter(e.target.value as CalendarDisplayFilter)
-              }
-              className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="flex items-center gap-2 text-xs text-slate-400">
+              <span>Anbieter &amp; Sender:</span>
+              <select
+                value={providerFilter}
+                onChange={(e) =>
+                  setProviderFilter(e.target.value as 'Alle' | StreamingProviderDE)
+                }
+                className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[250px]"
+              >
+                <option value="Alle">Alle Anbieter &amp; Sender</option>
+                {GERMAN_PROVIDER_GROUPS.map((group) => (
+                  <optgroup key={group.label} label={group.label}>
+                    {group.providers.map((p) => {
+                      const count = providerCounts.get(p) ?? 0;
+                      return (
+                        <option key={p} value={p}>
+                          {count > 0 ? `${p} (${count})` : p}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+
+            <button
+              type="button"
+              onClick={() => setShowAddForm((prev) => !prev)}
+              className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
-              <option value="all">Alle</option>
-              <option value="new_series">Nur neue Serien</option>
-              <option value="new_seasons">Nur neue Staffeln</option>
-              <option value="new_episodes">Nur neue Folgen</option>
-            </select>
-          </label>
+              {showAddForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+              <span>{showAddForm ? 'Schließen' : 'Serie manuell hinzufügen'}</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            aria-pressed={onlyFavorites}
-            onClick={() => setOnlyFavorites((prev) => !prev)}
-            className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              onlyFavorites
-                ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
-                : 'bg-[#121722] border-slate-800/80 text-slate-300 hover:border-slate-700 hover:text-white'
-            }`}
-          >
-            <Star
-              className={`w-3.5 h-3.5 ${
-                onlyFavorites ? 'fill-amber-400 text-amber-400' : 'text-amber-400'
-              }`}
-            />
-            <span>Nur Favoriten</span>
-            <span className="tabular-nums opacity-80">({stats.favorites})</span>
-          </button>
-
-          <label className="flex items-center gap-2 text-xs text-slate-400">
-            <span>Anbieter &amp; Sender:</span>
-            <select
-              value={providerFilter}
-              onChange={(e) =>
-                setProviderFilter(e.target.value as 'Alle' | StreamingProviderDE)
-              }
-              className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400 max-w-[250px]"
-            >
-              <option value="Alle">Alle Anbieter &amp; Sender</option>
-              {GERMAN_PROVIDER_GROUPS.map((group) => (
-                <optgroup key={group.label} label={group.label}>
-                  {group.providers.map((p) => {
-                    const count = providerCounts.get(p) ?? 0;
-                    return (
-                      <option key={p} value={p}>
-                        {count > 0 ? `${p} (${count})` : p}
-                      </option>
-                    );
-                  })}
-                </optgroup>
-              ))}
-            </select>
-          </label>
-
-          <button
-            type="button"
-            onClick={() => setShowAddForm((prev) => !prev)}
-            className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-          >
-            {showAddForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-            <span>{showAddForm ? 'Schließen' : 'Serie manuell hinzufügen'}</span>
-          </button>
+        {/* Anzeigen: Separate Anzeigeabfrage pro Kategorie */}
+        <div
+          role="group"
+          aria-label="Anzeigen"
+          className="p-3 bg-[#121722] border border-slate-800/80 rounded-xl flex flex-col lg:flex-row lg:items-center gap-3"
+        >
+          <span className="text-xs font-semibold text-slate-300 shrink-0 px-1">
+            Anzeigen:
+          </span>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1">
+            {(
+              [
+                { key: 'newSeries', label: 'Neue Serien' },
+                { key: 'newSeasons', label: 'Neue Staffeln' },
+                { key: 'newEpisodes', label: 'Neue Folgen' },
+              ] as const
+            ).map((category) => {
+              const currentScope = displaySettings[category.key];
+              return (
+                <div
+                  key={category.key}
+                  className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800/90 flex items-center justify-between gap-2"
+                >
+                  <span className="text-xs font-medium text-white truncate">
+                    {category.label}
+                  </span>
+                  <div
+                    role="radiogroup"
+                    aria-label={`${category.label} anzeigen`}
+                    className="flex items-center gap-1 shrink-0"
+                  >
+                    {(
+                      [
+                        { value: 'all', label: 'Alles' },
+                        { value: 'favorites', label: 'Nur Favoriten' },
+                      ] as const
+                    ).map((option) => {
+                      const active = currentScope === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => updateCategoryDisplayScope(category.key, option.value)}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-amber-400 text-slate-950 font-semibold'
+                              : 'bg-[#121722] border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
 
