@@ -9314,6 +9314,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     let nextCurSeason = initialSeason;
     let nextCurEpisode = initialEpisode;
     let nextCurTitle = resolvedEpTitle;
+    let seriesAdvancedToNextEp = false;
     if (media.kind === 'series') {
       if (isCompleted95) {
         watchedSet.add(initialEpKey);
@@ -9321,10 +9322,13 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
           (ep) => !watchedSet.has(formatEpisodeKey(ep.season, ep.episode))
         );
         if (nextUnwatched) {
+          seriesAdvancedToNextEp =
+            nextUnwatched.season !== initialSeason || nextUnwatched.episode !== initialEpisode;
           nextCurSeason = nextUnwatched.season;
           nextCurEpisode = nextUnwatched.episode;
           nextCurTitle = nextUnwatched.title;
         } else {
+          seriesAdvancedToNextEp = true;
           nextCurEpisode = initialEpisode + 1;
         }
       }
@@ -9344,9 +9348,15 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       }
     }
     const normalizedWatchedMin =
-      media.kind !== 'series' && isCompleted95
-        ? effectiveDur
-        : Math.max(0, Math.min(effectiveDur, watchedMinutes));
+      media.kind === 'series'
+        ? seriesAdvancedToNextEp
+          ? 0
+          : isCompleted95
+            ? effectiveDur
+            : Math.max(0, Math.min(effectiveDur, watchedMinutes))
+        : isCompleted95
+          ? effectiveDur
+          : Math.max(0, Math.min(effectiveDur, watchedMinutes));
     entry = {
       username,
       mediaId: media.id,
@@ -9435,8 +9445,11 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
           entry.currentSeason = nextUnwatched.season;
           entry.currentEpisode = nextUnwatched.episode;
           entry.currentEpisodeTitle = nextUnwatched.title;
+          const nextEpKey = formatEpisodeKey(nextUnwatched.season, nextUnwatched.episode);
+          entry.watchedMinutes = entry.episodeWatches?.[nextEpKey]?.watchedMinutes ?? 0;
         } else {
           entry.currentEpisode = curE + 1;
+          entry.watchedMinutes = 0;
         }
       }
       entry.watchedEpisodeKeys = Array.from(watchedSet);
@@ -9471,11 +9484,15 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     watchedMinutes: entry.watchedMinutes,
     episodesWatched: entry.episodesWatched,
   });
-  broadcastNasStatus('nas:history_updated');
+  broadcastNasStatus('nas:history_updated', username);
 
   // Sync calendar & auto-favorites after watch update
   const calendarSync = syncCalendarAndAlerts(username);
-  res.json({ entry, ...calendarSync });
+  res.json({
+    entry,
+    historyUpdatedAt: getServerHistoryUpdatedAt(username),
+    ...calendarSync,
+  });
 });
 
 // Mark a movie, whole series, or individual episode as watched / unwatched on NAS
@@ -9836,7 +9853,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
     dateMode: dateMode ?? (watched ? 'now' : undefined),
     watchedAt: watched ? resolvedWatchedAt : undefined,
   });
-  broadcastNasStatus('nas:history_updated');
+  broadcastNasStatus('nas:history_updated', username);
 
   const calendarSync = syncCalendarAndAlerts(username);
   res.json({ ok: true, ...calendarSync });
@@ -17700,8 +17717,30 @@ function broadcastToUserSockets(
 }
 
 let serverCatalogUpdatedAt = new Date().toISOString();
-const serverHistoryUpdatedAtByUser = new Map<string, string>();
+const serverHistoryUpdatedAtByUser = new Map<string, string | null>();
 const serverPreferencesUpdatedAtByUser = new Map<string, string | null>();
+
+function getServerHistoryUpdatedAt(username?: string): string | null {
+  if (!username) return null;
+  if (serverHistoryUpdatedAtByUser.has(username)) {
+    return serverHistoryUpdatedAtByUser.get(username) ?? null;
+  }
+  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  let latestMs = 0;
+  let latestIso: string | null = null;
+  for (const w of history.watches) {
+    if (w.username !== username) continue;
+    const candidate = w.updatedAt || w.lastWatchedAt;
+    if (!candidate) continue;
+    const ms = Date.parse(candidate);
+    if (Number.isFinite(ms) && ms >= latestMs) {
+      latestMs = ms;
+      latestIso = candidate;
+    }
+  }
+  serverHistoryUpdatedAtByUser.set(username, latestIso);
+  return latestIso;
+}
 
 function getServerPreferencesUpdatedAt(username?: string): string | null {
   if (!username) return null;
@@ -17739,7 +17778,7 @@ function buildNasStatusPayload(username?: string) {
     mountPath: pathSettings.vaultBasePath,
     catalogCount: catalog.length,
     catalogUpdatedAt: serverCatalogUpdatedAt,
-    historyUpdatedAt: username ? (serverHistoryUpdatedAtByUser.get(username) ?? null) : null,
+    historyUpdatedAt: getServerHistoryUpdatedAt(username),
     preferencesUpdatedAt: getServerPreferencesUpdatedAt(username),
     syncMode: settings.syncMode,
     lastScanTimestamp: settings.lastScanTimestamp,

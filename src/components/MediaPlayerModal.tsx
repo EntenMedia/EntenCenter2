@@ -166,6 +166,7 @@ import {
   normalizeEqualizerPresetId,
   normalizePlayerNightMode,
   probeExternalStreamCorsSupport,
+  releaseMediaAudioGraph,
   resolveEqualizerGains,
   setDesiredEqualizerGainsForElement,
   setDesiredNightModeForElement,
@@ -563,15 +564,23 @@ export interface MiniPlayerLiveState {
 
 interface MediaPlayerModalProps {
   item: NasMediaItem;
+  playbackInstanceKey?: number;
   queue: PlaybackQueueItem[];
   libraryItems: NasMediaItem[];
   onClose: () => void;
-  onPlaybackEnded: () => void;
+  onPlaybackEnded: (allowAutoAdvance?: boolean) => void;
   onSyncProgress: (
     mediaId: string,
     watchedMinutes: number,
     incrementEpisode?: boolean,
-    options?: { keepPlayerOpen?: boolean; completed?: boolean }
+    options?: {
+      keepPlayerOpen?: boolean;
+      completed?: boolean;
+      season?: number;
+      episode?: number;
+      episodeTitle?: string;
+      keepalive?: boolean;
+    }
   ) => Promise<void>;
   onPlayNext: () => void;
   onPlayPrevious?: () => void;
@@ -669,6 +678,7 @@ let activePlayerHistoryToken: string | null = null;
 
 export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   item,
+  playbackInstanceKey = 0,
   queue,
   libraryItems,
   onClose,
@@ -761,16 +771,25 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setLocalPreferences({
       ...DEFAULT_USER_PREFERENCES,
       ...preferences,
+      ...(pendingEqPatchRef.current ?? {}),
       playerTvUpscalingEnabled: preferences.playerTvUpscalingEnabled === true,
       playerMobileEnhanceEnabled: preferences.playerMobileEnhanceEnabled === true,
-      playerEqualizerPreset: normalizeEqualizerPresetId(preferences.playerEqualizerPreset),
-      playerEqualizerCustomBands: normalizeEqualizerBands(preferences.playerEqualizerCustomBands),
-      playerTopRow2: normalizePlayerTopRow2(preferences.playerTopRow2),
-      playerTopRow2DisplayMode: normalizePlayerTopRow2DisplayMode(
-        preferences.playerTopRow2DisplayMode
+      playerEqualizerPreset: normalizeEqualizerPresetId(
+        pendingEqPatchRef.current?.playerEqualizerPreset ?? preferences.playerEqualizerPreset
       ),
-      playerEndlessMixEnabled: preferences.playerEndlessMixEnabled !== false,
-      playerReplayGainEnabled: preferences.playerReplayGainEnabled !== false,
+      playerEqualizerCustomBands: normalizeEqualizerBands(
+        pendingEqPatchRef.current?.playerEqualizerCustomBands ?? preferences.playerEqualizerCustomBands
+      ),
+      playerTopRow2: normalizePlayerTopRow2(
+        pendingEqPatchRef.current?.playerTopRow2 ?? preferences.playerTopRow2
+      ),
+      playerTopRow2DisplayMode: normalizePlayerTopRow2DisplayMode(
+        pendingEqPatchRef.current?.playerTopRow2DisplayMode ?? preferences.playerTopRow2DisplayMode
+      ),
+      playerEndlessMixEnabled:
+        (pendingEqPatchRef.current?.playerEndlessMixEnabled ?? preferences.playerEndlessMixEnabled) !== false,
+      playerReplayGainEnabled:
+        (pendingEqPatchRef.current?.playerReplayGainEnabled ?? preferences.playerReplayGainEnabled) !== false,
     });
   }, [preferences]);
 
@@ -1030,6 +1049,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const lastNativeTracksKeyRef = useRef<string>('');
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onUpdatePreferencesRef = useRef(onUpdatePreferences);
+  onUpdatePreferencesRef.current = onUpdatePreferences;
+  const onRefreshMediaUrlRef = useRef(onRefreshMediaUrl);
+  onRefreshMediaUrlRef.current = onRefreshMediaUrl;
+  const eqPersistTimerRef = useRef<number | null>(null);
+  const pendingEqPatchRef = useRef<Partial<UserPreferences> | null>(null);
   const playerHistoryTokenRef = useRef(
     `enten-player-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
@@ -1068,7 +1093,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         curItem.id,
         totalMins,
         curItem.kind === 'series',
-        { keepPlayerOpen: true, completed: true }
+        {
+          keepPlayerOpen: true,
+          completed: true,
+          season: curItem.currentEpisode?.season,
+          episode: curItem.currentEpisode?.episode,
+          episodeTitle: curItem.currentEpisode?.title,
+        }
       ).catch(() => null);
       return true;
     }
@@ -1076,7 +1107,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, []);
 
   const flushPlaybackProgressBeforeExitOrPause = useCallback(
-    (absSec: number) => {
+    (absSec: number, keepalive = false) => {
       const curItem = itemRef.current;
       if (curItem.kind === 'image' || curItem.kind === 'other') return;
       if (maybeCheck95Completion(absSec)) return;
@@ -1085,11 +1116,35 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         lastFlushedClockMinRef.current = curMin;
         void onSyncProgressRef.current(curItem.id, curMin, false, {
           keepPlayerOpen: true,
+          season: curItem.currentEpisode?.season,
+          episode: curItem.currentEpisode?.episode,
+          episodeTitle: curItem.currentEpisode?.title,
+          keepalive,
         }).catch(() => null);
       }
     },
     [maybeCheck95Completion]
   );
+
+  useEffect(() => {
+    if (item.kind === 'image' || item.kind === 'other') return;
+    const handleVisibilityOrPageHide = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, true);
+      }
+    };
+    const handlePageHide = () => {
+      flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, true);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrPageHide);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrPageHide);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+    };
+  }, [flushPlaybackProgressBeforeExitOrPause, item.kind]);
 
   const updatePlaybackClock = useCallback(
     (absSecRaw: number) => {
@@ -1199,6 +1254,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         if (!el) return;
         try {
           el.pause();
+          releaseMediaAudioGraph(el);
           if ('srcObject' in el && el.srcObject) {
             el.srcObject = null;
           }
@@ -1210,6 +1266,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
       };
 
+      if (previewSeekTimerRef.current !== null) {
+        window.clearTimeout(previewSeekTimerRef.current);
+        previewSeekTimerRef.current = null;
+      }
       releaseHtmlMedia(videoElRef.current);
       releaseHtmlMedia(audioElRef.current);
       if (releaseInstance) {
@@ -1672,37 +1732,39 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
   }, [smartHomeState, isCastConnected, isLocalStoppedForCast]);
 
-  const refreshLiveStreamUrl = useCallback(
-    async (force = false): Promise<string | undefined> => {
-      let fresh: string | undefined;
-      if (onRefreshMediaUrl) {
-        try {
-          fresh = await onRefreshMediaUrl(item);
-        } catch {
-          fresh = undefined;
-        }
+  const refreshLiveStreamUrl = useCallback(async (force = false): Promise<string | undefined> => {
+    const curItem = itemRef.current;
+    let fresh: string | undefined;
+    if (onRefreshMediaUrlRef.current) {
+      try {
+        fresh = await onRefreshMediaUrlRef.current(curItem);
+      } catch {
+        fresh = undefined;
       }
-      if (!fresh) {
-        fresh = resolveFallbackUrlFromBuffer(item, force);
-      }
-      if (!isMountedRef.current || isStoppingOrClosingRef.current) {
-        return undefined;
-      }
-      if (fresh && fresh.trim()) {
-        const cleanFresh = fresh.trim();
-        setResolvedMediaUrl(cleanFresh);
-        return cleanFresh;
-      }
+    }
+    if (!fresh) {
+      fresh = resolveFallbackUrlFromBuffer(curItem, force);
+    }
+    if (!isMountedRef.current || isStoppingOrClosingRef.current) {
       return undefined;
-    },
-    [item, onRefreshMediaUrl]
-  );
+    }
+    if (fresh && fresh.trim()) {
+      const cleanFresh = fresh.trim();
+      setResolvedMediaUrl(cleanFresh);
+      return cleanFresh;
+    }
+    return undefined;
+  }, []);
 
   // Wiedergabestatus sauber zurücksetzen, wenn Datei/Folge wechselt
   useEffect(() => {
-    const mediaKey = `${item.id}::${item.nasPath}::${item.mediaUrl ?? ''}`;
+    const mediaKey = `${playbackInstanceKey}::${item.id}::${item.nasPath}::${item.mediaUrl ?? ''}`;
     if (lastPlaybackKeyRef.current === mediaKey) return;
     lastPlaybackKeyRef.current = mediaKey;
+    if (previewSeekTimerRef.current !== null) {
+      window.clearTimeout(previewSeekTimerRef.current);
+      previewSeekTimerRef.current = null;
+    }
     const startAt =
       item.totalDurationMinutes > 0 && item.watchedMinutes >= item.totalDurationMinutes * 0.95
         ? 0
@@ -1790,7 +1852,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setSubtitleSearchNotice(null);
     autoFinishedPathRef.current = null;
     completed95KeyRef.current = null;
-    lastFlushedClockMinRef.current = startAt;
+    lastFlushedClockMinRef.current = startAtRoundedMin;
     setControlsVisible(true);
 
     // Einzelbild-Zoom & Drehung zurücksetzen bei Medienwechsel
@@ -1824,11 +1886,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           episodeTitle: item.currentEpisode?.title,
           status: 'playing',
           positionSec: startAt * 60,
-          playbackRate: smartHomeState?.playbackRate ?? 1,
+          playbackRate: smartPlaybackRateRef.current ?? 1,
         });
       }
     }
-  }, [item, onRefreshMediaUrl, refreshLiveStreamUrl, smartHomeState?.playbackRate]);
+  }, [item, playbackInstanceKey, refreshLiveStreamUrl]);
 
   const smartVolume = Math.max(0, Math.min(100, smartHomeState?.volume ?? 70));
   const smartMuted = (smartHomeState?.muted ?? false) || localMuted;
@@ -1880,8 +1942,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   // EXIF-Infos für Einzelbild abrufen
   useEffect(() => {
-    setPhotoExif(item.exif ?? null);
-    if (!isSinglePhotoView || !authToken || isLocalFallbackToken(authToken)) {
+    const cachedExif = itemRef.current.exif ?? null;
+    setPhotoExif(cachedExif);
+    if (
+      !isSinglePhotoView ||
+      !authToken ||
+      isLocalFallbackToken(authToken) ||
+      (cachedExif && Object.keys(cachedExif).length > 0)
+    ) {
       setPhotoExifLoading(false);
       return;
     }
@@ -1906,7 +1974,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isSinglePhotoView, item.id, item.exif, authToken]);
+  }, [isSinglePhotoView, item.id, authToken]);
 
   // Liedtexte (.lrc/.txt/ID3) für Musik abrufen
   useEffect(() => {
@@ -2531,17 +2599,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       lastCastLoadedKeyRef.current = null;
       return;
     }
-    const castKey = `${item.id}::${item.nasPath}::${item.mediaUrl ?? ''}`;
+    const curItem = itemRef.current;
+    const castKey = `${playbackInstanceKey}::${curItem.id}::${curItem.nasPath}::${curItem.mediaUrl ?? ''}`;
     if (lastCastLoadedKeyRef.current === castKey) return;
     lastCastLoadedKeyRef.current = castKey;
-    void loadItemOnChromecast(item, initialStartMinRef.current).then((loaded) => {
+    void loadItemOnChromecast(curItem, initialStartMinRef.current).then((loaded) => {
       if (loaded) {
         setCastMessage(
           `Wird auf ${castDeviceNameRef.current ?? 'Chromecast'} wiedergegeben.`
         );
       }
     });
-  }, [isCastConnected, item]);
+  }, [
+    isCastConnected,
+    playbackInstanceKey,
+    item.id,
+    item.nasPath,
+    item.mediaUrl,
+    item.currentEpisode?.season,
+    item.currentEpisode?.episode,
+  ]);
 
   const quickAddMedia = useMemo(
     () => libraryItems.find((m) => m.id === quickAddMediaId) ?? libraryItems[0] ?? null,
@@ -2615,6 +2692,21 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     maybeCheck95Completion,
   ]);
 
+  // Periodische Fortschritts-Synchronisation während aktiver Wiedergabe (damit Tablet/Andere Geräte zeitnah aktualisieren)
+  useEffect(() => {
+    if (!isPlaying || item.kind === 'image' || item.kind === 'other') return;
+    const syncIntervalMs = batterySaverReducePolling ? 30000 : 15000;
+    const id = window.setInterval(() => {
+      flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, false);
+    }, syncIntervalMs);
+    return () => window.clearInterval(id);
+  }, [
+    isPlaying,
+    item.kind,
+    batterySaverReducePolling,
+    flushPlaybackProgressBeforeExitOrPause,
+  ]);
+
   // Bei Ende der Datei: Sleep-Timer, Repeat-One, Warteschlange oder nächste Episode
   useEffect(() => {
     if (hasRealTimeMedia || !isPlaying || simulatedSec < totalSimulatedSec) {
@@ -2644,9 +2736,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }
       setSyncing(true);
       try {
+        lastFlushedClockMinRef.current = nextEpisode ? item.totalDurationMinutes : clamped;
         await onSyncProgress(item.id, clamped, nextEpisode, {
           keepPlayerOpen: !nextEpisode,
           completed: nextEpisode || (item.totalDurationMinutes > 0 && clamped >= item.totalDurationMinutes * 0.95),
+          season: item.currentEpisode?.season,
+          episode: item.currentEpisode?.episode,
+          episodeTitle: item.currentEpisode?.title,
         }).catch(() => null);
         setCurrentMin(clamped);
         if (nextEpisode) {
@@ -2663,6 +2759,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     [
       item.id,
       item.totalDurationMinutes,
+      item.currentEpisode?.season,
+      item.currentEpisode?.episode,
+      item.currentEpisode?.title,
       isCastConnected,
       onSyncProgress,
       autoPlayNext,
@@ -3025,9 +3124,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         return;
       }
 
+      const curRealSec = realMediaSecRef.current;
       const resumeSec =
-        realMediaSec > 5
-          ? realMediaSec
+        curRealSec > 5
+          ? curRealSec
           : initialStartSecRef.current > 0
             ? initialStartSecRef.current
             : 0;
@@ -3103,7 +3203,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       mediaCandidates,
       mimeHint,
       nativePlayerAvailable,
-      realMediaSec,
       startNativePlaybackForUrl,
       tryRecoverWithFreshStreamUrl,
     ]
@@ -3238,15 +3337,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
   }, [
     activeMediaUrl,
-    autoPlayNext,
-    handleSaveProgress,
-    item.kind,
     item.nasPath,
-    item.totalDurationMinutes,
     nativePlayerAvailable,
-    onPlaybackEnded,
-    onPlayNext,
-    queue.length,
     tryRecoverWithFreshStreamUrl,
     updatePlaybackClock,
   ]);
@@ -3490,6 +3582,24 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     return () => window.cancelAnimationFrame(rafId);
   }, [activeSheet]);
 
+  const canAdvanceToNextRef = useRef(false);
+  const seekForwardSecRef = useRef(seekForwardSec);
+  seekForwardSecRef.current = seekForwardSec;
+  const seekBackwardSecRef = useRef(seekBackwardSec);
+  seekBackwardSecRef.current = seekBackwardSec;
+  const wakeControlsRef = useRef(wakeControls);
+  wakeControlsRef.current = wakeControls;
+  const handleTogglePlayPauseRef = useRef(handleTogglePlayPause);
+  handleTogglePlayPauseRef.current = handleTogglePlayPause;
+  const handleSeekRelativeRef = useRef(handleSeekRelative);
+  handleSeekRelativeRef.current = handleSeekRelative;
+  const handleTakeScreenshotRef = useRef(handleTakeScreenshot);
+  handleTakeScreenshotRef.current = handleTakeScreenshot;
+  const handleRotatePhotoRef = useRef(handleRotatePhoto);
+  handleRotatePhotoRef.current = handleRotatePhoto;
+  const handlePhotoZoomChangeRef = useRef(handlePhotoZoomChange);
+  handlePhotoZoomChangeRef.current = handlePhotoZoomChange;
+
   // Tastatur- und TV-Fernbedienungs-Steuerung (D-Pad / Enter / Space / Seek / Hardware-Medientasten)
   useEffect(() => {
     const KEY_TO_DIRECTION: Record<string, SpatialDirection> = {
@@ -3539,13 +3649,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           if (
             isTvRemoteMode &&
             isRangeSlider &&
-            activeSheet === 'none' &&
+            activeSheetStateRef.current === 'none' &&
             (direction === 'left' || direction === 'right') &&
-            item.kind !== 'image'
+            itemRef.current.kind !== 'image'
           ) {
             e.preventDefault();
-            handleSeekRelative(
-              direction === 'right' ? seekForwardSec : -seekBackwardSec,
+            handleSeekRelativeRef.current(
+              direction === 'right' ? seekForwardSecRef.current : -seekBackwardSecRef.current,
               true
             );
             return;
@@ -3555,12 +3665,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               e.preventDefault();
               return;
             }
-            const scope = activeSheet !== 'none' ? activeSheetRef.current : playerDialogRef.current;
+            const scope =
+              activeSheetStateRef.current !== 'none'
+                ? activeSheetRef.current
+                : playerDialogRef.current;
             if (scope) {
               const next = findNextSpatialElement(activeEl, direction, scope);
               if (next) {
                 e.preventDefault();
-                if (controlsVisibleRef.current) wakeControls();
+                if (controlsVisibleRef.current) wakeControlsRef.current();
                 focusSpatialElement(next, isTvRemoteMode || e.repeat);
               } else if (isTvRemoteMode) {
                 e.preventDefault();
@@ -3573,47 +3686,53 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
       if (e.key === ' ' || e.key === 'MediaPlayPause') {
         e.preventDefault();
-        wakeControls();
-        handleTogglePlayPause();
+        wakeControlsRef.current();
+        handleTogglePlayPauseRef.current();
         return;
       }
 
       if (e.key === 'MediaPlay') {
         e.preventDefault();
-        wakeControls();
-        if (!isPlaying) handleTogglePlayPause();
+        wakeControlsRef.current();
+        if (!isPlayingRef.current) handleTogglePlayPauseRef.current();
         return;
       }
 
       if (e.key === 'MediaPause') {
         e.preventDefault();
-        wakeControls();
-        if (isPlaying) handleTogglePlayPause();
+        wakeControlsRef.current();
+        if (isPlayingRef.current) handleTogglePlayPauseRef.current();
         return;
       }
 
-      if (e.key === 'MediaFastForward' && item.kind !== 'image') {
+      if (e.key === 'MediaFastForward' && itemRef.current.kind !== 'image') {
         e.preventDefault();
-        handleSeekRelative(seekForwardSec, !isTvRemoteMode || controlsVisibleRef.current);
+        handleSeekRelativeRef.current(
+          seekForwardSecRef.current,
+          !isTvRemoteMode || controlsVisibleRef.current
+        );
         return;
       }
 
-      if (e.key === 'MediaRewind' && item.kind !== 'image') {
+      if (e.key === 'MediaRewind' && itemRef.current.kind !== 'image') {
         e.preventDefault();
-        handleSeekRelative(-seekBackwardSec, !isTvRemoteMode || controlsVisibleRef.current);
+        handleSeekRelativeRef.current(
+          -seekBackwardSecRef.current,
+          !isTvRemoteMode || controlsVisibleRef.current
+        );
         return;
       }
 
-      if (e.key === 'MediaTrackNext' && queue.length > 0) {
+      if (e.key === 'MediaTrackNext' && canAdvanceToNextRef.current) {
         e.preventDefault();
-        wakeControls();
+        wakeControlsRef.current();
         void handleAdvanceToNextRef.current();
         return;
       }
 
       // Sheet-scoped D-Pad navigation when Settings / Cast / Tracks / Queue is open
-      if (activeSheet !== 'none' && activeSheetRef.current) {
-        wakeControls();
+      if (activeSheetStateRef.current !== 'none' && activeSheetRef.current) {
+        wakeControlsRef.current();
         if (direction) {
           if (shouldThrottleSpatialRepeat(e)) {
             e.preventDefault();
@@ -3644,17 +3763,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       // 2) Controls visible: Direct seek/shortcut overrides are disabled so all HUD elements can be navigated freely.
       if (isTvRemoteMode && dialogRoot) {
         if (!controlsVisibleRef.current) {
-          if ((direction === 'left' || direction === 'right') && item.kind !== 'image') {
+          if ((direction === 'left' || direction === 'right') && itemRef.current.kind !== 'image') {
             e.preventDefault();
-            handleSeekRelative(
-              direction === 'right' ? seekForwardSec : -seekBackwardSec,
+            handleSeekRelativeRef.current(
+              direction === 'right' ? seekForwardSecRef.current : -seekBackwardSecRef.current,
               false
             );
             return;
           }
           if (direction === 'up' || direction === 'down' || isOkKey) {
             e.preventDefault();
-            wakeControls(true);
+            wakeControlsRef.current(true);
             if (playPauseBtnRef.current) {
               focusSpatialElement(playPauseBtnRef.current, true);
             }
@@ -3664,7 +3783,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
 
         // Controls are visible: keep controls awake and use pure spatial D-Pad navigation
-        wakeControls();
+        wakeControlsRef.current();
         if (direction) {
           if (shouldThrottleSpatialRepeat(e)) {
             e.preventDefault();
@@ -3709,7 +3828,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
       }
 
-      wakeControls();
+      wakeControlsRef.current();
 
       if (direction && dialogRoot) {
         const focusedOtherHudButton =
@@ -3747,9 +3866,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           }
         }
 
-        if (item.kind !== 'image') {
+        if (itemRef.current.kind !== 'image') {
           e.preventDefault();
-          handleSeekRelative(direction === 'right' ? seekForwardSec : -seekBackwardSec);
+          handleSeekRelativeRef.current(
+            direction === 'right' ? seekForwardSecRef.current : -seekBackwardSecRef.current
+          );
           return;
         }
       }
@@ -3762,7 +3883,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
         if (!controlsVisibleRef.current || !focusedInteractive) {
           e.preventDefault();
-          handleTogglePlayPause();
+          handleTogglePlayPauseRef.current();
           if (playPauseBtnRef.current) {
             focusSpatialElement(playPauseBtnRef.current);
           }
@@ -3778,17 +3899,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
       if (e.key === 's' || e.key === 'S') {
         e.preventDefault();
-        void handleTakeScreenshot();
+        void handleTakeScreenshotRef.current();
         return;
       }
 
-      if ((e.key === 'b' || e.key === 'B') && !isSinglePhotoViewRef.current && item.kind !== 'other') {
+      if ((e.key === 'b' || e.key === 'B') && !isSinglePhotoViewRef.current && itemRef.current.kind !== 'other') {
         e.preventDefault();
         void handleQuickBookmarkRef.current();
         return;
       }
 
-      if ((e.key === 'k' || e.key === 'K') && !isSinglePhotoViewRef.current && item.kind !== 'music' && item.kind !== 'other') {
+      if ((e.key === 'k' || e.key === 'K') && !isSinglePhotoViewRef.current && itemRef.current.kind !== 'music' && itemRef.current.kind !== 'other') {
         e.preventDefault();
         setActiveSheet((prev) => (prev === 'chapters' ? 'none' : 'chapters'));
         return;
@@ -3810,22 +3931,22 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (isSinglePhotoViewRef.current) {
         if (e.key === 'r' || e.key === 'R') {
           e.preventDefault();
-          handleRotatePhoto(90);
+          handleRotatePhotoRef.current(90);
           return;
         }
         if (e.key === '+' || e.key === '=') {
           e.preventDefault();
-          handlePhotoZoomChange(photoZoomRef.current + 0.35);
+          handlePhotoZoomChangeRef.current(photoZoomRef.current + 0.35);
           return;
         }
         if (e.key === '-' || e.key === '_') {
           e.preventDefault();
-          handlePhotoZoomChange(photoZoomRef.current - 0.35);
+          handlePhotoZoomChangeRef.current(photoZoomRef.current - 0.35);
           return;
         }
         if (e.key === '0') {
           e.preventDefault();
-          handlePhotoZoomChange(1);
+          handlePhotoZoomChangeRef.current(1);
           setPhotoRotation(0);
           return;
         }
@@ -3836,18 +3957,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       const detail = (ev as CustomEvent<{ action?: string }>).detail;
       const action = detail?.action;
       if (!action) return;
-      wakeControls();
+      wakeControlsRef.current();
       if (action === 'play_pause') {
-        handleTogglePlayPause();
-      } else if (action === 'play' && !isPlaying) {
-        handleTogglePlayPause();
-      } else if (action === 'pause' && isPlaying) {
-        handleTogglePlayPause();
-      } else if (action === 'fast_forward' && item.kind !== 'image') {
-        handleSeekRelative(seekForwardSec);
-      } else if (action === 'rewind' && item.kind !== 'image') {
-        handleSeekRelative(-seekBackwardSec);
-      } else if (action === 'next' && queue.length > 0) {
+        handleTogglePlayPauseRef.current();
+      } else if (action === 'play' && !isPlayingRef.current) {
+        handleTogglePlayPauseRef.current();
+      } else if (action === 'pause' && isPlayingRef.current) {
+        handleTogglePlayPauseRef.current();
+      } else if (action === 'fast_forward' && itemRef.current.kind !== 'image') {
+        handleSeekRelativeRef.current(seekForwardSecRef.current);
+      } else if (action === 'rewind' && itemRef.current.kind !== 'image') {
+        handleSeekRelativeRef.current(-seekBackwardSecRef.current);
+      } else if (action === 'next' && canAdvanceToNextRef.current) {
         void handleAdvanceToNextRef.current();
       }
     };
@@ -3858,22 +3979,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('entencenter-media-key', handleNativeMediaKey);
     };
-  }, [
-    activeSheet,
-    deviceMode,
-    playerDeviceState.isTv,
-    isPlaying,
-    item.kind,
-    queue.length,
-    seekForwardSec,
-    seekBackwardSec,
-    wakeControls,
-    handleTogglePlayPause,
-    handleSeekRelative,
-    handleTakeScreenshot,
-    handleRotatePhoto,
-    handlePhotoZoomChange,
-  ]);
+  }, [deviceMode, playerDeviceState.isTv]);
 
   const getActiveMediaElement = (): HTMLMediaElement | null =>
     isUploadedVideo ? videoElRef.current : isUploadedAudio ? audioElRef.current : null;
@@ -3996,17 +4102,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       item.kind === 'music' &&
       localPreferences.playerEndlessMixEnabled !== false &&
       repeatMode === 'off';
+    const canRepeatPlaylist = repeatMode === 'all';
     if (
       isUploadedAudio &&
       crossfadeSec > 0 &&
-      (queue.length > 0 || canEndlessMixMusic || Boolean(nextLibrarySibling && onPlayLibraryItem))
+      (queue.length > 0 ||
+        canRepeatPlaylist ||
+        canEndlessMixMusic ||
+        Boolean(nextLibrarySibling && onPlayLibraryItem))
     ) {
       startOutgoingAudioFade(Math.min(2.5, crossfadeSec));
     }
-    if (queue.length > 0 || canEndlessMixMusic) {
+    if (queue.length > 0 || canRepeatPlaylist || canEndlessMixMusic) {
       setSyncing(true);
       try {
-        await onSyncProgress(item.id, currentMin, false, { keepPlayerOpen: true });
+        await onSyncProgress(item.id, currentMin, false, {
+          keepPlayerOpen: true,
+          season: item.currentEpisode?.season,
+          episode: item.currentEpisode?.episode,
+          episodeTitle: item.currentEpisode?.title,
+        });
       } finally {
         setSyncing(false);
         onPlayNext();
@@ -4016,7 +4131,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (item.kind === 'series' && nextSeriesEpisode && onPlayDirectEpisode) {
       setSyncing(true);
       try {
-        await onSyncProgress(item.id, currentMin, false, { keepPlayerOpen: true });
+        await onSyncProgress(item.id, currentMin, false, {
+          keepPlayerOpen: true,
+          season: item.currentEpisode?.season,
+          episode: item.currentEpisode?.episode,
+          episodeTitle: item.currentEpisode?.title,
+        });
       } finally {
         setSyncing(false);
         onPlayDirectEpisode(item, nextSeriesEpisode);
@@ -4026,7 +4146,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (nextLibrarySibling && onPlayLibraryItem) {
       setSyncing(true);
       try {
-        await onSyncProgress(item.id, currentMin, false, { keepPlayerOpen: true });
+        await onSyncProgress(item.id, currentMin, false, {
+          keepPlayerOpen: true,
+          season: item.currentEpisode?.season,
+          episode: item.currentEpisode?.episode,
+          episodeTitle: item.currentEpisode?.title,
+        });
       } finally {
         setSyncing(false);
         onPlayLibraryItem(nextLibrarySibling);
@@ -4173,6 +4298,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     return null;
   }, [libraryItems, item.id, item.kind]);
 
+  const endlessMixEnabled = localPreferences.playerEndlessMixEnabled !== false;
+
+  const canAdvanceToNext = Boolean(
+    queue.length > 0 ||
+      repeatMode === 'all' ||
+      (item.kind === 'series' && Boolean(nextSeriesEpisode)) ||
+      (item.kind === 'music' && endlessMixEnabled && repeatMode === 'off') ||
+      Boolean(nextLibrarySibling && onPlayLibraryItem)
+  );
+  canAdvanceToNextRef.current = canAdvanceToNext;
+
   const introWindowStartSec = item.introStartSec ?? 5;
   const introWindowEndSec = item.introEndSec ?? 150;
   const showSkipIntroButton = Boolean(
@@ -4239,16 +4375,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       crossfadeSec <= 0 ||
       !isUploadedAudio ||
       !isPlaying ||
+      !autoPlayNext ||
       isLocalStoppedForCast ||
       repeatMode === 'one'
     ) {
       return;
     }
-    const canAdvanceAudio = queue.length > 0 || repeatMode === 'all';
+    const canAdvanceAudio =
+      queue.length > 0 ||
+      repeatMode === 'all' ||
+      (endlessMixEnabled && repeatMode === 'off');
     if (!canAdvanceAudio || realMediaDurationSec <= crossfadeSec + 3) return;
     const remSec = realMediaDurationSec - realMediaSec;
     if (remSec <= crossfadeSec && remSec > 0.2) {
-      const fadeKey = `${item.id}::${item.nasPath}::${activeMediaUrl ?? ''}`;
+      const fadeKey = `${playbackInstanceKey}::${item.id}::${item.nasPath}::${activeMediaUrl ?? ''}`;
       if (crossfadeTriggeredForKeyRef.current === fadeKey) return;
       crossfadeTriggeredForKeyRef.current = fadeKey;
       startOutgoingAudioFade(crossfadeSec);
@@ -4262,7 +4402,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       onPlayNext();
     }
   }, [
+    autoPlayNext,
     crossfadeSec,
+    endlessMixEnabled,
     isUploadedAudio,
     isPlaying,
     isLocalStoppedForCast,
@@ -4270,6 +4412,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     queue.length,
     realMediaDurationSec,
     realMediaSec,
+    playbackInstanceKey,
     item.id,
     item.nasPath,
     item.totalDurationMinutes,
@@ -4471,6 +4614,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
   }, [item.kind, isPlaying, isLocalStoppedForCast]);
 
+  const lastMediaSessionMetaKeyRef = useRef<string>('');
+  const mediaSessionBucket5s = Math.floor(elapsedActiveSec / 5);
   useEffect(() => {
     const subtitleLabel = item.currentEpisode
       ? `S${String(item.currentEpisode.season).padStart(2, '0')}E${String(item.currentEpisode.episode).padStart(2, '0')} · ${item.currentEpisode.title}`
@@ -4487,18 +4632,48 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     });
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
-        navigator.mediaSession.metadata = new MediaMetadata({
-          title: item.title,
-          artist: subtitleLabel,
-          album: item.studio || 'EntenCenter NAS',
-          artwork: activeFrameUrl ? [{ src: activeFrameUrl, sizes: '512x512', type: 'image/jpeg' }] : [],
-        });
+        const metaKey = `${item.id}::${item.title}::${subtitleLabel}::${item.studio ?? ''}::${activeFrameUrl ?? ''}`;
+        if (lastMediaSessionMetaKeyRef.current !== metaKey) {
+          lastMediaSessionMetaKeyRef.current = metaKey;
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: item.title,
+            artist: subtitleLabel,
+            album: item.studio || 'EntenCenter NAS',
+            artwork: activeFrameUrl ? [{ src: activeFrameUrl, sizes: '512x512', type: 'image/jpeg' }] : [],
+          });
+        }
         navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
+        if (
+          typeof navigator.mediaSession.setPositionState === 'function' &&
+          totalActiveSec > 0
+        ) {
+          navigator.mediaSession.setPositionState({
+            duration: totalActiveSec,
+            playbackRate: smartPlaybackRate,
+            position: Math.max(0, Math.min(totalActiveSec, elapsedActiveSec)),
+          });
+        }
       } catch {
         // ignore
       }
     }
-  }, [item, isPlaying, activeFrameUrl, Math.floor(elapsedActiveSec / 5), totalActiveSec]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    item.id,
+    item.title,
+    item.studio,
+    item.director,
+    item.genre,
+    item.kind,
+    item.currentEpisode?.season,
+    item.currentEpisode?.episode,
+    item.currentEpisode?.title,
+    isPlaying,
+    activeFrameUrl,
+    mediaSessionBucket5s,
+    totalActiveSec,
+    smartPlaybackRate,
+  ]);
 
   useEffect(() => {
     const handleSessionAction = (ev: Event) => {
@@ -4629,10 +4804,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     const curItem = itemRef.current;
     if (sleepTimerModeRef.current === 'end_of_item') {
       setIsPlaying(false);
+      lastFlushedClockMinRef.current = curItem.totalDurationMinutes;
       void onSyncProgressRef
         .current(curItem.id, curItem.totalDurationMinutes, curItem.kind === 'series', {
           keepPlayerOpen: true,
           completed: true,
+          season: curItem.currentEpisode?.season,
+          episode: curItem.currentEpisode?.episode,
+          episodeTitle: curItem.currentEpisode?.title,
         })
         .catch(() => null);
       executeSleepTimerExpiry();
@@ -4658,18 +4837,26 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setIsPlaying(false);
     if (curItem.kind === 'series') {
       if (autoPlayNext && queue.length > 0) {
+        lastFlushedClockMinRef.current = curItem.totalDurationMinutes;
         void onSyncProgressRef
           .current(curItem.id, curItem.totalDurationMinutes, true, {
             keepPlayerOpen: true,
             completed: true,
+            season: curItem.currentEpisode?.season,
+            episode: curItem.currentEpisode?.episode,
+            episodeTitle: curItem.currentEpisode?.title,
           })
           .catch(() => null);
         onPlayNext();
       } else if (autoPlayNext && nextSeriesEpisode && onPlayDirectEpisode) {
+        lastFlushedClockMinRef.current = curItem.totalDurationMinutes;
         void onSyncProgressRef
           .current(curItem.id, curItem.totalDurationMinutes, true, {
             keepPlayerOpen: true,
             completed: true,
+            season: curItem.currentEpisode?.season,
+            episode: curItem.currentEpisode?.episode,
+            episodeTitle: curItem.currentEpisode?.title,
           })
           .catch(() => null);
         onPlayDirectEpisode(curItem, nextSeriesEpisode);
@@ -4679,6 +4866,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       return;
     }
 
+    lastFlushedClockMinRef.current = curItem.totalDurationMinutes;
     void onSyncProgressRef
       .current(curItem.id, curItem.totalDurationMinutes, false, {
         keepPlayerOpen: true,
@@ -4688,7 +4876,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (autoPlayNext && queue.length > 0) {
       onPlayNext();
     } else {
-      onPlaybackEnded();
+      onPlaybackEnded(autoPlayNext);
     }
   };
 
@@ -4816,8 +5004,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
   }, [miniPlayerControlRef, handleTogglePlayPause, onPlayPrevious, handleSeekAbsolute, cycleSleepTimerQuick]);
 
+  const lastMiniExportSecRef = useRef<number>(-1);
+  const miniExportSecBucket = minimized
+    ? Math.floor(elapsedActiveSec)
+    : Math.floor(elapsedActiveSec / 5) * 5;
   useEffect(() => {
     if (!onMiniPlayerStateChange) return;
+    lastMiniExportSecRef.current = elapsedActiveSec;
     onMiniPlayerStateChange({
       isPlaying,
       currentSec: elapsedActiveSec,
@@ -4826,10 +5019,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       sleepMode: sleepTimerMode,
       sleepTargetTimeLabel,
     });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     onMiniPlayerStateChange,
+    minimized,
     isPlaying,
-    elapsedActiveSec,
+    miniExportSecBucket,
     totalActiveSec,
     sleepRemainingSec,
     sleepTimerMode,
@@ -5203,7 +5398,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     [equalizerPreset]
   );
   const nightMode: PlayerNightMode = normalizePlayerNightMode(localPreferences.playerNightMode);
-  const endlessMixEnabled = localPreferences.playerEndlessMixEnabled !== false;
   const replayGainEnabled = localPreferences.playerReplayGainEnabled !== false;
   const activeTrackReplayGainDb =
     typeof lyricsData?.replayGainDb === 'number' && Number.isFinite(lyricsData.replayGainDb)
@@ -5302,20 +5496,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const shouldUseAnonymousCorsRef = useRef<boolean>(false);
   shouldUseAnonymousCorsRef.current = shouldUseAnonymousCors;
 
-  const eqPersistTimerRef = useRef<number | null>(null);
-  const pendingEqPatchRef = useRef<Partial<UserPreferences> | null>(null);
-
   const flushPendingEqPersist = useCallback(() => {
     if (eqPersistTimerRef.current !== null) {
       window.clearTimeout(eqPersistTimerRef.current);
       eqPersistTimerRef.current = null;
     }
     const pending = pendingEqPatchRef.current;
-    if (pending && onUpdatePreferences) {
+    if (pending && onUpdatePreferencesRef.current) {
       pendingEqPatchRef.current = null;
-      void onUpdatePreferences(pending);
+      void onUpdatePreferencesRef.current(pending);
     }
-  }, [onUpdatePreferences]);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -5325,7 +5516,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const scheduleEqPersist = useCallback(
     (patch: Partial<UserPreferences>, immediate = false) => {
-      pendingEqPatchRef.current = patch;
+      pendingEqPatchRef.current = {
+        ...(pendingEqPatchRef.current ?? {}),
+        ...patch,
+      };
       if (immediate) {
         flushPendingEqPersist();
         return;
@@ -5365,22 +5559,41 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       setDesiredNightModeForElement(targetEl, nightToApply);
       setDesiredReplayGainForElement(targetEl, rgConfig);
       if (targetEl) {
-        void applyMediaEqualizer(targetEl, activeMediaUrl, gainsToApply, {
-          allowResume,
-          nasBaseUrl: activeNasBaseUrl,
-        });
-        void applyMediaNightMode(targetEl, activeMediaUrl, nightToApply, {
-          allowResume,
-          nasBaseUrl: activeNasBaseUrl,
-        });
-        void applyMediaReplayGain(targetEl, activeMediaUrl, rgConfig, {
-          allowResume,
-          nasBaseUrl: activeNasBaseUrl,
-        }).then(() => {
-          setReplayGainStatus(getReplayGainStatusForElement(targetEl, rgEnabledToApply));
-        });
+        void (async () => {
+          await applyMediaEqualizer(targetEl, activeMediaUrl, gainsToApply, {
+            allowResume,
+            nasBaseUrl: activeNasBaseUrl,
+          });
+          await applyMediaNightMode(targetEl, activeMediaUrl, nightToApply, {
+            allowResume,
+            nasBaseUrl: activeNasBaseUrl,
+          });
+          await applyMediaReplayGain(targetEl, activeMediaUrl, rgConfig, {
+            allowResume,
+            nasBaseUrl: activeNasBaseUrl,
+          });
+          const nextSnap = getReplayGainStatusForElement(targetEl, rgEnabledToApply);
+          setReplayGainStatus((prev) =>
+            prev.enabled === nextSnap.enabled &&
+            prev.active === nextSnap.active &&
+            prev.appliedDb === nextSnap.appliedDb &&
+            prev.source === nextSnap.source &&
+            prev.measuredRmsDbfs === nextSnap.measuredRmsDbfs
+              ? prev
+              : nextSnap
+          );
+        })();
       } else {
-        setReplayGainStatus(getReplayGainStatusForElement(null, rgEnabledToApply));
+        const nextSnap = getReplayGainStatusForElement(null, rgEnabledToApply);
+        setReplayGainStatus((prev) =>
+          prev.enabled === nextSnap.enabled &&
+          prev.active === nextSnap.active &&
+          prev.appliedDb === nextSnap.appliedDb &&
+          prev.source === nextSnap.source &&
+          prev.measuredRmsDbfs === nextSnap.measuredRmsDbfs
+            ? prev
+            : nextSnap
+        );
       }
     },
     [
@@ -5419,16 +5632,38 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       : isUploadedAudio
         ? audioElRef.current
         : null;
-    setReplayGainStatus(getReplayGainStatusForElement(targetEl, replayGainEnabled));
-    if (!replayGainEnabled || !targetEl) return;
-    const intervalMs = activeSheet === 'equalizer' ? 500 : 1800;
+    const syncSnapshot = () => {
+      const nextSnap = getReplayGainStatusForElement(targetEl, replayGainEnabled);
+      setReplayGainStatus((prev) =>
+        prev.enabled === nextSnap.enabled &&
+        prev.active === nextSnap.active &&
+        prev.appliedDb === nextSnap.appliedDb &&
+        prev.source === nextSnap.source &&
+        prev.measuredRmsDbfs === nextSnap.measuredRmsDbfs
+          ? prev
+          : nextSnap
+      );
+    };
+    syncSnapshot();
+    if (!replayGainEnabled || !targetEl || !isPlaying || isLocalStoppedForCast) return;
+    const intervalMs = activeSheet === 'equalizer' ? 600 : 2000;
     const timer = window.setInterval(() => {
-      setReplayGainStatus(getReplayGainStatusForElement(targetEl, replayGainEnabled));
+      if (document.visibilityState === 'hidden') return;
+      syncSnapshot();
     }, intervalMs);
     return () => {
       window.clearInterval(timer);
     };
-  }, [activeSheet, isUploadedAudio, isUploadedVideo, item.id, replayGainEnabled, activeTrackReplayGainDb]);
+  }, [
+    activeSheet,
+    isUploadedAudio,
+    isUploadedVideo,
+    isPlaying,
+    isLocalStoppedForCast,
+    item.id,
+    replayGainEnabled,
+    activeTrackReplayGainDb,
+  ]);
 
   const handleToggleReplayGain = useCallback(() => {
     wakeControls();
@@ -5603,7 +5838,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [authToken, episodeBookmarkKey, item.currentEpisode, item.id, item.kind]);
+  }, [
+    authToken,
+    episodeBookmarkKey,
+    item.currentEpisode?.season,
+    item.currentEpisode?.episode,
+    item.id,
+    item.kind,
+  ]);
 
   const handleAddSceneBookmark = useCallback(
     async (customLabel?: string) => {
@@ -6596,7 +6838,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             <div className="w-full h-full pointer-events-none" aria-hidden="true" />
           ) : (
             <video
-              key={`${activeMediaUrl}::${shouldUseAnonymousCors ? 'cors' : 'nocors'}::${mseFallbackActive ? 'mse' : 'direct'}::${retryNonce}`}
+              key={`${playbackInstanceKey}::${activeMediaUrl}::${shouldUseAnonymousCors ? 'cors' : 'nocors'}::${mseFallbackActive ? 'mse' : 'direct'}::${retryNonce}`}
               ref={videoElRef}
               src={mseFallbackActive ? undefined : activeMediaUrl}
               crossOrigin={shouldUseAnonymousCors ? 'anonymous' : undefined}
@@ -7013,12 +7255,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
         {isUploadedAudio && activeMediaUrl && !isLocalStoppedForCast && (
           <audio
-            key={`${activeMediaUrl}::${shouldUseAnonymousCors ? 'cors' : 'nocors'}::${retryNonce}`}
+            key={`${playbackInstanceKey}::${activeMediaUrl}::${shouldUseAnonymousCors ? 'cors' : 'nocors'}::${retryNonce}`}
             ref={audioElRef}
             src={activeMediaUrl}
             crossOrigin={shouldUseAnonymousCors ? 'anonymous' : undefined}
             autoPlay={!isLocalStoppedForCast}
-            preload="metadata"
+            preload="auto"
             onLoadStart={() => setMediaBuffering(true)}
             onWaiting={() => setMediaBuffering(true)}
             onCanPlay={(e) => {
@@ -7068,7 +7310,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               }
               el.playbackRate = smartPlaybackRate;
               el.muted = smartMuted || shouldMuteLocalForCast;
-              el.volume = Math.max(0, Math.min(1, smartVolume / 100));
+              const baseVol = Math.max(0, Math.min(1, smartVolume / 100));
+              if (
+                incomingFadeUntilMsRef.current > Date.now() &&
+                incomingFadeDurationMsRef.current > 0
+              ) {
+                const remMs = incomingFadeUntilMsRef.current - Date.now();
+                const fadeProgress = Math.max(
+                  0.02,
+                  Math.min(1, 1 - remMs / incomingFadeDurationMsRef.current)
+                );
+                el.volume = baseVol * fadeProgress;
+              } else {
+                el.volume = baseVol;
+              }
               syncEqualizerToActiveElement(false);
             }}
             onTimeUpdate={(e) => {
@@ -7699,7 +7954,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   onMouseMove={(e) =>
                     handleSeekbarHoverMove(e.clientX, e.currentTarget, castScrubberDurationSec)
                   }
-                  onMouseLeave={() => setSeekPreview(null)}
+                  onMouseLeave={() => {
+                    if (previewSeekTimerRef.current !== null) {
+                      window.clearTimeout(previewSeekTimerRef.current);
+                      previewSeekTimerRef.current = null;
+                    }
+                    setSeekPreview(null);
+                  }}
                   onTouchMove={(e) => {
                     const touch = e.touches[0];
                     if (touch) {
@@ -7710,7 +7971,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                       );
                     }
                   }}
-                  onTouchEnd={() => setSeekPreview(null)}
+                  onTouchEnd={() => {
+                    if (previewSeekTimerRef.current !== null) {
+                      window.clearTimeout(previewSeekTimerRef.current);
+                      previewSeekTimerRef.current = null;
+                    }
+                    setSeekPreview(null);
+                  }}
                 >
                   {seekPreview && item.kind !== 'music' && (
                     <div
@@ -8016,9 +8283,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 </div>
               </div>
 
-              {/* Rechts: Nächster (Warteschlange, nächste Folge oder nächster Film / Video / Datei) */}
+              {/* Rechts: Nächster (Warteschlange, Wiederholung, nächste Folge oder nächster Film / Video / Datei) */}
               <div className="flex items-center justify-end gap-2 min-w-0">
                 {(queue.length > 0 ||
+                  repeatMode === 'all' ||
                   (item.kind === 'series' && Boolean(nextSeriesEpisode)) ||
                   (item.kind === 'music' && endlessMixEnabled && repeatMode === 'off') ||
                   Boolean(nextLibrarySibling && onPlayLibraryItem)) && (

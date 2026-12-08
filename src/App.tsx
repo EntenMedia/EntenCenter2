@@ -159,6 +159,7 @@ import {
   type BridgeWatchHistoryRecord,
   addLocalBridgeCollection,
   applyBridgeHistoryRatingsToItems,
+  applyBridgeHistoryWatchStateToItems,
   cleanHostOnly,
   clearPlaybackHandover,
   computeBridgeEffectiveWatchMinutes,
@@ -1847,15 +1848,19 @@ export default function App() {
   const lastKnownCatalogUpdatedAtRef = useRef<string | null>(null);
   const lastKnownHistoryUpdatedAtRef = useRef<string | null>(null);
   const lastKnownPreferencesUpdatedAtRef = useRef<string | null>(null);
+  const hasLoadedInitialServerDataRef = useRef(false);
   const lastLocalPreferencesWriteMsRef = useRef<number>(0);
   const serverPrefsRefreshInFlightRef = useRef(false);
   const silentServerRefreshInFlightRef = useRef(false);
+  const silentServerRefreshQueuedRef = useRef(false);
+  const silentServerRefreshQueuedWatchOnlyRef = useRef(true);
   const silentServerRefreshDeferredTimerRef = useRef<number | null>(null);
   const bridgeRemoteSyncInFlightRef = useRef(false);
   const lastBridgeRemoteSyncAtRef = useRef(0);
   const lastDpadActivityMsRef = useRef(0);
 
   const [activePlayerItem, setActivePlayerItem] = useState<NasMediaItem | null>(null);
+  const [playerLaunchNonce, setPlayerLaunchNonce] = useState<number>(0);
   const [isPlayerMinimized, setIsPlayerMinimized] = useState<boolean>(false);
   const [miniPlayerState, setMiniPlayerState] = useState<MiniPlayerLiveState | null>(null);
   const miniPlayerControlRef = useRef<MiniPlayerControlHandle | null>(null);
@@ -1984,6 +1989,8 @@ export default function App() {
   const recentEndlessMixIdsRef = useRef<string[]>([]);
   const [savedCollections, setSavedCollections] = useState<NasSavedCollection[]>([]);
   const [preferences, setPreferences] = useState<UserPreferences>(() => readStoredPreferences());
+  const preferencesRef = useRef<UserPreferences>(preferences);
+  preferencesRef.current = preferences;
   const preferencesSignatureRef = useRef<string>(buildPreferencesSignature(preferences));
   preferencesSignatureRef.current = buildPreferencesSignature(preferences);
 
@@ -3080,8 +3087,9 @@ export default function App() {
   }, []);
 
   const loadAllNasData = useCallback(
-    async (activeToken: string, options?: { silent?: boolean }) => {
+    async (activeToken: string, options?: { silent?: boolean; watchStateOnly?: boolean }) => {
       const silent = Boolean(options?.silent);
+      const watchStateOnly = Boolean(options?.watchStateOnly);
       const wasFreshLogin = justAuthenticatedLoginRef.current;
       if (wasFreshLogin) {
         justAuthenticatedLoginRef.current = false;
@@ -3665,20 +3673,33 @@ export default function App() {
       }
       const headers = { Authorization: `Bearer ${activeToken}` };
       try {
-        const [libRes, calRes, statRes, syncRes, recRes, prefRes, storageRes, colRes, connRes, statusRes, playlistsRes] =
-          await Promise.all([
-            fetch('/api/nas/library', { headers }),
-            fetch('/api/nas/calendar', { headers }),
-            fetch('/api/nas/statistics', { headers }),
-            fetch('/api/nas/sync/settings', { headers }),
-            fetch('/api/nas/recommendations', { headers }),
-            fetch('/api/nas/preferences', { headers }),
-            fetch('/api/nas/storage', { headers }),
-            fetch('/api/nas/collections', { headers }),
-            fetch('/api/nas/connection', { headers }),
-            fetch('/api/nas/status', { headers }),
-            fetch('/api/nas/playlists', { headers }).catch(() => null),
-          ]);
+        const [
+          libRes,
+          calRes,
+          statRes,
+          syncRes,
+          recRes,
+          prefRes,
+          storageRes,
+          colRes,
+          connRes,
+          statusRes,
+          playlistsRes,
+        ] = await Promise.all([
+          fetch('/api/nas/library', { headers }),
+          fetch('/api/nas/calendar', { headers }),
+          fetch('/api/nas/statistics', { headers }),
+          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/sync/settings', { headers }),
+          fetch('/api/nas/recommendations', { headers }),
+          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/preferences', { headers }),
+          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/storage', { headers }),
+          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/collections', { headers }),
+          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/connection', { headers }),
+          fetch('/api/nas/status', { headers }),
+          watchStateOnly
+            ? Promise.resolve(null)
+            : fetch('/api/nas/playlists', { headers }).catch(() => null),
+        ]);
 
         if (statusRes.ok) {
           const statusPayload = (await statusRes.json().catch(() => null)) as {
@@ -3706,7 +3727,7 @@ export default function App() {
           return;
         }
 
-        if (connRes.ok) {
+        if (connRes && connRes.ok) {
           const connPayload = (await connRes.json().catch(() => null)) as {
             connection?: NasConnectionConfig;
           } | null;
@@ -3768,9 +3789,11 @@ export default function App() {
             };
           });
           setLibraryItems(mappedItems);
+          hasLoadedInitialServerDataRef.current = true;
 
           // Sekundärer TMDB-Fetcher im Hintergrund für NAS-Einträge (nur Admin)
           if (
+            !watchStateOnly &&
             userRoleRef.current === 'admin' &&
             !autoSecondaryEnrichSessionRef.current &&
             !batterySaverPauseSyncRef.current
@@ -3865,19 +3888,19 @@ export default function App() {
           setRecommendations(recData);
         }
 
-        if (prefRes.ok) {
+        if (prefRes && prefRes.ok) {
           const prefData = (await prefRes.json()) as UserPreferences;
           if (Date.now() - lastLocalPreferencesWriteMsRef.current >= 1500) {
             applyRemoteSyncedPreferences(prefData, prefData.updatedAt ?? null);
           }
         }
 
-        if (storageRes.ok) {
+        if (storageRes && storageRes.ok) {
           const storageData = (await storageRes.json()) as NasStorageStats;
           setNasStorage(storageData);
         }
 
-        if (colRes.ok) {
+        if (colRes && colRes.ok) {
           const colData = (await colRes.json()) as { collections: NasSavedCollection[] };
           setSavedCollections(colData.collections ?? []);
         }
@@ -3891,7 +3914,7 @@ export default function App() {
           }
         }
 
-        if (syncRes.ok) {
+        if (syncRes && syncRes.ok) {
           const syncData = (await syncRes.json()) as {
             syncMode: SyncMode;
             lastScanTimestamp: string | null;
@@ -4223,7 +4246,7 @@ export default function App() {
   }, [token, loadAllNasData]);
 
   const triggerSilentServerSync = useCallback(
-    (activeToken: string) => {
+    (activeToken: string, watchStateOnly = false) => {
       if (!activeToken || isLocalFallbackToken(activeToken)) return;
       const msSinceDpad = performance.now() - lastDpadActivityMsRef.current;
       if (msSinceDpad < 1200) {
@@ -4232,14 +4255,27 @@ export default function App() {
         }
         silentServerRefreshDeferredTimerRef.current = window.setTimeout(() => {
           silentServerRefreshDeferredTimerRef.current = null;
-          triggerSilentServerSync(activeToken);
+          triggerSilentServerSync(activeToken, watchStateOnly);
         }, Math.max(150, 1300 - Math.round(msSinceDpad)));
         return;
       }
-      if (silentServerRefreshInFlightRef.current) return;
+      if (silentServerRefreshInFlightRef.current) {
+        silentServerRefreshQueuedRef.current = true;
+        silentServerRefreshQueuedWatchOnlyRef.current =
+          silentServerRefreshQueuedWatchOnlyRef.current && watchStateOnly;
+        return;
+      }
       silentServerRefreshInFlightRef.current = true;
-      void loadAllNasData(activeToken, { silent: true }).finally(() => {
+      silentServerRefreshQueuedRef.current = false;
+      silentServerRefreshQueuedWatchOnlyRef.current = true;
+      void loadAllNasData(activeToken, { silent: true, watchStateOnly }).finally(() => {
         silentServerRefreshInFlightRef.current = false;
+        if (silentServerRefreshQueuedRef.current) {
+          const nextWatchOnly = silentServerRefreshQueuedWatchOnlyRef.current;
+          silentServerRefreshQueuedRef.current = false;
+          silentServerRefreshQueuedWatchOnlyRef.current = true;
+          triggerSilentServerSync(activeToken, nextWatchOnly);
+        }
       });
     },
     [loadAllNasData]
@@ -4282,17 +4318,19 @@ export default function App() {
       nextHistoryTs?: string | null,
       forceRefresh = false,
       nextPreferencesTs?: string | null,
-      forcePrefsRefresh = false
+      forcePrefsRefresh = false,
+      watchStateOnlyHint = false
     ) => {
       if (!activeToken || isLocalFallbackToken(activeToken)) return;
+      const hasBaseline = hasLoadedInitialServerDataRef.current;
       const catalogChanged = Boolean(
         nextCatalogTs &&
-          lastKnownCatalogUpdatedAtRef.current !== null &&
+          (hasBaseline || lastKnownCatalogUpdatedAtRef.current !== null) &&
           nextCatalogTs !== lastKnownCatalogUpdatedAtRef.current
       );
       const historyChanged = Boolean(
         nextHistoryTs &&
-          lastKnownHistoryUpdatedAtRef.current !== null &&
+          (hasBaseline || lastKnownHistoryUpdatedAtRef.current !== null) &&
           nextHistoryTs !== lastKnownHistoryUpdatedAtRef.current
       );
       const prefsChanged = Boolean(
@@ -4306,7 +4344,9 @@ export default function App() {
         lastKnownHistoryUpdatedAtRef.current = nextHistoryTs;
       }
       if (forceRefresh || catalogChanged || historyChanged) {
-        triggerSilentServerSync(activeToken);
+        const useFastWatchSync =
+          !catalogChanged && (watchStateOnlyHint || (historyChanged && !forceRefresh));
+        triggerSilentServerSync(activeToken, useFastWatchSync);
       } else if (forcePrefsRefresh || prefsChanged) {
         void refreshServerPreferencesSilently(activeToken, nextPreferencesTs ?? null);
       }
@@ -4318,7 +4358,7 @@ export default function App() {
     async (force = false) => {
       if (!token || !isLocalFallbackToken(token) || batterySaverPauseSyncRef.current) return;
       const nowMs = Date.now();
-      if (!force && nowMs - lastBridgeRemoteSyncAtRef.current < 9000) return;
+      if (!force && nowMs - lastBridgeRemoteSyncAtRef.current < 4000) return;
       if (performance.now() - lastDpadActivityMsRef.current < 1200) return;
       if (bridgeRemoteSyncInFlightRef.current) return;
 
@@ -4451,7 +4491,10 @@ export default function App() {
               mergeBridgeWatchHistoryRecords(mergedHistory, parsedHist),
               effectiveUsername
             );
-            workingItems = applyBridgeHistoryRatingsToItems(workingItems, mergedHistory);
+            workingItems = applyBridgeHistoryWatchStateToItems(
+              applyBridgeHistoryRatingsToItems(workingItems, mergedHistory),
+              mergedHistory
+            );
             saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(workingItems));
             updatedAnything = true;
           }
@@ -4718,7 +4761,7 @@ export default function App() {
       };
       const scheduleBridgeCheck = () => {
         if (disposedBridge || bridgeTimer !== null || document.visibilityState === 'hidden') return;
-        const intervalMs = batterySaverReducePollingRef.current ? 90000 : 12000;
+        const intervalMs = batterySaverReducePollingRef.current ? 90000 : 6000;
         bridgeTimer = window.setTimeout(() => {
           bridgeTimer = null;
           if (disposedBridge || document.visibilityState === 'hidden') return;
@@ -4764,7 +4807,7 @@ export default function App() {
       void pollNasStatusOnce(token);
       const scheduleNextPoll = () => {
         if (disposed || document.visibilityState === 'hidden') return;
-        const pollMs = batterySaverReducePollingRef.current ? 75000 : 20000;
+        const pollMs = batterySaverReducePollingRef.current ? 75000 : 10000;
         pollingTimer = window.setTimeout(() => {
           pollingTimer = null;
           if (disposed || document.visibilityState === 'hidden') return;
@@ -4919,6 +4962,7 @@ export default function App() {
           if (msg.assistantAvatarUrl) setAssistantAvatarUrl(resolveAssistantAvatarSrc(msg.assistantAvatarUrl));
           setNasLastHeartbeat(msg.serverTime ?? new Date().toISOString());
 
+          const isExplicitHistoryOnlyPush = msg.type === 'nas:history_updated';
           const isExplicitCatalogOrHistoryPush =
             msg.type === 'nas:catalog_updated' ||
             msg.type === 'nas:history_updated' ||
@@ -4937,7 +4981,8 @@ export default function App() {
               msg.historyUpdatedAt,
               isExplicitCatalogOrHistoryPush,
               msg.preferencesUpdatedAt,
-              isExplicitPreferencesPush
+              isExplicitPreferencesPush,
+              isExplicitHistoryOnlyPush
             );
           }
 
@@ -5999,6 +6044,7 @@ export default function App() {
     lastKnownCatalogUpdatedAtRef.current = null;
     lastKnownHistoryUpdatedAtRef.current = null;
     lastKnownPreferencesUpdatedAtRef.current = null;
+    hasLoadedInitialServerDataRef.current = false;
     lastLocalPreferencesWriteMsRef.current = 0;
     persistStoredPreferencesUpdatedAt(null);
     userRoleRef.current = null;
@@ -6031,117 +6077,152 @@ export default function App() {
     mediaId: string,
     watchedMinutes: number,
     incrementEpisode = false,
-    options?: { keepPlayerOpen?: boolean; completed?: boolean }
+    options?: {
+      keepPlayerOpen?: boolean;
+      completed?: boolean;
+      season?: number;
+      episode?: number;
+      episodeTitle?: string;
+      keepalive?: boolean;
+    }
   ) => {
     if (!token) return;
     const syncedItem = activePlayerItem?.id === mediaId ? activePlayerItem : undefined;
-    const activeEp = syncedItem?.currentEpisode;
+    const activeEp =
+      options?.season !== undefined && options?.episode !== undefined
+        ? {
+            season: options.season,
+            episode: options.episode,
+            title:
+              options.episodeTitle ??
+              syncedItem?.currentEpisode?.title ??
+              `Folge ${options.episode}`,
+            durationMinutes:
+              syncedItem?.currentEpisode?.durationMinutes ??
+              syncedItem?.totalDurationMinutes ??
+              42,
+          }
+        : syncedItem?.currentEpisode;
     const syncedNasPath = syncedItem?.nasPath;
-    if (isLocalFallbackToken(token)) {
-      const nowIso = new Date().toISOString();
-      const applyProgressUpdate = (item: NasMediaItem): NasMediaItem => {
-        if (item.id !== mediaId) return item;
-        if (item.kind === 'series') {
-          const playedS = activeEp?.season ?? item.currentEpisode?.season ?? 1;
-          const playedE = activeEp?.episode ?? item.currentEpisode?.episode ?? 1;
-          const epKey = formatEpisodeWatchKey(playedS, playedE);
-          const matchedEp = item.episodes?.find(
-            (ep) => ep.season === playedS && ep.episode === playedE
-          );
-          const epDuration = Math.max(
-            1,
-            activeEp?.durationMinutes || matchedEp?.durationMinutes || item.totalDurationMinutes || 42
-          );
-          const epCompleted = Boolean(
-            incrementEpisode ||
-              options?.completed ||
-              (watchedMinutes > 0 && watchedMinutes >= epDuration * 0.95)
-          );
-          const nextEpisodes =
-            item.episodes && item.episodes.length > 0
-              ? item.episodes.map((ep) =>
-                  ep.season === playedS && ep.episode === playedE && epCompleted
-                    ? { ...ep, watched: true, watchedAt: nowIso, watchedWithoutDate: false }
-                    : ep
-                )
-              : item.episodes;
-          const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
-            ...(item.episodeWatches ?? {}),
-            ...(epCompleted || watchedMinutes > 0
-              ? {
-                  [epKey]: {
-                    season: playedS,
-                    episode: playedE,
-                    episodeTitle: activeEp?.title || matchedEp?.title || `Folge ${playedE}`,
-                    episodeSummary: matchedEp?.summary,
-                    watchedMinutes: epCompleted
-                      ? epDuration
-                      : Math.max(1, watchedMinutes || epDuration),
-                    watchedAt: nowIso,
-                    watchedWithoutDate: false,
-                    updatedAt: nowIso,
-                  },
-                }
-              : {}),
-          };
-          const nasWatchedCount = nextEpisodes
-            ? nextEpisodes.filter((ep) => ep.watched).length
-            : epCompleted
-              ? (item.episodesWatchedCount ?? 0) + 1
-              : item.episodesWatchedCount;
-          const extCount =
-            item.watchedExternalSeasons?.reduce((s, ex) => s + Math.max(1, ex.episodeCount), 0) ?? 0;
-          const sortedEpisodes = nextEpisodes
-            ? [...nextEpisodes].sort((a, b) => a.season - b.season || a.episode - b.episode)
-            : [];
-          const nextUnwatched = sortedEpisodes.find((ep) => !ep.watched);
-          const nextCurEp = epCompleted
-            ? nextUnwatched
-              ? {
-                  season: nextUnwatched.season,
-                  episode: nextUnwatched.episode,
-                  title: nextUnwatched.title,
-                  durationMinutes: nextUnwatched.durationMinutes,
-                }
-              : sortedEpisodes.length > 0
-                ? {
-                    season: sortedEpisodes[sortedEpisodes.length - 1].season,
-                    episode: sortedEpisodes[sortedEpisodes.length - 1].episode,
-                    title: sortedEpisodes[sortedEpisodes.length - 1].title,
-                    durationMinutes: sortedEpisodes[sortedEpisodes.length - 1].durationMinutes,
-                  }
-                : item.currentEpisode
-                  ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
-                  : undefined
-            : activeEp ?? item.currentEpisode;
-          return {
-            ...item,
-            episodes: nextEpisodes,
-            ...(Object.keys(nextEpisodeWatches).length > 0
-              ? { episodeWatches: nextEpisodeWatches }
-              : {}),
-            watchedMinutes: epCompleted ? epDuration : watchedMinutes,
-            episodesWatchedCount: nasWatchedCount + extCount,
-            lastWatchedAt: nowIso,
-            watchedWithoutDate: false,
-            watchUpdatedAt: nowIso,
-            currentEpisode: nextCurEp,
-          };
-        }
-        const itemTotalDur = Math.max(1, item.totalDurationMinutes || 90);
-        const movieCompleted = Boolean(
-          options?.completed || (watchedMinutes > 0 && watchedMinutes >= itemTotalDur * 0.95)
+    const nowIso = new Date().toISOString();
+    const applyProgressUpdate = (item: NasMediaItem): NasMediaItem => {
+      if (item.id !== mediaId) return item;
+      if (item.kind === 'series') {
+        const playedS = activeEp?.season ?? item.currentEpisode?.season ?? 1;
+        const playedE = activeEp?.episode ?? item.currentEpisode?.episode ?? 1;
+        const epKey = formatEpisodeWatchKey(playedS, playedE);
+        const matchedEp = item.episodes?.find(
+          (ep) => ep.season === playedS && ep.episode === playedE
         );
+        const epDuration = Math.max(
+          1,
+          activeEp?.durationMinutes || matchedEp?.durationMinutes || item.totalDurationMinutes || 42
+        );
+        const epCompleted = Boolean(
+          incrementEpisode ||
+            options?.completed ||
+            (watchedMinutes > 0 && watchedMinutes >= epDuration * 0.95)
+        );
+        const nextEpisodes =
+          item.episodes && item.episodes.length > 0
+            ? item.episodes.map((ep) =>
+                ep.season === playedS && ep.episode === playedE && epCompleted
+                  ? { ...ep, watched: true, watchedAt: nowIso, watchedWithoutDate: false }
+                  : ep
+              )
+            : item.episodes;
+        const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
+          ...(item.episodeWatches ?? {}),
+          ...(epCompleted || watchedMinutes > 0
+            ? {
+                [epKey]: {
+                  season: playedS,
+                  episode: playedE,
+                  episodeTitle: activeEp?.title || matchedEp?.title || `Folge ${playedE}`,
+                  episodeSummary: matchedEp?.summary,
+                  watchedMinutes: epCompleted
+                    ? epDuration
+                    : Math.max(1, watchedMinutes || epDuration),
+                  watchedAt: nowIso,
+                  watchedWithoutDate: false,
+                  updatedAt: nowIso,
+                },
+              }
+            : {}),
+        };
+        const nasWatchedCount = nextEpisodes
+          ? nextEpisodes.filter((ep) => ep.watched).length
+          : epCompleted
+            ? (item.episodesWatchedCount ?? 0) + 1
+            : item.episodesWatchedCount;
+        const extCount =
+          item.watchedExternalSeasons?.reduce((s, ex) => s + Math.max(1, ex.episodeCount), 0) ?? 0;
+        const sortedEpisodes = nextEpisodes
+          ? [...nextEpisodes].sort((a, b) => a.season - b.season || a.episode - b.episode)
+          : [];
+        const nextUnwatched = sortedEpisodes.find((ep) => !ep.watched);
+        const nextCurEp = epCompleted
+          ? nextUnwatched
+            ? {
+                season: nextUnwatched.season,
+                episode: nextUnwatched.episode,
+                title: nextUnwatched.title,
+                durationMinutes: nextUnwatched.durationMinutes,
+              }
+            : sortedEpisodes.length > 0
+              ? {
+                  season: sortedEpisodes[sortedEpisodes.length - 1].season,
+                  episode: sortedEpisodes[sortedEpisodes.length - 1].episode,
+                  title: sortedEpisodes[sortedEpisodes.length - 1].title,
+                  durationMinutes: sortedEpisodes[sortedEpisodes.length - 1].durationMinutes,
+                }
+              : item.currentEpisode
+                ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
+                : undefined
+          : activeEp ?? item.currentEpisode;
+        const nextEpKey = nextCurEp
+          ? formatEpisodeWatchKey(nextCurEp.season, nextCurEp.episode)
+          : null;
+        const advancedToDifferentEpisode =
+          epCompleted &&
+          Boolean(nextCurEp && (nextCurEp.season !== playedS || nextCurEp.episode !== playedE));
+        const nextWatchedMinutes = epCompleted
+          ? advancedToDifferentEpisode
+            ? nextEpKey
+              ? nextEpisodeWatches[nextEpKey]?.watchedMinutes ?? 0
+              : 0
+            : epDuration
+          : Math.max(0, Math.min(epDuration, watchedMinutes));
         return {
           ...item,
-          watchedMinutes: movieCompleted
-            ? itemTotalDur
-            : Math.max(0, Math.min(itemTotalDur, watchedMinutes)),
+          episodes: nextEpisodes,
+          ...(Object.keys(nextEpisodeWatches).length > 0
+            ? { episodeWatches: nextEpisodeWatches }
+            : {}),
+          watchedMinutes: nextWatchedMinutes,
+          episodesWatchedCount: nasWatchedCount + extCount,
           lastWatchedAt: nowIso,
           watchedWithoutDate: false,
           watchUpdatedAt: nowIso,
+          currentEpisode: nextCurEp,
         };
+      }
+      const itemTotalDur = Math.max(1, item.totalDurationMinutes || 90);
+      const movieCompleted = Boolean(
+        options?.completed || (watchedMinutes > 0 && watchedMinutes >= itemTotalDur * 0.95)
+      );
+      return {
+        ...item,
+        watchedMinutes: movieCompleted
+          ? itemTotalDur
+          : Math.max(0, Math.min(itemTotalDur, watchedMinutes)),
+        lastWatchedAt: nowIso,
+        watchedWithoutDate: false,
+        watchUpdatedAt: nowIso,
       };
+    };
+
+    if (isLocalFallbackToken(token)) {
       const updatedCatalog = readLocalBridgeCatalog().map(applyProgressUpdate);
       const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
       saveLocalBridgeCatalog(cleanCatalog);
@@ -6224,6 +6305,7 @@ export default function App() {
     }
     const res = await fetch('/api/nas/watch-state', {
       method: 'POST',
+      keepalive: options?.keepalive ?? true,
       headers: {
         'Content-Type': 'application/json',
         ...authHeaders,
@@ -6239,7 +6321,19 @@ export default function App() {
       }),
     });
     if (res.ok) {
-      await loadAllNasData(token, { silent: true });
+      const payload = (await res.json().catch(() => null)) as {
+        historyUpdatedAt?: string | null;
+      } | null;
+      if (payload?.historyUpdatedAt) {
+        lastKnownHistoryUpdatedAtRef.current = payload.historyUpdatedAt;
+      }
+      setLibraryItems((prev) => prev.map(applyProgressUpdate));
+      const needsServerWatchRefresh = Boolean(
+        options?.completed || incrementEpisode || !options?.keepPlayerOpen
+      );
+      if (needsServerWatchRefresh) {
+        await loadAllNasData(token, { silent: true, watchStateOnly: true });
+      }
       setActivePlayerItem((prev) => {
         if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
           return prev;
@@ -6574,7 +6668,7 @@ export default function App() {
         }),
       });
       if (res.ok) {
-        await loadAllNasData(token, { silent: true });
+        await loadAllNasData(token, { silent: true, watchStateOnly: true });
         void updateOfflineDownloadWatchedState(mediaId, scope, watched, effectiveEpRef)
           .then(() => refreshOfflineDownloads())
           .catch(() => null);
@@ -6596,10 +6690,24 @@ export default function App() {
     episode?: NasSeriesEpisode
   ): NasMediaItem => {
     if (!episode) return item;
+    const epKey = formatEpisodeWatchKey(episode.season, episode.episode);
+    const epWatch = item.episodeWatches?.[epKey];
+    const epDur = Math.max(1, episode.durationMinutes || item.totalDurationMinutes || 42);
+    const matchesCurrentEp =
+      item.currentEpisode?.season === episode.season &&
+      item.currentEpisode?.episode === episode.episode;
+    const rawSavedMin = episode.watched
+      ? 0
+      : epWatch && epWatch.watchedMinutes > 0
+        ? epWatch.watchedMinutes
+        : matchesCurrentEp && item.watchedMinutes > 0
+          ? item.watchedMinutes
+          : 0;
+    const resumeMin = rawSavedMin >= epDur * 0.95 ? 0 : Math.max(0, rawSavedMin);
     return {
       ...item,
       nasPath: episode.nasPath,
-      watchedMinutes: 0,
+      watchedMinutes: resumeMin,
       totalDurationMinutes: episode.durationMinutes,
       currentEpisode: {
         season: episode.season,
@@ -6669,8 +6777,11 @@ export default function App() {
       notifyNativeInternalMediaPlayerOpen(false);
       setIsPlayerMinimized(false);
       setMiniPlayerState(null);
-    } else if (nextItem.kind !== 'music') {
-      setIsPlayerMinimized(false);
+    } else {
+      setPlayerLaunchNonce((n) => n + 1);
+      if (nextItem.kind !== 'music') {
+        setIsPlayerMinimized(false);
+      }
     }
     setActivePlayerItem((prev) => {
       if (prev && nextItem && prev.id !== nextItem.id) {
@@ -7338,35 +7449,41 @@ export default function App() {
     tryStartEndlessMix(activePlayerItem, false);
   }, [activePlayerItem, tryStartEndlessMix]);
 
-  const handlePlaybackEnded = useCallback(() => {
-    if (
-      activePlayerItem?.kind === 'music' &&
-      repeatMode === 'off' &&
-      preferences.playerEndlessMixEnabled !== false &&
-      playbackQueueRef.current.length === 0
-    ) {
-      if (tryStartEndlessMix(activePlayerItem, true)) {
-        return;
+  const handlePlaybackEnded = useCallback(
+    (allowAutoAdvance = true) => {
+      if (
+        allowAutoAdvance &&
+        activePlayerItem?.kind === 'music' &&
+        repeatMode === 'off' &&
+        preferencesRef.current.playerEndlessMixEnabled !== false &&
+        playbackQueueRef.current.length === 0
+      ) {
+        if (tryStartEndlessMix(activePlayerItem, true)) {
+          return;
+        }
       }
-    }
-    setActivePlayerWithBlobCleanup(null);
-    void syncActiveMediaToSmartHome(null, null, 'IDLE');
-    setSection('library');
-    setHomeResetSignal((n) => n + 1);
-  }, [
-    activePlayerItem,
-    preferences.playerEndlessMixEnabled,
-    repeatMode,
-    setActivePlayerWithBlobCleanup,
-    syncActiveMediaToSmartHome,
-    tryStartEndlessMix,
-  ]);
+      setActivePlayerWithBlobCleanup(null);
+      void syncActiveMediaToSmartHome(null, null, 'IDLE');
+      setSection('library');
+      setHomeResetSignal((n) => n + 1);
+    },
+    [
+      activePlayerItem,
+      repeatMode,
+      setActivePlayerWithBlobCleanup,
+      syncActiveMediaToSmartHome,
+      tryStartEndlessMix,
+    ]
+  );
 
   const handlePlayNextInQueue = useCallback(() => {
     const currentQueue = playbackQueueRef.current;
     if (currentQueue.length === 0) {
       if (repeatMode === 'all' && activePlayerItem) {
-        const replayList = [...playbackHistoryRef.current, activePlayerItem];
+        const replayList = [...playbackHistoryRef.current, activePlayerItem].map((m) => ({
+          ...m,
+          watchedMinutes: 0,
+        }));
         const [first, ...rest] = replayList;
         if (first) {
           setPlaybackHistory([]);
@@ -8159,10 +8276,11 @@ export default function App() {
   const handleUpdateEntenPlayerPreferences = useCallback(
     async (patch: Partial<UserPreferences>): Promise<boolean> => {
       const updatedPrefs: UserPreferences = {
-        ...preferences,
+        ...preferencesRef.current,
         ...patch,
         updatedAt: new Date().toISOString(),
       };
+      preferencesRef.current = updatedPrefs;
       lastLocalPreferencesWriteMsRef.current = Date.now();
       persistStoredPreferences(updatedPrefs);
       setPreferences(updatedPrefs);
@@ -8182,6 +8300,7 @@ export default function App() {
           if (savedPrefs.updatedAt) {
             lastKnownPreferencesUpdatedAtRef.current = savedPrefs.updatedAt;
           }
+          preferencesRef.current = savedPrefs;
           persistStoredPreferences(savedPrefs);
           setPreferences(savedPrefs);
           return true;
@@ -8191,7 +8310,7 @@ export default function App() {
       }
       return false;
     },
-    [authHeaders, persistBridgePreferencesToNas, preferences, token]
+    [authHeaders, persistBridgePreferencesToNas, token]
   );
 
   const handleRefreshFilmStarts = async () => {
@@ -11985,6 +12104,7 @@ export default function App() {
           <Suspense fallback={null}>
             <MediaPlayerModal
               item={activePlayerItem}
+              playbackInstanceKey={playerLaunchNonce}
               queue={playbackQueue}
               libraryItems={libraryItems}
               smartHomeState={smartHomeState}
@@ -12164,6 +12284,7 @@ export default function App() {
               )}
             </button>
             {(playbackQueue.length > 0 ||
+              repeatMode === 'all' ||
               (preferences.playerEndlessMixEnabled !== false && repeatMode === 'off')) && (
               <button
                 type="button"

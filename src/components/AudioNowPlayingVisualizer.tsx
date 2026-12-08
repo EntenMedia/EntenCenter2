@@ -62,6 +62,10 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
   const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const smoothedBarsRef = useRef<number[]>(Array.from({ length: BAR_COUNT }, () => 0.14));
   const lastBarHeightsRef = useRef<number[]>(Array.from({ length: BAR_COUNT }, () => -1));
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
   const [signalMode, setSignalMode] = useState<'paused' | 'live' | 'spectrum'>(() =>
     isPlaying ? 'spectrum' : 'paused'
   );
@@ -71,6 +75,7 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
     let cancelled = false;
     let zeroSignalFrames = 0;
     let lastDrawMs = 0;
+    let lastAttachAttemptMs = 0;
     const minFrameIntervalMs = reducedFrameRate ? 66 : 33;
 
     const resetToIdle = () => {
@@ -107,12 +112,15 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
     let currentMode: 'live' | 'spectrum' = 'spectrum';
     setSignalMode('spectrum');
 
-    const tryAttachAnalyser = () => {
+    const tryAttachAnalyser = (force = false) => {
       if (cancelled || activeBundle || resolvingBundle || !canUseWebAudio) return;
+      const nowMs = performance.now();
+      if (!force && nowMs - lastAttachAttemptMs < 1500) return;
       const el = audioRef.current;
       if (!el) return;
+      lastAttachAttemptMs = nowMs;
       resolvingBundle = true;
-      void ensureMediaAudioGraph(el, mediaUrl, { allowResume: true, nasBaseUrl })
+      void ensureMediaAudioGraph(el, mediaUrl, { allowResume: force, nasBaseUrl })
         .then((bundle) => {
           if (!cancelled && bundle) {
             activeBundle = bundle;
@@ -133,11 +141,11 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
           void existing.ctx.resume().catch(() => null);
         }
       } else {
-        tryAttachAnalyser();
+        tryAttachAnalyser(true);
       }
     };
 
-    tryAttachAnalyser();
+    tryAttachAnalyser(true);
     window.addEventListener('pointerdown', handleUserGestureResume, { passive: true });
     window.addEventListener('keydown', handleUserGestureResume, { passive: true });
 
@@ -157,10 +165,12 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
       lastDrawMs = nowMs;
 
       const el = audioRef.current;
-      const effectivelyAudible = !muted && volume > 0 && (!el || !el.paused);
+      const curMuted = mutedRef.current;
+      const curVolume = volumeRef.current;
+      const effectivelyAudible = !curMuted && curVolume > 0 && (!el || !el.paused);
 
       if (!activeBundle && canUseWebAudio && el && !el.paused) {
-        tryAttachAnalyser();
+        tryAttachAnalyser(false);
       }
 
       let hasLiveSignal = false;
@@ -216,7 +226,7 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
           currentMode = 'spectrum';
           setSignalMode('spectrum');
         }
-        const volFactor = Math.max(0.25, Math.min(1, volume / 100));
+        const volFactor = Math.max(0.25, Math.min(1, curVolume / 100));
         const t = (el && Number.isFinite(el.currentTime) ? el.currentTime : nowMs / 1000) * 4.2;
 
         for (let i = 0; i < BAR_COUNT; i += 1) {
@@ -306,7 +316,7 @@ export const AudioNowPlayingVisualizer: React.FC<AudioNowPlayingVisualizerProps>
       window.removeEventListener('pointerdown', handleUserGestureResume);
       window.removeEventListener('keydown', handleUserGestureResume);
     };
-  }, [audioRef, isPlaying, mediaUrl, muted, reducedFrameRate, volume]);
+  }, [audioRef, isPlaying, mediaUrl, reducedFrameRate]);
 
   return (
     <div

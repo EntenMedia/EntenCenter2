@@ -361,6 +361,7 @@ const REPLAYGAIN_MAX_GAIN_DB = 8.5;
 const REPLAYGAIN_STORAGE_KEY = 'entencenter_replaygain_rms_cache_v1';
 
 const mediaAudioGraphRegistry = new WeakMap<HTMLMediaElement, MediaAudioGraph>();
+const pendingGraphCreationRegistry = new WeakMap<HTMLMediaElement, Promise<MediaAudioGraph | null>>();
 const desiredGainsRegistry = new WeakMap<HTMLMediaElement, number[]>();
 const desiredNightModeRegistry = new WeakMap<HTMLMediaElement, PlayerNightMode>();
 const desiredReplayGainRegistry = new WeakMap<HTMLMediaElement, ReplayGainConfig>();
@@ -564,6 +565,13 @@ function startReplayGainMeterIfNeeded(
   if (graph.meterTimerId !== null || typeof window === 'undefined') return;
 
   graph.meterTimerId = window.setInterval(() => {
+    if (!el.isConnected) {
+      stopReplayGainMeter(graph);
+      return;
+    }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      return;
+    }
     const latestCfg = desiredReplayGainRegistry.get(el) ?? lastGlobalDesiredReplayGain;
     if (!latestCfg.enabled || el.paused || el.ended || graph.ctx.state !== 'running') {
       return;
@@ -740,24 +748,33 @@ export async function ensureMediaAudioGraph(
     return existing.ctx.state === 'running' ? existing : null;
   }
 
-  if (!canConnectWebAudioForElement(el, mediaUrl, options?.nasBaseUrl)) {
-    return null;
+  const inFlight = pendingGraphCreationRegistry.get(el);
+  if (inFlight) {
+    return inFlight;
   }
 
-  const ctx = getOrCreateSharedAudioContext();
-  if (!ctx) return null;
+  const createPromise = (async (): Promise<MediaAudioGraph | null> => {
+    const againExisting = mediaAudioGraphRegistry.get(el);
+    if (againExisting) return againExisting.ctx.state === 'running' ? againExisting : null;
 
-  if (ctx.state === 'suspended' && options?.allowResume !== false) {
-    await ctx.resume().catch(() => null);
-  }
+    if (!canConnectWebAudioForElement(el, mediaUrl, options?.nasBaseUrl)) {
+      return null;
+    }
 
-  // Erst verbinden, wenn der AudioContext aktiv läuft, damit Autoplay niemals stummgeschaltet wird.
-  if (ctx.state !== 'running') {
-    return null;
-  }
+    const ctx = getOrCreateSharedAudioContext();
+    if (!ctx) return null;
 
-  try {
-    const source = ctx.createMediaElementSource(el);
+    if (ctx.state === 'suspended' && options?.allowResume !== false) {
+      await ctx.resume().catch(() => null);
+    }
+
+    // Erst verbinden, wenn der AudioContext aktiv läuft, damit Autoplay niemals stummgeschaltet wird.
+    if (ctx.state !== 'running') {
+      return null;
+    }
+
+    try {
+      const source = ctx.createMediaElementSource(el);
     const replayGainNode = ctx.createGain();
     const initialGains = desiredGainsRegistry.get(el) ?? lastGlobalDesiredGains;
     const initialNight = desiredNightModeRegistry.get(el) ?? lastGlobalDesiredNightMode;
@@ -835,6 +852,16 @@ export async function ensureMediaAudioGraph(
     return graph;
   } catch {
     return null;
+  }
+  })();
+
+  pendingGraphCreationRegistry.set(el, createPromise);
+  try {
+    return await createPromise;
+  } finally {
+    if (pendingGraphCreationRegistry.get(el) === createPromise) {
+      pendingGraphCreationRegistry.delete(el);
+    }
   }
 }
 
@@ -946,6 +973,18 @@ export function suspendMediaAudioGraphIfPaused(
   if (!el) return;
   const existing = mediaAudioGraphRegistry.get(el);
   if (existing && el.paused && existing.ctx.state === 'running') {
+    void existing.ctx.suspend().catch(() => null);
+  }
+}
+
+export function releaseMediaAudioGraph(
+  el: HTMLMediaElement | null | undefined
+): void {
+  if (!el) return;
+  const existing = mediaAudioGraphRegistry.get(el);
+  if (!existing) return;
+  stopReplayGainMeter(existing);
+  if (el.paused && existing.ctx.state === 'running') {
     void existing.ctx.suspend().catch(() => null);
   }
 }
