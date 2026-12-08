@@ -124,6 +124,11 @@ import { formatOfflineBytes, makeOfflineDownloadKey } from '../lib/offlineDownlo
 import { isLocalFallbackToken } from '../lib/localBufferStore';
 import { nasFetch } from '../lib/nasClient';
 import {
+  classifySeriesCalendarRelease,
+  matchesSeriesCalendarCategoryDisplay,
+  useCalendarDisplaySettings,
+} from '../lib/calendarDisplaySettings';
+import {
   buildOnThisDayMemoryAlbums,
   extractPhotoAlbumFolder,
   formatExifCameraLabel,
@@ -1951,6 +1956,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       setShowAskDuckInfo(false);
       return true;
     }
+    if (showRadarScopeInfo) {
+      setShowRadarScopeInfo(false);
+      return true;
+    }
     if (selectionMode) {
       setSelectionMode(false);
       setSelectedBatchIds(new Set());
@@ -2077,6 +2086,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [askDuckResult, setAskDuckResult] = useState<AskDuckResponse | null>(null);
   const [askDuckActionFeedback, setAskDuckActionFeedback] = useState<string | null>(null);
   const [showAskDuckInfo, setShowAskDuckInfo] = useState(false);
+  const [showRadarScopeInfo, setShowRadarScopeInfo] = useState(false);
   const [showDesign3RadarDetails, setShowDesign3RadarDetails] = useState(false);
   const [showDesign3AskDuckExpanded, setShowDesign3AskDuckExpanded] = useState(false);
   const [savingCollection, setSavingCollection] = useState(false);
@@ -3763,17 +3773,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     setActiveTvSectionGate((cur) => (cur === 'recommendations' ? null : cur));
   }, []);
 
-  const resolvedRadarScopes = useMemo(
-    () =>
-      resolveCalendarNotificationSettings({
-        calendarSeriesStartsScope,
-        calendarNewEpisodesScope,
-        calendarNotificationMode,
-      }),
-    [calendarSeriesStartsScope, calendarNewEpisodesScope, calendarNotificationMode]
-  );
-  const seriesStartsFavoritesOnly = resolvedRadarScopes.seriesStartsScope === 'favorites';
-  const newEpisodesFavoritesOnly = resolvedRadarScopes.newEpisodesScope === 'favorites';
+  const [calendarDisplaySettings] = useCalendarDisplaySettings();
   const filmFavoritesOnly = filmNotificationMode === 'favorites';
 
   const duckRadarSeriesStarts = useMemo(() => {
@@ -3781,26 +3781,24 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       .filter((rel) => {
         if (!isWithinReleaseDisplayWindow(rel.releaseDate)) return false;
         if ((rel.fsk ?? 0) > userFskLimit) return false;
-        const isStart = Boolean(rel.isSeasonPremiere || rel.episodeNumber <= 1);
-        if (!isStart) return false;
-        if (seriesStartsFavoritesOnly && !rel.favorite.isFavorite) return false;
-        return true;
+        const category = classifySeriesCalendarRelease(rel);
+        if (category !== 'newSeries' && category !== 'newSeasons') return false;
+        return matchesSeriesCalendarCategoryDisplay(rel, calendarDisplaySettings);
       })
       .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate));
-  }, [calendarReleases, userFskLimit, seriesStartsFavoritesOnly]);
+  }, [calendarReleases, userFskLimit, calendarDisplaySettings]);
 
   const duckRadarNewEpisodes = useMemo(() => {
     return calendarReleases
       .filter((rel) => {
         if (!isWithinReleaseDisplayWindow(rel.releaseDate)) return false;
         if ((rel.fsk ?? 0) > userFskLimit) return false;
-        const isStart = Boolean(rel.isSeasonPremiere || rel.episodeNumber <= 1);
-        if (isStart || !rel.isAvailableNow) return false;
-        if (newEpisodesFavoritesOnly && !rel.favorite.isFavorite) return false;
-        return true;
+        const category = classifySeriesCalendarRelease(rel);
+        if (category !== 'newEpisodes' || !rel.isAvailableNow) return false;
+        return matchesSeriesCalendarCategoryDisplay(rel, calendarDisplaySettings);
       })
       .sort((a, b) => b.releaseDate.localeCompare(a.releaseDate));
-  }, [calendarReleases, userFskLimit, newEpisodesFavoritesOnly]);
+  }, [calendarReleases, userFskLimit, calendarDisplaySettings]);
 
   const duckRadarFilmStarts = useMemo(
     () =>
@@ -5289,10 +5287,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   );
 
   const renderDuckRadarSection = () => {
-    const seriesStartsScopeLabel =
-      resolvedRadarScopes.seriesStartsScope === 'all' ? 'Für alle' : 'Nur für Favoriten';
-    const newEpisodesScopeLabel =
-      resolvedRadarScopes.newEpisodesScope === 'all' ? 'Für alle' : 'Nur für Favoriten';
+    const newSeriesDisplayLabel =
+      calendarDisplaySettings.newSeries === 'favorites' ? 'Nur Favoriten' : 'Alles';
+    const newSeasonsDisplayLabel =
+      calendarDisplaySettings.newSeasons === 'favorites' ? 'Nur Favoriten' : 'Alles';
+    const newEpisodesDisplayLabel =
+      calendarDisplaySettings.newEpisodes === 'favorites' ? 'Nur Favoriten' : 'Alles';
     const filmNotifLabel = filmFavoritesOnly ? 'Nur für Favoriten' : 'Alle';
 
     const radarCardTabs = [
@@ -5305,12 +5305,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       const nextSeriesStart = duckRadarSeriesStarts[0];
       const nextEpisode = duckRadarNewEpisodes[0];
       const nextFilmStart = duckRadarFilmStarts[0];
-      const scopeHint =
-        resolvedRadarScopes.seriesStartsScope === 'favorites' ||
-        resolvedRadarScopes.newEpisodesScope === 'favorites' ||
-        filmFavoritesOnly
-          ? 'Nur für Favoriten'
-          : 'Alle Titel';
 
       const isD3TvRadar = displayInfo.isTv;
       return (
@@ -5326,67 +5320,94 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               : 'p-4 sm:p-5 space-y-4'
           }`}
         >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3 min-w-0">
-              <span
-                className={`${
-                  isD3TvRadar ? 'w-11 h-11 rounded-xl' : 'w-7 h-7 rounded-lg'
-                } bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0`}
-              >
-                <Sparkles className={isD3TvRadar ? 'w-6 h-6' : 'w-4 h-4'} />
-              </span>
-              <h2
-                className={`font-display ${
-                  isD3TvRadar ? 'text-2xl lg:text-3xl' : 'text-base sm:text-lg'
-                } font-bold text-white`}
-              >
-                Enten-Radar
-              </h2>
-              <span className={`${isD3TvRadar ? 'text-sm lg:text-base' : 'text-xs'} text-slate-400`}>
-                Aktuelle Highlights auf einen Blick
-              </span>
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3 min-w-0">
+                <span
+                  className={`${
+                    isD3TvRadar ? 'w-11 h-11 rounded-xl' : 'w-7 h-7 rounded-lg'
+                  } bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0`}
+                >
+                  <Sparkles className={isD3TvRadar ? 'w-6 h-6' : 'w-4 h-4'} />
+                </span>
+                <h2
+                  className={`font-display ${
+                    isD3TvRadar ? 'text-2xl lg:text-3xl' : 'text-base sm:text-lg'
+                  } font-bold text-white`}
+                >
+                  Enten-Radar
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowRadarScopeInfo((prev) => !prev)}
+                  aria-expanded={showRadarScopeInfo}
+                  aria-controls="duck-radar-info-panel-d3"
+                  title="Anzeige-Informationen zu Enten-Radar anzeigen"
+                  className={`${
+                    isD3TvRadar ? 'min-h-[40px] px-3.5 py-2 text-xs lg:text-sm' : 'px-2.5 py-1 text-[11px]'
+                  } rounded-lg border font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                    showRadarScopeInfo
+                      ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
+                      : 'bg-[#131722] hover:bg-slate-800 border-slate-700/80 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Info</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {displayInfo.isTv && (
+                  activeTvSectionGate === 'duck_radar' ? (
+                    <button
+                      type="button"
+                      onClick={() => closeTvSectionGate(true)}
+                      className="px-4 py-2 rounded-lg bg-[#07090E] hover:bg-slate-800 border border-amber-400/60 text-sm font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Zurück
+                    </button>
+                  ) : (
+                    <span className="px-3 py-1.5 rounded-lg bg-[#07090E] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                      OK: Öffnen · ↓ Weiter
+                    </span>
+                  )
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowDesign3RadarDetails((prev) => !prev)}
+                  aria-expanded={showDesign3RadarDetails}
+                  className={`${
+                    isD3TvRadar ? 'min-h-[42px] px-3.5 py-2 text-xs lg:text-sm' : 'px-2.5 py-1 text-[11px]'
+                  } rounded-lg bg-[#131722] hover:bg-slate-800 border border-slate-700/80 font-medium text-slate-200 transition-colors whitespace-nowrap`}
+                >
+                  {showDesign3RadarDetails ? 'Listen ausblenden' : 'Vorschau-Listen'}
+                </button>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {displayInfo.isTv && (
-                activeTvSectionGate === 'duck_radar' ? (
-                  <button
-                    type="button"
-                    onClick={() => closeTvSectionGate(true)}
-                    className="px-4 py-2 rounded-lg bg-[#07090E] hover:bg-slate-800 border border-amber-400/60 text-sm font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    Zurück
-                  </button>
-                ) : (
-                  <span className="px-3 py-1.5 rounded-lg bg-[#07090E] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
-                    OK: Öffnen · ↓ Weiter
-                  </span>
-                )
-              )}
-
-              <button
-                type="button"
-                onClick={onOpenCalendar}
-                className={`${
-                  isD3TvRadar ? 'min-h-[42px] px-3.5 py-2 text-xs lg:text-sm' : 'px-2.5 py-1 text-[11px]'
-                } rounded-lg bg-[#131722] hover:bg-slate-800 border border-amber-400/35 font-medium text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap`}
+            {showRadarScopeInfo && (
+              <div
+                id="duck-radar-info-panel-d3"
+                className="p-3 rounded-xl bg-[#07090E]/90 border border-slate-800/80 flex flex-wrap items-center gap-2"
               >
-                <Star className="w-3.5 h-3.5 fill-current" />
-                <span>{scopeHint}</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowDesign3RadarDetails((prev) => !prev)}
-                aria-expanded={showDesign3RadarDetails}
-                className={`${
-                  isD3TvRadar ? 'min-h-[42px] px-3.5 py-2 text-xs lg:text-sm' : 'px-2.5 py-1 text-[11px]'
-                } rounded-lg bg-[#131722] hover:bg-slate-800 border border-slate-700/80 font-medium text-slate-200 transition-colors whitespace-nowrap`}
-              >
-                {showDesign3RadarDetails ? 'Listen ausblenden' : 'Vorschau-Listen'}
-              </button>
-            </div>
+                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                  Neue Serien:{' '}
+                  <strong className="text-amber-300 font-medium">{newSeriesDisplayLabel}</strong>
+                </span>
+                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                  Neue Staffeln:{' '}
+                  <strong className="text-amber-300 font-medium">{newSeasonsDisplayLabel}</strong>
+                </span>
+                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                  Neue Folgen:{' '}
+                  <strong className="text-amber-300 font-medium">{newEpisodesDisplayLabel}</strong>
+                </span>
+                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                  Filmstarts: <strong className="text-amber-300 font-medium">{filmNotifLabel}</strong>
+                </span>
+              </div>
+            )}
           </div>
 
           {/* 3 Highlight-Karten (fixe 3er-Anordnung ohne horizontales Scrollen) */}
@@ -5669,82 +5690,111 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           isCompactTv ? 'p-4 space-y-3.5' : 'p-6 sm:p-8 space-y-5'
         }`}
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="text-xs font-medium text-amber-400 flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Serienkalender &amp; Filmstarts im Überblick</span>
-            </p>
-            <div className="flex flex-wrap items-center gap-2 mt-0.5">
-              <h2 className="font-display text-lg sm:text-xl font-bold text-white">
-                Enten-Radar
-              </h2>
-              <span className="px-2 py-0.5 rounded bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
-                1. Neustarts &amp; Staffelstarts:{' '}
-                <strong className="text-amber-300 font-medium">{seriesStartsScopeLabel}</strong>
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-medium text-amber-400 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Serienkalender &amp; Filmstarts im Überblick</span>
+              </p>
+              <div className="flex flex-wrap items-center gap-2.5 mt-0.5">
+                <h2 className="font-display text-lg sm:text-xl font-bold text-white">
+                  Enten-Radar
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowRadarScopeInfo((prev) => !prev)}
+                  aria-expanded={showRadarScopeInfo}
+                  aria-controls="duck-radar-info-panel"
+                  title="Anzeige-Informationen zu Enten-Radar anzeigen"
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                    showRadarScopeInfo
+                      ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
+                      : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Info</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {displayInfo.isTv && (
+                activeTvSectionGate === 'duck_radar' ? (
+                  <button
+                    type="button"
+                    onClick={() => closeTvSectionGate(true)}
+                    className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Zurück
+                  </button>
+                ) : (
+                  <span className="px-2.5 py-1 rounded-lg bg-[#121722] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                    OK: Öffnen · ↓ Weiter
+                  </span>
+                )
+              )}
+              <div className="hidden sm:flex items-center gap-1 bg-[#121722] border border-slate-800 rounded-lg p-1">
+                {radarCardTabs.map((tab) => (
+                  <button
+                    key={tab.idx}
+                    type="button"
+                    onClick={() => scrollDuckRadarToCard(tab.idx)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap tabular-nums ${
+                      duckRadarIndex === tab.idx
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {tab.idx + 1}. {tab.label} ({tab.count})
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => scrollDuckRadarToCard((duckRadarIndex + 2) % 3)}
+                  aria-label="Vorherige Enten-Radar-Karte"
+                  className="w-8 h-8 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-200 flex items-center justify-center transition-colors"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => scrollDuckRadarToCard((duckRadarIndex + 1) % 3)}
+                  aria-label="Nächste Enten-Radar-Karte"
+                  className="w-8 h-8 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-200 flex items-center justify-center transition-colors"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {showRadarScopeInfo && (
+            <div
+              id="duck-radar-info-panel"
+              className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-wrap items-center gap-2"
+            >
+              <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                1. Neue Serien:{' '}
+                <strong className="text-amber-300 font-medium">{newSeriesDisplayLabel}</strong>
               </span>
-              <span className="px-2 py-0.5 rounded bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
-                2. Neue Folgen:{' '}
-                <strong className="text-amber-300 font-medium">{newEpisodesScopeLabel}</strong>
+              <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                2. Neue Staffeln:{' '}
+                <strong className="text-amber-300 font-medium">{newSeasonsDisplayLabel}</strong>
               </span>
-              <span className="px-2 py-0.5 rounded bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+              <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                3. Neue Folgen:{' '}
+                <strong className="text-amber-300 font-medium">{newEpisodesDisplayLabel}</strong>
+              </span>
+              <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
                 Filmstarts: <strong className="text-amber-300 font-medium">{filmNotifLabel}</strong>
               </span>
             </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {displayInfo.isTv && (
-              activeTvSectionGate === 'duck_radar' ? (
-                <button
-                  type="button"
-                  onClick={() => closeTvSectionGate(true)}
-                  className="px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-amber-400/60 text-xs font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
-                >
-                  Zurück
-                </button>
-              ) : (
-                <span className="px-2.5 py-1 rounded-lg bg-[#121722] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
-                  OK: Öffnen · ↓ Weiter
-                </span>
-              )
-            )}
-            <div className="hidden sm:flex items-center gap-1 bg-[#121722] border border-slate-800 rounded-lg p-1">
-              {radarCardTabs.map((tab) => (
-                <button
-                  key={tab.idx}
-                  type="button"
-                  onClick={() => scrollDuckRadarToCard(tab.idx)}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap tabular-nums ${
-                    duckRadarIndex === tab.idx
-                      ? 'bg-amber-400 text-slate-950 font-semibold'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  {tab.idx + 1}. {tab.label} ({tab.count})
-                </button>
-              ))}
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => scrollDuckRadarToCard((duckRadarIndex + 2) % 3)}
-                aria-label="Vorherige Enten-Radar-Karte"
-                className="w-8 h-8 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-200 flex items-center justify-center transition-colors"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => scrollDuckRadarToCard((duckRadarIndex + 1) % 3)}
-                aria-label="Nächste Enten-Radar-Karte"
-                className="w-8 h-8 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-200 flex items-center justify-center transition-colors"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
+          )}
         </div>
 
         {/* Horizontaler Slider mit den drei Enten-Radar-Karten */}
@@ -5798,7 +5848,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
               {duckRadarSeriesStarts.length === 0 ? (
                 <p className="text-xs text-slate-400 py-4">
-                  {seriesStartsFavoritesOnly
+                  {calendarDisplaySettings.newSeries === 'favorites' ||
+                  calendarDisplaySettings.newSeasons === 'favorites'
                     ? 'Aktuell keine favorisierten Serien-Neustarts oder Staffelstarts im Serienkalender.'
                     : 'Aktuell keine Serien-Neustarts oder Staffelstarts im Serienkalender eingetragen.'}
                 </p>
@@ -5894,7 +5945,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
               {duckRadarNewEpisodes.length === 0 ? (
                 <p className="text-xs text-slate-400 py-4">
-                  {newEpisodesFavoritesOnly
+                  {calendarDisplaySettings.newEpisodes === 'favorites'
                     ? 'Aktuell keine neuen Folgen deiner favorisierten Serien verfügbar.'
                     : 'Aktuell keine neuen Folgen im Serienkalender verfügbar.'}
                 </p>

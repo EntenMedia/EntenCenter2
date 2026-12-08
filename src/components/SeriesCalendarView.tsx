@@ -40,6 +40,10 @@ import { GERMAN_PROVIDER_GROUPS } from '../data/germanProviders';
 import { MISSING_MEDIA_COVER_URL } from '../data/coverAssets';
 import { isWithinReleaseDisplayWindow } from '../lib/internetMediaService';
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
+import {
+  matchesSeriesCalendarCategoryDisplay,
+  useCalendarDisplaySettings,
+} from '../lib/calendarDisplaySettings';
 
 export interface ManualSeriesInput {
   title: string;
@@ -83,38 +87,6 @@ const SCOPE_CHOICE_LABELS: Record<CalendarNotificationScope, string> = {
 };
 
 type CalendarTab = 'all' | 'nas' | 'favorites' | 'available';
-type CalendarDisplayScope = 'all' | 'favorites';
-type CalendarDisplayCategoryKey = 'newSeries' | 'newSeasons' | 'newEpisodes';
-
-interface CalendarCategoryDisplaySettings {
-  newSeries: CalendarDisplayScope;
-  newSeasons: CalendarDisplayScope;
-  newEpisodes: CalendarDisplayScope;
-}
-
-const CALENDAR_DISPLAY_STORAGE_KEY = 'entencenter_series_calendar_display_scopes_v1';
-
-const DEFAULT_CALENDAR_DISPLAY_SETTINGS: CalendarCategoryDisplaySettings = {
-  newSeries: 'all',
-  newSeasons: 'all',
-  newEpisodes: 'all',
-};
-
-function readStoredCalendarDisplaySettings(): CalendarCategoryDisplaySettings {
-  if (typeof window === 'undefined') return { ...DEFAULT_CALENDAR_DISPLAY_SETTINGS };
-  try {
-    const raw = window.localStorage.getItem(CALENDAR_DISPLAY_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_CALENDAR_DISPLAY_SETTINGS };
-    const parsed = JSON.parse(raw) as Partial<CalendarCategoryDisplaySettings>;
-    return {
-      newSeries: parsed?.newSeries === 'favorites' ? 'favorites' : 'all',
-      newSeasons: parsed?.newSeasons === 'favorites' ? 'favorites' : 'all',
-      newEpisodes: parsed?.newEpisodes === 'favorites' ? 'favorites' : 'all',
-    };
-  } catch {
-    return { ...DEFAULT_CALENDAR_DISPLAY_SETTINGS };
-  }
-}
 
 function getSeriesFetchMethodLabel(method?: SeriesCalendarResponse['fetchMethod']): string {
   switch (method) {
@@ -157,30 +129,10 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   const [savingNotifMode, setSavingNotifMode] = useState(false);
   const [showSources, setShowSources] = useState(false);
   const [tab, setTab] = useState<CalendarTab>('all');
-  const [displaySettings, setDisplaySettings] = useState<CalendarCategoryDisplaySettings>(() =>
-    readStoredCalendarDisplaySettings()
-  );
+  const [displaySettings, updateCategoryDisplayScope] = useCalendarDisplaySettings();
   const [providerFilter, setProviderFilter] = useState<'Alle' | StreamingProviderDE>('Alle');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [selectedReleaseId, setSelectedReleaseId] = useState<string | null>(null);
-
-  const updateCategoryDisplayScope = (
-    category: CalendarDisplayCategoryKey,
-    scope: CalendarDisplayScope
-  ) => {
-    setDisplaySettings((prev) => {
-      if (prev[category] === scope) return prev;
-      const next = { ...prev, [category]: scope };
-      if (typeof window !== 'undefined') {
-        try {
-          window.localStorage.setItem(CALENDAR_DISPLAY_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // Speicherfehler ignorieren
-        }
-      }
-      return next;
-    });
-  };
 
   const [showAddForm, setShowAddForm] = useState(false);
   const [newTitle, setNewTitle] = useState('');
@@ -221,15 +173,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       if (tab === 'favorites' && !rel.favorite.isFavorite) return false;
       if (tab === 'available' && !rel.isAvailableNow) return false;
       if (providerFilter !== 'Alle' && rel.provider !== providerFilter) return false;
-      const isNewSeries = rel.seasonNumber === 1 && rel.episodeNumber <= 1;
-      const isNewSeason =
-        !isNewSeries && rel.seasonNumber > 1 && (rel.isSeasonPremiere || rel.episodeNumber <= 1);
-      const categoryScope = isNewSeries
-        ? displaySettings.newSeries
-        : isNewSeason
-          ? displaySettings.newSeasons
-          : displaySettings.newEpisodes;
-      if (categoryScope === 'favorites' && !rel.favorite.isFavorite) return false;
+      if (!matchesSeriesCalendarCategoryDisplay(rel, displaySettings)) return false;
       return true;
     });
   }, [windowedReleases, tab, displaySettings, providerFilter]);
