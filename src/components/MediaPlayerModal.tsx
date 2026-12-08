@@ -27,12 +27,12 @@ import {
   SlidersHorizontal,
   Download,
   FileText,
-  Gauge,
   Music,
   VolumeX,
   RefreshCw,
   Loader2,
   Settings,
+  Settings2,
   Sparkles,
   AudioLines,
   RotateCcw,
@@ -73,6 +73,7 @@ import {
   NasSeriesEpisode,
   PhotoExifInfo,
   PlaybackQueueItem,
+  PlayerBottomBarItemId,
   PlayerEqualizerPresetId,
   PlayerNightMode,
   PlayerSubtitleBg,
@@ -83,6 +84,10 @@ import {
   SmartHomeRemoteState,
   UserPreferences,
   WatchTogetherRoomState,
+  normalizePlayerBottomBarDisplayMode,
+  normalizePlayerBottomBarLayout,
+  normalizePlayerTopRow2,
+  normalizePlayerTopRow2DisplayMode,
 } from '../types/marcente';
 import {
   MISSING_MEDIA_COVER_URL,
@@ -240,7 +245,8 @@ function formatAudioTrackLanguage(lang?: string | null): string {
 function resolveVideoQualitySummary(
   dims: { width: number; height: number } | null,
   item: NasMediaItem,
-  tvUpscalingActive: boolean
+  tvUpscalingActive: boolean,
+  isVideoContext = true
 ): VideoQualitySummary {
   const w = dims?.width ?? 0;
   const h = dims?.height ?? 0;
@@ -267,24 +273,39 @@ function resolveVideoQualitySummary(
       nextUpscaleTier = tvUpscalingActive ? '720p' : null;
     }
   } else {
+    const matchedEp =
+      item.currentEpisode && Array.isArray(item.episodes)
+        ? item.episodes.find(
+            (ep) =>
+              ep.season === item.currentEpisode?.season &&
+              ep.episode === item.currentEpisode?.episode
+          )
+        : undefined;
     const hintText = `${item.codec || ''} ${item.fileFormat || ''} ${item.nasPath || ''} ${
-      item.uploadedFileName || ''
-    }`;
+      matchedEp?.nasPath || ''
+    } ${item.uploadedFileName || ''} ${item.title || ''} ${item.originalTitle || ''}`;
     if (/2160p|\b4k\b|\buhd\b/i.test(hintText)) {
       tierLabel = '4K (2160p)';
       nextUpscaleTier = tvUpscalingActive ? '4K + Feinzeichnung' : null;
     } else if (/1440p|\b2k\b|\bqhd\b/i.test(hintText)) {
       tierLabel = '1440p';
       nextUpscaleTier = tvUpscalingActive ? '4K (2160p)' : null;
-    } else if (/1080p|\bfull\s*hd\b|\bfhd\b/i.test(hintText)) {
+    } else if (/1080p|\bfull[\s_-]*hd\b|\bfhd\b/i.test(hintText)) {
       tierLabel = '1080p';
       nextUpscaleTier = tvUpscalingActive ? '4K (2160p)' : null;
-    } else if (/720p|\bhd\b/i.test(hintText)) {
+    } else if (/720p|\bhdrip\b|\bhdtv\b|\bhd\b/i.test(hintText)) {
       tierLabel = '720p';
       nextUpscaleTier = tvUpscalingActive ? '1080p' : null;
-    } else if (/576p|480p|\bsd\b/i.test(hintText)) {
+    } else if (/576p|480p|\bdvdrip\b|\bsd\b/i.test(hintText)) {
       tierLabel = 'SD';
       nextUpscaleTier = tvUpscalingActive ? '720p' : null;
+    } else if (isVideoContext) {
+      const codecOrFormatMatch = hintText.match(
+        /\b(HEVC|H\.?265|H\.?264|AVC|AV1|VP9|MKV|MP4|WEBM|MOV|AVI)\b/i
+      );
+      const shortFormat = codecOrFormatMatch ? codecOrFormatMatch[1].toUpperCase() : null;
+      tierLabel = shortFormat ? `Original · ${shortFormat}` : 'Original';
+      nextUpscaleTier = tvUpscalingActive ? 'Upscaling' : null;
     }
   }
 
@@ -552,6 +573,7 @@ interface MediaPlayerModalProps {
   onPlayPrevious?: () => void;
   canPlayPrevious?: boolean;
   onPlayDirectEpisode?: (seriesItem: NasMediaItem, episode: NasSeriesEpisode) => void;
+  onPlayLibraryItem?: (nextItem: NasMediaItem) => void;
   onPlayQueueIndex: (index: number) => void;
   onAddToQueue: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onPrependPlayNext?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
@@ -650,6 +672,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   onPlayPrevious,
   canPlayPrevious = false,
   onPlayDirectEpisode,
+  onPlayLibraryItem,
   onPlayQueueIndex,
   onAddToQueue,
   onPrependPlayNext,
@@ -717,6 +740,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     playerMobileEnhanceEnabled: preferences?.playerMobileEnhanceEnabled === true,
     playerEqualizerPreset: normalizeEqualizerPresetId(preferences?.playerEqualizerPreset),
     playerEqualizerCustomBands: normalizeEqualizerBands(preferences?.playerEqualizerCustomBands),
+    playerTopRow2: normalizePlayerTopRow2(preferences?.playerTopRow2),
+    playerTopRow2DisplayMode: normalizePlayerTopRow2DisplayMode(
+      preferences?.playerTopRow2DisplayMode
+    ),
   }));
 
   useEffect(() => {
@@ -728,6 +755,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       playerMobileEnhanceEnabled: preferences.playerMobileEnhanceEnabled === true,
       playerEqualizerPreset: normalizeEqualizerPresetId(preferences.playerEqualizerPreset),
       playerEqualizerCustomBands: normalizeEqualizerBands(preferences.playerEqualizerCustomBands),
+      playerTopRow2: normalizePlayerTopRow2(preferences.playerTopRow2),
+      playerTopRow2DisplayMode: normalizePlayerTopRow2DisplayMode(
+        preferences.playerTopRow2DisplayMode
+      ),
     });
   }, [preferences]);
 
@@ -759,6 +790,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const [activeSheet, setActiveSheet] = useState<
     | 'none'
+    | 'options'
     | 'queue'
     | 'cast'
     | 'tracks'
@@ -1345,6 +1377,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       !isVideoByExtOrMime &&
       !isAudioByExtOrMime &&
       (effectiveItemMediaUrl || item.isOfflinePlayback)
+  );
+  const isVideoHeaderContext = Boolean(
+    isUploadedVideo ||
+      (!isImageByExtOrMime &&
+        !isAudioByExtOrMime &&
+        item.kind !== 'image' &&
+        item.kind !== 'music' &&
+        !isUploadedOtherFile &&
+        (isVideoByExtOrMime ||
+          item.kind === 'video' ||
+          item.kind === 'movie' ||
+          item.kind === 'series'))
   );
   const hasRealTimeMedia = isUploadedVideo || isUploadedAudio;
 
@@ -3936,7 +3980,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
   const handleAdvanceToNext = async () => {
     if (syncing) return;
-    if (isUploadedAudio && crossfadeSec > 0 && queue.length > 0) {
+    if (
+      isUploadedAudio &&
+      crossfadeSec > 0 &&
+      (queue.length > 0 || Boolean(nextLibrarySibling && onPlayLibraryItem))
+    ) {
       startOutgoingAudioFade(Math.min(2.5, crossfadeSec));
     }
     if (queue.length > 0) {
@@ -3956,6 +4004,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       } finally {
         setSyncing(false);
         onPlayDirectEpisode(item, nextSeriesEpisode);
+      }
+      return;
+    }
+    if (nextLibrarySibling && onPlayLibraryItem) {
+      setSyncing(true);
+      try {
+        await onSyncProgress(item.id, currentMin, false, { keepPlayerOpen: true });
+      } finally {
+        setSyncing(false);
+        onPlayLibraryItem(nextLibrarySibling);
       }
     }
   };
@@ -4079,6 +4137,25 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (idx >= 0 && idx + 1 < sorted.length) return sorted[idx + 1];
     return sorted.find((ep) => ep.season > cur.season || (ep.season === cur.season && ep.episode > cur.episode)) ?? null;
   }, [item.kind, item.episodes, item.currentEpisode]);
+
+  const nextLibrarySibling = useMemo(() => {
+    if (!libraryItems || libraryItems.length === 0) return null;
+    const sameKind = libraryItems.filter((candidate) => candidate.kind === item.kind);
+    if (sameKind.length > 1) {
+      const curIdx = sameKind.findIndex((candidate) => candidate.id === item.id);
+      const nextIdx = curIdx >= 0 ? (curIdx + 1) % sameKind.length : 0;
+      const candidate = sameKind[nextIdx];
+      if (candidate && candidate.id !== item.id) return candidate;
+    }
+    const fallbackPool = libraryItems.filter((candidate) => candidate.kind !== 'other');
+    if (fallbackPool.length > 1) {
+      const curIdx = fallbackPool.findIndex((candidate) => candidate.id === item.id);
+      const nextIdx = curIdx >= 0 ? (curIdx + 1) % fallbackPool.length : 0;
+      const candidate = fallbackPool[nextIdx];
+      if (candidate && candidate.id !== item.id) return candidate;
+    }
+    return null;
+  }, [libraryItems, item.id, item.kind]);
 
   const introWindowStartSec = item.introStartSec ?? 5;
   const introWindowEndSec = item.introEndSec ?? 150;
@@ -5072,8 +5149,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   ]);
 
   const videoQualitySummary = useMemo(
-    () => resolveVideoQualitySummary(videoDimensions, item, tvUpscalingActive),
-    [item, tvUpscalingActive, videoDimensions]
+    () =>
+      resolveVideoQualitySummary(
+        videoDimensions,
+        item,
+        tvUpscalingActive,
+        isVideoHeaderContext
+      ),
+    [isVideoHeaderContext, item, tvUpscalingActive, videoDimensions]
   );
 
   const handleUpdatePlayerSettingsInModal = useCallback(
@@ -5406,6 +5489,20 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         setFileChapters(Array.isArray(data.chapters) ? data.chapters : []);
         setSceneBookmarks(Array.isArray(data.bookmarks) ? data.bookmarks : []);
         setChaptersSource(data.source || 'none');
+        if (
+          typeof data.videoWidth === 'number' &&
+          data.videoWidth > 0 &&
+          typeof data.videoHeight === 'number' &&
+          data.videoHeight > 0
+        ) {
+          const probedWidth = data.videoWidth;
+          const probedHeight = data.videoHeight;
+          setVideoDimensions((prev) =>
+            prev && prev.width > 0 && prev.height > 0
+              ? prev
+              : { width: probedWidth, height: probedHeight }
+          );
+        }
       })
       .catch(() => {
         // ignore
@@ -5765,6 +5862,529 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   );
 
   const actionMediaUrl = activeMediaUrl || effectiveItemMediaUrl;
+
+  const renderToolbarToolButton = (
+    barId: PlayerBottomBarItemId,
+    iconsOnly: boolean,
+    keyPrefix: string
+  ) => {
+    const barBtnPad = iconsOnly ? 'p-2.5' : 'px-3 py-2';
+    const barIconSize = isTv ? 'w-5 h-5' : 'w-4 h-4';
+    const itemKey = `${keyPrefix}-${barId}`;
+
+    switch (barId) {
+      case 'tracks':
+        if (item.kind === 'image' || item.kind === 'other') return null;
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => setActiveSheet((prev) => (prev === 'tracks' ? 'none' : 'tracks'))}
+            aria-expanded={activeSheet === 'tracks'}
+            aria-label={
+              totalAudioTrackCount > 0
+                ? `Ton & Untertitel (${activeAudioTrackOrdinal}/${totalAudioTrackCount})`
+                : 'Ton & Untertitel'
+            }
+            title={
+              totalAudioTrackCount > 0
+                ? `Ton & Untertitel (${activeAudioTrackOrdinal}/${totalAudioTrackCount})`
+                : 'Ton & Untertitel'
+            }
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'tracks'
+                ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <SlidersHorizontal className={barIconSize} />
+            {!iconsOnly && (
+              <>
+                <span>Ton &amp; UT</span>
+                {totalAudioTrackCount > 0 && (
+                  <span
+                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                      activeSheet === 'tracks'
+                        ? 'bg-slate-950/15 text-slate-950'
+                        : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                    }`}
+                  >
+                    {activeAudioTrackOrdinal}/{totalAudioTrackCount}
+                  </span>
+                )}
+              </>
+            )}
+          </button>
+        );
+
+      case 'options':
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => setActiveSheet((prev) => (prev === 'options' ? 'none' : 'options'))}
+            aria-expanded={activeSheet === 'options'}
+            aria-label="Weitere Player-Optionen öffnen"
+            title="Mehr & Optionen (Kapitel, Weiterführen, Mini-Player, Sync, EQ, Einstellungen)"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'options'
+                ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                : isEqualizerActive ||
+                    sleepTimerMode !== 'off' ||
+                    Boolean(wtRoom) ||
+                    queue.length > 0
+                  ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-200 font-semibold'
+                  : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <Settings className={barIconSize} />
+            {!iconsOnly && <span>Optionen</span>}
+          </button>
+        );
+
+      case 'equalizer':
+        if (item.kind === 'image' || item.kind === 'other') return null;
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => setActiveSheet((prev) => (prev === 'equalizer' ? 'none' : 'equalizer'))}
+            aria-expanded={activeSheet === 'equalizer'}
+            aria-label="Audio-Equalizer, Stimmen-Boost & Nachtmodus"
+            title="Audio-Equalizer, Stimmen-Boost & Nachtmodus"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'equalizer'
+                ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                : isEqualizerActive
+                  ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-200 font-semibold'
+                  : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <AudioLines
+              className={`${barIconSize} shrink-0 ${
+                activeSheet === 'equalizer' ? 'text-slate-950' : 'text-amber-400'
+              }`}
+            />
+            {!iconsOnly && <span>Equalizer</span>}
+          </button>
+        );
+
+      case 'chapters':
+        if (item.kind !== 'movie' && item.kind !== 'series' && item.kind !== 'video') {
+          return null;
+        }
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => setActiveSheet((prev) => (prev === 'chapters' ? 'none' : 'chapters'))}
+            aria-expanded={activeSheet === 'chapters'}
+            aria-label={
+              fileChapters.length + sceneBookmarks.length > 0
+                ? `Kapitel (${fileChapters.length + sceneBookmarks.length})`
+                : 'Kapitelmarken & Szenen-Lesezeichen'
+            }
+            title="Kapitelmarken & Szenen-Lesezeichen"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'chapters'
+                ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <ListTree
+              className={`${barIconSize} shrink-0 ${
+                activeSheet === 'chapters' ? 'text-slate-950' : 'text-amber-400'
+              }`}
+            />
+            {!iconsOnly && (
+              <>
+                <span>Kapitel</span>
+                {fileChapters.length + sceneBookmarks.length > 0 && (
+                  <span
+                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                      activeSheet === 'chapters'
+                        ? 'bg-slate-950/15 text-slate-950'
+                        : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                    }`}
+                  >
+                    {fileChapters.length + sceneBookmarks.length}
+                  </span>
+                )}
+              </>
+            )}
+          </button>
+        );
+
+      case 'bookmark':
+        if (item.kind !== 'movie' && item.kind !== 'series' && item.kind !== 'video') {
+          return null;
+        }
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => void handleAddSceneBookmark()}
+            aria-label="Aktuelle Szene als Lesezeichen markieren"
+            title="Aktuelle Szene als Lesezeichen markieren"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+          >
+            <BookmarkPlus className={`${barIconSize} text-cyan-400 shrink-0`} />
+            {!iconsOnly && <span>Szene merken</span>}
+          </button>
+        );
+
+      case 'mini_player':
+        if (item.kind === 'image' || item.kind === 'other' || !onToggleMinimize) {
+          return null;
+        }
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => {
+              setActiveSheet('none');
+              onToggleMinimize();
+            }}
+            aria-label="Mini-Player (beim Stöbern weiterschauen)"
+            title="Mini-Player (beim Stöbern weiterschauen)"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+          >
+            <Minimize2 className={`${barIconSize} text-amber-400 shrink-0`} />
+            {!iconsOnly && <span>Mini-Player</span>}
+          </button>
+        );
+
+      case 'handover':
+        if (item.kind === 'image' || item.kind === 'other' || !onSendHandover) {
+          return null;
+        }
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => {
+              setHandoverFeedback(null);
+              setHandoverError(null);
+              setActiveSheet((prev) => (prev === 'handover' ? 'none' : 'handover'));
+            }}
+            aria-expanded={activeSheet === 'handover'}
+            aria-label="Wiedergabe auf anderem Gerät weiterführen"
+            title="Wiedergabe auf anderem Gerät weiterführen"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'handover'
+                ? 'bg-sky-400 border-sky-300 text-slate-950 font-semibold'
+                : handoverDevices.filter((d) => d.deviceId !== myDeviceId).length > 0
+                  ? 'bg-sky-500/15 hover:bg-sky-500/25 border-sky-400/50 text-sky-200 font-semibold'
+                  : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <MonitorSmartphone
+              className={`${barIconSize} shrink-0 ${
+                activeSheet === 'handover' ? 'text-slate-950' : 'text-sky-400'
+              }`}
+            />
+            {!iconsOnly && <span>Weiterführen</span>}
+          </button>
+        );
+
+      case 'watch_together':
+        if (item.kind === 'image' || item.kind === 'other') return null;
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() =>
+              setActiveSheet((prev) =>
+                prev === 'watch_together' ? 'none' : 'watch_together'
+              )
+            }
+            aria-expanded={activeSheet === 'watch_together'}
+            aria-label={
+              wtRoom
+                ? `Watch Together (${wtRoom.participants.length} synchron)`
+                : 'Watch Together (Heimnetz-Synchronisation)'
+            }
+            title={
+              wtRoom
+                ? `Watch Together (${wtRoom.participants.length} synchron)`
+                : 'Watch Together (Heimnetz-Synchronisation)'
+            }
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'watch_together'
+                ? 'bg-emerald-400 border-emerald-300 text-slate-950 font-semibold'
+                : wtRoom
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-400/60 text-emerald-200 font-semibold'
+                  : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <Users
+              className={`${barIconSize} shrink-0 ${
+                activeSheet === 'watch_together' ? 'text-slate-950' : 'text-emerald-400'
+              }`}
+            />
+            {!iconsOnly && (
+              <>
+                <span>Watch Together</span>
+                {wtRoom && (
+                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-200 tabular-nums">
+                    {wtRoom.participants.length}
+                  </span>
+                )}
+              </>
+            )}
+          </button>
+        );
+
+      case 'lyrics':
+        if (item.kind !== 'music' && !isUploadedAudio) return null;
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => setActiveSheet((prev) => (prev === 'lyrics' ? 'none' : 'lyrics'))}
+            aria-expanded={activeSheet === 'lyrics'}
+            aria-label="Liedtexte anzeigen / laden"
+            title="Liedtexte anzeigen / laden"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'lyrics'
+                ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <Mic2
+              className={`${barIconSize} shrink-0 ${
+                activeSheet === 'lyrics' ? 'text-slate-950' : 'text-amber-400'
+              }`}
+            />
+            {!iconsOnly && <span>Liedtexte</span>}
+          </button>
+        );
+
+      case 'queue':
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => setActiveSheet((prev) => (prev === 'queue' ? 'none' : 'queue'))}
+            aria-expanded={activeSheet === 'queue'}
+            aria-label={`Wiedergabe-Warteschlange (${queue.length})`}
+            title={`Wiedergabe-Warteschlange (${queue.length})`}
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'queue'
+                ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <ListVideo
+              className={`${barIconSize} shrink-0 ${
+                activeSheet === 'queue' ? 'text-slate-950' : 'text-amber-400'
+              }`}
+            />
+            {!iconsOnly && (
+              <>
+                <span>Warteschlange</span>
+                {queue.length > 0 && (
+                  <span
+                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
+                      activeSheet === 'queue'
+                        ? 'bg-slate-950/15 text-slate-950'
+                        : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                    }`}
+                  >
+                    {queue.length}
+                  </span>
+                )}
+              </>
+            )}
+          </button>
+        );
+
+      case 'pip':
+        if (!canUsePip) return null;
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => {
+              setActiveSheet('none');
+              void handleEnterPip();
+            }}
+            aria-label="Bild-in-Bild (PiP)"
+            title="Bild-in-Bild (PiP)"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              isInNativePip || isInWebPip
+                ? 'bg-amber-400/15 border-amber-400/60 text-amber-200 font-semibold'
+                : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <PictureInPicture2 className={`${barIconSize} text-amber-400 shrink-0`} />
+            {!iconsOnly && <span>Bild-in-Bild</span>}
+          </button>
+        );
+
+      case 'sleep':
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => setActiveSheet((prev) => (prev === 'sleep' ? 'none' : 'sleep'))}
+            aria-expanded={activeSheet === 'sleep'}
+            aria-label="Sleep-Timer"
+            title="Sleep-Timer"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'sleep'
+                ? 'bg-indigo-400 border-indigo-300 text-slate-950 font-semibold'
+                : sleepTimerMode !== 'off'
+                  ? 'bg-indigo-500/20 hover:bg-indigo-500/30 border-indigo-400/60 text-indigo-200 font-semibold'
+                  : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <Moon
+              className={`${barIconSize} shrink-0 ${
+                activeSheet === 'sleep' ? 'text-slate-950' : 'text-indigo-300'
+              }`}
+            />
+            {!iconsOnly && (
+              <>
+                <span>Sleep-Timer</span>
+                {sleepTimerMode !== 'off' && (
+                  <span className="font-mono text-[10px] tabular-nums">
+                    {sleepTimerMode === 'end_of_item'
+                      ? 'Ende'
+                      : sleepTimerMode === 'clock' && sleepTargetTimeLabel
+                        ? sleepTargetTimeLabel
+                        : formatSleepCountdown(
+                            sleepRemainingSec ?? Number(sleepTimerMode) * 60
+                          )}
+                  </span>
+                )}
+              </>
+            )}
+          </button>
+        );
+
+      case 'shuffle':
+        if (!onToggleShuffle) return null;
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={onToggleShuffle}
+            aria-pressed={shuffleEnabled}
+            aria-label={shuffleEnabled ? 'Shuffle deaktivieren' : 'Shuffle aktivieren'}
+            title={shuffleEnabled ? 'Shuffle deaktivieren' : 'Shuffle aktivieren'}
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              shuffleEnabled
+                ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/60 text-amber-200 font-semibold'
+                : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <Shuffle className={`${barIconSize} text-amber-400 shrink-0`} />
+            {!iconsOnly && <span>Shuffle</span>}
+          </button>
+        );
+
+      case 'repeat':
+        if (!onCycleRepeatMode) return null;
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={onCycleRepeatMode}
+            aria-label="Wiederholungsmodus wechseln"
+            title="Wiederholungsmodus wechseln"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              repeatMode !== 'off'
+                ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/60 text-amber-200 font-semibold'
+                : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            {repeatMode === 'one' ? (
+              <Repeat1 className={`${barIconSize} text-amber-400 shrink-0`} />
+            ) : (
+              <Repeat className={`${barIconSize} text-amber-400 shrink-0`} />
+            )}
+            {!iconsOnly && (
+              <span>
+                {repeatMode === 'one'
+                  ? 'Ein Titel'
+                  : repeatMode === 'all'
+                    ? 'Alle Titel'
+                    : 'Wiederholen'}
+              </span>
+            )}
+          </button>
+        );
+
+      case 'screenshot':
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            disabled={screenshotBusy}
+            onClick={() => void handleTakeScreenshot()}
+            aria-label="Screenshot aufnehmen"
+            title="Screenshot aufnehmen"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border bg-black/75 hover:bg-slate-900 disabled:opacity-50 border-slate-700 text-slate-100 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+          >
+            <Camera className={`${barIconSize} text-amber-400 shrink-0`} />
+            {!iconsOnly && <span>Screenshot</span>}
+          </button>
+        );
+
+      case 'exif':
+        if (!isSinglePhotoView) return null;
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => setActiveSheet((prev) => (prev === 'exif' ? 'none' : 'exif'))}
+            aria-expanded={activeSheet === 'exif'}
+            aria-label="EXIF-Fotoinformationen & Album"
+            title="EXIF-Fotoinformationen & Album"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'exif'
+                ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <Info
+              className={`${barIconSize} shrink-0 ${
+                activeSheet === 'exif' ? 'text-slate-950' : 'text-amber-400'
+              }`}
+            />
+            {!iconsOnly && <span>EXIF &amp; Album</span>}
+          </button>
+        );
+
+      case 'settings':
+        return (
+          <button
+            key={itemKey}
+            type="button"
+            onClick={() => {
+              setSettingsNotice(null);
+              setActiveSheet((prev) => (prev === 'settings' ? 'none' : 'settings'));
+            }}
+            aria-expanded={activeSheet === 'settings'}
+            aria-label="Enten Player Einstellungen"
+            title="Enten Player Einstellungen"
+            className={`${btnMinTouch} ${focusRingClass} ${barBtnPad} rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+              activeSheet === 'settings'
+                ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
+            }`}
+          >
+            <Settings2
+              className={`${barIconSize} shrink-0 ${
+                activeSheet === 'settings' ? 'text-slate-950' : 'text-amber-400'
+              }`}
+            />
+            {!iconsOnly && <span>Einstellungen</span>}
+          </button>
+        );
+    }
+  };
 
   return (
     <div
@@ -6691,9 +7311,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 : 'px-5 sm:px-7 pt-5 pb-4'
           }`}
         >
-          {/* Zeile 1: Links Status-/Tonspur-Indikatoren, rechts Chromecast · Uhrzeit/Endzeit · Schließen (X) */}
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0 flex-1">
+          {/* Zeile 1 & 2 oben: Links Status-/Tonspur-Indikatoren, rechts Cast · Qualität · Uhrzeit/Endzeit · X und darunter Icon-Leiste */}
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 pt-0.5">
               <div className="flex flex-wrap items-center gap-2 text-slate-300 text-xs">
                 <span
                   title={`Enten Player · ${
@@ -6761,227 +7381,116 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0 ml-auto">
-              <button
-                type="button"
-                onClick={() => {
-                  const nextOpen = activeSheet !== 'cast';
-                  setActiveSheet(nextOpen ? 'cast' : 'none');
-                  if (nextOpen && !isCastConnected) {
-                    setCastMessage(null);
-                    if (
-                      castSnapshot.mode === 'google_cast_sdk' &&
-                      !castSnapshot.isEmbeddedFrame
-                    ) {
-                      void handleConnectChromecast();
+            <div className="flex flex-col items-end gap-2 shrink-0 ml-auto">
+              {/* Reihe 1 rechts: Cast · Uhrzeit/Endzeit · X */}
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextOpen = activeSheet !== 'cast';
+                    setActiveSheet(nextOpen ? 'cast' : 'none');
+                    if (nextOpen && !isCastConnected) {
+                      setCastMessage(null);
+                      if (
+                        castSnapshot.mode === 'google_cast_sdk' &&
+                        !castSnapshot.isEmbeddedFrame
+                      ) {
+                        void handleConnectChromecast();
+                      }
                     }
-                  }
-                }}
-                aria-expanded={activeSheet === 'cast'}
-                aria-label={isCastConnected ? `Cast aktiv: ${castSnapshot.deviceName || 'Chromecast'}` : 'Chromecast-Übertragung'}
-                title={isCastConnected ? `Cast aktiv: ${castSnapshot.deviceName || 'Chromecast'}` : 'Chromecast-Übertragung'}
-                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
-                  isCastConnected
-                    ? 'bg-amber-400 border-amber-300 text-slate-950'
-                    : activeSheet === 'cast'
-                      ? 'bg-slate-900 border-amber-400/70 text-amber-300'
-                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                }`}
-              >
-                <Cast className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-              </button>
+                  }}
+                  aria-expanded={activeSheet === 'cast'}
+                  aria-label={isCastConnected ? `Cast aktiv: ${castSnapshot.deviceName || 'Chromecast'}` : 'Chromecast-Übertragung'}
+                  title={isCastConnected ? `Cast aktiv: ${castSnapshot.deviceName || 'Chromecast'}` : 'Chromecast-Übertragung'}
+                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
+                    isCastConnected
+                      ? 'bg-amber-400 border-amber-300 text-slate-950'
+                      : activeSheet === 'cast'
+                        ? 'bg-slate-900 border-amber-400/70 text-amber-300'
+                        : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                  }`}
+                >
+                  <Cast className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                </button>
 
-              <LiveClockBadge
-                variant="player"
-                sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
-                remainingSeconds={remainingRealSec}
-              />
+                <LiveClockBadge
+                  variant="player"
+                  sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
+                  remainingSeconds={remainingRealSec}
+                />
 
-              <button
-                type="button"
-                onClick={handleClosePlayer}
-                aria-label="Player schließen"
-                title="Player schließen"
-                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 text-slate-100 border border-slate-700/90 flex items-center justify-center transition-colors`}
-              >
-                <X className={isTv ? 'w-6 h-6' : 'w-5 h-5'} />
-              </button>
+                <button
+                  type="button"
+                  onClick={handleClosePlayer}
+                  aria-label="Player schließen"
+                  title="Player schließen"
+                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 text-slate-100 border border-slate-700/90 flex items-center justify-center transition-colors`}
+                >
+                  <X className={isTv ? 'w-6 h-6' : 'w-5 h-5'} />
+                </button>
+              </div>
+
+              {/* Reihe 2 rechts direkt unterhalb von Cast/Uhr/X: Benutzerdefinierte Icons + Videoqualität */}
+              {(() => {
+                const topRow2Ids = normalizePlayerTopRow2(localPreferences.playerTopRow2);
+                const topRow2IconsOnly =
+                  normalizePlayerTopRow2DisplayMode(
+                    localPreferences.playerTopRow2DisplayMode
+                  ) === 'icons_only';
+                const topRow2Nodes = topRow2Ids
+                  .map((id) => renderToolbarToolButton(id, topRow2IconsOnly, 'top2'))
+                  .filter(Boolean);
+                const showQualityBadge = Boolean(
+                  isVideoHeaderContext && videoQualitySummary.tierLabel
+                );
+                if (topRow2Nodes.length === 0 && !showQualityBadge) {
+                  return null;
+                }
+                return (
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {topRow2Nodes}
+                    {showQualityBadge && videoQualitySummary.tierLabel && (
+                      <span
+                        title={
+                          videoQualitySummary.dimensionsLabel
+                            ? videoQualitySummary.nextUpscaleTier
+                              ? `Original: ${videoQualitySummary.tierLabel} (${videoQualitySummary.dimensionsLabel}) → Upscaling: ${videoQualitySummary.nextUpscaleTier}`
+                              : `Videoqualität: ${videoQualitySummary.tierLabel} (${videoQualitySummary.dimensionsLabel})`
+                            : videoQualitySummary.nextUpscaleTier
+                              ? `Original: ${videoQualitySummary.tierLabel} → Upscaling: ${videoQualitySummary.nextUpscaleTier}`
+                              : `Videoqualität: ${videoQualitySummary.tierLabel}`
+                        }
+                        aria-label={
+                          videoQualitySummary.nextUpscaleTier
+                            ? `Videoqualität: ${videoQualitySummary.tierLabel} auf ${videoQualitySummary.nextUpscaleTier}`
+                            : `Videoqualität: ${videoQualitySummary.tierLabel}`
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-xl bg-black/80 border border-slate-600/90 font-mono font-semibold text-white tabular-nums shrink-0 shadow-lg ${
+                          isTv ? 'px-3 py-1.5 text-sm' : 'px-2.5 py-1 text-xs'
+                        }`}
+                      >
+                        <span>{videoQualitySummary.tierLabel}</span>
+                        {videoQualitySummary.nextUpscaleTier && (
+                          <span className="text-amber-300">
+                            → {videoQualitySummary.nextUpscaleTier}
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
-          {/* Zeile 2: Weitere Aktionen (EXIF, Sync, Mini-Player, PiP, Sleeptimer, Screenshot & Einstellungen) */}
-          <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
-            {isSinglePhotoView && (
-              <button
-                type="button"
-                onClick={() => setActiveSheet((prev) => (prev === 'exif' ? 'none' : 'exif'))}
-                aria-expanded={activeSheet === 'exif'}
-                aria-label="EXIF-Kameradaten anzeigen (Taste I)"
-                title="EXIF-Kameradaten & Ordner-Album (Taste I)"
-                className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  activeSheet === 'exif'
-                    ? 'bg-amber-400 border-amber-300 text-slate-950'
-                    : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                }`}
-              >
-                <Info className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                <span className="hidden sm:inline">EXIF</span>
-              </button>
-            )}
-
-            {item.kind !== 'image' && item.kind !== 'other' && (
-              <button
-                type="button"
-                onClick={() =>
-                  setActiveSheet((prev) =>
-                    prev === 'watch_together' ? 'none' : 'watch_together'
-                  )
-                }
-                aria-expanded={activeSheet === 'watch_together'}
-                aria-label="Watch Together im Heimnetz"
-                title="Watch Together · Gemeinsam im Heimnetz synchron schauen"
-                className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  activeSheet === 'watch_together'
-                    ? 'bg-amber-400 border-amber-300 text-slate-950'
-                    : wtRoom
-                      ? 'bg-emerald-500/25 border-emerald-400/70 text-emerald-200'
-                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                }`}
-              >
-                <Users className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                {wtRoom ? (
-                  <span className="font-mono text-[11px] tabular-nums">
-                    {wtRoom.participants.length}
-                  </span>
-                ) : (
-                  <span className="hidden md:inline">Sync</span>
-                )}
-              </button>
-            )}
-
-            {item.kind !== 'image' && item.kind !== 'other' && onSendHandover && (
-              <button
-                type="button"
-                onClick={() => {
-                  setHandoverFeedback(null);
-                  setHandoverError(null);
-                  setActiveSheet((prev) =>
-                    prev === 'handover' ? 'none' : 'handover'
-                  );
-                }}
-                aria-expanded={activeSheet === 'handover'}
-                aria-label="Auf anderem Gerät weiterführen"
-                title="Auf TV, Tablet oder Handy weiterführen"
-                className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  activeSheet === 'handover'
-                    ? 'bg-amber-400 border-amber-300 text-slate-950'
-                    : handoverDevices.filter((d) => d.deviceId !== myDeviceId).length > 0
-                      ? 'bg-sky-500/20 border-sky-400/60 text-sky-200 hover:bg-sky-500/30'
-                      : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                }`}
-              >
-                <MonitorSmartphone className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                <span className="hidden md:inline">Weiterführen</span>
-              </button>
-            )}
-
-            {item.kind !== 'image' && item.kind !== 'other' && onToggleMinimize && (
-              <button
-                type="button"
-                onClick={onToggleMinimize}
-                aria-label="Als Mini-Player beim Stöbern minimieren"
-                title="Als Mini-Player minimieren (Wiedergabe läuft beim Stöbern weiter)"
-                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 flex items-center justify-center transition-colors`}
-              >
-                <Minimize2 className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
-              </button>
-            )}
-
-            {canUsePip && (
-              <button
-                type="button"
-                onClick={() => void handleEnterPip()}
-                aria-label="Bild-in-Bild (PiP) starten"
-                title="Bild-in-Bild (PiP)"
-                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
-                  isInNativePip || isInWebPip
-                    ? 'bg-amber-400 border-amber-300 text-slate-950'
-                    : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-                }`}
-              >
-                <PictureInPicture2 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() =>
-                setActiveSheet((prev) => (prev === 'sleep' ? 'none' : 'sleep'))
-              }
-              aria-expanded={activeSheet === 'sleep'}
-              aria-label="Sleep-Timer (Einschlaf-Modus)"
-              title="Sleep-Timer (Einschlaf-Modus)"
-              className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 transition-colors ${
-                activeSheet === 'sleep'
-                  ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                  : sleepTimerMode !== 'off'
-                    ? 'bg-indigo-500/25 border-indigo-400/70 text-indigo-200 font-semibold'
-                    : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-              }`}
-            >
-              <Moon className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-              {sleepTimerMode !== 'off' && (
-                <span className="font-mono text-[11px] tabular-nums">
-                  {sleepTimerMode === 'end_of_item'
-                    ? 'Ende'
-                    : sleepTimerMode === 'clock' && sleepTargetTimeLabel
-                      ? `bis ${sleepTargetTimeLabel}`
-                      : formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              disabled={screenshotBusy}
-              onClick={() => void handleTakeScreenshot()}
-              title="Screenshot lokal auf diesem Gerät speichern"
-              aria-label="Screenshot lokal speichern"
-              className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/70 hover:bg-slate-900 border border-slate-700/90 text-slate-100 flex items-center justify-center transition-colors`}
-            >
-              <Camera className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSettingsNotice(null);
-                setActiveSheet((prev) => (prev === 'settings' ? 'none' : 'settings'));
-              }}
-              aria-expanded={activeSheet === 'settings'}
-              aria-label="Player-Einstellungen"
-              title="Einstellungen (Bild, Upscaling & Steuerung)"
-              className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
-                activeSheet === 'settings'
-                  ? 'bg-amber-400 border-amber-300 text-slate-950'
-                  : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
-              }`}
-            >
-              <Settings className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-            </button>
-          </div>
-
-          {/* Lokale Status-Einblendungen oben nur als Icon mit barrierefreiem Tooltip */}
+          {/* Kompakte Status-Hinweise oben (nur bei aktiven Ereignissen wie Offline, Remux, Screenshot oder Cast) */}
           {(item.isOfflinePlayback ||
             isTranscodingActive ||
             mseFallbackActive ||
             mseWarningNotice ||
             screenshotNotice ||
             screenshotError ||
-            isCastConnected ||
-            smartPlaybackRate !== 1 ||
-            smartMuted ||
-            smartVolume !== 70) && (
+            isCastConnected) && (
             <div className="mt-2.5 flex flex-wrap items-center gap-2">
               {item.isOfflinePlayback && (
                 <div
@@ -7040,28 +7549,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                   className="p-2 rounded-lg bg-black/80 border border-amber-400/50 flex items-center justify-center"
                 >
                   <Tv className="w-4 h-4 text-amber-400 shrink-0" />
-                </div>
-              )}
-              {smartPlaybackRate !== 1 && (
-                <div
-                  title={`Tempo ${Number.isInteger(smartPlaybackRate) ? `${smartPlaybackRate}.0` : smartPlaybackRate}x`}
-                  aria-label={`Tempo ${Number.isInteger(smartPlaybackRate) ? `${smartPlaybackRate}.0` : smartPlaybackRate}x`}
-                  className="p-2 rounded-lg bg-black/80 border border-slate-700/90 flex items-center justify-center"
-                >
-                  <Gauge className="w-4 h-4 text-amber-400 shrink-0" />
-                </div>
-              )}
-              {(smartMuted || smartVolume !== 70) && (
-                <div
-                  title={smartMuted ? 'Stumm' : `Lautstärke ${smartVolume}%`}
-                  aria-label={smartMuted ? 'Stumm' : `Lautstärke ${smartVolume}%`}
-                  className="p-2 rounded-lg bg-black/80 border border-slate-700/90 flex items-center justify-center"
-                >
-                  {smartMuted ? (
-                    <VolumeX className="w-4 h-4 text-rose-400 shrink-0" />
-                  ) : (
-                    <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
-                  )}
                 </div>
               )}
             </div>
@@ -7212,19 +7699,17 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     isTv ? 'text-sm' : 'text-xs'
                   }`}
                 >
-                  <span>
-                    {formatDurationClock(realMediaSec)} /{' '}
-                    {formatDurationClock(castScrubberDurationSec)} (
-                    {Math.min(100, Math.round((realMediaSec / Math.max(1, castScrubberDurationSec)) * 100))}
-                    %)
-                  </span>
-                  <div className="flex items-center gap-3">
-                    {endTimePreview && (
-                      <span className="text-amber-300 font-semibold">
-                        Läuft bis {endTimePreview} Uhr
-                      </span>
-                    )}
+                  <span>{formatDurationClock(realMediaSec)}</span>
+                  <div className="flex items-center gap-3 ml-auto">
                     {syncing && <span className="text-amber-300">Synchronisiere…</span>}
+                    <span>
+                      {formatDurationClock(castScrubberDurationSec)} (
+                      {Math.min(
+                        100,
+                        Math.round((realMediaSec / Math.max(1, castScrubberDurationSec)) * 100)
+                      )}
+                      %)
+                    </span>
                   </div>
                 </div>
               </>
@@ -7301,500 +7786,205 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     isTv ? 'text-sm' : 'text-xs'
                   }`}
                 >
-                  <span>
-                    {formatDurationClock(simulatedSec)} / {formatDurationClock(totalSimulatedSec)} (
-                    {progressPct}%)
-                  </span>
-                  <div className="flex items-center gap-3">
-                    {endTimePreview && (
-                      <span className="text-amber-300 font-semibold">
-                        Läuft bis {endTimePreview} Uhr
-                      </span>
-                    )}
+                  <span>{formatDurationClock(simulatedSec)}</span>
+                  <div className="flex items-center gap-3 ml-auto">
                     {syncing && <span className="text-amber-300">Synchronisiere…</span>}
+                    <span>
+                      {formatDurationClock(totalSimulatedSec)} ({progressPct}%)
+                    </span>
                   </div>
                 </div>
               </>
             )}
           </div>
 
-          {/* Steuerungsbuttons nach Geräteklasse */}
-          <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                ref={playPauseBtnRef}
-                type="button"
-                onClick={handleTogglePlayPause}
-                className={`${btnMinTouch} ${focusRingClass} ${
-                  isTv ? 'px-6 text-sm' : 'px-4 text-xs'
-                } py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap`}
-              >
-                {isPlaying ? (
-                  <Pause className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                ) : (
-                  <Play className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                )}
-                <span>
-                  {item.kind === 'image'
-                    ? isPlaying
-                      ? 'Pause'
-                      : 'Diashow'
-                    : isPlaying
-                      ? 'Pause'
-                      : 'Abspielen'}
-                </span>
-              </button>
-
-              {item.kind !== 'image' && (
-                <>
+          {/* Haupt-Steuerungsleiste: ganz links Abschließen, mittig Transport-Kapsel mit rundem Play-Button, ganz rechts Nächster + konfigurierbare untere Leiste */}
+          <div className="space-y-3 pt-1">
+            <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-4">
+              {/* Ganz links: Abschließen (für alle abspielbaren Titel) + optional Vorheriger */}
+              <div className="flex items-center justify-start gap-2 min-w-0">
+                {item.kind !== 'image' && item.kind !== 'other' && (
                   <button
                     type="button"
                     disabled={syncing}
-                    onClick={() => handleSeekRelative(-seekBackwardSec)}
-                    aria-label={`${formatSeekAria(seekBackwardSec)} zurück`}
-                    title={`${formatSeekAria(seekBackwardSec)} zurückspulen`}
+                    onClick={() =>
+                      void handleSaveProgress(
+                        Math.max(0, Math.round(item.totalDurationMinutes || currentMin)),
+                        true
+                      )
+                    }
+                    aria-label={
+                      item.kind === 'series' ? 'Folge abschließen' : 'Als abgeschlossen markieren'
+                    }
+                    title={
+                      item.kind === 'series' ? 'Folge abschließen' : 'Als abgeschlossen markieren'
+                    }
                     className={`${btnMinTouch} ${focusRingClass} ${
                       isTv ? 'px-4 py-2.5 text-sm' : 'px-3 py-2 text-xs'
-                    } rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                    } rounded-xl bg-black/75 hover:bg-amber-400 text-slate-100 hover:text-slate-950 border border-slate-700 hover:border-amber-300 font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                  >
+                    <CheckCircle2 className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} shrink-0`} />
+                    <span className="hidden sm:inline">Abschließen</span>
+                  </button>
+                )}
+                {canPlayPrevious && onPlayPrevious && (
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={onPlayPrevious}
+                    aria-label="Vorheriger Titel"
+                    title="Vorheriger Titel"
+                    className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
                   >
                     <SkipBack className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                    <span>-{formatSeekBadge(seekBackwardSec)}</span>
+                    <span className="hidden md:inline">Vorheriger</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Mitte: Graue Transport-Kapsel mit -30s · größerem rundem gelben Play-Pfeil (ohne Text) · +30s */}
+              <div className="flex items-center justify-center">
+                <div className="inline-flex items-center gap-1.5 sm:gap-2.5 px-2.5 sm:px-4 py-1.5 rounded-full bg-slate-800/80 backdrop-blur-md border border-white/15 shadow-2xl">
+                  {item.kind !== 'image' ? (
+                    <button
+                      type="button"
+                      disabled={syncing}
+                      onClick={() => handleSeekRelative(-seekBackwardSec)}
+                      aria-label={`${formatSeekAria(seekBackwardSec)} zurück`}
+                      title={`${formatSeekAria(seekBackwardSec)} zurückspulen`}
+                      className={`${btnMinTouch} ${focusRingClass} ${
+                        isTv ? 'px-4 py-2 text-sm' : 'px-3 py-1.5 text-xs'
+                      } rounded-full hover:bg-white/10 text-slate-100 font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                    >
+                      <SkipBack className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                      <span className="tabular-nums">-{formatSeekBadge(seekBackwardSec)}</span>
+                    </button>
+                  ) : null}
+
+                  <button
+                    ref={playPauseBtnRef}
+                    type="button"
+                    onClick={handleTogglePlayPause}
+                    aria-label={
+                      item.kind === 'image'
+                        ? isPlaying
+                          ? 'Diashow pausieren'
+                          : 'Diashow starten'
+                        : isPlaying
+                          ? 'Pause'
+                          : 'Abspielen'
+                    }
+                    title={
+                      item.kind === 'image'
+                        ? isPlaying
+                          ? 'Diashow pausieren'
+                          : 'Diashow starten'
+                        : isPlaying
+                          ? 'Pause'
+                          : 'Abspielen'
+                    }
+                    className={`${focusRingClass} ${
+                      isTv
+                        ? 'w-[70px] h-[70px] -my-3.5'
+                        : 'w-14 h-14 sm:w-[60px] sm:h-[60px] -my-2.5'
+                    } rounded-full bg-amber-400 hover:bg-amber-300 text-slate-950 shadow-[0_0_26px_rgba(251,191,36,0.55)] border-2 border-amber-200/80 flex items-center justify-center transition-transform hover:scale-105 active:scale-95 shrink-0`}
+                  >
+                    {isPlaying ? (
+                      <Pause className={isTv ? 'w-7 h-7 fill-current' : 'w-6 h-6 fill-current'} />
+                    ) : (
+                      <Play className={`${isTv ? 'w-7 h-7' : 'w-6 h-6'} fill-current ml-0.5`} />
+                    )}
                   </button>
 
+                  {item.kind !== 'image' ? (
+                    <button
+                      type="button"
+                      disabled={syncing}
+                      onClick={() => handleSeekRelative(seekForwardSec)}
+                      aria-label={`${formatSeekAria(seekForwardSec)} vorspulen`}
+                      title={`${formatSeekAria(seekForwardSec)} vorspulen`}
+                      className={`${btnMinTouch} ${focusRingClass} ${
+                        isTv ? 'px-4 py-2 text-sm' : 'px-3 py-1.5 text-xs'
+                      } rounded-full hover:bg-white/10 text-slate-100 font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                    >
+                      <span className="tabular-nums">+{formatSeekBadge(seekForwardSec)}</span>
+                      <SkipForward className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Rechts: Nächster (Warteschlange, nächste Folge oder nächster Film / Video / Datei) */}
+              <div className="flex items-center justify-end gap-2 min-w-0">
+                {(queue.length > 0 ||
+                  (item.kind === 'series' && Boolean(nextSeriesEpisode)) ||
+                  Boolean(nextLibrarySibling && onPlayLibraryItem)) && (
                   <button
                     type="button"
                     disabled={syncing}
-                    onClick={() => handleSeekRelative(seekForwardSec)}
-                    aria-label={`${formatSeekAria(seekForwardSec)} vorspulen`}
-                    title={`${formatSeekAria(seekForwardSec)} vorspulen`}
+                    onClick={() => void handleAdvanceToNext()}
+                    aria-label={
+                      queue.length > 0
+                        ? `Nächster: ${queue[0].media.title}`
+                        : item.kind === 'series' && nextSeriesEpisode
+                          ? `Nächster: S${String(nextSeriesEpisode.season).padStart(2, '0')}E${String(nextSeriesEpisode.episode).padStart(2, '0')} ${nextSeriesEpisode.title}`
+                          : nextLibrarySibling
+                            ? `Nächster: ${nextLibrarySibling.title}`
+                            : 'Nächster'
+                    }
+                    title={
+                      queue.length > 0
+                        ? `Nächster: ${queue[0].media.title}`
+                        : item.kind === 'series' && nextSeriesEpisode
+                          ? `Nächste Folge: S${String(nextSeriesEpisode.season).padStart(2, '0')}E${String(nextSeriesEpisode.episode).padStart(2, '0')} · ${nextSeriesEpisode.title}`
+                          : nextLibrarySibling
+                            ? `Nächster: ${nextLibrarySibling.title}`
+                            : 'Nächster'
+                    }
                     className={`${btnMinTouch} ${focusRingClass} ${
                       isTv ? 'px-4 py-2.5 text-sm' : 'px-3 py-2 text-xs'
-                    } rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
+                    } rounded-xl bg-black/75 hover:bg-amber-400 text-slate-100 hover:text-slate-950 border border-slate-700 hover:border-amber-300 font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
                   >
+                    <span className="hidden sm:inline">Nächster</span>
                     <SkipForward className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                    <span>+{formatSeekBadge(seekForwardSec)}</span>
                   </button>
-                </>
-              )}
-
-              {item.kind === 'series' && !isMobile && (
-                <button
-                  type="button"
-                  disabled={syncing}
-                  onClick={() => void handleSaveProgress(0, true)}
-                  className={`${btnMinTouch} ${focusRingClass} ${
-                    isTv ? 'px-4 py-2.5 text-sm' : 'px-3 py-2 text-xs'
-                  } rounded-xl bg-black/75 hover:bg-slate-900 text-amber-300 border border-slate-700 font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
-                >
-                  <CheckCircle2 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  <span>Folge abschließen</span>
-                </button>
-              )}
-
-              {canPlayPrevious && onPlayPrevious && (
-                <button
-                  type="button"
-                  disabled={syncing}
-                  onClick={onPlayPrevious}
-                  aria-label="Vorheriger Titel"
-                  title="Vorheriger Titel"
-                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
-                >
-                  <SkipBack className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                </button>
-              )}
-
-              {(queue.length > 0 || (item.kind === 'series' && Boolean(nextSeriesEpisode))) && (
-                <button
-                  type="button"
-                  disabled={syncing}
-                  onClick={() => void handleAdvanceToNext()}
-                  className={`${btnMinTouch} ${focusRingClass} ${
-                    isTv ? 'px-4 py-2.5 text-sm' : 'px-3 py-2 text-xs'
-                  } rounded-xl bg-black/75 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap`}
-                >
-                  <SkipForward className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  <span>{item.kind === 'image' ? 'Nächstes' : 'Nächster'}</span>
-                </button>
-              )}
-
-              {onToggleShuffle && (
-                <button
-                  type="button"
-                  onClick={onToggleShuffle}
-                  aria-pressed={shuffleEnabled}
-                  aria-label="Zufallswiedergabe (Shuffle)"
-                  title={shuffleEnabled ? 'Shuffle aktiv' : 'Zufallswiedergabe'}
-                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
-                    shuffleEnabled
-                      ? 'bg-amber-400/20 border-amber-400 text-amber-300'
-                      : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-300'
-                  }`}
-                >
-                  <Shuffle className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                </button>
-              )}
-
-              {isSinglePhotoView && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => handleRotatePhoto(-90)}
-                    aria-label="Um 90 Grad nach links drehen"
-                    title="90° links drehen"
-                    className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
-                  >
-                    <RotateCcw className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleRotatePhoto(90)}
-                    aria-label="Um 90 Grad nach rechts drehen (Taste R)"
-                    title="90° rechts drehen (Taste R)"
-                    className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
-                  >
-                    <RotateCw className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={photoZoom <= 1.01}
-                    onClick={() => handlePhotoZoomChange(photoZoom - 0.35)}
-                    aria-label="Verkleinern"
-                    title="Herauszoomen"
-                    className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 disabled:opacity-40 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
-                  >
-                    <ZoomOut className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handlePhotoZoomChange(photoZoom > 1.05 ? 1 : 2)}
-                    title="Zoom zurücksetzen oder 2x vergrößern"
-                    className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl bg-black/75 hover:bg-slate-900 text-amber-300 border border-slate-700 font-mono text-xs tabular-nums whitespace-nowrap shrink-0`}
-                  >
-                    {photoZoom.toFixed(1)}x
-                  </button>
-                  <button
-                    type="button"
-                    disabled={photoZoom >= 5}
-                    onClick={() => handlePhotoZoomChange(photoZoom + 0.35)}
-                    aria-label="Vergrößern"
-                    title="Stufenlos hineinzoomen"
-                    className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl bg-black/75 hover:bg-slate-900 disabled:opacity-40 text-slate-100 border border-slate-700 flex items-center justify-center transition-colors`}
-                  >
-                    <ZoomIn className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  </button>
-                </div>
-              )}
-
-              {onCycleRepeatMode && (
-                <button
-                  type="button"
-                  onClick={onCycleRepeatMode}
-                  aria-label={`Wiederholen: ${repeatMode}`}
-                  title={
-                    repeatMode === 'one'
-                      ? 'Titel wiederholen'
-                      : repeatMode === 'all'
-                        ? 'Warteschlange wiederholen'
-                        : 'Wiederholen aus'
-                  }
-                  className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
-                    repeatMode !== 'off'
-                      ? 'bg-amber-400/20 border-amber-400 text-amber-300'
-                      : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-300'
-                  }`}
-                >
-                  {repeatMode === 'one' ? (
-                    <Repeat1 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  ) : (
-                    <Repeat className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  )}
-                </button>
-              )}
-            </div>
-
-            {/* Qualität, Tonspur, Untertitel & Warteschlange unten rechts */}
-            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 text-xs">
-              {item.kind !== 'image' && (
-                <>
-                  {isUploadedVideo && videoQualitySummary.tierLabel && (
-                    <span
-                      title={
-                        videoQualitySummary.dimensionsLabel
-                          ? `Videoqualität: ${videoQualitySummary.tierLabel} (${videoQualitySummary.dimensionsLabel})`
-                          : `Videoqualität: ${videoQualitySummary.tierLabel}`
-                      }
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-black/75 border border-slate-700 font-mono font-semibold text-white tabular-nums shrink-0"
-                    >
-                      <span>{videoQualitySummary.tierLabel}</span>
-                      {videoQualitySummary.nextUpscaleTier && (
-                        <span className="text-amber-300">→ {videoQualitySummary.nextUpscaleTier}</span>
-                      )}
-                    </span>
-                  )}
-
-                  {isTouchDevice ? (
-                    <button
-                      type="button"
-                      onClick={() => setActiveSheet((prev) => (prev === 'tracks' ? 'none' : 'tracks'))}
-                      aria-expanded={activeSheet === 'tracks'}
-                      className={`${btnMinTouch} ${focusRingClass} px-3 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                        activeSheet === 'tracks'
-                          ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                          : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
-                      }`}
-                    >
-                      <SlidersHorizontal className="w-4 h-4" />
-                      <span>Ton &amp; UT</span>
-                      {totalAudioTrackCount > 0 && (
-                        <span
-                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
-                            activeSheet === 'tracks'
-                              ? 'bg-slate-950/15 text-slate-950'
-                              : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
-                          }`}
-                        >
-                          {activeAudioTrackOrdinal}/{totalAudioTrackCount}
-                        </span>
-                      )}
-                    </button>
-                  ) : (
-                    <>
-                      <div className="flex items-center gap-1.5 text-slate-200">
-                        <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
-                        {totalAudioTrackCount > 0 && (
-                          <span
-                            title={`${totalAudioTrackCount} ${totalAudioTrackCount === 1 ? 'Tonspur' : 'Tonspuren'} verfügbar · Aktiv: ${activeAudioDisplayLabel}`}
-                            className="font-mono text-[11px] font-semibold px-2 py-1 rounded-lg bg-amber-400/15 border border-amber-400/35 text-amber-300 tabular-nums shrink-0"
-                          >
-                            {activeAudioTrackOrdinal}/{totalAudioTrackCount}
-                          </span>
-                        )}
-                      {totalAudioTrackCount > 1 ? (
-                        <select
-                          aria-label="Tonspur auswählen"
-                          value={
-                            unifiedAudioTracks.options.find((o) => o.selected)?.value ??
-                            unifiedAudioTracks.options[0]?.value ??
-                            ''
-                          }
-                          onChange={(e) => handleSelectUnifiedAudioTrack(e.target.value)}
-                          className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
-                        >
-                          {unifiedAudioTracks.options.map((track) => (
-                            <option key={track.value} value={track.value}>
-                              {track.label}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <span className="px-2.5 py-1.5 rounded-xl bg-black/75 border border-slate-800 text-xs text-slate-200">
-                          Ton: {activeAudioDisplayLabel}
-                        </span>
-                      )}
-                    </div>
-
-                    <label className="flex items-center gap-1.5 text-slate-200">
-                      <Subtitles className="w-4 h-4 text-slate-400" />
-                      <select
-                        value={
-                          nativeVideoActive && nativeVideoTracks.subtitle.length > 0
-                            ? (() => {
-                                const found = nativeVideoTracks.subtitle.find((t) => t.selected);
-                                return found ? `${found.groupIndex}:${found.trackIndex}` : 'Aus';
-                              })()
-                            : selectedSub
-                        }
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (nativeVideoActive && nativeVideoTracks.subtitle.length > 0) {
-                            if (val === 'Aus') {
-                              setSelectedSub('Aus');
-                              controlNativeInAppVideoPlayback({
-                                action: 'selectsubtitletrack',
-                                groupIndex: -1,
-                                trackIndex: -1,
-                              });
-                            } else {
-                              const [g, t] = val.split(':').map(Number);
-                              const matched = nativeVideoTracks.subtitle.find(
-                                (tr) => tr.groupIndex === g && tr.trackIndex === t
-                              );
-                              if (matched) setSelectedSub(matched.label);
-                              controlNativeInAppVideoPlayback({
-                                action: 'selectsubtitletrack',
-                                groupIndex: g,
-                                trackIndex: t,
-                              });
-                            }
-                          } else {
-                            setSelectedSub(val);
-                          }
-                        }}
-                        className={`${btnMinTouch} ${focusRingClass} bg-black/80 border border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-white`}
-                      >
-                        <option value="Aus">Untertitel: Aus</option>
-                        {nativeVideoActive && nativeVideoTracks.subtitle.length > 0
-                          ? nativeVideoTracks.subtitle.map((sub) => (
-                              <option
-                                key={`${sub.groupIndex}:${sub.trackIndex}`}
-                                value={`${sub.groupIndex}:${sub.trackIndex}`}
-                              >
-                                {sub.label}
-                              </option>
-                            ))
-                          : item.subtitles.map((sub) => (
-                              <option key={sub} value={sub}>
-                                {sub}
-                              </option>
-                            ))}
-                        {externalSubtitleLabel && (
-                          <option value={externalSubtitleLabel}>
-                            Extern: {externalSubtitleLabel}
-                          </option>
-                        )}
-                      </select>
-                    </label>
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveSheet((prev) => (prev === 'tracks' ? 'none' : 'tracks'))}
-                      aria-expanded={activeSheet === 'tracks'}
-                      title="Untertitel suchen, .srt/.vtt laden & Timing-Offset anpassen"
-                      className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                        activeSheet === 'tracks' || externalSubtitleCues.length > 0
-                          ? 'bg-amber-400/20 border-amber-400 text-amber-300 font-semibold'
-                          : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-200'
-                      }`}
-                    >
-                      <Subtitles className="w-4 h-4" />
-                      <span>UT + Offset</span>
-                    </button>
-                  </>
                 )}
-                </>
-              )}
-
-              {(item.kind === 'music' || isUploadedAudio) && (
-                <button
-                  type="button"
-                  onClick={() => setActiveSheet((prev) => (prev === 'lyrics' ? 'none' : 'lyrics'))}
-                  aria-expanded={activeSheet === 'lyrics'}
-                  aria-label="Liedtexte anzeigen oder hochladen"
-                  title="Liedtexte (.lrc/.txt) anzeigen oder hinzufügen"
-                  className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                    activeSheet === 'lyrics'
-                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                      : lyricsData && lyricsData.format !== 'none'
-                        ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-300 font-semibold'
-                        : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
-                  }`}
-                >
-                  <Mic2 className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  <span>Liedtexte</span>
-                </button>
-              )}
-
-              {(item.kind === 'movie' || item.kind === 'series' || item.kind === 'video') && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => void handleAddSceneBookmark()}
-                    aria-label="Aktuelle Szene als Lesezeichen speichern (Taste B)"
-                    title="Aktuelle Szene merken (Taste B)"
-                    className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 bg-black/75 hover:bg-slate-900 border-slate-700 text-cyan-200 hover:border-cyan-400/60`}
-                  >
-                    <BookmarkPlus className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                    <span className="hidden lg:inline">Szene</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setActiveSheet((prev) => (prev === 'chapters' ? 'none' : 'chapters'))
-                    }
-                    aria-expanded={activeSheet === 'chapters'}
-                    aria-label="Kapitel und Szenen-Lesezeichen (Taste K)"
-                    title="Kapitel & eigene Szenen-Lesezeichen (Taste K)"
-                    className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                      activeSheet === 'chapters'
-                        ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                        : fileChapters.length > 0 || sceneBookmarks.length > 0
-                          ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-300 font-semibold'
-                          : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
-                    }`}
-                  >
-                    <ListTree className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                    <span>Kapitel</span>
-                    {(fileChapters.length > 0 || sceneBookmarks.length > 0) && (
-                      <span
-                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
-                          activeSheet === 'chapters'
-                            ? 'bg-slate-950/15 text-slate-950'
-                            : 'bg-amber-400/20 text-amber-200'
-                        }`}
-                      >
-                        {fileChapters.length + sceneBookmarks.length}
-                      </span>
-                    )}
-                  </button>
-                </>
-              )}
-
-              {item.kind !== 'image' && item.kind !== 'other' && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setActiveSheet((prev) => (prev === 'equalizer' ? 'none' : 'equalizer'))
-                  }
-                  aria-expanded={activeSheet === 'equalizer'}
-                  aria-label={`Equalizer (${activeEqualizerMeta.label})`}
-                  title={`Equalizer · ${activeEqualizerMeta.label}${nightMode !== 'off' ? ` · ${NIGHT_MODE_PRESETS.find((n) => n.id === nightMode)?.shortLabel}` : ''}`}
-                  className={`${btnMinTouch} ${focusRingClass} px-2.5 py-2 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                    activeSheet === 'equalizer'
-                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                      : isEqualizerActive
-                        ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-300 font-semibold'
-                        : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
-                  }`}
-                >
-                  <AudioLines className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-                  <span>EQ</span>
-                  {(equalizerPreset !== 'off' || nightMode !== 'off') && (
-                    <span
-                      className={`hidden sm:inline font-mono text-[10px] px-1.5 py-0.5 rounded tabular-nums ${
-                        activeSheet === 'equalizer'
-                          ? 'bg-slate-950/15 text-slate-950'
-                          : 'bg-amber-400/20 text-amber-200'
-                      }`}
-                    >
-                      {nightMode !== 'off'
-                        ? NIGHT_MODE_PRESETS.find((n) => n.id === nightMode)?.shortLabel
-                        : activeEqualizerMeta.label}
-                    </span>
-                  )}
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setActiveSheet((prev) => (prev === 'queue' ? 'none' : 'queue'))}
-                aria-expanded={activeSheet === 'queue'}
-                aria-label={`Warteschlange (${queue.length})`}
-                title={`Warteschlange (${queue.length})`}
-                className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
-                  activeSheet === 'queue'
-                    ? 'bg-amber-400 border-amber-300 text-slate-950'
-                    : 'bg-black/75 hover:bg-slate-900 border-slate-700 text-slate-100'
-                }`}
-              >
-                <ListVideo className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
-              </button>
+              </div>
             </div>
+
+            {/* Untere Fußzeile: Im Profil per Drag & Drop konfigurierbar (Unten links & Unten rechts) */}
+            {(() => {
+              const bottomBarLayout = normalizePlayerBottomBarLayout(
+                localPreferences.playerBottomBarLeft,
+                localPreferences.playerBottomBarRight
+              );
+              const bottomBarIconsOnly =
+                normalizePlayerBottomBarDisplayMode(
+                  localPreferences.playerBottomBarDisplayMode
+                ) === 'icons_only';
+
+              const leftNodes = bottomBarLayout.left
+                .map((id) => renderToolbarToolButton(id, bottomBarIconsOnly, 'bottom-left'))
+                .filter(Boolean);
+              const rightNodes = bottomBarLayout.right
+                .map((id) => renderToolbarToolButton(id, bottomBarIconsOnly, 'bottom-right'))
+                .filter(Boolean);
+
+              if (leftNodes.length === 0 && rightNodes.length === 0) {
+                return null;
+              }
+
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">{leftNodes}</div>
+                  <div className="flex flex-wrap items-center gap-2 ml-auto">{rightNodes}</div>
+                </div>
+              );
+            })()}
           </div>
         </div>
 
-        {/* Slide-Up Sheet / Drawer für Einstellungen, Warteschlange, Chromecast oder Ton/Untertitel */}
+        {/* Slide-Up Sheet / Drawer für Optionen, Einstellungen, Warteschlange, Chromecast oder Ton/Untertitel */}
         {!isCornerVideoMiniMode && activeSheet !== 'none' && (
           <div
             ref={activeSheetRef}
@@ -7811,38 +8001,388 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               {/* Sheet Header */}
               <div className="flex items-center justify-between gap-3">
                 <h4 className="font-display text-sm sm:text-base font-semibold text-white">
-                  {activeSheet === 'settings'
-                    ? 'Einstellung Enten Player'
-                    : activeSheet === 'cast'
-                      ? 'Google Chromecast / Cast-Gerät'
-                      : activeSheet === 'tracks'
-                        ? 'Tonspur, Untertitel, Offset & Folge'
-                        : activeSheet === 'equalizer'
-                          ? 'Audio-Equalizer & Klangprofile'
-                          : activeSheet === 'sleep'
-                            ? 'Sleep-Timer (Einschlaf-Modus)'
-                            : activeSheet === 'exif'
-                              ? 'EXIF-Fotoinformationen & Bildsteuerung'
-                              : activeSheet === 'lyrics'
-                                ? `Liedtexte · ${musicTrackMeta.trackTitle || item.title}`
-                                : activeSheet === 'watch_together'
-                                  ? 'Watch Together · Heimnetz-Synchronisation'
-                                  : activeSheet === 'handover'
-                                    ? 'Nahtlose Geräte-Übergabe'
-                                    : activeSheet === 'chapters'
-                                      ? 'Kapitelmarken & eigene Szenen-Lesezeichen'
-                                      : `Wiedergabe-Warteschlange (${queue.length})`}
+                  {activeSheet === 'options'
+                    ? 'Optionen & weitere Werkzeuge'
+                    : activeSheet === 'settings'
+                      ? 'Einstellung Enten Player'
+                      : activeSheet === 'cast'
+                        ? 'Google Chromecast / Cast-Gerät'
+                        : activeSheet === 'tracks'
+                          ? 'Tonspur, Untertitel, Offset & Folge'
+                          : activeSheet === 'equalizer'
+                            ? 'Audio-Equalizer & Klangprofile'
+                            : activeSheet === 'sleep'
+                              ? 'Sleep-Timer (Einschlaf-Modus)'
+                              : activeSheet === 'exif'
+                                ? 'EXIF-Fotoinformationen & Bildsteuerung'
+                                : activeSheet === 'lyrics'
+                                  ? `Liedtexte · ${musicTrackMeta.trackTitle || item.title}`
+                                  : activeSheet === 'watch_together'
+                                    ? 'Watch Together · Heimnetz-Synchronisation'
+                                    : activeSheet === 'handover'
+                                      ? 'Nahtlose Geräte-Übergabe'
+                                      : activeSheet === 'chapters'
+                                        ? 'Kapitelmarken & eigene Szenen-Lesezeichen'
+                                        : `Wiedergabe-Warteschlange (${queue.length})`}
                 </h4>
-                <button
-                  type="button"
-                  onClick={() => setActiveSheet('none')}
-                  aria-label="Menü schließen"
-                  className="min-h-[40px] min-w-[40px] px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-700 text-xs text-slate-200 hover:text-white flex items-center justify-center gap-1"
-                >
-                  <X className="w-4 h-4" />
-                  <span>Schließen</span>
-                </button>
+                <div className="flex items-center gap-2">
+                  {activeSheet !== 'options' && activeSheet !== 'cast' && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveSheet('options')}
+                      className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs text-amber-300 flex items-center justify-center gap-1.5"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                      <span>Optionen</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveSheet('none')}
+                    aria-label="Menü schließen"
+                    className="min-h-[40px] min-w-[40px] px-3 py-1.5 rounded-lg bg-[#121722] border border-slate-700 text-xs text-slate-200 hover:text-white flex items-center justify-center gap-1"
+                  >
+                    <X className="w-4 h-4" />
+                    <span>Schließen</span>
+                  </button>
+                </div>
               </div>
+
+              {/* Zentrales Optionen-Menü mit allen weiteren Player-Werkzeugen */}
+              {activeSheet === 'options' && (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                    {item.kind !== 'image' && item.kind !== 'other' && onToggleMinimize && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveSheet('none');
+                          onToggleMinimize();
+                        }}
+                        className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-800 hover:border-amber-400/50 text-left flex items-center gap-2.5 transition-colors`}
+                      >
+                        <Minimize2 className="w-4 h-4 text-amber-400 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">Mini-Player</p>
+                          <p className="text-[11px] text-slate-400 truncate">Beim Stöbern weiter</p>
+                        </div>
+                      </button>
+                    )}
+
+                    {item.kind !== 'image' && item.kind !== 'other' && onSendHandover && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHandoverFeedback(null);
+                          setHandoverError(null);
+                          setActiveSheet('handover');
+                        }}
+                        className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border ${
+                          handoverDevices.filter((d) => d.deviceId !== myDeviceId).length > 0
+                            ? 'border-sky-400/50'
+                            : 'border-slate-800'
+                        } text-left flex items-center gap-2.5 transition-colors`}
+                      >
+                        <MonitorSmartphone className="w-4 h-4 text-sky-400 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">Weiterführen</p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {handoverDevices.filter((d) => d.deviceId !== myDeviceId).length > 0
+                              ? `${handoverDevices.filter((d) => d.deviceId !== myDeviceId).length} Gerät(e) online`
+                              : 'Auf TV / Tablet / Handy'}
+                          </p>
+                        </div>
+                      </button>
+                    )}
+
+                    {item.kind !== 'image' && item.kind !== 'other' && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveSheet('watch_together')}
+                        className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border ${
+                          wtRoom ? 'border-emerald-400/60' : 'border-slate-800'
+                        } text-left flex items-center gap-2.5 transition-colors`}
+                      >
+                        <Users className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">Watch Together</p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {wtRoom ? `${wtRoom.participants.length} synchron` : 'Heimnetz-Sync'}
+                          </p>
+                        </div>
+                      </button>
+                    )}
+
+                    {(item.kind === 'movie' || item.kind === 'series' || item.kind === 'video') && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setActiveSheet('chapters')}
+                          className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-800 hover:border-amber-400/50 text-left flex items-center gap-2.5 transition-colors`}
+                        >
+                          <ListTree className="w-4 h-4 text-amber-400 shrink-0" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-white truncate">Kapitel</p>
+                            <p className="text-[11px] text-slate-400 truncate">
+                              {fileChapters.length + sceneBookmarks.length > 0
+                                ? `${fileChapters.length + sceneBookmarks.length} Marken`
+                                : 'Kapitel & Szenen'}
+                            </p>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveSheet('none');
+                            void handleAddSceneBookmark();
+                          }}
+                          className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-800 hover:border-cyan-400/50 text-left flex items-center gap-2.5 transition-colors`}
+                        >
+                          <BookmarkPlus className="w-4 h-4 text-cyan-400 shrink-0" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-white truncate">Szene merken</p>
+                            <p className="text-[11px] text-slate-400 truncate">Lesezeichen setzen</p>
+                          </div>
+                        </button>
+                      </>
+                    )}
+
+                    {item.kind !== 'image' && item.kind !== 'other' && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveSheet('equalizer')}
+                        className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border ${
+                          isEqualizerActive ? 'border-amber-400/60' : 'border-slate-800'
+                        } text-left flex items-center gap-2.5 transition-colors`}
+                      >
+                        <AudioLines className="w-4 h-4 text-amber-400 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">Stimmen &amp; EQ</p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {nightMode !== 'off'
+                              ? NIGHT_MODE_PRESETS.find((n) => n.id === nightMode)?.shortLabel
+                              : activeEqualizerMeta.label}
+                          </p>
+                        </div>
+                      </button>
+                    )}
+
+                    {(item.kind === 'music' || isUploadedAudio) && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveSheet('lyrics')}
+                        className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-800 hover:border-amber-400/50 text-left flex items-center gap-2.5 transition-colors`}
+                      >
+                        <Mic2 className="w-4 h-4 text-amber-400 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">Liedtexte</p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {lyricsData && lyricsData.format !== 'none' ? 'Text verfügbar' : 'Anzeigen / laden'}
+                          </p>
+                        </div>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveSheet('queue')}
+                      className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-800 hover:border-amber-400/50 text-left flex items-center gap-2.5 transition-colors`}
+                    >
+                      <ListVideo className="w-4 h-4 text-amber-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">Warteschlange</p>
+                        <p className="text-[11px] text-slate-400 truncate tabular-nums">
+                          {queue.length} {queue.length === 1 ? 'Titel' : 'Titel'}
+                        </p>
+                      </div>
+                    </button>
+
+                    {canUsePip && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveSheet('none');
+                          void handleEnterPip();
+                        }}
+                        className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border ${
+                          isInNativePip || isInWebPip ? 'border-amber-400/60' : 'border-slate-800'
+                        } text-left flex items-center gap-2.5 transition-colors`}
+                      >
+                        <PictureInPicture2 className="w-4 h-4 text-amber-400 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">Bild-in-Bild</p>
+                          <p className="text-[11px] text-slate-400 truncate">PiP-Fenster</p>
+                        </div>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveSheet('sleep')}
+                      className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border ${
+                        sleepTimerMode !== 'off' ? 'border-indigo-400/60' : 'border-slate-800'
+                      } text-left flex items-center gap-2.5 transition-colors`}
+                    >
+                      <Moon className="w-4 h-4 text-indigo-300 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">Sleep-Timer</p>
+                        <p className="text-[11px] text-slate-400 truncate tabular-nums">
+                          {sleepTimerMode === 'off'
+                            ? 'Aus'
+                            : sleepTimerMode === 'end_of_item'
+                              ? 'Bis Ende'
+                              : sleepTimerMode === 'clock' && sleepTargetTimeLabel
+                                ? `Bis ${sleepTargetTimeLabel}`
+                                : formatSleepCountdown(
+                                    sleepRemainingSec ?? Number(sleepTimerMode) * 60
+                                  )}
+                        </p>
+                      </div>
+                    </button>
+
+                    {onToggleShuffle && (
+                      <button
+                        type="button"
+                        onClick={onToggleShuffle}
+                        className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border ${
+                          shuffleEnabled ? 'border-amber-400/60' : 'border-slate-800'
+                        } text-left flex items-center gap-2.5 transition-colors`}
+                      >
+                        <Shuffle className="w-4 h-4 text-amber-400 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">Shuffle</p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {shuffleEnabled ? 'Aktiv' : 'Aus'}
+                          </p>
+                        </div>
+                      </button>
+                    )}
+
+                    {onCycleRepeatMode && (
+                      <button
+                        type="button"
+                        onClick={onCycleRepeatMode}
+                        className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border ${
+                          repeatMode !== 'off' ? 'border-amber-400/60' : 'border-slate-800'
+                        } text-left flex items-center gap-2.5 transition-colors`}
+                      >
+                        {repeatMode === 'one' ? (
+                          <Repeat1 className="w-4 h-4 text-amber-400 shrink-0" />
+                        ) : (
+                          <Repeat className="w-4 h-4 text-amber-400 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">Wiederholen</p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {repeatMode === 'one'
+                              ? 'Ein Titel'
+                              : repeatMode === 'all'
+                                ? 'Alle Titel'
+                                : 'Aus'}
+                          </p>
+                        </div>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={screenshotBusy}
+                      onClick={() => {
+                        setActiveSheet('none');
+                        void handleTakeScreenshot();
+                      }}
+                      className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-800 hover:border-amber-400/50 text-left flex items-center gap-2.5 transition-colors`}
+                    >
+                      <Camera className="w-4 h-4 text-amber-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">Screenshot</p>
+                        <p className="text-[11px] text-slate-400 truncate">Lokal sichern</p>
+                      </div>
+                    </button>
+
+                    {isSinglePhotoView && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveSheet('exif')}
+                        className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-800 hover:border-amber-400/50 text-left flex items-center gap-2.5 transition-colors`}
+                      >
+                        <Info className="w-4 h-4 text-amber-400 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">EXIF &amp; Album</p>
+                          <p className="text-[11px] text-slate-400 truncate">Kamera &amp; Datum</p>
+                        </div>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsNotice(null);
+                        setActiveSheet('settings');
+                      }}
+                      className={`${focusRingClass} p-3 rounded-xl bg-[#121722] hover:bg-slate-800 border border-slate-800 hover:border-amber-400/50 text-left flex items-center gap-2.5 transition-colors`}
+                    >
+                      <Settings className="w-4 h-4 text-amber-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">Einstellungen</p>
+                        <p className="text-[11px] text-slate-400 truncate">Bild, Upscaling &amp; App</p>
+                      </div>
+                    </button>
+                  </div>
+
+                  {isSinglePhotoView && (
+                    <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-white">Foto drehen &amp; zoomen</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleRotatePhoto(-90)}
+                          aria-label="90 Grad links drehen"
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-100 flex items-center gap-1"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>-90°</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRotatePhoto(90)}
+                          aria-label="90 Grad rechts drehen"
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-100 flex items-center gap-1"
+                        >
+                          <RotateCw className="w-3.5 h-3.5" />
+                          <span>+90°</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={photoZoom <= 1.01}
+                          onClick={() => handlePhotoZoomChange(photoZoom - 0.35)}
+                          aria-label="Herauszoomen"
+                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 disabled:opacity-40 border border-slate-700 text-xs text-slate-100"
+                        >
+                          <ZoomOut className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handlePhotoZoomChange(photoZoom > 1.05 ? 1 : 2)}
+                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-slate-700 font-mono text-xs text-amber-300 tabular-nums"
+                        >
+                          {photoZoom.toFixed(1)}x
+                        </button>
+                        <button
+                          type="button"
+                          disabled={photoZoom >= 5}
+                          onClick={() => handlePhotoZoomChange(photoZoom + 0.35)}
+                          aria-label="Hineinzoomen"
+                          className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 disabled:opacity-40 border border-slate-700 text-xs text-slate-100"
+                        >
+                          <ZoomIn className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* In-Player Einstellungsmenü (identisch zu Profil -> Einstellung Enten Player + Tonspurwahl) */}
               {activeSheet === 'settings' && (

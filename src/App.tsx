@@ -134,6 +134,10 @@ import {
   isMediaItemEligibleForRating,
   normalizeMediaStarRating,
   normalizePhotoSlideshowOptions,
+  normalizePlayerBottomBarDisplayMode,
+  normalizePlayerBottomBarLayout,
+  normalizePlayerTopRow2,
+  normalizePlayerTopRow2DisplayMode,
 } from './types/marcente';
 import {
   buildContentAwareRecommendations,
@@ -611,6 +615,23 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
       parsed.playerAutoNextCountdownSec >= 0
         ? parsed.playerAutoNextCountdownSec
         : DEFAULT_USER_PREFERENCES.playerAutoNextCountdownSec,
+    ...(() => {
+      const bar = normalizePlayerBottomBarLayout(
+        parsed.playerBottomBarLeft,
+        parsed.playerBottomBarRight
+      );
+      return {
+        playerBottomBarLeft: bar.left,
+        playerBottomBarRight: bar.right,
+        playerBottomBarDisplayMode: normalizePlayerBottomBarDisplayMode(
+          parsed.playerBottomBarDisplayMode
+        ),
+        playerTopRow2: normalizePlayerTopRow2(parsed.playerTopRow2),
+        playerTopRow2DisplayMode: normalizePlayerTopRow2DisplayMode(
+          parsed.playerTopRow2DisplayMode
+        ),
+      };
+    })(),
     calendarSeriesStartsScope: resolveCalendarNotificationSettings(parsed).seriesStartsScope,
     calendarNewEpisodesScope: resolveCalendarNotificationSettings(parsed).newEpisodesScope,
     calendarNotificationMode: toLegacyCalendarNotificationMode(
@@ -11837,6 +11858,7 @@ export default function App() {
               onPlayPrevious={handlePlayPreviousInQueue}
               canPlayPrevious={playbackHistory.length > 0}
               onPlayDirectEpisode={handlePlayDirectSeriesEpisode}
+              onPlayLibraryItem={(nextMedia) => handlePlayItem(nextMedia)}
               onPlayQueueIndex={handlePlayQueueIndex}
               onAddToQueue={handleAddToQueue}
               onPrependPlayNext={handlePrependPlayNext}

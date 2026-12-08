@@ -1037,6 +1037,8 @@ export interface MediaChaptersResponse {
   chapters: MediaChapterItem[];
   bookmarks: SceneBookmarkItem[];
   source: 'ffprobe' | 'mp4' | 'none';
+  videoWidth?: number;
+  videoHeight?: number;
 }
 
 export type PlayerEqualizerPresetId =
@@ -1052,6 +1054,124 @@ export type PlayerEqualizerPresetId =
   | 'bass_boost'
   | 'vocal'
   | 'custom';
+
+export type PlayerBottomBarItemId =
+  | 'mini_player'
+  | 'handover'
+  | 'watch_together'
+  | 'chapters'
+  | 'bookmark'
+  | 'equalizer'
+  | 'lyrics'
+  | 'queue'
+  | 'pip'
+  | 'sleep'
+  | 'shuffle'
+  | 'repeat'
+  | 'screenshot'
+  | 'exif'
+  | 'settings'
+  | 'tracks'
+  | 'options';
+
+export const PLAYER_BOTTOM_BAR_ITEM_IDS: PlayerBottomBarItemId[] = [
+  'tracks',
+  'options',
+  'equalizer',
+  'chapters',
+  'bookmark',
+  'mini_player',
+  'handover',
+  'watch_together',
+  'lyrics',
+  'queue',
+  'pip',
+  'sleep',
+  'shuffle',
+  'repeat',
+  'screenshot',
+  'exif',
+  'settings',
+];
+
+export const DEFAULT_PLAYER_BOTTOM_BAR_LEFT: PlayerBottomBarItemId[] = [];
+export const DEFAULT_PLAYER_BOTTOM_BAR_RIGHT: PlayerBottomBarItemId[] = ['tracks', 'options'];
+export const DEFAULT_PLAYER_TOP_ROW2: PlayerBottomBarItemId[] = [];
+
+export type PlayerBottomBarDisplayMode = 'icons_and_labels' | 'icons_only';
+
+export function normalizePlayerBottomBarDisplayMode(
+  raw?: unknown
+): PlayerBottomBarDisplayMode {
+  return raw === 'icons_only' ? 'icons_only' : 'icons_and_labels';
+}
+
+export function normalizePlayerTopRow2DisplayMode(
+  raw?: unknown
+): PlayerBottomBarDisplayMode {
+  return raw === 'icons_and_labels' ? 'icons_and_labels' : 'icons_only';
+}
+
+const PLAYER_BOTTOM_BAR_ID_SET = new Set<string>(PLAYER_BOTTOM_BAR_ITEM_IDS);
+
+export function normalizePlayerTopRow2(raw?: unknown): PlayerBottomBarItemId[] {
+  if (!Array.isArray(raw)) {
+    return [...DEFAULT_PLAYER_TOP_ROW2];
+  }
+  const seen = new Set<PlayerBottomBarItemId>();
+  const result: PlayerBottomBarItemId[] = [];
+  for (const candidate of raw) {
+    if (typeof candidate === 'string' && PLAYER_BOTTOM_BAR_ID_SET.has(candidate)) {
+      const id = candidate as PlayerBottomBarItemId;
+      if (!seen.has(id)) {
+        seen.add(id);
+        result.push(id);
+      }
+    }
+  }
+  return result;
+}
+
+export function normalizePlayerBottomBarLayout(
+  rawLeft?: unknown,
+  rawRight?: unknown
+): {
+  left: PlayerBottomBarItemId[];
+  right: PlayerBottomBarItemId[];
+} {
+  if (rawLeft === undefined && rawRight === undefined) {
+    return {
+      left: [...DEFAULT_PLAYER_BOTTOM_BAR_LEFT],
+      right: [...DEFAULT_PLAYER_BOTTOM_BAR_RIGHT],
+    };
+  }
+  const seen = new Set<PlayerBottomBarItemId>();
+  const left: PlayerBottomBarItemId[] = [];
+  if (Array.isArray(rawLeft)) {
+    for (const candidate of rawLeft) {
+      if (typeof candidate === 'string' && PLAYER_BOTTOM_BAR_ID_SET.has(candidate)) {
+        const id = candidate as PlayerBottomBarItemId;
+        if (!seen.has(id)) {
+          seen.add(id);
+          left.push(id);
+        }
+      }
+    }
+  }
+  const right: PlayerBottomBarItemId[] = [];
+  if (Array.isArray(rawRight)) {
+    for (const candidate of rawRight) {
+      if (typeof candidate === 'string' && PLAYER_BOTTOM_BAR_ID_SET.has(candidate)) {
+        const id = candidate as PlayerBottomBarItemId;
+        if (!seen.has(id)) {
+          seen.add(id);
+          right.push(id);
+        }
+      }
+    }
+  }
+  return { left, right };
+}
 
 export interface UserPreferences {
   theme: ThemePresetId;
@@ -1083,6 +1203,11 @@ export interface UserPreferences {
   playerCrossfadeSec?: number;
   playerShowSkipIntro?: boolean;
   playerAutoNextCountdownSec?: number;
+  playerBottomBarLeft?: PlayerBottomBarItemId[];
+  playerBottomBarRight?: PlayerBottomBarItemId[];
+  playerBottomBarDisplayMode?: PlayerBottomBarDisplayMode;
+  playerTopRow2?: PlayerBottomBarItemId[];
+  playerTopRow2DisplayMode?: PlayerBottomBarDisplayMode;
   calendarSeriesStartsScope?: CalendarNotificationScope;
   calendarNewEpisodesScope?: CalendarNotificationScope;
   calendarNotificationMode?: CalendarNotificationMode;
@@ -1179,6 +1304,11 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerCrossfadeSec: 0,
   playerShowSkipIntro: true,
   playerAutoNextCountdownSec: 10,
+  playerBottomBarLeft: DEFAULT_PLAYER_BOTTOM_BAR_LEFT,
+  playerBottomBarRight: DEFAULT_PLAYER_BOTTOM_BAR_RIGHT,
+  playerBottomBarDisplayMode: 'icons_and_labels',
+  playerTopRow2: DEFAULT_PLAYER_TOP_ROW2,
+  playerTopRow2DisplayMode: 'icons_only',
   calendarSeriesStartsScope: 'favorites',
   calendarNewEpisodesScope: 'favorites',
   calendarNotificationMode: 'favorites_all',

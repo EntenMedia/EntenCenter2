@@ -1,11 +1,17 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
+  ArrowRight,
   AudioLines,
+  Cast,
   CheckCircle2,
   Clock,
+  GripVertical,
+  LayoutPanelTop,
   Monitor,
   Play,
+  RotateCcw,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -15,8 +21,15 @@ import {
   Tablet,
   Tv,
   Volume2,
+  X,
 } from 'lucide-react';
 import {
+  DEFAULT_PLAYER_BOTTOM_BAR_LEFT,
+  DEFAULT_PLAYER_BOTTOM_BAR_RIGHT,
+  DEFAULT_PLAYER_TOP_ROW2,
+  PLAYER_BOTTOM_BAR_ITEM_IDS,
+  PlayerBottomBarDisplayMode,
+  PlayerBottomBarItemId,
   PlayerMobileEnhanceFilter,
   PlayerNightMode,
   PlayerSubtitleBg,
@@ -24,8 +37,13 @@ import {
   PlayerSubtitleSize,
   PlayerTvUpscalingFilter,
   UserPreferences,
+  normalizePlayerBottomBarDisplayMode,
+  normalizePlayerBottomBarLayout,
+  normalizePlayerTopRow2,
+  normalizePlayerTopRow2DisplayMode,
 } from '../types/marcente';
 import { NIGHT_MODE_PRESETS, normalizePlayerNightMode } from '../lib/audioEqualizer';
+import { PLAYER_BOTTOM_BAR_META } from '../lib/playerBottomBarMeta';
 
 export type EntenPlayerDeviceMode = 'tv' | 'tablet' | 'mobile' | 'desktop';
 
@@ -162,6 +180,176 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
 
   const isTvDevice = deviceMode === 'tv';
   const isMobileOrTablet = deviceMode === 'mobile' || deviceMode === 'tablet';
+
+  const bottomBarLayout = normalizePlayerBottomBarLayout(
+    preferences.playerBottomBarLeft,
+    preferences.playerBottomBarRight
+  );
+  const bottomBarDisplayMode: PlayerBottomBarDisplayMode = normalizePlayerBottomBarDisplayMode(
+    preferences.playerBottomBarDisplayMode
+  );
+  const leftBottomBarItems = bottomBarLayout.left;
+  const rightBottomBarItems = bottomBarLayout.right;
+  const usedBottomBarSet = new Set<PlayerBottomBarItemId>([
+    ...leftBottomBarItems,
+    ...rightBottomBarItems,
+  ]);
+  const availableBottomBarItems = PLAYER_BOTTOM_BAR_ITEM_IDS.filter(
+    (id) => !usedBottomBarSet.has(id)
+  );
+
+  const [dragBarState, setDragBarState] = useState<{
+    id: PlayerBottomBarItemId;
+    source: 'left' | 'right' | 'pool';
+  } | null>(null);
+  const [dropBarTarget, setDropBarTarget] = useState<{
+    zone: 'left' | 'right' | 'pool';
+    index?: number;
+  } | null>(null);
+
+  const applyBottomBarMove = (
+    itemId: PlayerBottomBarItemId,
+    targetZone: 'left' | 'right' | 'pool',
+    insertIndex?: number
+  ) => {
+    const prevInSameZoneIdx =
+      targetZone === 'left'
+        ? leftBottomBarItems.indexOf(itemId)
+        : targetZone === 'right'
+          ? rightBottomBarItems.indexOf(itemId)
+          : -1;
+
+    const nextLeft = leftBottomBarItems.filter((id) => id !== itemId);
+    const nextRight = rightBottomBarItems.filter((id) => id !== itemId);
+    const meta = PLAYER_BOTTOM_BAR_META[itemId];
+
+    if (targetZone === 'left' || targetZone === 'right') {
+      const targetList = targetZone === 'left' ? nextLeft : nextRight;
+      let resolvedIdx =
+        typeof insertIndex === 'number'
+          ? Math.max(0, Math.min(targetList.length, insertIndex))
+          : targetList.length;
+      if (prevInSameZoneIdx >= 0 && typeof insertIndex === 'number' && prevInSameZoneIdx < insertIndex) {
+        resolvedIdx = Math.max(0, resolvedIdx - 1);
+      }
+      targetList.splice(resolvedIdx, 0, itemId);
+      onUpdateSettings(
+        {
+          playerBottomBarLeft: nextLeft,
+          playerBottomBarRight: nextRight,
+        },
+        `„${meta.shortLabel}“ in die untere Leiste (${targetZone === 'left' ? 'Links' : 'Rechts'}) übernommen.`
+      );
+      return;
+    }
+
+    onUpdateSettings(
+      {
+        playerBottomBarLeft: nextLeft,
+        playerBottomBarRight: nextRight,
+      },
+      `„${meta.shortLabel}“ aus der unteren Leiste entfernt.`
+    );
+  };
+
+  const handleStepBottomBarItem = (
+    zone: 'left' | 'right',
+    idx: number,
+    delta: -1 | 1
+  ) => {
+    const sourceList = zone === 'left' ? [...leftBottomBarItems] : [...rightBottomBarItems];
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= sourceList.length) return;
+    const [moved] = sourceList.splice(idx, 1);
+    sourceList.splice(targetIdx, 0, moved);
+    onUpdateSettings(
+      zone === 'left'
+        ? { playerBottomBarLeft: sourceList, playerBottomBarRight: rightBottomBarItems }
+        : { playerBottomBarLeft: leftBottomBarItems, playerBottomBarRight: sourceList },
+      `Reihenfolge in der unteren Leiste (${zone === 'left' ? 'Links' : 'Rechts'}) aktualisiert.`
+    );
+  };
+
+  const handleResetBottomBarDefaults = () => {
+    onUpdateSettings(
+      {
+        playerBottomBarLeft: [...DEFAULT_PLAYER_BOTTOM_BAR_LEFT],
+        playerBottomBarRight: [...DEFAULT_PLAYER_BOTTOM_BAR_RIGHT],
+      },
+      'Untere Player-Leiste auf Standard (Ton & UT + Optionen rechts) zurückgesetzt.'
+    );
+  };
+
+  const topRow2Items = normalizePlayerTopRow2(preferences.playerTopRow2);
+  const topRow2DisplayMode: PlayerBottomBarDisplayMode = normalizePlayerTopRow2DisplayMode(
+    preferences.playerTopRow2DisplayMode
+  );
+  const usedTopRow2Set = new Set<PlayerBottomBarItemId>(topRow2Items);
+  const availableTopRow2Items = PLAYER_BOTTOM_BAR_ITEM_IDS.filter(
+    (id) => !usedTopRow2Set.has(id)
+  );
+
+  const [dragTopRow2State, setDragTopRow2State] = useState<{
+    id: PlayerBottomBarItemId;
+    source: 'row2' | 'pool';
+  } | null>(null);
+  const [dropTopRow2Target, setDropTopRow2Target] = useState<{
+    zone: 'row2' | 'pool';
+    index?: number;
+  } | null>(null);
+
+  const applyTopRow2Move = (
+    itemId: PlayerBottomBarItemId,
+    targetZone: 'row2' | 'pool',
+    insertIndex?: number
+  ) => {
+    const prevIdx = topRow2Items.indexOf(itemId);
+    const nextRow2 = topRow2Items.filter((id) => id !== itemId);
+    const meta = PLAYER_BOTTOM_BAR_META[itemId];
+
+    if (targetZone === 'row2') {
+      let resolvedIdx =
+        typeof insertIndex === 'number'
+          ? Math.max(0, Math.min(nextRow2.length, insertIndex))
+          : nextRow2.length;
+      if (prevIdx >= 0 && typeof insertIndex === 'number' && prevIdx < insertIndex) {
+        resolvedIdx = Math.max(0, resolvedIdx - 1);
+      }
+      nextRow2.splice(resolvedIdx, 0, itemId);
+      onUpdateSettings(
+        { playerTopRow2: nextRow2 },
+        `„${meta.shortLabel}“ in die 2. Zeile oben übernommen.`
+      );
+      return;
+    }
+
+    onUpdateSettings(
+      { playerTopRow2: nextRow2 },
+      `„${meta.shortLabel}“ aus der 2. Zeile oben entfernt.`
+    );
+  };
+
+  const handleStepTopRow2Item = (idx: number, delta: -1 | 1) => {
+    const nextRow2 = [...topRow2Items];
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= nextRow2.length) return;
+    const [moved] = nextRow2.splice(idx, 1);
+    nextRow2.splice(targetIdx, 0, moved);
+    onUpdateSettings(
+      { playerTopRow2: nextRow2 },
+      'Reihenfolge in der 2. Zeile oben aktualisiert.'
+    );
+  };
+
+  const handleResetTopRow2Defaults = () => {
+    onUpdateSettings(
+      {
+        playerTopRow2: [...DEFAULT_PLAYER_TOP_ROW2],
+        playerTopRow2DisplayMode: 'icons_only',
+      },
+      '2. Zeile oben auf Standard (nur Qualitätsanzeige unter X) zurückgesetzt.'
+    );
+  };
 
   const deviceBannerText = isTvDevice
     ? isGoogleTv
@@ -488,6 +676,749 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
           {tvUpscalingCard}
         </>
       )}
+
+      {/* Untere Player-Leiste per Drag & Drop anpassen */}
+      <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <LayoutPanelTop className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <h4 className="text-xs sm:text-sm font-semibold text-white">
+                Untere Player-Leiste per Drag &amp; Drop anpassen
+              </h4>
+              <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                Ziehe beliebige Icons unten links oder unten rechts in die gewünschte Reihenfolge.
+                Alle Werkzeuge aus dem Player stehen hier zur Auswahl.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={saving}
+            onClick={handleResetBottomBarDefaults}
+            className="min-h-[34px] px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
+            <span>Standard</span>
+          </button>
+        </div>
+
+        {/* Darstellung der unteren Leiste: Icons mit Beschriftung oder nur Icons */}
+        <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
+          <div>
+            <p className="text-xs font-semibold text-white">Anzeigeart der unteren Leiste</p>
+            <p className="text-[11px] text-slate-400">
+              Wähle, ob unten nur kompakte Icons oder Icons mit Beschriftung erscheinen.
+            </p>
+          </div>
+          <div className="inline-flex items-center gap-1.5">
+            {(
+              [
+                { id: 'icons_and_labels', label: 'Icons mit Beschriftung' },
+                { id: 'icons_only', label: 'Nur Icons' },
+              ] as Array<{ id: PlayerBottomBarDisplayMode; label: string }>
+            ).map((opt) => {
+              const active = bottomBarDisplayMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    onUpdateSettings(
+                      { playerBottomBarDisplayMode: opt.id },
+                      opt.id === 'icons_only'
+                        ? 'Untere Player-Leiste zeigt jetzt nur Icons.'
+                        : 'Untere Player-Leiste zeigt jetzt Icons mit Beschriftung.'
+                    )
+                  }
+                  className={`min-h-[34px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                      : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Live-Vorschau der unteren Player-Leiste */}
+        <div className="p-3 rounded-xl bg-[#07090E] border border-slate-800/90 space-y-2">
+          <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-slate-400">
+            <span>Vorschau untere Leiste</span>
+            <span>
+              {leftBottomBarItems.length + rightBottomBarItems.length} aktiv ·{' '}
+              {bottomBarDisplayMode === 'icons_only' ? 'Nur Icons' : 'Mit Beschriftung'}
+            </span>
+          </div>
+          <div className="min-h-[42px] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {leftBottomBarItems.length === 0 ? (
+                <span className="text-[11px] text-slate-500 italic">Links leer</span>
+              ) : (
+                leftBottomBarItems.map((id) => {
+                  const meta = PLAYER_BOTTOM_BAR_META[id];
+                  const Icon = meta.icon;
+                  return (
+                    <span
+                      key={`preview-left-${id}`}
+                      title={meta.shortLabel}
+                      className={`inline-flex items-center gap-1.5 rounded-lg bg-black/80 border border-slate-700 text-[11px] text-slate-100 ${
+                        bottomBarDisplayMode === 'icons_only' ? 'p-2' : 'px-2.5 py-1.5'
+                      }`}
+                    >
+                      <Icon className={`w-3.5 h-3.5 ${meta.iconColorClass}`} />
+                      {bottomBarDisplayMode !== 'icons_only' && <span>{meta.shortLabel}</span>}
+                    </span>
+                  );
+                })
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+              {rightBottomBarItems.length === 0 ? (
+                <span className="text-[11px] text-slate-500 italic">Rechts leer</span>
+              ) : (
+                rightBottomBarItems.map((id) => {
+                  const meta = PLAYER_BOTTOM_BAR_META[id];
+                  const Icon = meta.icon;
+                  return (
+                    <span
+                      key={`preview-right-${id}`}
+                      title={meta.shortLabel}
+                      className={`inline-flex items-center gap-1.5 rounded-lg bg-black/80 border border-slate-700 text-[11px] text-slate-100 ${
+                        bottomBarDisplayMode === 'icons_only' ? 'p-2' : 'px-2.5 py-1.5'
+                      }`}
+                    >
+                      <Icon className={`w-3.5 h-3.5 ${meta.iconColorClass}`} />
+                      {bottomBarDisplayMode !== 'icons_only' && <span>{meta.shortLabel}</span>}
+                    </span>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Zwei Drag-and-Drop-Zielbereiche: Unten links & Unten rechts */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          {(['left', 'right'] as const).map((zone) => {
+            const zoneItems = zone === 'left' ? leftBottomBarItems : rightBottomBarItems;
+            const isZoneOver =
+              dropBarTarget?.zone === zone && dropBarTarget.index === undefined;
+            return (
+              <div
+                key={zone}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  setDropBarTarget({ zone });
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDropBarTarget((prev) => (prev?.zone === zone ? null : prev));
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const droppedId =
+                    (e.dataTransfer.getData('text/plain') as PlayerBottomBarItemId) ||
+                    dragBarState?.id;
+                  setDropBarTarget(null);
+                  setDragBarState(null);
+                  if (droppedId && PLAYER_BOTTOM_BAR_META[droppedId]) {
+                    applyBottomBarMove(droppedId, zone);
+                  }
+                }}
+                className={`p-3 rounded-xl border transition-all space-y-2.5 min-h-[120px] ${
+                  isZoneOver
+                    ? 'bg-amber-400/10 border-amber-400 ring-2 ring-amber-400/30'
+                    : 'bg-[#121722] border-slate-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white">
+                    {zone === 'left' ? 'Unten links' : 'Unten rechts'}
+                  </span>
+                  <span className="text-[11px] text-slate-400 font-mono tabular-nums">
+                    {zoneItems.length} {zoneItems.length === 1 ? 'Icon' : 'Icons'}
+                  </span>
+                </div>
+
+                {zoneItems.length === 0 ? (
+                  <div className="py-5 px-3 rounded-lg border border-dashed border-slate-700/90 text-center text-[11px] text-slate-400">
+                    Icons hierher ziehen, um sie {zone === 'left' ? 'unten links' : 'unten rechts'} anzuzeigen.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {zoneItems.map((id, idx) => {
+                      const meta = PLAYER_BOTTOM_BAR_META[id];
+                      const Icon = meta.icon;
+                      const isDragged = dragBarState?.id === id;
+                      const isTargetSlot =
+                        dropBarTarget?.zone === zone && dropBarTarget.index === idx;
+                      return (
+                        <div
+                          key={`${zone}-${id}`}
+                          draggable={!saving}
+                          onDragStart={(e) => {
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData('text/plain', id);
+                            setDragBarState({ id, source: zone });
+                          }}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect = 'move';
+                            setDropBarTarget({ zone, index: idx });
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const droppedId =
+                              (e.dataTransfer.getData('text/plain') as PlayerBottomBarItemId) ||
+                              dragBarState?.id;
+                            setDropBarTarget(null);
+                            setDragBarState(null);
+                            if (droppedId && PLAYER_BOTTOM_BAR_META[droppedId]) {
+                              applyBottomBarMove(droppedId, zone, idx);
+                            }
+                          }}
+                          onDragEnd={() => {
+                            setDragBarState(null);
+                            setDropBarTarget(null);
+                          }}
+                          className={`px-2.5 py-2 rounded-xl bg-[#0B0E14] border flex items-center gap-2 transition-all cursor-grab active:cursor-grabbing ${
+                            isTargetSlot
+                              ? 'border-amber-400 ring-2 ring-amber-400/40'
+                              : isDragged
+                                ? 'border-amber-400/50 opacity-50'
+                                : 'border-slate-700 hover:border-slate-600'
+                          }`}
+                        >
+                          <GripVertical className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <Icon className={`w-3.5 h-3.5 ${meta.iconColorClass} shrink-0`} />
+                          <span className="text-xs font-medium text-white whitespace-nowrap">
+                            {meta.shortLabel}
+                          </span>
+                          <div className="flex items-center gap-0.5 ml-1">
+                            <button
+                              type="button"
+                              disabled={saving || idx === 0}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleStepBottomBarItem(zone, idx, -1);
+                              }}
+                              aria-label={`${meta.shortLabel} nach links verschieben`}
+                              title="Nach links"
+                              className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white disabled:opacity-30"
+                            >
+                              <ArrowLeft className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving || idx === zoneItems.length - 1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleStepBottomBarItem(zone, idx, 1);
+                              }}
+                              aria-label={`${meta.shortLabel} nach rechts verschieben`}
+                              title="Nach rechts"
+                              className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white disabled:opacity-30"
+                            >
+                              <ArrowRight className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                applyBottomBarMove(id, 'pool');
+                              }}
+                              aria-label={`${meta.shortLabel} aus der unteren Leiste entfernen`}
+                              title="Aus Leiste entfernen"
+                              className="p-1 rounded hover:bg-rose-950/70 text-slate-400 hover:text-rose-300"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Verfügbare Icons zum Hineinziehen */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            setDropBarTarget({ zone: 'pool' });
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDropBarTarget((prev) => (prev?.zone === 'pool' ? null : prev));
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            const droppedId =
+              (e.dataTransfer.getData('text/plain') as PlayerBottomBarItemId) ||
+              dragBarState?.id;
+            setDropBarTarget(null);
+            setDragBarState(null);
+            if (droppedId && PLAYER_BOTTOM_BAR_META[droppedId]) {
+              applyBottomBarMove(droppedId, 'pool');
+            }
+          }}
+          className={`p-3 rounded-xl border transition-all space-y-2.5 ${
+            dropBarTarget?.zone === 'pool'
+              ? 'bg-amber-400/10 border-amber-400'
+              : 'bg-[#121722] border-slate-800'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-white">
+              Verfügbare Icons ({availableBottomBarItems.length})
+            </span>
+            <span className="text-[11px] text-slate-400">
+              In „Unten links“ oder „Unten rechts“ ziehen – oder zum Entfernen hier ablegen
+            </span>
+          </div>
+
+          {availableBottomBarItems.length === 0 ? (
+            <p className="text-[11px] text-slate-400 py-2">
+              Alle verfügbaren Player-Icons sind bereits in der unteren Leiste platziert.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {availableBottomBarItems.map((id) => {
+                const meta = PLAYER_BOTTOM_BAR_META[id];
+                const Icon = meta.icon;
+                const isDragged = dragBarState?.id === id;
+                return (
+                  <div
+                    key={`pool-${id}`}
+                    draggable={!saving}
+                    onDragStart={(e) => {
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', id);
+                      setDragBarState({ id, source: 'pool' });
+                    }}
+                    onDragEnd={() => {
+                      setDragBarState(null);
+                      setDropBarTarget(null);
+                    }}
+                    className={`p-2.5 rounded-xl bg-[#0B0E14] border flex items-center justify-between gap-2 transition-all cursor-grab active:cursor-grabbing ${
+                      isDragged
+                        ? 'border-amber-400/50 opacity-50'
+                        : 'border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <GripVertical className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <Icon className={`w-4 h-4 ${meta.iconColorClass} shrink-0`} />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">
+                          {meta.shortLabel}
+                        </p>
+                        <p className="text-[10px] text-slate-400 truncate">
+                          {meta.availabilityHint || meta.description}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => applyBottomBarMove(id, 'left')}
+                        title={`${meta.shortLabel} nach Unten links`}
+                        className="px-2 py-1 rounded-lg bg-[#121722] hover:bg-amber-400 hover:text-slate-950 border border-slate-700 text-[10px] font-semibold text-slate-200 transition-colors"
+                      >
+                        + Links
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => applyBottomBarMove(id, 'right')}
+                        title={`${meta.shortLabel} nach Unten rechts`}
+                        className="px-2 py-1 rounded-lg bg-[#121722] hover:bg-amber-400 hover:text-slate-950 border border-slate-700 text-[10px] font-semibold text-slate-200 transition-colors"
+                      >
+                        + Rechts
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 2. Zeile oben im internen Player per Drag & Drop anpassen */}
+      <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <LayoutPanelTop className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <h4 className="text-xs sm:text-sm font-semibold text-white">
+                2. Zeile oben im Player per Drag &amp; Drop anpassen
+              </h4>
+              <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                Ergänze die zweite Zeile rechts unterhalb von Cast / Uhrzeit / X mit eigenen
+                Schnellzugriff-Icons (neben der Qualitätsanzeige) und ordne sie frei an.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={saving}
+            onClick={handleResetTopRow2Defaults}
+            className="min-h-[34px] px-3 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-amber-400" />
+            <span>Standard</span>
+          </button>
+        </div>
+
+        {/* Darstellung der 2. Zeile oben */}
+        <div className="p-3 rounded-xl bg-[#121722] border border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
+          <div>
+            <p className="text-xs font-semibold text-white">Anzeigeart der 2. Zeile oben</p>
+            <p className="text-[11px] text-slate-400">
+              Wähle, ob in der zweiten Reihe oben nur kompakte Icons oder Icons mit Text erscheinen.
+            </p>
+          </div>
+          <div className="inline-flex items-center gap-1.5">
+            {(
+              [
+                { id: 'icons_only', label: 'Nur Icons' },
+                { id: 'icons_and_labels', label: 'Icons mit Beschriftung' },
+              ] as Array<{ id: PlayerBottomBarDisplayMode; label: string }>
+            ).map((opt) => {
+              const active = topRow2DisplayMode === opt.id;
+              return (
+                <button
+                  key={`top-row2-mode-${opt.id}`}
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    onUpdateSettings(
+                      { playerTopRow2DisplayMode: opt.id },
+                      opt.id === 'icons_only'
+                        ? '2. Zeile oben zeigt jetzt nur kompakte Icons.'
+                        : '2. Zeile oben zeigt jetzt Icons mit Beschriftung.'
+                    )
+                  }
+                  className={`min-h-[34px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                      : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Live-Vorschau 1. & 2. Zeile oben rechts */}
+        <div className="p-3 rounded-xl bg-[#07090E] border border-slate-800/90 space-y-2">
+          <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-slate-400">
+            <span>Vorschau oben rechts</span>
+            <span>
+              {topRow2Items.length} {topRow2Items.length === 1 ? 'Icon' : 'Icons'} ·{' '}
+              {topRow2DisplayMode === 'icons_only' ? 'Nur Icons' : 'Mit Beschriftung'}
+            </span>
+          </div>
+          <div className="flex flex-col items-end gap-2">
+            {/* Reihe 1 Vorschau */}
+            <div className="flex items-center justify-end gap-1.5 opacity-80">
+              <span className="p-1.5 rounded-lg bg-black/75 border border-slate-700 text-slate-200 inline-flex items-center">
+                <Cast className="w-3.5 h-3.5" />
+              </span>
+              <span className="px-2 py-1 rounded-lg bg-black/75 border border-slate-700 font-mono text-[10px] text-slate-200 tabular-nums">
+                21:15 <span className="text-amber-300">→ 21:52</span>
+              </span>
+              <span className="p-1.5 rounded-lg bg-black/75 border border-slate-700 text-slate-200 inline-flex items-center">
+                <X className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            {/* Reihe 2 Vorschau */}
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              {topRow2Items.map((id) => {
+                const meta = PLAYER_BOTTOM_BAR_META[id];
+                const Icon = meta.icon;
+                return (
+                  <span
+                    key={`preview-top2-${id}`}
+                    title={meta.shortLabel}
+                    className={`inline-flex items-center gap-1.5 rounded-lg bg-black/80 border border-slate-700 text-[11px] text-slate-100 ${
+                      topRow2DisplayMode === 'icons_only' ? 'p-2' : 'px-2.5 py-1.5'
+                    }`}
+                  >
+                    <Icon className={`w-3.5 h-3.5 ${meta.iconColorClass}`} />
+                    {topRow2DisplayMode !== 'icons_only' && <span>{meta.shortLabel}</span>}
+                  </span>
+                );
+              })}
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-black/80 border border-slate-600 font-mono text-[11px] font-semibold text-white tabular-nums">
+                <span>720p</span>
+                <span className="text-amber-300">→ 1080p</span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Drag-and-Drop-Zielbereich: 2. Zeile oben */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            setDropTopRow2Target({ zone: 'row2' });
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDropTopRow2Target((prev) => (prev?.zone === 'row2' ? null : prev));
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            const droppedId =
+              (e.dataTransfer.getData('text/plain') as PlayerBottomBarItemId) ||
+              dragTopRow2State?.id;
+            setDropTopRow2Target(null);
+            setDragTopRow2State(null);
+            if (droppedId && PLAYER_BOTTOM_BAR_META[droppedId]) {
+              applyTopRow2Move(droppedId, 'row2');
+            }
+          }}
+          className={`p-3 rounded-xl border transition-all space-y-2.5 min-h-[110px] ${
+            dropTopRow2Target?.zone === 'row2' && dropTopRow2Target.index === undefined
+              ? 'bg-amber-400/10 border-amber-400 ring-2 ring-amber-400/30'
+              : 'bg-[#121722] border-slate-800'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-white">
+              2. Zeile oben (links neben Qualitätsanzeige)
+            </span>
+            <span className="text-[11px] text-slate-400 font-mono tabular-nums">
+              {topRow2Items.length} {topRow2Items.length === 1 ? 'Icon' : 'Icons'}
+            </span>
+          </div>
+
+          {topRow2Items.length === 0 ? (
+            <div className="py-5 px-3 rounded-lg border border-dashed border-slate-700/90 text-center text-[11px] text-slate-400">
+              Icons unten auswählen oder hierher ziehen, um sie in der 2. Zeile oben neben der
+              Qualitätsanzeige einzublenden.
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {topRow2Items.map((id, idx) => {
+                const meta = PLAYER_BOTTOM_BAR_META[id];
+                const Icon = meta.icon;
+                const isDragged = dragTopRow2State?.id === id;
+                const isTargetSlot =
+                  dropTopRow2Target?.zone === 'row2' && dropTopRow2Target.index === idx;
+                return (
+                  <div
+                    key={`top2-${id}`}
+                    draggable={!saving}
+                    onDragStart={(e) => {
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', id);
+                      setDragTopRow2State({ id, source: 'row2' });
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'move';
+                      setDropTopRow2Target({ zone: 'row2', index: idx });
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const droppedId =
+                        (e.dataTransfer.getData('text/plain') as PlayerBottomBarItemId) ||
+                        dragTopRow2State?.id;
+                      setDropTopRow2Target(null);
+                      setDragTopRow2State(null);
+                      if (droppedId && PLAYER_BOTTOM_BAR_META[droppedId]) {
+                        applyTopRow2Move(droppedId, 'row2', idx);
+                      }
+                    }}
+                    onDragEnd={() => {
+                      setDragTopRow2State(null);
+                      setDropTopRow2Target(null);
+                    }}
+                    className={`px-2.5 py-2 rounded-xl bg-[#0B0E14] border flex items-center gap-2 transition-all cursor-grab active:cursor-grabbing ${
+                      isTargetSlot
+                        ? 'border-amber-400 ring-2 ring-amber-400/40'
+                        : isDragged
+                          ? 'border-amber-400/50 opacity-50'
+                          : 'border-slate-700 hover:border-slate-600'
+                    }`}
+                  >
+                    <GripVertical className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <Icon className={`w-3.5 h-3.5 ${meta.iconColorClass} shrink-0`} />
+                    <span className="text-xs font-medium text-white whitespace-nowrap">
+                      {meta.shortLabel}
+                    </span>
+                    <div className="flex items-center gap-0.5 ml-1">
+                      <button
+                        type="button"
+                        disabled={saving || idx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleStepTopRow2Item(idx, -1);
+                        }}
+                        aria-label={`${meta.shortLabel} nach links verschieben`}
+                        title="Nach links"
+                        className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white disabled:opacity-30"
+                      >
+                        <ArrowLeft className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving || idx === topRow2Items.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleStepTopRow2Item(idx, 1);
+                        }}
+                        aria-label={`${meta.shortLabel} nach rechts verschieben`}
+                        title="Nach rechts"
+                        className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white disabled:opacity-30"
+                      >
+                        <ArrowRight className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          applyTopRow2Move(id, 'pool');
+                        }}
+                        aria-label={`${meta.shortLabel} aus der 2. Zeile oben entfernen`}
+                        title="Aus 2. Zeile oben entfernen"
+                        className="p-1 rounded hover:bg-rose-950/70 text-slate-400 hover:text-rose-300"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Verfügbare Icons für die 2. Zeile oben */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            setDropTopRow2Target({ zone: 'pool' });
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDropTopRow2Target((prev) => (prev?.zone === 'pool' ? null : prev));
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            const droppedId =
+              (e.dataTransfer.getData('text/plain') as PlayerBottomBarItemId) ||
+              dragTopRow2State?.id;
+            setDropTopRow2Target(null);
+            setDragTopRow2State(null);
+            if (droppedId && PLAYER_BOTTOM_BAR_META[droppedId]) {
+              applyTopRow2Move(droppedId, 'pool');
+            }
+          }}
+          className={`p-3 rounded-xl border transition-all space-y-2.5 ${
+            dropTopRow2Target?.zone === 'pool'
+              ? 'bg-amber-400/10 border-amber-400'
+              : 'bg-[#121722] border-slate-800'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-white">
+              Verfügbare Icons für 2. Zeile oben ({availableTopRow2Items.length})
+            </span>
+            <span className="text-[11px] text-slate-400">
+              Nach oben ziehen oder direkt über „+ Oben“ hinzufügen
+            </span>
+          </div>
+
+          {availableTopRow2Items.length === 0 ? (
+            <p className="text-[11px] text-slate-400 py-2">
+              Alle verfügbaren Player-Icons sind bereits in der 2. Zeile oben platziert.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {availableTopRow2Items.map((id) => {
+                const meta = PLAYER_BOTTOM_BAR_META[id];
+                const Icon = meta.icon;
+                const isDragged = dragTopRow2State?.id === id;
+                return (
+                  <div
+                    key={`top2-pool-${id}`}
+                    draggable={!saving}
+                    onDragStart={(e) => {
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('text/plain', id);
+                      setDragTopRow2State({ id, source: 'pool' });
+                    }}
+                    onDragEnd={() => {
+                      setDragTopRow2State(null);
+                      setDropTopRow2Target(null);
+                    }}
+                    className={`p-2.5 rounded-xl bg-[#0B0E14] border flex items-center justify-between gap-2 transition-all cursor-grab active:cursor-grabbing ${
+                      isDragged
+                        ? 'border-amber-400/50 opacity-50'
+                        : 'border-slate-800 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <GripVertical className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <Icon className={`w-4 h-4 ${meta.iconColorClass} shrink-0`} />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-white truncate">
+                          {meta.shortLabel}
+                        </p>
+                        <p className="text-[10px] text-slate-400 truncate">
+                          {meta.availabilityHint || meta.description}
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => applyTopRow2Move(id, 'row2')}
+                      title={`${meta.shortLabel} in 2. Zeile oben hinzufügen`}
+                      className="px-2 py-1 rounded-lg bg-[#121722] hover:bg-amber-400 hover:text-slate-950 border border-slate-700 text-[10px] font-semibold text-slate-200 transition-colors shrink-0"
+                    >
+                      + Oben
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
 
       {/* Anzeigedauer der Bedienelemente */}
       <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3">

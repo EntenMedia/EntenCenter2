@@ -74,6 +74,8 @@ import type {
   PlaybackDeviceKind,
   PlaybackHandoverPayload,
   PlayerNightMode,
+  PlayerBottomBarDisplayMode,
+  PlayerBottomBarItemId,
   PlayerSubtitleBg,
   PlayerSubtitleColor,
   PlayerSubtitleSize,
@@ -82,6 +84,12 @@ import type {
   UniversalNasProbeResponse,
   WatchTogetherParticipant,
   WatchTogetherRoomState,
+} from './src/types/marcente.ts';
+import {
+  normalizePlayerBottomBarDisplayMode,
+  normalizePlayerBottomBarLayout,
+  normalizePlayerTopRow2,
+  normalizePlayerTopRow2DisplayMode,
 } from './src/types/marcente.ts';
 import {
   buildContentAwareRecommendations,
@@ -645,6 +653,11 @@ interface UserPreferencesRecord {
   playerCrossfadeSec?: number;
   playerShowSkipIntro?: boolean;
   playerAutoNextCountdownSec?: number;
+  playerBottomBarLeft?: PlayerBottomBarItemId[];
+  playerBottomBarRight?: PlayerBottomBarItemId[];
+  playerBottomBarDisplayMode?: PlayerBottomBarDisplayMode;
+  playerTopRow2?: PlayerBottomBarItemId[];
+  playerTopRow2DisplayMode?: PlayerBottomBarDisplayMode;
   calendarSeriesStartsScope: CalendarNotificationScope;
   calendarNewEpisodesScope: CalendarNotificationScope;
   calendarNotificationMode: CalendarNotificationMode;
@@ -1090,6 +1103,18 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
         ? Math.round(rawAutoNextSec)
         : 10;
 
+  const bottomBarLayout = normalizePlayerBottomBarLayout(
+    input?.playerBottomBarLeft,
+    input?.playerBottomBarRight
+  );
+  const playerBottomBarDisplayMode = normalizePlayerBottomBarDisplayMode(
+    input?.playerBottomBarDisplayMode
+  );
+  const playerTopRow2 = normalizePlayerTopRow2(input?.playerTopRow2);
+  const playerTopRow2DisplayMode = normalizePlayerTopRow2DisplayMode(
+    input?.playerTopRow2DisplayMode
+  );
+
   const updatedAt =
     typeof input?.updatedAt === 'string' && input.updatedAt.trim().length > 0
       ? input.updatedAt.trim().slice(0, 64)
@@ -1125,6 +1150,11 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerCrossfadeSec,
     playerShowSkipIntro,
     playerAutoNextCountdownSec,
+    playerBottomBarLeft: bottomBarLayout.left,
+    playerBottomBarRight: bottomBarLayout.right,
+    playerBottomBarDisplayMode,
+    playerTopRow2,
+    playerTopRow2DisplayMode,
     calendarSeriesStartsScope,
     calendarNewEpisodesScope,
     calendarNotificationMode,
@@ -6123,6 +6153,26 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.playerAutoNextCountdownSec !== undefined
         ? body.playerAutoNextCountdownSec
         : existing?.playerAutoNextCountdownSec,
+    playerBottomBarLeft:
+      body.playerBottomBarLeft !== undefined
+        ? body.playerBottomBarLeft
+        : existing?.playerBottomBarLeft,
+    playerBottomBarRight:
+      body.playerBottomBarRight !== undefined
+        ? body.playerBottomBarRight
+        : existing?.playerBottomBarRight,
+    playerBottomBarDisplayMode:
+      body.playerBottomBarDisplayMode !== undefined
+        ? body.playerBottomBarDisplayMode
+        : existing?.playerBottomBarDisplayMode,
+    playerTopRow2:
+      body.playerTopRow2 !== undefined
+        ? body.playerTopRow2
+        : existing?.playerTopRow2,
+    playerTopRow2DisplayMode:
+      body.playerTopRow2DisplayMode !== undefined
+        ? body.playerTopRow2DisplayMode
+        : existing?.playerTopRow2DisplayMode,
     calendarSeriesStartsScope:
       body.calendarSeriesStartsScope !== undefined
         ? body.calendarSeriesStartsScope
@@ -8010,21 +8060,36 @@ function buildUserBookmarkStoreKey(
 
 async function probeChaptersForCatalogItem(
   item: NasLibraryRecord,
-  username: string
-): Promise<{ chapters: MediaChapterItem[]; source: 'ffprobe' | 'mp4' | 'none' }> {
+  username: string,
+  season?: unknown,
+  episode?: unknown
+): Promise<{
+  chapters: MediaChapterItem[];
+  source: 'ffprobe' | 'mp4' | 'none';
+  videoWidth?: number;
+  videoHeight?: number;
+}> {
   let localFilePath: string | null = null;
-  if (item.uploadedFileName) {
+  const sNum = Number(season);
+  const eNum = Number(episode);
+  const matchedEpisode =
+    Number.isInteger(sNum) && sNum > 0 && Number.isInteger(eNum) && eNum > 0 && Array.isArray(item.episodes)
+      ? item.episodes.find((ep) => ep.season === sNum && ep.episode === eNum)
+      : undefined;
+  const preferredNasPath = matchedEpisode?.nasPath?.trim() || item.nasPath?.trim() || '';
+
+  if (!matchedEpisode && item.uploadedFileName) {
     const candidate = resolveSafeUploadPath(item.uploadedFileName);
     if (candidate && fs.existsSync(candidate)) {
       localFilePath = candidate;
     }
   } else if (
-    item.nasPath &&
-    !/^smb:\/\//i.test(item.nasPath.trim()) &&
-    fs.existsSync(item.nasPath.trim())
+    preferredNasPath &&
+    !/^smb:\/\//i.test(preferredNasPath) &&
+    fs.existsSync(preferredNasPath)
   ) {
     try {
-      const resolvedNasPath = path.resolve(item.nasPath.trim());
+      const resolvedNasPath = path.resolve(preferredNasPath);
       if (fs.statSync(resolvedNasPath).isFile()) {
         localFilePath = resolvedNasPath;
       }
@@ -8033,12 +8098,15 @@ async function probeChaptersForCatalogItem(
     }
   }
 
+  let detectedVideoWidth: number | undefined;
+  let detectedVideoHeight: number | undefined;
+
   if (localFilePath) {
     const ffprobeBin = fs.existsSync('/usr/bin/ffprobe') ? '/usr/bin/ffprobe' : 'ffprobe';
     try {
       const { stdout } = await execFileAsync(
         ffprobeBin,
-        ['-v', 'quiet', '-print_format', 'json', '-show_chapters', localFilePath],
+        ['-v', 'quiet', '-print_format', 'json', '-show_chapters', '-show_streams', localFilePath],
         { timeout: 3500, maxBuffer: 512 * 1024 }
       );
       const parsed = JSON.parse(stdout || '{}') as {
@@ -8048,7 +8116,21 @@ async function probeChaptersForCatalogItem(
           end_time?: string | number;
           tags?: { title?: string };
         }>;
+        streams?: Array<{
+          codec_type?: string;
+          width?: number;
+          height?: number;
+        }>;
       };
+      if (Array.isArray(parsed.streams)) {
+        const videoStream = parsed.streams.find(
+          (st) => st.codec_type === 'video' && Number(st.width) > 0 && Number(st.height) > 0
+        );
+        if (videoStream) {
+          detectedVideoWidth = Math.round(Number(videoStream.width));
+          detectedVideoHeight = Math.round(Number(videoStream.height));
+        }
+      }
       if (Array.isArray(parsed.chapters) && parsed.chapters.length > 0) {
         const chapters: MediaChapterItem[] = parsed.chapters
           .map((ch, idx): MediaChapterItem | null => {
@@ -8068,7 +8150,13 @@ async function probeChaptersForCatalogItem(
           .filter((entry): entry is MediaChapterItem => entry !== null)
           .sort((a, b) => a.startSec - b.startSec);
         if (chapters.length > 0) {
-          return { chapters, source: 'ffprobe' };
+          return {
+            chapters,
+            source: 'ffprobe',
+            ...(detectedVideoWidth && detectedVideoHeight
+              ? { videoWidth: detectedVideoWidth, videoHeight: detectedVideoHeight }
+              : {}),
+          };
         }
       }
     } catch {
@@ -8080,11 +8168,23 @@ async function probeChaptersForCatalogItem(
   if (headBuf) {
     const mp4Chapters = parseMp4ChaptersFromBuffer(headBuf);
     if (mp4Chapters.length > 0) {
-      return { chapters: mp4Chapters, source: 'mp4' };
+      return {
+        chapters: mp4Chapters,
+        source: 'mp4',
+        ...(detectedVideoWidth && detectedVideoHeight
+          ? { videoWidth: detectedVideoWidth, videoHeight: detectedVideoHeight }
+          : {}),
+      };
     }
   }
 
-  return { chapters: [], source: 'none' };
+  return {
+    chapters: [],
+    source: 'none',
+    ...(detectedVideoWidth && detectedVideoHeight
+      ? { videoWidth: detectedVideoWidth, videoHeight: detectedVideoHeight }
+      : {}),
+  };
 }
 
 app.get('/api/nas/media/:id/chapters', requireNasAuth, async (req: AuthedRequest, res: Response) => {
@@ -8111,12 +8211,20 @@ app.get('/api/nas/media/:id/chapters', requireNasAuth, async (req: AuthedRequest
     ? [...store[key]].sort((a, b) => a.timeSec - b.timeSec)
     : [];
 
-  const probed = await probeChaptersForCatalogItem(item, username);
+  const probed = await probeChaptersForCatalogItem(
+    item,
+    username,
+    req.query.season,
+    req.query.episode
+  );
   res.json({
     ok: true,
     chapters: probed.chapters,
     bookmarks,
     source: probed.source,
+    ...(probed.videoWidth && probed.videoHeight
+      ? { videoWidth: probed.videoWidth, videoHeight: probed.videoHeight }
+      : {}),
   });
 });
 
