@@ -5391,19 +5391,19 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 id="duck-radar-info-panel-d3"
                 className="p-3 rounded-xl bg-[#07090E]/90 border border-slate-800/80 flex flex-wrap items-center gap-2"
               >
-                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
-                  Neue Serien:{' '}
+                <span className={`px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 ${isD3TvRadar ? 'text-xs' : 'text-[11px]'} text-slate-300`}>
+                  1. Neue Serien:{' '}
                   <strong className="text-amber-300 font-medium">{newSeriesDisplayLabel}</strong>
                 </span>
-                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
-                  Neue Staffeln:{' '}
+                <span className={`px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 ${isD3TvRadar ? 'text-xs' : 'text-[11px]'} text-slate-300`}>
+                  2. Neue Staffeln:{' '}
                   <strong className="text-amber-300 font-medium">{newSeasonsDisplayLabel}</strong>
                 </span>
-                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
-                  Neue Folgen:{' '}
+                <span className={`px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 ${isD3TvRadar ? 'text-xs' : 'text-[11px]'} text-slate-300`}>
+                  3. Neue Folgen:{' '}
                   <strong className="text-amber-300 font-medium">{newEpisodesDisplayLabel}</strong>
                 </span>
-                <span className="px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 text-[11px] text-slate-300">
+                <span className={`px-2.5 py-1 rounded-md bg-[#121722] border border-slate-800 ${isD3TvRadar ? 'text-xs' : 'text-[11px]'} text-slate-300`}>
                   Filmstarts: <strong className="text-amber-300 font-medium">{filmNotifLabel}</strong>
                 </span>
               </div>
