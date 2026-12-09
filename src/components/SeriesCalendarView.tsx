@@ -41,8 +41,10 @@ import { MISSING_MEDIA_COVER_URL } from '../data/coverAssets';
 import { isWithinReleaseDisplayWindow } from '../lib/internetMediaService';
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 import {
+  classifySeriesCalendarRelease,
   matchesSeriesCalendarCategoryDisplay,
   useCalendarDisplaySettings,
+  useSeriesCalendarCategoryFilter,
 } from '../lib/calendarDisplaySettings';
 
 export interface ManualSeriesInput {
@@ -130,6 +132,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   const [showSources, setShowSources] = useState(false);
   const [tab, setTab] = useState<CalendarTab>('all');
   const [displaySettings, updateCategoryDisplayScope] = useCalendarDisplaySettings();
+  const [categoryFilter, setCategoryFilter] = useSeriesCalendarCategoryFilter();
   const [providerFilter, setProviderFilter] = useState<'Alle' | StreamingProviderDE>('Alle');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [selectedReleaseId, setSelectedReleaseId] = useState<string | null>(null);
@@ -167,7 +170,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectedRelease, showLookupModal]);
 
-  const filtered = useMemo(() => {
+  const baseFiltered = useMemo(() => {
     return windowedReleases.filter((rel) => {
       if (tab === 'nas' && !rel.nasMatch.availableOnNas && !rel.nasMatch.matched) return false;
       if (tab === 'favorites' && !rel.favorite.isFavorite) return false;
@@ -177,6 +180,29 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       return true;
     });
   }, [windowedReleases, tab, displaySettings, providerFilter]);
+
+  const categoryCounts = useMemo(() => {
+    let newSeries = 0;
+    let newSeasons = 0;
+    let newEpisodes = 0;
+    for (const rel of baseFiltered) {
+      const cat = classifySeriesCalendarRelease(rel);
+      if (cat === 'newSeries') newSeries += 1;
+      else if (cat === 'newSeasons') newSeasons += 1;
+      else newEpisodes += 1;
+    }
+    return {
+      all: baseFiltered.length,
+      newSeries,
+      newSeasons,
+      newEpisodes,
+    };
+  }, [baseFiltered]);
+
+  const filtered = useMemo(() => {
+    if (categoryFilter === 'all') return baseFiltered;
+    return baseFiltered.filter((rel) => classifySeriesCalendarRelease(rel) === categoryFilter);
+  }, [baseFiltered, categoryFilter]);
 
   const stats = useMemo(() => {
     const matched = windowedReleases.filter(
@@ -671,65 +697,114 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
           </div>
         </div>
 
-        {/* Anzeigen: Separate Anzeigeabfrage pro Kategorie */}
-        <div
-          role="group"
-          aria-label="Anzeigen"
-          className="p-3 bg-[#121722] border border-slate-800/80 rounded-xl flex flex-col lg:flex-row lg:items-center gap-3"
-        >
-          <span className="text-xs font-semibold text-slate-300 shrink-0 px-1">
-            Anzeigen:
-          </span>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1">
-            {(
-              [
-                { key: 'newSeries', label: 'Neue Serien' },
-                { key: 'newSeasons', label: 'Neue Staffeln' },
-                { key: 'newEpisodes', label: 'Neue Folgen' },
-              ] as const
-            ).map((category) => {
-              const currentScope = displaySettings[category.key];
-              return (
-                <div
-                  key={category.key}
-                  className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800/90 flex items-center justify-between gap-2"
-                >
-                  <span className="text-xs font-medium text-white truncate">
-                    {category.label}
-                  </span>
+        {/* Anzeigen: Separate Anzeigeabfrage (Alles / Nur Favoriten) + Kategorie-Ansicht darunter */}
+        <div className="p-3 bg-[#121722] border border-slate-800/80 rounded-xl space-y-3">
+          <div
+            role="group"
+            aria-label="Anzeigen"
+            className="flex flex-col lg:flex-row lg:items-center gap-3"
+          >
+            <span className="text-xs font-semibold text-slate-300 shrink-0 px-1">
+              Anzeigen:
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1">
+              {(
+                [
+                  { key: 'newSeries', label: 'Neue Serien' },
+                  { key: 'newSeasons', label: 'Neue Staffeln' },
+                  { key: 'newEpisodes', label: 'Neue Folgen' },
+                ] as const
+              ).map((category) => {
+                const currentScope = displaySettings[category.key];
+                return (
                   <div
-                    role="radiogroup"
-                    aria-label={`${category.label} anzeigen`}
-                    className="flex items-center gap-1 shrink-0"
+                    key={category.key}
+                    className="px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800/90 flex items-center justify-between gap-2"
                   >
-                    {(
-                      [
-                        { value: 'all', label: 'Alles' },
-                        { value: 'favorites', label: 'Nur Favoriten' },
-                      ] as const
-                    ).map((option) => {
-                      const active = currentScope === option.value;
-                      return (
-                        <button
-                          key={option.value}
-                          type="button"
-                          role="radio"
-                          aria-checked={active}
-                          onClick={() => updateCategoryDisplayScope(category.key, option.value)}
-                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-                            active
-                              ? 'bg-amber-400 text-slate-950 font-semibold'
-                              : 'bg-[#121722] border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
-                          }`}
-                        >
-                          {option.label}
-                        </button>
-                      );
-                    })}
+                    <span className="text-xs font-medium text-white truncate">
+                      {category.label}
+                    </span>
+                    <div
+                      role="radiogroup"
+                      aria-label={`${category.label} anzeigen`}
+                      className="flex items-center gap-1 shrink-0"
+                    >
+                      {(
+                        [
+                          { value: 'all', label: 'Alles' },
+                          { value: 'favorites', label: 'Nur Favoriten' },
+                        ] as const
+                      ).map((option) => {
+                        const active = currentScope === option.value;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            onClick={() => updateCategoryDisplayScope(category.key, option.value)}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                              active
+                                ? 'bg-amber-400 text-slate-950 font-semibold'
+                                : 'bg-[#121722] border border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                            }`}
+                          >
+                            {option.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
+          </div>
+
+          <div
+            role="radiogroup"
+            aria-label="Unten angezeigte Kategorie auswählen"
+            className="pt-2.5 border-t border-slate-800/80 flex flex-col sm:flex-row sm:items-center gap-2.5"
+          >
+            <span className="text-xs font-semibold text-slate-300 shrink-0 px-1">
+              Unten anzeigen:
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5 flex-1">
+              {(
+                [
+                  { id: 'all', label: 'Alles (Auswahl)', count: categoryCounts.all },
+                  { id: 'newSeries', label: 'Nur neue Serien', count: categoryCounts.newSeries },
+                  { id: 'newSeasons', label: 'Nur neue Staffeln', count: categoryCounts.newSeasons },
+                  { id: 'newEpisodes', label: 'Nur neue Folgen', count: categoryCounts.newEpisodes },
+                ] as const
+              ).map((option) => {
+                const active = categoryFilter === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setCategoryFilter(option.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap tabular-nums flex items-center gap-1.5 ${
+                      active
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'bg-[#0B0E14] border border-slate-800/90 text-slate-300 hover:text-white hover:border-slate-700'
+                    }`}
+                  >
+                    <span>{option.label}</span>
+                    <span
+                      className={`text-[11px] px-1.5 py-0.5 rounded ${
+                        active
+                          ? 'bg-slate-950/15 text-slate-950'
+                          : 'bg-[#121722] text-slate-400'
+                      }`}
+                    >
+                      {option.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       </div>

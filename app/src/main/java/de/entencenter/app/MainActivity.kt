@@ -469,6 +469,7 @@ class MainActivity : ComponentActivity() {
             visibility = View.GONE
             isFocusable = false
             isFocusableInTouchMode = false
+            holder.setFormat(android.graphics.PixelFormat.OPAQUE)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -1578,7 +1579,10 @@ class MainActivity : ComponentActivity() {
             }
 
             try {
-                inputStream = BufferedInputStream(conn.inputStream, 131072)
+                val isLoopback = currentUri?.host?.let {
+                    it == "127.0.0.1" || it.equals("localhost", ignoreCase = true)
+                } == true
+                inputStream = BufferedInputStream(conn.inputStream, if (isLoopback) 32768 else 131072)
             } catch (e: IOException) {
                 closeConnectionQuietly()
                 throw HttpDataSource.HttpDataSourceException.createForIOException(
@@ -1742,30 +1746,31 @@ class MainActivity : ComponentActivity() {
         val isLowRam = activityManager?.isLowRamDevice == true
         val memClassMb = activityManager?.memoryClass ?: 256
         val minBufMs = when {
-            isLowRam -> 12_000
-            isTvDevice -> 15_000
+            isLowRam -> 10_000
+            isTvDevice -> 12_000
             else -> 15_000
         }
         val maxBufMs = when {
-            isLowRam -> 28_000
-            isTvDevice -> 38_000
+            isLowRam -> 22_000
+            isTvDevice -> 26_000
             else -> 42_000
         }
         val playBufMs = 1_500
-        val rebufMs = if (isTvDevice && !isLowRam) 3_500 else 3_000
+        val rebufMs = if (isTvDevice && !isLowRam) 3_000 else 3_000
         val targetBufferBytes = when {
-            isLowRam -> 20 * 1024 * 1024
-            isTvDevice -> (if (memClassMb >= 256) 32 else 24) * 1024 * 1024
+            isLowRam -> 14 * 1024 * 1024
+            isTvDevice -> (if (memClassMb >= 256) 20 else 14) * 1024 * 1024
             else -> 32 * 1024 * 1024
         }
         val backBufMs = when {
-            isLowRam -> 4_000
-            isTvDevice -> 6_000
+            isLowRam -> 0
+            isTvDevice -> 2_000
             else -> 8_000
         }
+        val segmentSizeBytes = if (isTvDevice || isLowRam) 32 * 1024 else C.DEFAULT_BUFFER_SEGMENT_SIZE
 
         val loadControl = DefaultLoadControl.Builder()
-            .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+            .setAllocator(DefaultAllocator(true, segmentSizeBytes))
             .setBufferDurationsMs(minBufMs, maxBufMs, playBufMs, rebufMs)
             .setTargetBufferBytes(targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
@@ -1898,7 +1903,7 @@ class MainActivity : ComponentActivity() {
                 dispatchNativePlayerState(includeTracks = false)
                 val nextDelayMs = when {
                     p.playbackState == Player.STATE_BUFFERING -> 450L
-                    isTvDevice && !nativeHudVisible -> 2500L
+                    isTvDevice && !nativeHudVisible -> 3000L
                     isTvDevice -> 850L
                     !nativeHudVisible -> 1500L
                     else -> 550L
@@ -2009,24 +2014,23 @@ class MainActivity : ComponentActivity() {
         if (attachTracks) {
             lastDispatchedTracksRevision = rev
         }
-        val payload = buildNativePlayerStateJsonObj(
+        val obj = buildNativePlayerStateJsonObj(
             ended = ended,
             errorMessage = errorMessage,
             includeTracks = attachTracks
-        ).toString()
+        )
+        val payload = obj.toString()
         lastNativePlayerStateJson = if (attachTracks) {
             payload
         } else {
-            buildNativePlayerStateJsonObj(
-                ended = ended,
-                errorMessage = errorMessage,
-                includeTracks = true
-            ).toString()
+            obj.put("audioTracks", cachedAudioTracksJson)
+                .put("subtitleTracks", cachedSubtitleTracksJson)
+                .toString()
         }
         if (::webView.isInitialized && !isDestroyed && !isFinishing) {
             webView.post {
                 if (!isDestroyed && !isFinishing) {
-                    val js = "window.__entencenterNativePlayerState=$payload;window.dispatchEvent(new CustomEvent('entencenter-native-player-state',{detail:$payload}));"
+                    val js = "var s=$payload;window.__entencenterNativePlayerState=s;window.dispatchEvent(new CustomEvent('entencenter-native-player-state',{detail:s}));"
                     webView.evaluateJavascript(js, null)
                 }
             }

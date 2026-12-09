@@ -578,6 +578,8 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
       typeof parsed.playerSeekForwardSec === 'number' && parsed.playerSeekForwardSec >= 5
         ? parsed.playerSeekForwardSec
         : DEFAULT_USER_PREFERENCES.playerSeekForwardSec,
+    playerSuspendHomeDuringPlayback: parsed.playerSuspendHomeDuringPlayback !== false,
+    playerTvPerformanceMode: parsed.playerTvPerformanceMode !== false,
     playerTvUpscalingEnabled: parsed.playerTvUpscalingEnabled === true,
     playerTvUpscalingFilter:
       parsed.playerTvUpscalingFilter === 'smooth' ||
@@ -3309,14 +3311,26 @@ export default function App() {
               let workingCatalog = sourceItems;
               for (let batchIdx = 0; batchIdx < 12; batchIdx++) {
                 if (batterySaverPauseSyncRef.current) break;
+                if (document.documentElement.dataset.fullscreenPlayer === 'true') break;
                 if (document.documentElement.dataset.isTv === 'true') {
                   let waitedMs = 0;
                   while (isTvRemoteBusy(4000) && waitedMs < 20000) {
-                    if (batterySaverPauseSyncRef.current) break;
+                    if (
+                      batterySaverPauseSyncRef.current ||
+                      document.documentElement.dataset.fullscreenPlayer === 'true'
+                    ) {
+                      break;
+                    }
                     await new Promise((resolve) => window.setTimeout(resolve, 600));
                     waitedMs += 600;
                   }
-                  if (batterySaverPauseSyncRef.current || isTvRemoteBusy(4000)) break;
+                  if (
+                    batterySaverPauseSyncRef.current ||
+                    document.documentElement.dataset.fullscreenPlayer === 'true' ||
+                    isTvRemoteBusy(4000)
+                  ) {
+                    break;
+                  }
                 }
                 const res = await enrichNasCatalogFromInternet(workingCatalog, 24);
                 if (res.enrichedCount > 0) {
@@ -4820,11 +4834,16 @@ export default function App() {
       let bridgeTimer: number | null = null;
       const runCheck = () => {
         if (disposedBridge || document.visibilityState === 'hidden') return;
+        if (document.documentElement.dataset.fullscreenPlayer === 'true') return;
         if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) {
           return;
         }
         void probeBridgeStatusOnce(true).then((online) => {
-          if (online && !disposedBridge) {
+          if (
+            online &&
+            !disposedBridge &&
+            document.documentElement.dataset.fullscreenPlayer !== 'true'
+          ) {
             void syncBridgeCatalogAndHistoryFromRemote(false);
           }
         });
@@ -4945,6 +4964,7 @@ export default function App() {
         const sendPing = () => {
           if (
             document.visibilityState !== 'hidden' &&
+            document.documentElement.dataset.fullscreenPlayer !== 'true' &&
             socket.readyState === WebSocket.OPEN
           ) {
             socket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
@@ -6330,8 +6350,13 @@ export default function App() {
         markMissingAsDeleted: true,
       });
       setLibraryItems((prev) => prev.map(applyProgressUpdate));
-      setStatistics(buildBridgeStatistics(updatedCatalog, updatedHistory));
-      setRecommendations(buildBridgeRecommendations(updatedCatalog, savedCollections));
+      const isMidPlaybackKeepOpenTick = Boolean(
+        options?.keepPlayerOpen && !options?.completed && !incrementEpisode
+      );
+      if (!isMidPlaybackKeepOpenTick) {
+        setStatistics(buildBridgeStatistics(updatedCatalog, updatedHistory));
+        setRecommendations(buildBridgeRecommendations(updatedCatalog, savedCollections));
+      }
       const updatedTargetItem = updatedCatalog.find((c) => c.id === mediaId);
       setActivePlayerItem((prev) => {
         if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
@@ -10465,6 +10490,75 @@ export default function App() {
   const meta = SECTION_META[section];
 
   const playerFullscreenActive = Boolean(activePlayerItem && !isPlayerMinimized);
+  const suspendMainShellDuringFullscreen =
+    playerFullscreenActive && preferences.playerSuspendHomeDuringPlayback !== false;
+  const savedMainScrollYRef = useRef<number>(0);
+  const savedMainFocusMediaIdRef = useRef<string | null>(null);
+  const wasMainShellSuspendedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (suspendMainShellDuringFullscreen) return;
+
+    const handleScrollTrack = () => {
+      savedMainScrollYRef.current = window.scrollY || window.pageYOffset || 0;
+    };
+    const handleFocusTrack = (evt: FocusEvent) => {
+      const target = evt.target;
+      if (!(target instanceof HTMLElement)) return;
+      const cardEl = target.closest<HTMLElement>('[data-mc-media-id]');
+      if (cardEl?.dataset.mcMediaId) {
+        savedMainFocusMediaIdRef.current = cardEl.dataset.mcMediaId;
+      }
+    };
+    handleScrollTrack();
+    window.addEventListener('scroll', handleScrollTrack, { passive: true });
+    document.addEventListener('focusin', handleFocusTrack, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', handleScrollTrack);
+      document.removeEventListener('focusin', handleFocusTrack);
+    };
+  }, [suspendMainShellDuringFullscreen]);
+
+  useEffect(() => {
+    const prevSuspended = wasMainShellSuspendedRef.current;
+    wasMainShellSuspendedRef.current = suspendMainShellDuringFullscreen;
+    if (!prevSuspended || suspendMainShellDuringFullscreen) return;
+
+    const targetY = savedMainScrollYRef.current;
+    const targetMediaId = savedMainFocusMediaIdRef.current;
+    let raf2: number | null = null;
+    const raf1 = window.requestAnimationFrame(() => {
+      if (targetY > 0) {
+        window.scrollTo({ top: targetY, left: 0, behavior: 'auto' });
+      }
+      raf2 = window.requestAnimationFrame(() => {
+        if (targetY > 0) {
+          window.scrollTo({ top: targetY, left: 0, behavior: 'auto' });
+        }
+        if (targetMediaId && document.documentElement.dataset.isTv === 'true') {
+          const safeId =
+            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+              ? CSS.escape(targetMediaId)
+              : targetMediaId.replace(/"/g, '\\"');
+          const el =
+            document.querySelector<HTMLElement>(`[data-mc-media-id="${safeId}"] button`) ??
+            document.querySelector<HTMLElement>(`[data-mc-media-id="${safeId}"]`);
+          if (el && el.isConnected) {
+            try {
+              el.focus({ preventScroll: true });
+            } catch {
+              el.focus();
+            }
+          }
+        }
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2 !== null) window.cancelAnimationFrame(raf2);
+    };
+  }, [suspendMainShellDuringFullscreen]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -10484,6 +10578,7 @@ export default function App() {
           : 'min-h-screen bg-[#0B0E14] text-slate-100 flex pl-[var(--app-safe-left,0px)] pr-[var(--app-safe-right,0px)] pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]'
       }
     >
+      {!suspendMainShellDuringFullscreen && (
       <div className={playerFullscreenActive ? 'hidden' : 'contents'}>
       {/* Desktop / Android TV Sidebar (auto icon-only rail when displayInfo.isTv is true, expandable by user) */}
       <aside
@@ -12211,6 +12306,7 @@ export default function App() {
         </main>
       </div>
       </div>
+      )}
 
       {/* Integrierter Enten Player mit Warteschlange, Mini-Player, PiP, Sleep Timer & Smart Home Sync */}
       {activePlayerItem && (

@@ -3,6 +3,7 @@ import type { CalendarRelease } from '../types/marcente';
 
 export type CalendarDisplayScope = 'all' | 'favorites';
 export type CalendarDisplayCategoryKey = 'newSeries' | 'newSeasons' | 'newEpisodes';
+export type CalendarCategoryFilter = 'all' | CalendarDisplayCategoryKey;
 
 export interface CalendarCategoryDisplaySettings {
   newSeries: CalendarDisplayScope;
@@ -11,6 +12,8 @@ export interface CalendarCategoryDisplaySettings {
 }
 
 export const CALENDAR_DISPLAY_STORAGE_KEY = 'entencenter_series_calendar_display_scopes_v1';
+export const CALENDAR_CATEGORY_FILTER_STORAGE_KEY =
+  'entencenter_series_calendar_category_filter_v1';
 export const CALENDAR_DISPLAY_CHANGED_EVENT = 'entencenter:calendar-display-settings-changed';
 
 export const DEFAULT_CALENDAR_DISPLAY_SETTINGS: CalendarCategoryDisplaySettings = {
@@ -18,6 +21,54 @@ export const DEFAULT_CALENDAR_DISPLAY_SETTINGS: CalendarCategoryDisplaySettings 
   newSeasons: 'all',
   newEpisodes: 'all',
 };
+
+export function normalizeCalendarCategoryFilter(raw?: string | null): CalendarCategoryFilter {
+  if (raw === 'newSeries' || raw === 'newSeasons' || raw === 'newEpisodes') {
+    return raw;
+  }
+  return 'all';
+}
+
+export function readStoredCalendarCategoryFilter(): CalendarCategoryFilter {
+  if (typeof window === 'undefined') return 'all';
+  try {
+    return normalizeCalendarCategoryFilter(
+      window.localStorage.getItem(CALENDAR_CATEGORY_FILTER_STORAGE_KEY)
+    );
+  } catch {
+    return 'all';
+  }
+}
+
+export function saveStoredCalendarCategoryFilter(
+  next: CalendarCategoryFilter
+): CalendarCategoryFilter {
+  const normalized = normalizeCalendarCategoryFilter(next);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(CALENDAR_CATEGORY_FILTER_STORAGE_KEY, normalized);
+    } catch {
+      // Speicherfehler ignorieren
+    }
+  }
+  return normalized;
+}
+
+export function useSeriesCalendarCategoryFilter(): [
+  CalendarCategoryFilter,
+  (next: CalendarCategoryFilter) => void,
+] {
+  const [filter, setFilter] = useState<CalendarCategoryFilter>(() =>
+    readStoredCalendarCategoryFilter()
+  );
+
+  const updateFilter = useCallback((next: CalendarCategoryFilter) => {
+    const normalized = saveStoredCalendarCategoryFilter(next);
+    setFilter(normalized);
+  }, []);
+
+  return [filter, updateFilter];
+}
 
 export function normalizeCalendarDisplaySettings(
   raw?: Partial<CalendarCategoryDisplaySettings> | null

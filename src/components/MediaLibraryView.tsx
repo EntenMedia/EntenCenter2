@@ -1737,6 +1737,30 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
 );
 RecommendationsSpotlightSection.displayName = 'RecommendationsSpotlightSection';
 
+type PersistedLibraryUiState = {
+  tvRowLimits: Partial<Record<MediaRowKey, number>>;
+  tvGridLimit: number;
+  selectedCategory: CategoryKey;
+  selectedGenre: string;
+  entityFilter: {
+    kind: 'cast' | 'director' | 'studio';
+    value: string;
+  } | null;
+  sortOption: SortOption;
+  searchQuery: string;
+  selectedPhotoAlbumKey: string | null;
+  selectedMemoryAlbumKey: string | null;
+  photoFilterFavoritesOnly: boolean;
+  musicSubView: 'all' | 'artists' | 'albums' | 'playlists';
+  selectedMusicArtistKey: string | null;
+  selectedMusicAlbumKey: string | null;
+  selectedMediaId: string | null;
+  activeSeason: number;
+};
+
+let persistedLibraryUiState: PersistedLibraryUiState | null = null;
+let lastObservedHomeResetSignal = 0;
+
 const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   items,
   loading,
@@ -1820,7 +1844,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     () => getMediaInfoCardLayout(displayInfo, 'wide'),
     [displayInfo]
   );
-  const [tvRowLimits, setTvRowLimits] = useState<Partial<Record<MediaRowKey, number>>>({});
+  const initialUi = persistedLibraryUiState;
+  const [tvRowLimits, setTvRowLimits] = useState<Partial<Record<MediaRowKey, number>>>(
+    () => initialUi?.tvRowLimits ?? {}
+  );
   const expandTvRowLimit = useCallback((rowKey: MediaRowKey, minNeeded: number) => {
     setTvRowLimits((prev) => {
       const current = prev[rowKey] ?? 12;
@@ -1828,44 +1855,94 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       return { ...prev, [rowKey]: Math.max(current + 12, minNeeded) };
     });
   }, []);
-  const [tvGridLimit, setTvGridLimit] = useState<number>(24);
+  const [tvGridLimit, setTvGridLimit] = useState<number>(() => initialUi?.tvGridLimit ?? 24);
   const preferredSeasonForMediaRef = useRef<{ mediaId: string; season: number } | null>(null);
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
   const duckRadarScrollRafRef = useRef<number | null>(null);
   const duckRadarIndexRef = useRef<number>(0);
   const [duckRadarIndex, setDuckRadarIndex] = useState(0);
   const design3RowTrackRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const [selectedCategory, setSelectedCategory] = useState<CategoryKey>('all');
-  const [selectedGenre, setSelectedGenre] = useState<string>('all');
+  const [selectedCategory, setSelectedCategory] = useState<CategoryKey>(
+    () => initialUi?.selectedCategory ?? 'all'
+  );
+  const [selectedGenre, setSelectedGenre] = useState<string>(() => initialUi?.selectedGenre ?? 'all');
   const [entityFilter, setEntityFilter] = useState<{
     kind: 'cast' | 'director' | 'studio';
     value: string;
-  } | null>(null);
-  const [sortOption, setSortOption] = useState<SortOption>('alpha_asc');
-  const [searchQuery, setSearchQuery] = useState('');
+  } | null>(() => initialUi?.entityFilter ?? null);
+  const [sortOption, setSortOption] = useState<SortOption>(() => initialUi?.sortOption ?? 'alpha_asc');
+  const [searchQuery, setSearchQuery] = useState(() => initialUi?.searchQuery ?? '');
   const [newMusicPlaylistName, setNewMusicPlaylistName] = useState('');
   const [playlistFeedback, setPlaylistFeedback] = useState<string | null>(null);
-  const [selectedPhotoAlbumKey, setSelectedPhotoAlbumKey] = useState<string | null>(null);
-  const [selectedMemoryAlbumKey, setSelectedMemoryAlbumKey] = useState<string | null>(null);
-  const [photoFilterFavoritesOnly, setPhotoFilterFavoritesOnly] = useState<boolean>(false);
-  const [musicSubView, setMusicSubView] = useState<'all' | 'artists' | 'albums' | 'playlists'>(
-    'all'
+  const [selectedPhotoAlbumKey, setSelectedPhotoAlbumKey] = useState<string | null>(
+    () => initialUi?.selectedPhotoAlbumKey ?? null
   );
-  const [selectedMusicArtistKey, setSelectedMusicArtistKey] = useState<string | null>(null);
-  const [selectedMusicAlbumKey, setSelectedMusicAlbumKey] = useState<string | null>(null);
+  const [selectedMemoryAlbumKey, setSelectedMemoryAlbumKey] = useState<string | null>(
+    () => initialUi?.selectedMemoryAlbumKey ?? null
+  );
+  const [photoFilterFavoritesOnly, setPhotoFilterFavoritesOnly] = useState<boolean>(
+    () => initialUi?.photoFilterFavoritesOnly ?? false
+  );
+  const [musicSubView, setMusicSubView] = useState<'all' | 'artists' | 'albums' | 'playlists'>(
+    () => initialUi?.musicSubView ?? 'all'
+  );
+  const [selectedMusicArtistKey, setSelectedMusicArtistKey] = useState<string | null>(
+    () => initialUi?.selectedMusicArtistKey ?? null
+  );
+  const [selectedMusicAlbumKey, setSelectedMusicAlbumKey] = useState<string | null>(
+    () => initialUi?.selectedMusicAlbumKey ?? null
+  );
   const [selectedPhotoExif, setSelectedPhotoExif] = useState<PhotoExifInfo | null>(null);
   const [selectedPhotoExifLoading, setSelectedPhotoExifLoading] = useState(false);
-  const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
-  const [activeSeason, setActiveSeason] = useState<number>(1);
+  const [selectedMediaId, setSelectedMediaId] = useState<string | null>(
+    () => initialUi?.selectedMediaId ?? null
+  );
+  const [activeSeason, setActiveSeason] = useState<number>(() => initialUi?.activeSeason ?? 1);
   const detailOpenIntentRef = useRef<{
     mediaId: string;
     intent: 'auto' | 'play' | 'episodes';
   } | null>(null);
   const detailScrollRef = useRef<HTMLDivElement | null>(null);
-  const lastPositionedTvDetailIdRef = useRef<string | null>(null);
-  const lastOpenedSeasonMediaIdRef = useRef<string | null>(null);
+  const lastPositionedTvDetailIdRef = useRef<string | null>(initialUi?.selectedMediaId ?? null);
+  const lastOpenedSeasonMediaIdRef = useRef<string | null>(initialUi?.selectedMediaId ?? null);
   const [recentlyQueuedKey, setRecentlyQueuedKey] = useState<string | null>(null);
   const [recentlyNextKey, setRecentlyNextKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    persistedLibraryUiState = {
+      tvRowLimits,
+      tvGridLimit,
+      selectedCategory,
+      selectedGenre,
+      entityFilter,
+      sortOption,
+      searchQuery,
+      selectedPhotoAlbumKey,
+      selectedMemoryAlbumKey,
+      photoFilterFavoritesOnly,
+      musicSubView,
+      selectedMusicArtistKey,
+      selectedMusicAlbumKey,
+      selectedMediaId,
+      activeSeason,
+    };
+  }, [
+    tvRowLimits,
+    tvGridLimit,
+    selectedCategory,
+    selectedGenre,
+    entityFilter,
+    sortOption,
+    searchQuery,
+    selectedPhotoAlbumKey,
+    selectedMemoryAlbumKey,
+    photoFilterFavoritesOnly,
+    musicSubView,
+    selectedMusicArtistKey,
+    selectedMusicAlbumKey,
+    selectedMediaId,
+    activeSeason,
+  ]);
 
   type TvSectionGateKey = 'ask_duck' | 'recommendations' | 'duck_radar';
   const [activeTvSectionGate, setActiveTvSectionGate] = useState<TvSectionGateKey | null>(null);
@@ -2177,7 +2254,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   } | null>(null);
 
   useEffect(() => {
-    if (homeResetSignal > 0) {
+    if (homeResetSignal > 0 && homeResetSignal !== lastObservedHomeResetSignal) {
+      lastObservedHomeResetSignal = homeResetSignal;
+      persistedLibraryUiState = null;
       setSelectedCategory('all');
       setSelectedMediaId(null);
       setActiveMissingSeason(null);
@@ -2189,6 +2268,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       setShowAskDuckInfo(false);
       setSearchQuery('');
       setSelectedGenre('all');
+      setEntityFilter(null);
       setSortOption('alpha_asc');
       setSelectionMode(false);
       setSelectedBatchIds(new Set());

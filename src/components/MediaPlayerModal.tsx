@@ -764,6 +764,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     ),
     playerEndlessMixEnabled: preferences?.playerEndlessMixEnabled !== false,
     playerReplayGainEnabled: preferences?.playerReplayGainEnabled !== false,
+    playerSuspendHomeDuringPlayback: preferences?.playerSuspendHomeDuringPlayback !== false,
+    playerTvPerformanceMode: preferences?.playerTvPerformanceMode !== false,
   }));
 
   useEffect(() => {
@@ -790,8 +792,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         (pendingEqPatchRef.current?.playerEndlessMixEnabled ?? preferences.playerEndlessMixEnabled) !== false,
       playerReplayGainEnabled:
         (pendingEqPatchRef.current?.playerReplayGainEnabled ?? preferences.playerReplayGainEnabled) !== false,
+      playerSuspendHomeDuringPlayback:
+        (pendingEqPatchRef.current?.playerSuspendHomeDuringPlayback ??
+          preferences.playerSuspendHomeDuringPlayback) !== false,
+      playerTvPerformanceMode:
+        (pendingEqPatchRef.current?.playerTvPerformanceMode ??
+          preferences.playerTvPerformanceMode) !== false,
     });
   }, [preferences]);
+
+  const tvPerformanceModeActive =
+    (deviceMode === 'tv' || playerDeviceState.isAndroidTv || playerDeviceState.isGoogleTv) &&
+    localPreferences.playerTvPerformanceMode !== false;
 
   const controlsTimeoutSec =
     localPreferences.playerControlsTimeoutSec ?? propControlsTimeoutSec;
@@ -2728,7 +2740,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   // Periodische Fortschritts-Synchronisation während aktiver Wiedergabe (damit Tablet/Andere Geräte zeitnah aktualisieren)
   useEffect(() => {
     if (!isPlaying || item.kind === 'image' || item.kind === 'other') return;
-    const syncIntervalMs = batterySaverReducePolling ? 30000 : 15000;
+    const syncIntervalMs = tvPerformanceModeActive
+      ? 45000
+      : batterySaverReducePolling
+        ? 30000
+        : 15000;
     const id = window.setInterval(() => {
       flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, false);
     }, syncIntervalMs);
@@ -2736,6 +2752,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [
     isPlaying,
     item.kind,
+    tvPerformanceModeActive,
     batterySaverReducePolling,
     flushPlaybackProgressBeforeExitOrPause,
   ]);
@@ -5696,7 +5713,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       );
     };
     syncSnapshot();
-    if (!replayGainEnabled || !targetEl || !isPlaying || isLocalStoppedForCast) return;
+    if (!replayGainEnabled || !targetEl || !isPlaying || isLocalStoppedForCast || nativeVideoActive) {
+      return;
+    }
     const intervalMs = activeSheet === 'equalizer' ? 600 : 2000;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
@@ -5711,6 +5730,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     isUploadedVideo,
     isPlaying,
     isLocalStoppedForCast,
+    nativeVideoActive,
     item.id,
     replayGainEnabled,
     activeTrackReplayGainDb,
@@ -6780,7 +6800,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         isAudioMiniBarMode
           ? 'hidden'
           : isCornerVideoMiniMode
-            ? 'fixed bottom-[calc(0.85rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] right-3 sm:right-5 z-40 w-[276px] sm:w-[344px] rounded-2xl bg-[#121722]/95 backdrop-blur-md border border-amber-400/60 shadow-2xl overflow-hidden text-white flex flex-col select-none'
+            ? `fixed bottom-[calc(0.85rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] right-3 sm:right-5 z-40 w-[276px] sm:w-[344px] rounded-2xl ${
+                tvPerformanceModeActive ? 'bg-[#121722]' : 'bg-[#121722]/95 backdrop-blur-md'
+              } border border-amber-400/60 shadow-2xl overflow-hidden text-white flex flex-col select-none`
             : `fixed inset-0 z-[100] ${
                 nativeVideoActive ? 'bg-transparent' : 'bg-black'
               } text-white flex flex-col overflow-hidden select-none`
@@ -6794,7 +6816,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }}
     >
       {/* Hardwarebeschleunigte SVG-Bildfilter (nur im DOM, wenn ein SVG-Filter aktiv ist) */}
-      {Boolean(pictureProcessingState.filterCss?.includes('url(#')) && (
+      {!tvPerformanceModeActive && Boolean(pictureProcessingState.filterCss?.includes('url(#')) && (
         <svg
           aria-hidden="true"
           width="0"
@@ -6854,7 +6876,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               />
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="relative z-10 w-full max-w-md rounded-2xl bg-[#121722]/90 backdrop-blur-md border border-slate-700/80 p-6 shadow-2xl flex flex-col items-center text-center gap-4"
+                className={`relative z-10 w-full max-w-md rounded-2xl ${
+                  tvPerformanceModeActive ? 'bg-[#121722]' : 'bg-[#121722]/90 backdrop-blur-md'
+                } border border-slate-700/80 p-6 shadow-2xl flex flex-col items-center text-center gap-4`}
               >
                 <div className="w-36 h-48 sm:w-40 sm:h-56 rounded-2xl overflow-hidden border border-slate-700/80 shadow-xl bg-slate-900">
                   <img
@@ -7002,7 +7026,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             />
             <div
               onClick={(e) => e.stopPropagation()}
-              className="relative z-10 w-full max-w-md rounded-2xl bg-[#121722]/90 backdrop-blur-md border border-slate-700/80 p-6 shadow-2xl flex flex-col items-center text-center gap-4"
+              className={`relative z-10 w-full max-w-md rounded-2xl ${
+                tvPerformanceModeActive ? 'bg-[#121722]' : 'bg-[#121722]/90 backdrop-blur-md'
+              } border border-slate-700/80 p-6 shadow-2xl flex flex-col items-center text-center gap-4`}
             >
               <div className="w-40 h-40 sm:w-48 sm:h-48 rounded-2xl overflow-hidden border border-slate-700/80 shadow-xl bg-slate-900">
                 <img
@@ -7619,7 +7645,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         {!isCornerVideoMiniMode && nextEpisodeRemainingSec !== null && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className={`absolute right-4 sm:right-8 z-25 w-80 sm:w-96 rounded-2xl bg-[#0D111A]/95 backdrop-blur-md border border-amber-400/60 overflow-hidden shadow-2xl transition-all duration-200 ${
+            className={`absolute right-4 sm:right-8 z-25 w-80 sm:w-96 rounded-2xl ${
+              tvPerformanceModeActive ? 'bg-[#0D111A]' : 'bg-[#0D111A]/95 backdrop-blur-md'
+            } border border-amber-400/60 overflow-hidden shadow-2xl transition-all duration-200 ${
               controlsVisible ? (isMobile ? 'bottom-48' : 'bottom-36') : 'bottom-8 sm:bottom-12'
             }`}
           >
@@ -8276,7 +8304,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
 
               {/* Mitte: Graue Transport-Kapsel mit -30s · größerem rundem gelben Play-Pfeil (ohne Text) · +30s */}
               <div className="flex items-center justify-center">
-                <div className="inline-flex items-center gap-1.5 sm:gap-2.5 px-2.5 sm:px-4 py-1.5 rounded-full bg-slate-800/80 backdrop-blur-md border border-white/15 shadow-2xl">
+                <div
+                  className={`inline-flex items-center gap-1.5 sm:gap-2.5 px-2.5 sm:px-4 py-1.5 rounded-full ${
+                    tvPerformanceModeActive
+                      ? 'bg-slate-900/95'
+                      : 'bg-slate-800/80 backdrop-blur-md'
+                  } border border-white/15 shadow-2xl`}
+                >
                   {item.kind !== 'image' ? (
                     <button
                       type="button"
@@ -8423,7 +8457,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           <div
             ref={activeSheetRef}
             onClick={(e) => e.stopPropagation()}
-            className={`absolute inset-x-0 bottom-0 z-30 bg-[#0D111A]/95 backdrop-blur-md border-t border-slate-800 shadow-2xl max-h-[75dvh] overflow-y-auto ${
+            className={`absolute inset-x-0 bottom-0 z-30 ${
+              tvPerformanceModeActive ? 'bg-[#0D111A]' : 'bg-[#0D111A]/95 backdrop-blur-md'
+            } border-t border-slate-800 shadow-2xl max-h-[75dvh] overflow-y-auto ${
               isTouchDevice ? 'rounded-t-3xl p-4 pb-[max(1.25rem,env(safe-area-inset-bottom))]' : isTv ? 'px-8 py-6 pb-8' : 'p-6'
             }`}
           >

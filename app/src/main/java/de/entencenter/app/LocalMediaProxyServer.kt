@@ -324,11 +324,11 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
             socket.soTimeout = 45000
             socket.tcpNoDelay = true
             runCatching {
-                socket.sendBufferSize = 262144
+                socket.sendBufferSize = 131072
                 socket.receiveBufferSize = 131072
             }
-            val input = BufferedInputStream(socket.getInputStream(), 65536)
-            val output = BufferedOutputStream(socket.getOutputStream(), 262144)
+            val input = BufferedInputStream(socket.getInputStream(), 32768)
+            val output = BufferedOutputStream(socket.getOutputStream(), 65536)
 
             val headerBlock = readHttpHeaderBlock(input) ?: return
             val lines = headerBlock.split("\r\n")

@@ -137,13 +137,14 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
       ? preferences.playerSeekForwardSec
       : 30;
 
-  // Standardmäßig strikt AUS — muss manuell aktiviert werden
   const tvUpscalingEnabled = preferences.playerTvUpscalingEnabled === true;
   const tvUpscalingFilter: PlayerTvUpscalingFilter =
     preferences.playerTvUpscalingFilter === 'smooth' ||
     preferences.playerTvUpscalingFilter === 'fallback'
       ? preferences.playerTvUpscalingFilter
       : 'sharpen';
+  const suspendHomeDuringPlayback = preferences.playerSuspendHomeDuringPlayback !== false;
+  const tvPerformanceMode = preferences.playerTvPerformanceMode !== false;
 
   const mobileEnhanceEnabled = preferences.playerMobileEnhanceEnabled === true;
   const mobileEnhanceFilter: PlayerMobileEnhanceFilter =
@@ -665,6 +666,106 @@ export const EntenPlayerSettingsPanel: React.FC<EntenPlayerSettingsPanelProps> =
           </div>
         </div>
       )}
+
+      {/* TV-Leistung & Startseiten-Entlastung beim Abspielen */}
+      <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <Tv className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h4 className="text-xs sm:text-sm font-semibold text-white">
+                  Startseite im Vollbild-Player deaktivieren
+                </h4>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                    suspendHomeDuringPlayback
+                      ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
+                      : 'bg-[#121722] border-slate-700 text-slate-400'
+                  }`}
+                >
+                  {suspendHomeDuringPlayback ? 'Aktiv (Standard)' : 'Aus'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                Entlädt während der Vollbild-Wiedergabe die gesamte Startseite, Listen und
+                Vorschaubilder vollständig aus dem Speicher und pausiert Hintergrund-Abgleiche.
+                Reduziert Ruckler auf Smart-TVs deutlich.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={suspendHomeDuringPlayback}
+            disabled={saving}
+            onClick={() =>
+              onUpdateSettings(
+                { playerSuspendHomeDuringPlayback: !suspendHomeDuringPlayback },
+                !suspendHomeDuringPlayback
+                  ? 'Startseite wird beim Abspielen vollständig deaktiviert (weniger RAM & CPU-Last).'
+                  : 'Startseite bleibt während der Wiedergabe im Hintergrund geladen.'
+              )
+            }
+            className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              suspendHomeDuringPlayback
+                ? 'bg-amber-400 border-amber-300 text-slate-950'
+                : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+            }`}
+          >
+            {suspendHomeDuringPlayback ? 'Ein · Ausschalten' : 'Aus · Einschalten'}
+          </button>
+        </div>
+
+        <div className="pt-3 border-t border-slate-800/70 flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <SlidersHorizontal className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h4 className="text-xs sm:text-sm font-semibold text-white">
+                  Smart-TV Performance-Modus (Google TV / Android TV)
+                </h4>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                    tvPerformanceMode
+                      ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
+                      : 'bg-[#121722] border-slate-700 text-slate-400'
+                  }`}
+                >
+                  {tvPerformanceMode ? 'Aktiv (Standard)' : 'Aus'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                Verzichtet auf rechenintensive Weichzeichner-Effekte über dem Video und streckt
+                Fortschritts-Abgleiche während der TV-Wiedergabe, damit der Player flüssig bleibt.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={tvPerformanceMode}
+            disabled={saving}
+            onClick={() =>
+              onUpdateSettings(
+                { playerTvPerformanceMode: !tvPerformanceMode },
+                !tvPerformanceMode
+                  ? 'Smart-TV Performance-Modus aktiviert.'
+                  : 'Smart-TV Performance-Modus deaktiviert.'
+              )
+            }
+            className={`min-h-[38px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              tvPerformanceMode
+                ? 'bg-amber-400 border-amber-300 text-slate-950'
+                : 'bg-[#121722] hover:bg-slate-800 border-slate-700 text-slate-200'
+            }`}
+          >
+            {tvPerformanceMode ? 'Ein · Ausschalten' : 'Aus · Einschalten'}
+          </button>
+        </div>
+      </div>
 
       {/* Bildverarbeitung / Upscaling (für alle Geräte geräteunabhängig konfigurierbar) */}
       {isTvDevice ? (

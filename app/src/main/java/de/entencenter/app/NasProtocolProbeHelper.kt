@@ -3787,10 +3787,13 @@ object NasProtocolProbeHelper {
                 return null
             }
 
-            var chunkMax = if (s.supportsLargeMtu && s.availableCredits >= 4) {
-                minOf(s.maxReadSize, 262144).coerceIn(65536, 262144)
-            } else {
-                minOf(s.maxReadSize, 65536).coerceIn(4096, 65536)
+            var chunkMax = when {
+                s.supportsLargeMtu && s.availableCredits >= 8 && s.maxReadSize >= 524288 ->
+                    minOf(s.maxReadSize, 524288).coerceIn(65536, 524288)
+                s.supportsLargeMtu && s.availableCredits >= 4 ->
+                    minOf(s.maxReadSize, 262144).coerceIn(65536, 262144)
+                else ->
+                    minOf(s.maxReadSize, 65536).coerceIn(4096, 65536)
             }
 
             // Vorallozierter SMB2 READ Request-Buffer (4 Bytes NetBIOS + 64 Bytes SMB2 Header + 49 Bytes READ Body = 117 Bytes)

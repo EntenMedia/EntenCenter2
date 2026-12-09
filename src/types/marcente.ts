@@ -1193,6 +1193,8 @@ export interface UserPreferences {
   playerControlsTimeoutSec?: number;
   playerSeekBackwardSec?: number;
   playerSeekForwardSec?: number;
+  playerSuspendHomeDuringPlayback?: boolean;
+  playerTvPerformanceMode?: boolean;
   playerTvUpscalingEnabled?: boolean;
   playerTvUpscalingFilter?: PlayerTvUpscalingFilter;
   playerMobileEnhanceEnabled?: boolean;
@@ -1314,6 +1316,8 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   playerControlsTimeoutSec: 3,
   playerSeekBackwardSec: 30,
   playerSeekForwardSec: 30,
+  playerSuspendHomeDuringPlayback: true,
+  playerTvPerformanceMode: true,
   playerTvUpscalingEnabled: false,
   playerTvUpscalingFilter: 'sharpen',
   playerMobileEnhanceEnabled: false,
