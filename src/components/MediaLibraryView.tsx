@@ -5520,63 +5520,73 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               onClick={onOpenCalendar}
               className={`w-full relative overflow-hidden rounded-2xl border border-violet-400/35 bg-gradient-to-br from-violet-700/40 via-indigo-900/35 to-[#121622] ${
                 isD3TvRadar
-                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 flex-col justify-between gap-4'
-                  : 'p-4 items-center justify-between gap-3'
-              } text-left flex hover:border-violet-300/70 transition-colors group`}
+                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 gap-5'
+                  : 'min-h-[144px] p-4 gap-3.5'
+              } text-left flex flex-col justify-between hover:border-violet-300/70 transition-colors group`}
             >
-              <div className="flex items-start justify-between gap-4 w-full min-w-0 relative z-10">
-                <div className={`flex ${isD3TvRadar ? 'flex-col gap-3' : 'items-center gap-3.5'} min-w-0`}>
-                  <span
-                    className={`${
-                      isD3TvRadar ? 'w-14 h-14' : 'w-11 h-11'
-                    } rounded-xl bg-violet-500/25 border border-violet-400/40 text-violet-200 flex items-center justify-center shrink-0`}
-                  >
-                    <CalendarDays className={isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="flex items-baseline gap-2.5">
-                      <span
-                        className={`font-display ${
-                          isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
-                        } font-bold text-white tabular-nums leading-none`}
-                      >
-                        {duckRadarSeriesStarts.length}
-                      </span>
-                      <span
-                        className={`${
-                          isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs'
-                        } font-semibold text-violet-200 flex items-center gap-1`}
-                      >
-                        <span>Serienstarts</span>
-                        <ChevronRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
-                      </span>
-                    </div>
+              <div className="flex items-center gap-3 w-full min-w-0">
+                <span
+                  className={`${
+                    isD3TvRadar ? 'w-14 h-14' : 'w-10 h-10'
+                  } rounded-xl bg-violet-500/25 border border-violet-400/40 text-violet-200 flex items-center justify-center shrink-0`}
+                >
+                  <CalendarDays className={isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline gap-2 min-w-0">
+                    <span
+                      className={`font-display ${
+                        isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
+                      } font-bold text-white tabular-nums leading-none shrink-0`}
+                    >
+                      {duckRadarSeriesStarts.length}
+                    </span>
+                    <span
+                      className={`${
+                        isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs sm:text-sm'
+                      } font-semibold text-violet-200 flex items-center gap-1 min-w-0`}
+                    >
+                      <span className="truncate">Serienstarts</span>
+                      <ChevronRight className="w-4 h-4 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                    </span>
                   </div>
                 </div>
+              </div>
+
+              <div className="flex items-center gap-3 w-full min-w-0 pt-2.5 border-t border-white/10">
                 {nextSeriesStart?.coverUrl && (
                   <img
                     src={nextSeriesStart.coverUrl}
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
                     className={`${
-                      isD3TvRadar ? 'w-20 lg:w-28 aspect-[2/3]' : 'w-12 h-16'
-                    } rounded-xl object-cover border border-white/15 shrink-0 opacity-90`}
+                      isD3TvRadar ? 'w-16 lg:w-20 aspect-[2/3]' : 'w-11 h-16'
+                    } rounded-lg object-cover border border-white/15 shrink-0`}
                   />
                 )}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p
+                    className={`${
+                      isD3TvRadar ? 'text-sm lg:text-base' : 'text-xs'
+                    } font-medium text-slate-100 line-clamp-2 break-words`}
+                  >
+                    {nextSeriesStart ? nextSeriesStart.seriesTitle : 'Serienkalender öffnen'}
+                  </p>
+                  {nextSeriesStart && (
+                    <p
+                      className={`${
+                        isD3TvRadar ? 'text-xs lg:text-sm' : 'text-[11px]'
+                      } text-violet-200/85 truncate tabular-nums`}
+                    >
+                      {nextSeriesStart.releaseDate} · {nextSeriesStart.provider}
+                    </p>
+                  )}
+                </div>
               </div>
-              <p
-                className={`${
-                  isD3TvRadar ? 'text-sm lg:text-base line-clamp-2 w-full' : 'text-[11px] truncate mt-1 hidden'
-                } text-slate-200 relative z-10`}
-              >
-                {nextSeriesStart
-                  ? `${nextSeriesStart.seriesTitle} · ${nextSeriesStart.releaseDate}`
-                  : 'Serienkalender öffnen'}
-              </p>
-              {!isD3TvRadar && (
-                <p className="text-[11px] text-slate-300 truncate mt-1 hidden" />
-              )}
             </button>
 
             <button
@@ -5584,63 +5594,75 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               onClick={onOpenCalendar}
               className={`w-full relative overflow-hidden rounded-2xl border border-emerald-400/35 bg-gradient-to-br from-emerald-600/35 via-teal-950/35 to-[#121622] ${
                 isD3TvRadar
-                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 flex-col justify-between gap-4'
-                  : 'p-4 items-center justify-between gap-3'
-              } text-left flex hover:border-emerald-300/70 transition-colors group`}
+                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 gap-5'
+                  : 'min-h-[144px] p-4 gap-3.5'
+              } text-left flex flex-col justify-between hover:border-emerald-300/70 transition-colors group`}
             >
-              <div className="flex items-start justify-between gap-4 w-full min-w-0 relative z-10">
-                <div className={`flex ${isD3TvRadar ? 'flex-col gap-3' : 'items-center gap-3.5'} min-w-0`}>
-                  <span
-                    className={`${
-                      isD3TvRadar ? 'w-14 h-14' : 'w-11 h-11'
-                    } rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 flex items-center justify-center shrink-0`}
-                  >
-                    <Play className={`${isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} fill-current`} />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="flex items-baseline gap-2.5">
-                      <span
-                        className={`font-display ${
-                          isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
-                        } font-bold text-white tabular-nums leading-none`}
-                      >
-                        {duckRadarNewEpisodes.length}
-                      </span>
-                      <span
-                        className={`${
-                          isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs'
-                        } font-semibold text-emerald-200 flex items-center gap-1`}
-                      >
-                        <span>Neue Folgen</span>
-                        <ChevronRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
-                      </span>
-                    </div>
+              <div className="flex items-center gap-3 w-full min-w-0">
+                <span
+                  className={`${
+                    isD3TvRadar ? 'w-14 h-14' : 'w-10 h-10'
+                  } rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 flex items-center justify-center shrink-0`}
+                >
+                  <Play className={`${isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} fill-current`} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline gap-2 min-w-0">
+                    <span
+                      className={`font-display ${
+                        isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
+                      } font-bold text-white tabular-nums leading-none shrink-0`}
+                    >
+                      {duckRadarNewEpisodes.length}
+                    </span>
+                    <span
+                      className={`${
+                        isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs sm:text-sm'
+                      } font-semibold text-emerald-200 flex items-center gap-1 min-w-0`}
+                    >
+                      <span className="truncate">Neue Folgen</span>
+                      <ChevronRight className="w-4 h-4 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                    </span>
                   </div>
                 </div>
+              </div>
+
+              <div className="flex items-center gap-3 w-full min-w-0 pt-2.5 border-t border-white/10">
                 {nextEpisode?.coverUrl && (
                   <img
                     src={nextEpisode.coverUrl}
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
                     className={`${
-                      isD3TvRadar ? 'w-20 lg:w-28 aspect-[2/3]' : 'w-12 h-16'
-                    } rounded-xl object-cover border border-white/15 shrink-0 opacity-90`}
+                      isD3TvRadar ? 'w-16 lg:w-20 aspect-[2/3]' : 'w-11 h-16'
+                    } rounded-lg object-cover border border-white/15 shrink-0`}
                   />
                 )}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p
+                    className={`${
+                      isD3TvRadar ? 'text-sm lg:text-base' : 'text-xs'
+                    } font-medium text-slate-100 line-clamp-2 break-words`}
+                  >
+                    {nextEpisode ? nextEpisode.seriesTitle : 'Neue Episoden im Kalender'}
+                  </p>
+                  {nextEpisode && (
+                    <p
+                      className={`${
+                        isD3TvRadar ? 'text-xs lg:text-sm' : 'text-[11px]'
+                      } text-emerald-200/85 truncate tabular-nums`}
+                    >
+                      S{String(nextEpisode.seasonNumber).padStart(2, '0')}E
+                      {String(nextEpisode.episodeNumber).padStart(2, '0')} ·{' '}
+                      {nextEpisode.releaseDate}
+                    </p>
+                  )}
+                </div>
               </div>
-              <p
-                className={`${
-                  isD3TvRadar ? 'text-sm lg:text-base line-clamp-2 w-full' : 'text-[11px] truncate mt-1'
-                } text-slate-200 relative z-10`}
-              >
-                {nextEpisode
-                  ? `${nextEpisode.seriesTitle} · S${String(nextEpisode.seasonNumber).padStart(
-                      2,
-                      '0'
-                    )}E${String(nextEpisode.episodeNumber).padStart(2, '0')}`
-                  : 'Neue Episoden im Kalender'}
-              </p>
             </button>
 
             <button
@@ -5648,60 +5670,73 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               onClick={() => onOpenFilmStarts?.()}
               className={`w-full relative overflow-hidden rounded-2xl border border-amber-400/40 bg-gradient-to-br from-amber-600/35 via-amber-950/30 to-[#121622] ${
                 isD3TvRadar
-                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 flex-col justify-between gap-4'
-                  : 'p-4 items-center justify-between gap-3'
-              } text-left flex hover:border-amber-300/75 transition-colors group`}
+                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 gap-5'
+                  : 'min-h-[144px] p-4 gap-3.5'
+              } text-left flex flex-col justify-between hover:border-amber-300/75 transition-colors group`}
             >
-              <div className="flex items-start justify-between gap-4 w-full min-w-0 relative z-10">
-                <div className={`flex ${isD3TvRadar ? 'flex-col gap-3' : 'items-center gap-3.5'} min-w-0`}>
-                  <span
-                    className={`${
-                      isD3TvRadar ? 'w-14 h-14' : 'w-11 h-11'
-                    } rounded-xl bg-amber-500/25 border border-amber-400/45 text-amber-200 flex items-center justify-center shrink-0`}
-                  >
-                    <Clapperboard className={isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="flex items-baseline gap-2.5">
-                      <span
-                        className={`font-display ${
-                          isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
-                        } font-bold text-white tabular-nums leading-none`}
-                      >
-                        {duckRadarFilmStarts.length}
-                      </span>
-                      <span
-                        className={`${
-                          isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs'
-                        } font-semibold text-amber-200 flex items-center gap-1`}
-                      >
-                        <span>Filmstarts</span>
-                        <ChevronRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
-                      </span>
-                    </div>
+              <div className="flex items-center gap-3 w-full min-w-0">
+                <span
+                  className={`${
+                    isD3TvRadar ? 'w-14 h-14' : 'w-10 h-10'
+                  } rounded-xl bg-amber-500/25 border border-amber-400/45 text-amber-200 flex items-center justify-center shrink-0`}
+                >
+                  <Clapperboard className={isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline gap-2 min-w-0">
+                    <span
+                      className={`font-display ${
+                        isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
+                      } font-bold text-white tabular-nums leading-none shrink-0`}
+                    >
+                      {duckRadarFilmStarts.length}
+                    </span>
+                    <span
+                      className={`${
+                        isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs sm:text-sm'
+                      } font-semibold text-amber-200 flex items-center gap-1 min-w-0`}
+                    >
+                      <span className="truncate">Filmstarts</span>
+                      <ChevronRight className="w-4 h-4 shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                    </span>
                   </div>
                 </div>
+              </div>
+
+              <div className="flex items-center gap-3 w-full min-w-0 pt-2.5 border-t border-white/10">
                 {(nextFilmStart?.coverUrl || nextFilmStart?.posterUrl) && (
                   <img
                     src={nextFilmStart.coverUrl || nextFilmStart.posterUrl}
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
                     className={`${
-                      isD3TvRadar ? 'w-20 lg:w-28 aspect-[2/3]' : 'w-12 h-16'
-                    } rounded-xl object-cover border border-white/15 shrink-0 opacity-90`}
+                      isD3TvRadar ? 'w-16 lg:w-20 aspect-[2/3]' : 'w-11 h-16'
+                    } rounded-lg object-cover border border-white/15 shrink-0`}
                   />
                 )}
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p
+                    className={`${
+                      isD3TvRadar ? 'text-sm lg:text-base' : 'text-xs'
+                    } font-medium text-slate-100 line-clamp-2 break-words`}
+                  >
+                    {nextFilmStart ? nextFilmStart.title : 'Aktuelle Filmstarts öffnen'}
+                  </p>
+                  {nextFilmStart && (
+                    <p
+                      className={`${
+                        isD3TvRadar ? 'text-xs lg:text-sm' : 'text-[11px]'
+                      } text-amber-200/85 truncate tabular-nums`}
+                    >
+                      {nextFilmStart.releaseDate} · {nextFilmStart.channel}
+                    </p>
+                  )}
+                </div>
               </div>
-              <p
-                className={`${
-                  isD3TvRadar ? 'text-sm lg:text-base line-clamp-2 w-full' : 'text-[11px] truncate mt-1'
-                } text-slate-200 relative z-10`}
-              >
-                {nextFilmStart
-                  ? `${nextFilmStart.title} · ${nextFilmStart.releaseDate}`
-                  : 'Aktuelle Filmstarts öffnen'}
-              </p>
             </button>
           </div>
 
