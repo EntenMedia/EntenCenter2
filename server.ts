@@ -527,6 +527,7 @@ type HomeRowKey =
   | 'ask_duck'
   | 'recommendations'
   | 'duck_radar'
+  | 'quick_tiles'
   | 'movie'
   | 'series'
   | 'continue'
@@ -629,6 +630,7 @@ interface UserPreferencesRecord {
   theme: ThemePresetId;
   tvTheme?: ThemePresetId | null;
   customTheme?: CustomThemeSettingsRecord;
+  design3CategoryColors?: Design3CategoryColorsRecord;
   autoTheme?: AutoThemeConfigRecord;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
@@ -749,6 +751,53 @@ function sanitizeCustomTheme(
   };
 }
 
+type Design3CategoryColorKey =
+  | 'movie'
+  | 'series'
+  | 'continue'
+  | 'recent'
+  | 'watchlist'
+  | 'recently_added'
+  | 'image'
+  | 'music'
+  | 'video'
+  | 'other';
+
+type Design3CategoryColorsRecord = Record<Design3CategoryColorKey, string>;
+
+const DEFAULT_DESIGN3_CATEGORY_COLORS: Design3CategoryColorsRecord = {
+  movie: '#FBBF24',
+  series: '#34D399',
+  continue: '#38BDF8',
+  watchlist: '#A78BFA',
+  recently_added: '#2DD4BF',
+  recent: '#818CF8',
+  image: '#A3E635',
+  music: '#FB7185',
+  video: '#22D3EE',
+  other: '#C084FC',
+};
+
+function sanitizeDesign3CategoryColors(
+  raw?: Partial<Record<Design3CategoryColorKey, string>> | null
+): Design3CategoryColorsRecord {
+  return {
+    movie: sanitizeHexColor(raw?.movie, DEFAULT_DESIGN3_CATEGORY_COLORS.movie),
+    series: sanitizeHexColor(raw?.series, DEFAULT_DESIGN3_CATEGORY_COLORS.series),
+    continue: sanitizeHexColor(raw?.continue, DEFAULT_DESIGN3_CATEGORY_COLORS.continue),
+    watchlist: sanitizeHexColor(raw?.watchlist, DEFAULT_DESIGN3_CATEGORY_COLORS.watchlist),
+    recently_added: sanitizeHexColor(
+      raw?.recently_added,
+      DEFAULT_DESIGN3_CATEGORY_COLORS.recently_added
+    ),
+    recent: sanitizeHexColor(raw?.recent, DEFAULT_DESIGN3_CATEGORY_COLORS.recent),
+    image: sanitizeHexColor(raw?.image, DEFAULT_DESIGN3_CATEGORY_COLORS.image),
+    music: sanitizeHexColor(raw?.music, DEFAULT_DESIGN3_CATEGORY_COLORS.music),
+    video: sanitizeHexColor(raw?.video, DEFAULT_DESIGN3_CATEGORY_COLORS.video),
+    other: sanitizeHexColor(raw?.other, DEFAULT_DESIGN3_CATEGORY_COLORS.other),
+  };
+}
+
 const VALID_NIGHT_THEMES = new Set<AutoThemeNightTarget>([
   'cinema-amber',
   'nordic-cyan',
@@ -837,6 +886,7 @@ const DEFAULT_HOME_ORDER: HomeRowKey[] = [
   'ask_duck',
   'recommendations',
   'duck_radar',
+  'quick_tiles',
   'movie',
   'series',
   'continue',
@@ -951,6 +1001,20 @@ function normalizeHomeSectionOrder(incomingRaw?: unknown, allowTvSpotlight = fal
         continue;
       }
       if (fallbackKey === 'duck_radar') {
+        const recIdx = ordered.indexOf('recommendations');
+        if (recIdx >= 0) {
+          ordered.splice(recIdx + 1, 0, fallbackKey);
+          continue;
+        }
+        prependMissing.push(fallbackKey);
+        continue;
+      }
+      if (fallbackKey === 'quick_tiles') {
+        const radarIdx = ordered.indexOf('duck_radar');
+        if (radarIdx >= 0) {
+          ordered.splice(radarIdx + 1, 0, fallbackKey);
+          continue;
+        }
         const recIdx = ordered.indexOf('recommendations');
         if (recIdx >= 0) {
           ordered.splice(recIdx + 1, 0, fallbackKey);
@@ -1135,6 +1199,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     theme,
     ...(tvTheme ? { tvTheme } : {}),
     customTheme: sanitizeCustomTheme(input?.customTheme),
+    design3CategoryColors: sanitizeDesign3CategoryColors(input?.design3CategoryColors),
     autoTheme: sanitizeAutoTheme(input?.autoTheme, theme),
     homeSectionOrder: ordered,
     hiddenHomeSections,
@@ -6076,6 +6141,10 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
           ? body.tvTheme
           : existing?.tvTheme,
     customTheme: body.customTheme ?? existing?.customTheme,
+    design3CategoryColors:
+      body.design3CategoryColors !== undefined
+        ? body.design3CategoryColors
+        : existing?.design3CategoryColors,
     autoTheme: body.autoTheme !== undefined ? body.autoTheme : existing?.autoTheme,
     homeSectionOrder: body.homeSectionOrder ?? existing?.homeSectionOrder,
     hiddenHomeSections:

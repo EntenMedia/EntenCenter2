@@ -78,6 +78,7 @@ import {
   CalendarRelease,
   DEFAULT_HOME_ROW_ORDER,
   DEFAULT_TV_HOME_ROW_ORDER,
+  Design3CategoryColors,
   DuckRecommendationData,
   FilmNotificationMode,
   FilmStartRelease,
@@ -101,6 +102,7 @@ import {
   PhotoSlideshowOptions,
   SeriesMissingSeasonInfo,
   isMediaItemEligibleForRating,
+  normalizeDesign3CategoryColors,
   normalizeMediaStarRating,
   resolveCalendarNotificationSettings,
 } from '../types/marcente';
@@ -257,6 +259,7 @@ interface MediaLibraryViewProps {
   pendingDetailRequest?: { mediaId: string; season?: number; nonce: number } | null;
   onConsumePendingDetailRequest?: () => void;
   isDesign3?: boolean;
+  design3CategoryColors?: Design3CategoryColors;
   userDisplayName?: string;
   offlineDownloadsCount?: number;
   onOpenDownloads?: () => void;
@@ -291,7 +294,7 @@ interface MediaLibraryViewProps {
 
 type MediaRowKey = Exclude<
   HomeRowKey,
-  'tv_spotlight' | 'ask_duck' | 'recommendations' | 'duck_radar'
+  'tv_spotlight' | 'ask_duck' | 'recommendations' | 'duck_radar' | 'quick_tiles'
 >;
 type CategoryKey = 'all' | MediaRowKey;
 type SortOption =
@@ -328,6 +331,25 @@ const getCardKindLabel = (kind: MediaKind): string => {
     case 'other':
       return 'Sonstiges';
   }
+};
+
+const hexToRgba = (hex: string, alpha: number): string => {
+  const cleaned = hex.replace('#', '');
+  if (!/^[0-9A-Fa-f]{6}$/.test(cleaned)) return `rgba(251, 191, 36, ${alpha})`;
+  const r = parseInt(cleaned.slice(0, 2), 16);
+  const g = parseInt(cleaned.slice(2, 4), 16);
+  const b = parseInt(cleaned.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+};
+
+const getContrastingIconColor = (hex: string): string => {
+  const cleaned = hex.replace('#', '');
+  if (!/^[0-9A-Fa-f]{6}$/.test(cleaned)) return '#0B0E14';
+  const r = parseInt(cleaned.slice(0, 2), 16) / 255;
+  const g = parseInt(cleaned.slice(2, 4), 16) / 255;
+  const b = parseInt(cleaned.slice(4, 6), 16) / 255;
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance > 0.58 ? '#0B0E14' : '#FFFFFF';
 };
 
 function getCleanEpisodeSummary(summary?: string | null): string {
@@ -1817,6 +1839,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   pendingDetailRequest = null,
   onConsumePendingDetailRequest,
   isDesign3 = false,
+  design3CategoryColors,
   userDisplayName = '',
   offlineDownloadsCount = 0,
   onOpenDownloads,
@@ -1838,6 +1861,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   authToken = null,
   onOpenTvQrInput,
 }) => {
+  const resolvedDesign3CategoryColors = useMemo(
+    () => normalizeDesign3CategoryColors(design3CategoryColors),
+    [design3CategoryColors]
+  );
   const displayInfo = useDeviceDisplay();
   const isCompactTv = displayInfo.isTv && displayInfo.tvScaleTier === 'compact';
   const infoCardLayout = useMemo(
@@ -4267,6 +4294,20 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           prependMissing.push(key);
           continue;
         }
+        if (key === 'quick_tiles') {
+          const radarIdx = list.indexOf('duck_radar');
+          if (radarIdx >= 0) {
+            list.splice(radarIdx + 1, 0, key);
+            continue;
+          }
+          const recIdx = list.indexOf('recommendations');
+          if (recIdx >= 0) {
+            list.splice(recIdx + 1, 0, key);
+            continue;
+          }
+          prependMissing.push(key);
+          continue;
+        }
         if (key === 'recently_added') {
           const wlIdx = list.indexOf('watchlist');
           if (wlIdx >= 0) {
@@ -4498,7 +4539,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             key !== 'tv_spotlight' &&
             key !== 'ask_duck' &&
             key !== 'recommendations' &&
-            key !== 'duck_radar'
+            key !== 'duck_radar' &&
+            key !== 'quick_tiles'
         )
         .map((key) => rowMap[key])
         .filter((row) => !hiddenSet.has(row.key)),
@@ -4528,9 +4570,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         (key) =>
           !hiddenSet.has(key) &&
           (key !== 'tv_spotlight' || (displayInfo.isTv && Boolean(tvSpotlightItem))) &&
+          (key !== 'quick_tiles' || isDesign3) &&
           (duckAssistantEnabled || (key !== 'ask_duck' && key !== 'recommendations'))
       ),
-    [normalizedOrder, hiddenSet, displayInfo.isTv, tvSpotlightItem, duckAssistantEnabled]
+    [normalizedOrder, hiddenSet, displayInfo.isTv, tvSpotlightItem, isDesign3, duckAssistantEnabled]
   );
 
   const visibleSelectableIds = useMemo(() => {
@@ -6298,56 +6341,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
     if (orderedTiles.length === 0) return null;
 
-    const getTileTheme = (key: MediaRowKey) => {
-      switch (key) {
-        case 'movie':
-          return {
-            box: 'from-amber-500/25 via-amber-950/25 to-[#121622] border-amber-400/40 hover:border-amber-300/80',
-            iconWrap: 'bg-amber-400 text-slate-950',
-            btn: 'text-amber-300',
-          };
-        case 'series':
-          return {
-            box: 'from-emerald-500/25 via-emerald-950/25 to-[#121622] border-emerald-400/40 hover:border-emerald-300/80',
-            iconWrap: 'bg-emerald-400 text-slate-950',
-            btn: 'text-emerald-300',
-          };
-        case 'continue':
-          return {
-            box: 'from-sky-500/25 via-sky-950/25 to-[#121622] border-sky-400/40 hover:border-sky-300/80',
-            iconWrap: 'bg-sky-400 text-slate-950',
-            btn: 'text-sky-300',
-          };
-        case 'watchlist':
-          return {
-            box: 'from-violet-500/25 via-violet-950/25 to-[#121622] border-violet-400/40 hover:border-violet-300/80',
-            iconWrap: 'bg-violet-400 text-slate-950',
-            btn: 'text-violet-300',
-          };
-        case 'music':
-          return {
-            box: 'from-rose-500/25 via-rose-950/25 to-[#121622] border-rose-400/40 hover:border-rose-300/80',
-            iconWrap: 'bg-rose-400 text-slate-950',
-            btn: 'text-rose-300',
-          };
-        case 'image':
-          return {
-            box: 'from-lime-500/25 via-lime-950/25 to-[#121622] border-lime-400/40 hover:border-lime-300/80',
-            iconWrap: 'bg-lime-400 text-slate-950',
-            btn: 'text-lime-300',
-          };
-        default:
-          return {
-            box: 'from-indigo-500/25 via-indigo-950/25 to-[#121622] border-indigo-400/40 hover:border-indigo-300/80',
-            iconWrap: 'bg-indigo-400 text-slate-950',
-            btn: 'text-indigo-300',
-          };
-      }
-    };
-
     const isD3TvTiles = displayInfo.isTv;
     return (
       <section
+        key="quick_tiles"
         aria-label="Rubriken Schnellzugriff"
         data-dp-home-section="true"
         className={
@@ -6374,32 +6371,41 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         >
           {orderedTiles.map((row) => {
             const Icon = row.icon;
-            const style = getTileTheme(row.key);
+            const tileHex = resolvedDesign3CategoryColors[row.key] ?? '#818CF8';
             return (
               <button
                 key={`d3-tile-${row.key}`}
                 type="button"
                 onClick={() => setSelectedCategory(row.key)}
-                className={`min-w-0 rounded-2xl border bg-gradient-to-br ${style.box} ${
+                style={{
+                  backgroundImage: `linear-gradient(135deg, ${hexToRgba(tileHex, 0.26)} 0%, ${hexToRgba(tileHex, 0.08)} 48%, #121622 100%)`,
+                  borderColor: hexToRgba(tileHex, 0.45),
+                }}
+                className={`min-w-0 rounded-2xl border ${
                   isD3TvTiles
                     ? 'p-6 lg:p-7 min-h-[175px] lg:min-h-[225px] gap-4'
                     : 'p-3.5 gap-3'
-                } text-left flex flex-col justify-between transition-colors group`}
+                } text-left flex flex-col justify-between transition-colors group hover:brightness-110`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span
                     className={`${
                       isD3TvTiles ? 'w-14 h-14' : 'w-10 h-10'
-                    } rounded-xl ${style.iconWrap} flex items-center justify-center shrink-0 shadow-sm`}
+                    } rounded-xl flex items-center justify-center shrink-0 shadow-sm`}
+                    style={{
+                      backgroundColor: tileHex,
+                      color: getContrastingIconColor(tileHex),
+                    }}
                   >
                     <Icon className={isD3TvTiles ? 'w-7 h-7' : 'w-5 h-5'} />
                   </span>
                   <span
                     className={`${
                       isD3TvTiles ? 'w-10 h-10' : 'w-7 h-7'
-                    } rounded-full bg-black/40 border border-white/15 ${style.btn} flex items-center justify-center ${
+                    } rounded-full bg-black/40 border border-white/15 flex items-center justify-center ${
                       isD3TvTiles ? '' : 'group-hover:scale-105 transition-transform'
                     }`}
+                    style={{ color: tileHex }}
                   >
                     <Play className={`${isD3TvTiles ? 'w-4 h-4' : 'w-3.5 h-3.5'} fill-current ml-0.5`} />
                   </span>
@@ -6704,7 +6710,16 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         : 'text-slate-300 hover:text-white hover:bg-slate-800/60'
                     }`}
                   >
-                    <Icon className={displayInfo.isTv ? 'w-4 h-4' : 'w-3.5 h-3.5'} />
+                    <span
+                      className="inline-flex shrink-0"
+                      style={
+                        isDesign3 && selectedCategory !== tab.id && tab.id !== 'all'
+                          ? { color: resolvedDesign3CategoryColors[tab.id] }
+                          : undefined
+                      }
+                    >
+                      <Icon className={displayInfo.isTv ? 'w-4 h-4' : 'w-3.5 h-3.5'} />
+                    </span>
                     <span>{tab.label}</span>
                   </button>
                 );
@@ -7227,38 +7242,25 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 return wrapTvSectionStage(renderAskDuckSection(), 'tv-stage-ask-duck', isFirstSection);
               }
               if (sectionKey === 'recommendations') {
-                return (
-                  <React.Fragment key="d3-rec-wrap">
-                    {wrapTvSectionStage(
-                      renderRecommendationsSection(),
-                      'tv-stage-recommendations',
-                      isFirstSection
-                    )}
-                    {isDesign3 &&
-                      !visibleHomeSections.includes('duck_radar') &&
-                      wrapTvSectionStage(
-                        renderDesign3CategoryQuickTiles(),
-                        'tv-stage-d3-quick-tiles',
-                        false
-                      )}
-                  </React.Fragment>
+                return wrapTvSectionStage(
+                  renderRecommendationsSection(),
+                  'tv-stage-recommendations',
+                  isFirstSection
                 );
               }
               if (sectionKey === 'duck_radar') {
-                return (
-                  <React.Fragment key="d3-radar-wrap">
-                    {wrapTvSectionStage(
-                      renderDuckRadarSection(),
-                      'tv-stage-duck-radar',
-                      isFirstSection
-                    )}
-                    {isDesign3 &&
-                      wrapTvSectionStage(
-                        renderDesign3CategoryQuickTiles(),
-                        'tv-stage-d3-quick-tiles',
-                        false
-                      )}
-                  </React.Fragment>
+                return wrapTvSectionStage(
+                  renderDuckRadarSection(),
+                  'tv-stage-duck-radar',
+                  isFirstSection
+                );
+              }
+              if (sectionKey === 'quick_tiles') {
+                if (!isDesign3) return null;
+                return wrapTvSectionStage(
+                  renderDesign3CategoryQuickTiles(),
+                  'tv-stage-d3-quick-tiles',
+                  isFirstSection
                 );
               }
               const row = rowMap[sectionKey];
@@ -7272,6 +7274,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               if (isDesign3) {
                 const isContinueLandscape = row.key === 'continue';
                 const isD3TvRow = displayInfo.isTv;
+                const rowColorHex = resolvedDesign3CategoryColors[row.key] ?? '#FBBF24';
                 return wrapTvSectionStage(
                   <section
                     key={row.key}
@@ -7292,7 +7295,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         <span
                           className={`${
                             isD3TvRow ? 'w-11 h-11' : 'w-8 h-8'
-                          } rounded-xl bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0`}
+                          } rounded-xl border flex items-center justify-center shrink-0`}
+                          style={{
+                            backgroundColor: hexToRgba(rowColorHex, 0.16),
+                            borderColor: hexToRgba(rowColorHex, 0.45),
+                            color: rowColorHex,
+                          }}
                         >
                           <Icon className={isD3TvRow ? 'w-5 h-5' : 'w-4 h-4'} />
                         </span>
@@ -7723,7 +7731,16 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
                   }`}
                 >
-                  <Icon className={`${displayInfo.isTv ? 'w-6 h-6' : 'w-5 h-5'} shrink-0`} />
+                  <span
+                    className="inline-flex shrink-0"
+                    style={
+                      isDesign3 && !active
+                        ? { color: resolvedDesign3CategoryColors[row.key] }
+                        : undefined
+                    }
+                  >
+                    <Icon className={`${displayInfo.isTv ? 'w-6 h-6' : 'w-5 h-5'} shrink-0`} />
+                  </span>
                   <span className={`${displayInfo.isTv ? 'text-sm' : 'text-xs'} font-medium truncate w-full`}>
                     {row.shortLabel}
                   </span>

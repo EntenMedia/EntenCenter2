@@ -139,6 +139,7 @@ import {
   normalizePlayerTopRow2,
   normalizeFavoritePhotoIds,
   normalizePlayerTopRow2DisplayMode,
+  normalizeDesign3CategoryColors,
 } from './types/marcente';
 import {
   buildContentAwareRecommendations,
@@ -545,6 +546,7 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
       parsed.autoTheme ?? DEFAULT_AUTO_THEME_CONFIG,
       theme
     ),
+    design3CategoryColors: normalizeDesign3CategoryColors(parsed.design3CategoryColors),
     homeSectionOrder:
       Array.isArray(parsed.homeSectionOrder) && parsed.homeSectionOrder.length > 0
         ? parsed.homeSectionOrder
@@ -12095,6 +12097,7 @@ export default function App() {
               pendingDetailRequest={pendingLibraryDetail}
               onConsumePendingDetailRequest={handleConsumePendingDetailRequest}
               isDesign3={isDesign3}
+              design3CategoryColors={preferences.design3CategoryColors}
               userDisplayName={user.displayName || user.username}
               offlineDownloadsCount={offlineDownloadsList.length}
               onOpenDownloads={handleOpenDownloadsSection}

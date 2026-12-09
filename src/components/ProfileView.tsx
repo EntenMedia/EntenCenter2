@@ -77,8 +77,11 @@ import {
   DEFAULT_DESIGN1_CUSTOM_PALETTE,
   DEFAULT_DESIGN2_CUSTOM_PALETTE,
   DEFAULT_DESIGN3_CUSTOM_PALETTE,
+  DEFAULT_DESIGN3_CATEGORY_COLORS,
   DEFAULT_TV_HOME_ROW_ORDER,
   DEFAULT_USER_PREFERENCES,
+  Design3CategoryColorKey,
+  Design3CategoryColors,
   DiscoveredNasDevice,
   DiscoveredNasService,
   HomeRowKey,
@@ -94,6 +97,7 @@ import {
   SyncMode,
   ThemePresetId,
   UserPreferences,
+  normalizeDesign3CategoryColors,
 } from '../types/marcente';
 import {
   type BatterySaverStatus,
@@ -419,6 +423,11 @@ const HOME_ROW_META: Record<
     description: 'Slider mit Serienstarts, neuen Folgen & Filmstarts',
     icon: Film,
   },
+  quick_tiles: {
+    label: 'Schnellstart-Rubriken (Design 3)',
+    description: 'Schnellstart-Kacheln (Filme, Serien, Watchlist, Musik, …) in Design 3',
+    icon: LayoutGrid,
+  },
   movie: {
     label: 'Filme',
     description: 'Kino & Dokus direkt vom NAS',
@@ -469,6 +478,28 @@ const HOME_ROW_META: Record<
     description: 'PDFs, Handbücher, Archive & Dokumente',
     icon: FileText,
   },
+};
+
+const DESIGN3_CATEGORY_COLOR_ORDER: Design3CategoryColorKey[] = [
+  'movie',
+  'series',
+  'continue',
+  'watchlist',
+  'recently_added',
+  'recent',
+  'image',
+  'music',
+  'video',
+  'other',
+];
+
+const design3ColorWithAlpha = (hex: string, alpha: number): string => {
+  const cleaned = hex.replace('#', '');
+  if (!/^[0-9A-Fa-f]{6}$/.test(cleaned)) return `rgba(251, 191, 36, ${alpha})`;
+  const r = parseInt(cleaned.slice(0, 2), 16);
+  const g = parseInt(cleaned.slice(2, 4), 16);
+  const b = parseInt(cleaned.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 };
 
 const NAS_PROTOCOL_OPTIONS = NAS_PROTOCOL_CATALOG;
@@ -620,6 +651,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     design3: preferences.customTheme?.activeFor === 'design3',
   });
   const [hexDrafts, setHexDrafts] = useState<Record<string, string>>({});
+  const [openDesign3CategoryColors, setOpenDesign3CategoryColors] = useState(false);
+  const [categoryColorDrafts, setCategoryColorDrafts] = useState<Record<string, string>>({});
   const customSaveTimerRef = useRef<number | null>(null);
   const [geoBusy, setGeoBusy] = useState(false);
   const [geoError, setGeoError] = useState<string | null>(null);
@@ -2537,6 +2570,65 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     );
   };
 
+  const resolvedDesign3CategoryColors: Design3CategoryColors = normalizeDesign3CategoryColors(
+    preferences.design3CategoryColors
+  );
+
+  const handleUpdateDesign3CategoryColor = (
+    key: Design3CategoryColorKey,
+    rawHex: string,
+    immediate = false
+  ) => {
+    const cleaned = rawHex.trim().toUpperCase();
+    const normalized = cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
+
+    if (!/^#[0-9A-F]{6}$/.test(normalized)) {
+      setCategoryColorDrafts((prev) => ({ ...prev, [key]: rawHex }));
+      return;
+    }
+
+    setCategoryColorDrafts((prev) => {
+      if (!(key in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+
+    const nextColors: Design3CategoryColors = {
+      ...resolvedDesign3CategoryColors,
+      [key]: normalized,
+    };
+
+    const nextPrefs: UserPreferences = {
+      ...preferences,
+      design3CategoryColors: nextColors,
+    };
+
+    const catLabel = HOME_ROW_META[key]?.label ?? key;
+    const noticeText = `Design 3 Rubrikfarbe für „${catLabel}“ (${normalized}) gespeichert.`;
+
+    if (immediate) {
+      if (customSaveTimerRef.current !== null) {
+        window.clearTimeout(customSaveTimerRef.current);
+        customSaveTimerRef.current = null;
+      }
+      void persistPreferences(nextPrefs, noticeText);
+    } else {
+      scheduleCustomPrefsPersist(nextPrefs, noticeText);
+    }
+  };
+
+  const handleResetDesign3CategoryColors = () => {
+    setCategoryColorDrafts({});
+    void persistPreferences(
+      {
+        ...preferences,
+        design3CategoryColors: { ...DEFAULT_DESIGN3_CATEGORY_COLORS },
+      },
+      'Design 3: Standard-Rubrikfarben wiederhergestellt.'
+    );
+  };
+
   const normalizeHomeOrderList = (
     rawOrder?: HomeRowKey[],
     allowTvSpotlight = false
@@ -2566,6 +2658,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           continue;
         }
         if (fallbackKey === 'duck_radar') {
+          const recIdx = list.indexOf('recommendations');
+          if (recIdx >= 0) {
+            list.splice(recIdx + 1, 0, fallbackKey);
+            continue;
+          }
+          prependMissing.push(fallbackKey);
+          continue;
+        }
+        if (fallbackKey === 'quick_tiles') {
+          const radarIdx = list.indexOf('duck_radar');
+          if (radarIdx >= 0) {
+            list.splice(radarIdx + 1, 0, fallbackKey);
+            continue;
+          }
           const recIdx = list.indexOf('recommendations');
           if (recIdx >= 0) {
             list.splice(recIdx + 1, 0, fallbackKey);
@@ -4943,6 +5049,156 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </div>
                 );
               })()}
+
+              {/* Auf- und zuklappbare Rubrikfarben für Design 3 */}
+              <div className="mt-3 rounded-xl border border-amber-500/30 bg-[#0A0D14]/85 overflow-hidden">
+                <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOpenDesign3CategoryColors((prev) => !prev)}
+                    aria-expanded={openDesign3CategoryColors}
+                    className="flex items-center gap-2.5 text-left min-w-0 flex-1"
+                  >
+                    <div className="flex items-center -space-x-1 shrink-0">
+                      <span
+                        className="w-4 h-4 rounded-full border border-white/20"
+                        style={{ backgroundColor: resolvedDesign3CategoryColors.movie }}
+                      />
+                      <span
+                        className="w-4 h-4 rounded-full border border-white/20"
+                        style={{ backgroundColor: resolvedDesign3CategoryColors.series }}
+                      />
+                      <span
+                        className="w-4 h-4 rounded-full border border-white/20"
+                        style={{ backgroundColor: resolvedDesign3CategoryColors.watchlist }}
+                      />
+                      <span
+                        className="w-4 h-4 rounded-full border border-white/20"
+                        style={{ backgroundColor: resolvedDesign3CategoryColors.music }}
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold text-white">
+                          Rubrikfarben
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 truncate">
+                        Farben für Schnellstart-Rubriken &amp; Icons der unteren Übersicht (Filme, Serien, Watchlist, …)
+                      </p>
+                    </div>
+                    <ChevronDown
+                      className={`w-4 h-4 text-slate-300 shrink-0 transition-transform ${
+                        openDesign3CategoryColors ? 'rotate-180 text-amber-400' : ''
+                      }`}
+                    />
+                  </button>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleResetDesign3CategoryColors}
+                      title="Standard-Rubrikfarben für Design 3 wiederherstellen"
+                      className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-[#0B0E16] hover:bg-slate-800 text-slate-300 border border-slate-700 inline-flex items-center gap-1 transition-colors"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Standard
+                    </button>
+                  </div>
+                </div>
+
+                {openDesign3CategoryColors && (
+                  <div className="px-3.5 pb-3.5 pt-3 border-t border-amber-500/20 grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {DESIGN3_CATEGORY_COLOR_ORDER.map((catKey) => {
+                      const meta = HOME_ROW_META[catKey];
+                      const CatIcon = meta.icon;
+                      const currentHex = resolvedDesign3CategoryColors[catKey];
+                      const inputVal = categoryColorDrafts[catKey] ?? currentHex;
+                      return (
+                        <div
+                          key={catKey}
+                          className="p-3 rounded-xl bg-[#111521]/90 border border-amber-500/20 space-y-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0"
+                                style={{
+                                  backgroundColor: design3ColorWithAlpha(currentHex, 0.16),
+                                  borderColor: design3ColorWithAlpha(currentHex, 0.48),
+                                  color: currentHex,
+                                }}
+                              >
+                                <CatIcon className="w-4 h-4" />
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-white truncate">
+                                  {meta.label}
+                                </p>
+                                <p className="text-[10px] text-slate-400 truncate">
+                                  {meta.description}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <label
+                                title={`${meta.label}: Farbpalette öffnen`}
+                                className="relative w-8 h-8 rounded-lg border border-amber-400/40 overflow-hidden cursor-pointer shadow-inner shrink-0"
+                                style={{ backgroundColor: currentHex }}
+                              >
+                                <input
+                                  type="color"
+                                  value={currentHex}
+                                  onChange={(e) =>
+                                    handleUpdateDesign3CategoryColor(catKey, e.target.value, false)
+                                  }
+                                  aria-label={`${meta.label} Farbwähler`}
+                                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                                />
+                              </label>
+                              <input
+                                type="text"
+                                value={inputVal}
+                                onChange={(e) =>
+                                  handleUpdateDesign3CategoryColor(catKey, e.target.value, false)
+                                }
+                                maxLength={7}
+                                spellCheck={false}
+                                aria-label={`${meta.label} Hex-Wert`}
+                                className="w-[78px] px-2 py-1.5 rounded-lg bg-[#07090E] border border-amber-500/30 text-[11px] font-mono uppercase text-slate-200 focus:outline-none focus:border-amber-400"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-12 gap-1">
+                            {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
+                              const selected =
+                                currentHex.toUpperCase() === swatchHex.toUpperCase();
+                              return (
+                                <button
+                                  key={swatchHex}
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateDesign3CategoryColor(catKey, swatchHex, true)
+                                  }
+                                  title={`${meta.label}: ${swatchHex}`}
+                                  aria-label={`${meta.label} ${swatchHex}`}
+                                  className={`h-5 rounded-md border transition-transform hover:scale-110 ${
+                                    selected
+                                      ? 'border-white ring-2 ring-amber-400/80 scale-105'
+                                      : 'border-white/15'
+                                  }`}
+                                  style={{ backgroundColor: swatchHex }}
+                                />
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         )}

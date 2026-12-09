@@ -959,11 +959,57 @@ export const DEFAULT_CUSTOM_THEME_SETTINGS: CustomThemeSettings = {
   design3: DEFAULT_DESIGN3_CUSTOM_PALETTE,
 };
 
+export type Design3CategoryColorKey =
+  | 'movie'
+  | 'series'
+  | 'continue'
+  | 'recent'
+  | 'watchlist'
+  | 'recently_added'
+  | 'image'
+  | 'music'
+  | 'video'
+  | 'other';
+
+export type Design3CategoryColors = Record<Design3CategoryColorKey, string>;
+
+export const DEFAULT_DESIGN3_CATEGORY_COLORS: Design3CategoryColors = {
+  movie: '#FBBF24',
+  series: '#34D399',
+  continue: '#38BDF8',
+  watchlist: '#A78BFA',
+  recently_added: '#2DD4BF',
+  recent: '#818CF8',
+  image: '#A3E635',
+  music: '#FB7185',
+  video: '#22D3EE',
+  other: '#C084FC',
+};
+
+export function normalizeDesign3CategoryColors(
+  raw?: Partial<Record<Design3CategoryColorKey, string>> | null
+): Design3CategoryColors {
+  const out: Design3CategoryColors = { ...DEFAULT_DESIGN3_CATEGORY_COLORS };
+  if (!raw || typeof raw !== 'object') return out;
+  (Object.keys(DEFAULT_DESIGN3_CATEGORY_COLORS) as Design3CategoryColorKey[]).forEach((key) => {
+    const val = raw[key];
+    if (typeof val === 'string') {
+      const cleaned = val.trim().toUpperCase();
+      const normalized = cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
+      if (/^#[0-9A-F]{6}$/.test(normalized)) {
+        out[key] = normalized;
+      }
+    }
+  });
+  return out;
+}
+
 export type HomeRowKey =
   | 'tv_spotlight'
   | 'ask_duck'
   | 'recommendations'
   | 'duck_radar'
+  | 'quick_tiles'
   | 'movie'
   | 'series'
   | 'continue'
@@ -1179,6 +1225,7 @@ export interface UserPreferences {
   theme: ThemePresetId;
   tvTheme?: ThemePresetId | null;
   customTheme?: CustomThemeSettings;
+  design3CategoryColors?: Design3CategoryColors;
   autoTheme?: AutoThemeConfig;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
@@ -1284,6 +1331,7 @@ export const DEFAULT_HOME_ROW_ORDER: HomeRowKey[] = [
   'ask_duck',
   'recommendations',
   'duck_radar',
+  'quick_tiles',
   'movie',
   'series',
   'continue',
@@ -1304,6 +1352,7 @@ export const DEFAULT_TV_HOME_ROW_ORDER: HomeRowKey[] = [
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   theme: 'cinema-amber',
   customTheme: DEFAULT_CUSTOM_THEME_SETTINGS,
+  design3CategoryColors: DEFAULT_DESIGN3_CATEGORY_COLORS,
   autoTheme: DEFAULT_AUTO_THEME_CONFIG,
   homeSectionOrder: DEFAULT_HOME_ROW_ORDER,
   hiddenHomeSections: [],
