@@ -1759,10 +1759,55 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
 );
 RecommendationsSpotlightSection.displayName = 'RecommendationsSpotlightSection';
 
+const ALPHABET_INITIAL_LETTERS = [
+  'A',
+  'B',
+  'C',
+  'D',
+  'E',
+  'F',
+  'G',
+  'H',
+  'I',
+  'J',
+  'K',
+  'L',
+  'M',
+  'N',
+  'O',
+  'P',
+  'Q',
+  'R',
+  'S',
+  'T',
+  'U',
+  'V',
+  'W',
+  'X',
+  'Y',
+  'Z',
+  '0-9',
+] as const;
+
+function getTitleInitialBucket(rawTitle?: string | null): string {
+  const cleaned = (rawTitle ?? '').trim().replace(/^[\s"'„“‚‘«»()[\]{}¡¿]+/, '');
+  if (!cleaned) return '0-9';
+  const firstChar = cleaned[0];
+  if (firstChar === 'ß') return 'S';
+  const normalized = firstChar
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  if (/^[A-Z]$/.test(normalized)) {
+    return normalized;
+  }
+  return '0-9';
+}
+
 type PersistedLibraryUiState = {
   tvRowLimits: Partial<Record<MediaRowKey, number>>;
-  tvGridLimit: number;
   selectedCategory: CategoryKey;
+  selectedInitialLetter: string | null;
   selectedGenre: string;
   entityFilter: {
     kind: 'cast' | 'director' | 'studio';
@@ -1882,7 +1927,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       return { ...prev, [rowKey]: Math.max(current + 12, minNeeded) };
     });
   }, []);
-  const [tvGridLimit, setTvGridLimit] = useState<number>(() => initialUi?.tvGridLimit ?? 24);
   const preferredSeasonForMediaRef = useRef<{ mediaId: string; season: number } | null>(null);
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
   const duckRadarScrollRafRef = useRef<number | null>(null);
@@ -1892,6 +1936,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<CategoryKey>(
     () => initialUi?.selectedCategory ?? 'all'
   );
+  const [selectedInitialLetter, setSelectedInitialLetter] = useState<string | null>(
+    () => initialUi?.selectedInitialLetter ?? null
+  );
+  const prevSelectedCategoryRef = useRef<CategoryKey>(selectedCategory);
   const [selectedGenre, setSelectedGenre] = useState<string>(() => initialUi?.selectedGenre ?? 'all');
   const [entityFilter, setEntityFilter] = useState<{
     kind: 'cast' | 'director' | 'studio';
@@ -1936,10 +1984,17 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [recentlyNextKey, setRecentlyNextKey] = useState<string | null>(null);
 
   useEffect(() => {
+    if (prevSelectedCategoryRef.current !== selectedCategory) {
+      prevSelectedCategoryRef.current = selectedCategory;
+      setSelectedInitialLetter(null);
+    }
+  }, [selectedCategory]);
+
+  useEffect(() => {
     persistedLibraryUiState = {
       tvRowLimits,
-      tvGridLimit,
       selectedCategory,
+      selectedInitialLetter,
       selectedGenre,
       entityFilter,
       sortOption,
@@ -1955,8 +2010,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     };
   }, [
     tvRowLimits,
-    tvGridLimit,
     selectedCategory,
+    selectedInitialLetter,
     selectedGenre,
     entityFilter,
     sortOption,
@@ -2112,6 +2167,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     }
     if (searchQuery.trim().length > 0) {
       setSearchQuery('');
+      return true;
+    }
+    if (selectedInitialLetter !== null) {
+      setSelectedInitialLetter(null);
       return true;
     }
     if (selectedCategory !== 'all') {
@@ -2285,6 +2344,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       lastObservedHomeResetSignal = homeResetSignal;
       persistedLibraryUiState = null;
       setSelectedCategory('all');
+      setSelectedInitialLetter(null);
       setSelectedMediaId(null);
       setActiveMissingSeason(null);
       setCoverPickerOpen(false);
@@ -2330,10 +2390,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       setSearchQuery('');
     }
   }, [showHomeFilterSearch]);
-
-  useEffect(() => {
-    setTvGridLimit(24);
-  }, [selectedCategory, selectedGenre, searchQuery, sortOption]);
 
   useEffect(() => {
     duckRadarIndexRef.current = duckRadarIndex;
@@ -4251,6 +4307,87 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     otherFiles,
   ]);
 
+  const activeCategoryLetterCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    let namesToCount: string[] = [];
+    if (
+      selectedCategory === 'music' &&
+      musicSubView === 'artists' &&
+      !activeMusicArtist &&
+      !activeMusicAlbum
+    ) {
+      namesToCount = musicCatalog.artists.map((a) => a.artist);
+    } else if (
+      selectedCategory === 'music' &&
+      musicSubView === 'albums' &&
+      !activeMusicAlbum
+    ) {
+      namesToCount = musicCatalog.albums
+        .filter(
+          (alb) =>
+            !activeMusicArtist ||
+            alb.artist.toLowerCase() === activeMusicArtist.artist.toLowerCase()
+        )
+        .map((alb) => alb.album);
+    } else if (selectedCategory === 'music' && musicSubView === 'playlists') {
+      namesToCount = musicPlaylists.map((pl) => pl.name);
+    } else {
+      namesToCount = focusedItems.map((it) => it.title);
+    }
+    for (const rawName of namesToCount) {
+      const bucket = getTitleInitialBucket(rawName);
+      counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
+    }
+    return counts;
+  }, [
+    selectedCategory,
+    musicSubView,
+    activeMusicArtist,
+    activeMusicAlbum,
+    musicCatalog.artists,
+    musicCatalog.albums,
+    musicPlaylists,
+    focusedItems,
+  ]);
+
+  const letterSourceTotalCount = useMemo(() => {
+    if (
+      selectedCategory === 'music' &&
+      musicSubView === 'artists' &&
+      !activeMusicArtist &&
+      !activeMusicAlbum
+    ) {
+      return musicCatalog.artists.length;
+    }
+    if (selectedCategory === 'music' && musicSubView === 'albums' && !activeMusicAlbum) {
+      return musicCatalog.albums.filter(
+        (alb) =>
+          !activeMusicArtist ||
+          alb.artist.toLowerCase() === activeMusicArtist.artist.toLowerCase()
+      ).length;
+    }
+    if (selectedCategory === 'music' && musicSubView === 'playlists') {
+      return musicPlaylists.length;
+    }
+    return focusedItems.length;
+  }, [
+    selectedCategory,
+    musicSubView,
+    activeMusicArtist,
+    activeMusicAlbum,
+    musicCatalog.artists.length,
+    musicCatalog.albums,
+    musicPlaylists.length,
+    focusedItems.length,
+  ]);
+
+  const displayedCategoryItems = useMemo(() => {
+    if (!selectedInitialLetter) return focusedItems;
+    return focusedItems.filter(
+      (it) => getTitleInitialBucket(it.title) === selectedInitialLetter
+    );
+  }, [focusedItems, selectedInitialLetter]);
+
   const hiddenSet = useMemo(
     () => new Set<HomeToggleKey>(hiddenHomeSections),
     [hiddenHomeSections]
@@ -4578,14 +4715,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   const visibleSelectableIds = useMemo(() => {
     if (selectedCategory !== 'all') {
-      return focusedItems.map((it) => it.id);
+      return displayedCategoryItems.map((it) => it.id);
     }
     const idSet = new Set<string>();
     categoryRows.forEach((row) => {
       row.rowItems.forEach((it) => idSet.add(it.id));
     });
     return Array.from(idSet);
-  }, [selectedCategory, focusedItems, categoryRows]);
+  }, [selectedCategory, displayedCategoryItems, categoryRows]);
 
   const fallbackRecommendationHeroItem = useMemo(
     () => tvSpotlightItem ?? movies[0] ?? series[0] ?? items[0] ?? null,
@@ -7767,6 +7904,148 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           </aside>
 
           <div className="flex-1 min-w-0 space-y-4">
+            {/* A–Z Anfangsbuchstaben-Schnellauswahl für jede geöffnete Rubrik */}
+            {(() => {
+              const currentRowMeta = categoryRows.find((r) => r.key === selectedCategory);
+              const CurrentRowIcon = currentRowMeta?.icon ?? LayoutGrid;
+              const currentFilteredCount =
+                selectedCategory === 'music' &&
+                musicSubView === 'artists' &&
+                !activeMusicArtist &&
+                !activeMusicAlbum
+                  ? selectedInitialLetter
+                    ? musicCatalog.artists.filter(
+                        (a) => getTitleInitialBucket(a.artist) === selectedInitialLetter
+                      ).length
+                    : musicCatalog.artists.length
+                  : selectedCategory === 'music' &&
+                      musicSubView === 'albums' &&
+                      !activeMusicAlbum
+                    ? selectedInitialLetter
+                      ? musicCatalog.albums.filter(
+                          (alb) =>
+                            (!activeMusicArtist ||
+                              alb.artist.toLowerCase() ===
+                                activeMusicArtist.artist.toLowerCase()) &&
+                            getTitleInitialBucket(alb.album) === selectedInitialLetter
+                        ).length
+                      : letterSourceTotalCount
+                    : selectedCategory === 'music' && musicSubView === 'playlists'
+                      ? selectedInitialLetter
+                        ? musicPlaylists.filter(
+                            (pl) => getTitleInitialBucket(pl.name) === selectedInitialLetter
+                          ).length
+                        : musicPlaylists.length
+                      : displayedCategoryItems.length;
+
+              return (
+                <div
+                  role="navigation"
+                  aria-label="Nach Anfangsbuchstaben filtern"
+                  className="p-2.5 sm:p-3.5 rounded-xl bg-[#121722] border border-slate-800/90 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-7 h-7 rounded-lg bg-amber-400/15 border border-amber-400/35 flex items-center justify-center shrink-0"
+                        style={
+                          isDesign3
+                            ? {
+                                backgroundColor: hexToRgba(
+                                  resolvedDesign3CategoryColors[selectedCategory] ?? '#FBBF24',
+                                  0.18
+                                ),
+                                borderColor: hexToRgba(
+                                  resolvedDesign3CategoryColors[selectedCategory] ?? '#FBBF24',
+                                  0.45
+                                ),
+                                color: resolvedDesign3CategoryColors[selectedCategory] ?? '#FBBF24',
+                              }
+                            : { color: '#FBBF24' }
+                        }
+                      >
+                        <CurrentRowIcon className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0 flex flex-wrap items-baseline gap-x-2">
+                        <h3 className="font-display text-sm sm:text-base font-bold text-white truncate">
+                          {currentRowMeta?.label ?? 'Rubrik'}
+                        </h3>
+                        <span className="text-xs font-mono text-slate-400 tabular-nums">
+                          {selectedInitialLetter
+                            ? `Buchstabe „${selectedInitialLetter}“: ${currentFilteredCount} von ${letterSourceTotalCount}`
+                            : `${letterSourceTotalCount} Einträge (alle auf einen Blick)`}
+                        </span>
+                      </div>
+                    </div>
+
+                    {selectedInitialLetter && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedInitialLetter(null)}
+                        className="px-2.5 py-1 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-amber-300 flex items-center gap-1 transition-colors whitespace-nowrap"
+                      >
+                        <X className="w-3 h-3" />
+                        <span>Alle zeigen</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedInitialLetter(null)}
+                      aria-pressed={selectedInitialLetter === null}
+                      className={`${
+                        displayInfo.isTv
+                          ? 'min-h-[38px] px-3 text-sm'
+                          : 'h-7 px-2.5 text-xs'
+                      } rounded-lg border font-semibold transition-colors whitespace-nowrap ${
+                        selectedInitialLetter === null
+                          ? 'bg-amber-400 border-amber-300 text-slate-950'
+                          : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700/80 text-slate-200 hover:border-amber-400/60'
+                      }`}
+                    >
+                      Alle
+                    </button>
+                    {ALPHABET_INITIAL_LETTERS.map((letter) => {
+                      const count = activeCategoryLetterCounts.get(letter) ?? 0;
+                      const isActive = selectedInitialLetter === letter;
+                      const hasMatches = count > 0;
+                      return (
+                        <button
+                          key={letter}
+                          type="button"
+                          disabled={!hasMatches && !isActive}
+                          aria-pressed={isActive}
+                          title={
+                            hasMatches
+                              ? `${letter}: ${count} ${count === 1 ? 'Eintrag' : 'Einträge'}`
+                              : `${letter}: Keine Einträge`
+                          }
+                          onClick={() =>
+                            setSelectedInitialLetter((prev) => (prev === letter ? null : letter))
+                          }
+                          className={`${
+                            displayInfo.isTv
+                              ? 'min-h-[38px] min-w-[38px] px-2 text-sm'
+                              : 'h-7 min-w-[28px] px-1.5 text-xs'
+                          } rounded-lg border font-semibold tabular-nums transition-colors whitespace-nowrap ${
+                            isActive
+                              ? 'bg-amber-400 border-amber-300 text-slate-950'
+                              : hasMatches
+                                ? 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700/80 text-slate-100 hover:border-amber-400/60'
+                                : 'bg-[#0B0E14]/45 border-slate-800/60 text-slate-600 cursor-not-allowed'
+                          }`}
+                        >
+                          {letter}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+
             {selectedCategory === 'image' && images.length > 0 && (
               <div className="space-y-5">
                 {(() => {
@@ -7902,12 +8181,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           </div>
                         )}
 
-                        {onStartPhotoSlideshow && focusedItems.length > 0 && (
+                        {onStartPhotoSlideshow && displayedCategoryItems.length > 0 && (
                           <button
                             type="button"
                             onClick={() =>
                               onStartPhotoSlideshow(
-                                focusedItems,
+                                displayedCategoryItems,
                                 0,
                                 activePhotoContextTitle,
                                 activeCoupledMusicId || null
@@ -7929,7 +8208,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 })()}
 
                 {/* Automatische Erinnerungs-Alben („Heute vor X Jahren“) */}
-                {!activePhotoAlbum && !activeMemoryAlbum && !photoFilterFavoritesOnly && memoryAlbums.length > 0 && (
+                {selectedInitialLetter === null &&
+                  !activePhotoAlbum &&
+                  !activeMemoryAlbum &&
+                  !photoFilterFavoritesOnly &&
+                  memoryAlbums.length > 0 && (
                   <div className="space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h4 className="font-display text-sm font-bold text-white flex items-center gap-2">
@@ -8038,7 +8321,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   </div>
                 )}
 
-                {!activePhotoAlbum && !activeMemoryAlbum && !photoFilterFavoritesOnly && (photoAlbums.length > 0 || favoritePhotos.length > 0) && (
+                {selectedInitialLetter === null &&
+                  !activePhotoAlbum &&
+                  !activeMemoryAlbum &&
+                  !photoFilterFavoritesOnly &&
+                  (photoAlbums.length > 0 || favoritePhotos.length > 0) && (
                   <div className="space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="font-display text-sm font-bold text-white flex items-center gap-2">
@@ -8276,14 +8563,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       })}
                     </div>
 
-                    {musicItems.length > 0 && onStartPlaylist && (
+                    {displayedCategoryItems.length > 0 && onStartPlaylist && (
                       <button
                         type="button"
-                        onClick={() => onStartPlaylist(focusedItems)}
+                        onClick={() => onStartPlaylist(displayedCategoryItems)}
                         className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-amber-400/15 hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
                       >
                         <Play className="w-3.5 h-3.5 fill-current" />
-                        <span>Alle abspielen ({focusedItems.length})</span>
+                        <span>Alle abspielen ({displayedCategoryItems.length})</span>
                       </button>
                     )}
                   </div>
@@ -8343,7 +8630,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
                   {musicSubView === 'artists' && !activeMusicArtist && !activeMusicAlbum && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-1">
-                      {musicCatalog.artists.map((artistGroup) => (
+                      {(selectedInitialLetter
+                        ? musicCatalog.artists.filter(
+                            (artistGroup) =>
+                              getTitleInitialBucket(artistGroup.artist) === selectedInitialLetter
+                          )
+                        : musicCatalog.artists
+                      ).map((artistGroup) => (
                         <div
                           key={artistGroup.id}
                           className="p-3 rounded-xl bg-[#0B0E14] border border-slate-800 hover:border-amber-400/50 flex items-center gap-3 transition-colors"
@@ -8369,7 +8662,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             <div className="flex items-center gap-1.5 pt-0.5">
                               <button
                                 type="button"
-                                onClick={() => setSelectedMusicArtistKey(artistGroup.id)}
+                                onClick={() => {
+                                  setSelectedMusicArtistKey(artistGroup.id);
+                                  setSelectedInitialLetter(null);
+                                }}
                                 className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-200 whitespace-nowrap"
                               >
                                 Titel öffnen
@@ -8396,8 +8692,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       {musicCatalog.albums
                         .filter(
                           (alb) =>
-                            !activeMusicArtist ||
-                            alb.artist.toLowerCase() === activeMusicArtist.artist.toLowerCase()
+                            (!activeMusicArtist ||
+                              alb.artist.toLowerCase() === activeMusicArtist.artist.toLowerCase()) &&
+                            (!selectedInitialLetter ||
+                              getTitleInitialBucket(alb.album) === selectedInitialLetter)
                         )
                         .map((albumGroup) => (
                           <div
@@ -8429,7 +8727,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             <div className="flex items-center gap-2">
                               <button
                                 type="button"
-                                onClick={() => setSelectedMusicAlbumKey(albumGroup.id)}
+                                onClick={() => {
+                                  setSelectedMusicAlbumKey(albumGroup.id);
+                                  setSelectedInitialLetter(null);
+                                }}
                                 className="flex-1 min-h-[34px] px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 whitespace-nowrap"
                               >
                                 Titelliste
@@ -8496,7 +8797,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
                       {musicPlaylists.length > 0 ? (
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                          {musicPlaylists.map((pl) => {
+                          {(selectedInitialLetter
+                            ? musicPlaylists.filter(
+                                (pl) => getTitleInitialBucket(pl.name) === selectedInitialLetter
+                              )
+                            : musicPlaylists
+                          ).map((pl) => {
                             const plTracks = pl.itemIds
                               .map((id) => musicItems.find((t) => t.id === id))
                               .filter((t): t is NasMediaItem => Boolean(t));
@@ -8592,22 +8898,35 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               </div>
             )}
 
-            {focusedItems.length === 0 ? (
+            {displayedCategoryItems.length === 0 ? (
               <div className="p-12 text-center bg-[#121722] border border-slate-800/80 rounded-xl space-y-4">
                 <p className="text-sm text-slate-300 font-medium">
-                  {selectedCategory === 'watchlist'
-                    ? 'Deine Watchlist ist aktuell leer. Markiere Filme oder Serien über das Lesezeichen-Symbol, um sie für später zu speichern.'
-                    : 'Keine passenden Einträge in dieser Kategorie.'}
+                  {selectedInitialLetter
+                    ? `Keine Einträge mit Anfangsbuchstabe „${selectedInitialLetter}“ in dieser Kategorie.`
+                    : selectedCategory === 'watchlist'
+                      ? 'Deine Watchlist ist aktuell leer. Markiere Filme oder Serien über das Lesezeichen-Symbol, um sie für später zu speichern.'
+                      : 'Keine passenden Einträge in dieser Kategorie.'}
                 </p>
-                {selectedCategory === 'watchlist' && selectedGenre === 'all' && (
+                {selectedInitialLetter && (
                   <button
                     type="button"
-                    onClick={() => setSelectedCategory('all')}
+                    onClick={() => setSelectedInitialLetter(null)}
                     className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap"
                   >
-                    EntenTheke durchsuchen
+                    Alle Anfangsbuchstaben anzeigen
                   </button>
                 )}
+                {!selectedInitialLetter &&
+                  selectedCategory === 'watchlist' &&
+                  selectedGenre === 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCategory('all')}
+                      className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap"
+                    >
+                      EntenTheke durchsuchen
+                    </button>
+                  )}
                 {selectedGenre !== 'all' && (
                   <button
                     type="button"
@@ -8620,58 +8939,25 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               </div>
             ) : (
               <div className="space-y-5">
-                {(() => {
-                  const visibleGridItems =
-                    displayInfo.isTv && focusedItems.length > tvGridLimit
-                      ? focusedItems.slice(0, tvGridLimit)
-                      : focusedItems;
-                  return (
-                    <>
-                      <div
-                        data-dp-grid="true"
-                        onFocusCapture={(ev) => {
-                          if (!displayInfo.isTv || visibleGridItems.length >= focusedItems.length) {
-                            return;
-                          }
-                          const art = (ev.target as HTMLElement | null)?.closest('article');
-                          if (!art) return;
-                          const gridEl = ev.currentTarget;
-                          const idx = Array.prototype.indexOf.call(gridEl.children, art);
-                          if (idx >= visibleGridItems.length - 6) {
-                            setTvGridLimit((prev) => Math.max(prev + 24, idx + 24));
-                          }
-                        }}
-                        className={`relative grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
-                          isCompactTv ? 'gap-3' : 'gap-3 sm:gap-5'
-                        }`}
-                      >
-                        {visibleGridItems.map((item) =>
-                          renderPosterCard(
-                            item,
-                            false,
-                            selectedCategory === 'continue' ? 'continue' : 'default',
-                            selectedCategory === 'series'
-                              ? 'episodes'
-                              : selectedCategory === 'continue' || selectedCategory === 'recent'
-                                ? 'play'
-                                : 'auto'
-                          )
-                        )}
-                      </div>
-                      {displayInfo.isTv && visibleGridItems.length < focusedItems.length && (
-                        <div className="flex justify-center pt-1">
-                          <button
-                            type="button"
-                            onClick={() => setTvGridLimit((prev) => prev + 24)}
-                            className="px-4 py-2 rounded-lg bg-[#121722] border border-slate-700 hover:border-amber-400/70 text-xs font-semibold text-amber-300 transition-colors"
-                          >
-                            Weitere Titel laden ({visibleGridItems.length} / {focusedItems.length})
-                          </button>
-                        </div>
-                      )}
-                    </>
-                  );
-                })()}
+                <div
+                  data-dp-grid="true"
+                  className={`relative grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
+                    isCompactTv ? 'gap-3' : 'gap-3 sm:gap-5'
+                  }`}
+                >
+                  {displayedCategoryItems.map((item) =>
+                    renderPosterCard(
+                      item,
+                      false,
+                      selectedCategory === 'continue' ? 'continue' : 'default',
+                      selectedCategory === 'series'
+                        ? 'episodes'
+                        : selectedCategory === 'continue' || selectedCategory === 'recent'
+                          ? 'play'
+                          : 'auto'
+                    )
+                  )}
+                </div>
               </div>
             )}
           </div>

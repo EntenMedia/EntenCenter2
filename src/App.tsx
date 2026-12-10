@@ -112,6 +112,7 @@ import {
   NasMusicPlaylist,
   NasNotification,
   NasSavedCollection,
+  NasScanFolderSettings,
   NasSecurityCertificateInfo,
   NasSeriesEpisode,
   NasStorageStats,
@@ -4105,10 +4106,20 @@ export default function App() {
                   lastScanTimestamp: string;
                   alerts?: NasNotification[];
                   newlyAddedCount?: number;
+                  discoveredFilesCount?: number;
+                  removedCount?: number;
+                  removedEpisodesCount?: number;
                 };
                 setLastScanTs(autoData.lastScanTimestamp);
                 if (Array.isArray(autoData.alerts)) {
                   setNotifications(autoData.alerts);
+                }
+                if (
+                  (autoData.discoveredFilesCount ?? 0) > 0 ||
+                  (autoData.removedCount ?? 0) > 0 ||
+                  (autoData.removedEpisodesCount ?? 0) > 0
+                ) {
+                  void loadAllNasData(activeToken, { silent: true });
                 }
               }
             }
@@ -6092,14 +6103,31 @@ export default function App() {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { lastScanTimestamp?: string; alerts?: NasNotification[] } | null) => {
-        if (data?.lastScanTimestamp) {
-          setLastScanTs(data.lastScanTimestamp);
+      .then(
+        (
+          data: {
+            lastScanTimestamp?: string;
+            alerts?: NasNotification[];
+            discoveredFilesCount?: number;
+            removedCount?: number;
+            removedEpisodesCount?: number;
+          } | null
+        ) => {
+          if (data?.lastScanTimestamp) {
+            setLastScanTs(data.lastScanTimestamp);
+          }
+          if (Array.isArray(data?.alerts)) {
+            setNotifications(data.alerts);
+          }
+          if (
+            (data?.discoveredFilesCount ?? 0) > 0 ||
+            (data?.removedCount ?? 0) > 0 ||
+            (data?.removedEpisodesCount ?? 0) > 0
+          ) {
+            void loadAllNasData(token, { silent: true });
+          }
         }
-        if (Array.isArray(data?.alerts)) {
-          setNotifications(data.alerts);
-        }
-      })
+      )
       .catch(() => null);
   }, [token, user?.role, syncMode, lastScanTs, batterySaverStatus.pauseBackgroundSync]);
 
@@ -8700,7 +8728,7 @@ export default function App() {
       if (isLocalFallbackToken(token)) {
         const currentBuf = fallbackBuffer ?? readLocalOnboardingBuffer();
         const conn = currentBuf?.nasConnection;
-        const scanCfg = readLocalBridgeScanSettings();
+        let scanCfg = readLocalBridgeScanSettings();
         const effectivePass = fallbackFritzPass || conn?.fritzPassword || conn?.secret || '';
         const scanHost = conn?.host || effectiveBridgeHost || '';
         if (!scanHost || !effectivePass) {
@@ -8730,6 +8758,38 @@ export default function App() {
           domainOrWorkgroup: conn?.domainOrWorkgroup,
           useTls: scanUseTls,
         };
+        const backendRootForPreSync = (
+          hydratedBackendPath ||
+          currentBuf?.syncedBackendPath ||
+          matchedProvisionedEntry?.backendPath ||
+          conn?.backendPath ||
+          '/EntenCenter-Backend'
+        ).replace(/\/+$/, '');
+
+        if (!scanCfg.updatedAt) {
+          const remoteScanCfgRes = await readFileFromNasBridge({
+            ...scanTarget,
+            targetPath: `${backendRootForPreSync}/config/scan-folders.json`,
+          }).catch(() => null);
+          if (remoteScanCfgRes?.ok && remoteScanCfgRes.content) {
+            try {
+              const parsedCfg = JSON.parse(remoteScanCfgRes.content) as Partial<NasScanFolderSettings>;
+              const normalizedCfg: NasScanFolderSettings = {
+                scanMode: parsedCfg.scanMode === 'selected' ? 'selected' : 'all',
+                selectedFolders: Array.isArray(parsedCfg.selectedFolders)
+                  ? parsedCfg.selectedFolders
+                  : [],
+                updatedAt: typeof parsedCfg.updatedAt === 'string' ? parsedCfg.updatedAt : null,
+                updatedBy: typeof parsedCfg.updatedBy === 'string' ? parsedCfg.updatedBy : null,
+              };
+              saveLocalBridgeScanSettings(normalizedCfg);
+              scanCfg = normalizedCfg;
+            } catch {
+              // Lokale Konfiguration behalten
+            }
+          }
+        }
+
         const scanRes = await scanNasMediaFoldersBridge({
           target: scanTarget,
           scanMode: scanCfg.scanMode,
@@ -8737,13 +8797,6 @@ export default function App() {
         });
         if (scanRes.ok) {
           const bridgeUsername = currentBuf?.user?.username || user?.username || 'admin';
-          const backendRootForPreSync = (
-            hydratedBackendPath ||
-            currentBuf?.syncedBackendPath ||
-            matchedProvisionedEntry?.backendPath ||
-            conn?.backendPath ||
-            '/EntenCenter-Backend'
-          ).replace(/\/+$/, '');
           const remotePreCatalogRes = await readFileFromNasBridge({
             ...scanTarget,
             targetPath: `${backendRootForPreSync}/config/catalog.json`,
@@ -8759,7 +8812,11 @@ export default function App() {
             }
           }
 
-          const existing = readLocalBridgeCatalog().map((it) => {
+          let rawExistingCatalog = readLocalBridgeCatalog();
+          if (rawExistingCatalog.length === 0) {
+            rawExistingCatalog = await hydrateLocalBridgeCatalogFromIndexedDb();
+          }
+          const existing = rawExistingCatalog.map((it) => {
             if (!it.nasPath) return it;
             const inferredMime = it.uploadedMimeType || inferMimeTypeFromPath(it.nasPath);
             const fallbackName = it.uploadedFileName || it.nasPath.split('/').pop() || undefined;

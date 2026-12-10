@@ -2383,7 +2383,18 @@ function ensureNasSeedData(): void {
         };
       });
       const existingIds = new Set(enriched.map((item) => item.id));
-      const missing = seedCatalog.filter((item) => !existingIds.has(item.id));
+      const currentSettings = readJsonFile<NasSyncSettings>('settings.json', {
+        syncMode: 'manual',
+        lastScanTimestamp: null,
+      });
+      const suppressSeedBackfill = Boolean(
+        currentSettings.seedCatalogPruned ||
+          currentSettings.lastScanTimestamp ||
+          currentSettings.scanFolderSettings?.scanMode === 'selected'
+      );
+      const missing = suppressSeedBackfill
+        ? []
+        : seedCatalog.filter((item) => !existingIds.has(item.id));
       if (missing.length > 0 || changed) {
         writeJsonAtomic('catalog.json', [...enriched, ...missing]);
       }
@@ -16165,6 +16176,7 @@ interface NasSyncSettings {
   networkConfig?: StoredAdminNetworkConfig;
   nasPathSettings?: StoredNasPathSettings;
   scanFolderSettings?: NasScanFolderSettings;
+  seedCatalogPruned?: boolean;
   securityCertificate?: NasSecurityCertificateInfo | null;
 }
 
@@ -19324,7 +19336,8 @@ app.get('/api/nas/sync/settings', requireNasAuth, (_req: AuthedRequest, res: Res
 
 app.get('/api/nas/admin/scan-folders', requireNasAuth, (req: AuthedRequest, res: Response) => {
   if (!requireNasAdmin(req, res)) return;
-  res.json(readCurrentNasScanFolderSettings());
+  const current = readCurrentNasScanFolderSettings();
+  res.json({ ...current, settings: current });
 });
 
 app.put('/api/nas/admin/scan-folders', requireNasAuth, (req: AuthedRequest, res: Response) => {
@@ -19349,7 +19362,7 @@ app.put('/api/nas/admin/scan-folders', requireNasAuth, (req: AuthedRequest, res:
     selectedFolders: normalized.selectedFolders,
   });
   broadcastNasStatus('nas:status');
-  res.json(normalized);
+  res.json({ ...normalized, settings: normalized });
 });
 
 app.get('/api/nas/assistant-avatar', requireNasAuth, (_req: AuthedRequest, res: Response) => {
@@ -19430,10 +19443,6 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
   const scanConfig = normalizeNasScanFolderSettings(settings.scanFolderSettings);
   const pathSettings = readCurrentNasPathSettings();
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
-  const existingPaths = new Set(catalog.map((item) => item.nasPath.trim().toLowerCase()));
-  const scannedFoldersSummary: string[] = [];
-  let discoveredCount = 0;
-
   const normalizeScanSubpath = (raw: string): string => {
     let clean = raw.trim().replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/').replace(/\/+/g, '/');
     if (!clean) return '';
@@ -19441,6 +19450,27 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     if (clean.length > 1) clean = clean.replace(/\/+$/, '');
     return clean.toLowerCase();
   };
+
+  const existingPaths = new Set<string>();
+  const existingSubpaths = new Set<string>();
+  for (const item of catalog) {
+    if (item.nasPath) {
+      existingPaths.add(item.nasPath.trim().toLowerCase());
+      const sub = normalizeScanSubpath(item.nasPath);
+      if (sub) existingSubpaths.add(sub);
+    }
+    if (Array.isArray(item.episodes)) {
+      for (const ep of item.episodes) {
+        if (ep.nasPath) {
+          existingPaths.add(ep.nasPath.trim().toLowerCase());
+          const sub = normalizeScanSubpath(ep.nasPath);
+          if (sub) existingSubpaths.add(sub);
+        }
+      }
+    }
+  }
+  const scannedFoldersSummary: string[] = [];
+  let discoveredCount = 0;
 
   // 1. Lokale / gemountete Ordner gemäß Scan-Konfiguration scannen
   const localRoots =
@@ -19536,9 +19566,16 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
           if (!scannedFoldersSummary.includes(sf)) scannedFoldersSummary.push(sf);
         }
         for (const f of remoteScan.files) {
-          foundRemoteSubpathSet.add(normalizeScanSubpath(f.path));
+          const normSub = normalizeScanSubpath(f.path);
+          foundRemoteSubpathSet.add(normSub);
           const remoteRef = `smb://${connHost}${f.path}`;
-          if (existingPaths.has(remoteRef.toLowerCase()) || existingPaths.has(f.path.toLowerCase())) continue;
+          if (
+            existingPaths.has(remoteRef.toLowerCase()) ||
+            existingPaths.has(f.path.toLowerCase()) ||
+            (normSub && existingSubpaths.has(normSub))
+          ) {
+            continue;
+          }
           const cleanTitle = path.basename(f.name, path.extname(f.name)).replace(/[_-]+/g, ' ').trim() || f.name;
           const kind = f.inferredKind;
           const record: NasLibraryRecord = {
@@ -19597,22 +19634,38 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     }
   }
 
-  // 3. Gelöschte NAS-Dateien aus dem aktiven Katalog entfernen (History bleibt erhalten)
+  // 3. Gelöschte NAS-Dateien sowie Titel außerhalb eines festgelegten Suchpfads entfernen (History bleibt erhalten)
+  const isStrictSelectedScan =
+    scanConfig.scanMode === 'selected' && scanConfig.selectedFolders.length > 0;
   const canPruneLocal = Boolean(
-    localScanResult && !localScanResult.truncated && localScanResult.scannedDirs.length > 0
+    localScanResult &&
+      !localScanResult.truncated &&
+      (localScanResult.scannedDirs.length > 0 || (isStrictSelectedScan && localRoots.length > 0))
   );
   const scannedLocalDirSet = new Set(
     (localScanResult?.scannedDirs ?? []).map((d) => path.resolve(d).toLowerCase())
   );
+  if (isStrictSelectedScan && canPruneLocal) {
+    for (const rootDir of localRoots) {
+      scannedLocalDirSet.add(path.resolve(rootDir).toLowerCase());
+    }
+  }
   const canPruneRemote = Boolean(
     activeRemoteHostLower &&
       remoteScanResult?.ok &&
       !remoteScanResult.truncated &&
-      remoteScanResult.scannedFolders.length > 0
+      (remoteScanResult.scannedFolders.length > 0 || isStrictSelectedScan)
   );
+  const canPruneAny = canPruneLocal || canPruneRemote;
   const scannedRemoteFolderSet = new Set(
     (remoteScanResult?.scannedFolders ?? []).map((sf) => normalizeScanSubpath(sf)).filter(Boolean)
   );
+  if (isStrictSelectedScan && canPruneRemote) {
+    for (const selFolder of scanConfig.selectedFolders) {
+      const normSel = normalizeScanSubpath(selFolder);
+      if (normSel) scannedRemoteFolderSet.add(normSel);
+    }
+  }
   const isRemoteSubpathScanned = (subpath: string): boolean => {
     if (!subpath || scannedRemoteFolderSet.size === 0) return false;
     if (scannedRemoteFolderSet.has('/')) return true;
@@ -19629,32 +19682,170 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     }
     return false;
   };
+  const isDemoSeedPlaceholderRecord = (record: NasLibraryRecord): boolean => {
+    const raw = (record.nasPath || '').trim();
+    return (
+      raw.startsWith('/mnt/nas/') &&
+      !record.id.startsWith('nas-scan-') &&
+      !record.id.startsWith('nas-series-') &&
+      !record.uploadedFileName
+    );
+  };
+  const evaluatePathInCurrentScan = (
+    rawFilePath?: string | null
+  ): { inScope: boolean; found: boolean; isSmb: boolean } => {
+    const raw = (rawFilePath || '').trim();
+    if (!raw) return { inScope: false, found: false, isSmb: false };
+    const smbMatch = /^smb:\/\/([^/]+)(\/.*)$/i.exec(raw);
+    if (smbMatch) {
+      if (!canPruneRemote) return { inScope: false, found: false, isSmb: true };
+      const rel = normalizeScanSubpath(smbMatch[2]);
+      const inScope = Boolean(rel) && isRemoteSubpathScanned(rel);
+      const found = inScope && foundRemoteSubpathSet.has(rel);
+      return { inScope, found, isSmb: true };
+    }
+    const localInScope = canPruneLocal && isLocalPathScanned(raw);
+    const localFound = localInScope && foundLocalPathSet.has(path.resolve(raw).toLowerCase());
+    const rel = normalizeScanSubpath(raw);
+    const remoteInScope = canPruneRemote && Boolean(rel) && isRemoteSubpathScanned(rel);
+    const remoteFound = remoteInScope && foundRemoteSubpathSet.has(rel);
+    return {
+      inScope: localInScope || remoteInScope,
+      found: localFound || remoteFound,
+      isSmb: false,
+    };
+  };
 
   const removedRecords: NasLibraryRecord[] = [];
-  const nextCatalog = catalog.filter((record) => {
+  let removedEpisodesCount = 0;
+  const nextCatalog: NasLibraryRecord[] = [];
+
+  for (const record of catalog) {
+    if (!canPruneAny) {
+      nextCatalog.push(record);
+      continue;
+    }
+
     const rawPath = (record.nasPath || '').trim();
-    if (!rawPath) return true;
-    const smbMatch = /^smb:\/\/([^/]+)(\/.*)$/i.exec(rawPath);
-    if (smbMatch) {
-      if (!canPruneRemote || !activeRemoteHostLower) return true;
-      if (smbMatch[1].toLowerCase() !== activeRemoteHostLower) return true;
-      const rel = normalizeScanSubpath(smbMatch[2]);
-      if (!isRemoteSubpathScanned(rel)) return true;
-      if (!foundRemoteSubpathSet.has(rel)) {
+    const isDemoSeed = isDemoSeedPlaceholderRecord(record);
+
+    if (!isStrictSelectedScan && isDemoSeed) {
+      const localCheck = canPruneLocal && isLocalPathScanned(rawPath);
+      if (localCheck && !foundLocalPathSet.has(path.resolve(rawPath).toLowerCase())) {
         removedRecords.push(record);
-        return false;
+        continue;
       }
-      return true;
+      nextCatalog.push(record);
+      continue;
+    }
+
+    if (record.kind === 'series' && Array.isArray(record.episodes) && record.episodes.length > 0) {
+      const keptEpisodes = record.episodes.filter((ep) => {
+        const epCheck = evaluatePathInCurrentScan(ep.nasPath);
+        if (isStrictSelectedScan) {
+          return epCheck.inScope && epCheck.found;
+        }
+        if (epCheck.inScope) {
+          return epCheck.found;
+        }
+        return true;
+      });
+      const deletedEps = record.episodes.length - keptEpisodes.length;
+      if (deletedEps > 0) {
+        removedEpisodesCount += deletedEps;
+      }
+
+      const recCheck = evaluatePathInCurrentScan(rawPath);
+      const hasFileExtension = /\.[a-z0-9]{2,5}$/i.test(rawPath);
+
+      if (keptEpisodes.length === 0) {
+        const keepViaMainFile = isStrictSelectedScan
+          ? hasFileExtension && recCheck.inScope && recCheck.found
+          : hasFileExtension && (!recCheck.inScope || recCheck.found);
+        if (!keepViaMainFile) {
+          removedRecords.push(record);
+          continue;
+        }
+      }
+
+      const mainPathInvalidInSelected =
+        isStrictSelectedScan && (!recCheck.inScope || (hasFileExtension && !recCheck.found));
+
+      if ((deletedEps > 0 || mainPathInvalidInSelected) && keptEpisodes.length > 0) {
+        const distinctSeasons = Array.from(
+          new Set(
+            keptEpisodes
+              .map((ep) => (typeof ep.season === 'number' && ep.season > 0 ? ep.season : 1))
+          )
+        ).sort((a, b) => a - b);
+        const totalDuration = keptEpisodes.reduce(
+          (sum, ep) => sum + Math.max(1, ep.durationMinutes || 42),
+          0
+        );
+        const updatedNasPath =
+          mainPathInvalidInSelected || (hasFileExtension && recCheck.inScope && !recCheck.found)
+            ? keptEpisodes[0].nasPath || rawPath
+            : rawPath;
+        nextCatalog.push({
+          ...record,
+          nasPath: updatedNasPath,
+          episodes: keptEpisodes,
+          totalEpisodes: keptEpisodes.length,
+          seasons: distinctSeasons.map((s) => `Staffel ${s}`),
+          totalDurationMinutes: totalDuration,
+        });
+        continue;
+      }
+
+      nextCatalog.push(record);
+      continue;
+    }
+
+    const recCheck = evaluatePathInCurrentScan(rawPath);
+    if (isStrictSelectedScan) {
+      if (!rawPath || !recCheck.inScope || !recCheck.found) {
+        removedRecords.push(record);
+        continue;
+      }
+      nextCatalog.push(record);
+      continue;
+    }
+
+    if (!rawPath) {
+      nextCatalog.push(record);
+      continue;
+    }
+    if (recCheck.isSmb) {
+      if (recCheck.inScope && !recCheck.found) {
+        removedRecords.push(record);
+        continue;
+      }
+      nextCatalog.push(record);
+      continue;
     }
     if (canPruneLocal && isLocalPathScanned(rawPath)) {
-      const resolvedLower = path.resolve(rawPath).toLowerCase();
-      if (!foundLocalPathSet.has(resolvedLower)) {
+      if (!foundLocalPathSet.has(path.resolve(rawPath).toLowerCase())) {
         removedRecords.push(record);
-        return false;
+        continue;
+      }
+      nextCatalog.push(record);
+      continue;
+    }
+    if (
+      canPruneRemote &&
+      !record.uploadedFileName &&
+      (record.id.startsWith('nas-scan-') ||
+        record.id.startsWith('nas-series-') ||
+        rawPath.startsWith('/'))
+    ) {
+      const rel = normalizeScanSubpath(rawPath);
+      if (rel && isRemoteSubpathScanned(rel) && !foundRemoteSubpathSet.has(rel)) {
+        removedRecords.push(record);
+        continue;
       }
     }
-    return true;
-  });
+    nextCatalog.push(record);
+  }
 
   if (removedRecords.length > 0) {
     const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
@@ -19673,14 +19864,19 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     }
   }
 
-  if (discoveredCount > 0 || removedRecords.length > 0) {
+  const catalogMutated =
+    discoveredCount > 0 || removedRecords.length > 0 || removedEpisodesCount > 0;
+  if (catalogMutated) {
     writeJsonAtomic('catalog.json', nextCatalog, { allowEmptyOverwrite: true, allowShrink: true });
-    if (removedRecords.length > 0) {
+    if (removedRecords.length > 0 || removedEpisodesCount > 0 || isStrictSelectedScan) {
       const settingsForKnown = readJsonFile<NasSyncSettings>('settings.json', {
         syncMode: 'manual',
         lastScanTimestamp: null,
       });
       settingsForKnown.knownCatalogIds = nextCatalog.map((item) => item.id);
+      if (canPruneAny && (isStrictSelectedScan || removedRecords.length > 0)) {
+        settingsForKnown.seedCatalogPruned = true;
+      }
       writeJsonAtomic('settings.json', settingsForKnown, { allowShrink: true });
     }
   }
@@ -19713,6 +19909,9 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     lastScanTimestamp: null,
   });
   updatedSettings.lastScanTimestamp = new Date().toISOString();
+  if (canPruneAny && (isStrictSelectedScan || removedRecords.length > 0)) {
+    updatedSettings.seedCatalogPruned = true;
+  }
   writeJsonAtomic('settings.json', updatedSettings);
   bumpNasSyncRevision('catalog');
   appendWal('NAS_MEDIA_SCAN', username, {
@@ -19720,6 +19919,7 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     newlyAddedCount: newlyAdded.length,
     discoveredCount,
     removedCount: removedRecords.length,
+    removedEpisodesCount,
     secondaryEnrichedCount,
     scanMode: scanConfig.scanMode,
     scannedFolders: scannedFoldersSummary,
@@ -19730,8 +19930,14 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     alerts: [],
   });
   const userAlerts = notifStore.alerts.filter((a) => a.username === username);
-  const removedMsgPart =
-    removedRecords.length > 0 ? ` ${removedRecords.length} gelöschte Inhalte entfernt.` : '';
+  const removedParts: string[] = [];
+  if (removedRecords.length > 0) {
+    removedParts.push(`${removedRecords.length} gelöschte oder nicht mehr enthaltene Inhalte entfernt`);
+  }
+  if (removedEpisodesCount > 0) {
+    removedParts.push(`${removedEpisodesCount} gelöschte Folgen entfernt`);
+  }
+  const removedMsgPart = removedParts.length > 0 ? ` ${removedParts.join(', ')}.` : '';
 
   res.json({
     ...updatedSettings,
@@ -19741,6 +19947,7 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
     newlyAddedCount: newlyAdded.length,
     discoveredFilesCount: discoveredCount,
     removedCount: removedRecords.length,
+    removedEpisodesCount,
     secondaryEnrichedCount,
     alerts: userAlerts,
     message:

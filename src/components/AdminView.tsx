@@ -1202,15 +1202,20 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
         }).catch(() => null),
       ]);
       if (scanRes.ok) {
-        const data = (await scanRes.json()) as { settings?: NasScanFolderSettings };
-        if (data.settings) {
+        const data = (await scanRes.json()) as Partial<NasScanFolderSettings> & {
+          settings?: NasScanFolderSettings;
+        };
+        const resolved =
+          data.settings ??
+          (data.scanMode ? (data as NasScanFolderSettings) : undefined);
+        if (resolved) {
           setScanFolderSettings({
-            scanMode: data.settings.scanMode === 'selected' ? 'selected' : 'all',
-            selectedFolders: Array.isArray(data.settings.selectedFolders)
-              ? data.settings.selectedFolders.map(normalizeScanFolderPath)
+            scanMode: resolved.scanMode === 'selected' ? 'selected' : 'all',
+            selectedFolders: Array.isArray(resolved.selectedFolders)
+              ? resolved.selectedFolders.map(normalizeScanFolderPath)
               : [],
-            updatedAt: data.settings.updatedAt ?? null,
-            updatedBy: data.settings.updatedBy ?? null,
+            updatedAt: resolved.updatedAt ?? null,
+            updatedBy: resolved.updatedBy ?? null,
           });
         }
       }
@@ -3301,16 +3306,22 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
           selectedFolders: cleanFolders,
         }),
       });
-      const data = (await res.json()) as { error?: string; settings?: NasScanFolderSettings };
-      if (!res.ok || !data.settings) {
+      const data = (await res.json()) as Partial<NasScanFolderSettings> & {
+        error?: string;
+        settings?: NasScanFolderSettings;
+      };
+      const savedSettings =
+        data.settings ??
+        (data.scanMode ? (data as NasScanFolderSettings) : undefined);
+      if (!res.ok || !savedSettings) {
         setScanFolderError(data.error || 'Scan-Ordner konnten nicht gespeichert werden.');
         return;
       }
-      setScanFolderSettings(data.settings);
+      setScanFolderSettings(savedSettings);
       setScanFolderNotice(
-        data.settings.scanMode === 'all'
+        savedSettings.scanMode === 'all'
           ? 'Scan-Modus gespeichert: Beim manuellen Scan werden standardmäßig alle NAS-Ordner durchsucht.'
-          : `Scan-Konfiguration gespeichert: ${data.settings.selectedFolders.length} ausgewählte(r) NAS-Ordner.`
+          : `Scan-Konfiguration gespeichert: ${savedSettings.selectedFolders.length} ausgewählte(r) NAS-Ordner.`
       );
     } catch {
       setScanFolderError('Verbindung zum Server beim Speichern der Scan-Ordner fehlgeschlagen.');

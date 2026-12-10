@@ -5098,7 +5098,13 @@ export function reconcileBridgeCatalogWithScan(params: {
   let removedEpisodesCount = 0;
 
   for (const item of existingItems) {
-    if (!canPrune || isPlaceholderDemoCatalogPath(item)) {
+    if (!canPrune) {
+      survivingItems.push(item);
+      continue;
+    }
+
+    const isDemoPlaceholder = isPlaceholderDemoCatalogPath(item);
+    if (scanMode !== 'selected' && isDemoPlaceholder) {
       survivingItems.push(item);
       continue;
     }
@@ -5106,9 +5112,11 @@ export function reconcileBridgeCatalogWithScan(params: {
     if (item.kind === 'series' && Array.isArray(item.episodes) && item.episodes.length > 0) {
       const keptEpisodes = item.episodes.filter((ep) => {
         const epNorm = normalizeNasScanComparisonPath(ep.nasPath);
-        if (!epNorm) return true;
+        if (!epNorm) {
+          return scanMode === 'selected' ? false : true;
+        }
         if (!isNormalizedPathInsideScannedFolders(epNorm, scanMode, scannedFolderSet)) {
-          return true;
+          return scanMode === 'selected' ? false : true;
         }
         return foundFilePathSet.has(epNorm);
       });
@@ -5120,15 +5128,28 @@ export function reconcileBridgeCatalogWithScan(params: {
 
       if (keptEpisodes.length === 0) {
         const itemNorm = normalizeNasScanComparisonPath(item.nasPath);
+        const itemFileInScope =
+          scanMode !== 'selected' ||
+          isNormalizedPathInsideScannedFolders(itemNorm, scanMode, scannedFolderSet);
         const itemFileStillPresent =
-          itemNorm && /\.[a-z0-9]{2,5}$/i.test(itemNorm) && foundFilePathSet.has(itemNorm);
+          Boolean(itemNorm) &&
+          /\.[a-z0-9]{2,5}$/i.test(itemNorm) &&
+          itemFileInScope &&
+          foundFilePathSet.has(itemNorm);
         if (!itemFileStillPresent) {
           removedItems.push(item);
           continue;
         }
       }
 
-      if (deletedEps > 0 && keptEpisodes.length > 0) {
+      const itemNorm = normalizeNasScanComparisonPath(item.nasPath);
+      const itemPathOutOfSelectedScope =
+        scanMode === 'selected' &&
+        (!itemNorm ||
+          !isNormalizedPathInsideScannedFolders(itemNorm, scanMode, scannedFolderSet) ||
+          (/\.[a-z0-9]{2,5}$/i.test(itemNorm) && !foundFilePathSet.has(itemNorm)));
+
+      if ((deletedEps > 0 || itemPathOutOfSelectedScope) && keptEpisodes.length > 0) {
         const distinctSeasons = Array.from(new Set(keptEpisodes.map((e) => e.season))).sort((a, b) => a - b);
         const watchedNasCount = keptEpisodes.filter((e) => e.watched).length;
         const extCount = (item.watchedExternalSeasons ?? []).reduce(
@@ -5137,11 +5158,11 @@ export function reconcileBridgeCatalogWithScan(params: {
         );
         const nextUnwatched = keptEpisodes.find((e) => !e.watched) ?? keptEpisodes[0];
         const totalDuration = keptEpisodes.reduce((sum, ep) => sum + Math.max(1, ep.durationMinutes || 42), 0);
-        const itemNorm = normalizeNasScanComparisonPath(item.nasPath);
         const updatedNasPath =
-          itemNorm &&
-          /\.[a-z0-9]{2,5}$/i.test(itemNorm) &&
-          !foundFilePathSet.has(itemNorm)
+          itemPathOutOfSelectedScope ||
+          (itemNorm &&
+            /\.[a-z0-9]{2,5}$/i.test(itemNorm) &&
+            !foundFilePathSet.has(itemNorm))
             ? keptEpisodes[0].nasPath || item.nasPath
             : item.nasPath;
 
@@ -5170,7 +5191,16 @@ export function reconcileBridgeCatalogWithScan(params: {
     }
 
     const itemNorm = normalizeNasScanComparisonPath(item.nasPath);
-    if (
+    if (scanMode === 'selected') {
+      const presentInSelectedPath =
+        Boolean(itemNorm) &&
+        isNormalizedPathInsideScannedFolders(itemNorm, scanMode, scannedFolderSet) &&
+        foundFilePathSet.has(itemNorm);
+      if (!presentInSelectedPath) {
+        removedItems.push(item);
+        continue;
+      }
+    } else if (
       itemNorm &&
       isNormalizedPathInsideScannedFolders(itemNorm, scanMode, scannedFolderSet) &&
       !foundFilePathSet.has(itemNorm)
@@ -6602,7 +6632,7 @@ export async function scanNasMediaFoldersBridge(options: {
       useTls: target.useTls,
       serverBaseUrl: target.serverBaseUrl,
     });
-    if (!tree.ok || !tree.entries) continue;
+    if (!tree.ok || !tree.entries || tree.source === 'nas_template') continue;
     scannedFolders.push(norm);
     for (const entry of tree.entries) {
       if (entry.type === 'directory') {
