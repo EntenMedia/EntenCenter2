@@ -3179,8 +3179,9 @@ function deleteUserProfileFolder(rawUsername: string): void {
 // --- Core Calendar + Auto-Favorite + Notification Sync Engine (matches Python EntenCenterCalendarManager) ---
 
 const RELEASE_DISPLAY_LOOKBACK_DAYS = 7;
-const FILMSTARTS_MIN_LOOKAHEAD_DAYS = 42;
-const FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS = 60;
+const SERIES_CALENDAR_FETCH_DAYS = 14;
+const FILMSTARTS_MIN_LOOKAHEAD_DAYS = 90;
+const FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS = 120;
 
 function formatLocalIsoDate(date: Date): string {
   const y = date.getFullYear();
@@ -9938,10 +9939,16 @@ app.get('/api/nas/calendar', requireNasAuth, (req: AuthedRequest, res: Response)
 async function fetchSeriesCalendarFromInternet(): Promise<CalendarStore> {
   const todayDate = new Date();
   const todayIso = todayDate.toISOString().slice(0, 10);
-  const dateOffsets = [0, 1, 2, 3].map((offset) => {
-    const d = new Date(todayDate.getTime() + offset * 24 * 60 * 60 * 1000);
-    return d.toISOString().slice(0, 10);
-  });
+  const horizonEndDate = new Date(
+    todayDate.getTime() + (SERIES_CALENDAR_FETCH_DAYS - 1) * 24 * 60 * 60 * 1000
+  );
+  const horizonEndIso = horizonEndDate.toISOString().slice(0, 10);
+  const dateOffsets = Array.from({ length: SERIES_CALENDAR_FETCH_DAYS }, (_, offset) => offset).map(
+    (offset) => {
+      const d = new Date(todayDate.getTime() + offset * 24 * 60 * 60 * 1000);
+      return d.toISOString().slice(0, 10);
+    }
+  );
 
   type TvMazeScheduleItem = {
     id?: number;
@@ -10009,7 +10016,7 @@ async function fetchSeriesCalendarFromInternet(): Promise<CalendarStore> {
         .map((i) => i.title.trim())
         .filter((t) => t.length >= 2)
     )
-  ).slice(0, 8);
+  ).slice(0, 16);
 
   const nasShowLookupPromise = Promise.allSettled(
     nasSeriesTitles.map((seriesTitle) =>
@@ -10053,9 +10060,9 @@ async function fetchSeriesCalendarFromInternet(): Promise<CalendarStore> {
     if (!process.env.GEMINI_API_KEY) return { items: [], sources: [] };
     try {
       const ai = getGeminiClient();
-      const prompt = `Recherchiere über Google aktuelle TV-Serien, neue Staffeln und Serien-Neustarts in Deutschland (DE) rund um ${todayIso}.
+      const prompt = `Recherchiere über Google aktuelle TV-Serien, neue Staffeln und Serien-Neustarts in Deutschland (DE) für die nächsten 14 Tage vom ${todayIso} bis ${horizonEndIso}.
 Berücksichtige Streaming-Anbieter (Netflix, Prime Video, Disney+, Apple TV+, Paramount+, WOW, RTL+, Joyn, Crunchyroll, MagentaTV, DAZN), Mediatheken (ARD Mediathek, ZDF Mediathek, ARTE Mediathek, 3sat Mediathek), Free-TV (Das Erste, ZDF, ARTE, RTL, VOX, ProSieben, SAT.1, Kabel Eins, SIXX, TELE 5) und Pay-TV (Sky, Sky Atlantic, Sky One, Sky Krimi, Warner TV Serie, 13th Street, SYFY, Universal TV).
-Gib ausschließlich ein valides JSON-Array (8 bis 14 reale, verifizierte Serientermine) ohne Erklärtext zurück:
+Gib ausschließlich ein valides JSON-Array (12 bis 24 reale, verifizierte Serientermine über den gesamten 14-Tage-Zeitraum verteilt) ohne Erklärtext zurück:
 [
   {
     "title": "Serientitel",
@@ -10113,7 +10120,7 @@ Gib ausschließlich ein valides JSON-Array (8 bis 14 reale, verifizierte Serient
       const validProviders = new Set<string>(GERMAN_ALL_PROVIDERS);
       const items: CalendarReleaseRecord[] = parsed
         .filter((entry) => Boolean(entry.title?.trim()))
-        .slice(0, 16)
+        .slice(0, 28)
         .map((entry, idx) => {
           const cleanTitle = entry.title!.trim();
           const season = Math.max(1, Number(entry.season) || 1);
@@ -10258,7 +10265,7 @@ Gib ausschließlich ein valides JSON-Array (8 bis 14 reale, verifizierte Serient
       ...(seriesStatus ? { seriesStatus, seriesStatusDetail: show?.status ?? undefined } : {}),
     });
     tvMazeCount++;
-    if (tvMazeCount >= 120) break;
+    if (tvMazeCount >= 900) break;
   }
 
   for (const settled of nasLookups) {
@@ -10327,7 +10334,7 @@ Gib ausschließlich ein valides JSON-Array (8 bis 14 reale, verifizierte Serient
   const combinedReleases = Array.from(merged.values())
     .filter((r) => isWithinReleaseDisplayWindow(r.releaseDate))
     .sort((a, b) => a.releaseDate.localeCompare(b.releaseDate))
-    .slice(0, 150);
+    .slice(0, 900);
 
   const webSources: FilmGroundSourceRecord[] = [
     {
@@ -13529,13 +13536,23 @@ async function fetchTmdbFilmStartsReleases(): Promise<{
     { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '1', label: 'TMDB Kinostarts (DE)' },
     { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '2', label: 'TMDB Kinostarts (DE)' },
     { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '3', label: 'TMDB Kinostarts (DE)' },
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '4', label: 'TMDB Kinostarts (DE)' },
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '5', label: 'TMDB Kinostarts (DE)' },
     { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '1', label: 'TMDB Kinostarts (AT)' },
     { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '2', label: 'TMDB Kinostarts (AT)' },
+    { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '3', label: 'TMDB Kinostarts (AT)' },
     {
       region: 'DE',
       channel: 'Streaming',
       releaseType: '4',
       page: '1',
+      label: 'TMDB Digital & Streaming-Starts (DE)',
+    },
+    {
+      region: 'DE',
+      channel: 'Streaming',
+      releaseType: '4',
+      page: '2',
       label: 'TMDB Digital & Streaming-Starts (DE)',
     },
   ];
@@ -13639,6 +13656,18 @@ async function fetchFilmstartsDeReleases(): Promise<{
     {
       url: 'https://www.filmstarts.de/filme-vorschau/de/?page=5',
       label: 'FILMSTARTS.de – Demnächst im Kino (DE, Seite 5)',
+    },
+    {
+      url: 'https://www.filmstarts.de/filme-vorschau/de/?page=6',
+      label: 'FILMSTARTS.de – Demnächst im Kino (DE, Seite 6)',
+    },
+    {
+      url: 'https://www.filmstarts.de/filme-vorschau/de/?page=7',
+      label: 'FILMSTARTS.de – Demnächst im Kino (DE, Seite 7)',
+    },
+    {
+      url: 'https://www.filmstarts.de/filme-vorschau/de/?page=8',
+      label: 'FILMSTARTS.de – Demnächst im Kino (DE, Seite 8)',
     },
   ];
   const results: FilmStartStoredRecord[] = [];
@@ -13939,7 +13968,7 @@ async function fetchGeminiGroundedFilmStarts(): Promise<{
     const ai = getGeminiClient();
     const todayIso = new Date().toISOString().slice(0, 10);
     const maxHorizonIso = getCalendarFilmMaxDateIso(FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS);
-    const prompt = `Recherchiere über die Google-Suche die wichtigsten aktuellen und kommenden Filmstarts (Kino und Streaming) in Deutschland (DE) und Österreich (AT) für die nächsten 6 bis 8 Wochen vom ${todayIso} bis mindestens ${maxHorizonIso}.
+    const prompt = `Recherchiere über die Google-Suche die wichtigsten aktuellen und kommenden Filmstarts (Kino und Streaming) in Deutschland (DE) und Österreich (AT) für die nächsten 120 Tage (ca. 4 Monate) vom ${todayIso} bis ${maxHorizonIso}.
 Antworte ausschließlich als valides JSON-Array ohne erklärenden Text davor oder danach. Jedes Objekt muss genau diese Felder haben:
 {
   "title": "Deutscher Filmtitel",
@@ -13954,7 +13983,7 @@ Antworte ausschließlich als valides JSON-Array ohne erklärenden Text davor ode
   "cast": ["Name 1", "Name 2"],
   "synopsis": "Kurze deutsche Beschreibung (1-2 Sätze)"
 }
-Gib 20 bis 35 reale, verifizierte Titel zurück, die gleichmäßig über alle kommenden 6 bis 8 Wochen verteilt sind (nicht nur die nächsten zwei Wochen).`;
+Gib 30 bis 45 reale, verifizierte Titel zurück, die gleichmäßig über die gesamten kommenden 120 Tage (Monat 1 bis 4) verteilt sind (nicht nur die nächsten zwei Wochen).`;
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',

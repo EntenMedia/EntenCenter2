@@ -38,7 +38,12 @@ import {
 } from '../types/marcente';
 import { GERMAN_PROVIDER_GROUPS } from '../data/germanProviders';
 import { MISSING_MEDIA_COVER_URL } from '../data/coverAssets';
-import { isWithinReleaseDisplayWindow } from '../lib/internetMediaService';
+import {
+  SERIES_CALENDAR_FETCH_DAYS,
+  getCalendarFilmMaxDateIso,
+  getTodayLocalIsoDate,
+  isWithinReleaseDisplayWindow,
+} from '../lib/internetMediaService';
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 import {
   classifySeriesCalendarRelease,
@@ -147,6 +152,16 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   const [noMatchTitle, setNoMatchTitle] = useState<string | null>(null);
   const [lookupCandidates, setLookupCandidates] = useState<SeriesLookupCandidate[]>([]);
   const [showLookupModal, setShowLookupModal] = useState(false);
+
+  const todayIso = useMemo(() => getTodayLocalIsoDate(), []);
+  const horizonEndIso = useMemo(
+    () => getCalendarFilmMaxDateIso(SERIES_CALENDAR_FETCH_DAYS - 1),
+    []
+  );
+  const formatDeShort = (iso: string) => {
+    const [y, m, d] = iso.slice(0, 10).split('-');
+    return y && m && d ? `${d}.${m}.${y}` : iso;
+  };
 
   const windowedReleases = useMemo(
     () => releases.filter((rel) => isWithinReleaseDisplayWindow(rel.releaseDate)),
@@ -535,6 +550,9 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
             </h2>
             <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[11px] text-emerald-300 font-medium">
               {getSeriesFetchMethodLabel(fetchMethod)}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-amber-400/10 border border-amber-400/30 text-[11px] text-amber-300 font-medium tabular-nums">
+              Vorschau 14 Tage ({formatDeShort(todayIso)} – {formatDeShort(horizonEndIso)})
             </span>
           </div>
           <p className="text-xs text-slate-400 tabular-nums">

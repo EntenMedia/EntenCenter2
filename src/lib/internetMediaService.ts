@@ -707,8 +707,9 @@ export function isPlaceholderCoverUrl(url?: string | null): boolean {
 }
 
 export const RELEASE_DISPLAY_LOOKBACK_DAYS = 7;
-export const FILMSTARTS_MIN_LOOKAHEAD_DAYS = 42;
-export const FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS = 60;
+export const SERIES_CALENDAR_FETCH_DAYS = 14;
+export const FILMSTARTS_MIN_LOOKAHEAD_DAYS = 90;
+export const FILMSTARTS_DISPLAY_LOOKAHEAD_DAYS = 120;
 
 function formatLocalIsoDate(date: Date): string {
   const y = date.getFullYear();
@@ -766,6 +767,15 @@ export function isWithinFilmStartsDisplayWindow(
 export function hasExtendedFilmStartsCoverage(
   releases: Array<{ releaseDate?: string | null }>,
   minDaysAhead: number = FILMSTARTS_MIN_LOOKAHEAD_DAYS
+): boolean {
+  if (!Array.isArray(releases) || releases.length === 0) return false;
+  const targetIso = getCalendarFilmMaxDateIso(minDaysAhead);
+  return releases.some((r) => (r.releaseDate ?? '').trim().slice(0, 10) >= targetIso);
+}
+
+export function hasExtendedSeriesCalendarCoverage(
+  releases: Array<{ releaseDate?: string | null }>,
+  minDaysAhead: number = SERIES_CALENDAR_FETCH_DAYS - 4
 ): boolean {
   if (!Array.isArray(releases) || releases.length === 0) return false;
   const targetIso = getCalendarFilmMaxDateIso(minDaysAhead);
@@ -1848,6 +1858,8 @@ export async function fetchLiveFilmstartsBridge(
     'https://www.filmstarts.de/filme-vorschau/de/',
     'https://www.filmstarts.de/filme-vorschau/de/?page=2',
     'https://www.filmstarts.de/filme-vorschau/de/?page=3',
+    'https://www.filmstarts.de/filme-vorschau/de/?page=4',
+    'https://www.filmstarts.de/filme-vorschau/de/?page=5',
   ];
 
   const tmdbQueries: Array<{
@@ -1860,13 +1872,23 @@ export async function fetchLiveFilmstartsBridge(
     { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '1', label: 'TMDB Kinostarts (DE)' },
     { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '2', label: 'TMDB Kinostarts (DE)' },
     { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '3', label: 'TMDB Kinostarts (DE)' },
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '4', label: 'TMDB Kinostarts (DE)' },
+    { region: 'DE', channel: 'Kino', releaseType: '2|3', page: '5', label: 'TMDB Kinostarts (DE)' },
     { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '1', label: 'TMDB Kinostarts (AT)' },
     { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '2', label: 'TMDB Kinostarts (AT)' },
+    { region: 'AT', channel: 'Kino', releaseType: '2|3', page: '3', label: 'TMDB Kinostarts (AT)' },
     {
       region: 'DE',
       channel: 'Streaming',
       releaseType: '4',
       page: '1',
+      label: 'TMDB Digital & Streaming (DE)',
+    },
+    {
+      region: 'DE',
+      channel: 'Streaming',
+      releaseType: '4',
+      page: '2',
       label: 'TMDB Digital & Streaming (DE)',
     },
   ];
@@ -2508,10 +2530,12 @@ export async function fetchLiveSeriesCalendarBridge(
 ): Promise<SeriesCalendarResponse> {
   const todayDate = new Date();
   const todayIso = todayDate.toISOString().slice(0, 10);
-  const dateOffsets = [0, 1, 2, 3].map((offset) => {
-    const d = new Date(todayDate.getTime() + offset * 24 * 60 * 60 * 1000);
-    return d.toISOString().slice(0, 10);
-  });
+  const dateOffsets = Array.from({ length: SERIES_CALENDAR_FETCH_DAYS }, (_, offset) => offset).map(
+    (offset) => {
+      const d = new Date(todayDate.getTime() + offset * 24 * 60 * 60 * 1000);
+      return d.toISOString().slice(0, 10);
+    }
+  );
 
   const scheduleResults = await Promise.all(
     dateOffsets.flatMap((isoDate) => [
@@ -2599,7 +2623,7 @@ export async function fetchLiveSeriesCalendarBridge(
       },
       favorite: { isFavorite: false, source: 'none', reason: '' },
     });
-    if (byKey.size >= 120) break;
+    if (byKey.size >= 900) break;
   }
 
   // NAS-Serien zusätzlich bei TVMaze abgleichen
@@ -2610,7 +2634,7 @@ export async function fetchLiveSeriesCalendarBridge(
         .map((i) => cleanMediaTitleForLookup(i.title).query)
         .filter((t) => t.length >= 2)
     )
-  ).slice(0, 8);
+  ).slice(0, 16);
 
   await Promise.allSettled(
     nasSeriesTitles.map(async (seriesName) => {

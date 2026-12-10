@@ -76,7 +76,7 @@ const FILM_NOTIFICATION_OPTIONS: Array<{
 
 type FilmTab = 'all' | 'de' | 'at' | 'nas' | 'favorites' | 'released';
 type ChannelFilter = 'Alle' | FilmReleaseChannel;
-type HorizonFilter = 'all' | 'next2w' | 'week3_5' | 'week6_8';
+type HorizonFilter = 'all' | 'next2w' | 'week3_5' | 'month2_4';
 
 function addDaysToIso(baseIso: string, days: number): string {
   const [y, m, d] = baseIso.split('-').map(Number);
@@ -204,7 +204,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
         const week5End = addDaysToIso(todayIso, 35);
         if (horizonFilter === 'next2w' && d > week2End) return false;
         if (horizonFilter === 'week3_5' && (d <= week2End || d > week5End)) return false;
-        if (horizonFilter === 'week6_8' && d <= week5End) return false;
+        if (horizonFilter === 'month2_4' && d <= week5End) return false;
       }
 
       if (q) {
@@ -387,7 +387,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
               {getFetchMethodLabel(fetchMethod)}
             </span>
             <span className="px-2 py-0.5 rounded bg-amber-400/10 border border-amber-400/30 text-[11px] text-amber-300 font-medium tabular-nums">
-              Vorschau 6–8 Wochen ({formatDeDate(todayIso)} – {formatDeDate(horizonEndIso)})
+              Vorschau 120 Tage ({formatDeDate(todayIso)} – {formatDeDate(horizonEndIso)})
             </span>
           </div>
           <p className="text-xs text-slate-400 tabular-nums">
@@ -554,10 +554,10 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
               onChange={(e) => setHorizonFilter(e.target.value as HorizonFilter)}
               className="bg-[#121722] border border-slate-800/80 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400"
             >
-              <option value="all">Alle (nächste 6–8 Wochen)</option>
-              <option value="next2w">Diese &amp; nächste Woche</option>
-              <option value="week3_5">Woche 3 bis 5</option>
-              <option value="week6_8">Woche 6 bis 8</option>
+              <option value="all">Alle (nächste 120 Tage)</option>
+              <option value="next2w">Diese &amp; nächste Woche (bis 14 Tage)</option>
+              <option value="week3_5">Woche 3 bis 5 (15–35 Tage)</option>
+              <option value="month2_4">Tag 36 bis 120 (Monat 2–4)</option>
             </select>
           </label>
 

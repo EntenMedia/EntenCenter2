@@ -250,6 +250,7 @@ import {
   fetchLiveFilmstartsBridge,
   fetchLiveSeriesCalendarBridge,
   hasExtendedFilmStartsCoverage,
+  hasExtendedSeriesCalendarCoverage,
   isPlaceholderCoverUrl,
   markBridgeNotificationsRead,
   notifyBridgeNewNasItems,
@@ -3270,7 +3271,11 @@ export default function App() {
         setLoadingData(false);
 
         // Live-Internet-Daten (Filmstarts, Serienkalender & Inhaltsanreicherung) im Hintergrund laden
-        if (!batterySaverPauseSyncRef.current || cachedCal.releases.length === 0) {
+        if (
+          !batterySaverPauseSyncRef.current ||
+          cachedCal.releases.length === 0 ||
+          !hasExtendedSeriesCalendarCoverage(cachedCal.releases)
+        ) {
           void fetchLiveSeriesCalendarBridge(initialBridgeItems, calScopes)
             .then((liveCal) => {
               if (liveCal.releases.length > 0) {
@@ -3955,6 +3960,26 @@ export default function App() {
         if (calRes.ok) {
           const calData = (await calRes.json()) as SeriesCalendarResponse;
           applySeriesCalendarPayload(calData);
+          const calAgeMs = calData.lastFetchedAt
+            ? Date.now() - Date.parse(calData.lastFetchedAt)
+            : Number.POSITIVE_INFINITY;
+          const calNeedsExtendedRefresh =
+            calData.releases.length === 0 ||
+            Number.isNaN(calAgeMs) ||
+            calAgeMs > 6 * 60 * 60 * 1000 ||
+            !hasExtendedSeriesCalendarCoverage(calData.releases);
+          if (!watchStateOnly && !batterySaverPauseSyncRef.current && calNeedsExtendedRefresh) {
+            void fetch('/api/nas/calendar/refresh', {
+              method: 'POST',
+              headers,
+            })
+              .then(async (refreshRes) => {
+                if (!refreshRes.ok) return;
+                const freshCal = (await refreshRes.json()) as SeriesCalendarResponse;
+                applySeriesCalendarPayload(freshCal);
+              })
+              .catch(() => null);
+          }
         }
 
         if (statRes.ok) {
