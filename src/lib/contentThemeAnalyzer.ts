@@ -23,7 +23,7 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
       /kommissar/i,
       /detektiv/i,
       /kriminal/i,
-      /polizei|kripo|lka|bka/i,
+      /polizei|kripo|lka|bka|fbi|cia/i,
       /mordfall|mörder|serienmörder|tötung|leiche/i,
       /tatort|spurensuche|forensik|verhör|indiz/i,
       /entführ|vermisst|cold\s*case|verbrechen|raubmord/i,
@@ -37,9 +37,9 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     patterns: [
       /verschwör|konspiration|vertusch/i,
       /geheimdienst|spion|agent(?:en|in)?|undercover|verdeckt/i,
-      /korruption|erpressung|verrat|maulwurf|schattenmacht/i,
+      /korruption|erpressung|verrat|maulwurf|schattenmacht|intrige/i,
       /kartell|syndikat|mafia|drahtzieher/i,
-      /(?:^|[^a-zäöüß])(conspiracy|espionage|spy|cover-up|betrayal|syndicate|cartel)(?:[^a-zäöüß]|$)/i,
+      /(?:^|[^a-zäöüß])(conspiracy|espionage|spy|cover-up|betrayal|syndicate|cartel|intrigue)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -47,10 +47,10 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     label: 'Zeitreise & alternative Realitäten',
     shortLabel: 'Zeitreise & Realitäten',
     patterns: [
-      /zeitreis|zeitschleife|zeitsprung|zeitportal|paradox/i,
-      /parallelwelt|multiversum|dimension|alternative\s+realität/i,
-      /vergangenheit\s+veränder|zukunft\s+rett/i,
-      /(?:^|[^a-zäöüß])(time\s*travel|time\s*loop|multiverse|parallel\s*world|alternate\s*reality)(?:[^a-zäöüß]|$)/i,
+      /zeitreis|zeitschleife|zeitsprung|zeitportal|zeitparadox/i,
+      /parallelwelt|multiversum|paralleldimension|alternative[rn]?\s+realität/i,
+      /vergangenheit\s+veränder|zukunft\s+rett|zeitlinie/i,
+      /(?:^|[^a-zäöüß])(time\s*travel|time\s*loop|multiverse|parallel\s*world|alternate\s+reality|timeline)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -61,8 +61,8 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
       /künstliche\s+intelligenz|ki-system|ki-modell/i,
       /(?:^|[^a-zäöüß])ki(?:[^a-zäöüß]|$)/i,
       /algorithmus|roboter|androide|cyborg|humanoid/i,
-      /virtual\s+reality|simulation|matrix|bewusstsein|überwachung|hacker|cyber/i,
-      /(?:^|[^a-zäöüß])(artificial\s+intelligence|cyberpunk|android|simulation|surveillance)(?:[^a-zäöüß]|$)/i,
+      /virtual\s+reality|simulation|matrix|bewusstseinstransfer|cyberpunk|hackerangriff/i,
+      /(?:^|[^a-zäöüß])(artificial\s+intelligence|cyberpunk|android|virtual\s+reality|robotics)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -70,10 +70,10 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     label: 'Weltraum, Kosmos & Expedition',
     shortLabel: 'Weltraum & Expedition',
     patterns: [
-      /weltraum|raumschiff|astronaut|kosmos|galaxie|orbit/i,
-      /planet|marsmission|mondbasis|kolonie|sternensystem/i,
-      /außerirdisch|alien|lichtjahr|wurmloch/i,
-      /(?:^|[^a-zäöüß])(spacecraft|galaxy|astronaut|interstellar|extraterrestrial|cosmos)(?:[^a-zäöüß]|$)/i,
+      /weltraum|raumschiff|raumstation|astronaut|kosmos|galaxie|orbit/i,
+      /marsmission|mondbasis|marskolonie|exoplanet|sternensystem|fremde[rn]?\s+planet/i,
+      /außerirdisch|alien|lichtjahr|wurmloch|interstellar/i,
+      /(?:^|[^a-zäöüß])(spacecraft|galaxy|astronaut|interstellar|extraterrestrial|cosmos|spaceship)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -81,9 +81,9 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     label: 'Überleben & Ausnahmezustand',
     shortLabel: 'Überleben & Krise',
     patterns: [
-      /überleb|überlebenskampf|ums\s+nackte/i,
-      /katastrophe|apokalypse|endzeit|postapokalypt|zivilisation/i,
-      /pandemie|seuche|quarantäne|ausbruch/i,
+      /überlebenskampf|ums\s+nackte\s+überleben/i,
+      /katastrophe|apokalypse|endzeit|postapokalypt|zivilisationskollaps/i,
+      /pandemie|seuche|quarantäne|virusausbruch/i,
       /gestrandet|bunker|notlage|eingeschlossen|evakuier/i,
       /(?:^|[^a-zäöüß])(survival|apocalypse|outbreak|stranded|disaster|quarantine)(?:[^a-zäöüß]|$)/i,
     ],
@@ -94,8 +94,8 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     shortLabel: 'Familie & Generationen',
     patterns: [
       /familiengeheim|familiendrama|familiengeschichte|generationen/i,
-      /abstammung|erbe|erbschaft|verstoß|entfremd|rückkehr\s+in\s+die\s+heimat/i,
-      /(vater|mutter|tochter|sohn|geschwister|bruder|schwester).{0,32}(geheimnis|konflikt|vergangenheit|suche|verlust)/i,
+      /abstammung|erbschaft|verstoß|entfremd|rückkehr\s+in\s+die\s+heimat/i,
+      /(vater|mutter|tochter|sohn|geschwister|bruder|schwester).{0,32}(geheimnis|konflikt|vergangenheit|verlust|erbe)/i,
       /(?:^|[^a-zäöüß])(family\s+secret|generational|estranged|inheritance|patriarch|matriarch)(?:[^a-zäöüß]|$)/i,
     ],
   },
@@ -104,7 +104,7 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     label: 'Psychologische Abgründe & Trauma',
     shortLabel: 'Psyche & Abgründe',
     patterns: [
-      /trauma|paranoia|wahnsinn|besessenheit|albtraum|halluzination/i,
+      /trauma|paranoia|wahnsinn|besessenheit|halluzination/i,
       /gedächtnisverlust|amnesie|verdräng|schuldgefühl|doppelleben|doppelgänger/i,
       /psycholog|abgründ|manipulation|misstrauen|identitätskrise/i,
       /(?:^|[^a-zäöüß])(psychological|trauma|amnesia|obsession|paranoia|hallucination|guilt)(?:[^a-zäöüß]|$)/i,
@@ -115,7 +115,7 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     label: 'Küste, Insel & abgelegene Orte',
     shortLabel: 'Insel & Abgeschiedenheit',
     patterns: [
-      /insel|küste|nordsee|ostsee|leuchtturm|hafenstadt|fjord|meer/i,
+      /insel|küste|nordsee|ostsee|leuchtturm|hafenstadt|fjord/i,
       /kleinstadt|bergdorf|provinz|einöde|abgelegen|abgeschieden|schneesturm|alpen/i,
       /(?:^|[^a-zäöüß])(island|coastal|remote\s+village|isolated\s+town|lighthouse|fjord)(?:[^a-zäöüß]|$)/i,
     ],
@@ -126,8 +126,7 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     shortLabel: 'Großstadt & Unterwelt',
     patterns: [
       /unterwelt|großstadt|metropole|schattenwelt|drogenring|schmuggel/i,
-      /berlin|london|new\s+york|tokyo|chicago|paris|hamburg/i,
-      /nachtleben|straßengang|viertel|milieu|gangster/i,
+      /nachtleben|straßengang|kriminelle[ns]?\s+milieu|gangster/i,
       /(?:^|[^a-zäöüß])(underworld|metropolis|gangster|smuggl|drug\s+trade)(?:[^a-zäöüß]|$)/i,
     ],
   },
@@ -136,10 +135,10 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     label: 'Machtkampf, Politik & Justiz',
     shortLabel: 'Macht, Politik & Justiz',
     patterns: [
-      /machtkampf|politik|regierung|präsident|kanzler|senat|parlament/i,
+      /machtkampf|politik|regierung|präsident|kanzler|senat|parlament|diplomat|minister/i,
       /gericht|anwalt|anwältin|prozess|urteil|geschworene|staatsanwalt|justiz/i,
-      /skandal|dynastie|imperium|wahlkampf|konzernmacht/i,
-      /(?:^|[^a-zäöüß])(courtroom|trial|politics|government|power\s+struggle|dynasty|prosecutor)(?:[^a-zäöüß]|$)/i,
+      /skandal|dynastie|wahlkampf|konzernmacht|hofstaat|thronfolge/i,
+      /(?:^|[^a-zäöüß])(courtroom|trial|politics|government|power\s+struggle|dynasty|prosecutor|diplomat)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -167,10 +166,21 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     label: 'Historische Epochen & Zeitgeschichte',
     shortLabel: 'Geschichte & Epochen',
     patterns: [
-      /jahrhundert|mittelalter|antike|viktorianisch|renaissance/i,
-      /weltkrieg|nachkriegszeit|kalte[rn]?\s+krieg|mauerfall|(?:^|[^a-zäöüß])ddr(?:[^a-zäöüß]|$)/i,
-      /königreich|kaiser|monarchie|revolution|historisch/i,
-      /(?:^|[^a-zäöüß])(world\s+war|medieval|victorian|historical|cold\s+war|kingdom|empire)(?:[^a-zäöüß]|$)/i,
+      /jahrhundert|mittelalter|antike|viktorianisch|renaissance|barock|rokoko/i,
+      /napoleon|französische\s+revolution|talleyrand|kaiserreich|preußen|tudor|hofstaat|aristokrat/i,
+      /weltkrieg|weimarer|nachkriegszeit|kalte[rn]?\s+krieg|mauerfall|(?:^|[^a-zäöüß])ddr(?:[^a-zäöüß]|$)|stasi/i,
+      /königreich|kaiser|monarchie|kronprinz|thronfolge|historisch|historiendrama|kostümdrama|ritter/i,
+      /(?:^|[^a-zäöüß])(world\s+war|medieval|victorian|historical|cold\s+war|kingdom|period\s+drama|napoleon|18th\s+century|19th\s+century)(?:[^a-zäöüß]|$)/i,
+    ],
+  },
+  {
+    id: 'culinary_craft_ambition',
+    label: 'Kulinarik, Handwerk & Ehrgeiz',
+    shortLabel: 'Kulinarik & Handwerk',
+    patterns: [
+      /koch|köchin|chefkoch|küche|restaurant|gastronomie|kulinar|patissier|bäckerei|tafel|bankett/i,
+      /handwerkskunst|meisterwerk|perfektionismus|atelier|manufaktur/i,
+      /(?:^|[^a-zäöüß])(chef|culinary|kitchen|gastronomy|pastry|artisan|restaurant)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -179,8 +189,19 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     shortLabel: 'Mysterium & Übernatürliches',
     patterns: [
       /übernatürlich|spuk|fluch|dämon|okkult|ritual|mythos|legende/i,
-      /rätselhaft|mysteriös|phänomen|prophezeiung|unheimlich|schattenwesen/i,
+      /phänomen|prophezeiung|unheimlich|schattenwesen|magisch/i,
       /(?:^|[^a-zäöüß])(supernatural|curse|occult|haunting|myth|prophecy|paranormal)(?:[^a-zäöüß]|$)/i,
+    ],
+  },
+  {
+    id: 'horror_terror_survival',
+    label: 'Horror, Grauen & dunkler Schrecken',
+    shortLabel: 'Horror & Grauen',
+    patterns: [
+      /horror|slasher|splatter|blutrünstig|blutbad|verstümmel|grauenhaft/i,
+      /exorzismus|exorzist|besessenheit|spukhaus|geisterhaus|poltergeist|zombie|untote|vampir|werwolf/i,
+      /albtraumhaft|serienkiller\s+jagt|schrecken\s+aus/i,
+      /(?:^|[^a-zäöüß])(horror|slasher|gore|exorcism|haunted\s+house|nightmare|zombie|macabre)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -189,8 +210,8 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     shortLabel: 'Natur & Entdeckung',
     patterns: [
       /tierwelt|wildtiere|regenwald|gletscher|tiefsee|ozean|ökosystem/i,
-      /naturschutz|arktis|antarktis|wüste|gebirge|expedition|dokumentation/i,
-      /(?:^|[^a-zäöüß])(wildlife|ocean|glacier|rainforest|ecosystem|expedition|wilderness)(?:[^a-zäöüß]|$)/i,
+      /naturschutz|arktis|antarktis|wüste|gebirge|naturdokumentation/i,
+      /(?:^|[^a-zäöüß])(wildlife|ocean|glacier|rainforest|ecosystem|wilderness)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -198,8 +219,8 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     label: 'Kunst, Musik & kreative Leidenschaft',
     shortLabel: 'Kunst & Musik',
     patterns: [
-      /musiker|komponist|sänger|orchester|konzert|theater|bühne/i,
-      /schriftsteller|autorin|maler|gemälde|filmemacher|künstlerin|atelier/i,
+      /musiker|komponist|sänger|orchester|konzert|theater|bühne|oper/i,
+      /schriftsteller|autorin|maler|gemälde|filmemacher|künstlerin/i,
       /(?:^|[^a-zäöüß])(musician|composer|orchestra|painter|novelist|theater|backstage)(?:[^a-zäöüß]|$)/i,
     ],
   },
@@ -218,9 +239,10 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     label: 'Alltagskomik, Satire & schräge Figuren',
     shortLabel: 'Satire & Alltagskomik',
     patterns: [
-      /satire|skurril|schräg|büroalltag|missverständnis|chaos|turbulent/i,
-      /nachbar|hochzeit|urlaub|pleite|ironisch|schwarzer\s+humor|grotesk/i,
-      /(?:^|[^a-zäöüß])(satire|quirky|absurd|workplace|misunderstanding|dark\s+comedy|chaos)(?:[^a-zäöüß]|$)/i,
+      /komödie|comedy|sitcom|satire|parodie|persiflage|slapstick/i,
+      /humorvoll|witzig|skurril|schräg|büroalltag|schwarzer\s+humor|schwarze\s+komödie/i,
+      /verwechslungskomödie|liebeskomödie|romcom|chaotische[rn]?\s+(familie|alltag|wg|hochzeit|urlaub)/i,
+      /(?:^|[^a-zäöüß])(satire|quirky|sitcom|workplace\s+comedy|dark\s+comedy|slapstick|romcom|hilarious)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -254,13 +276,22 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     ],
   },
   {
+    id: 'journalism_truth_scandal',
+    label: 'Journalismus, Enthüllung & Skandale',
+    shortLabel: 'Journalismus & Enthüllung',
+    patterns: [
+      /journalist|reporter|redaktion|enthüllung|whistleblower|investigativ|pressefreiheit/i,
+      /(?:^|[^a-zäöüß])(journalist|newsroom|whistleblower|investigative|expose)(?:[^a-zäöüß]|$)/i,
+    ],
+  },
+  {
     id: 'identity_new_start',
     label: 'Identität, Neuanfang & Selbstfindung',
     shortLabel: 'Identität & Neuanfang',
     patterns: [
-      /neuanfang|selbstfindung|identität|auswander|zweite\s+chance|lebenskrise/i,
+      /neuanfang|selbstfindung|auswander|zweite\s+chance|lebenskrise/i,
       /fremde\s+stadt|umzug|aussteiger|vergangenheit\s+hinter\s+sich/i,
-      /(?:^|[^a-zäöüß])(fresh\s+start|self-discovery|identity|second\s+chance|reinvent)(?:[^a-zäöüß]|$)/i,
+      /(?:^|[^a-zäöüß])(fresh\s+start|self-discovery|second\s+chance|reinvent)(?:[^a-zäöüß]|$)/i,
     ],
   },
   {
@@ -270,10 +301,404 @@ export const NARRATIVE_MOTIF_CLUSTERS: NarrativeMotifCluster[] = [
     patterns: [
       /liebesgeschichte|romanze|affäre|herzschmerz|sehnsucht|dreiecksbeziehung/i,
       /beziehungskrise|trennung|verliebt|große\s+liebe|ehekrise/i,
-      /(?:^|[^a-zäöüß])(romance|affair|heartbreak|longing|love\s+triangle|relationship)(?:[^a-zäöüß]|$)/i,
+      /(?:^|[^a-zäöüß])(romance|affair|heartbreak|longing|love\s+triangle)(?:[^a-zäöüß]|$)/i,
     ],
   },
 ];
+
+// Epochen/Welten und Erzählton-Domänen für strikte Widerspruchsprüfung
+export type WorldDomainId =
+  | 'history_period'
+  | 'sci_fi_futuristic'
+  | 'fantasy_mythic'
+  | 'contemporary_realworld'
+  | 'documentary_factual'
+  | 'animation_family';
+
+export type ToneDomainId =
+  | 'comedy_light'
+  | 'horror_gruesome'
+  | 'dark_thriller_crime'
+  | 'serious_drama'
+  | 'adventure_action'
+  | 'warm_romance';
+
+export interface ContentDomainToneProfile {
+  worlds: WorldDomainId[];
+  tones: ToneDomainId[];
+  worldScores: Record<WorldDomainId, number>;
+  toneScores: Record<ToneDomainId, number>;
+  primaryWorld: WorldDomainId | null;
+  primaryTone: ToneDomainId | null;
+  worldLabel: string;
+  toneLabel: string;
+}
+
+const WORLD_LABELS: Record<WorldDomainId, string> = {
+  history_period: 'Historie & Epoche',
+  sci_fi_futuristic: 'Science-Fiction & Zukunft',
+  fantasy_mythic: 'Fantasy & Magie',
+  contemporary_realworld: 'Gegenwart & Realwelt',
+  documentary_factual: 'Dokumentation & Fakten',
+  animation_family: 'Animation & Familie',
+};
+
+const TONE_LABELS: Record<ToneDomainId, string> = {
+  comedy_light: 'Komödie & Humor',
+  horror_gruesome: 'Horror & Grauen',
+  dark_thriller_crime: 'Krimi & Thriller',
+  serious_drama: 'Drama & Anspruch',
+  adventure_action: 'Action & Abenteuer',
+  warm_romance: 'Romantik & Gefühl',
+};
+
+function createEmptyWorldScores(): Record<WorldDomainId, number> {
+  return {
+    history_period: 0,
+    sci_fi_futuristic: 0,
+    fantasy_mythic: 0,
+    contemporary_realworld: 0,
+    documentary_factual: 0,
+    animation_family: 0,
+  };
+}
+
+function createEmptyToneScores(): Record<ToneDomainId, number> {
+  return {
+    comedy_light: 0,
+    horror_gruesome: 0,
+    dark_thriller_crime: 0,
+    serious_drama: 0,
+    adventure_action: 0,
+    warm_romance: 0,
+  };
+}
+
+function countPatternMatches(text: string, patterns: RegExp[]): number {
+  let count = 0;
+  for (const pat of patterns) {
+    if (pat.test(text)) count += 1;
+  }
+  return count;
+}
+
+export function extractDomainToneProfile(input: {
+  title?: string;
+  genre?: string;
+  moodTags?: string[];
+  synopsis?: string;
+  episodeTexts?: string[];
+}): ContentDomainToneProfile {
+  const genreMoodText = [input.genre ?? '', ...(input.moodTags ?? [])].join(' ').trim();
+  const narrativeText = [
+    input.title ?? '',
+    input.synopsis ?? '',
+    ...(input.episodeTexts ?? []),
+  ]
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const worldScores = createEmptyWorldScores();
+  const toneScores = createEmptyToneScores();
+
+  // 1) Welt / Epoche aus Genre & Moods (hohe Sicherheit) + Handlungstext
+  const historyGenreHits = countPatternMatches(genreMoodText, [
+    /\b(historie|historisch|historiendrama|historienfilm|historienserie|kostümdrama|period\s*drama|historical|western|kriegsdrama|antikfilm|epoche)\b/i,
+    /\b(mittelalter|viktorianisch|kalter\s+krieg|weltkrieg|renaissance)\b/i,
+  ]);
+  const historyStoryHits = countPatternMatches(narrativeText, [
+    /(?:\b1[0-9]\.\s*jahrhundert|\b20\.\s*jahrhundert|mittelalter|antike|viktorianisch|renaissance|barock|rokoko|napoleon|talleyrand|französische\s+revolution|kaiserreich|preußen|tudor|römer|römische[ns]?|wikinger|samurai)/i,
+    /(?:erster\s+weltkrieg|zweiter\s+weltkrieg|ns-zeit|weimarer\s+republik|kalte[rn]?\s+krieg|mauerfall|(?:^|[^a-zäöüß])ddr(?:[^a-zäöüß]|$)|stasi|besatzungszeit|nachkriegszeit|kolonialzeit|wilder\s+westen|goldrausch|pionierzeit)/i,
+    /(?:kostümdrama|historiendrama|hofstaat|kronprinz|thronfolge|monarchie|aristokrat|königshaus|kaiserin|anno\s+\d{3,4}|\b1[4-8]\d{2}\b|\b19[0-7]\d\b)/i,
+    /(?:period\s+drama|victorian|medieval|ancient\s+rome|world\s+war|cold\s+war|18th\s+century|19th\s+century|napoleonic)/i,
+  ]);
+  worldScores.history_period += historyGenreHits * 5 + historyStoryHits * 2.5;
+
+  const sciFiGenreHits = countPatternMatches(genreMoodText, [
+    /\b(science[\s-]*fiction|sci[\s-]*fi|scifi|space\s*opera|cyberpunk|dystopie|dystopian|zeitreise|time\s*travel|multiversum|weltraum)\b/i,
+  ]);
+  const sciFiStoryHits = countPatternMatches(narrativeText, [
+    /(?:weltraum|raumschiff|raumstation|astronaut|kosmos|galaxie|sternensystem|lichtjahr|wurmloch|marsmission|mondbasis|marskolonie|exoplanet|fremde[rn]?\s+planet|außerirdisch|alien)/i,
+    /(?:zeitreise|zeitschleife|zeitsprung|zeitportal|zeitlinie|parallelwelt|multiversum|paralleldimension|alternative[rn]?\s+realität)/i,
+    /(?:künstliche\s+intelligenz|ki-system|roboter|androide|cyborg|humanoid|cyberpunk|hologramm|teleport|klonen|genmanipul|virtual\s+reality|zukunftsstadt|jahr\s+2[1-9]\d{2})/i,
+    /(?:spacecraft|interstellar|extraterrestrial|time\s*loop|time\s*travel|parallel\s*world|alternate\s+reality|artificial\s+intelligence|android|post[\s-]*apocalyptic)/i,
+  ]);
+  worldScores.sci_fi_futuristic += sciFiGenreHits * 5.5 + sciFiStoryHits * 2.5;
+
+  const fantasyGenreHits = countPatternMatches(genreMoodText, [
+    /\b(fantasy|high\s*fantasy|dark\s*fantasy|urban\s*fantasy|märchen|mythologie)\b/i,
+  ]);
+  const fantasyStoryHits = countPatternMatches(narrativeText, [
+    /(?:zauberer|zauberin|hexe|hexer|drache|drachen|elfen|zwerge|ork|fabelwesen|zauberstab|zauberspruch|magische[rn]?\s+(?:kräfte|welt|schwert|portal|fluch|reich)|götterwelt|schwert\s+und\s+magie)/i,
+    /(?:wizard|sorcerer|dragon|elves|dwarves|magic\s+realm|enchanted|dark\s+fantasy|high\s+fantasy)/i,
+  ]);
+  worldScores.fantasy_mythic += fantasyGenreHits * 5 + fantasyStoryHits * 2.5;
+
+  const docGenreHits = countPatternMatches(genreMoodText, [
+    /\b(dokumentation|doku|dokureihe|dokuserie|reportage|naturdoku|tierdoku|documentary|docuseries)\b/i,
+  ]);
+  const docStoryHits = countPatternMatches(narrativeText, [
+    /(?:dokumentarfilm|dokumentation|dokureihe|dokumentiert|begleitet\s+echte|archivaufnahmen|zeitzeugen|reale\s+aufnahmen|documentary|archive\s+footage)/i,
+  ]);
+  worldScores.documentary_factual += docGenreHits * 5.5 + docStoryHits * 3;
+
+  const animGenreHits = countPatternMatches(genreMoodText, [
+    /\b(animation|trickfilm|zeichentrick|kinderfilm|kinder|familienfilm|familienfreundlich)\b/i,
+  ]);
+  worldScores.animation_family += animGenreHits * 4.5;
+
+  // Gegenwarts-/Realwelt-Erkennung (wenn reale Institutionen/Städte/Alltag vorliegen und keine reine Fantastik dominiert)
+  const contemporaryGenreHits = countPatternMatches(genreMoodText, [
+    /\b(krimi|polizei|justiz|medizin|krankenhaus|wirtschaftsthriller|politik|sport|komödie|comedy|sitcom|liebesfilm|romantik|alltag|sozialdrama|realistisch|gegenwart)\b/i,
+  ]);
+  const contemporaryStoryHits = countPatternMatches(narrativeText, [
+    /(?:polizei|kommissar|staatsanwalt|gerichtssaal|krankenhaus|notaufnahme|chirurg|büro|startup|smartphone|internet|social\s+media|wahlkampf|bundeskanzler|finanzwelt|aktien|flughafen|autobahn)/i,
+  ]);
+  if (
+    worldScores.sci_fi_futuristic < 4 &&
+    worldScores.fantasy_mythic < 4 &&
+    worldScores.history_period < 4 &&
+    worldScores.documentary_factual < 4
+  ) {
+    worldScores.contemporary_realworld += Math.max(2, contemporaryGenreHits * 3 + contemporaryStoryHits * 2);
+  } else if (contemporaryGenreHits > 0 && worldScores.history_period === 0 && worldScores.sci_fi_futuristic === 0) {
+    worldScores.contemporary_realworld += contemporaryGenreHits * 2.5 + contemporaryStoryHits * 1.5;
+  }
+
+  // 2) Ton / Emotionales Register
+  const comedyGenreHits = countPatternMatches(genreMoodText, [
+    /\b(komödie|comedy|sitcom|romcom|liebeskomödie|tragikomödie|slapstick|parodie|satire|humor|humorvoll|lustig|komisch|heiter|schmunzeln|leicht)\b/i,
+  ]);
+  const comedyStoryHits = countPatternMatches(narrativeText, [
+    /(?:komödie|komisch|humorvoll|witzig|skurril|schräg|tolpatsch|chaoskomik|verwechslung|sitcom|parodie|persiflage|satirisch|schwarzer\s+humor|schwarze\s+komödie|liebeskomödie|romcom|büroalltag|chaotische[rn]?\s+(?:familie|hochzeit|urlaub|wg))/i,
+    /(?:hilarious|slapstick|quirky\s+comedy|workplace\s+comedy|dark\s+comedy|sitcom|romantic\s+comedy)/i,
+  ]);
+  toneScores.comedy_light += comedyGenreHits * 5 + comedyStoryHits * 2.5;
+
+  const horrorGenreHits = countPatternMatches(genreMoodText, [
+    /\b(horror|slasher|splatter|grusel|okkulthorror|body\s*horror|zombie|vampir|found\s*footage|psychological\s*horror|folk\s*horror)\b/i,
+  ]);
+  const horrorStoryHits = countPatternMatches(narrativeText, [
+    /(?:horror|slasher|splatter|blutrünstig|blutbad|verstümmel|grauenhaft|dämon|dämonen|exorzismus|exorzist|besessenheit|teufel|satanisch|spukhaus|geisterhaus|poltergeist|zombie|untote|kannibale|alptraumhaft|fluch\s+auf\s+dem\s+haus|übernatürliches\s+grauen|serienkiller\s+jagt)/i,
+    /(?:haunted\s+house|possession|exorcism|bloodbath|gore|nightmare|slaughter|terrifying\s+creature)/i,
+  ]);
+  toneScores.horror_gruesome += horrorGenreHits * 5.5 + horrorStoryHits * 2.5;
+
+  const crimeThrillerGenreHits = countPatternMatches(genreMoodText, [
+    /\b(krimi|thriller|mystery|neo[\s-]*noir|nordic\s*noir|psychothriller|politthriller|spionage|wirtschaftsthriller|crime|detective|noir|ermittlung)\b/i,
+  ]);
+  const crimeThrillerStoryHits = countPatternMatches(narrativeText, [
+    /(?:ermittl|kommissar|detektiv|kriminal|polizei|mordfall|tatort|spurensuche|forensik|verschwör|geheimdienst|spion|agent|kartell|mafia|geisel|erpressung|intrige|verhör|undercover|mörder)/i,
+  ]);
+  toneScores.dark_thriller_crime += crimeThrillerGenreHits * 4 + crimeThrillerStoryHits * 2;
+
+  const dramaGenreHits = countPatternMatches(genreMoodText, [
+    /\b(drama|melodram|historiendrama|familiendrama|justizdrama|gesellschaftsdrama|kriegsdrama|tragödie|nachdenklich|bewegend|emotional)\b/i,
+  ]);
+  const dramaStoryHits = countPatternMatches(narrativeText, [
+    /(?:schicksal|familiendrama|verlust|trauer|ehre|verrat|gewissen|moral|justiz|prozess|lebenskrise|aufstieg\s+und\s+fall|hofstaat|schuld|generationen)/i,
+  ]);
+  toneScores.serious_drama += dramaGenreHits * 4 + dramaStoryHits * 1.5;
+
+  const actionGenreHits = countPatternMatches(genreMoodText, [
+    /\b(action|abenteuer|adventure|heist|martial\s*arts|katastrophenfilm)\b/i,
+  ]);
+  const actionStoryHits = countPatternMatches(narrativeText, [
+    /(?:verfolgungsjagd|schießerei|explosion|kampfkunst|spezialeinheit|überfall|raubzug|mission|rettungsaktion|schatzsuche)/i,
+  ]);
+  toneScores.adventure_action += actionGenreHits * 4 + actionStoryHits * 1.8;
+
+  const romanceGenreHits = countPatternMatches(genreMoodText, [
+    /\b(romantik|liebesfilm|romance|gefühlvoll|herzerwärmend|wohlfühl)\b/i,
+  ]);
+  const romanceStoryHits = countPatternMatches(narrativeText, [
+    /(?:liebesgeschichte|große\s+liebe|romanze|herzschmerz|dreiecksbeziehung|verliebt)/i,
+  ]);
+  toneScores.warm_romance += romanceGenreHits * 4 + romanceStoryHits * 2;
+
+  const worlds = (Object.entries(worldScores) as Array<[WorldDomainId, number]>)
+    .filter(([, score]) => score >= 2.5)
+    .sort((a, b) => b[1] - a[1])
+    .map(([id]) => id);
+
+  // Wenn z. B. "Drama" ohne explizite Epochen-/SciFi-Marker vorliegt, Standard Realwelt-Fallback
+  if (worlds.length === 0) {
+    worldScores.contemporary_realworld = 1;
+    worlds.push('contemporary_realworld');
+  }
+
+  const tones = (Object.entries(toneScores) as Array<[ToneDomainId, number]>)
+    .filter(([, score]) => score >= 2.5)
+    .sort((a, b) => b[1] - a[1])
+    .map(([id]) => id);
+
+  if (tones.length === 0) {
+    toneScores.serious_drama = 1;
+    tones.push('serious_drama');
+  }
+
+  const primaryWorld = worlds[0] ?? null;
+  const primaryTone = tones[0] ?? null;
+
+  return {
+    worlds,
+    tones,
+    worldScores,
+    toneScores,
+    primaryWorld,
+    primaryTone,
+    worldLabel: primaryWorld ? WORLD_LABELS[primaryWorld] : 'Realwelt',
+    toneLabel: primaryTone ? TONE_LABELS[primaryTone] : 'Drama',
+  };
+}
+
+export interface PairCompatibilityResult {
+  compatible: boolean;
+  weightMultiplier: number;
+  contradictionReason?: string;
+}
+
+export function evaluatePairCompatibility(
+  watchedProfile: ContentDomainToneProfile,
+  candidateProfile: ContentDomainToneProfile
+): PairCompatibilityResult {
+  const wWorlds = new Set(watchedProfile.worlds);
+  const cWorlds = new Set(candidateProfile.worlds);
+  const wTones = new Set(watchedProfile.tones);
+  const cTones = new Set(candidateProfile.tones);
+
+  const wIsHistory = wWorlds.has('history_period');
+  const wIsSciFi = wWorlds.has('sci_fi_futuristic');
+  const wIsFantasy = wWorlds.has('fantasy_mythic');
+  const wIsDoc = wWorlds.has('documentary_factual');
+  const wIsFamilyAnim = wWorlds.has('animation_family');
+
+  const cIsHistory = cWorlds.has('history_period');
+  const cIsSciFi = cWorlds.has('sci_fi_futuristic');
+  const cIsFantasy = cWorlds.has('fantasy_mythic');
+  const cIsDoc = cWorlds.has('documentary_factual');
+  const cIsFamilyAnim = cWorlds.has('animation_family');
+
+  const wIsComedy = wTones.has('comedy_light');
+  const wIsHorror = wTones.has('horror_gruesome');
+  const wIsDarkCrime = wTones.has('dark_thriller_crime');
+  const wIsSeriousDrama = wTones.has('serious_drama');
+
+  const cIsComedy = cTones.has('comedy_light');
+  const cIsHorror = cTones.has('horror_gruesome');
+  const cIsDarkCrime = cTones.has('dark_thriller_crime');
+  const cIsSeriousDrama = cTones.has('serious_drama');
+
+  // 1. Strenger Epochen-/Welt-Widerspruch: Historie <-> Science-Fiction (sofern kein expliziter Hybrid auf beiden Seiten)
+  if ((wIsHistory && !wIsSciFi && cIsSciFi && !cIsHistory) || (wIsSciFi && !wIsHistory && cIsHistory && !cIsSciFi)) {
+    return {
+      compatible: false,
+      weightMultiplier: 0,
+      contradictionReason: 'Epochen-Widerspruch (Historie vs. Science-Fiction)',
+    };
+  }
+
+  // 2. Strenger Tonalitäts-Widerspruch: Komödie <-> Horror (sofern keine Horrorkomödie)
+  if ((wIsComedy && !wIsHorror && cIsHorror && !cIsComedy) || (wIsHorror && !wIsComedy && cIsComedy && !cIsHorror)) {
+    return {
+      compatible: false,
+      weightMultiplier: 0,
+      contradictionReason: 'Tonalitäts-Widerspruch (Komödie vs. Horror)',
+    };
+  }
+
+  // 3. Dokumentation <-> Fiktion-SciFi / Fantasy / Horror (außer echte Doku auf beiden Seiten)
+  if (
+    (wIsDoc && !wIsSciFi && !wIsFantasy && !wIsHorror && (cIsSciFi || cIsFantasy || cIsHorror) && !cIsDoc) ||
+    (cIsDoc && !cIsSciFi && !cIsFantasy && !cIsHorror && (wIsSciFi || wIsFantasy || wIsHorror) && !wIsDoc)
+  ) {
+    return {
+      compatible: false,
+      weightMultiplier: 0,
+      contradictionReason: 'Format-Widerspruch (Dokumentation vs. fiktionale Fantastik/Horror)',
+    };
+  }
+
+  // 4. Reine Historie vs. reine High-Fantasy (Magie/Drachen)
+  if ((wIsHistory && !wIsFantasy && cIsFantasy && !cIsHistory) || (wIsFantasy && !wIsHistory && cIsHistory && !cIsFantasy)) {
+    return {
+      compatible: false,
+      weightMultiplier: 0,
+      contradictionReason: 'Welt-Widerspruch (Historie vs. Fantasy)',
+    };
+  }
+
+  // 5. Familien-/Kinder-Animation <-> Horror oder harter Krimi/Thriller
+  if (
+    (wIsFamilyAnim && !wIsHorror && !wIsDarkCrime && (cIsHorror || (cIsDarkCrime && !cIsFamilyAnim))) ||
+    (cIsFamilyAnim && !cIsHorror && !cIsDarkCrime && (wIsHorror || (wIsDarkCrime && !wIsFamilyAnim)))
+  ) {
+    return {
+      compatible: false,
+      weightMultiplier: 0,
+      contradictionReason: 'Alters-/Ton-Widerspruch (Familienprogramm vs. Horror/Krimi)',
+    };
+  }
+
+  // 6. Reine leichte Komödie (ohne Krimi/Thriller/Drama) <-> harter düsterer Krimi/Thriller (ohne Komödie)
+  const wPureLightComedy = wIsComedy && !wIsDarkCrime && !wIsSeriousDrama;
+  const cPureLightComedy = cIsComedy && !cIsDarkCrime && !cIsSeriousDrama;
+  const wPureDarkThriller = wIsDarkCrime && !wIsComedy;
+  const cPureDarkThriller = cIsDarkCrime && !cIsComedy;
+  if ((wPureLightComedy && cPureDarkThriller) || (cPureLightComedy && wPureDarkThriller)) {
+    return {
+      compatible: false,
+      weightMultiplier: 0,
+      contradictionReason: 'Tonalitäts-Widerspruch (leichte Komödie vs. düsterer Thriller)',
+    };
+  }
+
+  // 7. Ernstes Historien-Drama oder ernste Science-Fiction vs. moderne Action-Komödie
+  const wPeriodSerious = wIsHistory && !wIsComedy;
+  const cPeriodSerious = cIsHistory && !cIsComedy;
+  const wSciFiSerious = wIsSciFi && !wIsComedy;
+  const cSciFiSerious = cIsSciFi && !cIsComedy;
+  const wModernComedyAction = !wIsHistory && !wIsSciFi && wIsComedy && (wWorlds.has('contemporary_realworld') || wTones.has('adventure_action'));
+  const cModernComedyAction = !cIsHistory && !cIsSciFi && cIsComedy && (cWorlds.has('contemporary_realworld') || cTones.has('adventure_action'));
+  if (
+    (wPeriodSerious && cModernComedyAction) ||
+    (cPeriodSerious && wModernComedyAction) ||
+    (wSciFiSerious && cModernComedyAction) ||
+    (cSciFiSerious && wModernComedyAction)
+  ) {
+    return {
+      compatible: false,
+      weightMultiplier: 0,
+      contradictionReason: 'Epochen-/Welt- und Ton-Widerspruch (ernstes Genre vs. moderne Action-Komödie)',
+    };
+  }
+
+  // Kompatibel — jetzt Synergie berechnen
+  let weightMultiplier = 1.0;
+
+  if (wIsHistory && cIsHistory) weightMultiplier *= 1.38;
+  else if (wIsSciFi && cIsSciFi) weightMultiplier *= 1.38;
+  else if (wIsFantasy && cIsFantasy) weightMultiplier *= 1.32;
+  else if (wIsDoc && cIsDoc) weightMultiplier *= 1.35;
+  else if (wIsHistory !== cIsHistory || wIsSciFi !== cIsSciFi) {
+    // Unterschiedliche Grundwelten (z. B. Realwelt vs. Historie/Sci-Fi) stark dämpfen
+    weightMultiplier *= 0.4;
+  } else if (watchedProfile.primaryWorld && watchedProfile.primaryWorld === candidateProfile.primaryWorld) {
+    weightMultiplier *= 1.18;
+  }
+
+  if (wIsHorror && cIsHorror) weightMultiplier *= 1.32;
+  else if (wIsComedy && cIsComedy) weightMultiplier *= 1.28;
+  else if (watchedProfile.primaryTone && watchedProfile.primaryTone === candidateProfile.primaryTone) {
+    weightMultiplier *= 1.15;
+  }
+
+  return {
+    compatible: true,
+    weightMultiplier,
+  };
+}
 
 // Umfangreiche Stopword-Liste für deutsche & englische Inhaltsangaben (keine generischen Füllwörter als Themen)
 const CONTENT_STOPWORDS = new Set([
@@ -288,33 +713,35 @@ const CONTENT_STOPWORDS = new Set([
   'diesem', 'diesen', 'dieser', 'dieses', 'doch', 'dort', 'droht', 'drohen', 'durch', 'eben',
   'ebenfalls', 'eigentlich', 'eine', 'einem', 'einen', 'einer', 'eines', 'einige', 'einigen',
   'einmal', 'einzelne', 'endlich', 'entdeckt', 'entdecken', 'entscheidet', 'entschließt',
-  'erfahren', 'erfährt', 'erhält', 'erleben', 'erlebt', 'erreicht', 'erste', 'ersten', 'erstes',
-  'erzählt', 'etwas', 'euch', 'euer', 'fast', 'film', 'filme', 'findet', 'finden', 'folge',
-  'folgen', 'führt', 'führen', 'für', 'ganz', 'ganze', 'ganzen', 'geben', 'gegen', 'geht',
-  'gehen', 'gelingt', 'gemeinsam', 'genau', 'gerät', 'geraten', 'geschichte', 'geschichten',
-  'gibt', 'glaubt', 'gleichzeitig', 'groß', 'große', 'großen', 'großer', 'großes', 'habe',
-  'haben', 'hält', 'halten', 'handelt', 'hatte', 'hatten', 'heute', 'hier', 'hilft', 'helfen',
-  'hinter', 'hinweg', 'hoch', 'ihm', 'ihn', 'ihnen', 'ihr', 'ihre', 'ihrem', 'ihren', 'ihrer',
-  'ihres', 'immer', 'indem', 'innerhalb', 'inzwischen', 'irgendwann', 'jahre', 'jahren',
-  'jahr', 'jeder', 'jedes', 'jedoch', 'jemand', 'jenseits', 'jetzt', 'junge', 'jungen',
-  'junger', 'junges', 'kämpft', 'kämpfen', 'kann', 'kaum', 'kein', 'keine', 'keinen', 'keiner',
+  'entscheidung', 'erfahren', 'erfährt', 'erhält', 'erleben', 'erlebt', 'erreicht', 'erste',
+  'ersten', 'erstes', 'erzählt', 'etwas', 'euch', 'euer', 'fast', 'film', 'filme', 'findet',
+  'finden', 'folge', 'folgen', 'führt', 'führen', 'für', 'ganz', 'ganze', 'ganzen', 'geben',
+  'gegen', 'gefahr', 'gefährlich', 'gefährliche', 'gefährlichen', 'geht', 'gehen', 'gelingt',
+  'gemeinsam', 'genau', 'gerät', 'geraten', 'geschichte', 'geschichten', 'gibt', 'glaubt',
+  'gleichzeitig', 'groß', 'große', 'großen', 'großer', 'großes', 'habe', 'haben', 'hält',
+  'halten', 'handelt', 'hatte', 'hatten', 'heute', 'hier', 'hilft', 'helfen', 'hinter',
+  'hinweg', 'hoch', 'ihm', 'ihn', 'ihnen', 'ihr', 'ihre', 'ihrem', 'ihren', 'ihrer', 'ihres',
+  'immer', 'indem', 'innerhalb', 'inzwischen', 'irgendwann', 'jahre', 'jahren', 'jahr',
+  'jeder', 'jedes', 'jedoch', 'jemand', 'jenseits', 'jetzt', 'junge', 'jungen', 'junger',
+  'junges', 'kämpft', 'kämpfen', 'kampf', 'kann', 'kaum', 'kein', 'keine', 'keinen', 'keiner',
   'kleine', 'kleinen', 'kleiner', 'kommt', 'kommen', 'können', 'konnte', 'konnten', 'kurz',
-  'kurze', 'lang', 'lange', 'langen', 'längst', 'lässt', 'lassen', 'leben', 'lebt', 'lebte',
-  'letzte', 'letzten', 'letzter', 'leute', 'liegt', 'machen', 'macht', 'machte', 'mann',
-  'männer', 'frau', 'frauen', 'mehr', 'mehrere', 'mein', 'meine', 'meisten', 'mensch',
+  'kurze', 'land', 'lang', 'lange', 'langen', 'längst', 'lässt', 'lassen', 'leben', 'lebt',
+  'lebte', 'letzte', 'letzten', 'letzter', 'leute', 'liegt', 'machen', 'macht', 'machte',
+  'mann', 'männer', 'frau', 'frauen', 'mehr', 'mehrere', 'mein', 'meine', 'meisten', 'mensch',
   'menschen', 'mitten', 'möglich', 'moment', 'muss', 'müssen', 'musste', 'nach', 'nachdem',
-  'nächste', 'nächsten', 'nämlich', 'natürlich', 'nehmen', 'nimmt', 'neue', 'neuen', 'neuer',
-  'neues', 'nicht', 'nichts', 'nie', 'niemals', 'niemand', 'noch', 'nun', 'nur', 'obwohl',
-  'oder', 'ohne', 'personen', 'plötzlich', 'punkt', 'recht', 'richtig', 'rolle', 'rund',
-  'sagen', 'sagt', 'schafft', 'schaffen', 'scheint', 'scheinen', 'schließlich', 'schnell',
-  'schon', 'sehr', 'sein', 'seine', 'seinem', 'seinen', 'seiner', 'seines', 'seit', 'seite',
-  'selbst', 'serie', 'serien', 'sich', 'sicher', 'sieht', 'sehen', 'sind', 'sobald', 'sodass',
-  'sofort', 'sogar', 'soll', 'sollen', 'sollte', 'sollten', 'somit', 'sondern', 'sonst',
-  'sowie', 'später', 'spielt', 'spielen', 'spur', 'spuren', 'staffel', 'staffeln', 'stark',
-  'starke', 'stehen', 'steht', 'stellt', 'stellen', 'stößt', 'stoßen', 'sucht', 'suchen',
-  'tage', 'tagen', 'tatsächlich', 'teil', 'tief', 'tiefe', 'trifft', 'treffen', 'trotz',
-  'trotzdem', 'über', 'überall', 'überraschend', 'umso', 'unbekannt', 'unbekannte', 'unter',
-  'unterwegs', 'verändert', 'verändern', 'verbindet', 'verfolgt', 'verfolgen', 'vergangen',
+  'nächste', 'nächsten', 'nacht', 'nämlich', 'natürlich', 'nehmen', 'nimmt', 'neue', 'neuen',
+  'neuer', 'neues', 'nicht', 'nichts', 'nie', 'niemals', 'niemand', 'noch', 'nun', 'nur',
+  'obwohl', 'oder', 'ohne', 'personen', 'plötzlich', 'punkt', 'recht', 'richtig', 'rolle',
+  'rund', 'sagen', 'sagt', 'schafft', 'schaffen', 'scheint', 'scheinen', 'schicksal',
+  'schließlich', 'schnell', 'schon', 'sehr', 'sein', 'seine', 'seinem', 'seinen', 'seiner',
+  'seines', 'seit', 'seite', 'selbst', 'serie', 'serien', 'sich', 'sicher', 'sicherheit',
+  'sieht', 'sehen', 'sind', 'sobald', 'sodass', 'sofort', 'sogar', 'soll', 'sollen', 'sollte',
+  'sollten', 'somit', 'sondern', 'sonst', 'sowie', 'spannend', 'spannende', 'später',
+  'spielt', 'spielen', 'spur', 'spuren', 'stadt', 'staffel', 'staffeln', 'stark', 'starke',
+  'stehen', 'steht', 'stellt', 'stellen', 'stößt', 'stoßen', 'sucht', 'suchen', 'tage',
+  'tagen', 'tatsächlich', 'teil', 'tief', 'tiefe', 'trifft', 'treffen', 'trotz', 'trotzdem',
+  'über', 'überall', 'überraschend', 'umso', 'unbekannt', 'unbekannte', 'unter', 'unterwegs',
+  'verändert', 'verändern', 'verbindet', 'verfolgt', 'verfolgen', 'vergangen', 'vergangenheit',
   'verliert', 'verlieren', 'versucht', 'versuchen', 'viele', 'vielen', 'vieles', 'völlig',
   'vom', 'von', 'vor', 'vorbei', 'während', 'wahrheit', 'wann', 'waren', 'warum', 'weder',
   'wege', 'wegen', 'weil', 'weise', 'weit', 'weiter', 'weitere', 'weiteren', 'weiterhin',
@@ -322,15 +749,18 @@ const CONTENT_STOPWORDS = new Set([
   'werden', 'wichtig', 'wichtige', 'wieder', 'will', 'wird', 'wirklich', 'wissen', 'wobei',
   'wohl', 'wollen', 'wollte', 'wollten', 'wurde', 'wurden', 'zahlreiche', 'zeigt', 'zeigen',
   'zeit', 'ziehen', 'zieht', 'ziel', 'ziemlich', 'zuerst', 'zugleich', 'zukunft', 'zunächst',
-  'zurück', 'zusammen', 'zwar', 'zwei', 'zwischen',
+  'zurück', 'zusammen', 'zwar', 'zwei', 'zwischen', 'geheimnis', 'geheimnisse', 'dunkel',
+  'dunkle', 'dunklen', 'dunkler', 'dramatisch', 'dramatische', 'mysteriös', 'mysteriöse',
+  'rätselhaft', 'rätselhafte', 'abenteuer', 'mission', 'herausforderung', 'feind', 'feinde',
+  'freund', 'freunde', 'haus', 'kind', 'kinder', 'mutter', 'vater',
   // English stopwords
   'that', 'with', 'this', 'from', 'into', 'when', 'where', 'their', 'about', 'after',
   'before', 'series', 'story', 'movie', 'season', 'episode', 'while', 'which', 'would',
   'could', 'should', 'there', 'these', 'those', 'through', 'between', 'under', 'over',
   'being', 'other', 'every', 'must', 'finds', 'discover', 'discovers', 'forced', 'begins',
-  'becomes', 'tries', 'young', 'world', 'life', 'lives', 'back', 'must', 'only', 'also',
+  'becomes', 'tries', 'young', 'world', 'life', 'lives', 'back', 'only', 'also',
   'more', 'most', 'some', 'such', 'than', 'them', 'then', 'they', 'very', 'what', 'will',
-  'your', 'have', 'been', 'were',
+  'your', 'have', 'been', 'were', 'secret', 'secrets', 'dark', 'dangerous', 'mission',
 ]);
 
 // Einfache Wortstamm-Normalisierung für deutsche/englische Inhaltsbegriffe
@@ -416,7 +846,6 @@ export function extractContentPremise(synopsis: string | undefined, maxLen = 135
   if (!clean) return '';
   if (clean.length <= maxLen) return clean;
 
-  // Versuche bis zum Ende des ersten Satzes zu schneiden, falls sinnvoll
   const firstSentenceMatch = clean.match(/^.{35,}?[.!?](?=\s|$)/);
   if (firstSentenceMatch && firstSentenceMatch[0].length <= maxLen + 20) {
     return firstSentenceMatch[0].trim();
@@ -475,6 +904,9 @@ export interface ContentWatchedItemInput {
   watchedEpisodes: number;
   lastWatchedAt?: string | null;
   watchedWithoutDate?: boolean;
+  isAbandonedEarly?: boolean;
+  isBingeOrRewatch?: boolean;
+  completionRatio?: number;
 }
 
 export interface ContentCatalogItemInput {
@@ -500,6 +932,21 @@ export interface ContentCatalogItemInput {
   isMuted: boolean;
 }
 
+export interface ContentRecentActionInput {
+  type: 'play' | 'progress' | 'mark_watched' | 'watchlist_add' | 'collection_save';
+  mediaId?: string;
+  mediaKind?: string;
+  title?: string;
+  genre?: string;
+  timestamp?: string;
+}
+
+export interface ContentCollectionMetaInput {
+  title: string;
+  criteriaSummary?: string;
+  mediaIds: string[];
+}
+
 export interface ContentScoredEntry {
   item: ContentCatalogItemInput;
   score: number;
@@ -509,6 +956,9 @@ export interface ContentScoredEntry {
   matchedReferenceTitles: string[];
   starRating: MediaStarRating | null;
   candidateClusters: string[];
+  hasProfileContradiction: boolean;
+  worldLabel: string;
+  toneLabel: string;
 }
 
 export interface ContentRecommendationInput {
@@ -516,6 +966,8 @@ export interface ContentRecommendationInput {
   catalogItems: ContentCatalogItemInput[];
   watchlistItems?: ContentCatalogItemInput[];
   collectionItems?: ContentCatalogItemInput[];
+  collectionsMeta?: ContentCollectionMetaInput[];
+  recentActions?: ContentRecentActionInput[];
   recentSearchQueries?: string[];
   activityHours?: number[];
   savedCollectionsCount?: number;
@@ -541,6 +993,10 @@ export interface ContentRecommendationBuildResult {
   contentProfileSummary: string;
   watchedContentInsights: DuckWatchedContentInsight[];
   watchedItemClustersById: Map<string, string[]>;
+  watchedProfilesByTitle: Map<string, ContentDomainToneProfile>;
+  candidateProfileById: Map<string, ContentDomainToneProfile>;
+  abandonedTitles: string[];
+  bingedTitles: string[];
 }
 
 const DEFAULT_ASK_DUCK_SEARCH_STOPWORDS = new Set([
@@ -582,6 +1038,31 @@ function formatGermanTitleList(titles: string[]): string {
   return `${unique.slice(0, -1).map((t) => `„${t}“`).join(', ')} und „${unique[unique.length - 1]}“`;
 }
 
+function computeActionAgeMultiplier(isoDate?: string): number {
+  if (!isoDate) return 0.9;
+  const ts = Date.parse(isoDate);
+  if (Number.isNaN(ts)) return 0.9;
+  const ageDays = Math.max(0, (Date.now() - ts) / (1000 * 60 * 60 * 24));
+  if (ageDays <= 7) return 1.4;
+  if (ageDays <= 21) return 1.15;
+  if (ageDays <= 60) return 0.85;
+  return 0.6;
+}
+
+interface ExtractedWatchedFeature {
+  item: ContentWatchedItemInput;
+  weight: number;
+  profile: ContentDomainToneProfile;
+  clusters: Array<{ id: string; label: string; shortLabel: string; hits: number }>;
+  clusterMap: Map<string, { label: string; shortLabel: string; hits: number }>;
+  tokens: Array<{ stem: string; displayLabel: string }>;
+  tokenSet: Set<string>;
+  originSignal: string | null;
+  genres: Set<string>;
+  moods: Set<string>;
+  people: Set<string>;
+}
+
 export function buildContentAwareRecommendations(
   input: ContentRecommendationInput
 ): ContentRecommendationBuildResult {
@@ -590,30 +1071,51 @@ export function buildContentAwareRecommendations(
     catalogItems,
     watchlistItems = [],
     collectionItems = [],
+    collectionsMeta = [],
+    recentActions = [],
     recentSearchQueries = [],
     activityHours = [],
     savedCollectionsCount = 0,
   } = input;
 
-  const genreWeights = new Map<string, number>();
-  const genreSourceTitle = new Map<string, string>();
-  const moodWeights = new Map<string, number>();
-  const moodSourceTitle = new Map<string, string>();
-  const creatorCastWeights = new Map<string, number>();
-  const creatorCastSourceTitle = new Map<string, string>();
-  const originWeights = new Map<string, number>();
-  const originSourceTitle = new Map<string, string>();
+  // Aktions-Boosts aus Taten ("play", "progress", "watchlist_add", "collection_save", "mark_watched")
+  const recentActionBoostById = new Map<string, number>();
+  let recentPlayActionsCount = 0;
+  let recentWatchlistActionsCount = 0;
+  for (const act of recentActions) {
+    const ageMult = computeActionAgeMultiplier(act.timestamp);
+    if (act.type === 'play' || act.type === 'progress') recentPlayActionsCount += 1;
+    if (act.type === 'watchlist_add') recentWatchlistActionsCount += 1;
+    if (!act.mediaId) continue;
+    const basePts =
+      act.type === 'play'
+        ? 18
+        : act.type === 'progress'
+          ? 14
+          : act.type === 'mark_watched'
+            ? 12
+            : act.type === 'watchlist_add'
+              ? 16
+              : 10;
+    recentActionBoostById.set(
+      act.mediaId,
+      Math.min(48, (recentActionBoostById.get(act.mediaId) ?? 0) + Math.round(basePts * ageMult))
+    );
+  }
 
-  // Inhaltliche Gewichte: Themen-Cluster + feingranulare Handlungs-Stämme
+  const genreWeights = new Map<string, number>();
+  const moodWeights = new Map<string, number>();
+  const creatorCastWeights = new Map<string, number>();
   const clusterWeights = new Map<string, number>();
   const clusterLabelById = new Map<string, string>();
-  const clusterShortLabelById = new Map<string, string>();
-  const clusterSourceTitles = new Map<string, Array<{ title: string; weight: number; starRating: MediaStarRating | null }>>();
-
   const synopsisTokenWeights = new Map<string, number>();
   const synopsisTokenLabel = new Map<string, string>();
-  const synopsisTokenDocFreq = new Map<string, number>();
-  const synopsisTokenSourceTitle = new Map<string, string>();
+
+  // Domänen-/Ton-Unterstützung aus dem positiven Nutzerverhalten
+  const userWorldSupport = createEmptyWorldScores();
+  const userToneSupport = createEmptyToneScores();
+  const avoidedWorldHits = createEmptyWorldScores();
+  const avoidedToneHits = createEmptyToneScores();
 
   const dislikedClusterHits = new Map<string, number>();
   const dislikedGenreHits = new Map<string, number>();
@@ -622,6 +1124,8 @@ export function buildContentAwareRecommendations(
   const zeroStarMediaIds = new Set<string>();
   const zeroStarExcluded: string[] = [];
   const threeStarFavorites: string[] = [];
+  const abandonedTitles: string[] = [];
+  const bingedTitles: string[] = [];
   let ratedTitlesCount = 0;
 
   let totalWatchMinutes = 0;
@@ -631,6 +1135,8 @@ export function buildContentAwareRecommendations(
   let movieWatchScore = 0;
 
   const watchedItemClustersById = new Map<string, string[]>();
+  const watchedProfilesByTitle = new Map<string, ContentDomainToneProfile>();
+  const positiveWatchedFeatures: ExtractedWatchedFeature[] = [];
   const watchedInsightCandidates: Array<{
     insight: DuckWatchedContentInsight;
     sortWeight: number;
@@ -654,20 +1160,48 @@ export function buildContentAwareRecommendations(
       inProgressSeriesCount += 1;
     }
 
+    const isBingeOrRewatch =
+      Boolean(w.isBingeOrRewatch) ||
+      (w.kind === 'series' && w.watchedEpisodes >= 5) ||
+      (w.isCompleted && (w.starRating ?? 0) >= 2);
+    if (isBingeOrRewatch && w.starRating !== 0) {
+      bingedTitles.push(w.title);
+    }
+
+    const isAbandonedEarly =
+      Boolean(w.isAbandonedEarly) ||
+      (w.starRating === null &&
+        !w.isCompleted &&
+        !w.watchedWithoutDate &&
+        ((w.kind === 'movie' && w.engagementMinutes < 18 && w.completionFactor <= 0.6) ||
+          (w.kind === 'series' &&
+            w.watchedEpisodes <= 1 &&
+            w.totalEpisodes >= 4 &&
+            w.engagementMinutes < 25 &&
+            w.recencyMultiplier <= 0.95)));
+
     totalWatchMinutes += w.engagementMinutes;
-    const baseWeight = w.engagementMinutes * w.recencyMultiplier * w.completionFactor;
+    const behaviorMultiplier = isBingeOrRewatch ? 1.32 : isAbandonedEarly ? 0.12 : 1.0;
+    const actionBoostMult = recentActionBoostById.has(w.id) ? 1.12 : 1.0;
+    const baseWeight =
+      w.engagementMinutes * w.recencyMultiplier * w.completionFactor * behaviorMultiplier * actionBoostMult;
     const weight = Math.round(baseWeight * ratingMultiplier);
 
-    const combinedContentText = [
-      w.title,
-      w.synopsis,
-      ...(w.episodeTexts ?? []),
-    ]
+    const combinedContentText = [w.title, w.synopsis, ...(w.episodeTexts ?? [])]
       .filter(Boolean)
       .join(' ');
     const synopsisOnlyText = [w.synopsis, ...(w.episodeTexts ?? [])]
       .filter(Boolean)
       .join(' ');
+
+    const itemProfile = extractDomainToneProfile({
+      title: w.title,
+      genre: w.genre,
+      moodTags: w.moodTags,
+      synopsis: w.synopsis,
+      episodeTexts: w.episodeTexts,
+    });
+    watchedProfilesByTitle.set(w.title.toLowerCase(), itemProfile);
 
     const itemClusters = extractNarrativeClusters(combinedContentText);
     const itemTokens = extractContentTokensWithLabels(synopsisOnlyText);
@@ -690,68 +1224,88 @@ export function buildContentAwareRecommendations(
       for (const t of itemTokens.slice(0, 14)) {
         dislikedSynopsisTokens.add(t.stem);
       }
+      for (const wd of itemProfile.worlds) {
+        avoidedWorldHits[wd] += 2;
+      }
+      for (const td of itemProfile.tones) {
+        avoidedToneHits[td] += 2;
+      }
+      continue;
+    }
+
+    // Früh abgebrochene, unbewertete Titel zählen NICHT als positives Geschmacksvorbild
+    if (isAbandonedEarly) {
+      abandonedTitles.push(w.title);
+      for (const c of itemClusters) {
+        dislikedClusterHits.set(c.id, (dislikedClusterHits.get(c.id) ?? 0) + 0.45);
+      }
+      for (const t of itemTokens.slice(0, 8)) {
+        dislikedSynopsisTokens.add(t.stem);
+      }
       continue;
     }
 
     if (w.kind === 'series') seriesWatchScore += weight;
     else movieWatchScore += weight;
 
+    for (const wd of itemProfile.worlds) {
+      userWorldSupport[wd] += Math.max(1, Math.round(weight * 0.25));
+    }
+    for (const td of itemProfile.tones) {
+      userToneSupport[td] += Math.max(1, Math.round(weight * 0.25));
+    }
+
+    const clusterMap = new Map<string, { label: string; shortLabel: string; hits: number }>();
     for (const c of itemClusters) {
+      clusterMap.set(c.id, { label: c.label, shortLabel: c.shortLabel, hits: c.hits });
       const cWeight = Math.round(weight * (1 + Math.min(2, c.hits - 1) * 0.25));
       clusterWeights.set(c.id, (clusterWeights.get(c.id) ?? 0) + cWeight);
       clusterLabelById.set(c.id, c.label);
-      clusterShortLabelById.set(c.id, c.shortLabel);
-      const list = clusterSourceTitles.get(c.id) ?? [];
-      if (!list.some((entry) => entry.title === w.title)) {
-        list.push({ title: w.title, weight: cWeight, starRating: w.starRating });
-        clusterSourceTitles.set(c.id, list);
-      }
     }
 
+    const tokenSet = new Set<string>();
     for (const { stem, displayLabel } of itemTokens) {
+      tokenSet.add(stem);
       const tokWeight = Math.round(weight * 0.65);
       synopsisTokenWeights.set(stem, (synopsisTokenWeights.get(stem) ?? 0) + tokWeight);
-      synopsisTokenDocFreq.set(stem, (synopsisTokenDocFreq.get(stem) ?? 0) + 1);
       if (!synopsisTokenLabel.has(stem)) {
         synopsisTokenLabel.set(stem, displayLabel);
       }
-      if (w.starRating === 3 || !synopsisTokenSourceTitle.has(stem)) {
-        synopsisTokenSourceTitle.set(stem, w.title);
-      }
     }
 
-    if (originSignal) {
-      originWeights.set(originSignal, (originWeights.get(originSignal) ?? 0) + Math.round(weight * 0.5));
-      if (w.starRating === 3 || !originSourceTitle.has(originSignal)) {
-        originSourceTitle.set(originSignal, w.title);
-      }
+    const genresSet = new Set(splitGenres(w.genre));
+    for (const token of genresSet) {
+      genreWeights.set(token, (genreWeights.get(token) ?? 0) + Math.round(weight * 0.6));
     }
 
-    for (const token of splitGenres(w.genre)) {
-      genreWeights.set(token, (genreWeights.get(token) ?? 0) + Math.round(weight * 0.65));
-      if (w.starRating === 3 || !genreSourceTitle.has(token)) {
-        genreSourceTitle.set(token, w.title);
-      }
-    }
-
-    for (const mood of w.moodTags ?? []) {
+    const moodsSet = new Set(w.moodTags ?? []);
+    for (const mood of moodsSet) {
       moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + Math.round(weight * 0.75));
-      if (w.starRating === 3 || !moodSourceTitle.has(mood)) {
-        moodSourceTitle.set(mood, w.title);
-      }
     }
 
-    const people = [
+    const peopleList = [
       ...(w.cast ?? []),
       ...(w.director ? [w.director] : []),
       ...(w.studio ? [w.studio] : []),
     ];
-    for (const p of people) {
+    const peopleSet = new Set(peopleList);
+    for (const p of peopleSet) {
       creatorCastWeights.set(p, (creatorCastWeights.get(p) ?? 0) + Math.round(weight * 0.65));
-      if (w.starRating === 3 || !creatorCastSourceTitle.has(p)) {
-        creatorCastSourceTitle.set(p, w.title);
-      }
     }
+
+    positiveWatchedFeatures.push({
+      item: w,
+      weight,
+      profile: itemProfile,
+      clusters: itemClusters,
+      clusterMap,
+      tokens: itemTokens,
+      tokenSet,
+      originSignal,
+      genres: genresSet,
+      moods: moodsSet,
+      people: peopleSet,
+    });
 
     const insightThemes =
       itemClusters.length > 0
@@ -767,44 +1321,122 @@ export function buildContentAwareRecommendations(
           themes: insightThemes.length > 0 ? insightThemes : splitGenres(w.genre).slice(0, 2),
           ...(contentFocus ? { contentFocus } : {}),
         },
-        sortWeight: weight + (w.starRating === 3 ? 400 : 0) + (itemClusters.length > 0 ? 120 : 0),
+        sortWeight:
+          weight +
+          (w.starRating === 3 ? 400 : 0) +
+          (isBingeOrRewatch ? 160 : 0) +
+          (itemClusters.length > 0 ? 120 : 0),
       });
     }
   }
 
-  // Merkliste & Sammlungen inhaltlich leicht einfließen lassen
+  // Merkliste & Sammlungen als explizite Interessens-Taten einfließen lassen
+  const curatedIntentFeatures: ExtractedWatchedFeature[] = [];
   for (const wl of watchlistItems) {
     if (zeroStarMediaIds.has(wl.id)) continue;
-    const combinedText = `${wl.title} ${wl.synopsis}`;
-    for (const c of extractNarrativeClusters(combinedText)) {
+    const combinedText = [wl.title, wl.synopsis, ...(wl.episodeTexts ?? [])].filter(Boolean).join(' ');
+    const synopsisOnly = [wl.synopsis, ...(wl.episodeTexts ?? [])].filter(Boolean).join(' ');
+    const wlProfile = extractDomainToneProfile({
+      title: wl.title,
+      genre: wl.genre,
+      moodTags: wl.moodTags,
+      synopsis: wl.synopsis,
+      episodeTexts: wl.episodeTexts,
+    });
+    for (const wd of wlProfile.worlds) {
+      userWorldSupport[wd] += 22;
+    }
+    for (const td of wlProfile.tones) {
+      userToneSupport[td] += 22;
+    }
+
+    const clusters = extractNarrativeClusters(combinedText);
+    const clusterMap = new Map<string, { label: string; shortLabel: string; hits: number }>();
+    for (const c of clusters) {
+      clusterMap.set(c.id, { label: c.label, shortLabel: c.shortLabel, hits: c.hits });
       clusterWeights.set(c.id, (clusterWeights.get(c.id) ?? 0) + 55);
       clusterLabelById.set(c.id, c.label);
-      clusterShortLabelById.set(c.id, c.shortLabel);
     }
-    for (const { stem, displayLabel } of extractContentTokensWithLabels(combinedText)) {
+    const tokens = extractContentTokensWithLabels(synopsisOnly);
+    const tokenSet = new Set<string>();
+    for (const { stem, displayLabel } of tokens) {
+      tokenSet.add(stem);
       synopsisTokenWeights.set(stem, (synopsisTokenWeights.get(stem) ?? 0) + 30);
       if (!synopsisTokenLabel.has(stem)) synopsisTokenLabel.set(stem, displayLabel);
     }
-    for (const token of splitGenres(wl.genre)) {
+    const genresSet = new Set(splitGenres(wl.genre));
+    for (const token of genresSet) {
       genreWeights.set(token, (genreWeights.get(token) ?? 0) + 40);
-      if (!genreSourceTitle.has(token)) genreSourceTitle.set(token, `${wl.title} (Merkliste)`);
     }
-    for (const mood of wl.moodTags ?? []) {
+    const moodsSet = new Set(wl.moodTags ?? []);
+    for (const mood of moodsSet) {
       moodWeights.set(mood, (moodWeights.get(mood) ?? 0) + 45);
-      if (!moodSourceTitle.has(mood)) moodSourceTitle.set(mood, wl.title);
     }
-    for (const p of [...(wl.cast ?? []), ...(wl.director ? [wl.director] : []), ...(wl.studio ? [wl.studio] : [])]) {
+    const peopleSet = new Set([
+      ...(wl.cast ?? []),
+      ...(wl.director ? [wl.director] : []),
+      ...(wl.studio ? [wl.studio] : []),
+    ]);
+    for (const p of peopleSet) {
       creatorCastWeights.set(p, (creatorCastWeights.get(p) ?? 0) + 35);
-      if (!creatorCastSourceTitle.has(p)) creatorCastSourceTitle.set(p, wl.title);
+    }
+
+    if (!wl.isWatched) {
+      curatedIntentFeatures.push({
+        item: {
+          id: wl.id,
+          title: wl.title,
+          kind: wl.kind,
+          genre: wl.genre,
+          synopsis: wl.synopsis,
+          episodeTexts: wl.episodeTexts,
+          moodTags: wl.moodTags,
+          cast: wl.cast,
+          director: wl.director,
+          studio: wl.studio,
+          productionCountry: wl.productionCountry,
+          year: wl.year,
+          starRating: wl.starRating,
+          engagementMinutes: 45,
+          recencyMultiplier: 1.15,
+          completionFactor: 1.0,
+          isCompleted: false,
+          isInProgressSeries: false,
+          totalEpisodes: wl.totalEpisodes,
+          watchedEpisodes: wl.watchedEpisodes,
+        },
+        weight: 48,
+        profile: wlProfile,
+        clusters,
+        clusterMap,
+        tokens,
+        tokenSet,
+        originSignal: inferOriginRegionSignal(wl.productionCountry, combinedText),
+        genres: genresSet,
+        moods: moodsSet,
+        people: peopleSet,
+      });
     }
   }
 
   for (const colItem of collectionItems) {
     if (zeroStarMediaIds.has(colItem.id)) continue;
+    const colProfile = extractDomainToneProfile({
+      title: colItem.title,
+      genre: colItem.genre,
+      moodTags: colItem.moodTags,
+      synopsis: colItem.synopsis,
+      episodeTexts: colItem.episodeTexts,
+    });
+    for (const wd of colProfile.worlds) {
+      userWorldSupport[wd] += 15;
+    }
+    for (const td of colProfile.tones) {
+      userToneSupport[td] += 15;
+    }
     for (const c of extractNarrativeClusters(`${colItem.title} ${colItem.synopsis}`)) {
       clusterWeights.set(c.id, (clusterWeights.get(c.id) ?? 0) + 40);
       clusterLabelById.set(c.id, c.label);
-      clusterShortLabelById.set(c.id, c.shortLabel);
     }
     for (const token of splitGenres(colItem.genre)) {
       genreWeights.set(token, (genreWeights.get(token) ?? 0) + 28);
@@ -814,10 +1446,36 @@ export function buildContentAwareRecommendations(
     }
   }
 
+  // Suchanfragen & gespeicherte Sammlungs-Kriterien als explizite Themenwünsche werten
+  const explicitIntentText = [
+    ...recentSearchQueries.slice(0, 6),
+    ...collectionsMeta.map((c) => `${c.title} ${c.criteriaSummary ?? ''}`),
+  ]
+    .join(' ')
+    .trim();
+  if (explicitIntentText) {
+    const intentProfile = extractDomainToneProfile({
+      genre: explicitIntentText,
+      synopsis: explicitIntentText,
+    });
+    for (const wd of intentProfile.worlds) {
+      if (intentProfile.worldScores[wd] >= 2.5) {
+        userWorldSupport[wd] += 30;
+      }
+    }
+    for (const td of intentProfile.tones) {
+      if (intentProfile.toneScores[td] >= 2.5) {
+        userToneSupport[td] += 30;
+      }
+    }
+  }
+
   // Dokumentfrequenz für Katalog berechnen (seltene Inhaltsbegriffe stärker gewichten)
   const catalogTokenDocFreq = new Map<string, number>();
   for (const cItem of catalogItems) {
-    const tokens = extractContentTokensWithLabels(cItem.synopsis);
+    const tokens = extractContentTokensWithLabels(
+      [cItem.synopsis, ...(cItem.episodeTexts ?? [])].filter(Boolean).join(' ')
+    );
     for (const { stem } of tokens) {
       catalogTokenDocFreq.set(stem, (catalogTokenDocFreq.get(stem) ?? 0) + 1);
     }
@@ -850,8 +1508,7 @@ export function buildContentAwareRecommendations(
     .slice(0, 3)
     .map(([c]) => c);
 
-  const sortedClusters = Array.from(clusterWeights.entries())
-    .sort((a, b) => b[1] - a[1]);
+  const sortedClusters = Array.from(clusterWeights.entries()).sort((a, b) => b[1] - a[1]);
 
   const topNarrativeClusterLabels = sortedClusters
     .slice(0, 4)
@@ -862,7 +1519,6 @@ export function buildContentAwareRecommendations(
     .slice(0, 6)
     .map(([stem]) => synopsisTokenLabel.get(stem) ?? stem);
 
-  // Kombiniere übergeordnete Erzählmotive mit markanten spezifischen Inhaltsmotiven
   const narrativeThemes = Array.from(
     new Set([
       ...topNarrativeClusterLabels,
@@ -875,7 +1531,10 @@ export function buildContentAwareRecommendations(
     .slice(0, 4)
     .map((entry) => entry.insight);
 
-  const recentWatchedTitles = watchedItems.slice(0, 4).map((w) => w.title);
+  const recentWatchedTitles = watchedItems
+    .filter((w) => !abandonedTitles.includes(w.title) && w.starRating !== 0)
+    .slice(0, 4)
+    .map((w) => w.title);
   const preferredTimeWindow = describePreferredTimeWindow(
     activityHours,
     watchedItems.some((w) => Boolean(w.watchedWithoutDate))
@@ -886,11 +1545,16 @@ export function buildContentAwareRecommendations(
     viewingPattern = 'Einstiegsprofil · Katalog-Entdeckung';
   } else if (seriesWatchScore > movieWatchScore * 1.45) {
     viewingPattern =
-      inProgressSeriesCount >= 2
-        ? 'Serien-Marathon mit aktiven Staffeln'
+      bingedTitles.length >= 2 || inProgressSeriesCount >= 2
+        ? 'Serien-Dranbleiber mit aktivem Fokus'
         : 'Klarer Serien-Fokus';
   } else if (movieWatchScore > seriesWatchScore * 1.35) {
-    viewingPattern = 'Spielfilm- & Doku-Fokus';
+    viewingPattern =
+      recentWatchlistActionsCount >= 3
+        ? 'Spielfilm-Fokus & gezielte Merkliste'
+        : 'Spielfilm- & Doku-Fokus';
+  } else if (abandonedTitles.length >= 2 && completedTitlesCount >= 2) {
+    viewingPattern = 'Wählerischer Film- & Serien-Kurator';
   }
 
   const totalWatchHours = Math.round((totalWatchMinutes / 60) * 10) / 10;
@@ -901,86 +1565,271 @@ export function buildContentAwareRecommendations(
         } · ${viewingPattern}`
       : `Merkliste (${watchlistItems.length}) & Aktivität ausgewertet`;
 
-  // Kandidaten inhalts- und themenzentriert bewerten
+  const hasPositiveHistoryProfile =
+    positiveWatchedFeatures.length > 0 || curatedIntentFeatures.length > 0;
+  const matchingTasteSources = [...positiveWatchedFeatures, ...curatedIntentFeatures];
+
+  const candidateProfileById = new Map<string, ContentDomainToneProfile>();
+
+  // Kandidaten paarweise welt-, ton-, inhalts- und verhaltenszentriert bewerten
   const allScored: ContentScoredEntry[] = catalogItems
     .filter((item) => item.kind === 'movie' || item.kind === 'series')
     .map((item) => {
       let score = 0;
       const matchedSignals: string[] = [];
-      const matchedThemes: string[] = [];
-      const matchedReferenceTitlesSet = new Set<string>();
-      let primaryReferenceTitle: string | null = null;
-      let primaryReferenceClusterLabel: string | null = null;
+      const matchedThemesSet = new Set<string>();
+      const referenceScoreByTitle = new Map<string, number>();
 
-      const candidateText = [
-        item.title,
-        item.synopsis,
-        ...(item.episodeTexts ?? []),
-      ]
+      const candidateText = [item.title, item.synopsis, ...(item.episodeTexts ?? [])]
         .filter(Boolean)
         .join(' ');
       const candidateSynopsisOnly = [item.synopsis, ...(item.episodeTexts ?? [])]
         .filter(Boolean)
         .join(' ');
+
+      const candidateProfile = extractDomainToneProfile({
+        title: item.title,
+        genre: item.genre,
+        moodTags: item.moodTags,
+        synopsis: item.synopsis,
+        episodeTexts: item.episodeTexts,
+      });
+      candidateProfileById.set(item.id, candidateProfile);
+
       const candidateClusters = extractNarrativeClusters(candidateText);
       const candidateTokens = extractContentTokensWithLabels(candidateSynopsisOnly);
+      const candidateOrigin = inferOriginRegionSignal(item.productionCountry, candidateText);
+      const candidateGenres = splitGenres(item.genre);
+      const candidateMoods = item.moodTags ?? [];
+      const candidatePeople = [
+        ...(item.cast ?? []),
+        ...(item.director ? [item.director] : []),
+        ...(item.studio ? [item.studio] : []),
+      ];
 
-      // 1. Höchste Priorität: Inhaltliche Themen-Cluster (Handlungsmotive, Konflikte, Setting)
+      // 0. Profil-Widerspruchsprüfung auf Epoche/Welt & Erzählton
+      let hasProfileContradiction = false;
+      const cIsHistory = candidateProfile.worlds.includes('history_period');
+      const cIsSciFi = candidateProfile.worlds.includes('sci_fi_futuristic');
+      const cIsFantasy = candidateProfile.worlds.includes('fantasy_mythic');
+      const cIsHorror = candidateProfile.tones.includes('horror_gruesome');
+      const cIsComedy = candidateProfile.tones.includes('comedy_light');
+      const cIsDarkThriller = candidateProfile.tones.includes('dark_thriller_crime');
+      const cIsSeriousDrama = candidateProfile.tones.includes('serious_drama');
+
+      if (hasPositiveHistoryProfile) {
+        // Historie vs. Science-Fiction Schutz
+        if (cIsSciFi && !cIsHistory && userWorldSupport.sci_fi_futuristic === 0) {
+          hasProfileContradiction = true;
+          score -= 260;
+        }
+        if (
+          cIsHistory &&
+          !cIsSciFi &&
+          userWorldSupport.history_period === 0 &&
+          userToneSupport.serious_drama === 0 &&
+          userWorldSupport.documentary_factual === 0 &&
+          userWorldSupport.sci_fi_futuristic > 0
+        ) {
+          hasProfileContradiction = true;
+          score -= 220;
+        }
+
+        // Fantasy ohne Unterstützung bei realistischem / historischem Profil dämpfen
+        if (
+          cIsFantasy &&
+          !cIsHistory &&
+          userWorldSupport.fantasy_mythic === 0 &&
+          userWorldSupport.sci_fi_futuristic === 0
+        ) {
+          hasProfileContradiction = true;
+          score -= 180;
+        }
+
+        // Comedy vs. Horror Schutz
+        if (cIsHorror && !cIsComedy && userToneSupport.horror_gruesome === 0) {
+          hasProfileContradiction = true;
+          score -= 260;
+        }
+
+        // Reine leichte Comedy nicht aufzwingen, wenn Nutzer nur Horror/düsteren Krimi schaut
+        if (
+          cIsComedy &&
+          !cIsDarkThriller &&
+          !cIsSeriousDrama &&
+          userToneSupport.comedy_light === 0 &&
+          userToneSupport.warm_romance === 0 &&
+          (userToneSupport.horror_gruesome > 0 || userToneSupport.dark_thriller_crime > 0)
+        ) {
+          hasProfileContradiction = true;
+          score -= 190;
+        }
+      }
+
+      // Paarweise kompatible Beiträge berechnen (KEINE Cross-Kontamination zwischen inkompatiblen Welten/Tönen!)
       let clusterScore = 0;
+      const clusterContribution = new Map<string, number>();
+      const matchedTokensAgg = new Map<string, { stem: string; label: string; w: number; refTitle?: string }>();
+      let originScoreAdded = 0;
+      let moodScoreAdded = 0;
+      const matchedMoodLabelsSet = new Set<string>();
+      const matchedPeopleSet = new Set<string>();
+      let peopleScoreAdded = 0;
+      const matchedGenreTokensSet = new Set<string>();
+      let genreScoreAdded = 0;
+      let compatibleSourceCount = 0;
+
+      for (const src of matchingTasteSources) {
+        if (src.item.id === item.id || src.item.title === item.title) continue;
+
+        const compat = evaluatePairCompatibility(src.profile, candidateProfile);
+        if (!compat.compatible) {
+          // Strikte Isolation: inkompatible Titel liefern 0 Punkte & 0 Referenzen
+          continue;
+        }
+        compatibleSourceCount += 1;
+
+        const effWeight = src.weight * compat.weightMultiplier;
+        let pairTotalScore = 0;
+
+        // 1. Inhaltliche Themen-Cluster
+        for (const c of candidateClusters) {
+          const srcHit = src.clusterMap.get(c.id);
+          if (srcHit) {
+            const pts = Math.round(
+              Math.min(44, effWeight / 16 + 14 + (c.hits > 1 || srcHit.hits > 1 ? 6 : 0))
+            );
+            clusterContribution.set(c.label, (clusterContribution.get(c.label) ?? 0) + pts);
+            matchedThemesSet.add(c.label);
+            pairTotalScore += pts;
+          }
+        }
+
+        // 2. Spezifische Handlungsbegriffe (TF-IDF-nah)
+        for (const { stem, displayLabel } of candidateTokens) {
+          if (!src.tokenSet.has(stem)) continue;
+          const catFreq = Math.max(1, catalogTokenDocFreq.get(stem) ?? 1);
+          const rarityBoost = catFreq <= 2 ? 1.45 : catFreq <= 5 ? 1.15 : 0.75;
+          const tokPts = (effWeight * 0.55 * rarityBoost) / 15;
+          const prev = matchedTokensAgg.get(stem);
+          if (!prev || tokPts > prev.w) {
+            matchedTokensAgg.set(stem, {
+              stem,
+              label: synopsisTokenLabel.get(stem) ?? displayLabel,
+              w: (prev?.w ?? 0) + tokPts,
+              refTitle: src.item.starRating === 3 || !prev?.refTitle ? src.item.title : prev.refTitle,
+            });
+          }
+          pairTotalScore += tokPts;
+        }
+
+        // 3. Kultureller Erzählraum
+        if (candidateOrigin && src.originSignal === candidateOrigin) {
+          originScoreAdded = Math.max(originScoreAdded, Math.round(18 * Math.min(1.3, compat.weightMultiplier)));
+          pairTotalScore += 16;
+        }
+
+        // 4. Stimmung & Erzählton
+        for (const mood of candidateMoods) {
+          if (src.moods.has(mood)) {
+            matchedMoodLabelsSet.add(mood);
+            const pts = Math.round(14 * Math.min(1.3, compat.weightMultiplier));
+            moodScoreAdded += pts;
+            pairTotalScore += pts;
+          }
+        }
+
+        // 5. Besetzung, Regie & Studio
+        for (const person of candidatePeople) {
+          if (src.people.has(person)) {
+            matchedPeopleSet.add(person);
+            peopleScoreAdded += 18;
+            pairTotalScore += 22;
+          }
+        }
+
+        // 6. Genre-Unterstützung (nur kompatibel & gedeckelt)
+        for (const g of candidateGenres) {
+          if (src.genres.has(g)) {
+            matchedGenreTokensSet.add(g);
+            const pts = Math.round(Math.min(20, (effWeight / 24) * 1.0));
+            genreScoreAdded += pts;
+            pairTotalScore += pts * 0.45;
+          }
+        }
+
+        // Referenz-Relevanz pro kompatiblem Vergleichstitel sammeln (gleiche Grundwelt stark bevorzugen)
+        if (pairTotalScore >= 18) {
+          const samePrimaryWorld =
+            src.profile.primaryWorld &&
+            candidateProfile.primaryWorld &&
+            src.profile.primaryWorld === candidateProfile.primaryWorld;
+          const ratingBonus = src.item.starRating === 3 ? 1.35 : src.item.starRating === 2 ? 1.15 : 1.0;
+          const worldBonus = samePrimaryWorld ? 1.85 : 0.65;
+          referenceScoreByTitle.set(
+            src.item.title,
+            (referenceScoreByTitle.get(src.item.title) ?? 0) + pairTotalScore * ratingBonus * worldBonus
+          );
+        }
+      }
+
+      // Welt-/Ton-Synergiebonus, wenn bereits aktive positive Nutzerunterstützung für exakt diese Welt/Ton vorliegt
+      if (!hasProfileContradiction && candidateProfile.primaryWorld) {
+        const wSup = userWorldSupport[candidateProfile.primaryWorld] ?? 0;
+        if (wSup > 0) {
+          score += Math.min(28, Math.round(wSup / 12));
+        }
+      }
+      if (!hasProfileContradiction && candidateProfile.primaryTone) {
+        const tSup = userToneSupport[candidateProfile.primaryTone] ?? 0;
+        if (tSup > 0) {
+          score += Math.min(24, Math.round(tSup / 14));
+        }
+      }
+
+      if (hasPositiveHistoryProfile && compatibleSourceCount === 0) {
+        hasProfileContradiction = true;
+        score -= 140;
+      }
+
+      for (const pts of clusterContribution.values()) {
+        clusterScore += Math.min(54, pts);
+      }
+      score += Math.min(140, clusterScore);
+
+      // Negativ-Signale (0-Sterne & früh abgebrochene Themen/Welten)
       let dislikedClusterOverlap = 0;
       for (const c of candidateClusters) {
-        const cw = clusterWeights.get(c.id) ?? 0;
-        if (cw > 0) {
-          clusterScore += Math.min(58, Math.round(cw / 14) + 18 + (c.hits > 1 ? 8 : 0));
-          matchedThemes.push(c.label);
-          const sources = (clusterSourceTitles.get(c.id) ?? [])
-            .filter((s) => s.title !== item.title)
-            .sort((a, b) => b.weight - a.weight);
-          for (const src of sources.slice(0, 2)) {
-            matchedReferenceTitlesSet.add(src.title);
-            if (!primaryReferenceTitle) {
-              primaryReferenceTitle = src.title;
-              primaryReferenceClusterLabel = c.shortLabel;
-            }
-          }
-        } else if ((dislikedClusterHits.get(c.id) ?? 0) > 0) {
-          dislikedClusterOverlap += 1;
+        const hitVal = dislikedClusterHits.get(c.id) ?? 0;
+        if (hitVal > 0 && !matchedThemesSet.has(c.label)) {
+          dislikedClusterOverlap += hitVal;
         }
       }
-      const cappedClusterScore = Math.min(138, clusterScore);
-      score += cappedClusterScore;
-      if (matchedThemes.length > 0) {
-        matchedSignals.push(`Inhaltsthema: ${matchedThemes.slice(0, 2).join(' & ')}`);
-      }
-      if (dislikedClusterOverlap > 0 && matchedThemes.length === 0) {
-        score -= Math.min(48, dislikedClusterOverlap * 24);
+      if (dislikedClusterOverlap > 0) {
+        score -= Math.min(54, Math.round(dislikedClusterOverlap * 22));
       }
 
-      // 2. Spezifische Handlungsbegriffe / Inhalts-Stämme mit Seltenheits-Gewichtung (TF-IDF-nah)
-      const matchedTokens = candidateTokens
-        .map(({ stem, displayLabel }) => {
-          const baseW = synopsisTokenWeights.get(stem) ?? 0;
-          if (baseW <= 0) return null;
-          const catFreq = Math.max(1, catalogTokenDocFreq.get(stem) ?? 1);
-          const rarityBoost = catFreq <= 2 ? 1.45 : catFreq <= 5 ? 1.15 : 0.8;
-          return {
-            stem,
-            label: synopsisTokenLabel.get(stem) ?? displayLabel,
-            w: baseW * rarityBoost,
-          };
-        })
-        .filter((e): e is { stem: string; label: string; w: number } => e !== null)
-        .sort((a, b) => b.w - a.w);
+      for (const wd of candidateProfile.worlds) {
+        if ((avoidedWorldHits[wd] ?? 0) >= 2 && (userWorldSupport[wd] ?? 0) === 0) {
+          score -= 48;
+        }
+      }
+      for (const td of candidateProfile.tones) {
+        if ((avoidedToneHits[td] ?? 0) >= 2 && (userToneSupport[td] ?? 0) === 0) {
+          score -= 48;
+        }
+      }
 
+      const uniqueMatchedThemes = Array.from(matchedThemesSet);
+      if (uniqueMatchedThemes.length > 0) {
+        matchedSignals.push(`Inhaltsthema: ${uniqueMatchedThemes.slice(0, 2).join(' & ')}`);
+      }
+
+      const matchedTokens = Array.from(matchedTokensAgg.values()).sort((a, b) => b.w - a.w);
       if (matchedTokens.length > 0) {
         const tokSum = matchedTokens.reduce((sum, e) => sum + e.w, 0);
-        score += Math.min(82, Math.round(tokSum / 14) + matchedTokens.length * 7);
-        const topTokRef = synopsisTokenSourceTitle.get(matchedTokens[0].stem);
-        if (topTokRef && topTokRef !== item.title) {
-          matchedReferenceTitlesSet.add(topTokRef);
-          if (!primaryReferenceTitle) primaryReferenceTitle = topTokRef;
-        }
-        if (matchedThemes.length === 0) {
+        score += Math.min(82, Math.round(tokSum) + matchedTokens.length * 6);
+        if (uniqueMatchedThemes.length === 0) {
           matchedSignals.push(
             `Handlungsmotiv: ${matchedTokens
               .slice(0, 2)
@@ -993,80 +1842,38 @@ export function buildContentAwareRecommendations(
       const dislikedTokCount = candidateTokens.filter((t) =>
         dislikedSynopsisTokens.has(t.stem)
       ).length;
-      if (dislikedTokCount >= 2 && matchedTokens.length === 0 && matchedThemes.length === 0) {
+      if (dislikedTokCount >= 2 && matchedTokens.length === 0 && uniqueMatchedThemes.length === 0) {
         score -= Math.min(42, dislikedTokCount * 11);
       }
 
-      // 3. Kultureller / regionaler Erzählraum & Setting
-      const itemOrigin = inferOriginRegionSignal(item.productionCountry, candidateText);
-      if (itemOrigin && (originWeights.get(itemOrigin) ?? 0) > 0) {
-        score += 18;
-        const originRef = originSourceTitle.get(itemOrigin);
-        if (originRef && originRef !== item.title) {
-          matchedReferenceTitlesSet.add(originRef);
-        }
-      }
-
-      // 4. Stimmung & Erzählton
-      let moodHitCount = 0;
-      const matchedMoodLabels: string[] = [];
-      for (const mood of item.moodTags ?? []) {
-        const mw = moodWeights.get(mood) ?? 0;
-        if (mw > 0) {
-          moodHitCount += 1;
-          matchedMoodLabels.push(mood);
-          const moodSrc = moodSourceTitle.get(mood);
-          if (moodSrc && moodSrc !== item.title) {
-            matchedReferenceTitlesSet.add(moodSrc);
-            if (!primaryReferenceTitle) primaryReferenceTitle = moodSrc;
-          }
-        } else if ((dislikedMoodHits.get(mood) ?? 0) > 0) {
-          score -= 12;
-        }
-      }
-      if (moodHitCount > 0) {
-        score += Math.min(44, moodHitCount * 15);
+      score += originScoreAdded;
+      score += Math.min(46, moodScoreAdded);
+      const matchedMoodLabels = Array.from(matchedMoodLabelsSet);
+      if (matchedMoodLabels.length > 0) {
         matchedSignals.push(`Erzählton: ${matchedMoodLabels.slice(0, 2).join(', ')}`);
       }
 
-      // 5. Besetzung, Regie & Studio
-      const itemPeople = [
-        ...(item.cast ?? []),
-        ...(item.director ? [item.director] : []),
-        ...(item.studio ? [item.studio] : []),
-      ];
-      const matchedPeople = itemPeople.filter((p) => (creatorCastWeights.get(p) ?? 0) > 0);
-      if (matchedPeople.length > 0) {
-        score += Math.min(48, matchedPeople.length * 20);
-        const refFromPerson = creatorCastSourceTitle.get(matchedPeople[0]);
-        if (refFromPerson && refFromPerson !== item.title) {
-          matchedReferenceTitlesSet.add(refFromPerson);
-          if (!primaryReferenceTitle) primaryReferenceTitle = refFromPerson;
-          matchedSignals.push(`Bekannt aus „${refFromPerson}“`);
-        } else {
-          matchedSignals.push(`Besetzung/Studio: ${matchedPeople[0]}`);
+      for (const mood of candidateMoods) {
+        if ((dislikedMoodHits.get(mood) ?? 0) > 0 && !matchedMoodLabelsSet.has(mood)) {
+          score -= 12;
         }
       }
 
-      // 6. Genre-Unterstützung (bewusst gedeckelt, damit Inhalt & Themen führend bleiben)
-      const matchedGenreTokens: string[] = [];
-      let genreScore = 0;
-      for (const token of splitGenres(item.genre)) {
-        const gw = genreWeights.get(token) ?? 0;
-        if (gw > 0) {
-          genreScore += Math.min(28, Math.round(gw / 16));
-          matchedGenreTokens.push(token);
-          const srcTitle = genreSourceTitle.get(token);
-          if (!primaryReferenceTitle && srcTitle && srcTitle !== item.title) {
-            primaryReferenceTitle = srcTitle;
-          }
-        } else if ((dislikedGenreHits.get(token) ?? 0) > 0) {
-          score -= 14;
-        }
+      const matchedPeople = Array.from(matchedPeopleSet);
+      score += Math.min(48, peopleScoreAdded);
+      if (matchedPeople.length > 0) {
+        matchedSignals.push(`Besetzung/Studio: ${matchedPeople[0]}`);
       }
-      score += Math.min(52, genreScore);
+
+      score += Math.min(44, genreScoreAdded);
+      const matchedGenreTokens = Array.from(matchedGenreTokensSet);
       if (matchedGenreTokens.length > 0 && matchedSignals.length < 2) {
         matchedSignals.push(`Genre: ${matchedGenreTokens.slice(0, 2).join(' & ')}`);
+      }
+      for (const token of candidateGenres) {
+        if ((dislikedGenreHits.get(token) ?? 0) > 0 && !matchedGenreTokensSet.has(token)) {
+          score -= 14;
+        }
       }
 
       // 7. Suchverhalten ("Frag die Ente")
@@ -1083,42 +1890,52 @@ export function buildContentAwareRecommendations(
         .toLowerCase();
       const matchedQueryTokens = searchInterestTokens.filter((tok) => searchHay.includes(tok));
       if (matchedQueryTokens.length > 0) {
-        score += Math.min(42, matchedQueryTokens.length * 16);
+        score += Math.min(46, matchedQueryTokens.length * 16);
         matchedSignals.push(`Suchinteresse: „${matchedQueryTokens[0]}“`);
       }
 
-      // 8. Sehstatus, Bewertung & Entdeckungspriorität
+      // 8. Sehstatus, Bewertung & Verhaltenspriorität
+      const itemActionBoost = recentActionBoostById.get(item.id) ?? 0;
       if (item.starRating === 0) {
-        score -= 350;
+        score -= 380;
       } else if (!item.isWatched) {
-        score += 72;
+        score += hasProfileContradiction ? 18 : 74;
       } else if (item.kind === 'series' && item.totalEpisodes > item.watchedEpisodes) {
-        const ongoingBonus = item.starRating === 3 ? 54 : item.starRating === 2 ? 38 : 26;
-        score += ongoingBonus;
-        matchedSignals.unshift(`Offene Folgen (${item.watchedEpisodes}/${item.totalEpisodes})`);
+        const isAbandonedCandidate = abandonedTitles.includes(item.title);
+        if (isAbandonedCandidate) {
+          score -= 45;
+        } else {
+          const ongoingBonus = item.starRating === 3 ? 58 : item.starRating === 2 ? 42 : 28;
+          score += ongoingBonus + Math.min(18, Math.round(itemActionBoost / 2));
+          matchedSignals.unshift(`Offene Folgen (${item.watchedEpisodes}/${item.totalEpisodes})`);
+        }
       } else if (item.isCompleted) {
-        score -= item.starRating === 3 ? 95 : 145;
+        score -= item.starRating === 3 ? 95 : 150;
       } else {
-        score -= 15;
+        score -= 20;
       }
 
-      if (item.inWatchlist) {
-        score += 24;
+      if (item.inWatchlist && !hasProfileContradiction) {
+        score += 28 + Math.min(14, Math.round(itemActionBoost / 3));
         matchedSignals.push('Auf deiner Merkliste');
       }
-      if (item.isFavorite) {
+      if (item.isFavorite && !hasProfileContradiction) {
         score += 18;
       }
       if (item.isMuted) {
-        score -= 80;
+        score -= 90;
       }
-      if (item.year >= 2024) {
+      if (item.year >= 2024 && !hasProfileContradiction) {
         score += 6;
       }
 
+      const matchedRefTitles = Array.from(referenceScoreByTitle.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 2)
+        .map(([title]) => title);
+      const primaryReferenceTitle = matchedRefTitles[0] ?? null;
+
       const premise = extractContentPremise(item.synopsis, 130);
-      const uniqueMatchedThemes = Array.from(new Set(matchedThemes));
-      const matchedRefTitles = Array.from(matchedReferenceTitlesSet).slice(0, 2);
       const themePhrase =
         uniqueMatchedThemes.length > 0
           ? uniqueMatchedThemes.slice(0, 2).join(' & ')
@@ -1130,12 +1947,11 @@ export function buildContentAwareRecommendations(
             : '';
 
       let reason = premise
-        ? `Passt inhaltlich zu deinem Katalogprofil (${item.genre}): ${premise}`
+        ? `Passt inhaltlich zu deinem Katalogprofil (${candidateProfile.worldLabel}, ${item.genre}): ${premise}`
         : `Empfehlung aus deinem NAS-Katalog (${item.genre}).`;
 
-      if (item.isWatched && item.kind === 'series' && item.totalEpisodes > item.watchedEpisodes) {
-        const ratingPart =
-          item.starRating !== null ? `, ${item.starRating}/3★` : '';
+      if (item.isWatched && item.kind === 'series' && item.totalEpisodes > item.watchedEpisodes && !abandonedTitles.includes(item.title)) {
+        const ratingPart = item.starRating !== null ? `, ${item.starRating}/3★` : '';
         const themePart = themePhrase ? ` · greift ${themePhrase} weiter auf` : '';
         reason = `Weiterschauen (${item.watchedEpisodes}/${item.totalEpisodes} Folgen${ratingPart})${themePart}: ${
           premise || `setzt deinen Serienverlauf passend fort.`
@@ -1143,10 +1959,10 @@ export function buildContentAwareRecommendations(
       } else if (!item.isWatched && themePhrase && matchedRefTitles.length > 0) {
         const refText = formatGermanTitleList(matchedRefTitles);
         reason = `Thematisch eng verbunden mit ${refText} (${themePhrase}): ${
-          premise || `greift genau diese Konflikte und Erzählmotive auf.`
+          premise || `greift genau diese Konflikte und Erzählwelt auf.`
         }`;
       } else if (!item.isWatched && themePhrase) {
-        reason = `Greift deine bevorzugten Handlungsthemen (${themePhrase}) auf: ${
+        reason = `Greift deine bevorzugten Handlungsthemen (${themePhrase}) in passender Erzählwelt (${candidateProfile.worldLabel}) auf: ${
           premise || item.genre
         }`;
       } else if (!item.isWatched && matchedQueryTokens.length > 0) {
@@ -1158,9 +1974,9 @@ export function buildContentAwareRecommendations(
           premise ? `: ${premise}` : ` und bietet passenden Erzählton.`
         }`;
       } else if (!item.isWatched && primaryReferenceTitle && matchedGenreTokens.length > 0) {
-        reason = `Knüpft an dein Seherlebnis bei „${primaryReferenceTitle}“ an (${
-          primaryReferenceClusterLabel ?? matchedGenreTokens.join(' & ')
-        }): ${premise || item.genre}`;
+        reason = `Knüpft an dein Seherlebnis bei „${primaryReferenceTitle}“ an (${matchedGenreTokens.join(' & ')}): ${
+          premise || item.genre
+        }`;
       } else if (!item.isWatched && item.inWatchlist) {
         reason = `Auf deiner Merkliste vorgemerkt – ${
           matchedMoodLabels.length > 0
@@ -1186,12 +2002,22 @@ export function buildContentAwareRecommendations(
         matchedReferenceTitles: matchedRefTitles,
         starRating: item.starRating,
         candidateClusters: candidateClusters.map((c) => c.label),
+        hasProfileContradiction,
+        worldLabel: candidateProfile.worldLabel,
+        toneLabel: candidateProfile.toneLabel,
       };
     })
     .sort((a, b) => b.score - a.score);
 
   const nonDisliked = allScored.filter((s) => s.starRating !== 0);
-  const scoringPool = nonDisliked.length >= 6 ? nonDisliked : allScored;
+  const nonContradictory = nonDisliked.filter((s) => !s.hasProfileContradiction);
+  // Strikt widerspruchsfreie Titel bevorzugen; nur zurückgreifen falls weniger als 2 passende Titel im gesamten Katalog sind
+  const scoringPool =
+    nonContradictory.length >= 2
+      ? nonContradictory
+      : nonDisliked.length > 0
+        ? nonDisliked
+        : allScored;
 
   const topSeries = scoringPool.filter((s) => s.item.kind === 'series').slice(0, 3);
   const topMovies = scoringPool.filter((s) => s.item.kind === 'movie').slice(0, 3);
@@ -1209,7 +2035,7 @@ export function buildContentAwareRecommendations(
   }
   const scored = combined.slice(0, 6);
 
-  // Breiter, thematisch vielfältiger Kandidatenpool für KI-Auswahl
+  // Breiter, thematisch vielfältiger & widerspruchsfreier Kandidatenpool für KI-Auswahl
   const candidateSeriesPool = scoringPool.filter((s) => s.item.kind === 'series').slice(0, 11);
   const candidateMoviePool = scoringPool.filter((s) => s.item.kind === 'movie').slice(0, 11);
   const candidatePoolIds = new Set([
@@ -1225,14 +2051,13 @@ export function buildContentAwareRecommendations(
   const anchorTitles =
     threeStarFavorites.length > 0
       ? threeStarFavorites.slice(0, 2)
-      : watchedContentInsights.length > 0
-        ? watchedContentInsights.slice(0, 2).map((i) => i.title)
-        : recentWatchedTitles.slice(0, 2);
+      : bingedTitles.length > 0
+        ? bingedTitles.slice(0, 2)
+        : watchedContentInsights.length > 0
+          ? watchedContentInsights.slice(0, 2).map((i) => i.title)
+          : recentWatchedTitles.slice(0, 2);
 
-  const anchorText =
-    anchorTitles.length > 0
-      ? formatGermanTitleList(anchorTitles)
-      : 'deinem Sehverlauf';
+  const anchorText = anchorTitles.length > 0 ? formatGermanTitleList(anchorTitles) : 'deinem Sehverlauf';
 
   const topThemesText =
     narrativeThemes.length > 0
@@ -1244,20 +2069,24 @@ export function buildContentAwareRecommendations(
   const contentProfileSummary =
     watchedItems.length > 0
       ? narrativeThemes.length > 0
-        ? `In deinen geschauten Filmen und Serien – insbesondere bei ${anchorText} – stehen wiederkehrend Themen wie ${topThemesText} im Mittelpunkt${
+        ? `In deinen konsequent geschauten Filmen und Serien – insbesondere bei ${anchorText} – stehen Themen wie ${topThemesText} im Mittelpunkt${
             topMoods.length > 0 ? `, geprägt von einer ${topMoods.slice(0, 2).join(' und ').toLowerCase()}en Atmosphäre` : ''
           }.`
-        : `Deine bisher geschauten Inhalte (${anchorText}) zeigen eine klare Vorliebe für ${
+        : `Deine bisher konsequent geschauten Inhalte (${anchorText}) zeigen eine klare Vorliebe für ${
             topGenres.length > 0 ? topGenres.join(', ') : 'abwechslungsreiche Geschichten'
           }${topMoods.length > 0 ? ` mit Fokus auf ${topMoods.slice(0, 2).join(' & ')}` : ''}.`
       : `Noch wenige Wiedergaben im Verlauf – Basis sind deine Merkliste und dein aktueller NAS-Bestand.`;
 
   const behaviorHumorLine =
-    inProgressSeriesCount >= 2 || seriesWatchScore > movieWatchScore * 1.45
-      ? 'Serien lässt du offenbar erst wieder los, wenn wirklich das letzte Geheimnis entwirrt ist.'
-      : movieWatchScore > seriesWatchScore * 1.35
-        ? 'Statt endloser Staffeln bevorzugst du am liebsten kompakte Spielfilm-Eskalationen mit klarem Ende.'
-        : 'Du wechselst souverän zwischen süchtig machenden Serien-Schleifen und gezielten Filmabenden.';
+    abandonedTitles.length >= 2 && (bingedTitles.length >= 1 || inProgressSeriesCount >= 1)
+      ? 'Was dich nicht direkt packt, brichst du gnadenlos ab – aber wenn der Funke überspringt, bleibst du konsequent dran.'
+      : inProgressSeriesCount >= 2 || seriesWatchScore > movieWatchScore * 1.45
+        ? 'Serien lässt du offenbar erst wieder los, wenn wirklich das letzte Geheimnis entwirrt ist.'
+        : movieWatchScore > seriesWatchScore * 1.35
+          ? 'Statt endloser Staffeln bevorzugst du am liebsten kompakte Spielfilm-Eskalationen mit klarem Ende.'
+          : recentPlayActionsCount + recentWatchlistActionsCount >= 3
+            ? 'Deine jüngsten Wiedergaben und Merklisten-Treffer zeichnen eine sehr klare Linie.'
+            : 'Du wechselst souverän zwischen süchtig machenden Serien-Schleifen und gezielten Filmabenden.';
 
   const zeroStarJoke =
     zeroStarExcluded.length > 0
@@ -1271,23 +2100,23 @@ export function buildContentAwareRecommendations(
     duckSummary =
       'Quak! Dein Sehverlauf glänzt noch durch verdächtige Unschuld – aber deine Merkliste und dein NAS-Katalog geben schon genug Hinweise her. Hier sind meine ersten thematisch passenden Treffer zum Reinschnuppern.';
   } else if (
-    ['investigation_crime', 'conspiracy_espionage', 'psychology_trauma', 'revenge_vigilante', 'survival_crisis', 'supernatural_mystery', 'war_military_mission'].includes(
+    ['investigation_crime', 'conspiracy_espionage', 'psychology_trauma', 'revenge_vigilante', 'survival_crisis', 'supernatural_mystery', 'war_military_mission', 'horror_terror_survival'].includes(
       leadClusterId
     )
   ) {
-    duckSummary = `Quak! Nach einem gründlichen Blick in deinen Sehverlauf steht fest: Friedliche Wohlfühlwelt war gestern – bei ${anchorText} zieht es dich magisch zu ${topThemesText}. ${behaviorHumorLine} Meine Empfehlungen liefern dir genau den nächsten Schub an Abgründen, Geheimnissen und ausgesprochen schlechten Entscheidungen anderer Leute.${zeroStarJoke}`;
+    duckSummary = `Quak! Nach einem gründlichen Blick in deinen Sehverlauf steht fest: Friedliche Wohlfühlwelt war gestern – bei ${anchorText} zieht es dich magisch zu ${topThemesText}. ${behaviorHumorLine} Meine Empfehlungen bleiben exakt in dieser Erzählwelt und liefern dir passenden Nachschub ohne Stilbruch.${zeroStarJoke}`;
   } else if (['time_multiverse', 'ai_cyber_tech', 'space_cosmos'].includes(leadClusterId)) {
-    duckSummary = `Quak! Dein Sehverlauf verrät eine leichte Allergie gegen die simple Gegenwart – bei ${anchorText} dreht sich alles um ${topThemesText}. ${behaviorHumorLine} Bevor du selbst das Raum-Zeit-Kontinuum verbiegst, habe ich dir passenden Nachschub voller Paradoxien und ferner Welten herausgesucht.${zeroStarJoke}`;
+    duckSummary = `Quak! Dein Sehverlauf verrät eine leichte Allergie gegen die simple Gegenwart – bei ${anchorText} dreht sich alles um ${topThemesText}. ${behaviorHumorLine} Bevor du selbst das Raum-Zeit-Kontinuum verbiegst, habe ich dir stimmigen Nachschub voller Paradoxien und ferner Welten herausgesucht.${zeroStarJoke}`;
   } else if (
-    ['family_generations', 'romance_relationships', 'history_era', 'identity_new_start', 'power_politics_law', 'friendship_coming_of_age'].includes(
+    ['family_generations', 'romance_relationships', 'history_era', 'identity_new_start', 'power_politics_law', 'friendship_coming_of_age', 'culinary_craft_ambition'].includes(
       leadClusterId
     )
   ) {
-    duckSummary = `Quak! Ich habe deinen Sehverlauf seziert und stelle fest: Je verstrickter die Lage bei ${anchorText}, desto besser – vor allem ${topThemesText} haben es dir angetan. ${behaviorHumorLine} Hier kommt dein nächster Vorrat an großen Konflikten und Dramen, bei denen man froh ist, nicht selbst mit am Tisch zu sitzen.${zeroStarJoke}`;
+    duckSummary = `Quak! Ich habe deinen Sehverlauf seziert und stelle fest: Je verstrickter die Lage bei ${anchorText}, desto besser – vor allem ${topThemesText} haben es dir angetan. ${behaviorHumorLine} Hier kommt dein nächster Vorrat an stimmigen Geschichten in genau dieser Epoche und Tonalität.${zeroStarJoke}`;
   } else if (['satire_everyday_comedy', 'heist_con', 'sports_ambition', 'arts_music_passion', 'nature_wildlife_discovery'].includes(leadClusterId)) {
-    duckSummary = `Quak! Die Analyse deines Sehverlaufs zeigt eine bemerkenswerte Schwäche für ${topThemesText} – genau wie bei ${anchorText}. ${behaviorHumorLine} Damit auf der Couch keine falsche Seriosität ausbricht, greifen meine Empfehlungen genau diesen Erzählton und Wortwitz direkt auf.${zeroStarJoke}`;
+    duckSummary = `Quak! Die Analyse deines Sehverlaufs zeigt eine bemerkenswerte Schwäche für ${topThemesText} – genau wie bei ${anchorText}. ${behaviorHumorLine} Damit auf der Couch kein falscher Stilbruch einzieht, greifen meine Empfehlungen genau diesen Erzählton direkt auf.${zeroStarJoke}`;
   } else {
-    duckSummary = `Quak! Ich habe dein Sehverhalten einmal komplett unter die Lupe genommen: Bei ${anchorText} hängen deine Vorlieben deutlich an ${topThemesText}. ${behaviorHumorLine} Passend dazu warten hier Empfehlungen auf dich, die genau diese Handlungsfäden und Schauplätze weiterspinnen.${zeroStarJoke}`;
+    duckSummary = `Quak! Ich habe dein Sehverhalten einmal komplett unter die Lupe genommen: Bei ${anchorText} hängen deine Vorlieben deutlich an ${topThemesText}. ${behaviorHumorLine} Passend dazu warten hier Empfehlungen auf dich, die genau diese Handlungsfäden und Erzählwelten stimmig weiterspinnen.${zeroStarJoke}`;
   }
 
   return {
@@ -1346,5 +2175,9 @@ export function buildContentAwareRecommendations(
     contentProfileSummary,
     watchedContentInsights,
     watchedItemClustersById,
+    watchedProfilesByTitle,
+    candidateProfileById,
+    abandonedTitles,
+    bingedTitles,
   };
 }

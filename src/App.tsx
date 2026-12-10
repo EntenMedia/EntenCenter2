@@ -1209,21 +1209,50 @@ function buildBridgeRecommendations(
       return 0.7;
     })();
 
+    const rawWatchedMinutes = w.watchedMinutes ?? 0;
+    const completionRatio =
+      w.kind === 'series'
+        ? totalEp > 0
+          ? Math.min(1, watchedEp / totalEp)
+          : Math.min(1, watchedEp / 6)
+        : Math.min(1, (rawWatchedMinutes || (w.watchedWithoutDate ? totalDur : 0)) / totalDur);
+
+    const isBingeOrRewatch =
+      (w.kind === 'series' && (watchedEp >= 5 || (totalEp > 0 && watchedEp >= totalEp))) ||
+      (isCompleted && (starRating ?? 0) >= 2);
+
+    const isAbandonedEarly =
+      starRating === null &&
+      !isCompleted &&
+      !w.watchedWithoutDate &&
+      ((w.kind !== 'series' &&
+        rawWatchedMinutes < 18 &&
+        completionRatio < 0.22 &&
+        recencyMultiplier <= 1.2) ||
+        (w.kind === 'series' &&
+          watchedEp <= 1 &&
+          totalEp >= 4 &&
+          rawWatchedMinutes < 25 &&
+          recencyMultiplier <= 0.95));
+
     const engagementMinutes =
       w.kind === 'series'
-        ? Math.max(30, w.watchedMinutes ?? 0, watchedEp * 42)
-        : Math.max(20, w.watchedMinutes || totalDur);
+        ? Math.max(isAbandonedEarly ? 12 : 30, rawWatchedMinutes, watchedEp * 42)
+        : Math.max(isAbandonedEarly ? Math.max(4, rawWatchedMinutes) : 20, rawWatchedMinutes || totalDur);
 
-    const completionFactor =
-      w.kind === 'series'
-        ? watchedEp >= 3
-          ? 1.25
-          : 0.95
-        : isCompletedMovie
-          ? 1.25
-          : (w.watchedMinutes ?? 0) < 12
-            ? 0.65
-            : 0.95;
+    const completionFactor = isAbandonedEarly
+      ? 0.25
+      : isBingeOrRewatch
+        ? 1.35
+        : w.kind === 'series'
+          ? watchedEp >= 3
+            ? 1.25
+            : 0.95
+          : isCompletedMovie
+            ? 1.25
+            : rawWatchedMinutes < 12
+              ? 0.65
+              : 0.95;
 
     const episodeTexts = [
       ...Object.values(w.episodeWatches ?? {}).map(
@@ -1257,6 +1286,9 @@ function buildBridgeRecommendations(
       watchedEpisodes: watchedEp,
       lastWatchedAt: w.lastWatchedAt,
       watchedWithoutDate: w.watchedWithoutDate,
+      isAbandonedEarly,
+      isBingeOrRewatch,
+      completionRatio,
     };
   });
 
@@ -1285,7 +1317,7 @@ function buildBridgeRecommendations(
       episodeTexts: (item.episodes ?? [])
         .map((ep) => `${ep.title ?? ''} ${ep.summary ?? ''}`.trim())
         .filter(Boolean)
-        .slice(0, 8),
+        .slice(0, 10),
       moodTags: item.moodTags ?? [],
       cast: item.cast ?? [],
       director: item.director,
@@ -1316,12 +1348,18 @@ function buildBridgeRecommendations(
       if (matched) collectionItemsInput.push(matched);
     }
   }
+  const collectionsMeta = collections.map((col) => ({
+    title: col.title,
+    criteriaSummary: col.criteriaSummary,
+    mediaIds: col.mediaIds,
+  }));
 
   return buildContentAwareRecommendations({
     watchedItems: watchedItemsInput,
     catalogItems: catalogItemsInput,
     watchlistItems: watchlistItemsInput,
     collectionItems: collectionItemsInput,
+    collectionsMeta,
     activityHours,
     savedCollectionsCount: collections.length,
   }).recommendation;

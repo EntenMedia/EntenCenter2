@@ -95,8 +95,11 @@ import {
 } from './src/types/marcente.ts';
 import {
   buildContentAwareRecommendations,
+  evaluatePairCompatibility,
   extractContentPremise,
+  extractDomainToneProfile,
   type ContentCatalogItemInput,
+  type ContentRecentActionInput,
   type ContentWatchedItemInput,
 } from './src/lib/contentThemeAnalyzer.ts';
 import {
@@ -24532,6 +24535,8 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
     ratingMultiplier: number;
     effectiveWeight: number;
     episodeTexts: string[];
+    isBingeOrRewatch: boolean;
+    isAbandonedEarly: boolean;
   }> = [];
 
   const watchedItemsInput: ContentWatchedItemInput[] = [];
@@ -24563,29 +24568,71 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
     const isCompleted = isCompletedMovie || isCompletedSeries;
     const isInProgressSeries = !isCompleted && w.mediaType === 'series' && w.episodesWatched > 0;
 
+    const completionRatio =
+      w.mediaType === 'series'
+        ? totalEp > 0
+          ? Math.min(1, w.episodesWatched / totalEp)
+          : Math.min(1, w.episodesWatched / 6)
+        : Math.min(
+            1,
+            (w.watchedMinutes || (w.watchedWithoutDate ? totalDur : 0)) / totalDur
+          );
+
+    const isBingeOrRewatch =
+      (w.mediaType === 'series' &&
+        (w.episodesWatched >= 5 || (totalEp > 0 && w.episodesWatched >= totalEp))) ||
+      (isCompleted && (starRating ?? 0) >= 2);
+
+    const isAbandonedEarly =
+      starRating === null &&
+      !isCompleted &&
+      !w.watchedWithoutDate &&
+      ((w.mediaType !== 'series' &&
+        w.watchedMinutes < 18 &&
+        completionRatio < 0.22 &&
+        recencyMultiplier <= 1.2) ||
+        (w.mediaType === 'series' &&
+          w.episodesWatched <= 1 &&
+          totalEp >= 4 &&
+          w.watchedMinutes < 25 &&
+          recencyMultiplier <= 0.95));
+
     const engagementMinutes =
       w.mediaType === 'series'
-        ? Math.max(30, w.watchedMinutes || w.episodesWatched * 42)
-        : Math.max(20, w.watchedMinutes || totalDur);
+        ? Math.max(isAbandonedEarly ? 12 : 30, w.watchedMinutes || w.episodesWatched * 42)
+        : Math.max(isAbandonedEarly ? Math.max(4, w.watchedMinutes) : 20, w.watchedMinutes || totalDur);
 
-    const completionFactor =
-      w.mediaType === 'series'
-        ? w.episodesWatched >= 3
-          ? 1.25
-          : 0.95
-        : isCompletedMovie
-          ? 1.25
-          : w.watchedMinutes < 12
-            ? 0.45
-            : 0.9;
+    const completionFactor = isAbandonedEarly
+      ? 0.25
+      : isBingeOrRewatch
+        ? 1.35
+        : w.mediaType === 'series'
+          ? w.episodesWatched >= 3
+            ? 1.25
+            : 0.95
+          : isCompletedMovie
+            ? 1.25
+            : w.watchedMinutes < 12
+              ? 0.45
+              : 0.9;
 
     const effectiveWeight = Math.round(
       engagementMinutes * recencyMultiplier * completionFactor * ratingMultiplier
     );
 
-    const episodeTexts = Object.values(w.episodeWatches ?? {})
+    const watchedEpMapTexts = Object.values(w.episodeWatches ?? {})
       .map((ep) => `${ep.episodeTitle ?? ''} ${ep.episodeSummary ?? ''}`.trim())
       .filter(Boolean);
+    const catalogFallbackEpTexts =
+      watchedEpMapTexts.length === 0 && w.mediaType === 'series'
+        ? (catalogItem?.episodes ?? [])
+            .slice(0, Math.max(2, Math.min(6, w.episodesWatched || 2)))
+            .map((ep) => `${ep.title ?? ''} ${ep.summary ?? ''}`.trim())
+            .filter(Boolean)
+        : [];
+    const episodeTexts = (
+      watchedEpMapTexts.length > 0 ? watchedEpMapTexts : catalogFallbackEpTexts
+    ).slice(0, 8);
 
     watchedProfileDetails.push({
       watch: w,
@@ -24594,6 +24641,8 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       ratingMultiplier,
       effectiveWeight,
       episodeTexts,
+      isBingeOrRewatch,
+      isAbandonedEarly,
     });
 
     watchedItemsInput.push({
@@ -24619,6 +24668,9 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       watchedEpisodes: w.episodesWatched,
       lastWatchedAt: w.lastWatchedAt,
       watchedWithoutDate: w.watchedWithoutDate,
+      isAbandonedEarly,
+      isBingeOrRewatch,
+      completionRatio,
     });
   }
 
@@ -24646,9 +24698,9 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       genre: item.genre,
       synopsis: item.synopsis || '',
       episodeTexts: (item.episodes ?? [])
-        .map((ep) => ep.title ?? '')
+        .map((ep) => `${ep.title ?? ''} ${ep.summary ?? ''}`.trim())
         .filter(Boolean)
-        .slice(0, 8),
+        .slice(0, 10),
       moodTags: item.moodTags ?? [],
       cast: item.cast ?? [],
       director: item.director,
@@ -24683,6 +24735,21 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       if (matched) collectionItemsInput.push(matched);
     }
   }
+  const collectionsMetaInput = userCollections.map((col) => ({
+    title: col.title,
+    criteriaSummary: col.criteriaSummary,
+    mediaIds: col.mediaIds,
+  }));
+  const recentActionsInput: ContentRecentActionInput[] = userBehavior.recentActions
+    .slice(0, 40)
+    .map((act) => ({
+      type: act.type,
+      mediaId: act.mediaId,
+      mediaKind: act.mediaKind,
+      title: act.title,
+      genre: act.genre,
+      timestamp: act.timestamp,
+    }));
 
   const recentSearchQueries = userBehavior.recentSearches.slice(0, 5).map((s) => s.query);
 
@@ -24691,6 +24758,8 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
     catalogItems: catalogItemsInput,
     watchlistItems: watchlistItemsInput,
     collectionItems: collectionItemsInput,
+    collectionsMeta: collectionsMetaInput,
+    recentActions: recentActionsInput,
     recentSearchQueries,
     activityHours,
     savedCollectionsCount: userCollections.length,
@@ -24706,6 +24775,9 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
     try {
       const ai = getGeminiClient();
       const sortedHistoryForAi = [...watchedProfileDetails].sort((a, b) => {
+        if (a.isAbandonedEarly !== b.isAbandonedEarly) {
+          return a.isAbandonedEarly ? 1 : -1;
+        }
         const ra = a.rating ?? 1.5;
         const rb = b.rating ?? 1.5;
         if (rb !== ra) return rb - ra;
@@ -24713,8 +24785,8 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       });
 
       const watchedDetails = sortedHistoryForAi
-        .slice(0, 16)
-        .map(({ watch: w, catalogItem, rating, ratingMultiplier, episodeTexts }) => {
+        .slice(0, 18)
+        .map(({ watch: w, catalogItem, rating, ratingMultiplier, episodeTexts, isBingeOrRewatch, isAbandonedEarly }) => {
           const itemId = catalogItem?.id ?? w.mediaId;
           const title = catalogItem?.title ?? w.title;
           const kindLabel = w.mediaType === 'series' ? 'Serie' : 'Film';
@@ -24728,10 +24800,25 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
                   rating === 0 ? ' – GAR NICHT GEMOCHT / MEIDEN' : ''
                 })`
               : 'Unbewertet (Basisgewichtung 1,0×)';
+          const behaviorTag =
+            rating === 0
+              ? 'Abgelehnt (0★)'
+              : isAbandonedEarly
+                ? 'FRÜH ABGEBROCHEN (nicht als positives Vorbild nutzen!)'
+                : isBingeOrRewatch
+                  ? 'Intensiv / konsequent geschaut'
+                  : 'Regulär geschaut';
           const synopsisText = (catalogItem?.synopsis ?? w.synopsis ?? '')
             .replace(/\s+/g, ' ')
             .trim()
             .slice(0, 480);
+          const itemDomainTone = extractDomainToneProfile({
+            title,
+            genre: catalogItem?.genre || w.genre,
+            moodTags: catalogItem?.moodTags ?? [],
+            synopsis: synopsisText,
+            episodeTexts,
+          });
           const detectedClusters = localResult.watchedItemClustersById.get(itemId) ?? [];
           const epNotes = episodeTexts
             .slice(0, 3)
@@ -24750,7 +24837,7 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
           ]
             .filter(Boolean)
             .join(' | ');
-          return `• ${title} [${kindLabel}] | Bewertung: ${ratingLabel} | Verlauf: ${progress} | Genre: ${
+          return `• ${title} [${kindLabel}] | Epoche/Welt: ${itemDomainTone.worldLabel} | Ton: ${itemDomainTone.toneLabel} | Verhalten: ${behaviorTag} | Bewertung: ${ratingLabel} | Verlauf: ${progress} | Genre: ${
             catalogItem?.genre || w.genre
           } | Stimmungen: ${(catalogItem?.moodTags ?? []).join(', ') || '-'}${
             detectedClusters.length > 0 ? ` | Erkannte Erzählmotive: ${detectedClusters.join(', ')}` : ''
@@ -24768,6 +24855,11 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
               ? `Begonnen (${s.item.watchedEpisodes}/${s.item.totalEpisodes} Folgen gesehen)`
               : 'Bereits gesehen';
           const synopsisText = (s.item.synopsis || '').replace(/\s+/g, ' ').trim().slice(0, 460);
+          const epNotes = (s.item.episodeTexts ?? [])
+            .slice(0, 3)
+            .map((txt) => extractContentPremise(txt, 95))
+            .filter(Boolean)
+            .join(' | ');
           const people = [
             s.item.director ? `Regie: ${s.item.director}` : '',
             s.item.cast?.length ? `Besetzung: ${s.item.cast.slice(0, 4).join(', ')}` : '',
@@ -24778,34 +24870,55 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
             .join(' | ');
           return `• ID: ${s.item.id} | Titel: ${s.item.title} (${s.item.year}) | Typ: ${
             s.item.kind === 'series' ? 'Serie' : 'Film'
-          } | Status: ${status}${s.item.inWatchlist ? ' | Auf Merkliste' : ''} | Genre: ${
-            s.item.genre
-          } | Stimmungen: ${(s.item.moodTags ?? []).join(', ') || '-'}${
+          } | Epoche/Welt: ${s.worldLabel} | Ton: ${s.toneLabel} | Status: ${status}${
+            s.item.inWatchlist ? ' | Auf Merkliste' : ''
+          } | Genre: ${s.item.genre} | Stimmungen: ${(s.item.moodTags ?? []).join(', ') || '-'}${
             s.candidateClusters.length > 0
               ? ` | Handlungsmotive: ${s.candidateClusters.join(', ')}`
               : ''
           }${
             s.matchedReferenceTitles.length > 0
-              ? ` | Inhaltliche Parallelen zu: ${s.matchedReferenceTitles.join(', ')}`
+              ? ` | Kompatible inhaltliche Parallelen zu: ${s.matchedReferenceTitles.join(', ')}`
               : ''
           }${people ? ` | ${people}` : ''}\n  Inhaltsangabe: ${
             synopsisText || 'Keine Inhaltsangabe vorhanden'
-          }`;
+          }${epNotes ? `\n  Episoden-Inhalte u.a.: ${epNotes}` : ''}`;
         })
         .join('\n');
 
-      const prompt = `Führe eine tiefgehende, INHALTS- UND THEMENZENTRIERTE Analyse von Sehverlauf und Nutzungsverhalten für Benutzer "${username}" durch und wähle die besten bis zu 6 Empfehlungen aus dem NAS-Kandidatenpool aus.
+      const actionHighlights = [
+        localResult.bingedTitles.length > 0
+          ? `Konsequent/intensiv geschaut: ${localResult.bingedTitles.slice(0, 4).join(', ')}`
+          : '',
+        localResult.abandonedTitles.length > 0
+          ? `Früh abgebrochen (nicht positiv werten!): ${localResult.abandonedTitles.slice(0, 4).join(', ')}`
+          : '',
+        watchlistItemsInput.length > 0
+          ? `Auf Merkliste vorgemerkt: ${watchlistItemsInput.slice(0, 4).map((w) => w.title).join(', ')}`
+          : '',
+        collectionsMetaInput.length > 0
+          ? `Gespeicherte Sammlungen: ${collectionsMetaInput.slice(0, 3).map((c) => `${c.title} (${c.criteriaSummary})`).join(' | ')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n- ');
 
-WICHTIGSTE ANALYSE-REGEL:
-Stütze dich NICHT bloß auf Genre-Begriffe (wie „Krimi“, „Drama“, „Sci-Fi“), sondern vergleiche konsequent die KONKRETEN HANDLUNGEN, ZENTRALEN KONFLIKTE, SCHAUPLÄTZE, CHARAKTERDYNAMIKEN UND THEMEN aus den Inhaltsangaben der gesehenen Filme & Serien mit den Inhaltsangaben im Kandidatenpool!
+      const prompt = `Führe eine tiefgehende, INHALTS-, EPOCHEN-, TONALITÄTS- UND VERHALTENSZENTRIERTE Analyse von Sehverlauf und konkreten Nutzer-Taten für Benutzer "${username}" durch und wähle die besten bis zu 6 Empfehlungen aus dem NAS-Kandidatenpool aus.
+
+WICHTIGSTE ANALYSE- & WIDERSPRUCHSREGELN (STRIKT EINHALTEN):
+1. Stütze dich NICHT bloß auf Genre-Begriffe, sondern vergleiche konsequent die KONKRETEN HANDLUNGEN, KONFLIKTE, SCHAUPLÄTZE, EPOCHEN/WELTEN, ERZÄHLTÖNE und THEMEN aus Inhaltsangaben & Episoden-Inhalten.
+2. KEIN EPOCHEN-/WELT-WIDERSPRUCH: Empfiehl NIEMALS Science-Fiction/Weltraum/KI/Zeitreise auf Basis einer Historienserie/eines Historienfilms (und umgekehrt) – auch dann nicht, wenn beide Wörter wie „Verschwörung“ oder „Machtkampf“ teilen.
+3. KEIN TONALITÄTS-WIDERSPRUCH: Empfiehl NIEMALS einen Horrorfilm/eine Horrorserie auf Basis einer Komödie/Comedy-Serie (und umgekehrt), außer es handelt sich explizit um eine vom Profil getragene Horrorkomödie.
+4. STIMMIGE REFERENZEN: Verknüpfe in "matchedReferenceTitles" und "reason" einen Titel AUSSCHLIESSLICH mit gesehenen Titeln derselben kompatiblen Epoche/Welt und Tonalität.
+5. NUTZER-TATEN GENAU AUSWERTEN: Durchgeschaute/intensiv geschaute Titel, aktiv weitergeschaute Serien, Merklisten-Einträge und 2–3★-Favoriten stark gewichten. Früh abgebrochene, unbewertete Titel oder 0★-Titel NIEMALS als positives Vorbild verwenden!
 
 GEWICHTUNGSREGELN FÜR STERNENBEWERTUNGEN (0 bis 3 Sterne):
-- 3 Sterne: 3,5-fache Gewichtung (Top-Favorit! Dessen konkrete Story-Themen, Konflikte und Atmosphäre stark bevorzugen)
+- 3 Sterne: 3,5-fache Gewichtung (Top-Favorit! Dessen konkrete Story-Themen, Epoche, Tonalität und Atmosphäre stark bevorzugen)
 - 2 Sterne: 2,2-fache Gewichtung (Sehr positiv berücksichtigen)
 - 1 Stern: 1,1-fache Gewichtung (Leicht positiv / solide Basis)
 - 0 Sterne: Gewichtung 0 (Schlechteste Bewertung! Inhalte und sehr ähnliche Handlungsmuster vermeiden)
 
-NUTZERPROFIL & GESEHENE TITEL INKL. VOLLSTÄNDIGER INHALTSANGABEN:
+NUTZERPROFIL & GESEHENE TITEL INKL. INHALTSANGABEN, EPOCHE, TON & TATEN:
 ${watchedDetails || 'Noch keine gesehenen Titel — orientiere dich an Katalog, Merkliste und Suchanfragen.'}
 
 ZUSAMMENFASSENDE VERHALTENS- & THEMENANALYSE:
@@ -24817,8 +24930,9 @@ ZUSAMMENFASSENDE VERHALTENS- & THEMENANALYSE:
 - Gewichtete Stimmungen: ${localResult.topMoods.join(', ') || '-'}
 - Bevorzugte Darsteller/Regie/Studios: ${localResult.topCreatorsOrCast.join(', ') || '-'}
 - Letzte Suchanfragen ("Frag die Ente"): ${recentSearchQueries.join(' | ') || 'Keine'}
+${actionHighlights ? `- ${actionHighlights}` : ''}
 
-KANDIDATENPOOL AUS DEM NAS (wähle die bis zu 6 thematisch treffendsten IDs in absteigender Relevanz, ausgewogen zwischen Serien & Filmen, basierend auf deren konkreter Handlung):
+KANDIDATENPOOL AUS DEM NAS (wähle die bis zu 6 thematisch treffendsten, absolut widerspruchsfreien IDs in absteigender Relevanz):
 ${candidatesForAi}`;
 
       const response = await ai.models.generateContent({
@@ -24826,7 +24940,7 @@ ${candidatesForAi}`;
         contents: prompt,
         config: {
           systemInstruction:
-            'Du bist der EntenCenter Empfehlungs-Analyst. Deine Kernaufgabe ist eine tiefe, inhaltlich-thematische Analyse: Lies alle Inhaltsangaben der gesehenen Filme und Serien aufmerksam (Handlungskern, Konflikte, Settings, Figurendynamik, wiederkehrende Themen) statt nur Genres zu zählen. Beachte die Sternenbewertungen exakt (3★=3,5×, 2★=2,2×, 1★=1,1×, 0★=0×). Wähle bis zu 6 IDs aus dem Kandidatenpool (nichts erfinden, keine 0-Sterne-Titel). Liefere im JSON-Schema: (1) "duckSummary": 2–3 prägnante, informative deutsche Sätze, die IMMER mit "Quak!" beginnen und charmant, mit feinem Witz und einer Prise trockenem/schwarzem Humor zusammenfassen, was bei der Analyse des Sehverhaltens, Nutzungsverhaltens und der inhaltlichen Themen herausgekommen ist und welche Art von Empfehlungen du deshalb servierst. WICHTIGE VERBOTE FÜR "duckSummary": Nenne KEINE Anzahl bewerteter Titel, KEINE Sehdauer/Stunden, KEINE Uhrzeiten/Zeitpunkte ("wann geschaut") und KEINE Zahlen zur Aufteilung ("3 Filme und 3 Serien", "6 Titel" o. Ä.); (2) "contentProfileSummary": 1–2 Sätze rein über die wiederkehrenden Story-Themen, Schauplätze und Konflikte in den gesehenen Inhalten; (3) "narrativeThemes": 3–5 konkrete, prägnante deutsche Themen-Stichworte aus den Inhalten (keine bloßen Genrenamen!); (4) "recommendedItems": geordnet bis zu 6 gewählte mediaIds mit "matchedThemes" (1–3 passende Themen), "matchedReferenceTitles" (1–2 gesehene Vergleichstitel) und "reason" (1–2 Sätze, die konkret auf die Handlung/Themen des empfohlenen Titels UND die inhaltliche Brücke zu gesehenen/bewerteten Titeln eingehen).',
+            'Du bist der EntenCenter Empfehlungs-Analyst. Analysiere Inhaltsangaben, Episodeninhalte, Epochen/Erzählwelten, Tonalität und echte Nutzer-Taten (Durchschauen, aktives Weiterschauen, frühes Abbrechen, Merkliste, Sammlungen, Suchanfragen, 0–3★ Bewertungen). WICHTIGSTE REGEL: Strenger Widerspruchsabgleich! Empfiehl NIEMALS Science-Fiction auf Basis einer Historienserie (oder umgekehrt) und NIEMALS Horror auf Basis einer Komödie (oder umgekehrt). Verknüpfe in "matchedReferenceTitles" und "reason" nur wirklich welt- und tonkompatible Vergleichstitel, und nutze niemals früh abgebrochene oder 0★-Titel als positives Vorbild. Wähle bis zu 6 IDs aus dem Kandidatenpool (nichts erfinden). Liefere im JSON-Schema: (1) "duckSummary": 2–3 prägnante, informative deutsche Sätze, die IMMER mit "Quak!" beginnen und charmant, mit feinem Witz und einer Prise trockenem/schwarzem Humor zusammenfassen, was bei der Analyse des Sehverhaltens, der Taten und der inhaltlichen Themen herausgekommen ist und welche Art von stimmigen Empfehlungen du deshalb servierst. WICHTIGE VERBOTE FÜR "duckSummary": Nenne KEINE Anzahl bewerteter Titel, KEINE Sehdauer/Stunden, KEINE Uhrzeiten/Zeitpunkte ("wann geschaut") und KEINE Zahlen zur Aufteilung ("3 Filme und 3 Serien", "6 Titel" o. Ä.); (2) "contentProfileSummary": 1–2 Sätze rein über die wiederkehrenden Story-Themen, Schauplätze, Epochen und Konflikte in den konsequent geschauten Inhalten; (3) "narrativeThemes": 3–5 konkrete, prägnante deutsche Themen-Stichworte aus den Inhalten (keine bloßen Genrenamen!); (4) "recommendedItems": geordnet bis zu 6 gewählte mediaIds mit "matchedThemes" (1–3 passende Themen), "matchedReferenceTitles" (1–2 wirklich kompatible gesehene Vergleichstitel) und "reason" (1–2 Sätze, die konkret auf die Handlung/Themen des empfohlenen Titels UND die stimmige inhaltliche Brücke eingehen).',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -24899,6 +25013,10 @@ ${candidatesForAi}`;
         const fallbackItemById = new Map(
           recommendedOutputItems.map((entry) => [entry.mediaId, entry])
         );
+        const hasNonContradictoryAlternatives = recommendedOutputItems.some(
+          (entry) => !scoredById.get(entry.mediaId)?.hasProfileContradiction
+        );
+        const abandonedTitleSet = new Set(localResult.abandonedTitles.map((t) => t.toLowerCase()));
         const aiItems: typeof recommendedOutputItems = [];
         const seenIds = new Set<string>();
 
@@ -24909,23 +25027,68 @@ ${candidatesForAi}`;
           }
           const scoredEntry = scoredById.get(mediaId);
           if (!scoredEntry) continue;
+          if (scoredEntry.hasProfileContradiction && hasNonContradictoryAlternatives) {
+            continue;
+          }
           seenIds.add(mediaId);
 
+          const candidateProfile = localResult.candidateProfileById.get(mediaId);
           const aiThemes = Array.isArray(rec.matchedThemes)
             ? rec.matchedThemes.map((t) => t.trim()).filter(Boolean).slice(0, 3)
             : [];
-          const aiRefs = Array.isArray(rec.matchedReferenceTitles)
-            ? rec.matchedReferenceTitles.map((t) => t.trim()).filter(Boolean).slice(0, 2)
+          const rawAiRefs = Array.isArray(rec.matchedReferenceTitles)
+            ? rec.matchedReferenceTitles.map((t) => t.trim()).filter(Boolean)
             : [];
+
+          let strippedIncompatibleRef = false;
+          const compatibleAiRefs = rawAiRefs
+            .filter((refTitle) => {
+              const lowerRef = refTitle.toLowerCase();
+              if (abandonedTitleSet.has(lowerRef)) {
+                strippedIncompatibleRef = true;
+                return false;
+              }
+              const watchedProfile = localResult.watchedProfilesByTitle.get(lowerRef);
+              if (watchedProfile && candidateProfile) {
+                const compat = evaluatePairCompatibility(watchedProfile, candidateProfile);
+                if (!compat.compatible) {
+                  strippedIncompatibleRef = true;
+                  return false;
+                }
+              }
+              return true;
+            })
+            .slice(0, 2);
+
+          // Prüfen, ob KI-Begründung einen inkompatiblen gesehenen Titel namentlich heranzieht
+          const aiReasonRaw = rec.reason?.trim() ?? '';
+          let reasonMentionsIncompatibleTitle = false;
+          if (aiReasonRaw && candidateProfile) {
+            const reasonLower = aiReasonRaw.toLowerCase();
+            for (const [wTitleLower, wProfile] of localResult.watchedProfilesByTitle.entries()) {
+              if (wTitleLower.length >= 4 && reasonLower.includes(wTitleLower)) {
+                if (!evaluatePairCompatibility(wProfile, candidateProfile).compatible || abandonedTitleSet.has(wTitleLower)) {
+                  reasonMentionsIncompatibleTitle = true;
+                  break;
+                }
+              }
+            }
+          }
+
           const fallbackEntry = fallbackItemById.get(mediaId);
+          const useFallbackReason =
+            !aiReasonRaw || strippedIncompatibleRef || reasonMentionsIncompatibleTitle;
 
           aiItems.push({
             mediaId,
-            reason: rec.reason?.trim() ? rec.reason.trim() : scoredEntry.reason,
+            reason: useFallbackReason ? scoredEntry.reason : aiReasonRaw,
             score: scoredEntry.score,
             matchedSignals:
               aiThemes.length > 0
-                ? [`Thema: ${aiThemes.slice(0, 2).join(' & ')}`, ...scoredEntry.matchedSignals.filter((sig) => !sig.startsWith('Inhaltsthema:'))].slice(0, 3)
+                ? [
+                    `Thema: ${aiThemes.slice(0, 2).join(' & ')}`,
+                    ...scoredEntry.matchedSignals.filter((sig) => !sig.startsWith('Inhaltsthema:')),
+                  ].slice(0, 3)
                 : scoredEntry.matchedSignals,
             matchedThemes:
               aiThemes.length > 0
@@ -24934,8 +25097,8 @@ ${candidatesForAi}`;
                   ? scoredEntry.matchedThemes
                   : fallbackEntry?.matchedThemes,
             matchedReferenceTitles:
-              aiRefs.length > 0
-                ? aiRefs
+              compatibleAiRefs.length > 0
+                ? compatibleAiRefs
                 : scoredEntry.matchedReferenceTitles.length > 0
                   ? scoredEntry.matchedReferenceTitles
                   : fallbackEntry?.matchedReferenceTitles,
