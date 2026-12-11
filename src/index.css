@@ -637,6 +637,11 @@ html[data-custom-theme='design2'] .border-slate-700\/90 {
   contain-intrinsic-size: 210px 350px;
 }
 
+html:not([data-is-tv='true']) [data-dp-home-section='true'] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 340px;
+}
+
 html[data-is-tv='true'] .mc-card-perf {
   content-visibility: visible;
   contain: layout style paint;

@@ -1566,6 +1566,12 @@ function toPublicNasConnection(record: StoredNasConnection) {
   };
 }
 
+const jsonStoreRevisions = new Map<string, number>();
+
+function getJsonStoreRevision(filename: string): number {
+  return jsonStoreRevisions.get(filename) ?? 0;
+}
+
 const nasStore = createNasJsonStore(NAS_DATA_DIR, {
   onBackupRestored: (filename, source) => {
     try {
@@ -1587,6 +1593,7 @@ const nasStore = createNasJsonStore(NAS_DATA_DIR, {
     }
   },
   onAfterWrite: (filename) => {
+    jsonStoreRevisions.set(filename, (jsonStoreRevisions.get(filename) ?? 0) + 1);
     if (cloudAutoSyncReady && !isUpdatingCloudVault && USER_DATA_FILES.has(filename)) {
       scheduleAutoCloudVaultEncryption(filename);
     }
@@ -1599,6 +1606,10 @@ function ensureNasDataDir(): void {
 
 function readJsonFile<T>(filename: string, fallback: T): T {
   return nasStore.readJsonFile<T>(filename, fallback);
+}
+
+function readJsonFileReadonly<T>(filename: string, fallback: T): T {
+  return nasStore.readJsonFileReadonly<T>(filename, fallback);
 }
 
 function writeJsonAtomic(filename: string, data: unknown, options: WriteJsonOptions = {}): void {
@@ -6707,9 +6718,11 @@ function buildNasEpisodesForSeries(
 // NAS Library + Watch States
 app.get('/api/nas/library', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
-  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
-  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
-  const watchlist = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+  const catalog = readJsonFileReadonly<NasLibraryRecord[]>('catalog.json', []);
+  const history = readJsonFileReadonly<{ watches: WatchHistoryEntry[] }>('history.json', {
+    watches: [],
+  });
+  const watchlist = readJsonFileReadonly<WatchlistStore>('watchlist.json', { users: {} });
   const userWatchlistSet = new Set(watchlist.users[username] ?? []);
   const userRatingsMap = getUserRatingsMap(username);
 
@@ -14437,32 +14450,53 @@ function syncFilmStartAlerts(username: string, fetchWarning: string | null = nul
   };
 }
 
+let filmStartsBgRefreshPromise: Promise<void> | null = null;
+
 app.get('/api/nas/filmstarts', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
-  const existing = readJsonFile<FilmStartsStore>('film_starts.json', {
+  const existing = readJsonFileReadonly<FilmStartsStore>('film_starts.json', {
     releases: [],
     sources: [],
     lastFetchedAt: null,
     fetchMethod: 'cache',
   });
 
-  // Beim ersten Öffnen, falls Cache > 6h alt oder noch nicht mind. 6 Wochen abdeckt -> automatisch live laden
+  // Beim ersten Öffnen (leerer Cache) synchron laden; sonst Cache sofort ausliefern und im Hintergrund aktualisieren
   const cacheAgeMs = existing.lastFetchedAt
     ? Date.now() - Date.parse(existing.lastFetchedAt)
     : Number.POSITIVE_INFINITY;
   const lacksExtendedRange = !hasExtendedFilmStartsCoverage(existing.releases);
-  let fetchWarning: string | null = null;
-
-  if (
+  const needsRefresh =
     existing.releases.length === 0 ||
     Number.isNaN(cacheAgeMs) ||
     cacheAgeMs > 6 * 60 * 60 * 1000 ||
-    lacksExtendedRange
-  ) {
-    try {
-      await fetchAndPersistFilmStartsFromInternet();
-    } catch (err) {
-      fetchWarning = err instanceof Error ? err.message : 'Internet-Abruf fehlgeschlagen.';
+    lacksExtendedRange;
+
+  let fetchWarning: string | null = null;
+
+  if (needsRefresh) {
+    const startRefresh = () => {
+      if (!filmStartsBgRefreshPromise) {
+        filmStartsBgRefreshPromise = fetchAndPersistFilmStartsFromInternet()
+          .then(() => undefined)
+          .finally(() => {
+            filmStartsBgRefreshPromise = null;
+          });
+      }
+      return filmStartsBgRefreshPromise;
+    };
+
+    if (existing.releases.length === 0) {
+      try {
+        await Promise.race([
+          startRefresh(),
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      } catch (err) {
+        fetchWarning = err instanceof Error ? err.message : 'Internet-Abruf fehlgeschlagen.';
+      }
+    } else {
+      void startRefresh().catch(() => null);
     }
   }
 
@@ -18206,47 +18240,84 @@ interface RemoteVolumeTelemetry {
 
 let cachedRemoteVolumeAt = 0;
 let cachedRemoteVolumeStats: RemoteVolumeTelemetry | null = null;
+let remoteVolumeRefreshInFlight: Promise<RemoteVolumeTelemetry | null> | null = null;
 
-async function resolveRemoteNasVolumeTelemetry(username?: string): Promise<RemoteVolumeTelemetry | null> {
-  const saved = readJsonFile<RemoteVolumeTelemetry>('nas_volume_telemetry.json', {});
+async function resolveRemoteNasVolumeTelemetry(
+  username?: string,
+  options?: { forceRefresh?: boolean }
+): Promise<RemoteVolumeTelemetry | null> {
+  const saved = readJsonFileReadonly<RemoteVolumeTelemetry>('nas_volume_telemetry.json', {});
   const now = Date.now();
-  if (cachedRemoteVolumeStats && now - cachedRemoteVolumeAt < 30_000) {
+  const hasSavedBytes = Boolean(saved.totalBytes || saved.scannedTotalBytes);
+  if (!options?.forceRefresh && cachedRemoteVolumeStats && now - cachedRemoteVolumeAt < 60_000) {
     return { ...saved, ...cachedRemoteVolumeStats };
   }
-  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
-  const activeConn =
-    (username ? connStore.users[username] : undefined) ??
-    Object.values(connStore.users).find((c) => Boolean(c?.host && (c.encryptedSecret || c.encryptedFritzSecret)));
-  if (activeConn?.host && (activeConn.encryptedSecret || activeConn.encryptedFritzSecret)) {
-    const connHost = cleanHostInput(activeConn.host).hostname;
-    const connSecret = decryptNasSecret(activeConn.encryptedSecret || activeConn.encryptedFritzSecret);
-    if (connHost && connSecret) {
-      const vol = await getSmbVolumeStats({
-        host: connHost,
-        port: activeConn.protocol === 'smb' ? sanitizeSmbPort(activeConn.port) : 445,
-        shareOrPath: activeConn.shareOrPath || (activeConn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
-        username: activeConn.username || activeConn.fritzUsername || '',
-        password: connSecret,
-        domainOrWorkgroup: activeConn.domainOrWorkgroup,
-      }).catch(() => null);
-      if (vol?.ok && vol.totalBytes > 0) {
-        const merged: RemoteVolumeTelemetry = {
-          ...saved,
-          totalBytes: vol.totalBytes,
-          freeBytes: vol.freeBytes,
-          usedBytes: vol.usedBytes,
-          volumeSource: vol.source || 'smb2_query_info',
-          shareName: vol.shareName,
-          measuredAt: new Date().toISOString(),
-        };
-        cachedRemoteVolumeStats = merged;
-        cachedRemoteVolumeAt = now;
-        writeJsonAtomic('nas_volume_telemetry.json', merged);
-        return merged;
+  const triggerRefresh = (): Promise<RemoteVolumeTelemetry | null> => {
+    if (remoteVolumeRefreshInFlight) return remoteVolumeRefreshInFlight;
+    remoteVolumeRefreshInFlight = (async () => {
+      try {
+        const connStore = readJsonFileReadonly<NasConnectionsStore>('nas_connections.json', {
+          users: {},
+        });
+        const activeConn =
+          (username ? connStore.users[username] : undefined) ??
+          Object.values(connStore.users).find((c) =>
+            Boolean(c?.host && (c.encryptedSecret || c.encryptedFritzSecret))
+          );
+        if (activeConn?.host && (activeConn.encryptedSecret || activeConn.encryptedFritzSecret)) {
+          const connHost = cleanHostInput(activeConn.host).hostname;
+          const connSecret = decryptNasSecret(
+            activeConn.encryptedSecret || activeConn.encryptedFritzSecret
+          );
+          if (connHost && connSecret) {
+            const vol = await getSmbVolumeStats({
+              host: connHost,
+              port: activeConn.protocol === 'smb' ? sanitizeSmbPort(activeConn.port) : 445,
+              shareOrPath:
+                activeConn.shareOrPath ||
+                (activeConn.protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+              username: activeConn.username || activeConn.fritzUsername || '',
+              password: connSecret,
+              domainOrWorkgroup: activeConn.domainOrWorkgroup,
+            }).catch(() => null);
+            if (vol?.ok && vol.totalBytes > 0) {
+              const merged: RemoteVolumeTelemetry = {
+                ...saved,
+                totalBytes: vol.totalBytes,
+                freeBytes: vol.freeBytes,
+                usedBytes: vol.usedBytes,
+                volumeSource: vol.source || 'smb2_query_info',
+                shareName: vol.shareName,
+                measuredAt: new Date().toISOString(),
+              };
+              cachedRemoteVolumeStats = merged;
+              cachedRemoteVolumeAt = Date.now();
+              writeJsonAtomic('nas_volume_telemetry.json', merged);
+              return merged;
+            }
+          }
+        }
+        return null;
+      } finally {
+        remoteVolumeRefreshInFlight = null;
       }
+    })();
+    return remoteVolumeRefreshInFlight;
+  };
+
+  if (!options?.forceRefresh && hasSavedBytes) {
+    if (now - cachedRemoteVolumeAt >= 60_000) {
+      void triggerRefresh().catch(() => null);
     }
+    return saved;
   }
-  return saved.totalBytes || saved.scannedTotalBytes ? saved : null;
+
+  const fresh = await Promise.race([
+    triggerRefresh(),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+  ]);
+  if (fresh) return fresh;
+  return hasSavedBytes ? saved : null;
 }
 
 function buildNasStorageStats(remoteTelemetry?: RemoteVolumeTelemetry | null) {
@@ -19356,7 +19427,10 @@ app.post('/api/nas/network/port-scan', async (req: Request, res: Response) => {
 });
 
 app.get('/api/nas/storage', requireNasAuth, async (req: AuthedRequest, res: Response) => {
-  const remoteTelemetry = await resolveRemoteNasVolumeTelemetry(req.nasUsername).catch(() => null);
+  const forceRefresh = req.query.refresh === '1';
+  const remoteTelemetry = await resolveRemoteNasVolumeTelemetry(req.nasUsername, {
+    forceRefresh,
+  }).catch(() => null);
   res.json(buildNasStorageStats(remoteTelemetry));
 });
 
@@ -24712,16 +24786,64 @@ function computeRecencyMultiplier(
   return 0.65;
 }
 
+const recommendationsPayloadCache = new Map<
+  string,
+  { signature: string; createdAtMs: number; payload: Record<string, unknown> }
+>();
+const recommendationsInFlight = new Map<string, Promise<Record<string, unknown>>>();
+const RECOMMENDATIONS_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function buildRecommendationsCacheSignature(username: string): string {
+  const fsk = getUserFskLimit(username);
+  return [
+    username,
+    fsk,
+    getJsonStoreRevision('catalog.json'),
+    getJsonStoreRevision('history.json'),
+    getJsonStoreRevision('ratings.json'),
+    getJsonStoreRevision('favorites.json'),
+    getJsonStoreRevision('watchlist.json'),
+    getJsonStoreRevision('collections.json'),
+    getJsonStoreRevision('behavior.json'),
+    getJsonStoreRevision('preferences.json'),
+    getJsonStoreRevision('users.json'),
+  ].join('|');
+}
+
 // Enten-Assistent AI-Empfehlungen basierend auf tiefer Inhalts-, Themen-, Verhaltens- & Bewertungsanalyse (0–3 Sterne)
 app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
-  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
-  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
-  const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
-  const watchlistStore = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
-  const collectionsStore = readJsonFile<CollectionsStore>('collections.json', { users: {} });
-  const behaviorStore = readJsonFile<BehaviorStore>('behavior.json', { users: {} });
-  const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const forceRefresh = req.query.refresh === '1';
+  const signature = buildRecommendationsCacheSignature(username);
+  const nowMs = Date.now();
+  const cached = recommendationsPayloadCache.get(username);
+  if (
+    !forceRefresh &&
+    cached &&
+    cached.signature === signature &&
+    nowMs - cached.createdAtMs < RECOMMENDATIONS_CACHE_TTL_MS
+  ) {
+    res.json(cached.payload);
+    return;
+  }
+
+  const existingPromise = !forceRefresh ? recommendationsInFlight.get(username) : undefined;
+  if (existingPromise) {
+    const payload = await existingPromise;
+    res.json(payload);
+    return;
+  }
+
+  const computePromise = (async (): Promise<Record<string, unknown>> => {
+  const catalog = readJsonFileReadonly<NasLibraryRecord[]>('catalog.json', []);
+  const history = readJsonFileReadonly<{ watches: WatchHistoryEntry[] }>('history.json', {
+    watches: [],
+  });
+  const favs = readJsonFileReadonly<FavoritesStore>('favorites.json', { users: {} });
+  const watchlistStore = readJsonFileReadonly<WatchlistStore>('watchlist.json', { users: {} });
+  const collectionsStore = readJsonFileReadonly<CollectionsStore>('collections.json', { users: {} });
+  const behaviorStore = readJsonFileReadonly<BehaviorStore>('behavior.json', { users: {} });
+  const prefsStore = readJsonFileReadonly<PreferencesStore>('preferences.json', { users: {} });
   const userPrefs = sanitizePreferences(prefsStore.users[username]);
   const assistantToneStyle = normalizeDuckAssistantToneStyle(userPrefs.duckAssistantToneStyle);
   const assistantOpeningWord = normalizeDuckAssistantOpeningWord(userPrefs.duckAssistantOpeningWord);
@@ -25224,46 +25346,51 @@ ${candidatesForAi}`;
             ? 'einfühlsam, warmherzig und unterstützend zusammenfassen, was den Sehverlauf und die persönlichen Vorlieben besonders ausmacht (auch frühe Abbrüche als völlig verständliche Geschmackswahl annehmen), und ermutigend erklären, wie die Empfehlungen stimmungsvoll daran anknüpfen. WICHTIGE VERBOTE FÜR "duckSummary": Nenne KEINE Anzahl bewerteter Titel, KEINE Sehdauer/Stunden, KEINE Uhrzeiten/Zeitpunkte ("wann geschaut") und KEINE Zahlen zur Aufteilung ("3 Filme und 3 Serien", "6 Titel" o. Ä.).'
             : 'charmant, mit feinem Witz und einer Prise trockenem/schwarzem Humor zusammenfassen, was bei der Analyse des Sehverhaltens, der Taten und der inhaltlichen Themen herausgekommen ist und welche Art von stimmigen Empfehlungen du deshalb servierst. WICHTIGE VERBOTE FÜR "duckSummary": Nenne KEINE Anzahl bewerteter Titel, KEINE Sehdauer/Stunden, KEINE Uhrzeiten/Zeitpunkte ("wann geschaut") und KEINE Zahlen zur Aufteilung ("3 Filme und 3 Serien", "6 Titel" o. Ä.).';
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            `Du bist der EntenCenter Empfehlungs-Analyst. Analysiere Inhaltsangaben, Episodeninhalte, Epochen/Erzählwelten, Tonalität und echte Nutzer-Taten (Durchschauen, aktives Weiterschauen, frühes Abbrechen, Merkliste, Sammlungen, Suchanfragen, 0–3★ Bewertungen). WICHTIGSTE REGEL: Strenger Widerspruchsabgleich! Empfiehl NIEMALS Science-Fiction auf Basis einer Historienserie (oder umgekehrt) und NIEMALS Horror auf Basis einer Komödie (oder umgekehrt). Verknüpfe in "matchedReferenceTitles" und "reason" nur wirklich welt- und tonkompatible Vergleichstitel, und nutze niemals früh abgebrochene oder 0★-Titel als positives Vorbild. Wähle bis zu 6 IDs aus dem Kandidatenpool (nichts erfinden). Liefere im JSON-Schema: (1) "duckSummary": 2–3 prägnante, informative deutsche Sätze, ${duckSummaryOpeningInstruction} und ${duckSummaryToneInstruction} (2) "contentProfileSummary": 1–2 Sätze rein über die wiederkehrenden Story-Themen, Schauplätze, Epochen und Konflikte in den konsequent geschauten Inhalten; (3) "narrativeThemes": 3–5 konkrete, prägnante deutsche Themen-Stichworte aus den Inhalten (keine bloßen Genrenamen!); (4) "recommendedItems": geordnet bis zu 6 gewählte mediaIds mit "matchedThemes" (1–3 passende Themen), "matchedReferenceTitles" (1–2 wirklich kompatible gesehene Vergleichstitel) und "reason" (1–2 Sätze, die konkret auf die Handlung/Themen des empfohlenen Titels UND die stimmige inhaltliche Brücke eingehen).`,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              duckSummary: { type: Type.STRING },
-              contentProfileSummary: { type: Type.STRING },
-              narrativeThemes: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              recommendedItems: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    mediaId: { type: Type.STRING },
-                    reason: { type: Type.STRING },
-                    matchedThemes: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            systemInstruction:
+              `Du bist der EntenCenter Empfehlungs-Analyst. Analysiere Inhaltsangaben, Episodeninhalte, Epochen/Erzählwelten, Tonalität und echte Nutzer-Taten (Durchschauen, aktives Weiterschauen, frühes Abbrechen, Merkliste, Sammlungen, Suchanfragen, 0–3★ Bewertungen). WICHTIGSTE REGEL: Strenger Widerspruchsabgleich! Empfiehl NIEMALS Science-Fiction auf Basis einer Historienserie (oder umgekehrt) und NIEMALS Horror auf Basis einer Komödie (oder umgekehrt). Verknüpfe in "matchedReferenceTitles" und "reason" nur wirklich welt- und tonkompatible Vergleichstitel, und nutze niemals früh abgebrochene oder 0★-Titel als positives Vorbild. Wähle bis zu 6 IDs aus dem Kandidatenpool (nichts erfinden). Liefere im JSON-Schema: (1) "duckSummary": 2–3 prägnante, informative deutsche Sätze, ${duckSummaryOpeningInstruction} und ${duckSummaryToneInstruction} (2) "contentProfileSummary": 1–2 Sätze rein über die wiederkehrenden Story-Themen, Schauplätze, Epochen und Konflikte in den konsequent geschauten Inhalten; (3) "narrativeThemes": 3–5 konkrete, prägnante deutsche Themen-Stichworte aus den Inhalten (keine bloßen Genrenamen!); (4) "recommendedItems": geordnet bis zu 6 gewählte mediaIds mit "matchedThemes" (1–3 passende Themen), "matchedReferenceTitles" (1–2 wirklich kompatible gesehene Vergleichstitel) und "reason" (1–2 Sätze, die konkret auf die Handlung/Themen des empfohlenen Titels UND die stimmige inhaltliche Brücke eingehen).`,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                duckSummary: { type: Type.STRING },
+                contentProfileSummary: { type: Type.STRING },
+                narrativeThemes: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                recommendedItems: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      mediaId: { type: Type.STRING },
+                      reason: { type: Type.STRING },
+                      matchedThemes: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      matchedReferenceTitles: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
                     },
-                    matchedReferenceTitles: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
-                    },
+                    required: ['mediaId', 'reason'],
                   },
-                  required: ['mediaId', 'reason'],
                 },
               },
+              required: ['duckSummary', 'recommendedItems'],
             },
-            required: ['duckSummary', 'recommendedItems'],
           },
-        },
-      });
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Gemini recommendation timeout')), 4500)
+        ),
+      ]);
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         duckSummary?: string;
@@ -25409,7 +25536,7 @@ ${candidatesForAi}`;
     }
   }
 
-  res.json({
+  const payload: Record<string, unknown> = {
     ...localResult.recommendation,
     duckSummary,
     source,
@@ -25420,7 +25547,24 @@ ${candidatesForAi}`;
       contentProfileSummary,
     },
     items: recommendedOutputItems,
+  };
+  recommendationsPayloadCache.set(username, {
+    signature,
+    createdAtMs: Date.now(),
+    payload,
   });
+  return payload;
+  })();
+
+  recommendationsInFlight.set(username, computePromise);
+  try {
+    const payload = await computePromise;
+    res.json(payload);
+  } finally {
+    if (recommendationsInFlight.get(username) === computePromise) {
+      recommendationsInFlight.delete(username);
+    }
+  }
 });
 
 // "Frag die Ente" — Komplexe KI- & Sprachsuche + Watchlist-/Playlist-Kuration über das gesamte NAS-Archiv

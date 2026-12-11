@@ -408,6 +408,21 @@ export function createNasJsonStore(dataDir: string, hooks: NasJsonStoreHooks = {
     hooks.onAfterWrite?.(cleanFilename);
   }
 
+  function readJsonFileReadonly<T>(filename: string, fallback: T): T {
+    const filePath = getFilePath(filename);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      return readJsonFile<T>(filename, fallback);
+    }
+    const cached = jsonFileCache.get(filename);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.data as T;
+    }
+    return readJsonFile<T>(filename, fallback);
+  }
+
   return {
     ensureDirs,
     getFilePath,
@@ -415,6 +430,7 @@ export function createNasJsonStore(dataDir: string, hooks: NasJsonStoreHooks = {
     hasValidBackup,
     isStoreDefinitelyMissing,
     readJsonFile,
+    readJsonFileReadonly,
     writeJsonAtomic,
   };
 }

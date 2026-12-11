@@ -3531,80 +3531,92 @@ export default function App() {
           provisionedForHost?.backendPath ||
           '/EntenCenter-Backend';
         const initialCollections = readLocalBridgeCollections();
-        const initialBridgeHistory = syncBridgeWatchHistoryFromItems(catalogWithPersistedState, {
-          username: currentBridgeUsername,
-          markMissingAsDeleted: true,
-        });
         libraryItemsRef.current = initialBridgeItems;
         setLibraryItems(initialBridgeItems);
         setNasCatalogCount(initialBridgeItems.length);
         setNasMountPath(initialMountPath);
         setSavedCollections(initialCollections);
-        setNasStorage(buildBridgeStorageStats(initialBridgeItems, initialMountPath));
-        setStatistics(buildBridgeStatistics(initialBridgeItems, initialBridgeHistory));
-        setRecommendations(buildBridgeRecommendations(initialBridgeItems, initialCollections));
         setSyncMode(readStoredBridgeSyncMode());
+        setLoadingData(false);
+
         const currentBridgeRole = userRoleRef.current ?? buf?.user?.role ?? null;
         const isBridgeAdmin = currentBridgeRole === 'admin';
-        const cachedAdminBroadcasts = readBridgeAdminBroadcasts();
-        if (cachedAdminBroadcasts.length > 0) {
-          applyBridgeAdminBroadcastsToNotifications(cachedAdminBroadcasts);
-        }
-        let nextBridgeNotifications = consolidateBridgeUnreadNasAddedNotifications();
-        if (isBridgeAdmin) {
-          const cachedErrorReports = readBridgeAdminErrorReports();
-          if (cachedErrorReports.length > 0) {
-            nextBridgeNotifications = applyBridgeErrorReportsToNotifications(cachedErrorReports);
-          }
-        } else {
-          nextBridgeNotifications = nextBridgeNotifications.filter(
-            (n) =>
-              (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
-              n.reportedBy === currentBridgeUsername
-          );
-        }
-        setNotifications(nextBridgeNotifications);
-
         const prefsNow = readStoredPreferences();
         const calScopes = resolveCalendarNotificationSettings(prefsNow);
         const filmMode = prefsNow.filmNotificationMode ?? 'favorites';
-        const cachedCal = readCachedSeriesCalendarBridge(initialBridgeItems, calScopes);
-        if (cachedCal.releases.length > 0) {
-          applySeriesCalendarPayload(cachedCal);
-        }
-        const cachedFilms = readCachedFilmstartsBridge(initialBridgeItems, filmMode);
-        if (cachedFilms) {
-          applyFilmStartsPayload(cachedFilms);
-        }
-        setLoadingData(false);
 
-        // Live-Internet-Daten (Filmstarts, Serienkalender & Inhaltsanreicherung) im Hintergrund laden
-        if (
-          !batterySaverPauseSyncRef.current ||
-          cachedCal.releases.length === 0 ||
-          !hasExtendedSeriesCalendarCoverage(cachedCal.releases)
-        ) {
-          void fetchLiveSeriesCalendarBridge(initialBridgeItems, calScopes)
-            .then((liveCal) => {
-              if (liveCal.releases.length > 0) {
-                applySeriesCalendarPayload(liveCal);
-              }
+        // Sekundäre Berechnungen (Statistiken, Enten-Empfehlungen, Verlaufssync, Cache-Kalender)
+        // direkt nach dem ersten Frame ausführen, damit die Startseite sofort aufgebaut wird.
+        window.setTimeout(() => {
+          const initialBridgeHistory = syncBridgeWatchHistoryFromItems(catalogWithPersistedState, {
+            username: currentBridgeUsername,
+            markMissingAsDeleted: true,
+          });
+          setNasStorage(buildBridgeStorageStats(initialBridgeItems, initialMountPath));
+          setStatistics(buildBridgeStatistics(initialBridgeItems, initialBridgeHistory));
+          setRecommendations(
+            buildBridgeRecommendations(initialBridgeItems, initialCollections, initialBridgeHistory, {
+              toneStyle: prefsNow.duckAssistantToneStyle,
+              openingWord: prefsNow.duckAssistantOpeningWord,
             })
-            .catch(() => null);
-        }
-        if (
-          !batterySaverPauseSyncRef.current ||
-          !cachedFilms ||
-          !hasExtendedFilmStartsCoverage(cachedFilms.releases)
-        ) {
-          setFilmStartsLoading(true);
-          void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
-            .then((liveFilms) => {
-              applyFilmStartsPayload(liveFilms);
-            })
-            .catch(() => null)
-            .finally(() => setFilmStartsLoading(false));
-        }
+          );
+
+          const cachedAdminBroadcasts = readBridgeAdminBroadcasts();
+          if (cachedAdminBroadcasts.length > 0) {
+            applyBridgeAdminBroadcastsToNotifications(cachedAdminBroadcasts);
+          }
+          let nextBridgeNotifications = consolidateBridgeUnreadNasAddedNotifications();
+          if (isBridgeAdmin) {
+            const cachedErrorReports = readBridgeAdminErrorReports();
+            if (cachedErrorReports.length > 0) {
+              nextBridgeNotifications = applyBridgeErrorReportsToNotifications(cachedErrorReports);
+            }
+          } else {
+            nextBridgeNotifications = nextBridgeNotifications.filter(
+              (n) =>
+                (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
+                n.reportedBy === currentBridgeUsername
+            );
+          }
+          setNotifications(nextBridgeNotifications);
+
+          const cachedCal = readCachedSeriesCalendarBridge(initialBridgeItems, calScopes);
+          if (cachedCal.releases.length > 0) {
+            applySeriesCalendarPayload(cachedCal);
+          }
+          const cachedFilms = readCachedFilmstartsBridge(initialBridgeItems, filmMode);
+          if (cachedFilms) {
+            applyFilmStartsPayload(cachedFilms);
+          }
+
+          // Live-Internet-Daten (Filmstarts & Serienkalender) im Hintergrund laden
+          if (
+            !batterySaverPauseSyncRef.current ||
+            cachedCal.releases.length === 0 ||
+            !hasExtendedSeriesCalendarCoverage(cachedCal.releases)
+          ) {
+            void fetchLiveSeriesCalendarBridge(initialBridgeItems, calScopes)
+              .then((liveCal) => {
+                if (liveCal.releases.length > 0) {
+                  applySeriesCalendarPayload(liveCal);
+                }
+              })
+              .catch(() => null);
+          }
+          if (
+            !batterySaverPauseSyncRef.current ||
+            !cachedFilms ||
+            !hasExtendedFilmStartsCoverage(cachedFilms.releases)
+          ) {
+            setFilmStartsLoading(true);
+            void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
+              .then((liveFilms) => {
+                applyFilmStartsPayload(liveFilms);
+              })
+              .catch(() => null)
+              .finally(() => setFilmStartsLoading(false));
+          }
+        }, 0);
 
         const triggerBridgeCatalogEnrichment = (
           sourceItems: NasMediaItem[],
@@ -3849,8 +3861,24 @@ export default function App() {
                   }
                 }
                 latestItems = decorateBridgeItems(reconciled);
-                libraryItemsRef.current = latestItems;
-                setLibraryItems(latestItems);
+                const prevSig = computeLibraryStateSignature(libraryItemsRef.current);
+                const nextSig = computeLibraryStateSignature(latestItems);
+                if (nextSig !== prevSig) {
+                  libraryItemsRef.current = latestItems;
+                  setLibraryItems(latestItems);
+                  setNasCatalogCount(latestItems.length);
+                  const localHistorySynced = syncBridgeWatchHistoryFromItems(latestItems, {
+                    username: effectiveUsername,
+                    markMissingAsDeleted: true,
+                  });
+                  setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
+                  setStatistics(buildBridgeStatistics(latestItems, localHistorySynced));
+                  setRecommendations(
+                    buildBridgeRecommendations(latestItems, savedCollectionsRef.current)
+                  );
+                } else {
+                  setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
+                }
               }
               const safeBridgeUser =
                 effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
@@ -3858,12 +3886,6 @@ export default function App() {
                 username: effectiveUsername,
                 markMissingAsDeleted: true,
               });
-              setNasCatalogCount(latestItems.length);
-              setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
-              setStatistics(buildBridgeStatistics(latestItems, localHistorySynced));
-              setRecommendations(
-                buildBridgeRecommendations(latestItems, savedCollectionsRef.current)
-              );
               triggerBridgeCatalogEnrichment(latestItems, discovered.backendPath);
               void readFileFromNasBridge({
                 ...bridgeTargetForLoad,
@@ -4082,66 +4104,48 @@ export default function App() {
       }
       if (!silent) {
         setLoadingData(true);
-        void loadFilmStarts(activeToken);
       }
       const headers = { Authorization: `Bearer ${activeToken}` };
       try {
-        const [
-          libRes,
-          calRes,
-          statRes,
-          syncRes,
-          recRes,
-          prefRes,
-          storageRes,
-          colRes,
-          connRes,
-          statusRes,
-          playlistsRes,
-        ] = await Promise.all([
-          fetch('/api/nas/library', { headers, cache: 'no-store' }),
-          watchStateOnly
-            ? Promise.resolve(null)
-            : fetch('/api/nas/calendar', { headers, cache: 'no-store' }),
-          fetch('/api/nas/statistics', { headers, cache: 'no-store' }),
-          watchStateOnly
-            ? Promise.resolve(null)
-            : fetch('/api/nas/sync/settings', { headers, cache: 'no-store' }),
-          fetch('/api/nas/recommendations', { headers, cache: 'no-store' }),
-          watchStateOnly
-            ? Promise.resolve(null)
-            : fetch('/api/nas/preferences', { headers, cache: 'no-store' }),
-          watchStateOnly
-            ? Promise.resolve(null)
-            : fetch('/api/nas/storage', { headers, cache: 'no-store' }),
-          watchStateOnly
-            ? Promise.resolve(null)
-            : fetch('/api/nas/collections', { headers, cache: 'no-store' }),
-          watchStateOnly
-            ? Promise.resolve(null)
-            : fetch('/api/nas/connection', { headers, cache: 'no-store' }),
-          fetch('/api/nas/status', { headers, cache: 'no-store' }),
-          watchStateOnly
-            ? Promise.resolve(null)
-            : fetch('/api/nas/playlists', { headers, cache: 'no-store' }).catch(() => null),
-        ]);
+        // Kritischen Katalog-Abruf und alle Hintergrund-Endpunkte gleichzeitig starten,
+        // aber die Startseite SOFORT rendern, sobald /api/nas/library vorliegt.
+        const libPromise = fetch('/api/nas/library', { headers, cache: 'no-store' });
+        const statusPromise = fetch('/api/nas/status', { headers, cache: 'no-store' }).catch(
+          () => null
+        );
+        const prefPromise = watchStateOnly
+          ? Promise.resolve(null)
+          : fetch('/api/nas/preferences', { headers, cache: 'no-store' }).catch(() => null);
+        const statPromise = fetch('/api/nas/statistics', { headers, cache: 'no-store' }).catch(
+          () => null
+        );
+        const recPromise = fetch('/api/nas/recommendations', { headers, cache: 'no-store' }).catch(
+          () => null
+        );
+        const calPromise = watchStateOnly
+          ? Promise.resolve(null)
+          : fetch('/api/nas/calendar', { headers, cache: 'no-store' }).catch(() => null);
+        const syncPromise = watchStateOnly
+          ? Promise.resolve(null)
+          : fetch('/api/nas/sync/settings', { headers, cache: 'no-store' }).catch(() => null);
+        const storagePromise = watchStateOnly
+          ? Promise.resolve(null)
+          : fetch('/api/nas/storage', { headers, cache: 'no-store' }).catch(() => null);
+        const colPromise = watchStateOnly
+          ? Promise.resolve(null)
+          : fetch('/api/nas/collections', { headers, cache: 'no-store' }).catch(() => null);
+        const connPromise = watchStateOnly
+          ? Promise.resolve(null)
+          : fetch('/api/nas/connection', { headers, cache: 'no-store' }).catch(() => null);
+        const playlistsPromise = watchStateOnly
+          ? Promise.resolve(null)
+          : fetch('/api/nas/playlists', { headers, cache: 'no-store' }).catch(() => null);
 
-        if (statusRes.ok) {
-          const statusPayload = (await statusRes.json().catch(() => null)) as {
-            catalogUpdatedAt?: string | null;
-            historyUpdatedAt?: string | null;
-            preferencesUpdatedAt?: string | null;
-          } | null;
-          if (statusPayload?.catalogUpdatedAt) {
-            lastKnownCatalogUpdatedAtRef.current = statusPayload.catalogUpdatedAt;
-          }
-          if (statusPayload?.historyUpdatedAt) {
-            lastKnownHistoryUpdatedAtRef.current = statusPayload.historyUpdatedAt;
-          }
-          if (statusPayload?.preferencesUpdatedAt) {
-            lastKnownPreferencesUpdatedAtRef.current = statusPayload.preferencesUpdatedAt;
-          }
+        if (!silent) {
+          void loadFilmStarts(activeToken);
         }
+
+        const libRes = await libPromise;
 
         if (wasFreshLogin && !libRes.ok && (libRes.status === 401 || libRes.status >= 500)) {
           abortToNasConfigLogin(
@@ -4152,37 +4156,23 @@ export default function App() {
           return;
         }
 
-        if (connRes && connRes.ok) {
-          const connPayload = (await connRes.json().catch(() => null)) as {
-            connection?: NasConnectionConfig;
-          } | null;
-          if (connPayload?.connection) {
-            activeServerNasConnectionRef.current = connPayload.connection;
-            void saveActiveNasProfile({
-              authMode: 'server',
-              serverUrl: getNasBaseUrl(),
-              nasConnection: connPayload.connection,
-              preserveExistingSecrets: true,
-            });
+        const tokenSuffix = `token=${encodeURIComponent(activeToken)}`;
+        const withToken = (rawUrl?: string) => {
+          if (!rawUrl) return undefined;
+          const resolved = resolveNasUrl(rawUrl);
+          return `${resolved}${resolved.includes('?') ? '&' : '?'}${tokenSuffix}`;
+        };
+        const resolveCoverWithToken = (rawUrl?: string) => {
+          if (!rawUrl) return undefined;
+          if (rawUrl.startsWith('/assets/')) return rawUrl;
+          if (/^https?:\/\//i.test(rawUrl) && !rawUrl.includes('/api/nas/')) {
+            return rawUrl;
           }
-        }
+          return withToken(rawUrl);
+        };
 
         if (libRes.ok) {
           const libData = (await libRes.json()) as { items: ServerLibraryItem[] };
-          const tokenSuffix = `token=${encodeURIComponent(activeToken)}`;
-          const withToken = (rawUrl?: string) => {
-            if (!rawUrl) return undefined;
-            const resolved = resolveNasUrl(rawUrl);
-            return `${resolved}${resolved.includes('?') ? '&' : '?'}${tokenSuffix}`;
-          };
-          const resolveCoverWithToken = (rawUrl?: string) => {
-            if (!rawUrl) return undefined;
-            if (rawUrl.startsWith('/assets/')) return rawUrl;
-            if (/^https?:\/\//i.test(rawUrl) && !rawUrl.includes('/api/nas/')) {
-              return rawUrl;
-            }
-            return withToken(rawUrl);
-          };
           const mappedItems: NasMediaItem[] = libData.items.map((item) => {
             const resolvedCustomCover = resolveCoverWithToken(item.customCoverUrl);
             const resolvedItemCover = resolveCoverWithToken(item.coverUrl);
@@ -4220,6 +4210,9 @@ export default function App() {
             setLibraryItems(mappedItems);
           }
           hasLoadedInitialServerDataRef.current = true;
+          if (!silent) {
+            setLoadingData(false);
+          }
 
           // Sekundärer TMDB-Fetcher im Hintergrund für NAS-Einträge (nur Admin)
           if (
@@ -4297,10 +4290,53 @@ export default function App() {
                 .catch(() => null);
             }
           }
+        } else if (!silent) {
+          setLoadingData(false);
         }
 
-        if (calRes && calRes.ok) {
+        // Alle sekundären Endpunkte nicht-blockierend verarbeiten, sobald sie eintreffen
+        const isCurrentSession = () => lastSyncedSessionTokenRef.current === activeToken;
+
+        void statusPromise.then(async (statusRes) => {
+          if (!isCurrentSession() || !statusRes || !statusRes.ok) return;
+          const statusPayload = (await statusRes.json().catch(() => null)) as {
+            catalogUpdatedAt?: string | null;
+            historyUpdatedAt?: string | null;
+            preferencesUpdatedAt?: string | null;
+          } | null;
+          if (!isCurrentSession()) return;
+          if (statusPayload?.catalogUpdatedAt) {
+            lastKnownCatalogUpdatedAtRef.current = statusPayload.catalogUpdatedAt;
+          }
+          if (statusPayload?.historyUpdatedAt) {
+            lastKnownHistoryUpdatedAtRef.current = statusPayload.historyUpdatedAt;
+          }
+          if (statusPayload?.preferencesUpdatedAt) {
+            lastKnownPreferencesUpdatedAtRef.current = statusPayload.preferencesUpdatedAt;
+          }
+        });
+
+        void connPromise.then(async (connRes) => {
+          if (!isCurrentSession() || !connRes || !connRes.ok) return;
+          const connPayload = (await connRes.json().catch(() => null)) as {
+            connection?: NasConnectionConfig;
+          } | null;
+          if (!isCurrentSession()) return;
+          if (connPayload?.connection) {
+            activeServerNasConnectionRef.current = connPayload.connection;
+            void saveActiveNasProfile({
+              authMode: 'server',
+              serverUrl: getNasBaseUrl(),
+              nasConnection: connPayload.connection,
+              preserveExistingSecrets: true,
+            });
+          }
+        });
+
+        void calPromise.then(async (calRes) => {
+          if (!isCurrentSession() || !calRes || !calRes.ok) return;
           const calData = (await calRes.json()) as SeriesCalendarResponse;
+          if (!isCurrentSession()) return;
           applySeriesCalendarPayload(calData);
           const calAgeMs = calData.lastFetchedAt
             ? Date.now() - Date.parse(calData.lastFetchedAt)
@@ -4316,16 +4352,19 @@ export default function App() {
               headers,
             })
               .then(async (refreshRes) => {
-                if (!refreshRes.ok) return;
+                if (!isCurrentSession() || !refreshRes.ok) return;
                 const freshCal = (await refreshRes.json()) as SeriesCalendarResponse;
+                if (!isCurrentSession()) return;
                 applySeriesCalendarPayload(freshCal);
               })
               .catch(() => null);
           }
-        }
+        });
 
-        if (statRes.ok) {
+        void statPromise.then(async (statRes) => {
+          if (!isCurrentSession() || !statRes || !statRes.ok) return;
           const statData = (await statRes.json()) as WatchStatistics;
+          if (!isCurrentSession()) return;
           const nextStats: WatchStatistics = {
             ...statData,
             historyItems: statData.historyItems.map((entry) => ({
@@ -4343,56 +4382,77 @@ export default function App() {
             lastServerStatsSigRef.current = nextStatsSig;
             setStatistics(nextStats);
           }
-        }
+        });
 
-        if (recRes.ok) {
-          const recData = (await recRes.json()) as DuckRecommendationData;
-          const nextRecsSig = JSON.stringify(recData);
-          if (nextRecsSig !== lastServerRecsSigRef.current) {
-            lastServerRecsSigRef.current = nextRecsSig;
-            setRecommendations(recData);
-          }
+        if (!silent) {
+          setRecommendationsLoading(true);
         }
+        void recPromise
+          .then(async (recRes) => {
+            if (!isCurrentSession() || !recRes || !recRes.ok) return;
+            const recData = (await recRes.json()) as DuckRecommendationData;
+            if (!isCurrentSession()) return;
+            const nextRecsSig = JSON.stringify(recData);
+            if (nextRecsSig !== lastServerRecsSigRef.current) {
+              lastServerRecsSigRef.current = nextRecsSig;
+              setRecommendations(recData);
+            }
+          })
+          .finally(() => {
+            if (!silent && isCurrentSession()) {
+              setRecommendationsLoading(false);
+            }
+          });
 
-        if (prefRes && prefRes.ok) {
+        void prefPromise.then(async (prefRes) => {
+          if (!isCurrentSession() || !prefRes || !prefRes.ok) return;
           const prefData = (await prefRes.json()) as UserPreferences;
+          if (!isCurrentSession()) return;
           if (Date.now() - lastLocalPreferencesWriteMsRef.current >= 1500) {
             applyRemoteSyncedPreferences(prefData, prefData.updatedAt ?? null);
           }
-        }
+        });
 
-        if (storageRes && storageRes.ok) {
+        void storagePromise.then(async (storageRes) => {
+          if (!isCurrentSession() || !storageRes || !storageRes.ok) return;
           const storageData = (await storageRes.json()) as NasStorageStats;
+          if (!isCurrentSession()) return;
           setNasStorage(storageData);
-        }
+        });
 
-        if (colRes && colRes.ok) {
+        void colPromise.then(async (colRes) => {
+          if (!isCurrentSession() || !colRes || !colRes.ok) return;
           const colData = (await colRes.json()) as { collections: NasSavedCollection[] };
+          if (!isCurrentSession()) return;
           setSavedCollections(colData.collections ?? []);
-        }
+        });
 
-        if (playlistsRes && playlistsRes.ok) {
+        void playlistsPromise.then(async (playlistsRes) => {
+          if (!isCurrentSession() || !playlistsRes || !playlistsRes.ok) return;
           const plData = (await playlistsRes.json().catch(() => ({}))) as {
             playlists?: NasMusicPlaylist[];
           };
+          if (!isCurrentSession()) return;
           if (Array.isArray(plData.playlists)) {
             setMusicPlaylists(saveLocalMusicPlaylists(plData.playlists));
           }
-        }
+        });
 
-        if (syncRes && syncRes.ok) {
+        void syncPromise.then(async (syncRes) => {
+          if (!isCurrentSession() || !syncRes || !syncRes.ok) return;
           const syncData = (await syncRes.json()) as {
             syncMode: SyncMode;
             lastScanTimestamp: string | null;
             assistantAvatarUrl?: string;
           };
+          if (!isCurrentSession()) return;
           setSyncMode(syncData.syncMode);
           setLastScanTs(syncData.lastScanTimestamp);
           if (syncData.assistantAvatarUrl) {
             setAssistantAvatarUrl(resolveAssistantAvatarSrc(syncData.assistantAvatarUrl));
           }
 
-          // Automatisches Scannen beim Start ausführen, falls aktiviert (nur Admin & im Energiesparmodus pausiert)
+          // Automatisches Scannen im Hintergrund ausführen, ohne das Laden der Startseite zu blockieren
           if (
             userRoleRef.current === 'admin' &&
             !autoScannedSessionRef.current &&
@@ -4409,34 +4469,39 @@ export default function App() {
 
             autoScannedSessionRef.current = true;
             if (shouldScan) {
-              const autoRunRes = await fetch('/api/nas/sync/run', {
-                method: 'POST',
-                headers,
-              });
-              if (autoRunRes.ok) {
-                const autoData = (await autoRunRes.json()) as {
-                  lastScanTimestamp: string;
-                  alerts?: NasNotification[];
-                  newlyAddedCount?: number;
-                  discoveredFilesCount?: number;
-                  removedCount?: number;
-                  removedEpisodesCount?: number;
-                };
-                setLastScanTs(autoData.lastScanTimestamp);
-                if (Array.isArray(autoData.alerts)) {
-                  setNotifications(autoData.alerts);
-                }
-                if (
-                  (autoData.discoveredFilesCount ?? 0) > 0 ||
-                  (autoData.removedCount ?? 0) > 0 ||
-                  (autoData.removedEpisodesCount ?? 0) > 0
-                ) {
-                  void loadAllNasData(activeToken, { silent: true });
-                }
-              }
+              window.setTimeout(() => {
+                if (!isCurrentSession()) return;
+                void fetch('/api/nas/sync/run', {
+                  method: 'POST',
+                  headers,
+                })
+                  .then(async (autoRunRes) => {
+                    if (!isCurrentSession() || !autoRunRes.ok) return;
+                    const autoData = (await autoRunRes.json()) as {
+                      lastScanTimestamp: string;
+                      alerts?: NasNotification[];
+                      newlyAddedCount?: number;
+                      discoveredFilesCount?: number;
+                      removedCount?: number;
+                      removedEpisodesCount?: number;
+                    };
+                    setLastScanTs(autoData.lastScanTimestamp);
+                    if (Array.isArray(autoData.alerts)) {
+                      setNotifications(autoData.alerts);
+                    }
+                    if (
+                      (autoData.discoveredFilesCount ?? 0) > 0 ||
+                      (autoData.removedCount ?? 0) > 0 ||
+                      (autoData.removedEpisodesCount ?? 0) > 0
+                    ) {
+                      void loadAllNasData(activeToken, { silent: true });
+                    }
+                  })
+                  .catch(() => null);
+              }, 350);
             }
           }
-        }
+        });
       } catch {
         if (wasFreshLogin) {
           abortToNasConfigLogin(
@@ -4513,7 +4578,7 @@ export default function App() {
         );
         return;
       }
-      const res = await fetch('/api/nas/recommendations', {
+      const res = await fetch('/api/nas/recommendations?refresh=1', {
         headers: authHeaders,
       });
       if (res.ok) {

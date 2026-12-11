@@ -1665,12 +1665,13 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
             aria-roledescription="carousel"
             aria-label="Dein Enten Assistent empfiehlt"
           >
-            <img
+              <img
               key={currentRecommendedEntry.item.id}
               src={resolveEffectiveMediaCoverUrl(currentRecommendedEntry.item)}
               alt={currentRecommendedEntry.item.title}
               referrerPolicy="no-referrer"
               decoding="async"
+              fetchPriority="high"
               onError={(e) => {
                 if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                   e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -2045,13 +2046,17 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [tvRowLimits, setTvRowLimits] = useState<Partial<Record<MediaRowKey, number>>>(
     () => initialUi?.tvRowLimits ?? {}
   );
-  const expandTvRowLimit = useCallback((rowKey: MediaRowKey, minNeeded: number) => {
-    setTvRowLimits((prev) => {
-      const current = prev[rowKey] ?? 12;
-      if (minNeeded <= current) return prev;
-      return { ...prev, [rowKey]: Math.max(current + 12, minNeeded) };
-    });
-  }, []);
+  const expandTvRowLimit = useCallback(
+    (rowKey: MediaRowKey, minNeeded: number) => {
+      const baseDefault = displayInfo.isTv ? 12 : 14;
+      setTvRowLimits((prev) => {
+        const current = prev[rowKey] ?? baseDefault;
+        if (minNeeded <= current) return prev;
+        return { ...prev, [rowKey]: Math.max(current + 16, minNeeded) };
+      });
+    },
+    [displayInfo.isTv]
+  );
   const preferredSeasonForMediaRef = useRef<{ mediaId: string; season: number } | null>(null);
   const duckRadarTrackRef = useRef<HTMLDivElement | null>(null);
   const duckRadarScrollRafRef = useRef<number | null>(null);
@@ -4142,8 +4147,21 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     }
   };
 
-  const scrollHorizontalTrackBy = (track: HTMLDivElement | null, dir: -1 | 1) => {
+  const scrollHorizontalTrackBy = (
+    track: HTMLDivElement | null,
+    dir: -1 | 1,
+    rowKey?: MediaRowKey,
+    totalCount?: number
+  ) => {
     if (!track) return;
+    if (dir === 1 && rowKey && typeof totalCount === 'number') {
+      const currentRendered = track.children.length;
+      if (currentRendered < totalCount) {
+        startTransition(() => {
+          expandTvRowLimit(rowKey, currentRendered + 16);
+        });
+      }
+    }
     const step = Math.max(240, Math.round(track.clientWidth * 0.78));
     track.scrollBy({ left: dir * step, behavior: 'smooth' });
   };
@@ -4199,6 +4217,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   const searchedItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    if (!q && selectedGenre === 'all' && !entityFilter) {
+      return items;
+    }
     const filterNeedle = entityFilter?.value.trim().toLowerCase() ?? '';
     return items.filter((item) => {
       if (entityFilter && filterNeedle) {
@@ -4344,10 +4365,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   const favoritePhotoSet = useMemo(() => new Set(favoritePhotoIds), [favoritePhotoIds]);
   const favoritePhotos = useMemo(
-    () => images.filter((img) => favoritePhotoSet.has(img.id)),
-    [images, favoritePhotoSet]
+    () => (selectedCategory === 'image' ? images.filter((img) => favoritePhotoSet.has(img.id)) : []),
+    [selectedCategory, images, favoritePhotoSet]
   );
-  const memoryAlbums = useMemo(() => buildOnThisDayMemoryAlbums(images), [images]);
+  const memoryAlbums = useMemo(
+    () => (selectedCategory === 'image' ? buildOnThisDayMemoryAlbums(images) : []),
+    [selectedCategory, images]
+  );
   const activeMemoryAlbum = useMemo(
     () =>
       selectedMemoryAlbumKey
@@ -4356,7 +4380,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [memoryAlbums, selectedMemoryAlbumKey]
   );
 
-  const photoAlbums = useMemo(() => groupPhotosByFolderAlbum(images), [images]);
+  const photoAlbums = useMemo(
+    () => (selectedCategory === 'image' ? groupPhotosByFolderAlbum(images) : []),
+    [selectedCategory, images]
+  );
   const activePhotoAlbum = useMemo(
     () =>
       selectedPhotoAlbumKey
@@ -4382,7 +4409,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [searchedItems, sortOption]
   );
 
-  const musicCatalog = useMemo(() => groupMusicLibrary(musicItems), [musicItems]);
+  const musicCatalog = useMemo(
+    () => (selectedCategory === 'music' ? groupMusicLibrary(musicItems) : { artists: [], albums: [] }),
+    [selectedCategory, musicItems]
+  );
   const activeMusicArtist = useMemo(
     () =>
       selectedMusicArtistKey
@@ -4472,6 +4502,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   const activeCategoryLetterCounts = useMemo(() => {
     const counts = new Map<string, number>();
+    if (selectedCategory === 'all') return counts;
     let namesToCount: string[] = [];
     if (
       selectedCategory === 'music' &&
@@ -4514,6 +4545,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   ]);
 
   const letterSourceTotalCount = useMemo(() => {
+    if (selectedCategory === 'all') return 0;
     if (
       selectedCategory === 'music' &&
       musicSubView === 'artists' &&
@@ -4877,6 +4909,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   );
 
   const visibleSelectableIds = useMemo(() => {
+    if (!isAdmin || !selectionMode) return [];
     if (selectedCategory !== 'all') {
       return displayedCategoryItems.map((it) => it.id);
     }
@@ -4885,7 +4918,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       row.rowItems.forEach((it) => idSet.add(it.id));
     });
     return Array.from(idSet);
-  }, [selectedCategory, displayedCategoryItems, categoryRows]);
+  }, [isAdmin, selectionMode, selectedCategory, displayedCategoryItems, categoryRows]);
 
   const fallbackRecommendationHeroItem = useMemo(
     () => tvSpotlightItem ?? movies[0] ?? series[0] ?? items[0] ?? null,
@@ -7519,6 +7552,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         alt={tvSpotlightItem.title}
                         referrerPolicy="no-referrer"
                         decoding="async"
+                        fetchPriority="high"
                         onError={(e) => {
                           if (
                             (tvSpotlightItem.kind === 'movie' || tvSpotlightItem.kind === 'series') &&
@@ -7582,9 +7616,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               }
               const row = rowMap[sectionKey];
               const Icon = row.icon;
-              const rowLimit = displayInfo.isTv ? (tvRowLimits[row.key] ?? 12) : row.rowItems.length;
+              const defaultRowLimit = displayInfo.isTv ? 12 : 14;
+              const rowLimit = tvRowLimits[row.key] ?? defaultRowLimit;
               const visibleRowItems =
-                displayInfo.isTv && row.rowItems.length > rowLimit
+                row.rowItems.length > rowLimit
                   ? row.rowItems.slice(0, rowLimit)
                   : row.rowItems;
 
@@ -7656,7 +7691,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                               type="button"
                               data-dp-skip-browse="true"
                               onClick={() =>
-                                scrollHorizontalTrackBy(design3RowTrackRefs.current[row.key] ?? null, -1)
+                                scrollHorizontalTrackBy(
+                                  design3RowTrackRefs.current[row.key] ?? null,
+                                  -1,
+                                  row.key,
+                                  row.rowItems.length
+                                )
                               }
                               aria-label={`${row.label} nach links scrollen`}
                               className="w-7 h-7 rounded-lg bg-[#131722] hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
@@ -7667,7 +7707,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                               type="button"
                               data-dp-skip-browse="true"
                               onClick={() =>
-                                scrollHorizontalTrackBy(design3RowTrackRefs.current[row.key] ?? null, 1)
+                                scrollHorizontalTrackBy(
+                                  design3RowTrackRefs.current[row.key] ?? null,
+                                  1,
+                                  row.key,
+                                  row.rowItems.length
+                                )
                               }
                               aria-label={`${row.label} nach rechts scrollen`}
                               className="w-7 h-7 rounded-lg bg-[#131722] hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors"
@@ -7718,12 +7763,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           }
                         }}
                         onScroll={(ev) => {
-                          if (!displayInfo.isTv || visibleRowItems.length >= row.rowItems.length) {
+                          if (visibleRowItems.length >= row.rowItems.length) {
                             return;
                           }
                           const track = ev.currentTarget;
-                          if (track.scrollWidth - track.clientWidth - track.scrollLeft < 480) {
-                            expandTvRowLimit(row.key, visibleRowItems.length + 12);
+                          if (track.scrollWidth - track.clientWidth - track.scrollLeft < 520) {
+                            startTransition(() => {
+                              expandTvRowLimit(row.key, visibleRowItems.length + 16);
+                            });
                           }
                         }}
                         className={`relative flex overflow-x-auto snap-x ${displayInfo.isTv ? '' : 'scroll-smooth'} ${
@@ -8037,12 +8084,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           }
                         }}
                         onScroll={(ev) => {
-                          if (!displayInfo.isTv || visibleRowItems.length >= row.rowItems.length) {
+                          if (visibleRowItems.length >= row.rowItems.length) {
                             return;
                           }
                           const track = ev.currentTarget;
-                          if (track.scrollWidth - track.clientWidth - track.scrollLeft < 480) {
-                            expandTvRowLimit(row.key, visibleRowItems.length + 12);
+                          if (track.scrollWidth - track.clientWidth - track.scrollLeft < 520) {
+                            startTransition(() => {
+                              expandTvRowLimit(row.key, visibleRowItems.length + 16);
+                            });
                           }
                         }}
                         className={`relative flex overflow-x-auto snap-x ${
