@@ -15487,44 +15487,57 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
 
       const epEntries =
         w.mediaType === 'series' && w.episodeWatches
-          ? Object.values(w.episodeWatches)
+          ? Object.entries(w.episodeWatches)
           : [];
       if (w.mediaType === 'series' && epEntries.length > 0) {
         const nasEpisodes = media ? buildNasEpisodesForSeries(media, w) ?? [] : [];
-        const rows: StatsHistoryRow[] = epEntries.map((epRec) => {
-          const epMeta = nasEpisodes.find(
-            (ep) => ep.season === epRec.season && ep.episode === epRec.episode
-          );
-          return {
-            ...baseMeta,
-            watchedMinutes: Math.max(1, epRec.watchedMinutes || epMeta?.durationMinutes || 42),
-            episodesWatched: 1,
-            seasonNumber: epRec.season,
-            episodeNumber: epRec.episode,
-            episodeTitle: epRec.episodeTitle || epMeta?.title || `Folge ${epRec.episode}`,
-            ...(epRec.episodeSummary || epMeta?.summary
-              ? { episodeSummary: epRec.episodeSummary || epMeta?.summary }
-              : {}),
-            isEpisodeEntry: true,
-            timestamp: epRec.watchedWithoutDate ? null : (epRec.watchedAt ?? null),
-            watchedWithoutDate: Boolean(epRec.watchedWithoutDate || !epRec.watchedAt),
-          };
-        });
-        const remainingBulkEpisodes = Math.max(0, (w.episodesWatched ?? 0) - epEntries.length);
-        if (remainingBulkEpisodes > 0) {
-          rows.push({
-            ...baseMeta,
-            watchedMinutes: Math.max(
-              1,
-              w.watchedMinutes - epEntries.reduce((s, r) => s + (r.watchedMinutes || 42), 0)
-            ),
-            episodesWatched: remainingBulkEpisodes,
-            isEpisodeEntry: false,
-            timestamp: w.lastWatchedAt ?? null,
-            watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
+        const nasEpByKey = new Map(
+          nasEpisodes.map((ep) => [formatEpisodeKey(ep.season, ep.episode), ep])
+        );
+        const completedEpEntries = epEntries
+          .filter(([epKey]) => {
+            const epMeta = nasEpByKey.get(epKey);
+            return !epMeta || epMeta.watched;
+          })
+          .map(([, epRec]) => epRec);
+        if (completedEpEntries.length > 0) {
+          const rows: StatsHistoryRow[] = completedEpEntries.map((epRec) => {
+            const epMeta = nasEpByKey.get(formatEpisodeKey(epRec.season, epRec.episode));
+            return {
+              ...baseMeta,
+              watchedMinutes: Math.max(1, epRec.watchedMinutes || epMeta?.durationMinutes || 42),
+              episodesWatched: 1,
+              seasonNumber: epRec.season,
+              episodeNumber: epRec.episode,
+              episodeTitle: epRec.episodeTitle || epMeta?.title || `Folge ${epRec.episode}`,
+              ...(epRec.episodeSummary || epMeta?.summary
+                ? { episodeSummary: epRec.episodeSummary || epMeta?.summary }
+                : {}),
+              isEpisodeEntry: true,
+              timestamp: epRec.watchedWithoutDate ? null : (epRec.watchedAt ?? null),
+              watchedWithoutDate: Boolean(epRec.watchedWithoutDate || !epRec.watchedAt),
+            };
           });
+          const remainingBulkEpisodes = Math.max(
+            0,
+            (w.episodesWatched ?? 0) - completedEpEntries.length
+          );
+          if (remainingBulkEpisodes > 0) {
+            rows.push({
+              ...baseMeta,
+              watchedMinutes: Math.max(
+                1,
+                w.watchedMinutes -
+                  completedEpEntries.reduce((s, r) => s + (r.watchedMinutes || 42), 0)
+              ),
+              episodesWatched: remainingBulkEpisodes,
+              isEpisodeEntry: false,
+              timestamp: w.lastWatchedAt ?? null,
+              watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
+            });
+          }
+          return rows;
         }
-        return rows;
       }
 
       const singleRow: StatsHistoryRow = {

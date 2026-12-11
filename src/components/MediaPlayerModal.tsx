@@ -1095,54 +1095,70 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
   }, []);
 
-  const maybeCheck95Completion = useCallback((absSec: number, durationSecHint?: number) => {
-    const curItem = itemRef.current;
-    if (curItem.kind === 'image' || curItem.kind === 'other') return false;
-    const curKey = `${curItem.id}::${curItem.nasPath}`;
-    if (completed95KeyRef.current === curKey || autoFinishedPathRef.current === curItem.nasPath) {
-      return true;
-    }
-    const effectiveDurSec =
-      durationSecHint && durationSecHint > 0
-        ? durationSecHint
-        : realMediaDurationSecRef.current > 0
-          ? realMediaDurationSecRef.current
-          : Math.max(60, (curItem.totalDurationMinutes || 0) * 60);
-    if (effectiveDurSec <= 0) return false;
-    if (absSec >= effectiveDurSec * 0.95) {
-      completed95KeyRef.current = curKey;
-      const totalMins = Math.max(
-        curItem.totalDurationMinutes || 0,
-        Math.max(1, Math.round(effectiveDurSec / 60))
-      );
-      lastFlushedClockMinRef.current = totalMins;
-      void onSyncProgressRef.current(
-        curItem.id,
-        totalMins,
-        curItem.kind === 'series',
-        {
-          keepPlayerOpen: true,
-          completed: true,
-          season: curItem.currentEpisode?.season,
-          episode: curItem.currentEpisode?.episode,
-          episodeTitle: curItem.currentEpisode?.title,
-        }
-      ).catch(() => null);
-      return true;
-    }
-    return false;
-  }, []);
+  const resolveCompletedSyncMinutes = useCallback(
+    (targetItem: NasMediaItem, durationSecHint?: number): number => {
+      const effectiveDurSec =
+        durationSecHint && durationSecHint > 0
+          ? durationSecHint
+          : realMediaDurationSecRef.current > 0
+            ? realMediaDurationSecRef.current
+            : (targetItem.totalDurationMinutes || 0) * 60;
+      const realDurMin = effectiveDurSec > 0 ? Math.max(1, Math.round(effectiveDurSec / 60)) : 0;
+      return Math.max(targetItem.totalDurationMinutes || 0, realDurMin, 1);
+    },
+    []
+  );
+
+  const maybeCheck95Completion = useCallback(
+    (absSec: number, durationSecHint?: number, options?: { keepPlayerOpen?: boolean; keepalive?: boolean }) => {
+      const curItem = itemRef.current;
+      if (curItem.kind === 'image' || curItem.kind === 'other') return false;
+      const curKey = `${curItem.id}::${curItem.nasPath}`;
+      if (completed95KeyRef.current === curKey || autoFinishedPathRef.current === curItem.nasPath) {
+        return true;
+      }
+      const effectiveDurSec =
+        durationSecHint && durationSecHint > 0
+          ? durationSecHint
+          : realMediaDurationSecRef.current > 0
+            ? realMediaDurationSecRef.current
+            : Math.max(60, (curItem.totalDurationMinutes || 0) * 60);
+      if (effectiveDurSec <= 0) return false;
+      if (absSec >= effectiveDurSec * 0.95) {
+        completed95KeyRef.current = curKey;
+        const totalMins = resolveCompletedSyncMinutes(curItem, effectiveDurSec);
+        lastFlushedClockMinRef.current = totalMins;
+        void onSyncProgressRef.current(
+          curItem.id,
+          totalMins,
+          curItem.kind === 'series',
+          {
+            keepPlayerOpen: options?.keepPlayerOpen ?? true,
+            completed: true,
+            season: curItem.currentEpisode?.season,
+            episode: curItem.currentEpisode?.episode,
+            episodeTitle: curItem.currentEpisode?.title,
+            keepalive: options?.keepalive,
+          }
+        ).catch(() => null);
+        return true;
+      }
+      return false;
+    },
+    [resolveCompletedSyncMinutes]
+  );
 
   const flushPlaybackProgressBeforeExitOrPause = useCallback(
-    (absSec: number, keepalive = false) => {
+    (absSec: number, keepalive = false, options?: { closing?: boolean }) => {
       const curItem = itemRef.current;
       if (curItem.kind === 'image' || curItem.kind === 'other') return;
-      if (maybeCheck95Completion(absSec)) return;
-      const curMin = Math.floor(Math.max(0, absSec) / 60);
-      if (curMin >= 1 && curMin !== lastFlushedClockMinRef.current) {
+      const keepPlayerOpen = options?.closing ? false : true;
+      if (maybeCheck95Completion(absSec, undefined, { keepPlayerOpen, keepalive })) return;
+      const curMin = absSec >= 60 ? Math.floor(absSec / 60) : absSec >= 20 ? 1 : 0;
+      if (curMin >= 1 && (curMin !== lastFlushedClockMinRef.current || options?.closing)) {
         lastFlushedClockMinRef.current = curMin;
         void onSyncProgressRef.current(curItem.id, curMin, false, {
-          keepPlayerOpen: true,
+          keepPlayerOpen,
           season: curItem.currentEpisode?.season,
           episode: curItem.currentEpisode?.episode,
           episodeTitle: curItem.currentEpisode?.title,
@@ -1318,7 +1334,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   );
 
   const handleClosePlayer = useCallback(() => {
-    flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current);
+    flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, false, { closing: true });
     stopAllInternalPlayback(true);
     const token = playerHistoryTokenRef.current;
     if (
@@ -2273,6 +2289,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (closedByPopstateRef.current) return;
       evt.stopImmediatePropagation?.();
       closedByPopstateRef.current = true;
+      flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, false, { closing: true });
       stopAllInternalPlayback(true);
       onCloseRef.current();
     };
@@ -4153,6 +4170,33 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       localPreferences.playerEndlessMixEnabled !== false &&
       repeatMode === 'off';
     const canRepeatPlaylist = repeatMode === 'all';
+    const curKey = `${item.id}::${item.nasPath}`;
+    const activeDurSec =
+      hasRealTimeMedia && realMediaDurationSecRef.current > 0
+        ? realMediaDurationSecRef.current
+        : Math.max(60, (item.totalDurationMinutes || 0) * 60);
+    const curElapsedSec = Math.max(0, lastReportedSecRef.current);
+    const inAutoNextWindow =
+      item.kind === 'series' &&
+      activeDurSec >= 30 &&
+      (curElapsedSec >=
+        (item.creditsStartSec && item.creditsStartSec > 30
+          ? item.creditsStartSec
+          : Math.max(0, activeDurSec - Math.max(10, localPreferences.playerAutoNextCountdownSec ?? 10))) ||
+        curElapsedSec >= activeDurSec * 0.85);
+    const shouldMarkCompleted =
+      completed95KeyRef.current === curKey ||
+      autoFinishedPathRef.current === item.nasPath ||
+      inAutoNextWindow ||
+      (activeDurSec > 0 && curElapsedSec >= activeDurSec * 0.88);
+    const syncMinutes = shouldMarkCompleted
+      ? resolveCompletedSyncMinutes(item, activeDurSec)
+      : currentMin;
+    if (shouldMarkCompleted) {
+      completed95KeyRef.current = curKey;
+      lastFlushedClockMinRef.current = syncMinutes;
+    }
+
     if (
       isUploadedAudio &&
       crossfadeSec > 0 &&
@@ -4166,12 +4210,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (queue.length > 0 || canRepeatPlaylist || canEndlessMixMusic) {
       setSyncing(true);
       try {
-        await onSyncProgress(item.id, currentMin, false, {
+        await onSyncProgress(item.id, syncMinutes, shouldMarkCompleted && item.kind === 'series', {
           keepPlayerOpen: true,
+          completed: shouldMarkCompleted,
           season: item.currentEpisode?.season,
           episode: item.currentEpisode?.episode,
           episodeTitle: item.currentEpisode?.title,
-        });
+        }).catch(() => null);
       } finally {
         setSyncing(false);
         onPlayNext();
@@ -4181,12 +4226,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (item.kind === 'series' && nextSeriesEpisode && onPlayDirectEpisode) {
       setSyncing(true);
       try {
-        await onSyncProgress(item.id, currentMin, false, {
+        await onSyncProgress(item.id, syncMinutes, shouldMarkCompleted, {
           keepPlayerOpen: true,
+          completed: shouldMarkCompleted,
           season: item.currentEpisode?.season,
           episode: item.currentEpisode?.episode,
           episodeTitle: item.currentEpisode?.title,
-        });
+        }).catch(() => null);
       } finally {
         setSyncing(false);
         onPlayDirectEpisode(item, nextSeriesEpisode);
@@ -4196,12 +4242,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (nextLibrarySibling && onPlayLibraryItem) {
       setSyncing(true);
       try {
-        await onSyncProgress(item.id, currentMin, false, {
+        await onSyncProgress(item.id, syncMinutes, shouldMarkCompleted && item.kind === 'series', {
           keepPlayerOpen: true,
+          completed: shouldMarkCompleted,
           season: item.currentEpisode?.season,
           episode: item.currentEpisode?.episode,
           episodeTitle: item.currentEpisode?.title,
-        });
+        }).catch(() => null);
       } finally {
         setSyncing(false);
         onPlayLibraryItem(nextLibrarySibling);
@@ -4419,16 +4466,58 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     wakeControls();
   }, [elapsedActiveSec, handleSeekAbsolute, wakeControls]);
 
-  const handleTriggerNextEpisodeNow = useCallback(() => {
+  const handleTriggerNextEpisodeNow = useCallback(async () => {
     setNextEpisodeDismissed(true);
+    const curItem = itemRef.current;
+    const curKey = `${curItem.id}::${curItem.nasPath}`;
+    const completedMins = resolveCompletedSyncMinutes(curItem);
     if (queue.length > 0) {
-      void handleAdvanceToNextRef.current();
+      completed95KeyRef.current = curKey;
+      lastFlushedClockMinRef.current = completedMins;
+      setSyncing(true);
+      try {
+        await onSyncProgressRef
+          .current(curItem.id, completedMins, curItem.kind === 'series', {
+            keepPlayerOpen: true,
+            completed: true,
+            season: curItem.currentEpisode?.season,
+            episode: curItem.currentEpisode?.episode,
+            episodeTitle: curItem.currentEpisode?.title,
+          })
+          .catch(() => null);
+      } finally {
+        setSyncing(false);
+        onPlayNext();
+      }
     } else if (nextSeriesEpisode && onPlayDirectEpisode) {
-      onPlayDirectEpisode(itemRef.current, nextSeriesEpisode);
+      completed95KeyRef.current = curKey;
+      lastFlushedClockMinRef.current = completedMins;
+      setSyncing(true);
+      try {
+        await onSyncProgressRef
+          .current(curItem.id, completedMins, curItem.kind === 'series', {
+            keepPlayerOpen: true,
+            completed: true,
+            season: curItem.currentEpisode?.season,
+            episode: curItem.currentEpisode?.episode,
+            episodeTitle: curItem.currentEpisode?.title,
+          })
+          .catch(() => null);
+      } finally {
+        setSyncing(false);
+        onPlayDirectEpisode(curItem, nextSeriesEpisode);
+      }
     } else {
-      void handleSaveProgress(itemRef.current.totalDurationMinutes, true);
+      await handleSaveProgress(completedMins, true);
     }
-  }, [queue.length, nextSeriesEpisode, onPlayDirectEpisode, handleSaveProgress]);
+  }, [
+    queue.length,
+    nextSeriesEpisode,
+    onPlayDirectEpisode,
+    onPlayNext,
+    handleSaveProgress,
+    resolveCompletedSyncMinutes,
+  ]);
 
   const showSkipIntroButtonRef = useRef(showSkipIntroButton);
   showSkipIntroButtonRef.current = showSkipIntroButton;
@@ -4869,13 +4958,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     return () => window.clearInterval(id);
   }, [sleepTimerEndMs, executeSleepTimerExpiry]);
 
-  handleNaturalItemEndRef.current = () => {
+  handleNaturalItemEndRef.current = async () => {
     const curItem = itemRef.current;
+    const curKey = `${curItem.id}::${curItem.nasPath}`;
+    const completedMins = resolveCompletedSyncMinutes(curItem);
     if (sleepTimerModeRef.current === 'end_of_item') {
       setIsPlaying(false);
-      lastFlushedClockMinRef.current = curItem.totalDurationMinutes;
-      void onSyncProgressRef
-        .current(curItem.id, curItem.totalDurationMinutes, curItem.kind === 'series', {
+      completed95KeyRef.current = curKey;
+      lastFlushedClockMinRef.current = completedMins;
+      await onSyncProgressRef
+        .current(curItem.id, completedMins, curItem.kind === 'series', {
           keepPlayerOpen: true,
           completed: true,
           season: curItem.currentEpisode?.season,
@@ -4904,11 +4996,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     }
 
     setIsPlaying(false);
+    completed95KeyRef.current = curKey;
+    lastFlushedClockMinRef.current = completedMins;
     if (curItem.kind === 'series') {
       if (autoPlayNext && queue.length > 0) {
-        lastFlushedClockMinRef.current = curItem.totalDurationMinutes;
-        void onSyncProgressRef
-          .current(curItem.id, curItem.totalDurationMinutes, true, {
+        await onSyncProgressRef
+          .current(curItem.id, completedMins, true, {
             keepPlayerOpen: true,
             completed: true,
             season: curItem.currentEpisode?.season,
@@ -4918,9 +5011,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           .catch(() => null);
         onPlayNext();
       } else if (autoPlayNext && nextSeriesEpisode && onPlayDirectEpisode) {
-        lastFlushedClockMinRef.current = curItem.totalDurationMinutes;
-        void onSyncProgressRef
-          .current(curItem.id, curItem.totalDurationMinutes, true, {
+        await onSyncProgressRef
+          .current(curItem.id, completedMins, true, {
             keepPlayerOpen: true,
             completed: true,
             season: curItem.currentEpisode?.season,
@@ -4930,15 +5022,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           .catch(() => null);
         onPlayDirectEpisode(curItem, nextSeriesEpisode);
       } else {
-        void handleSaveProgress(curItem.totalDurationMinutes, true);
+        await handleSaveProgress(completedMins, true);
       }
       return;
     }
 
-    lastFlushedClockMinRef.current = curItem.totalDurationMinutes;
-    void onSyncProgressRef
-      .current(curItem.id, curItem.totalDurationMinutes, false, {
-        keepPlayerOpen: true,
+    await onSyncProgressRef
+      .current(curItem.id, completedMins, false, {
+        keepPlayerOpen: false,
         completed: true,
       })
       .catch(() => null);
@@ -7705,7 +7796,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
               </div>
               <button
                 type="button"
-                onClick={handleTriggerNextEpisodeNow}
+                onClick={() => void handleTriggerNextEpisodeNow()}
                 className={`${focusRingClass} w-full min-h-[42px] px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors`}
               >
                 <Play className="w-3.5 h-3.5 fill-current" />

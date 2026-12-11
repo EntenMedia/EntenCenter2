@@ -420,10 +420,22 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
       item.kind === 'series' ||
       item.kind === 'music' ||
       item.kind === 'video';
-    const pct = Math.min(
-      100,
-      Math.round((item.watchedMinutes / Math.max(1, item.totalDurationMinutes)) * 100)
+    const effectiveDur = Math.max(
+      1,
+      item.totalDurationMinutes || (item.kind === 'series' ? 42 : 90)
     );
+    const isMovieCompleted =
+      item.kind === 'movie' &&
+      (Boolean(item.watchedWithoutDate) || item.watchedMinutes >= effectiveDur * 0.95);
+    const isSeriesCompleted =
+      item.kind === 'series' &&
+      ((item.episodes && item.episodes.length > 0 && item.episodes.every((ep) => ep.watched)) ||
+        (Boolean(item.totalEpisodes) &&
+          (item.episodesWatchedCount ?? 0) >= (item.totalEpisodes ?? 0)));
+    const isFullyWatched = isMovieCompleted || isSeriesCompleted;
+    const pct = isFullyWatched
+      ? 100
+      : Math.min(100, Math.round((item.watchedMinutes / effectiveDur) * 100));
     const seasonCount = item.episodes
       ? new Set(item.episodes.map((e) => e.season)).size
       : 1;
@@ -434,7 +446,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
         onToggleSelect(item.id);
         return;
       }
-      if (mode === 'continue' && nextUnwatched) {
+      if (mode === 'continue' && (nextUnwatched || item.kind === 'movie')) {
         onPlayItem(item, nextUnwatched);
       } else {
         onOpenDetail(item.id, detailIntent);
@@ -526,6 +538,14 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             ) : isTvLayout ? (
               /* TV-Design: Sauberes Poster ohne kleine Maus-/Touch-Eckenbuttons; OK öffnet Details bzw. Fortsetzen */
               <>
+                {isFullyWatched && (
+                  <span
+                    aria-label="Gesehen"
+                    className="absolute top-2.5 left-2.5 w-7 h-7 rounded-lg bg-emerald-500 text-slate-950 flex items-center justify-center"
+                  >
+                    <Check className="w-4 h-4 stroke-[2.75]" />
+                  </span>
+                )}
                 {item.kind === 'image' && isPhotoFavorite ? (
                   <span
                     aria-label="Bestes Bild (Favorit)"
@@ -541,12 +561,16 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                     <Bookmark className="w-4 h-4 fill-current" />
                   </span>
                 ) : null}
-                {mode === 'continue' && nextUnwatched && (
+                {mode === 'continue' && nextUnwatched ? (
                   <span className="absolute bottom-3 left-3 px-2 py-0.5 rounded bg-black/85 border border-amber-400/50 text-[11px] font-mono font-semibold text-amber-300 tabular-nums">
                     S{String(nextUnwatched.season).padStart(2, '0')}E
                     {String(nextUnwatched.episode).padStart(2, '0')}
                   </span>
-                )}
+                ) : mode === 'continue' && item.kind === 'movie' ? (
+                  <span className="absolute bottom-3 left-3 px-2 py-0.5 rounded bg-black/85 border border-amber-400/50 text-[11px] font-mono font-semibold text-amber-300 tabular-nums">
+                    Film · {Math.max(1, pct)}%
+                  </span>
+                ) : null}
               </>
             ) : (
               <>
@@ -771,9 +795,12 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               </>
             )}
 
-            {isStreamable && item.watchedMinutes > 0 && (
+            {isStreamable && (item.watchedMinutes > 0 || isFullyWatched) && (
               <div className={`absolute bottom-0 inset-x-0 ${isTvLayout ? 'h-1.5' : 'h-1'} bg-slate-800`}>
-                <div className="h-full bg-amber-400" style={{ width: `${pct}%` }} />
+                <div
+                  className={`h-full ${isFullyWatched ? 'bg-emerald-400' : 'bg-amber-400'}`}
+                  style={{ width: `${isFullyWatched ? 100 : Math.max(4, pct)}%` }}
+                />
               </div>
             )}
           </div>
@@ -865,6 +892,36 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
                   </div>
                 );
               })()
+            ) : mode === 'continue' && item.kind === 'movie' ? (
+              <div className={`${compactTv ? 'mt-1' : 'mt-2'} space-y-1 min-w-0`}>
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <p
+                    className={`${
+                      compactTv ? 'text-[11px]' : 'text-xs'
+                    } text-amber-300 font-medium truncate tabular-nums`}
+                  >
+                    Film · {item.watchedMinutes} / {effectiveDur} Min. (noch{' '}
+                    {Math.max(1, effectiveDur - item.watchedMinutes)} Min.)
+                  </p>
+                  {!isTvLayout && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenDetail(item.id);
+                      }}
+                      className="text-[11px] text-slate-400 hover:text-white underline shrink-0"
+                    >
+                      Details
+                    </button>
+                  )}
+                </div>
+                {item.synopsis && (
+                  <p className="text-[11px] text-slate-300 leading-snug line-clamp-2 break-words [overflow-wrap:anywhere]">
+                    {item.synopsis}
+                  </p>
+                )}
+              </div>
             ) : item.kind === 'series' ? (
               <p className="text-xs text-amber-300 mt-2 font-medium truncate tabular-nums">
                 {seasonCount} {seasonCount === 1 ? 'Staffel' : 'Staffeln'} · {episodeCount}{' '}
@@ -4127,21 +4184,30 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [searchedItems, sortOption]
   );
 
-  const continueSeries = useMemo(
+  const continueItems = useMemo(
     () =>
       sortItems(
         searchedItems.filter((i) => {
-          if (i.kind !== 'series') return false;
-          const started =
-            Boolean(i.lastWatchedAt) ||
-            Boolean(i.watchedWithoutDate) ||
-            i.episodesWatchedCount > 0 ||
-            i.watchedMinutes > 0;
-          if (!started) return false;
-          if (i.episodes && i.episodes.length > 0) {
-            return i.episodes.some((ep) => !ep.watched);
+          if (i.kind === 'series') {
+            const started =
+              Boolean(i.lastWatchedAt) ||
+              Boolean(i.watchedWithoutDate) ||
+              i.episodesWatchedCount > 0 ||
+              i.watchedMinutes > 0 ||
+              Boolean(i.episodes?.some((ep) => ep.watched)) ||
+              Boolean(i.episodeWatches && Object.keys(i.episodeWatches).length > 0);
+            if (!started) return false;
+            if (i.episodes && i.episodes.length > 0) {
+              return i.episodes.some((ep) => !ep.watched);
+            }
+            return (i.totalEpisodes ?? 0) > i.episodesWatchedCount;
           }
-          return (i.totalEpisodes ?? 0) > i.episodesWatchedCount;
+          if (i.kind === 'movie') {
+            if (i.watchedWithoutDate) return false;
+            const effectiveDur = Math.max(1, i.totalDurationMinutes || 90);
+            return i.watchedMinutes > 0 && i.watchedMinutes < effectiveDur * 0.95;
+          }
+          return false;
         }),
         sortOption === 'alpha_asc' ? 'recent_desc' : sortOption
       ),
@@ -4269,7 +4335,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const focusedItems = useMemo(() => {
     if (selectedCategory === 'movie') return movies;
     if (selectedCategory === 'series') return series;
-    if (selectedCategory === 'continue') return continueSeries;
+    if (selectedCategory === 'continue') return continueItems;
     if (selectedCategory === 'recent') return recentlyWatched;
     if (selectedCategory === 'watchlist') return watchlistItems;
     if (selectedCategory === 'recently_added') return recentlyAdded;
@@ -4291,7 +4357,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     selectedCategory,
     movies,
     series,
-    continueSeries,
+    continueItems,
     recentlyWatched,
     watchlistItems,
     recentlyAdded,
@@ -4591,11 +4657,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       },
       continue: {
         key: 'continue',
-        label: 'Serie fortsetzen',
-        shortLabel: 'Serie fortsetzen',
-        subtitle: 'Direkt zur nächsten ungesehenen Folge',
+        label: 'Weiterschauen',
+        shortLabel: 'Weiterschauen',
+        subtitle: 'Angefangene Filme & Serien fortsetzen',
         icon: PlayCircle,
-        rowItems: continueSeries,
+        rowItems: continueItems,
       },
       recent: {
         key: 'recent',
@@ -4657,7 +4723,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [
       movies,
       series,
-      continueSeries,
+      continueItems,
       recentlyWatched,
       watchlistItems,
       recentlyAdded,
@@ -4686,7 +4752,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   const tvSpotlightItem = useMemo(() => {
     const candidates = [
-      continueSeries[0],
+      continueItems[0],
       watchlistItems.find((it) => it.kind === 'movie' || it.kind === 'series'),
       recentlyAdded.find((it) => it.kind === 'movie' || it.kind === 'series'),
       movies[0],
@@ -4694,7 +4760,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       watchlistItems[0],
     ];
     return candidates.find((it): it is NasMediaItem => Boolean(it)) ?? null;
-  }, [continueSeries, watchlistItems, recentlyAdded, movies, series]);
+  }, [continueItems, watchlistItems, recentlyAdded, movies, series]);
 
   const tvSpotlightEpisode = useMemo(() => {
     if (!tvSpotlightItem || tvSpotlightItem.kind !== 'series') return undefined;
@@ -7221,7 +7287,16 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           <span>
                             {tvSpotlightEpisode
                               ? `Weiterschauen · Staffel ${tvSpotlightEpisode.season}, Folge ${tvSpotlightEpisode.episode}`
-                              : 'TV-Spotlight'}
+                              : tvSpotlightItem.kind === 'movie' &&
+                                  !tvSpotlightItem.watchedWithoutDate &&
+                                  tvSpotlightItem.watchedMinutes > 0 &&
+                                  tvSpotlightItem.watchedMinutes <
+                                    Math.max(1, tvSpotlightItem.totalDurationMinutes || 90) * 0.95
+                                ? `Weiterschauen · ${tvSpotlightItem.watchedMinutes} / ${Math.max(
+                                    1,
+                                    tvSpotlightItem.totalDurationMinutes || 90
+                                  )} Min.`
+                                : 'TV-Spotlight'}
                           </span>
                         </div>
 
@@ -7278,7 +7353,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         >
                           <Play className="w-5 h-5 fill-current shrink-0" />
                           <span>
-                            {tvSpotlightEpisode ? 'Folge fortsetzen' : 'Jetzt abspielen'}
+                            {tvSpotlightEpisode
+                              ? 'Folge fortsetzen'
+                              : tvSpotlightItem.kind === 'movie' &&
+                                  !tvSpotlightItem.watchedWithoutDate &&
+                                  tvSpotlightItem.watchedMinutes > 0 &&
+                                  tvSpotlightItem.watchedMinutes <
+                                    Math.max(1, tvSpotlightItem.totalDurationMinutes || 90) * 0.95
+                                ? 'Film fortsetzen'
+                                : 'Jetzt abspielen'}
                           </span>
                         </button>
 
@@ -7299,7 +7382,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           className="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#161E2E] hover:bg-slate-800 border border-slate-700 text-white text-sm lg:text-base font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
                         >
                           <Info className="w-5 h-5 text-amber-400 shrink-0" />
-                          <span>Details &amp; Folgen</span>
+                          <span>{tvSpotlightItem.kind === 'series' ? 'Details & Folgen' : 'Details'}</span>
                         </button>
 
                         <button
@@ -7552,19 +7635,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 ? item.episodes.filter((ep) => ep.watched).length
                                 : item.episodesWatchedCount;
                               const remainingCount = Math.max(0, epTotal - epWatched);
+                              const effectiveItemDur = Math.max(
+                                1,
+                                item.totalDurationMinutes || (item.kind === 'series' ? 42 : 90)
+                              );
                               const pct =
-                                item.totalDurationMinutes > 0 && item.watchedMinutes > 0
+                                item.watchedMinutes > 0
                                   ? Math.min(
                                       99,
-                                      Math.round(
-                                        (item.watchedMinutes / Math.max(1, item.totalDurationMinutes)) *
-                                          100
-                                      )
+                                      Math.max(1, Math.round((item.watchedMinutes / effectiveItemDur) * 100))
                                     )
                                   : epTotal > 0
                                     ? Math.min(99, Math.round((epWatched / epTotal) * 100))
                                     : 0;
                               const cleanNextSummary = getCleanEpisodeSummary(nextUnwatched?.summary);
+                              const movieContinueSummary =
+                                !nextUnwatched && item.kind === 'movie' ? item.synopsis : '';
                               const thumbSrc =
                                 nextUnwatched?.screenshotUrl || resolveEffectiveMediaCoverUrl(item);
 
@@ -7613,11 +7699,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                         }`}
                                       />
                                       <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
-                                      {nextUnwatched && (
+                                      {nextUnwatched ? (
                                         <span className="absolute top-3 right-3 px-2.5 py-1 rounded bg-black/80 border border-white/15 text-xs font-mono font-semibold text-white tabular-nums">
                                           S{nextUnwatched.season} E{nextUnwatched.episode}
                                         </span>
-                                      )}
+                                      ) : item.kind === 'movie' ? (
+                                        <span className="absolute top-3 right-3 px-2.5 py-1 rounded bg-black/80 border border-amber-400/35 text-xs font-mono font-semibold text-amber-300 tabular-nums">
+                                          Film · {pct} %
+                                        </span>
+                                      ) : null}
                                       <span
                                         className={`absolute bottom-3 right-3 ${
                                           isD3TvRow ? 'w-11 h-11' : 'w-8 h-8'
@@ -7649,10 +7739,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                             isD3TvRow ? 'text-xs lg:text-sm' : 'text-[11px]'
                                           } font-mono text-amber-300 tabular-nums shrink-0`}
                                         >
-                                          {pct > 0 ? `${pct} %` : `Noch ${remainingCount}`}
+                                          {pct > 0 ? `${pct} %` : item.kind === 'series' ? `Noch ${remainingCount}` : 'Fortsetzen'}
                                         </span>
                                       </div>
-                                      {nextUnwatched && (
+                                      {nextUnwatched ? (
                                         <div className="flex items-center justify-between gap-2 min-w-0">
                                           <p
                                             className={`${
@@ -7676,10 +7766,33 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                             </button>
                                           )}
                                         </div>
-                                      )}
-                                      {cleanNextSummary && (
+                                      ) : item.kind === 'movie' ? (
+                                        <div className="flex items-center justify-between gap-2 min-w-0">
+                                          <p
+                                            className={`${
+                                              isD3TvRow ? 'text-xs lg:text-sm' : 'text-[11px]'
+                                            } text-slate-300 truncate tabular-nums`}
+                                          >
+                                            Film · {item.watchedMinutes} / {effectiveItemDur} Min. · Noch{' '}
+                                            {Math.max(1, effectiveItemDur - item.watchedMinutes)} Min.
+                                          </p>
+                                          {!displayInfo.isTv && (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                openMediaDetail(item.id, 'play');
+                                              }}
+                                              className="text-xs text-amber-300 hover:text-amber-200 underline shrink-0"
+                                            >
+                                              Details
+                                            </button>
+                                          )}
+                                        </div>
+                                      ) : null}
+                                      {(cleanNextSummary || movieContinueSummary) && (
                                         <p className={`${isD3TvRow ? 'text-xs' : 'text-[11px]'} text-slate-400 line-clamp-1`}>
-                                          {cleanNextSummary}
+                                          {cleanNextSummary || movieContinueSummary}
                                         </p>
                                       )}
                                     </div>
@@ -9688,18 +9801,46 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           : `Laufzeit: ${selectedMedia.totalDurationMinutes} Min.`}
                     </span>
                     {(selectedMedia.lastWatchedAt || selectedMedia.watchedWithoutDate) && (
-                      <p className="text-[11px] text-emerald-400 flex items-center gap-1.5 tabular-nums">
+                      <p
+                        className={`text-[11px] flex items-center gap-1.5 tabular-nums ${
+                          selectedMedia.kind === 'movie' &&
+                          !selectedMedia.watchedWithoutDate &&
+                          selectedMedia.watchedMinutes > 0 &&
+                          selectedMedia.watchedMinutes <
+                            Math.max(1, selectedMedia.totalDurationMinutes || 90) * 0.95
+                            ? 'text-amber-300'
+                            : 'text-emerald-400'
+                        }`}
+                      >
                         <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                         <span>
-                          {selectedMedia.lastWatchedAt
-                            ? `Gesehen am ${new Date(selectedMedia.lastWatchedAt).toLocaleDateString(
-                                'de-DE',
-                                { day: '2-digit', month: '2-digit', year: 'numeric' }
-                              )} um ${new Date(selectedMedia.lastWatchedAt).toLocaleTimeString(
+                          {selectedMedia.kind === 'movie' &&
+                          !selectedMedia.watchedWithoutDate &&
+                          selectedMedia.watchedMinutes > 0 &&
+                          selectedMedia.watchedMinutes <
+                            Math.max(1, selectedMedia.totalDurationMinutes || 90) * 0.95
+                            ? `Angefangen (${selectedMedia.watchedMinutes} / ${Math.max(
+                                1,
+                                selectedMedia.totalDurationMinutes || 90
+                              )} Min.) · Zuletzt am ${new Date(
+                                selectedMedia.lastWatchedAt!
+                              ).toLocaleDateString('de-DE', {
+                                day: '2-digit',
+                                month: '2-digit',
+                                year: 'numeric',
+                              })} um ${new Date(selectedMedia.lastWatchedAt!).toLocaleTimeString(
                                 'de-DE',
                                 { hour: '2-digit', minute: '2-digit' }
                               )} Uhr`
-                            : 'Als gesehen markiert (ohne Datum)'}
+                            : selectedMedia.lastWatchedAt
+                              ? `Gesehen am ${new Date(selectedMedia.lastWatchedAt).toLocaleDateString(
+                                  'de-DE',
+                                  { day: '2-digit', month: '2-digit', year: 'numeric' }
+                                )} um ${new Date(selectedMedia.lastWatchedAt).toLocaleTimeString(
+                                  'de-DE',
+                                  { hour: '2-digit', minute: '2-digit' }
+                                )} Uhr`
+                              : 'Als gesehen markiert (ohne Datum)'}
                         </span>
                       </p>
                     )}
@@ -9738,7 +9879,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           selectedMedia.episodesWatchedCount < (selectedMedia.totalEpisodes ?? 0)
                         : !selectedMedia.watchedWithoutDate &&
                           selectedMedia.watchedMinutes <
-                            Math.max(1, selectedMedia.totalDurationMinutes * 0.95)) && (
+                            Math.max(1, (selectedMedia.totalDurationMinutes || 90) * 0.95)) && (
                         <button
                           type="button"
                           onClick={() => requestMarkWatchedState(selectedMedia.id, 'item', true)}

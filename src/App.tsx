@@ -1862,6 +1862,9 @@ export default function App() {
   }, [section]);
 
   const [libraryItems, setLibraryItems] = useState<NasMediaItem[]>([]);
+  const libraryItemsRef = useRef<NasMediaItem[]>(libraryItems);
+  libraryItemsRef.current = libraryItems;
+  const inFlightWatchSyncPromisesRef = useRef<Set<Promise<void>>>(new Set());
   const [calendarReleases, setCalendarReleases] = useState<CalendarRelease[]>([]);
   const [calendarSources, setCalendarSources] = useState<FilmGroundSource[]>([]);
   const [calendarLastFetchedAt, setCalendarLastFetchedAt] = useState<string | null>(null);
@@ -3599,16 +3602,18 @@ export default function App() {
                       mergeBridgeWatchHistoryRecords(localHistorySynced, remoteHist),
                       effectiveUsername
                     );
-                    const itemsWithRemoteRatings = applyBridgeHistoryRatingsToItems(
-                      latestItems,
+                    const itemsWithRemoteWatchState = applyBridgeHistoryWatchStateToItems(
+                      applyBridgeHistoryRatingsToItems(latestItems, mergedHist),
                       mergedHist
                     );
-                    latestItems = itemsWithRemoteRatings;
-                    saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(itemsWithRemoteRatings));
-                    setLibraryItems(itemsWithRemoteRatings);
-                    setStatistics(buildBridgeStatistics(itemsWithRemoteRatings, mergedHist));
+                    latestItems = itemsWithRemoteWatchState;
+                    saveLocalBridgeCatalog(
+                      stripEphemeralMediaUrlForCatalog(itemsWithRemoteWatchState)
+                    );
+                    setLibraryItems(itemsWithRemoteWatchState);
+                    setStatistics(buildBridgeStatistics(itemsWithRemoteWatchState, mergedHist));
                     setRecommendations(
-                      buildBridgeRecommendations(itemsWithRemoteRatings, savedCollections)
+                      buildBridgeRecommendations(itemsWithRemoteWatchState, savedCollections)
                     );
                   }
                 })
@@ -4410,20 +4415,20 @@ export default function App() {
   }, [token, loadAllNasData]);
 
   const triggerSilentServerSync = useCallback(
-    (activeToken: string, watchStateOnly = false) => {
+    (activeToken: string, watchStateOnly = false, bypassIdleGuard = false) => {
       if (!activeToken || isLocalFallbackToken(activeToken)) return;
       const isTvMode = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-      const idleWindowMs = isTvMode ? 4000 : 1200;
+      const idleWindowMs = bypassIdleGuard ? 0 : isTvMode ? 4000 : 1200;
       const msSinceRemote = isTvMode
         ? Math.min(getMsSinceTvRemoteActivity(), performance.now() - lastDpadActivityMsRef.current)
         : performance.now() - lastDpadActivityMsRef.current;
-      if (msSinceRemote < idleWindowMs) {
+      if (!bypassIdleGuard && msSinceRemote < idleWindowMs) {
         if (silentServerRefreshDeferredTimerRef.current !== null) {
           window.clearTimeout(silentServerRefreshDeferredTimerRef.current);
         }
         silentServerRefreshDeferredTimerRef.current = window.setTimeout(() => {
           silentServerRefreshDeferredTimerRef.current = null;
-          triggerSilentServerSync(activeToken, watchStateOnly);
+          triggerSilentServerSync(activeToken, watchStateOnly, false);
         }, Math.max(250, idleWindowMs + 150 - Math.round(msSinceRemote)));
         return;
       }
@@ -4442,7 +4447,7 @@ export default function App() {
           const nextWatchOnly = silentServerRefreshQueuedWatchOnlyRef.current;
           silentServerRefreshQueuedRef.current = false;
           silentServerRefreshQueuedWatchOnlyRef.current = true;
-          triggerSilentServerSync(activeToken, nextWatchOnly);
+          triggerSilentServerSync(activeToken, nextWatchOnly, bypassIdleGuard);
         }
       });
     },
@@ -6298,277 +6303,302 @@ export default function App() {
     }
   ) => {
     if (!token) return;
-    const syncedItem = activePlayerItem?.id === mediaId ? activePlayerItem : undefined;
-    const activeEp =
-      options?.season !== undefined && options?.episode !== undefined
-        ? {
-            season: options.season,
-            episode: options.episode,
-            title:
-              options.episodeTitle ??
-              syncedItem?.currentEpisode?.title ??
-              `Folge ${options.episode}`,
-            durationMinutes:
-              syncedItem?.currentEpisode?.durationMinutes ??
-              syncedItem?.totalDurationMinutes ??
-              42,
-          }
-        : syncedItem?.currentEpisode;
-    const syncedNasPath = syncedItem?.nasPath;
-    const nowIso = new Date().toISOString();
-    const applyProgressUpdate = (item: NasMediaItem): NasMediaItem => {
-      if (item.id !== mediaId) return item;
-      if (item.kind === 'series') {
-        const playedS = activeEp?.season ?? item.currentEpisode?.season ?? 1;
-        const playedE = activeEp?.episode ?? item.currentEpisode?.episode ?? 1;
-        const epKey = formatEpisodeWatchKey(playedS, playedE);
-        const matchedEp = item.episodes?.find(
-          (ep) => ep.season === playedS && ep.episode === playedE
-        );
-        const epDuration = Math.max(
-          1,
-          activeEp?.durationMinutes || matchedEp?.durationMinutes || item.totalDurationMinutes || 42
-        );
-        const epCompleted = Boolean(
-          incrementEpisode ||
-            options?.completed ||
-            (watchedMinutes > 0 && watchedMinutes >= epDuration * 0.95)
-        );
-        const nextEpisodes =
-          item.episodes && item.episodes.length > 0
-            ? item.episodes.map((ep) =>
-                ep.season === playedS && ep.episode === playedE && epCompleted
-                  ? { ...ep, watched: true, watchedAt: nowIso, watchedWithoutDate: false }
-                  : ep
-              )
-            : item.episodes;
-        const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
-          ...(item.episodeWatches ?? {}),
-          ...(epCompleted || watchedMinutes > 0
-            ? {
-                [epKey]: {
-                  season: playedS,
-                  episode: playedE,
-                  episodeTitle: activeEp?.title || matchedEp?.title || `Folge ${playedE}`,
-                  episodeSummary: matchedEp?.summary,
-                  watchedMinutes: epCompleted
-                    ? epDuration
-                    : Math.max(1, watchedMinutes || epDuration),
-                  watchedAt: nowIso,
-                  watchedWithoutDate: false,
-                  updatedAt: nowIso,
-                },
-              }
-            : {}),
-        };
-        const nasWatchedCount = nextEpisodes
-          ? nextEpisodes.filter((ep) => ep.watched).length
-          : epCompleted
-            ? (item.episodesWatchedCount ?? 0) + 1
-            : item.episodesWatchedCount;
-        const extCount =
-          item.watchedExternalSeasons?.reduce((s, ex) => s + Math.max(1, ex.episodeCount), 0) ?? 0;
-        const sortedEpisodes = nextEpisodes
-          ? [...nextEpisodes].sort((a, b) => a.season - b.season || a.episode - b.episode)
-          : [];
-        const nextUnwatched = sortedEpisodes.find((ep) => !ep.watched);
-        const nextCurEp = epCompleted
-          ? nextUnwatched
-            ? {
-                season: nextUnwatched.season,
-                episode: nextUnwatched.episode,
-                title: nextUnwatched.title,
-                durationMinutes: nextUnwatched.durationMinutes,
-              }
-            : sortedEpisodes.length > 0
+    const syncTask = (async () => {
+      const syncedItem = activePlayerItem?.id === mediaId ? activePlayerItem : undefined;
+      const activeEp =
+        options?.season !== undefined && options?.episode !== undefined
+          ? {
+              season: options.season,
+              episode: options.episode,
+              title:
+                options.episodeTitle ??
+                syncedItem?.currentEpisode?.title ??
+                `Folge ${options.episode}`,
+              durationMinutes:
+                syncedItem?.currentEpisode?.durationMinutes ??
+                syncedItem?.totalDurationMinutes ??
+                42,
+            }
+          : syncedItem?.currentEpisode;
+      const syncedNasPath = syncedItem?.nasPath;
+      const nowIso = new Date().toISOString();
+      const applyProgressUpdate = (item: NasMediaItem): NasMediaItem => {
+        if (item.id !== mediaId) return item;
+        if (item.kind === 'series') {
+          const playedS = activeEp?.season ?? item.currentEpisode?.season ?? 1;
+          const playedE = activeEp?.episode ?? item.currentEpisode?.episode ?? 1;
+          const epKey = formatEpisodeWatchKey(playedS, playedE);
+          const matchedEp = item.episodes?.find(
+            (ep) => ep.season === playedS && ep.episode === playedE
+          );
+          const epDuration = Math.max(
+            1,
+            activeEp?.durationMinutes || matchedEp?.durationMinutes || item.totalDurationMinutes || 42
+          );
+          const epCompleted = Boolean(
+            incrementEpisode ||
+              options?.completed ||
+              (watchedMinutes > 0 && watchedMinutes >= epDuration * 0.95)
+          );
+          const nextEpisodes =
+            item.episodes && item.episodes.length > 0
+              ? item.episodes.map((ep) =>
+                  ep.season === playedS && ep.episode === playedE && epCompleted
+                    ? { ...ep, watched: true, watchedAt: nowIso, watchedWithoutDate: false }
+                    : ep
+                )
+              : item.episodes;
+          const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
+            ...(item.episodeWatches ?? {}),
+            ...(epCompleted || watchedMinutes > 0
               ? {
-                  season: sortedEpisodes[sortedEpisodes.length - 1].season,
-                  episode: sortedEpisodes[sortedEpisodes.length - 1].episode,
-                  title: sortedEpisodes[sortedEpisodes.length - 1].title,
-                  durationMinutes: sortedEpisodes[sortedEpisodes.length - 1].durationMinutes,
+                  [epKey]: {
+                    season: playedS,
+                    episode: playedE,
+                    episodeTitle: activeEp?.title || matchedEp?.title || `Folge ${playedE}`,
+                    episodeSummary: matchedEp?.summary,
+                    watchedMinutes: epCompleted
+                      ? epDuration
+                      : Math.max(1, watchedMinutes || epDuration),
+                    watchedAt: nowIso,
+                    watchedWithoutDate: false,
+                    updatedAt: nowIso,
+                  },
                 }
-              : item.currentEpisode
-                ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
-                : undefined
-          : activeEp ?? item.currentEpisode;
-        const nextEpKey = nextCurEp
-          ? formatEpisodeWatchKey(nextCurEp.season, nextCurEp.episode)
-          : null;
-        const advancedToDifferentEpisode =
-          epCompleted &&
-          Boolean(nextCurEp && (nextCurEp.season !== playedS || nextCurEp.episode !== playedE));
-        const nextWatchedMinutes = epCompleted
-          ? advancedToDifferentEpisode
-            ? nextEpKey
-              ? nextEpisodeWatches[nextEpKey]?.watchedMinutes ?? 0
-              : 0
-            : epDuration
-          : Math.max(0, Math.min(epDuration, watchedMinutes));
+              : {}),
+          };
+          const nasWatchedCount = nextEpisodes
+            ? nextEpisodes.filter((ep) => ep.watched).length
+            : epCompleted
+              ? (item.episodesWatchedCount ?? 0) + 1
+              : item.episodesWatchedCount;
+          const extCount =
+            item.watchedExternalSeasons?.reduce((s, ex) => s + Math.max(1, ex.episodeCount), 0) ?? 0;
+          const sortedEpisodes = nextEpisodes
+            ? [...nextEpisodes].sort((a, b) => a.season - b.season || a.episode - b.episode)
+            : [];
+          const nextUnwatched = sortedEpisodes.find((ep) => !ep.watched);
+          const nextCurEp = epCompleted
+            ? nextUnwatched
+              ? {
+                  season: nextUnwatched.season,
+                  episode: nextUnwatched.episode,
+                  title: nextUnwatched.title,
+                  durationMinutes: nextUnwatched.durationMinutes,
+                }
+              : sortedEpisodes.length > 0
+                ? {
+                    season: sortedEpisodes[sortedEpisodes.length - 1].season,
+                    episode: sortedEpisodes[sortedEpisodes.length - 1].episode,
+                    title: sortedEpisodes[sortedEpisodes.length - 1].title,
+                    durationMinutes: sortedEpisodes[sortedEpisodes.length - 1].durationMinutes,
+                  }
+                : item.currentEpisode
+                  ? { ...item.currentEpisode, episode: item.currentEpisode.episode + 1 }
+                  : undefined
+            : activeEp ?? item.currentEpisode;
+          const nextEpKey = nextCurEp
+            ? formatEpisodeWatchKey(nextCurEp.season, nextCurEp.episode)
+            : null;
+          const advancedToDifferentEpisode =
+            epCompleted &&
+            Boolean(nextCurEp && (nextCurEp.season !== playedS || nextCurEp.episode !== playedE));
+          const nextWatchedMinutes = epCompleted
+            ? advancedToDifferentEpisode
+              ? nextEpKey
+                ? nextEpisodeWatches[nextEpKey]?.watchedMinutes ?? 0
+                : 0
+              : epDuration
+            : Math.max(0, Math.min(epDuration, watchedMinutes));
+          return {
+            ...item,
+            episodes: nextEpisodes,
+            ...(Object.keys(nextEpisodeWatches).length > 0
+              ? { episodeWatches: nextEpisodeWatches }
+              : {}),
+            watchedMinutes: nextWatchedMinutes,
+            episodesWatchedCount: nasWatchedCount + extCount,
+            lastWatchedAt: nowIso,
+            watchedWithoutDate: false,
+            watchUpdatedAt: nowIso,
+            currentEpisode: nextCurEp,
+          };
+        }
+        const itemTotalDur = Math.max(
+          1,
+          item.totalDurationMinutes || (watchedMinutes > 0 ? watchedMinutes : 90)
+        );
+        const movieCompleted = Boolean(
+          options?.completed || (watchedMinutes > 0 && watchedMinutes >= itemTotalDur * 0.95)
+        );
         return {
           ...item,
-          episodes: nextEpisodes,
-          ...(Object.keys(nextEpisodeWatches).length > 0
-            ? { episodeWatches: nextEpisodeWatches }
-            : {}),
-          watchedMinutes: nextWatchedMinutes,
-          episodesWatchedCount: nasWatchedCount + extCount,
+          watchedMinutes: movieCompleted
+            ? itemTotalDur
+            : Math.max(0, Math.min(itemTotalDur, watchedMinutes)),
           lastWatchedAt: nowIso,
           watchedWithoutDate: false,
           watchUpdatedAt: nowIso,
-          currentEpisode: nextCurEp,
         };
-      }
-      const itemTotalDur = Math.max(1, item.totalDurationMinutes || 90);
-      const movieCompleted = Boolean(
-        options?.completed || (watchedMinutes > 0 && watchedMinutes >= itemTotalDur * 0.95)
-      );
-      return {
-        ...item,
-        watchedMinutes: movieCompleted
-          ? itemTotalDur
-          : Math.max(0, Math.min(itemTotalDur, watchedMinutes)),
-        lastWatchedAt: nowIso,
-        watchedWithoutDate: false,
-        watchUpdatedAt: nowIso,
       };
-    };
 
-    if (isLocalFallbackToken(token)) {
-      const updatedCatalog = readLocalBridgeCatalog().map(applyProgressUpdate);
-      const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
-      saveLocalBridgeCatalog(cleanCatalog);
-      const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
-      const updatedHistory = syncBridgeWatchHistoryFromItems(cleanCatalog, {
-        username: bridgeUsername,
-        markMissingAsDeleted: true,
-      });
-      setLibraryItems((prev) => prev.map(applyProgressUpdate));
-      const isMidPlaybackKeepOpenTick = Boolean(
-        options?.keepPlayerOpen && !options?.completed && !incrementEpisode
-      );
-      if (!isMidPlaybackKeepOpenTick) {
-        setStatistics(buildBridgeStatistics(updatedCatalog, updatedHistory));
-        setRecommendations(buildBridgeRecommendations(updatedCatalog, savedCollections));
-      }
-      const updatedTargetItem = updatedCatalog.find((c) => c.id === mediaId);
-      setActivePlayerItem((prev) => {
-        if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
-          return prev;
+      if (isLocalFallbackToken(token)) {
+        const localCatalog = readLocalBridgeCatalog();
+        const memCatalog = libraryItemsRef.current;
+        const baseCatalog =
+          memCatalog.length > 0 && memCatalog.length >= localCatalog.length
+            ? memCatalog
+            : localCatalog.length > 0
+              ? localCatalog
+              : memCatalog;
+        const updatedCatalog = baseCatalog.map(applyProgressUpdate);
+        const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+        saveLocalBridgeCatalog(cleanCatalog);
+        const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
+        const updatedHistory = syncBridgeWatchHistoryFromItems(cleanCatalog, {
+          username: bridgeUsername,
+          markMissingAsDeleted: true,
+        });
+        const nextLiveItems =
+          memCatalog.length > 0
+            ? memCatalog.map(applyProgressUpdate)
+            : updatedCatalog;
+        libraryItemsRef.current = nextLiveItems;
+        setLibraryItems(nextLiveItems);
+        const isMidPlaybackKeepOpenTick = Boolean(
+          options?.keepPlayerOpen && !options?.completed && !incrementEpisode
+        );
+        if (!isMidPlaybackKeepOpenTick || !options?.keepPlayerOpen) {
+          setStatistics(buildBridgeStatistics(nextLiveItems, updatedHistory));
+          setRecommendations(buildBridgeRecommendations(nextLiveItems, savedCollections));
         }
-        if (options?.keepPlayerOpen) {
+        const updatedTargetItem = updatedCatalog.find((c) => c.id === mediaId);
+        setActivePlayerItem((prev) => {
+          if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
+            return prev;
+          }
+          if (options?.keepPlayerOpen) {
+            return {
+              ...prev,
+              watchedMinutes,
+            };
+          }
           return {
             ...prev,
             watchedMinutes,
+            currentEpisode:
+              incrementEpisode && updatedTargetItem?.currentEpisode
+                ? updatedTargetItem.currentEpisode
+                : incrementEpisode && prev.currentEpisode
+                  ? { ...prev.currentEpisode, episode: prev.currentEpisode.episode + 1 }
+                  : prev.currentEpisode,
           };
+        });
+        if (activeBridgeTarget) {
+          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+            /\/+$/,
+            ''
+          );
+          const safeBridgeUser =
+            bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+          const writeJobs = [
+            writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/config/catalog.json`,
+              content: JSON.stringify(cleanCatalog, null, 2),
+              contentType: 'application/json; charset=utf-8',
+            }).catch(() => null),
+            writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+              content: JSON.stringify(updatedHistory, null, 2),
+              contentType: 'application/json; charset=utf-8',
+            }).catch(() => null),
+            writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/wal/watch-state.json`,
+              content: JSON.stringify(
+                {
+                  mediaId,
+                  watchedMinutes,
+                  incrementEpisode,
+                  completed: Boolean(options?.completed),
+                  season: activeEp?.season,
+                  episode: activeEp?.episode,
+                  updatedAt: nowIso,
+                },
+                null,
+                2
+              ),
+              contentType: 'application/json; charset=utf-8',
+            }).catch(() => null),
+          ];
+          if (options?.completed || incrementEpisode || !options?.keepPlayerOpen) {
+            await Promise.allSettled(writeJobs);
+          } else {
+            void Promise.allSettled(writeJobs);
+          }
         }
-        return {
-          ...prev,
+        return;
+      }
+      const res = await fetch('/api/nas/watch-state', {
+        method: 'POST',
+        keepalive: options?.keepalive ?? true,
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          mediaId,
           watchedMinutes,
-          currentEpisode:
-            incrementEpisode && updatedTargetItem?.currentEpisode
-              ? updatedTargetItem.currentEpisode
-              : incrementEpisode && prev.currentEpisode
+          incrementEpisode,
+          completed: Boolean(options?.completed),
+          season: activeEp?.season,
+          episode: activeEp?.episode,
+          episodeTitle: activeEp?.title,
+        }),
+      });
+      if (res.ok) {
+        const payload = (await res.json().catch(() => null)) as {
+          historyUpdatedAt?: string | null;
+        } | null;
+        if (payload?.historyUpdatedAt) {
+          lastKnownHistoryUpdatedAtRef.current = payload.historyUpdatedAt;
+        }
+        setLibraryItems((prev) => prev.map(applyProgressUpdate));
+        const needsServerWatchRefresh = Boolean(
+          options?.completed || incrementEpisode || !options?.keepPlayerOpen
+        );
+        if (needsServerWatchRefresh) {
+          await loadAllNasData(token, { silent: true, watchStateOnly: true });
+        }
+        setActivePlayerItem((prev) => {
+          if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
+            return prev;
+          }
+          if (options?.keepPlayerOpen) {
+            return {
+              ...prev,
+              watchedMinutes,
+            };
+          }
+          return {
+            ...prev,
+            watchedMinutes,
+            currentEpisode:
+              incrementEpisode && prev.currentEpisode
                 ? { ...prev.currentEpisode, episode: prev.currentEpisode.episode + 1 }
                 : prev.currentEpisode,
-        };
-      });
-      if (activeBridgeTarget) {
-        const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
-          /\/+$/,
-          ''
-        );
-        const safeBridgeUser =
-          bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
-        const writeJobs = [
-          writeFileToNasBridge({
-            ...activeBridgeTarget,
-            targetPath: `${backendRoot}/config/catalog.json`,
-            content: JSON.stringify(cleanCatalog, null, 2),
-            contentType: 'application/json; charset=utf-8',
-          }).catch(() => null),
-          writeFileToNasBridge({
-            ...activeBridgeTarget,
-            targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
-            content: JSON.stringify(updatedHistory, null, 2),
-            contentType: 'application/json; charset=utf-8',
-          }).catch(() => null),
-          writeFileToNasBridge({
-            ...activeBridgeTarget,
-            targetPath: `${backendRoot}/wal/watch-state.json`,
-            content: JSON.stringify(
-              {
-                mediaId,
-                watchedMinutes,
-                incrementEpisode,
-                completed: Boolean(options?.completed),
-                season: activeEp?.season,
-                episode: activeEp?.episode,
-                updatedAt: nowIso,
-              },
-              null,
-              2
-            ),
-            contentType: 'application/json; charset=utf-8',
-          }).catch(() => null),
-        ];
-        if (options?.completed || incrementEpisode) {
-          await Promise.allSettled(writeJobs);
-        } else {
-          void Promise.allSettled(writeJobs);
-        }
-      }
-      return;
-    }
-    const res = await fetch('/api/nas/watch-state', {
-      method: 'POST',
-      keepalive: options?.keepalive ?? true,
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeaders,
-      },
-      body: JSON.stringify({
-        mediaId,
-        watchedMinutes,
-        incrementEpisode,
-        completed: Boolean(options?.completed),
-        season: activeEp?.season,
-        episode: activeEp?.episode,
-        episodeTitle: activeEp?.title,
-      }),
-    });
-    if (res.ok) {
-      const payload = (await res.json().catch(() => null)) as {
-        historyUpdatedAt?: string | null;
-      } | null;
-      if (payload?.historyUpdatedAt) {
-        lastKnownHistoryUpdatedAtRef.current = payload.historyUpdatedAt;
-      }
-      setLibraryItems((prev) => prev.map(applyProgressUpdate));
-      const needsServerWatchRefresh = Boolean(
-        options?.completed || incrementEpisode || !options?.keepPlayerOpen
-      );
-      if (needsServerWatchRefresh) {
-        await loadAllNasData(token, { silent: true, watchStateOnly: true });
-      }
-      setActivePlayerItem((prev) => {
-        if (!prev || prev.id !== mediaId || (syncedNasPath && prev.nasPath !== syncedNasPath)) {
-          return prev;
-        }
-        if (options?.keepPlayerOpen) {
-          return {
-            ...prev,
-            watchedMinutes,
           };
-        }
-        return {
-          ...prev,
-          watchedMinutes,
-          currentEpisode:
-            incrementEpisode && prev.currentEpisode
-              ? { ...prev.currentEpisode, episode: prev.currentEpisode.episode + 1 }
-              : prev.currentEpisode,
-        };
-      });
+        });
+      }
+    })();
+
+    inFlightWatchSyncPromisesRef.current.add(syncTask);
+    try {
+      await syncTask;
+    } finally {
+      inFlightWatchSyncPromisesRef.current.delete(syncTask);
     }
   };
 
@@ -7238,23 +7268,35 @@ export default function App() {
 
   const handlePlayItem = useCallback(
     (item: NasMediaItem, episode?: NasSeriesEpisode) => {
-      const targetEpisode =
-        episode ??
-        (item.kind === 'series' && item.episodes?.length && item.currentEpisode
-          ? item.episodes.find(
+      const latestItem = libraryItemsRef.current.find((m) => m.id === item.id) ?? item;
+      const requestedEpisode = episode;
+      const matchedLatestEpisode =
+        requestedEpisode && latestItem.episodes?.length
+          ? latestItem.episodes.find(
               (ep) =>
-                ep.season === item.currentEpisode?.season &&
-                ep.episode === item.currentEpisode?.episode
+                ep.season === requestedEpisode.season && ep.episode === requestedEpisode.episode
+            ) ?? requestedEpisode
+          : requestedEpisode;
+      const targetEpisode =
+        matchedLatestEpisode ??
+        (latestItem.kind === 'series' && latestItem.episodes?.length && latestItem.currentEpisode
+          ? latestItem.episodes.find(
+              (ep) =>
+                ep.season === latestItem.currentEpisode?.season &&
+                ep.episode === latestItem.currentEpisode?.episode
             )
           : undefined);
-      const offlineKey = makeOfflineDownloadKey(item.id, targetEpisode ?? episode);
+      const offlineKey = makeOfflineDownloadKey(latestItem.id, targetEpisode ?? matchedLatestEpisode);
       const offlineEntry = offlineDownloadsMap[offlineKey];
       if (offlineEntry) {
         void handlePlayOfflineEntry(offlineEntry);
         return;
       }
 
-      const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(item, episode), true);
+      const playable = enrichPlayableItemWithStreamUrl(
+        buildPlayableMediaItem(latestItem, matchedLatestEpisode),
+        true
+      );
       if (playable.kind === 'music' && preferences.audioPlayerMode === 'external') {
         setCopiedAudioPath(false);
         setExternalAudioItem(playable);
@@ -7401,8 +7443,6 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [handoverBannerNotice]);
 
-  const libraryItemsRef = useRef<NasMediaItem[]>(libraryItems);
-  libraryItemsRef.current = libraryItems;
   const handlePlayItemRef = useRef(handlePlayItem);
   handlePlayItemRef.current = handlePlayItem;
 
@@ -7765,7 +7805,16 @@ export default function App() {
 
   const handlePlayDirectSeriesEpisode = useCallback(
     (seriesItem: NasMediaItem, episode: NasSeriesEpisode) => {
-      const playable = enrichPlayableItemWithStreamUrl(buildPlayableMediaItem(seriesItem, episode), true);
+      const latestSeriesItem =
+        libraryItemsRef.current.find((m) => m.id === seriesItem.id) ?? seriesItem;
+      const latestEpisode =
+        latestSeriesItem.episodes?.find(
+          (ep) => ep.season === episode.season && ep.episode === episode.episode
+        ) ?? episode;
+      const playable = enrichPlayableItemWithStreamUrl(
+        buildPlayableMediaItem(latestSeriesItem, latestEpisode),
+        true
+      );
       setActivePlayerWithBlobCleanup(playable);
       void syncActiveMediaToSmartHome(playable.id, playable.title, 'PLAYING');
     },
@@ -7964,13 +8013,21 @@ export default function App() {
         if (it.kind !== 'movie' && it.kind !== 'series' && it.kind !== 'video') return false;
         if (it.kind === 'series') {
           const eps = it.episodes ?? [];
-          return eps.some((ep) => ep.watched) && eps.some((ep) => !ep.watched);
+          const started =
+            Boolean(it.lastWatchedAt) ||
+            Boolean(it.watchedWithoutDate) ||
+            it.episodesWatchedCount > 0 ||
+            it.watchedMinutes > 0 ||
+            eps.some((ep) => ep.watched) ||
+            Boolean(it.episodeWatches && Object.keys(it.episodeWatches).length > 0);
+          if (!started) return false;
+          return eps.length > 0
+            ? eps.some((ep) => !ep.watched)
+            : (it.totalEpisodes ?? 0) > it.episodesWatchedCount;
         }
-        return (
-          it.totalDurationMinutes > 0 &&
-          it.watchedMinutes > 0 &&
-          it.watchedMinutes < it.totalDurationMinutes * 0.95
-        );
+        if (it.watchedWithoutDate) return false;
+        const effectiveDur = Math.max(1, it.totalDurationMinutes || 90);
+        return it.watchedMinutes > 0 && it.watchedMinutes < effectiveDur * 0.95;
       })
       .sort((a, b) => {
         const tsA = Date.parse(a.lastWatchedAt || a.watchUpdatedAt || '') || 0;
@@ -8034,13 +8091,21 @@ export default function App() {
         if (it.kind !== 'movie' && it.kind !== 'series' && it.kind !== 'video') return false;
         if (it.kind === 'series') {
           const eps = it.episodes ?? [];
-          return eps.some((ep) => ep.watched) && eps.some((ep) => !ep.watched);
+          const started =
+            Boolean(it.lastWatchedAt) ||
+            Boolean(it.watchedWithoutDate) ||
+            it.episodesWatchedCount > 0 ||
+            it.watchedMinutes > 0 ||
+            eps.some((ep) => ep.watched) ||
+            Boolean(it.episodeWatches && Object.keys(it.episodeWatches).length > 0);
+          if (!started) return false;
+          return eps.length > 0
+            ? eps.some((ep) => !ep.watched)
+            : (it.totalEpisodes ?? 0) > it.episodesWatchedCount;
         }
-        return (
-          it.totalDurationMinutes > 0 &&
-          it.watchedMinutes > 0 &&
-          it.watchedMinutes < it.totalDurationMinutes * 0.95
-        );
+        if (it.watchedWithoutDate) return false;
+        const effectiveDur = Math.max(1, it.totalDurationMinutes || 90);
+        return it.watchedMinutes > 0 && it.watchedMinutes < effectiveDur * 0.95;
       })
       .sort((a, b) => {
         const tsA = Date.parse(a.lastWatchedAt || a.watchUpdatedAt || '') || 0;
@@ -10681,6 +10746,74 @@ export default function App() {
       if (raf2 !== null) window.cancelAnimationFrame(raf2);
     };
   }, [suspendMainShellDuringFullscreen]);
+
+  const wasPlayerActiveOnExitRef = useRef<boolean>(false);
+  const wasPlayerFullscreenOnExitRef = useRef<boolean>(false);
+  const isPlayerActiveNow = Boolean(activePlayerItem);
+
+  useEffect(() => {
+    const prevActive = wasPlayerActiveOnExitRef.current;
+    const prevFullscreen = wasPlayerFullscreenOnExitRef.current;
+    wasPlayerActiveOnExitRef.current = isPlayerActiveNow;
+    wasPlayerFullscreenOnExitRef.current = playerFullscreenActive;
+
+    const exitedPlayer = prevActive && !isPlayerActiveNow;
+    const exitedFullscreen = prevFullscreen && !playerFullscreenActive;
+    if ((!exitedPlayer && !exitedFullscreen) || !token) return;
+
+    let cancelled = false;
+    void (async () => {
+      const pendingSyncs = Array.from(inFlightWatchSyncPromisesRef.current);
+      if (pendingSyncs.length > 0) {
+        await Promise.allSettled(pendingSyncs);
+      }
+      if (cancelled || !token) return;
+
+      if (isLocalFallbackToken(token)) {
+        const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
+        const localHistory = readLocalBridgeWatchHistory(bridgeUsername);
+        const currentMem = libraryItemsRef.current;
+        const localCat = readLocalBridgeCatalog();
+        const baseCatalog =
+          currentMem.length > 0 && currentMem.length >= localCat.length
+            ? currentMem
+            : localCat.length > 0
+              ? localCat
+              : currentMem;
+        if (baseCatalog.length > 0) {
+          const reconciledItems = applyBridgeHistoryWatchStateToItems(
+            applyBridgeHistoryRatingsToItems(baseCatalog, localHistory),
+            localHistory
+          );
+          const mergedHistory = syncBridgeWatchHistoryFromItems(reconciledItems, {
+            username: bridgeUsername,
+            markMissingAsDeleted: true,
+          });
+          libraryItemsRef.current = reconciledItems;
+          setLibraryItems(reconciledItems);
+          setStatistics(buildBridgeStatistics(reconciledItems, mergedHistory));
+          setRecommendations(buildBridgeRecommendations(reconciledItems, savedCollections));
+        }
+        void syncBridgeCatalogAndHistoryFromRemote(true);
+        return;
+      }
+
+      triggerSilentServerSync(token, true, true);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isPlayerActiveNow,
+    playerFullscreenActive,
+    token,
+    fallbackBuffer?.user?.username,
+    user?.username,
+    savedCollections,
+    triggerSilentServerSync,
+    syncBridgeCatalogAndHistoryFromRemote,
+  ]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return;

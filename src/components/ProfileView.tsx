@@ -439,8 +439,8 @@ const HOME_ROW_META: Record<
     icon: Tv,
   },
   continue: {
-    label: 'Serie fortsetzen',
-    description: 'Begonnene Serien mit offenen Folgen',
+    label: 'Weiterschauen',
+    description: 'Angefangene Filme & begonnene Serien',
     icon: PlayCircle,
   },
   recent: {
