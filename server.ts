@@ -8820,9 +8820,6 @@ app.delete('/api/nas/playlists/:id', requireNasAuth, (req: AuthedRequest, res: R
 const ALLOWED_SUBTITLE_HOSTS = new Set([
   'sub.wyzie.ru',
   'wyzie.ru',
-  'dl.opensubtitles.org',
-  'api.opensubtitles.com',
-  'www.opensubtitles.org',
 ]);
 
 function isAllowedSubtitleUrl(rawUrl: string): URL | null {
@@ -8835,8 +8832,7 @@ function isAllowedSubtitleUrl(rawUrl: string): URL | null {
     }
     if (
       ALLOWED_SUBTITLE_HOSTS.has(host) ||
-      host.endsWith('.wyzie.ru') ||
-      host.endsWith('.opensubtitles.org')
+      host.endsWith('.wyzie.ru')
     ) {
       return parsed;
     }
@@ -8962,75 +8958,6 @@ app.get('/api/subtitles/search', requireNasAuth, async (req: AuthedRequest, res:
                 downloadUrl: safeUrl.toString(),
               });
             }
-          }
-        }
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-
-    const openSubApiKey = (process.env.OPENSUBTITLES_API_KEY || '').trim();
-    if (openSubApiKey && (rawQuery || tmdbId > 0)) {
-      const osParams = new URLSearchParams({
-        languages: lang === 'en' ? 'en' : 'de,en',
-      });
-      if (tmdbId > 0) {
-        osParams.set('tmdb_id', String(Math.floor(tmdbId)));
-        if (season > 0) osParams.set('season_number', String(Math.floor(season)));
-        if (episode > 0) osParams.set('episode_number', String(Math.floor(episode)));
-      } else if (rawQuery) {
-        osParams.set('query', rawQuery);
-      }
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5500);
-      try {
-        const osResp = await fetch(`https://api.opensubtitles.com/api/v1/subtitles?${osParams.toString()}`, {
-          signal: controller.signal,
-          headers: {
-            Accept: 'application/json',
-            'Api-Key': openSubApiKey,
-            'User-Agent': 'EntenCenter v1.0',
-          },
-        });
-        if (osResp.ok) {
-          const osJson = (await osResp.json()) as {
-            data?: Array<{
-              id?: string;
-              attributes?: {
-                language?: string;
-                release?: string;
-                files?: Array<{ file_id?: number; file_name?: string }>;
-              };
-            }>;
-          };
-          for (const entry of (osJson.data || []).slice(0, 10)) {
-            const attrs = entry.attributes;
-            const fileId = attrs?.files?.[0]?.file_id;
-            if (!fileId) continue;
-            const dlResp = await fetch('https://api.opensubtitles.com/api/v1/download', {
-              method: 'POST',
-              headers: {
-                Accept: 'application/json',
-                'Content-Type': 'application/json',
-                'Api-Key': openSubApiKey,
-                'User-Agent': 'EntenCenter v1.0',
-              },
-              body: JSON.stringify({ file_id: fileId }),
-            }).catch(() => null);
-            if (!dlResp?.ok) continue;
-            const dlJson = (await dlResp.json()) as { link?: string };
-            const safeUrl = dlJson.link ? isAllowedSubtitleUrl(dlJson.link) : null;
-            if (!safeUrl) continue;
-            const langCode = (attrs?.language || 'de').toLowerCase();
-            results.push({
-              id: `os-${entry.id || fileId}`,
-              language: langCode === 'de' ? 'Deutsch' : langCode === 'en' ? 'Englisch' : langCode.toUpperCase(),
-              languageCode: langCode,
-              label: `${attrs?.release || langCode.toUpperCase()} (OpenSubtitles)`,
-              format: 'srt',
-              source: 'online',
-              downloadUrl: safeUrl.toString(),
-            });
           }
         }
       } finally {
