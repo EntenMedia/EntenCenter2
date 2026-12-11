@@ -4568,6 +4568,7 @@ export interface BridgeWatchHistoryRecord {
   deletedFromNas?: boolean;
   updatedAt: string;
   synopsis?: string;
+  moodTags?: string[];
   codec?: string;
   director?: string;
   studio?: string;
@@ -4675,6 +4676,7 @@ function buildBridgeHistoryRecordFromMediaItem(
     deletedFromNas,
     updatedAt: new Date().toISOString(),
     ...(item.synopsis ? { synopsis: item.synopsis } : {}),
+    ...(item.moodTags && item.moodTags.length > 0 ? { moodTags: item.moodTags } : {}),
     ...(item.codec ? { codec: item.codec } : {}),
     ...(item.director ? { director: item.director } : {}),
     ...(item.studio ? { studio: item.studio } : {}),

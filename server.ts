@@ -279,6 +279,7 @@ interface WatchHistoryEntry {
   coverUrl?: string;
   fsk?: FskLevel;
   synopsis?: string;
+  moodTags?: string[];
   codec?: string;
   director?: string;
   studio?: string;
@@ -370,6 +371,7 @@ function buildWatchHistoryMediaSnapshot(
     NasLibraryRecord,
     | 'originalTitle'
     | 'synopsis'
+    | 'moodTags'
     | 'codec'
     | 'director'
     | 'studio'
@@ -387,6 +389,7 @@ function buildWatchHistoryMediaSnapshot(
   return {
     ...(media.originalTitle ? { originalTitle: media.originalTitle } : {}),
     ...(media.synopsis ? { synopsis: media.synopsis } : {}),
+    ...(media.moodTags && media.moodTags.length > 0 ? { moodTags: media.moodTags } : {}),
     ...(media.codec ? { codec: media.codec } : {}),
     ...(media.director ? { director: media.director } : {}),
     ...(media.studio ? { studio: media.studio } : {}),
@@ -24696,6 +24699,10 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   const userRatingsMap = getUserRatingsMap(username);
 
   const userFskLimit = getUserFskLimit(username);
+  const fullCatalogById = new Map(catalog.map((item) => [item.id, item]));
+  const fullCatalogByTitle = new Map(
+    catalog.map((item) => [item.title.toLowerCase(), item])
+  );
   const allowedCatalog = catalog.filter(
     (item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit
   );
@@ -24705,12 +24712,27 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   );
   const allowedIds = new Set(allowedCatalog.map((item) => item.id));
 
+  const userRatingsByTitle = new Map<string, MediaRatingRecord>();
+  for (const r of userRatingsMap.values()) {
+    if (r.title) {
+      userRatingsByTitle.set(
+        `${r.mediaType ? `${r.mediaType}:` : ''}${r.title.trim().toLowerCase()}`,
+        r
+      );
+      userRatingsByTitle.set(r.title.trim().toLowerCase(), r);
+    }
+  }
+
   const userWatches = history.watches
-    .filter(
-      (w) =>
-        w.username === username &&
-        (allowedIds.has(w.mediaId) || allowedByTitle.has(w.title.toLowerCase()))
-    )
+    .filter((w) => {
+      if (w.username !== username) return false;
+      const catalogMatch =
+        fullCatalogById.get(w.mediaId) ?? fullCatalogByTitle.get(w.title.toLowerCase());
+      if (catalogMatch) {
+        return normalizeFskLimit(catalogMatch.fsk, 0) <= userFskLimit;
+      }
+      return normalizeFskLimit(w.fsk, 0) <= userFskLimit;
+    })
     .sort((a, b) => {
       const ta = a.lastWatchedAt ? Date.parse(a.lastWatchedAt) : Number.NaN;
       const tb = b.lastWatchedAt ? Date.parse(b.lastWatchedAt) : Number.NaN;
@@ -24763,7 +24785,10 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   for (const w of userWatches) {
     if (w.mediaType !== 'movie' && w.mediaType !== 'series') continue;
     const catalogItem = allowedById.get(w.mediaId) ?? allowedByTitle.get(w.title.toLowerCase());
-    const ratingRec = userRatingsMap.get(catalogItem?.id ?? w.mediaId);
+    const ratingRec =
+      userRatingsMap.get(catalogItem?.id ?? w.mediaId) ??
+      userRatingsByTitle.get(`${w.mediaType}:${w.title.trim().toLowerCase()}`) ??
+      userRatingsByTitle.get(w.title.trim().toLowerCase());
     const starRating = ratingRec ? normalizeServerStarRating(ratingRec.rating) : null;
     const ratingMultiplier = getServerStarRatingMultiplier(starRating);
 
@@ -24776,9 +24801,10 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       activityHours.push(new Date(parsedTs).getUTCHours());
     }
 
-    const totalEp =
-      catalogItem?.totalEpisodes ??
-      (catalogItem?.kind === 'series' ? buildNasEpisodesForSeries(catalogItem)?.length ?? 0 : 0);
+    const totalEp = catalogItem
+      ? catalogItem.totalEpisodes ??
+        (catalogItem.kind === 'series' ? buildNasEpisodesForSeries(catalogItem)?.length ?? 0 : 0)
+      : w.totalEpisodes ?? 0;
     const totalDur = Math.max(1, catalogItem?.totalDurationMinutes ?? w.totalDurationMinutes ?? 90);
     const isCompletedMovie =
       w.mediaType !== 'series' &&
@@ -24872,7 +24898,7 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       genre: catalogItem?.genre || w.genre,
       synopsis: catalogItem?.synopsis ?? w.synopsis ?? '',
       episodeTexts,
-      moodTags: catalogItem?.moodTags ?? [],
+      moodTags: catalogItem?.moodTags ?? w.moodTags ?? [],
       cast: catalogItem?.cast ?? w.cast ?? [],
       director: catalogItem?.director ?? w.director,
       studio: catalogItem?.studio ?? w.studio,
@@ -25035,7 +25061,7 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
           const itemDomainTone = extractDomainToneProfile({
             title,
             genre: catalogItem?.genre || w.genre,
-            moodTags: catalogItem?.moodTags ?? [],
+            moodTags: catalogItem?.moodTags ?? w.moodTags ?? [],
             synopsis: synopsisText,
             episodeTexts,
           });
@@ -25054,12 +25080,13 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
             catalogItem?.productionCountry ?? w.productionCountry
               ? `Land: ${catalogItem?.productionCountry ?? w.productionCountry}`
               : '',
+            !catalogItem ? 'Quelle: Gesehen-Historie (vom NAS gelöscht)' : '',
           ]
             .filter(Boolean)
             .join(' | ');
           return `• ${title} [${kindLabel}] | Epoche/Welt: ${itemDomainTone.worldLabel} | Ton: ${itemDomainTone.toneLabel} | Verhalten: ${behaviorTag} | Bewertung: ${ratingLabel} | Verlauf: ${progress} | Genre: ${
             catalogItem?.genre || w.genre
-          } | Stimmungen: ${(catalogItem?.moodTags ?? []).join(', ') || '-'}${
+          } | Stimmungen: ${(catalogItem?.moodTags ?? w.moodTags ?? []).join(', ') || '-'}${
             detectedClusters.length > 0 ? ` | Erkannte Erzählmotive: ${detectedClusters.join(', ')}` : ''
           }${people ? ` | ${people}` : ''}\n  Inhaltsangabe: ${
             synopsisText || 'Keine Inhaltsangabe vorhanden'

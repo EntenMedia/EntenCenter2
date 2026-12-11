@@ -1152,7 +1152,8 @@ function buildBridgeStatistics(
 
 function buildBridgeRecommendations(
   items: NasMediaItem[],
-  collections: NasSavedCollection[] = []
+  collections: NasSavedCollection[] = [],
+  persistedHistory?: BridgeWatchHistoryRecord[]
 ): DuckRecommendationData {
   const isItemWatched = (i: NasMediaItem): boolean =>
     Boolean(i.lastWatchedAt) ||
@@ -1174,8 +1175,20 @@ function buildBridgeRecommendations(
       return a.title.localeCompare(b.title, 'de');
     });
 
+  const activeIds = new Set(items.map((i) => i.id));
+  const activeTitleKeys = new Set(
+    items.map((i) => `${i.kind}:${i.title.trim().toLowerCase()}`)
+  );
+  const historyRecords = persistedHistory ?? readLocalBridgeWatchHistory();
+  const deletedWatchedRecords = historyRecords.filter(
+    (h) =>
+      (h.mediaType === 'movie' || h.mediaType === 'series') &&
+      !activeIds.has(h.mediaId) &&
+      !activeTitleKeys.has(`${h.mediaType}:${h.title.trim().toLowerCase()}`)
+  );
+
   const activityHours: number[] = [];
-  const watchedItemsInput: ContentWatchedItemInput[] = watchedItems.map((w) => {
+  const activeWatchedItemsInput: ContentWatchedItemInput[] = watchedItems.map((w) => {
     const starRating = normalizeMediaStarRating(w.userRating);
     const totalEp = w.totalEpisodes ?? w.episodes?.length ?? 0;
     const watchedEp =
@@ -1291,6 +1304,138 @@ function buildBridgeRecommendations(
       isBingeOrRewatch,
       completionRatio,
     };
+  });
+
+  const deletedWatchedItemsInput: ContentWatchedItemInput[] = deletedWatchedRecords.map((h) => {
+    const starRating = normalizeMediaStarRating(h.userRating);
+    const totalEp = h.totalEpisodes ?? 0;
+    const epEntries = Object.values(h.episodeWatches ?? {});
+    const watchedEp = Math.max(h.episodesWatched ?? 0, epEntries.length);
+    const totalDur = Math.max(1, h.totalDurationMinutes || 90);
+    const isCompletedMovie =
+      h.mediaType !== 'series' &&
+      ((h.watchedMinutes ?? 0) >= totalDur * 0.82 || Boolean(h.watchedWithoutDate));
+    const isCompletedSeries =
+      h.mediaType === 'series' && totalEp > 0 && watchedEp >= totalEp;
+    const isCompleted = isCompletedMovie || isCompletedSeries;
+    const isInProgressSeries =
+      !isCompleted &&
+      h.mediaType === 'series' &&
+      (watchedEp > 0 || (h.watchedMinutes ?? 0) > 0);
+
+    const watchTsStr = h.watchedWithoutDate ? null : h.timestamp;
+    if (watchTsStr) {
+      const ts = Date.parse(watchTsStr);
+      if (!Number.isNaN(ts)) {
+        activityHours.push(new Date(ts).getHours());
+      }
+    }
+
+    const recencyMultiplier = (() => {
+      if (!watchTsStr) return 0.95;
+      const ts = Date.parse(watchTsStr);
+      if (Number.isNaN(ts)) return 0.95;
+      const ageDays = Math.max(0, (Date.now() - ts) / (1000 * 60 * 60 * 24));
+      if (ageDays <= 14) return 1.45;
+      if (ageDays <= 45) return 1.2;
+      if (ageDays <= 120) return 0.95;
+      return 0.7;
+    })();
+
+    const rawWatchedMinutes = h.watchedMinutes ?? 0;
+    const completionRatio =
+      h.mediaType === 'series'
+        ? totalEp > 0
+          ? Math.min(1, watchedEp / totalEp)
+          : Math.min(1, watchedEp / 6)
+        : Math.min(
+            1,
+            (rawWatchedMinutes || (h.watchedWithoutDate ? totalDur : 0)) / totalDur
+          );
+
+    const isBingeOrRewatch =
+      (h.mediaType === 'series' && (watchedEp >= 5 || (totalEp > 0 && watchedEp >= totalEp))) ||
+      (isCompleted && (starRating ?? 0) >= 2);
+
+    const isAbandonedEarly =
+      starRating === null &&
+      !isCompleted &&
+      !h.watchedWithoutDate &&
+      ((h.mediaType !== 'series' &&
+        rawWatchedMinutes < 18 &&
+        completionRatio < 0.22 &&
+        recencyMultiplier <= 1.2) ||
+        (h.mediaType === 'series' &&
+          watchedEp <= 1 &&
+          totalEp >= 4 &&
+          rawWatchedMinutes < 25 &&
+          recencyMultiplier <= 0.95));
+
+    const engagementMinutes =
+      h.mediaType === 'series'
+        ? Math.max(isAbandonedEarly ? 12 : 30, rawWatchedMinutes, watchedEp * 42)
+        : Math.max(
+            isAbandonedEarly ? Math.max(4, rawWatchedMinutes) : 20,
+            rawWatchedMinutes || totalDur
+          );
+
+    const completionFactor = isAbandonedEarly
+      ? 0.25
+      : isBingeOrRewatch
+        ? 1.35
+        : h.mediaType === 'series'
+          ? watchedEp >= 3
+            ? 1.25
+            : 0.95
+          : isCompletedMovie
+            ? 1.25
+            : rawWatchedMinutes < 12
+              ? 0.65
+              : 0.95;
+
+    const episodeTexts = epEntries
+      .map((ep) => `${ep.episodeTitle ?? ''} ${ep.episodeSummary ?? ''}`.trim())
+      .filter(Boolean);
+
+    return {
+      id: h.mediaId,
+      title: h.title,
+      kind: h.mediaType === 'series' ? 'series' : 'movie',
+      genre: h.genre || 'Allgemein',
+      synopsis: h.synopsis || '',
+      episodeTexts,
+      moodTags: h.moodTags ?? [],
+      cast: h.cast ?? [],
+      director: h.director,
+      studio: h.studio,
+      productionCountry: h.productionCountry,
+      year: h.year ?? new Date().getFullYear(),
+      starRating,
+      engagementMinutes,
+      recencyMultiplier,
+      completionFactor,
+      isCompleted,
+      isInProgressSeries,
+      totalEpisodes: totalEp,
+      watchedEpisodes: watchedEp,
+      lastWatchedAt: watchTsStr,
+      watchedWithoutDate: Boolean(h.watchedWithoutDate),
+      isAbandonedEarly,
+      isBingeOrRewatch,
+      completionRatio,
+    };
+  });
+
+  const watchedItemsInput: ContentWatchedItemInput[] = [
+    ...activeWatchedItemsInput,
+    ...deletedWatchedItemsInput,
+  ].sort((a, b) => {
+    const ta = a.lastWatchedAt ? Date.parse(a.lastWatchedAt) : Number.NaN;
+    const tb = b.lastWatchedAt ? Date.parse(b.lastWatchedAt) : Number.NaN;
+    if (!Number.isNaN(ta) && !Number.isNaN(tb)) return tb - ta;
+    if (!Number.isNaN(tb)) return 1;
+    if (!Number.isNaN(ta)) return -1;
+    return a.title.localeCompare(b.title, 'de');
   });
 
   const mapBridgeCatalogItem = (item: NasMediaItem): ContentCatalogItemInput | null => {
@@ -4148,7 +4293,19 @@ export default function App() {
   const refreshRecommendationsSilently = useCallback(async () => {
     if (!token) return;
     if (isLocalFallbackToken(token)) {
-      setRecommendations(buildBridgeRecommendations(readLocalBridgeCatalog(), savedCollections));
+      const localCat = readLocalBridgeCatalog();
+      const baseCatalog =
+        libraryItemsRef.current.length > 0 && libraryItemsRef.current.length >= localCat.length
+          ? libraryItemsRef.current
+          : localCat;
+      const bridgeUsername = fallbackBuffer?.user?.username || user?.username || null;
+      setRecommendations(
+        buildBridgeRecommendations(
+          baseCatalog,
+          savedCollections,
+          readLocalBridgeWatchHistory(bridgeUsername)
+        )
+      );
       return;
     }
     try {
@@ -4162,14 +4319,26 @@ export default function App() {
     } catch {
       // Stiller Hintergrund-Abgleich ohne UI-Unterbrechung
     }
-  }, [token, authHeaders, savedCollections]);
+  }, [token, authHeaders, savedCollections, fallbackBuffer?.user?.username, user?.username]);
 
   const handleRefreshRecommendations = useCallback(async () => {
     if (!token || recommendationsLoading) return;
     setRecommendationsLoading(true);
     try {
       if (isLocalFallbackToken(token)) {
-        setRecommendations(buildBridgeRecommendations(readLocalBridgeCatalog(), savedCollections));
+        const localCat = readLocalBridgeCatalog();
+        const baseCatalog =
+          libraryItemsRef.current.length > 0 && libraryItemsRef.current.length >= localCat.length
+            ? libraryItemsRef.current
+            : localCat;
+        const bridgeUsername = fallbackBuffer?.user?.username || user?.username || null;
+        setRecommendations(
+          buildBridgeRecommendations(
+            baseCatalog,
+            savedCollections,
+            readLocalBridgeWatchHistory(bridgeUsername)
+          )
+        );
         return;
       }
       const res = await fetch('/api/nas/recommendations', {
@@ -4182,7 +4351,14 @@ export default function App() {
     } finally {
       setRecommendationsLoading(false);
     }
-  }, [token, recommendationsLoading, authHeaders, savedCollections]);
+  }, [
+    token,
+    recommendationsLoading,
+    authHeaders,
+    savedCollections,
+    fallbackBuffer?.user?.username,
+    user?.username,
+  ]);
 
   const handleAskDuck = useCallback(
     async (query: string, mode: AskDuckMode = 'auto'): Promise<AskDuckResponse> => {
