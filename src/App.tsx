@@ -382,6 +382,72 @@ function saveLocalMusicPlaylists(list: NasMusicPlaylist[]): NasMusicPlaylist[] {
   return list;
 }
 
+function isAppSeriesEpisodeWatched(item: NasMediaItem, ep: NasSeriesEpisode): boolean {
+  const epKey = `S${ep.season}E${ep.episode}`;
+  const rec = item.episodeWatches?.[epKey];
+  if (rec?.unwatched) return false;
+  if (rec?.completed) return true;
+  return Boolean(ep.watched);
+}
+
+function getItemEffectiveWatchMs(item: NasMediaItem): number {
+  let maxMs = 0;
+  const pushTs = (iso?: string | null) => {
+    if (!iso) return;
+    const parsed = Date.parse(iso);
+    if (!Number.isNaN(parsed) && parsed > maxMs) {
+      maxMs = parsed;
+    }
+  };
+  pushTs(item.lastWatchedAt);
+  pushTs(item.watchUpdatedAt);
+  if (item.episodeWatches) {
+    for (const rec of Object.values(item.episodeWatches)) {
+      if (rec && !rec.unwatched) {
+        pushTs(rec.watchedAt);
+      }
+    }
+  }
+  if (item.episodes) {
+    for (const ep of item.episodes) {
+      if (ep.watched) {
+        pushTs(ep.watchedAt);
+      }
+    }
+  }
+  return maxMs;
+}
+
+function computeLibraryStateSignature(items: NasMediaItem[]): string {
+  if (items.length === 0) return '0';
+  const parts: string[] = [String(items.length)];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const epCount = it.episodes?.length ?? 0;
+    let watchedEpCount = 0;
+    if (it.episodes) {
+      for (let j = 0; j < it.episodes.length; j++) {
+        if (isAppSeriesEpisodeWatched(it, it.episodes[j])) watchedEpCount++;
+      }
+    }
+    const ewKeys = it.episodeWatches ? Object.keys(it.episodeWatches) : [];
+    let ewHash = '';
+    if (ewKeys.length > 0) {
+      ewKeys.sort();
+      ewHash = ewKeys
+        .map((k) => {
+          const r = it.episodeWatches![k];
+          return `${k}:${r.completed ? 1 : 0}:${r.unwatched ? 1 : 0}:${r.watchedMinutes ?? 0}:${r.watchedAt ?? ''}`;
+        })
+        .join(',');
+    }
+    parts.push(
+      `${it.id}|${it.title}|${it.watchedMinutes}|${it.episodesWatchedCount}|${it.lastWatchedAt ?? ''}|${it.watchUpdatedAt ?? ''}|${it.watchedWithoutDate ? 1 : 0}|${it.inWatchlist ? 1 : 0}|${it.userRating ?? 0}|${it.currentEpisode?.season ?? 0}x${it.currentEpisode?.episode ?? 0}|${epCount}/${watchedEpCount}|${ewHash}|${it.coverUrl ?? ''}`
+    );
+  }
+  return parts.join(';');
+}
+
 import {
   approveDeviceAppStorage,
   clearAllOfflineDownloads,
@@ -2067,8 +2133,16 @@ export default function App() {
   const bridgeRemoteSyncInFlightRef = useRef(false);
   const lastBridgeRemoteSyncAtRef = useRef(0);
   const lastHiddenAtMsRef = useRef<number | null>(null);
+  const lastWindowBlurAtMsRef = useRef<number | null>(null);
   const lastResumeSyncAtMsRef = useRef<number>(0);
   const lastDpadActivityMsRef = useRef(0);
+  const lastBridgeCatalogRawRef = useRef<string | null>(null);
+  const lastBridgeHistoryRawRef = useRef<string | null>(null);
+  const lastBridgePrefsRawRef = useRef<string | null>(null);
+  const lastServerLibrarySigRef = useRef<string>('');
+  const lastServerStatsSigRef = useRef<string>('');
+  const lastServerRecsSigRef = useRef<string>('');
+  const wsHadDisconnectRef = useRef<boolean>(false);
 
   const [activePlayerItem, setActivePlayerItem] = useState<NasMediaItem | null>(null);
   const [playerLaunchNonce, setPlayerLaunchNonce] = useState<number>(0);
@@ -3799,8 +3873,9 @@ export default function App() {
                   if (!histRes?.ok || !histRes.content) return;
                   const remoteHist = JSON.parse(histRes.content) as BridgeWatchHistoryRecord[];
                   if (Array.isArray(remoteHist)) {
+                    lastBridgeHistoryRawRef.current = histRes.content;
                     const mergedHist = saveLocalBridgeWatchHistory(
-                      mergeBridgeWatchHistoryRecords(localHistorySynced, remoteHist),
+                      mergeBridgeWatchHistoryRecords(remoteHist, localHistorySynced),
                       effectiveUsername
                     );
                     const itemsWithRemoteWatchState = applyBridgeHistoryWatchStateToItems(
@@ -4025,7 +4100,9 @@ export default function App() {
           playlistsRes,
         ] = await Promise.all([
           fetch('/api/nas/library', { headers, cache: 'no-store' }),
-          fetch('/api/nas/calendar', { headers, cache: 'no-store' }),
+          watchStateOnly
+            ? Promise.resolve(null)
+            : fetch('/api/nas/calendar', { headers, cache: 'no-store' }),
           fetch('/api/nas/statistics', { headers, cache: 'no-store' }),
           watchStateOnly
             ? Promise.resolve(null)
@@ -4136,8 +4213,12 @@ export default function App() {
               })),
             };
           });
-          libraryItemsRef.current = mappedItems;
-          setLibraryItems(mappedItems);
+          const nextLibSig = computeLibraryStateSignature(mappedItems);
+          if (!hasLoadedInitialServerDataRef.current || nextLibSig !== lastServerLibrarySigRef.current) {
+            lastServerLibrarySigRef.current = nextLibSig;
+            libraryItemsRef.current = mappedItems;
+            setLibraryItems(mappedItems);
+          }
           hasLoadedInitialServerDataRef.current = true;
 
           // Sekundärer TMDB-Fetcher im Hintergrund für NAS-Einträge (nur Admin)
@@ -4218,7 +4299,7 @@ export default function App() {
           }
         }
 
-        if (calRes.ok) {
+        if (calRes && calRes.ok) {
           const calData = (await calRes.json()) as SeriesCalendarResponse;
           applySeriesCalendarPayload(calData);
           const calAgeMs = calData.lastFetchedAt
@@ -4245,7 +4326,7 @@ export default function App() {
 
         if (statRes.ok) {
           const statData = (await statRes.json()) as WatchStatistics;
-          setStatistics({
+          const nextStats: WatchStatistics = {
             ...statData,
             historyItems: statData.historyItems.map((entry) => ({
               ...entry,
@@ -4256,12 +4337,21 @@ export default function App() {
                 coverKey: entry.coverKey,
               }),
             })),
-          });
+          };
+          const nextStatsSig = JSON.stringify(nextStats);
+          if (nextStatsSig !== lastServerStatsSigRef.current) {
+            lastServerStatsSigRef.current = nextStatsSig;
+            setStatistics(nextStats);
+          }
         }
 
         if (recRes.ok) {
           const recData = (await recRes.json()) as DuckRecommendationData;
-          setRecommendations(recData);
+          const nextRecsSig = JSON.stringify(recData);
+          if (nextRecsSig !== lastServerRecsSigRef.current) {
+            lastServerRecsSigRef.current = nextRecsSig;
+            setRecommendations(recData);
+          }
         }
 
         if (prefRes && prefRes.ok) {
@@ -4804,8 +4894,8 @@ export default function App() {
       if (
         !force &&
         (isTvMode
-          ? isTvRemoteBusy(4000)
-          : performance.now() - lastDpadActivityMsRef.current < 1200)
+          ? isTvRemoteBusy(6000)
+          : performance.now() - lastDpadActivityMsRef.current < 1500)
       ) {
         return;
       }
@@ -4897,13 +4987,26 @@ export default function App() {
           }).catch(() => null);
         }
 
+        const catRaw = catRes?.ok && catRes.content ? catRes.content : null;
+        const histRaw = histRes?.ok && histRes.content ? histRes.content : null;
+        const prefRaw = prefRes?.ok && prefRes.content ? prefRes.content : null;
+
+        const catChanged = catRaw !== null && catRaw !== lastBridgeCatalogRawRef.current;
+        const histChanged = histRaw !== null && histRaw !== lastBridgeHistoryRawRef.current;
+        const prefChanged = prefRaw !== null && prefRaw !== lastBridgePrefsRawRef.current;
+
+        if (!catChanged && !histChanged && !prefChanged) {
+          return;
+        }
+
         if (
-          prefRes?.ok &&
-          prefRes.content &&
+          prefChanged &&
+          prefRaw &&
           Date.now() - lastLocalPreferencesWriteMsRef.current >= 2500
         ) {
           try {
-            const parsedRemotePrefs = JSON.parse(prefRes.content) as Partial<UserPreferences>;
+            const parsedRemotePrefs = JSON.parse(prefRaw) as Partial<UserPreferences>;
+            lastBridgePrefsRawRef.current = prefRaw;
             if (parsedRemotePrefs && typeof parsedRemotePrefs === 'object') {
               const remoteTsMs =
                 typeof parsedRemotePrefs.updatedAt === 'string'
@@ -4927,15 +5030,21 @@ export default function App() {
           }
         }
 
+        if (!catChanged && !histChanged) {
+          return;
+        }
+
         let workingItems = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
         let updatedAnything = false;
 
-        if (catRes?.ok && catRes.content) {
-          const parsedCatalog = JSON.parse(catRes.content) as NasMediaItem[];
+        if (catChanged && catRaw) {
+          const parsedCatalog = JSON.parse(catRaw) as NasMediaItem[];
+          lastBridgeCatalogRawRef.current = catRaw;
           if (Array.isArray(parsedCatalog)) {
             workingItems = reconcileLocalBridgeCatalogWithRemote(
               parsedCatalog,
-              effectiveUsername
+              effectiveUsername,
+              { skipLocalPersist: Boolean(histChanged && histRaw) }
             );
             updatedAnything = true;
           }
@@ -4943,11 +5052,12 @@ export default function App() {
 
         let mergedHistory = readLocalBridgeWatchHistory(effectiveUsername);
 
-        if (histRes?.ok && histRes.content) {
-          const parsedHist = JSON.parse(histRes.content) as BridgeWatchHistoryRecord[];
+        if (histChanged && histRaw) {
+          const parsedHist = JSON.parse(histRaw) as BridgeWatchHistoryRecord[];
+          lastBridgeHistoryRawRef.current = histRaw;
           if (Array.isArray(parsedHist)) {
             mergedHistory = saveLocalBridgeWatchHistory(
-              mergeBridgeWatchHistoryRecords(mergedHistory, parsedHist),
+              mergeBridgeWatchHistoryRecords(parsedHist, mergedHistory),
               effectiveUsername
             );
             workingItems = applyBridgeHistoryWatchStateToItems(
@@ -4968,13 +5078,17 @@ export default function App() {
               (item.nasPath ? inferMimeTypeFromPath(item.nasPath) : undefined),
             mediaUrl: resolvePlayableNasMediaUrl(item, bridgeTarget, token) ?? item.mediaUrl,
           }));
-          libraryItemsRef.current = decorated;
-          setLibraryItems(decorated);
-          setNasCatalogCount(decorated.length);
-          setStatistics(buildBridgeStatistics(decorated, mergedHistory));
-          setRecommendations(
-            buildBridgeRecommendations(decorated, savedCollectionsRef.current)
-          );
+          const prevSig = computeLibraryStateSignature(libraryItemsRef.current);
+          const nextSig = computeLibraryStateSignature(decorated);
+          if (nextSig !== prevSig) {
+            libraryItemsRef.current = decorated;
+            setLibraryItems(decorated);
+            setNasCatalogCount(decorated.length);
+            setStatistics(buildBridgeStatistics(decorated, mergedHistory));
+            setRecommendations(
+              buildBridgeRecommendations(decorated, savedCollectionsRef.current)
+            );
+          }
         }
       } catch {
         // Hintergrund-Sync toleriert temporäre Lesefehler
@@ -5199,7 +5313,7 @@ export default function App() {
       const runCheck = () => {
         if (disposedBridge || document.visibilityState === 'hidden') return;
         if (document.documentElement.dataset.fullscreenPlayer === 'true') return;
-        if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) {
+        if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(6000)) {
           return;
         }
         void probeBridgeStatusOnce(true).then((online) => {
@@ -5212,6 +5326,21 @@ export default function App() {
           }
         });
       };
+      const triggerBridgeResumeSync = (forceSync: boolean) => {
+        if (disposedBridge) return;
+        const now = Date.now();
+        if (now - lastResumeSyncAtMsRef.current < 1500) {
+          return;
+        }
+        lastResumeSyncAtMsRef.current = now;
+        lastHiddenAtMsRef.current = null;
+        lastWindowBlurAtMsRef.current = null;
+        if (bridgeTimer === null) {
+          scheduleBridgeCheck();
+        }
+        void syncBridgeCatalogAndHistoryFromRemote(forceSync);
+        void probeBridgeStatusOnce(true);
+      };
       const handleBridgeResume = () => {
         if (disposedBridge) return;
         if (document.visibilityState === 'hidden') {
@@ -5222,17 +5351,22 @@ export default function App() {
           }
           return;
         }
+        triggerBridgeResumeSync(true);
+      };
+      const handleBridgeWindowBlur = () => {
+        lastWindowBlurAtMsRef.current = Date.now();
+      };
+      const handleBridgeWindowFocus = () => {
+        if (disposedBridge || document.visibilityState === 'hidden') return;
         const now = Date.now();
-        if (now - lastResumeSyncAtMsRef.current < 500) {
+        const blurDurationMs =
+          lastWindowBlurAtMsRef.current !== null ? now - lastWindowBlurAtMsRef.current : 0;
+        const wasHidden = lastHiddenAtMsRef.current !== null;
+        lastWindowBlurAtMsRef.current = null;
+        if (!wasHidden && blurDurationMs < 1500 && now - lastResumeSyncAtMsRef.current < 15000) {
           return;
         }
-        lastResumeSyncAtMsRef.current = now;
-        lastHiddenAtMsRef.current = null;
-        if (bridgeTimer === null) {
-          scheduleBridgeCheck();
-        }
-        void syncBridgeCatalogAndHistoryFromRemote(true);
-        void probeBridgeStatusOnce(true);
+        triggerBridgeResumeSync(wasHidden || blurDurationMs > 1500);
       };
       const handleBridgeLifecycle = (ev: Event) => {
         const detail = (ev as CustomEvent<{ phase?: string }>).detail;
@@ -5241,12 +5375,12 @@ export default function App() {
           return;
         }
         if (detail?.phase === 'foreground') {
-          handleBridgeResume();
+          triggerBridgeResumeSync(true);
         }
       };
       const scheduleBridgeCheck = () => {
         if (disposedBridge || bridgeTimer !== null || document.visibilityState === 'hidden') return;
-        const intervalMs = batterySaverReducePollingRef.current ? 90000 : 6000;
+        const intervalMs = batterySaverReducePollingRef.current ? 90000 : 20000;
         bridgeTimer = window.setTimeout(() => {
           bridgeTimer = null;
           if (disposedBridge || document.visibilityState === 'hidden') return;
@@ -5257,7 +5391,8 @@ export default function App() {
       runCheck();
       scheduleBridgeCheck();
       document.addEventListener('visibilitychange', handleBridgeResume);
-      window.addEventListener('focus', handleBridgeResume);
+      window.addEventListener('blur', handleBridgeWindowBlur);
+      window.addEventListener('focus', handleBridgeWindowFocus);
       window.addEventListener('pageshow', handleBridgeResume);
       window.addEventListener('online', handleBridgeResume);
       window.addEventListener('entencenter-app-lifecycle', handleBridgeLifecycle);
@@ -5265,7 +5400,8 @@ export default function App() {
         disposedBridge = true;
         if (bridgeTimer !== null) window.clearTimeout(bridgeTimer);
         document.removeEventListener('visibilitychange', handleBridgeResume);
-        window.removeEventListener('focus', handleBridgeResume);
+        window.removeEventListener('blur', handleBridgeWindowBlur);
+        window.removeEventListener('focus', handleBridgeWindowFocus);
         window.removeEventListener('pageshow', handleBridgeResume);
         window.removeEventListener('online', handleBridgeResume);
         window.removeEventListener('entencenter-app-lifecycle', handleBridgeLifecycle);
@@ -5388,7 +5524,8 @@ export default function App() {
             })
           );
         }
-        if (hasLoadedInitialServerDataRef.current) {
+        if (wsHadDisconnectRef.current && hasLoadedInitialServerDataRef.current) {
+          wsHadDisconnectRef.current = false;
           void pollNasStatusOnce(token, true);
         }
       };
@@ -5581,6 +5718,7 @@ export default function App() {
         }
         if (disposed) return;
 
+        wsHadDisconnectRef.current = true;
         setNasConnStatus('reconnecting');
         startPollingFallback();
 
@@ -5610,9 +5748,10 @@ export default function App() {
       const hiddenDurationMs =
         lastHiddenAtMsRef.current !== null ? now - lastHiddenAtMsRef.current : 0;
       lastHiddenAtMsRef.current = null;
+      lastWindowBlurAtMsRef.current = null;
       const activeSocket = wsRef.current;
       void pollNasStatusOnce(token, true);
-      if (forceWatchSync || hiddenDurationMs > 4000 || !hasLoadedInitialServerDataRef.current) {
+      if (forceWatchSync || hiddenDurationMs > 1500 || !hasLoadedInitialServerDataRef.current) {
         triggerSilentServerSync(token, true, true);
       }
       if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
@@ -5651,6 +5790,23 @@ export default function App() {
       triggerForegroundServerSync(false);
     };
 
+    const handleServerWindowBlur = () => {
+      lastWindowBlurAtMsRef.current = Date.now();
+    };
+
+    const handleServerWindowFocus = () => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      const blurDurationMs =
+        lastWindowBlurAtMsRef.current !== null ? now - lastWindowBlurAtMsRef.current : 0;
+      const wasHidden = lastHiddenAtMsRef.current !== null;
+      lastWindowBlurAtMsRef.current = null;
+      if (!wasHidden && blurDurationMs < 1500 && now - lastResumeSyncAtMsRef.current < 15000) {
+        return;
+      }
+      triggerForegroundServerSync(wasHidden || blurDurationMs > 1500);
+    };
+
     const handleServerPageshowOrOnline = () => {
       triggerForegroundServerSync(true);
     };
@@ -5668,7 +5824,8 @@ export default function App() {
 
     connectWebSocket();
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleVisibilityChange);
+    window.addEventListener('blur', handleServerWindowBlur);
+    window.addEventListener('focus', handleServerWindowFocus);
     window.addEventListener('pageshow', handleServerPageshowOrOnline);
     window.addEventListener('online', handleServerPageshowOrOnline);
     window.addEventListener('entencenter-app-lifecycle', handleServerAppLifecycle);
@@ -5676,7 +5833,8 @@ export default function App() {
     return () => {
       disposed = true;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleVisibilityChange);
+      window.removeEventListener('blur', handleServerWindowBlur);
+      window.removeEventListener('focus', handleServerWindowFocus);
       window.removeEventListener('pageshow', handleServerPageshowOrOnline);
       window.removeEventListener('online', handleServerPageshowOrOnline);
       window.removeEventListener('entencenter-app-lifecycle', handleServerAppLifecycle);
@@ -8490,27 +8648,27 @@ export default function App() {
         if (it.kind !== 'movie' && it.kind !== 'series' && it.kind !== 'video') return false;
         if (it.kind === 'series') {
           const eps = it.episodes ?? [];
+          const hasWatchedMap = Boolean(
+            it.episodeWatches &&
+              Object.values(it.episodeWatches).some((rec) => Boolean(rec) && !rec.unwatched)
+          );
           const started =
-            Boolean(it.lastWatchedAt) ||
+            getItemEffectiveWatchMs(it) > 0 ||
             Boolean(it.watchedWithoutDate) ||
             it.episodesWatchedCount > 0 ||
             it.watchedMinutes > 0 ||
-            eps.some((ep) => ep.watched) ||
-            Boolean(it.episodeWatches && Object.keys(it.episodeWatches).length > 0);
+            eps.some((ep) => isAppSeriesEpisodeWatched(it, ep)) ||
+            hasWatchedMap;
           if (!started) return false;
           return eps.length > 0
-            ? eps.some((ep) => !ep.watched)
+            ? eps.some((ep) => !isAppSeriesEpisodeWatched(it, ep))
             : (it.totalEpisodes ?? 0) > it.episodesWatchedCount;
         }
         if (it.watchedWithoutDate) return false;
         const effectiveDur = Math.max(1, it.totalDurationMinutes || 90);
         return it.watchedMinutes > 0 && it.watchedMinutes < effectiveDur * 0.95;
       })
-      .sort((a, b) => {
-        const tsA = Date.parse(a.lastWatchedAt || a.watchUpdatedAt || '') || 0;
-        const tsB = Date.parse(b.lastWatchedAt || b.watchUpdatedAt || '') || 0;
-        return tsB - tsA;
-      })
+      .sort((a, b) => getItemEffectiveWatchMs(b) - getItemEffectiveWatchMs(a))
       .slice(0, 8)
       .map((it) => ({
         mediaId: it.id,
@@ -8526,7 +8684,7 @@ export default function App() {
         kind: it.kind,
         watchedMinutes: it.watchedMinutes,
         totalDurationMinutes: it.totalDurationMinutes,
-        lastEngagementMs: Date.parse(it.lastWatchedAt || it.watchUpdatedAt || '') || Date.now(),
+        lastEngagementMs: getItemEffectiveWatchMs(it) || Date.now(),
         season: it.currentEpisode?.season,
         episode: it.currentEpisode?.episode,
       }));
@@ -8543,7 +8701,7 @@ export default function App() {
       if (it.kind === 'series') {
         const eps = it.episodes ?? [];
         if (eps.length > 0) {
-          const watchedCount = eps.filter((ep) => ep.watched).length;
+          const watchedCount = eps.filter((ep) => isAppSeriesEpisodeWatched(it, ep)).length;
           return Math.min(100, Math.max(0, Math.round((watchedCount / eps.length) * 100)));
         }
         return 0;
@@ -8568,27 +8726,27 @@ export default function App() {
         if (it.kind !== 'movie' && it.kind !== 'series' && it.kind !== 'video') return false;
         if (it.kind === 'series') {
           const eps = it.episodes ?? [];
+          const hasWatchedMap = Boolean(
+            it.episodeWatches &&
+              Object.values(it.episodeWatches).some((rec) => Boolean(rec) && !rec.unwatched)
+          );
           const started =
-            Boolean(it.lastWatchedAt) ||
+            getItemEffectiveWatchMs(it) > 0 ||
             Boolean(it.watchedWithoutDate) ||
             it.episodesWatchedCount > 0 ||
             it.watchedMinutes > 0 ||
-            eps.some((ep) => ep.watched) ||
-            Boolean(it.episodeWatches && Object.keys(it.episodeWatches).length > 0);
+            eps.some((ep) => isAppSeriesEpisodeWatched(it, ep)) ||
+            hasWatchedMap;
           if (!started) return false;
           return eps.length > 0
-            ? eps.some((ep) => !ep.watched)
+            ? eps.some((ep) => !isAppSeriesEpisodeWatched(it, ep))
             : (it.totalEpisodes ?? 0) > it.episodesWatchedCount;
         }
         if (it.watchedWithoutDate) return false;
         const effectiveDur = Math.max(1, it.totalDurationMinutes || 90);
         return it.watchedMinutes > 0 && it.watchedMinutes < effectiveDur * 0.95;
       })
-      .sort((a, b) => {
-        const tsA = Date.parse(a.lastWatchedAt || a.watchUpdatedAt || '') || 0;
-        const tsB = Date.parse(b.lastWatchedAt || b.watchUpdatedAt || '') || 0;
-        return tsB - tsA;
-      })
+      .sort((a, b) => getItemEffectiveWatchMs(b) - getItemEffectiveWatchMs(a))
       .slice(0, 6)
       .map((it) => ({
         id: it.id,
@@ -8601,8 +8759,8 @@ export default function App() {
     const movies = allowed
       .filter((it) => it.kind === 'movie')
       .sort((a, b) => {
-        const tsA = Date.parse(a.lastWatchedAt || a.addedAt || '') || 0;
-        const tsB = Date.parse(b.lastWatchedAt || b.addedAt || '') || 0;
+        const tsA = getItemEffectiveWatchMs(a) || Date.parse(a.addedAt || '') || 0;
+        const tsB = getItemEffectiveWatchMs(b) || Date.parse(b.addedAt || '') || 0;
         return tsB - tsA;
       })
       .slice(0, 6)
@@ -8617,8 +8775,8 @@ export default function App() {
     const series = allowed
       .filter((it) => it.kind === 'series')
       .sort((a, b) => {
-        const tsA = Date.parse(a.lastWatchedAt || a.addedAt || '') || 0;
-        const tsB = Date.parse(b.lastWatchedAt || b.addedAt || '') || 0;
+        const tsA = getItemEffectiveWatchMs(a) || Date.parse(a.addedAt || '') || 0;
+        const tsB = getItemEffectiveWatchMs(b) || Date.parse(b.addedAt || '') || 0;
         return tsB - tsA;
       })
       .slice(0, 6)

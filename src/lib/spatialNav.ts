@@ -62,7 +62,7 @@ export function shouldThrottleSpatialRepeat(
     return false;
   }
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-  const effectiveMinMs = minIntervalMs ?? (isTv ? 34 : 36);
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 48 : 40);
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
     return true;
   }
@@ -902,18 +902,16 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
 
   if (dialogEl || inSidebar) {
     const rect = scrollTarget.getBoundingClientRect();
+    const container =
+      scrollTarget.closest<HTMLElement>('.overflow-y-auto, nav') ?? dialogEl ?? undefined;
+    const cRect = container ? container.getBoundingClientRect() : null;
     try {
       target.focus({ preventScroll: true });
     } catch {
       target.focus();
     }
-    const container =
-      scrollTarget.closest<HTMLElement>('.overflow-y-auto, nav') ?? dialogEl ?? undefined;
-    if (container) {
-      const cRect = container.getBoundingClientRect();
-      if (rect.top >= cRect.top + 4 && rect.bottom <= cRect.bottom - 4) {
-        return;
-      }
+    if (cRect && rect.top >= cRect.top + 4 && rect.bottom <= cRect.bottom - 4) {
+      return;
     }
     try {
       scrollTarget.scrollIntoView({
@@ -930,15 +928,10 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   const hScroller = scrollTarget.closest<HTMLElement>('.overflow-x-auto');
   const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
 
-  // Fast TV path: avoid reading getBoundingClientRect() on sections/cards when staying in the same
-  // section, and use direct native scrollIntoView when entering a new section.
+  // Fast TV path: measure ALL layout metrics BEFORE target.focus() and scroll writes
+  // so changing :focus / :focus-within styles never triggers a forced synchronous reflow.
   if (isTv) {
-    try {
-      target.focus({ preventScroll: true });
-    } catch {
-      target.focus();
-    }
-
+    let nextHScrollLeft: number | null = null;
     if (hScroller) {
       const hPad = 16;
       if (scrollTarget.offsetParent === hScroller) {
@@ -947,26 +940,42 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
         const sl = hScroller.scrollLeft;
         const cw = hScroller.clientWidth;
         if (left < sl + hPad) {
-          hScroller.scrollLeft = Math.max(0, left - hPad);
+          nextHScrollLeft = Math.max(0, left - hPad);
         } else if (right > sl + cw - hPad) {
-          hScroller.scrollLeft = right - cw + hPad;
+          nextHScrollLeft = right - cw + hPad;
         }
       } else {
         const tRect = scrollTarget.getBoundingClientRect();
         const pRect = hScroller.getBoundingClientRect();
         if (tRect.left < pRect.left + hPad) {
-          hScroller.scrollLeft += tRect.left - (pRect.left + hPad);
+          nextHScrollLeft = hScroller.scrollLeft + (tRect.left - (pRect.left + hPad));
         } else if (tRect.right > pRect.right - hPad) {
-          hScroller.scrollLeft += tRect.right - (pRect.right - hPad);
+          nextHScrollLeft = hScroller.scrollLeft + (tRect.right - (pRect.right - hPad));
         }
       }
     }
 
     const inHeader = Boolean(scrollTarget.closest('header[data-app-header="true"]'));
     const inHomeControls = Boolean(scrollTarget.closest('[data-dp-home-controls="true"]'));
+    const winScrollY = window.scrollY;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+    const safeHeight = Math.max(120, vh - 26);
+    const sameHomeSection = Boolean(homeSection && homeSection === lastTvCenteredSection);
+    const homeSecHeight = homeSection ? homeSection.offsetHeight : 0;
+    const homeSecTop = homeSection && !sameHomeSection ? homeSection.offsetTop : 0;
+
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+
+    if (hScroller && nextHScrollLeft !== null && nextHScrollLeft !== hScroller.scrollLeft) {
+      hScroller.scrollLeft = nextHScrollLeft;
+    }
 
     if (inHeader || inHomeControls) {
-      if (window.scrollY > 0) {
+      if (winScrollY > 0) {
         window.scrollTo(0, 0);
       }
       lastTvCenteredSection = null;
@@ -974,9 +983,8 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     }
 
     if (homeSection) {
-      // Moving horizontally inside an already-positioned home section needs zero vertical layout checks
-      if (homeSection === lastTvCenteredSection) {
-        if (homeSection.offsetHeight > (window.innerHeight || 720) - 26) {
+      if (sameHomeSection) {
+        if (homeSecHeight > safeHeight) {
           try {
             scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
           } catch {
@@ -986,15 +994,14 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
         return;
       }
 
-      const vh = window.innerHeight || document.documentElement.clientHeight || 720;
-      const safeHeight = Math.max(120, vh - 26);
-      if (homeSection.offsetTop <= safeHeight * 0.45 && homeSection.offsetTop + homeSection.offsetHeight <= vh - 4) {
-        if (window.scrollY > 0) {
+      if (homeSecTop <= safeHeight * 0.45 && homeSecTop + homeSecHeight <= vh - 4) {
+        if (winScrollY > 0) {
           window.scrollTo(0, 0);
         }
+        lastTvCenteredScrollY = 0;
       } else {
         try {
-          if (homeSection.offsetHeight <= safeHeight + 24) {
+          if (homeSecHeight <= safeHeight + 24) {
             homeSection.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
           } else {
             scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
@@ -1002,9 +1009,9 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
         } catch {
           scrollTarget.scrollIntoView();
         }
+        lastTvCenteredScrollY = winScrollY;
       }
       lastTvCenteredSection = homeSection;
-      lastTvCenteredScrollY = window.scrollY;
       return;
     }
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Search,
@@ -183,6 +183,72 @@ function emitEntenDpadActivity(
       detail: { direction, moved },
     })
   );
+}
+
+function isSeriesEpisodeWatched(item: NasMediaItem, ep: NasSeriesEpisode): boolean {
+  const epKey = `S${ep.season}E${ep.episode}`;
+  const rec = item.episodeWatches?.[epKey];
+  if (rec?.unwatched) return false;
+  if (rec?.completed) return true;
+  return Boolean(ep.watched);
+}
+
+function getEffectiveItemLastWatchedMs(item: NasMediaItem): number {
+  let maxMs = 0;
+  const pushTs = (iso?: string | null) => {
+    if (!iso) return;
+    const parsed = Date.parse(iso);
+    if (!Number.isNaN(parsed) && parsed > maxMs) {
+      maxMs = parsed;
+    }
+  };
+  pushTs(item.lastWatchedAt);
+  pushTs(item.watchUpdatedAt);
+  if (item.episodeWatches) {
+    for (const rec of Object.values(item.episodeWatches)) {
+      if (rec && !rec.unwatched) {
+        pushTs(rec.watchedAt);
+      }
+    }
+  }
+  if (item.episodes) {
+    for (const ep of item.episodes) {
+      if (ep.watched) {
+        pushTs(ep.watchedAt);
+      }
+    }
+  }
+  return maxMs;
+}
+
+function getEffectiveItemLastWatchedIso(item: NasMediaItem): string | null {
+  let bestIso: string | null = null;
+  let maxMs = 0;
+  const pushTs = (iso?: string | null) => {
+    if (!iso) return;
+    const parsed = Date.parse(iso);
+    if (!Number.isNaN(parsed) && parsed > maxMs) {
+      maxMs = parsed;
+      bestIso = iso;
+    }
+  };
+  pushTs(item.lastWatchedAt);
+  pushTs(item.watchUpdatedAt);
+  if (item.episodeWatches) {
+    for (const rec of Object.values(item.episodeWatches)) {
+      if (rec && !rec.unwatched) {
+        pushTs(rec.watchedAt);
+      }
+    }
+  }
+  if (item.episodes) {
+    for (const ep of item.episodes) {
+      if (ep.watched) {
+        pushTs(ep.watchedAt);
+      }
+    }
+  }
+  return bestIso;
 }
 
 interface MediaLibraryViewProps {
@@ -429,7 +495,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
       (Boolean(item.watchedWithoutDate) || item.watchedMinutes >= effectiveDur * 0.95);
     const isSeriesCompleted =
       item.kind === 'series' &&
-      ((item.episodes && item.episodes.length > 0 && item.episodes.every((ep) => ep.watched)) ||
+      ((item.episodes &&
+        item.episodes.length > 0 &&
+        item.episodes.every((ep) => isSeriesEpisodeWatched(item, ep))) ||
         (Boolean(item.totalEpisodes) &&
           (item.episodesWatchedCount ?? 0) >= (item.totalEpisodes ?? 0)));
     const isFullyWatched = isMovieCompleted || isSeriesCompleted;
@@ -2676,7 +2744,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     let best: NasSeriesEpisode | undefined;
     for (let i = 0; i < item.episodes.length; i++) {
       const ep = item.episodes[i];
-      if (ep.watched) continue;
+      if (isSeriesEpisodeWatched(item, ep)) continue;
       if (
         !best ||
         ep.season < best.season ||
@@ -3192,7 +3260,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
 
       const root = libraryRootRef.current;
-      if (!root || !root.isConnected || root.getClientRects().length === 0) return;
+      if (!root || !root.isConnected) return;
+      const curActiveForRoot =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (
+        !(curActiveForRoot && root.contains(curActiveForRoot)) &&
+        root.getClientRects().length === 0
+      ) {
+        return;
+      }
 
       const isTvMode = document.documentElement.dataset.isTv === 'true';
       const win = window as Window & {
@@ -4086,12 +4162,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         case 'duration_desc':
           return b.totalDurationMinutes - a.totalDurationMinutes;
         case 'recent_desc': {
-          if (!a.lastWatchedAt && !b.lastWatchedAt) {
+          const tsA = getEffectiveItemLastWatchedMs(a);
+          const tsB = getEffectiveItemLastWatchedMs(b);
+          if (tsA === 0 && tsB === 0) {
             return a.title.localeCompare(b.title, 'de');
           }
-          if (!a.lastWatchedAt) return 1;
-          if (!b.lastWatchedAt) return -1;
-          return b.lastWatchedAt.localeCompare(a.lastWatchedAt);
+          if (tsA === 0) return 1;
+          if (tsB === 0) return -1;
+          return tsB - tsA || a.title.localeCompare(b.title, 'de');
         }
         case 'added_desc': {
           const aTime = a.addedAt ?? '';
@@ -4189,16 +4267,20 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       sortItems(
         searchedItems.filter((i) => {
           if (i.kind === 'series') {
+            const hasWatchedEpisodeMap = Boolean(
+              i.episodeWatches &&
+                Object.values(i.episodeWatches).some((rec) => Boolean(rec) && !rec.unwatched)
+            );
             const started =
-              Boolean(i.lastWatchedAt) ||
+              Boolean(getEffectiveItemLastWatchedIso(i)) ||
               Boolean(i.watchedWithoutDate) ||
               i.episodesWatchedCount > 0 ||
               i.watchedMinutes > 0 ||
-              Boolean(i.episodes?.some((ep) => ep.watched)) ||
-              Boolean(i.episodeWatches && Object.keys(i.episodeWatches).length > 0);
+              Boolean(i.episodes?.some((ep) => isSeriesEpisodeWatched(i, ep))) ||
+              hasWatchedEpisodeMap;
             if (!started) return false;
             if (i.episodes && i.episodes.length > 0) {
-              return i.episodes.some((ep) => !ep.watched);
+              return i.episodes.some((ep) => !isSeriesEpisodeWatched(i, ep));
             }
             return (i.totalEpisodes ?? 0) > i.episodesWatchedCount;
           }
@@ -4217,7 +4299,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const recentlyWatched = useMemo(
     () =>
       sortItems(
-        searchedItems.filter((i) => Boolean(i.lastWatchedAt)),
+        searchedItems.filter((i) => {
+          if (getEffectiveItemLastWatchedMs(i) > 0) return true;
+          if (i.kind === 'movie' || i.kind === 'series' || i.kind === 'video') {
+            return (
+              Boolean(i.watchedWithoutDate) ||
+              i.episodesWatchedCount > 0 ||
+              i.watchedMinutes > 0 ||
+              Boolean(i.episodes?.some((ep) => isSeriesEpisodeWatched(i, ep))) ||
+              Boolean(
+                i.episodeWatches &&
+                  Object.values(i.episodeWatches).some((rec) => Boolean(rec) && !rec.unwatched)
+              )
+            );
+          }
+          return false;
+        }),
         sortOption === 'alpha_asc' ? 'recent_desc' : sortOption
       ),
     [searchedItems, sortOption]
@@ -7611,7 +7708,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           const track = ev.currentTarget;
                           const idx = Array.prototype.indexOf.call(track.children, art);
                           if (idx >= visibleRowItems.length - 4) {
-                            expandTvRowLimit(row.key, idx + 12);
+                            const rowKey = row.key;
+                            const nextLimit = idx + 12;
+                            window.requestAnimationFrame(() => {
+                              startTransition(() => {
+                                expandTvRowLimit(rowKey, nextLimit);
+                              });
+                            });
                           }
                         }}
                         onScroll={(ev) => {
@@ -7632,21 +7735,36 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                               const nextUnwatched = getNextUnwatchedEpisode(item);
                               const epTotal = item.episodes?.length ?? item.totalEpisodes ?? 0;
                               const epWatched = item.episodes
-                                ? item.episodes.filter((ep) => ep.watched).length
+                                ? item.episodes.filter((ep) => isSeriesEpisodeWatched(item, ep)).length
                                 : item.episodesWatchedCount;
                               const remainingCount = Math.max(0, epTotal - epWatched);
                               const effectiveItemDur = Math.max(
                                 1,
                                 item.totalDurationMinutes || (item.kind === 'series' ? 42 : 90)
                               );
+                              const nextEpKey = nextUnwatched
+                                ? `S${nextUnwatched.season}E${nextUnwatched.episode}`
+                                : null;
+                              const nextEpWatch = nextEpKey ? item.episodeWatches?.[nextEpKey] : undefined;
+                              const nextEpPartialMin =
+                                nextEpWatch && !nextEpWatch.unwatched && !nextEpWatch.completed
+                                  ? (nextEpWatch.watchedMinutes ?? 0)
+                                  : 0;
                               const pct =
-                                item.watchedMinutes > 0
-                                  ? Math.min(
-                                      99,
-                                      Math.max(1, Math.round((item.watchedMinutes / effectiveItemDur) * 100))
-                                    )
-                                  : epTotal > 0
-                                    ? Math.min(99, Math.round((epWatched / epTotal) * 100))
+                                item.kind === 'series'
+                                  ? nextEpPartialMin > 0
+                                    ? Math.min(
+                                        99,
+                                        Math.max(1, Math.round((nextEpPartialMin / effectiveItemDur) * 100))
+                                      )
+                                    : epTotal > 0
+                                      ? Math.min(99, Math.round((epWatched / epTotal) * 100))
+                                      : 0
+                                  : item.watchedMinutes > 0
+                                    ? Math.min(
+                                        99,
+                                        Math.max(1, Math.round((item.watchedMinutes / effectiveItemDur) * 100))
+                                      )
                                     : 0;
                               const cleanNextSummary = getCleanEpisodeSummary(nextUnwatched?.summary);
                               const movieContinueSummary =
@@ -7909,7 +8027,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           const track = ev.currentTarget;
                           const idx = Array.prototype.indexOf.call(track.children, art);
                           if (idx >= visibleRowItems.length - 4) {
-                            expandTvRowLimit(row.key, idx + 12);
+                            const rowKey = row.key;
+                            const nextLimit = idx + 12;
+                            window.requestAnimationFrame(() => {
+                              startTransition(() => {
+                                expandTvRowLimit(rowKey, nextLimit);
+                              });
+                            });
                           }
                         }}
                         onScroll={(ev) => {
