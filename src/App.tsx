@@ -93,6 +93,7 @@ import {
   DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_USER_PREFERENCES,
   DeviceStorageConsentState,
+  DuckAssistantToneStyle,
   DuckRecommendationData,
   EpisodeWatchRecord,
   FilmGroundSource,
@@ -133,6 +134,8 @@ import {
   UserPreferences,
   WatchStatistics,
   isMediaItemEligibleForRating,
+  normalizeDuckAssistantOpeningWord,
+  normalizeDuckAssistantToneStyle,
   normalizeMediaStarRating,
   normalizePhotoSlideshowOptions,
   normalizePlayerBottomBarDisplayMode,
@@ -570,6 +573,8 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
     audioPlayerMode:
       parsed.audioPlayerMode === 'external' ? 'external' : DEFAULT_USER_PREFERENCES.audioPlayerMode,
     duckAssistantEnabled: parsed.duckAssistantEnabled !== false,
+    duckAssistantToneStyle: normalizeDuckAssistantToneStyle(parsed.duckAssistantToneStyle),
+    duckAssistantOpeningWord: normalizeDuckAssistantOpeningWord(parsed.duckAssistantOpeningWord),
     playerControlsTimeoutSec:
       typeof parsed.playerControlsTimeoutSec === 'number' && parsed.playerControlsTimeoutSec >= 0
         ? parsed.playerControlsTimeoutSec
@@ -1153,7 +1158,11 @@ function buildBridgeStatistics(
 function buildBridgeRecommendations(
   items: NasMediaItem[],
   collections: NasSavedCollection[] = [],
-  persistedHistory?: BridgeWatchHistoryRecord[]
+  persistedHistory?: BridgeWatchHistoryRecord[],
+  assistantStyle?: {
+    toneStyle?: DuckAssistantToneStyle;
+    openingWord?: string;
+  }
 ): DuckRecommendationData {
   const isItemWatched = (i: NasMediaItem): boolean =>
     Boolean(i.lastWatchedAt) ||
@@ -1500,6 +1509,14 @@ function buildBridgeRecommendations(
     mediaIds: col.mediaIds,
   }));
 
+  const storedStylePrefs = assistantStyle ? null : readStoredPreferences();
+  const resolvedToneStyle = normalizeDuckAssistantToneStyle(
+    assistantStyle?.toneStyle ?? storedStylePrefs?.duckAssistantToneStyle
+  );
+  const resolvedOpeningWord = normalizeDuckAssistantOpeningWord(
+    assistantStyle?.openingWord ?? storedStylePrefs?.duckAssistantOpeningWord
+  );
+
   return buildContentAwareRecommendations({
     watchedItems: watchedItemsInput,
     catalogItems: catalogItemsInput,
@@ -1508,6 +1525,8 @@ function buildBridgeRecommendations(
     collectionsMeta,
     activityHours,
     savedCollectionsCount: collections.length,
+    assistantToneStyle: resolvedToneStyle,
+    assistantOpeningWord: resolvedOpeningWord,
   }).recommendation;
 }
 
@@ -2190,6 +2209,8 @@ export default function App() {
   const preferencesSignatureRef = useRef<string>(buildPreferencesSignature(preferences));
   preferencesSignatureRef.current = buildPreferencesSignature(preferences);
 
+  const refreshRecommendationsSilentlyRef = useRef<(() => Promise<void>) | null>(null);
+
   const applyRemoteSyncedPreferences = useCallback(
     (incomingRaw: Partial<UserPreferences> | UserPreferences | null | undefined, remoteUpdatedAt?: string | null) => {
       if (!incomingRaw) return false;
@@ -2206,9 +2227,18 @@ export default function App() {
       if (nextSig === preferencesSignatureRef.current) {
         return false;
       }
+      const prevPrefs = preferencesRef.current;
+      const assistantStyleChanged =
+        normalizeDuckAssistantToneStyle(prevPrefs.duckAssistantToneStyle) !==
+          normalizeDuckAssistantToneStyle(normalized.duckAssistantToneStyle) ||
+        normalizeDuckAssistantOpeningWord(prevPrefs.duckAssistantOpeningWord) !==
+          normalizeDuckAssistantOpeningWord(normalized.duckAssistantOpeningWord);
       preferencesSignatureRef.current = nextSig;
       persistStoredPreferences(normalized);
       setPreferences(normalized);
+      if (assistantStyleChanged) {
+        void refreshRecommendationsSilentlyRef.current?.();
+      }
       return true;
     },
     []
@@ -4303,7 +4333,11 @@ export default function App() {
         buildBridgeRecommendations(
           baseCatalog,
           savedCollections,
-          readLocalBridgeWatchHistory(bridgeUsername)
+          readLocalBridgeWatchHistory(bridgeUsername),
+          {
+            toneStyle: preferencesRef.current.duckAssistantToneStyle,
+            openingWord: preferencesRef.current.duckAssistantOpeningWord,
+          }
         )
       );
       return;
@@ -4321,6 +4355,8 @@ export default function App() {
     }
   }, [token, authHeaders, savedCollections, fallbackBuffer?.user?.username, user?.username]);
 
+  refreshRecommendationsSilentlyRef.current = refreshRecommendationsSilently;
+
   const handleRefreshRecommendations = useCallback(async () => {
     if (!token || recommendationsLoading) return;
     setRecommendationsLoading(true);
@@ -4336,7 +4372,11 @@ export default function App() {
           buildBridgeRecommendations(
             baseCatalog,
             savedCollections,
-            readLocalBridgeWatchHistory(bridgeUsername)
+            readLocalBridgeWatchHistory(bridgeUsername),
+            {
+              toneStyle: preferencesRef.current.duckAssistantToneStyle,
+              openingWord: preferencesRef.current.duckAssistantOpeningWord,
+            }
           )
         );
         return;
@@ -12708,6 +12748,7 @@ export default function App() {
                   persistStoredPreferences(updatedPrefs);
                   setPreferences(updatedPrefs);
                 }}
+                onRefreshRecommendations={refreshRecommendationsSilently}
                 libraryItems={libraryItems}
                 smartHomeState={smartHomeState}
                 onSmartHomeStateChange={(next) => {

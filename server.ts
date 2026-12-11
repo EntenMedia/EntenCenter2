@@ -51,6 +51,7 @@ import type {
   AlternativePortScanEntry,
   AlternativePortScanResult,
   DeepNetworkDiagnosticsResult,
+  DuckAssistantToneStyle,
   EntenWrappedPeriod,
   EntenWrappedSummary,
   EntenWrappedTopItem,
@@ -87,6 +88,8 @@ import type {
 } from './src/types/marcente.ts';
 import {
   normalizeAlbumSoundtracksMap,
+  normalizeDuckAssistantOpeningWord,
+  normalizeDuckAssistantToneStyle,
   normalizeFavoritePhotoIds,
   normalizePlayerBottomBarDisplayMode,
   normalizePlayerBottomBarLayout,
@@ -94,6 +97,7 @@ import {
   normalizePlayerTopRow2DisplayMode,
 } from './src/types/marcente.ts';
 import {
+  applyDuckSummaryOpeningWord,
   buildContentAwareRecommendations,
   evaluatePairCompatibility,
   extractContentPremise,
@@ -647,6 +651,8 @@ interface UserPreferencesRecord {
   showHeaderDpadIndicator: boolean;
   audioPlayerMode: AudioPlayerMode;
   duckAssistantEnabled: boolean;
+  duckAssistantToneStyle?: DuckAssistantToneStyle;
+  duckAssistantOpeningWord?: string;
   playerControlsTimeoutSec: number;
   playerSeekBackwardSec: number;
   playerSeekForwardSec: number;
@@ -1080,6 +1086,8 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   const audioPlayerMode: AudioPlayerMode =
     input?.audioPlayerMode === 'external' ? 'external' : 'internal';
   const duckAssistantEnabled = input?.duckAssistantEnabled !== false;
+  const duckAssistantToneStyle = normalizeDuckAssistantToneStyle(input?.duckAssistantToneStyle);
+  const duckAssistantOpeningWord = normalizeDuckAssistantOpeningWord(input?.duckAssistantOpeningWord);
   const showHomeCategoryTabs = input?.showHomeCategoryTabs === true;
   const showHomeFilterSearch = input?.showHomeFilterSearch === true;
   const showHeaderDpadIndicator = input?.showHeaderDpadIndicator === true;
@@ -1216,6 +1224,8 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     showHeaderDpadIndicator,
     audioPlayerMode,
     duckAssistantEnabled,
+    duckAssistantToneStyle,
+    duckAssistantOpeningWord,
     playerControlsTimeoutSec,
     playerSeekBackwardSec,
     playerSeekForwardSec,
@@ -6194,6 +6204,14 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.duckAssistantEnabled !== undefined
         ? body.duckAssistantEnabled
         : existing?.duckAssistantEnabled,
+    duckAssistantToneStyle:
+      body.duckAssistantToneStyle !== undefined
+        ? body.duckAssistantToneStyle
+        : existing?.duckAssistantToneStyle,
+    duckAssistantOpeningWord:
+      body.duckAssistantOpeningWord !== undefined
+        ? body.duckAssistantOpeningWord
+        : existing?.duckAssistantOpeningWord,
     playerControlsTimeoutSec:
       body.playerControlsTimeoutSec !== undefined
         ? body.playerControlsTimeoutSec
@@ -6325,6 +6343,8 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
     showHeaderDpadIndicator: merged.showHeaderDpadIndicator,
     audioPlayerMode: merged.audioPlayerMode,
     duckAssistantEnabled: merged.duckAssistantEnabled,
+    duckAssistantToneStyle: merged.duckAssistantToneStyle,
+    duckAssistantOpeningWord: merged.duckAssistantOpeningWord,
     playerControlsTimeoutSec: merged.playerControlsTimeoutSec,
     playerSeekBackwardSec: merged.playerSeekBackwardSec,
     playerSeekForwardSec: merged.playerSeekForwardSec,
@@ -24696,6 +24716,10 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   const watchlistStore = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
   const collectionsStore = readJsonFile<CollectionsStore>('collections.json', { users: {} });
   const behaviorStore = readJsonFile<BehaviorStore>('behavior.json', { users: {} });
+  const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const userPrefs = sanitizePreferences(prefsStore.users[username]);
+  const assistantToneStyle = normalizeDuckAssistantToneStyle(userPrefs.duckAssistantToneStyle);
+  const assistantOpeningWord = normalizeDuckAssistantOpeningWord(userPrefs.duckAssistantOpeningWord);
   const userRatingsMap = getUserRatingsMap(username);
 
   const userFskLimit = getUserFskLimit(username);
@@ -25009,6 +25033,8 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
     recentSearchQueries,
     activityHours,
     savedCollectionsCount: userCollections.length,
+    assistantToneStyle,
+    assistantOpeningWord,
   });
 
   let duckSummary = localResult.recommendation.duckSummary;
@@ -25182,12 +25208,23 @@ ${actionHighlights ? `- ${actionHighlights}` : ''}
 KANDIDATENPOOL AUS DEM NAS (wähle die bis zu 6 thematisch treffendsten, absolut widerspruchsfreien IDs in absteigender Relevanz):
 ${candidatesForAi}`;
 
+      const duckSummaryOpeningInstruction = assistantOpeningWord
+        ? `die IMMER exakt mit „${assistantOpeningWord}“ beginnen`
+        : 'die direkt mit der Analyse beginnen (OHNE „Quak!“ oder ein anderes festes Begrüßungs-/Startwort voranzustellen)';
+
+      const duckSummaryToneInstruction =
+        assistantToneStyle === 'factual'
+          ? 'sachlich, analytisch und strikt auf die ausgewerteten Seh- und Nutzungsdaten bezogen (ohne Witze, Floskeln oder Übertreibungen) zusammenfassen, welche Muster aus gesehenen Titeln, Bewertungen, Abbrüchen/Fortschritten, Merkliste, Themen und Stimmungen hervorgehen und warum die Empfehlungen dazu passen. Nenne dabei nur echte Fakten aus den Profildaten (keine erfundenen Zahlen).'
+          : assistantToneStyle === 'empathetic'
+            ? 'einfühlsam, warmherzig und unterstützend zusammenfassen, was den Sehverlauf und die persönlichen Vorlieben besonders ausmacht (auch frühe Abbrüche als völlig verständliche Geschmackswahl annehmen), und ermutigend erklären, wie die Empfehlungen stimmungsvoll daran anknüpfen. WICHTIGE VERBOTE FÜR "duckSummary": Nenne KEINE Anzahl bewerteter Titel, KEINE Sehdauer/Stunden, KEINE Uhrzeiten/Zeitpunkte ("wann geschaut") und KEINE Zahlen zur Aufteilung ("3 Filme und 3 Serien", "6 Titel" o. Ä.).'
+            : 'charmant, mit feinem Witz und einer Prise trockenem/schwarzem Humor zusammenfassen, was bei der Analyse des Sehverhaltens, der Taten und der inhaltlichen Themen herausgekommen ist und welche Art von stimmigen Empfehlungen du deshalb servierst. WICHTIGE VERBOTE FÜR "duckSummary": Nenne KEINE Anzahl bewerteter Titel, KEINE Sehdauer/Stunden, KEINE Uhrzeiten/Zeitpunkte ("wann geschaut") und KEINE Zahlen zur Aufteilung ("3 Filme und 3 Serien", "6 Titel" o. Ä.).';
+
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: prompt,
         config: {
           systemInstruction:
-            'Du bist der EntenCenter Empfehlungs-Analyst. Analysiere Inhaltsangaben, Episodeninhalte, Epochen/Erzählwelten, Tonalität und echte Nutzer-Taten (Durchschauen, aktives Weiterschauen, frühes Abbrechen, Merkliste, Sammlungen, Suchanfragen, 0–3★ Bewertungen). WICHTIGSTE REGEL: Strenger Widerspruchsabgleich! Empfiehl NIEMALS Science-Fiction auf Basis einer Historienserie (oder umgekehrt) und NIEMALS Horror auf Basis einer Komödie (oder umgekehrt). Verknüpfe in "matchedReferenceTitles" und "reason" nur wirklich welt- und tonkompatible Vergleichstitel, und nutze niemals früh abgebrochene oder 0★-Titel als positives Vorbild. Wähle bis zu 6 IDs aus dem Kandidatenpool (nichts erfinden). Liefere im JSON-Schema: (1) "duckSummary": 2–3 prägnante, informative deutsche Sätze, die IMMER mit "Quak!" beginnen und charmant, mit feinem Witz und einer Prise trockenem/schwarzem Humor zusammenfassen, was bei der Analyse des Sehverhaltens, der Taten und der inhaltlichen Themen herausgekommen ist und welche Art von stimmigen Empfehlungen du deshalb servierst. WICHTIGE VERBOTE FÜR "duckSummary": Nenne KEINE Anzahl bewerteter Titel, KEINE Sehdauer/Stunden, KEINE Uhrzeiten/Zeitpunkte ("wann geschaut") und KEINE Zahlen zur Aufteilung ("3 Filme und 3 Serien", "6 Titel" o. Ä.); (2) "contentProfileSummary": 1–2 Sätze rein über die wiederkehrenden Story-Themen, Schauplätze, Epochen und Konflikte in den konsequent geschauten Inhalten; (3) "narrativeThemes": 3–5 konkrete, prägnante deutsche Themen-Stichworte aus den Inhalten (keine bloßen Genrenamen!); (4) "recommendedItems": geordnet bis zu 6 gewählte mediaIds mit "matchedThemes" (1–3 passende Themen), "matchedReferenceTitles" (1–2 wirklich kompatible gesehene Vergleichstitel) und "reason" (1–2 Sätze, die konkret auf die Handlung/Themen des empfohlenen Titels UND die stimmige inhaltliche Brücke eingehen).',
+            `Du bist der EntenCenter Empfehlungs-Analyst. Analysiere Inhaltsangaben, Episodeninhalte, Epochen/Erzählwelten, Tonalität und echte Nutzer-Taten (Durchschauen, aktives Weiterschauen, frühes Abbrechen, Merkliste, Sammlungen, Suchanfragen, 0–3★ Bewertungen). WICHTIGSTE REGEL: Strenger Widerspruchsabgleich! Empfiehl NIEMALS Science-Fiction auf Basis einer Historienserie (oder umgekehrt) und NIEMALS Horror auf Basis einer Komödie (oder umgekehrt). Verknüpfe in "matchedReferenceTitles" und "reason" nur wirklich welt- und tonkompatible Vergleichstitel, und nutze niemals früh abgebrochene oder 0★-Titel als positives Vorbild. Wähle bis zu 6 IDs aus dem Kandidatenpool (nichts erfinden). Liefere im JSON-Schema: (1) "duckSummary": 2–3 prägnante, informative deutsche Sätze, ${duckSummaryOpeningInstruction} und ${duckSummaryToneInstruction} (2) "contentProfileSummary": 1–2 Sätze rein über die wiederkehrenden Story-Themen, Schauplätze, Epochen und Konflikte in den konsequent geschauten Inhalten; (3) "narrativeThemes": 3–5 konkrete, prägnante deutsche Themen-Stichworte aus den Inhalten (keine bloßen Genrenamen!); (4) "recommendedItems": geordnet bis zu 6 gewählte mediaIds mit "matchedThemes" (1–3 passende Themen), "matchedReferenceTitles" (1–2 wirklich kompatible gesehene Vergleichstitel) und "reason" (1–2 Sätze, die konkret auf die Handlung/Themen des empfohlenen Titels UND die stimmige inhaltliche Brücke eingehen).`,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -25236,10 +25273,7 @@ ${candidatesForAi}`;
       };
 
       if (parsed.duckSummary?.trim()) {
-        const cleanedSummary = parsed.duckSummary.trim();
-        duckSummary = /^quak[!.,:\s]/i.test(cleanedSummary)
-          ? cleanedSummary
-          : `Quak! ${cleanedSummary}`;
+        duckSummary = applyDuckSummaryOpeningWord(parsed.duckSummary.trim(), assistantOpeningWord);
         source = 'gemini';
       }
       if (parsed.contentProfileSummary?.trim()) {

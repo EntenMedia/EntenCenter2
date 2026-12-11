@@ -59,6 +59,10 @@ import {
   BatteryCharging,
   BatteryLow,
   Zap,
+  BarChart3,
+  Smile,
+  Heart,
+  MessageSquare,
 } from 'lucide-react';
 import {
   ALL_NAS_PROTOCOLS,
@@ -80,10 +84,12 @@ import {
   DEFAULT_DESIGN3_CATEGORY_COLORS,
   DEFAULT_TV_HOME_ROW_ORDER,
   DEFAULT_USER_PREFERENCES,
+  DUCK_ASSISTANT_OPENING_WORD_PRESETS,
   Design3CategoryColorKey,
   Design3CategoryColors,
   DiscoveredNasDevice,
   DiscoveredNasService,
+  DuckAssistantToneStyle,
   HomeRowKey,
   HomeToggleKey,
   NAS_PROTOCOL_CATALOG,
@@ -98,6 +104,8 @@ import {
   ThemePresetId,
   UserPreferences,
   normalizeDesign3CategoryColors,
+  normalizeDuckAssistantOpeningWord,
+  normalizeDuckAssistantToneStyle,
 } from '../types/marcente';
 import {
   type BatterySaverStatus,
@@ -225,6 +233,7 @@ interface ProfileViewProps {
   onRunNasScan: () => Promise<void> | void;
   onProfileUpdated: (newToken: string, updatedUser: NasUser) => void;
   onPreferencesUpdated: (updated: UserPreferences) => void;
+  onRefreshRecommendations?: () => Promise<void> | void;
   libraryItems?: NasMediaItem[];
   smartHomeState?: SmartHomeRemoteState | null;
   onSmartHomeStateChange?: (next: SmartHomeRemoteState) => void;
@@ -535,6 +544,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onRunNasScan,
   onProfileUpdated,
   onPreferencesUpdated,
+  onRefreshRecommendations,
   libraryItems = [],
   smartHomeState = null,
   onSmartHomeStateChange,
@@ -641,6 +651,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   );
 
   const [duckAssistantMenuOpen, setDuckAssistantMenuOpen] = useState(true);
+  const [duckAssistantStyleOpen, setDuckAssistantStyleOpen] = useState(false);
+  const [customOpeningWordDraft, setCustomOpeningWordDraft] = useState<string>(() =>
+    normalizeDuckAssistantOpeningWord(preferences.duckAssistantOpeningWord)
+  );
   const [openCustomPicker, setOpenCustomPicker] = useState<{
     design1: boolean;
     design2: boolean;
@@ -2718,6 +2732,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     : hiddenHomeSections;
   const tvHiddenHomeSet = new Set<HomeToggleKey>(tvHiddenHomeSections);
   const duckAssistantEnabled = preferences.duckAssistantEnabled !== false;
+  const duckAssistantToneStyle = normalizeDuckAssistantToneStyle(
+    preferences.duckAssistantToneStyle
+  );
+  const duckAssistantOpeningWord = normalizeDuckAssistantOpeningWord(
+    preferences.duckAssistantOpeningWord
+  );
+
+  useEffect(() => {
+    setCustomOpeningWordDraft(duckAssistantOpeningWord);
+  }, [duckAssistantOpeningWord]);
+
+  const duckAssistantToneLabel =
+    duckAssistantToneStyle === 'factual'
+      ? 'Sachlich auf Daten bezogen'
+      : duckAssistantToneStyle === 'empathetic'
+        ? 'Empathisch & unterstützend'
+        : 'Witzig & humorvoll';
+
   const showHomeCategoryTabs = preferences.showHomeCategoryTabs === true;
   const showHomeFilterSearch = preferences.showHomeFilterSearch === true;
   const showHeaderDpadIndicator = preferences.showHeaderDpadIndicator === true;
@@ -2761,6 +2793,38 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         ? 'Enten-Assistent eingeschaltet: „Frag die Ente“ und „Dein Enten Assistent empfiehlt“ werden auf der Startseite wieder angezeigt.'
         : 'Enten-Assistent ausgeschaltet: Alle KI-Felder und Enten-Assistent-Felder wurden auf der Startseite ausgeblendet.'
     );
+  };
+
+  const handleSelectDuckAssistantToneStyle = async (nextTone: DuckAssistantToneStyle) => {
+    const label =
+      nextTone === 'factual'
+        ? 'Sachlich auf Daten bezogen'
+        : nextTone === 'empathetic'
+          ? 'Empathisch & unterstützend'
+          : 'Witzig & humorvoll';
+    await persistPreferences(
+      {
+        ...preferences,
+        duckAssistantToneStyle: nextTone,
+      },
+      `Antwortstil des Enten-Assistenten auf „${label}“ umgestellt.`
+    );
+    void onRefreshRecommendations?.();
+  };
+
+  const handleApplyDuckAssistantOpeningWord = async (rawWord: string) => {
+    const normalized = normalizeDuckAssistantOpeningWord(rawWord);
+    setCustomOpeningWordDraft(normalized);
+    await persistPreferences(
+      {
+        ...preferences,
+        duckAssistantOpeningWord: normalized,
+      },
+      normalized
+        ? `Anfangswort des Enten-Assistenten auf „${normalized}“ eingestellt.`
+        : 'Anfangswort deaktiviert – der Analysetext startet direkt.'
+    );
+    void onRefreshRecommendations?.();
   };
 
   const handleToggleHeaderDpadIndicator = () => {
@@ -3386,6 +3450,181 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       </span>
                       <span>{duckAssistantEnabled ? 'Ein' : 'Aus'}</span>
                     </button>
+                  </div>
+
+                  {/* Untermenü (auf- & zuklappbar): Antwortstil & Anfangswort */}
+                  <div className="rounded-xl bg-[#121722] border border-slate-800/80 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setDuckAssistantStyleOpen((prev) => !prev)}
+                      aria-expanded={duckAssistantStyleOpen}
+                      className="w-full p-3.5 flex items-center justify-between gap-3 text-left hover:bg-slate-800/30 transition-colors"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span className="w-8 h-8 rounded-lg bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+                          <MessageSquare className="w-4 h-4" />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-semibold text-white truncate">
+                            Antwortstil &amp; Anfangswort bei Empfehlungen
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                            Stil: <span className="text-slate-200">{duckAssistantToneLabel}</span> · Startwort:{' '}
+                            <span className="text-slate-200">
+                              {duckAssistantOpeningWord ? `„${duckAssistantOpeningWord}“` : 'Keines'}
+                            </span>
+                          </p>
+                        </div>
+                      </div>
+                      <ChevronDown
+                        className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                          duckAssistantStyleOpen ? 'rotate-180 text-amber-400' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {duckAssistantStyleOpen && (
+                      <div className="px-3.5 pb-3.5 pt-3 border-t border-slate-800/80 space-y-4">
+                        <p className="text-[11px] text-slate-400 leading-relaxed">
+                          Bestimmt nur den Textstil und das Einstiegswort bei <strong className="text-slate-200">„Analyse deines Nutzungsverhaltens &amp; Sehverlaufs – Dein Enten Assistent empfiehlt“</strong>. Wie Empfehlungen bewertet und zusammengestellt werden, bleibt unverändert.
+                        </p>
+
+                        {/* Auswahl Antwortstil */}
+                        <div className="space-y-2">
+                          <p className="text-xs font-semibold text-slate-200">
+                            Antwortstil auswählen
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            {(
+                              [
+                                {
+                                  id: 'factual' as DuckAssistantToneStyle,
+                                  title: 'Sachlich auf Daten bezogen',
+                                  desc: 'Analytisch, objektiv und direkt auf deine Seh- & Verhaltensdaten gestützt.',
+                                  icon: BarChart3,
+                                },
+                                {
+                                  id: 'humorous' as DuckAssistantToneStyle,
+                                  title: 'Witzig & humorvoll',
+                                  desc: 'Charmant, augenzwinkernd und mit einer Prise trockenem Humor.',
+                                  icon: Smile,
+                                },
+                                {
+                                  id: 'empathetic' as DuckAssistantToneStyle,
+                                  title: 'Empathisch & unterstützend',
+                                  desc: 'Warmherzig, einfühlsam und motivierend auf deine Stimmung abgestimmt.',
+                                  icon: Heart,
+                                },
+                              ] as const
+                            ).map((option) => {
+                              const active = duckAssistantToneStyle === option.id;
+                              const IconComp = option.icon;
+                              return (
+                                <button
+                                  key={option.id}
+                                  type="button"
+                                  disabled={savingPrefs}
+                                  onClick={() => void handleSelectDuckAssistantToneStyle(option.id)}
+                                  className={`p-3 rounded-xl border text-left transition-colors flex flex-col gap-1.5 ${
+                                    active
+                                      ? 'bg-amber-400/15 border-amber-400/70 text-white'
+                                      : 'bg-[#0B0E14] border-slate-800 text-slate-300 hover:border-slate-700'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                                      <IconComp
+                                        className={`w-3.5 h-3.5 shrink-0 ${
+                                          active ? 'text-amber-400' : 'text-slate-400'
+                                        }`}
+                                      />
+                                      <span>{option.title}</span>
+                                    </span>
+                                    {active && (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                    )}
+                                  </div>
+                                  <span className="text-[11px] text-slate-400 leading-snug">
+                                    {option.desc}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Auswahl Anfangswort */}
+                        <div className="space-y-2.5 pt-1 border-t border-slate-800/70">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-xs font-semibold text-slate-200">
+                              Anfangswort festlegen
+                            </p>
+                            <span className="text-[11px] text-slate-400">
+                              Aktuell:{' '}
+                              <strong className="text-amber-300">
+                                {duckAssistantOpeningWord ? `„${duckAssistantOpeningWord}“` : 'Kein Startwort'}
+                              </strong>
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap gap-2">
+                            {DUCK_ASSISTANT_OPENING_WORD_PRESETS.map((preset) => {
+                              const isSelected = duckAssistantOpeningWord === preset.value;
+                              return (
+                                <button
+                                  key={preset.label}
+                                  type="button"
+                                  disabled={savingPrefs}
+                                  onClick={() =>
+                                    void handleApplyDuckAssistantOpeningWord(preset.value)
+                                  }
+                                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                                    isSelected
+                                      ? 'bg-amber-400/15 border-amber-400/70 text-amber-300'
+                                      : 'bg-[#0B0E14] border-slate-800 text-slate-300 hover:border-slate-700'
+                                  }`}
+                                >
+                                  {preset.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                            <input
+                              type="text"
+                              value={customOpeningWordDraft}
+                              maxLength={40}
+                              disabled={savingPrefs}
+                              onChange={(e) => setCustomOpeningWordDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleApplyDuckAssistantOpeningWord(customOpeningWordDraft);
+                                }
+                              }}
+                              placeholder="Eigenes Anfangswort (z. B. Ahoi!, Servus!, Kurzinfo:) – leer lassen für kein Startwort"
+                              aria-label="Eigenes Anfangswort für den Enten-Assistenten"
+                              className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#0B0E14] border border-slate-800 focus:border-amber-400/70 focus:outline-none text-xs text-white placeholder:text-slate-500"
+                            />
+                            <button
+                              type="button"
+                              disabled={
+                                savingPrefs ||
+                                normalizeDuckAssistantOpeningWord(customOpeningWordDraft) ===
+                                  duckAssistantOpeningWord
+                              }
+                              onClick={() =>
+                                void handleApplyDuckAssistantOpeningWord(customOpeningWordDraft)
+                              }
+                              className="px-3.5 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 disabled:hover:bg-amber-400 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                            >
+                              Übernehmen
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

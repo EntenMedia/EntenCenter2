@@ -1,8 +1,11 @@
 import {
+  type DuckAssistantToneStyle,
   type DuckRecommendationData,
   type DuckWatchedContentInsight,
   type MediaStarRating,
   getStarRatingWeightMultiplier,
+  normalizeDuckAssistantOpeningWord,
+  normalizeDuckAssistantToneStyle,
 } from '../types/marcente';
 
 export interface NarrativeMotifCluster {
@@ -971,6 +974,35 @@ export interface ContentRecommendationInput {
   recentSearchQueries?: string[];
   activityHours?: number[];
   savedCollectionsCount?: number;
+  assistantToneStyle?: DuckAssistantToneStyle;
+  assistantOpeningWord?: string;
+}
+
+export function applyDuckSummaryOpeningWord(
+  summaryBody: string,
+  rawOpeningWord?: unknown
+): string {
+  const openingWord = normalizeDuckAssistantOpeningWord(rawOpeningWord);
+  let body = summaryBody.trim();
+  if (!body) return openingWord;
+
+  const isQuakOpening = /^quak\b/i.test(openingWord);
+  if (!isQuakOpening) {
+    body = body.replace(/^quak[!.,:\s–-]+/i, '').trim();
+  }
+  if (!openingWord) {
+    return body;
+  }
+
+  const lowerBody = body.toLowerCase();
+  const lowerOpen = openingWord.toLowerCase();
+  if (lowerBody.startsWith(lowerOpen)) {
+    const nextChar = body.charAt(openingWord.length);
+    if (!nextChar || /[\s!.,:?;–-]/.test(nextChar)) {
+      return body;
+    }
+  }
+  return `${openingWord} ${body}`.trim();
 }
 
 export interface ContentRecommendationBuildResult {
@@ -2094,30 +2126,92 @@ export function buildContentAwareRecommendations(
       : '';
 
   const leadClusterId = sortedClusters[0]?.[0] ?? '';
-  let duckSummary: string;
+  const toneStyle = normalizeDuckAssistantToneStyle(input.assistantToneStyle);
+  const openingWord = normalizeDuckAssistantOpeningWord(input.assistantOpeningWord);
+  let duckSummaryBody: string;
 
-  if (watchedItems.length === 0) {
-    duckSummary =
-      'Quak! Dein Sehverlauf glänzt noch durch verdächtige Unschuld – aber deine Merkliste und dein NAS-Katalog geben schon genug Hinweise her. Hier sind meine ersten thematisch passenden Treffer zum Reinschnuppern.';
-  } else if (
-    ['investigation_crime', 'conspiracy_espionage', 'psychology_trauma', 'revenge_vigilante', 'survival_crisis', 'supernatural_mystery', 'war_military_mission', 'horror_terror_survival'].includes(
-      leadClusterId
-    )
-  ) {
-    duckSummary = `Quak! Nach einem gründlichen Blick in deinen Sehverlauf steht fest: Friedliche Wohlfühlwelt war gestern – bei ${anchorText} zieht es dich magisch zu ${topThemesText}. ${behaviorHumorLine} Meine Empfehlungen bleiben exakt in dieser Erzählwelt und liefern dir passenden Nachschub ohne Stilbruch.${zeroStarJoke}`;
-  } else if (['time_multiverse', 'ai_cyber_tech', 'space_cosmos'].includes(leadClusterId)) {
-    duckSummary = `Quak! Dein Sehverlauf verrät eine leichte Allergie gegen die simple Gegenwart – bei ${anchorText} dreht sich alles um ${topThemesText}. ${behaviorHumorLine} Bevor du selbst das Raum-Zeit-Kontinuum verbiegst, habe ich dir stimmigen Nachschub voller Paradoxien und ferner Welten herausgesucht.${zeroStarJoke}`;
-  } else if (
-    ['family_generations', 'romance_relationships', 'history_era', 'identity_new_start', 'power_politics_law', 'friendship_coming_of_age', 'culinary_craft_ambition'].includes(
-      leadClusterId
-    )
-  ) {
-    duckSummary = `Quak! Ich habe deinen Sehverlauf seziert und stelle fest: Je verstrickter die Lage bei ${anchorText}, desto besser – vor allem ${topThemesText} haben es dir angetan. ${behaviorHumorLine} Hier kommt dein nächster Vorrat an stimmigen Geschichten in genau dieser Epoche und Tonalität.${zeroStarJoke}`;
-  } else if (['satire_everyday_comedy', 'heist_con', 'sports_ambition', 'arts_music_passion', 'nature_wildlife_discovery'].includes(leadClusterId)) {
-    duckSummary = `Quak! Die Analyse deines Sehverlaufs zeigt eine bemerkenswerte Schwäche für ${topThemesText} – genau wie bei ${anchorText}. ${behaviorHumorLine} Damit auf der Couch kein falscher Stilbruch einzieht, greifen meine Empfehlungen genau diesen Erzählton direkt auf.${zeroStarJoke}`;
+  if (toneStyle === 'factual') {
+    const factualBehaviorLine =
+      abandonedTitles.length >= 2 && (bingedTitles.length >= 1 || inProgressSeriesCount >= 1)
+        ? `Das Nutzungsverhalten weist ${abandonedTitles.length} frühe Abbrüche bei gleichzeitig hoher Verweildauer auf passenden Inhalten auf.`
+        : inProgressSeriesCount >= 2 || seriesWatchScore > movieWatchScore * 1.45
+          ? `Im Sehverlauf liegt der Schwerpunkt auf fortlaufenden Serienformaten (${inProgressSeriesCount} aktiv verfolgt).`
+          : movieWatchScore > seriesWatchScore * 1.35
+            ? 'Die Nutzungsdaten zeigen einen deutlichen Überhang abgeschlossener Spielfilme gegenüber Serien.'
+            : recentPlayActionsCount + recentWatchlistActionsCount >= 3
+              ? 'Jüngste Wiedergabe- und Merklisten-Signale bestätigen dieses Themenprofil konsistent.'
+              : `Das Verhältnis zwischen Serien- und Filmwiedergaben ist ausgewogen (${completedTitlesCount} abgeschlossen).`;
+
+    const factualZeroStarNote =
+      zeroStarExcluded.length > 0
+        ? ` ${zeroStarExcluded.length} Titel mit 0-Sterne-Bewertung wurden aus dem Profil ausgeschlossen.`
+        : '';
+
+    if (watchedItems.length === 0) {
+      duckSummaryBody = `Im Sehverlauf liegen noch keine Wiedergaben vor; die Auswertung stützt sich auf ${
+        watchlistItems.length > 0 ? `${watchlistItems.length} Merklisten-Einträge und ` : ''
+      }den verfügbaren Medienbestand (${topThemesText}). Die ausgewählten Empfehlungen bilden diese priorisierten Themenfelder und Genres ab.`;
+    } else {
+      const dataScopeParts = [
+        `${watchedItems.length} erfasste Titel`,
+        totalWatchHours > 0 ? `ca. ${totalWatchHours} Std. Wiedergabe` : '',
+        ratedTitlesCount > 0 ? `${ratedTitlesCount} bewertet` : '',
+      ].filter(Boolean);
+      const moodSuffix =
+        topMoods.length > 0
+          ? ` sowie eine ${topMoods.slice(0, 2).join(' und ').toLowerCase()}e Tonalität`
+          : '';
+      duckSummaryBody = `Auswertung deiner Seh- und Nutzungsdaten (${dataScopeParts.join(', ')}): Bei ${anchorText} dominieren ${topThemesText}${moodSuffix}. ${factualBehaviorLine} Die Empfehlungen decken diese gemessenen Inhalts- und Verhaltenssignale direkt ab.${factualZeroStarNote}`;
+    }
+  } else if (toneStyle === 'empathetic') {
+    const empatheticBehaviorLine =
+      abandonedTitles.length >= 2 && (bingedTitles.length >= 1 || inProgressSeriesCount >= 1)
+        ? 'Man spürt gut, dass du dir die Freiheit nimmst aufzuhören, wenn dich eine Geschichte nicht trägt – und genau dann dranbleibst, wenn es für dich passt.'
+        : inProgressSeriesCount >= 2 || seriesWatchScore > movieWatchScore * 1.45
+          ? 'Du lässt dich gerne in Ruhe von längeren Serienwelten begleiten und gibst den Figuren Zeit, dir ans Herz zu wachsen.'
+          : movieWatchScore > seriesWatchScore * 1.35
+            ? 'Abgeschlossene Filmabende mit einer runden, in sich stimmigen Geschichte tun dir offenbar besonders gut.'
+            : recentPlayActionsCount + recentWatchlistActionsCount >= 3
+              ? 'Deine jüngsten Auswahlen und Merklisten-Impulse zeigen sehr einfühlsam, wonach dir gerade der Sinn steht.'
+              : 'Du findest eine angenehme Balance zwischen intensiven Serien-Momenten und ruhigen Filmabenden ganz nach deiner Stimmung.';
+
+    const empatheticZeroStarNote =
+      zeroStarExcluded.length > 0
+        ? ` Titel wie ${formatGermanTitleList(zeroStarExcluded.slice(0, 1))}, die sich für dich nicht stimmig angefühlt haben, lasse ich dabei selbstverständlich außen vor.`
+        : '';
+
+    if (watchedItems.length === 0) {
+      duckSummaryBody =
+        'Auch wenn dein Sehverlauf noch ganz am Anfang steht, geben deine Merkliste und deine Auswahl schon ein schönes Gefühl dafür, worauf du Lust hast. Hier ist eine behutsam zusammengestellte Auswahl zum entspannten Entdecken.';
+    } else {
+      duckSummaryBody = `Wenn ich auf deinen Sehverlauf rund um ${anchorText} schaue, spürt man deutlich, wie sehr dich ${topThemesText} berühren und begleiten. ${empatheticBehaviorLine} Ich habe dir Geschichten herausgesucht, die genau diese Stimmung aufgreifen und dich passend weitertragen.${empatheticZeroStarNote}`;
+    }
   } else {
-    duckSummary = `Quak! Ich habe dein Sehverhalten einmal komplett unter die Lupe genommen: Bei ${anchorText} hängen deine Vorlieben deutlich an ${topThemesText}. ${behaviorHumorLine} Passend dazu warten hier Empfehlungen auf dich, die genau diese Handlungsfäden und Erzählwelten stimmig weiterspinnen.${zeroStarJoke}`;
+    if (watchedItems.length === 0) {
+      duckSummaryBody =
+        'Dein Sehverlauf glänzt noch durch verdächtige Unschuld – aber deine Merkliste und dein NAS-Katalog geben schon genug Hinweise her. Hier sind meine ersten thematisch passenden Treffer zum Reinschnuppern.';
+    } else if (
+      ['investigation_crime', 'conspiracy_espionage', 'psychology_trauma', 'revenge_vigilante', 'survival_crisis', 'supernatural_mystery', 'war_military_mission', 'horror_terror_survival'].includes(
+        leadClusterId
+      )
+    ) {
+      duckSummaryBody = `Nach einem gründlichen Blick in deinen Sehverlauf steht fest: Friedliche Wohlfühlwelt war gestern – bei ${anchorText} zieht es dich magisch zu ${topThemesText}. ${behaviorHumorLine} Meine Empfehlungen bleiben exakt in dieser Erzählwelt und liefern dir passenden Nachschub ohne Stilbruch.${zeroStarJoke}`;
+    } else if (['time_multiverse', 'ai_cyber_tech', 'space_cosmos'].includes(leadClusterId)) {
+      duckSummaryBody = `Dein Sehverlauf verrät eine leichte Allergie gegen die simple Gegenwart – bei ${anchorText} dreht sich alles um ${topThemesText}. ${behaviorHumorLine} Bevor du selbst das Raum-Zeit-Kontinuum verbiegst, habe ich dir stimmigen Nachschub voller Paradoxien und ferner Welten herausgesucht.${zeroStarJoke}`;
+    } else if (
+      ['family_generations', 'romance_relationships', 'history_era', 'identity_new_start', 'power_politics_law', 'friendship_coming_of_age', 'culinary_craft_ambition'].includes(
+        leadClusterId
+      )
+    ) {
+      duckSummaryBody = `Ich habe deinen Sehverlauf seziert und stelle fest: Je verstrickter die Lage bei ${anchorText}, desto besser – vor allem ${topThemesText} haben es dir angetan. ${behaviorHumorLine} Hier kommt dein nächster Vorrat an stimmigen Geschichten in genau dieser Epoche und Tonalität.${zeroStarJoke}`;
+    } else if (['satire_everyday_comedy', 'heist_con', 'sports_ambition', 'arts_music_passion', 'nature_wildlife_discovery'].includes(leadClusterId)) {
+      duckSummaryBody = `Die Analyse deines Sehverlaufs zeigt eine bemerkenswerte Schwäche für ${topThemesText} – genau wie bei ${anchorText}. ${behaviorHumorLine} Damit auf der Couch kein falscher Stilbruch einzieht, greifen meine Empfehlungen genau diesen Erzählton direkt auf.${zeroStarJoke}`;
+    } else {
+      duckSummaryBody = `Ich habe dein Sehverhalten einmal komplett unter die Lupe genommen: Bei ${anchorText} hängen deine Vorlieben deutlich an ${topThemesText}. ${behaviorHumorLine} Passend dazu warten hier Empfehlungen auf dich, die genau diese Handlungsfäden und Erzählwelten stimmig weiterspinnen.${zeroStarJoke}`;
+    }
   }
+
+  const duckSummary = applyDuckSummaryOpeningWord(duckSummaryBody, openingWord);
 
   return {
     recommendation: {

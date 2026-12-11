@@ -1237,6 +1237,8 @@ export interface UserPreferences {
   tvBackLongPressMode?: 'off' | 'fast';
   audioPlayerMode: AudioPlayerMode;
   duckAssistantEnabled: boolean;
+  duckAssistantToneStyle?: DuckAssistantToneStyle;
+  duckAssistantOpeningWord?: string;
   playerControlsTimeoutSec?: number;
   playerSeekBackwardSec?: number;
   playerSeekForwardSec?: number;
@@ -1286,6 +1288,40 @@ export function normalizeFavoritePhotoIds(raw?: unknown): string[] {
     }
   }
   return out;
+}
+
+export type DuckAssistantToneStyle = 'factual' | 'humorous' | 'empathetic';
+
+export const DEFAULT_DUCK_ASSISTANT_TONE_STYLE: DuckAssistantToneStyle = 'humorous';
+export const DEFAULT_DUCK_ASSISTANT_OPENING_WORD = 'Quak!';
+
+export const DUCK_ASSISTANT_OPENING_WORD_PRESETS: ReadonlyArray<{
+  value: string;
+  label: string;
+}> = [
+  { value: 'Quak!', label: 'Quak! (Standard)' },
+  { value: 'Hallo!', label: 'Hallo!' },
+  { value: 'Hey!', label: 'Hey!' },
+  { value: 'Tipp:', label: 'Tipp:' },
+  { value: 'Analyse:', label: 'Analyse:' },
+  { value: '', label: 'Kein Startwort' },
+];
+
+export function normalizeDuckAssistantToneStyle(raw?: unknown): DuckAssistantToneStyle {
+  if (raw === 'factual' || raw === 'humorous' || raw === 'empathetic') {
+    return raw;
+  }
+  return DEFAULT_DUCK_ASSISTANT_TONE_STYLE;
+}
+
+export function normalizeDuckAssistantOpeningWord(raw?: unknown): string {
+  if (raw === undefined || raw === null) {
+    return DEFAULT_DUCK_ASSISTANT_OPENING_WORD;
+  }
+  if (typeof raw !== 'string') {
+    return DEFAULT_DUCK_ASSISTANT_OPENING_WORD;
+  }
+  return raw.replace(/[\r\n]+/g, ' ').trim().slice(0, 40);
 }
 
 export function resolveCalendarNotificationSettings(
@@ -1362,6 +1398,8 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   tvBackLongPressMode: 'off',
   audioPlayerMode: 'internal',
   duckAssistantEnabled: true,
+  duckAssistantToneStyle: DEFAULT_DUCK_ASSISTANT_TONE_STYLE,
+  duckAssistantOpeningWord: DEFAULT_DUCK_ASSISTANT_OPENING_WORD,
   playerControlsTimeoutSec: 3,
   playerSeekBackwardSec: 30,
   playerSeekForwardSec: 30,
