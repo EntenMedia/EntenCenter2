@@ -257,7 +257,9 @@ interface EpisodeWatchServerRecord {
   watchedMinutes: number;
   watchedAt: string | null;
   watchedWithoutDate?: boolean;
+  completed?: boolean;
   screenshotKey?: string;
+  updatedAt?: string;
 }
 
 interface WatchHistoryEntry {
@@ -4392,6 +4394,19 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   }
   next();
 });
+app.use('/api/nas', (req: Request, res: Response, next: NextFunction) => {
+  if (
+    !req.path.startsWith('/uploads/') &&
+    !req.path.endsWith('/stream') &&
+    !req.path.startsWith('/storage/stream')
+  ) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Surrogate-Control', 'no-store');
+  }
+  next();
+});
 app.use((req: Request, res: Response, next: NextFunction) => {
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
   if (!acceptEncoding.includes('gzip') || req.method === 'HEAD') {
@@ -6527,24 +6542,36 @@ function getSeriesSeasonLayout(item: NasLibraryRecord) {
 
 function getWatchedEpisodeSet(item: NasLibraryRecord, watch?: WatchHistoryEntry): Set<string> {
   if (!watch) return new Set<string>();
+  const completedFromMap = new Set<string>();
+  if (watch.episodeWatches) {
+    for (const [k, ew] of Object.entries(watch.episodeWatches)) {
+      if (ew?.completed) {
+        completedFromMap.add(k);
+      }
+    }
+  }
   if (Array.isArray(watch.watchedEpisodeKeys)) {
-    return new Set(watch.watchedEpisodeKeys);
+    const set = new Set(watch.watchedEpisodeKeys);
+    for (const k of completedFromMap) set.add(k);
+    return set;
   }
   const curSeason = watch.currentSeason ?? item.defaultSeason ?? 1;
   const curEpisode = watch.currentEpisode ?? item.defaultEpisode ?? 1;
-  const set = new Set<string>();
+  const set = new Set<string>(completedFromMap);
 
   if (Array.isArray(item.episodes) && item.episodes.length > 0) {
     for (const rawEp of item.episodes) {
       const s = Math.max(1, Number(rawEp.season) || 1);
       const e = Math.max(1, Number(rawEp.episode) || 1);
       const epDur = Math.max(1, Number(rawEp.durationMinutes) || item.totalDurationMinutes || 42);
+      const epKey = formatEpisodeKey(s, e);
       const isWatched =
+        completedFromMap.has(epKey) ||
         s < curSeason ||
         (s === curSeason && e < curEpisode) ||
         (s === curSeason && e === curEpisode && watch.watchedMinutes >= epDur * 0.95);
       if (isWatched) {
-        set.add(formatEpisodeKey(s, e));
+        set.add(epKey);
       }
     }
     return set;
@@ -6555,14 +6582,16 @@ function getWatchedEpisodeSet(item: NasLibraryRecord, watch?: WatchHistoryEntry)
   let idx = 0;
   for (let s = 1; s <= seasons; s++) {
     for (let e = 1; e <= perSeason && idx < total; e++) {
+      const epKey = formatEpisodeKey(s, e);
       const isWatched =
+        completedFromMap.has(epKey) ||
         s < curSeason ||
         (s === curSeason && e < curEpisode) ||
         (s === curSeason &&
           e === curEpisode &&
           watch.watchedMinutes >= epDur * 0.95);
       if (isWatched) {
-        set.add(formatEpisodeKey(s, e));
+        set.add(epKey);
       }
       idx++;
     }
@@ -9450,7 +9479,9 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
             : Math.max(1, watchedMinutes || effectiveDur),
           watchedAt: nowIso,
           watchedWithoutDate: false,
+          completed: isCompleted95,
           screenshotKey: matchedEp?.screenshotKey,
+          updatedAt: nowIso,
         };
       }
     }
@@ -9482,6 +9513,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
         : {}),
       lastWatchedAt: nowIso,
       watchedWithoutDate: false,
+      updatedAt: nowIso,
       year: media.year,
       coverKey: media.coverKey,
       coverUrl: mediaCoverUrl,
@@ -9527,6 +9559,9 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       if (epCompleted95) {
         watchedSet.add(curEpKey);
       }
+      const existingEpCompleted = Boolean(
+        watchedSet.has(curEpKey) || entry.episodeWatches?.[curEpKey]?.completed
+      );
       if (epCompleted95 || watchedMinutes > 0) {
         entry.episodeWatches = {
           ...(entry.episodeWatches ?? {}),
@@ -9540,7 +9575,9 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
               : Math.max(1, watchedMinutes || effectiveEpDur),
             watchedAt: nowIso,
             watchedWithoutDate: false,
+            completed: epCompleted95 || existingEpCompleted,
             screenshotKey: matchedEp?.screenshotKey,
+            updatedAt: nowIso,
           },
         };
       }
@@ -9673,6 +9710,8 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
 
   const mediaSnapshot = buildWatchHistoryMediaSnapshot(media);
 
+  const markUpdatedAtIso = new Date().toISOString();
+
   if (scope === 'item') {
     if (!watched) {
       history.watches = history.watches.filter(
@@ -9690,6 +9729,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         episodesWatched: 1,
         lastWatchedAt: resolvedWatchedAt,
         watchedWithoutDate: isWithoutDate,
+        updatedAt: markUpdatedAtIso,
         year: media.year,
         coverKey: media.coverKey,
         coverUrl: mediaCoverUrl,
@@ -9708,6 +9748,25 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
       const totalSeriesMinutes =
         allEpisodes.reduce((sum, ep) => sum + Math.max(1, ep.durationMinutes || 42), 0) ||
         Math.max(42, media.totalDurationMinutes || 42);
+      const nextEpisodeWatches: Record<string, EpisodeWatchServerRecord> = {
+        ...(existingEntry?.episodeWatches ?? {}),
+      };
+      for (const ep of allEpisodes) {
+        const epKey = formatEpisodeKey(ep.season, ep.episode);
+        const existingEp = nextEpisodeWatches[epKey];
+        nextEpisodeWatches[epKey] = {
+          season: ep.season,
+          episode: ep.episode,
+          episodeTitle: ep.title,
+          episodeSummary: ep.summary,
+          watchedMinutes: Math.max(1, ep.durationMinutes || media.totalDurationMinutes || 42),
+          watchedAt: existingEp?.watchedAt ?? resolvedWatchedAt,
+          watchedWithoutDate: existingEp ? existingEp.watchedWithoutDate : isWithoutDate,
+          completed: true,
+          screenshotKey: ep.screenshotKey,
+          updatedAt: markUpdatedAtIso,
+        };
+      }
       const nextEntry: WatchHistoryEntry = {
         username,
         mediaId: media.id,
@@ -9721,10 +9780,13 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         currentEpisode: lastEp?.episode ?? 1,
         currentEpisodeTitle: lastEp?.title ?? 'Folge 1',
         watchedEpisodeKeys: allKeys,
-        ...(existingEntry?.episodeWatches ? { episodeWatches: existingEntry.episodeWatches } : {}),
+        ...(Object.keys(nextEpisodeWatches).length > 0
+          ? { episodeWatches: nextEpisodeWatches }
+          : {}),
         watchedExternalSeasons: existingEntry?.watchedExternalSeasons,
         lastWatchedAt: resolvedWatchedAt,
         watchedWithoutDate: isWithoutDate,
+        updatedAt: markUpdatedAtIso,
         year: media.year,
         coverKey: media.coverKey,
         coverUrl: mediaCoverUrl,
@@ -9752,6 +9814,19 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
       const key = formatEpisodeKey(ep.season, ep.episode);
       if (watched) {
         watchedSet.add(key);
+        const existingEp = nextEpisodeWatches[key];
+        nextEpisodeWatches[key] = {
+          season: ep.season,
+          episode: ep.episode,
+          episodeTitle: ep.title,
+          episodeSummary: ep.summary,
+          watchedMinutes: Math.max(1, ep.durationMinutes || media.totalDurationMinutes || 42),
+          watchedAt: existingEp?.watchedAt ?? resolvedWatchedAt,
+          watchedWithoutDate: existingEp ? existingEp.watchedWithoutDate : isWithoutDate,
+          completed: true,
+          screenshotKey: ep.screenshotKey,
+          updatedAt: markUpdatedAtIso,
+        };
       } else {
         watchedSet.delete(key);
         delete nextEpisodeWatches[key];
@@ -9823,6 +9898,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         watchedExternalSeasons: nextExternalSeasons,
         lastWatchedAt: nextLastWatchedAt,
         watchedWithoutDate: nextWithoutDate,
+        updatedAt: markUpdatedAtIso,
         year: media.year,
         coverKey: media.coverKey,
         coverUrl: mediaCoverUrl,
@@ -9862,7 +9938,9 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         watchedMinutes: Math.max(1, targetEp.durationMinutes || media.totalDurationMinutes || 42),
         watchedAt: resolvedWatchedAt,
         watchedWithoutDate: isWithoutDate,
+        completed: true,
         screenshotKey: targetEp.screenshotKey,
+        updatedAt: markUpdatedAtIso,
       };
     } else {
       watchedSet.delete(key);

@@ -41,6 +41,7 @@ import type {
   PlaybackDeviceKind,
   PlaybackHandoverPayload,
   SeriesProductionStatus,
+  SeriesWatchedExternalSeason,
   SmartHomeCommandLogEntry,
   SmartHomeRemoteState,
   SmartHomeSnapshot,
@@ -4561,9 +4562,15 @@ export interface BridgeWatchHistoryRecord {
   coverUrl?: string;
   watchedMinutes: number;
   episodesWatched: number;
+  currentSeason?: number;
+  currentEpisode?: number;
+  currentEpisodeTitle?: string;
+  watchedEpisodeKeys?: string[];
   episodeWatches?: Record<string, EpisodeWatchRecord>;
+  watchedExternalSeasons?: SeriesWatchedExternalSeason[];
   timestamp: string | null;
   watchedWithoutDate?: boolean;
+  unwatched?: boolean;
   fsk?: FskLevel;
   deletedFromNas?: boolean;
   updatedAt: string;
@@ -4599,35 +4606,35 @@ export function mergeEpisodeWatchMaps(
     } else {
       const prevTime = Date.parse(prev.updatedAt || prev.watchedAt || '') || 0;
       const nextTime = Date.parse(rec.updatedAt || rec.watchedAt || '') || 0;
-      merged[key] =
-        nextTime >= prevTime
-          ? {
-              ...prev,
-              ...rec,
-              episodeTitle: rec.episodeTitle || prev.episodeTitle,
-              episodeSummary: rec.episodeSummary || prev.episodeSummary,
-              coverUrl: rec.coverUrl || prev.coverUrl,
-            }
-          : {
-              ...rec,
-              ...prev,
-              episodeTitle: prev.episodeTitle || rec.episodeTitle,
-              episodeSummary: prev.episodeSummary || rec.episodeSummary,
-              coverUrl: prev.coverUrl || rec.coverUrl,
-            };
+      const winner = nextTime >= prevTime ? rec : prev;
+      const loser = nextTime >= prevTime ? prev : rec;
+      merged[key] = {
+        ...loser,
+        ...winner,
+        episodeTitle: winner.episodeTitle || loser.episodeTitle,
+        episodeSummary: winner.episodeSummary || loser.episodeSummary,
+        coverUrl: winner.coverUrl || loser.coverUrl,
+        ...(winner.unwatched ? { unwatched: true, completed: false } : {}),
+      };
     }
   }
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
 export function isBridgeMediaItemWatched(item: NasMediaItem): boolean {
+  const hasActiveEpisodeWatch = Boolean(
+    item.episodeWatches &&
+      Object.values(item.episodeWatches).some(
+        (ew) => ew && !ew.unwatched && (ew.completed || ew.watchedMinutes > 0 || Boolean(ew.watchedAt))
+      )
+  );
   return (
     Boolean(item.lastWatchedAt) ||
     Boolean(item.watchedWithoutDate) ||
     (item.watchedMinutes ?? 0) > 0 ||
     (item.episodesWatchedCount ?? 0) > 0 ||
     Boolean(item.episodes?.some((ep) => ep.watched)) ||
-    Boolean(item.episodeWatches && Object.keys(item.episodeWatches).length > 0) ||
+    hasActiveEpisodeWatch ||
     Boolean(item.watchedExternalSeasons && item.watchedExternalSeasons.length > 0)
   );
 }
@@ -4645,18 +4652,106 @@ export function computeBridgeEffectiveWatchMinutes(item: NasMediaItem): number {
   return Math.max(1, item.watchedMinutes || item.totalDurationMinutes || 60);
 }
 
+function getBridgeItemWatchTimestampMs(item: Pick<NasMediaItem, 'watchUpdatedAt' | 'lastWatchedAt' | 'episodeWatches'>): number {
+  let maxTs = Math.max(
+    item.watchUpdatedAt ? Date.parse(item.watchUpdatedAt) || 0 : 0,
+    item.lastWatchedAt ? Date.parse(item.lastWatchedAt) || 0 : 0
+  );
+  if (item.episodeWatches) {
+    for (const ew of Object.values(item.episodeWatches)) {
+      if (!ew) continue;
+      const ts = Math.max(
+        ew.updatedAt ? Date.parse(ew.updatedAt) || 0 : 0,
+        ew.watchedAt ? Date.parse(ew.watchedAt) || 0 : 0
+      );
+      if (ts > maxTs) maxTs = ts;
+    }
+  }
+  return maxTs;
+}
+
+function getBridgeHistoryRecordWatchTimestampMs(
+  rec: Pick<BridgeWatchHistoryRecord, 'updatedAt' | 'timestamp' | 'episodeWatches'>
+): number {
+  let maxTs = Math.max(
+    rec.updatedAt ? Date.parse(rec.updatedAt) || 0 : 0,
+    rec.timestamp ? Date.parse(rec.timestamp) || 0 : 0
+  );
+  if (rec.episodeWatches) {
+    for (const ew of Object.values(rec.episodeWatches)) {
+      if (!ew) continue;
+      const ts = Math.max(
+        ew.updatedAt ? Date.parse(ew.updatedAt) || 0 : 0,
+        ew.watchedAt ? Date.parse(ew.watchedAt) || 0 : 0
+      );
+      if (ts > maxTs) maxTs = ts;
+    }
+  }
+  return maxTs;
+}
+
 function buildBridgeHistoryRecordFromMediaItem(
   item: NasMediaItem,
   deletedFromNas = false
 ): BridgeWatchHistoryRecord {
-  const isWithoutDate = Boolean(item.watchedWithoutDate) || !item.lastWatchedAt;
+  const isWatched = isBridgeMediaItemWatched(item);
+  const isWithoutDate = isWatched && (Boolean(item.watchedWithoutDate) || !item.lastWatchedAt);
+  const watchedKeysSet = new Set<string>();
+  const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
+    ...(item.episodeWatches ?? {}),
+  };
+  if (item.episodes && item.episodes.length > 0) {
+    for (const ep of item.episodes) {
+      const k = formatEpisodeWatchKey(ep.season, ep.episode);
+      if (ep.watched) {
+        watchedKeysSet.add(k);
+        const existingEw = nextEpisodeWatches[k];
+        if (!existingEw || existingEw.unwatched) {
+          nextEpisodeWatches[k] = {
+            season: ep.season,
+            episode: ep.episode,
+            episodeTitle: ep.title,
+            episodeSummary: ep.summary,
+            watchedMinutes: Math.max(1, ep.durationMinutes || item.totalDurationMinutes || 42),
+            watchedAt: ep.watchedAt ?? item.lastWatchedAt ?? null,
+            watchedWithoutDate: ep.watchedWithoutDate ?? isWithoutDate,
+            completed: true,
+            updatedAt: existingEw?.updatedAt || item.watchUpdatedAt || item.lastWatchedAt || undefined,
+          };
+        } else if (!existingEw.completed) {
+          nextEpisodeWatches[k] = {
+            ...existingEw,
+            completed: true,
+          };
+        }
+      }
+    }
+  }
+  for (const [k, ew] of Object.entries(nextEpisodeWatches)) {
+    if (!ew || ew.unwatched) continue;
+    if (ew.completed) {
+      watchedKeysSet.add(k);
+    }
+  }
   const watchedEp =
-    item.episodes && item.episodes.length > 0
-      ? item.episodes.filter((ep) => ep.watched).length +
-        (item.watchedExternalSeasons?.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0) ?? 0)
-      : item.episodesWatchedCount ?? (item.kind === 'series' ? 1 : 0);
+    item.kind === 'series'
+      ? item.episodes && item.episodes.length > 0
+        ? item.episodes.filter((ep) => ep.watched).length +
+          (item.watchedExternalSeasons?.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0) ?? 0)
+        : Math.max(
+            item.episodesWatchedCount ?? 0,
+            watchedKeysSet.size +
+              (item.watchedExternalSeasons?.reduce((sum, s) => sum + Math.max(1, s.episodeCount), 0) ?? 0)
+          )
+      : isWatched
+        ? 1
+        : 0;
   const cover = (item.customCoverUrl || item.coverUrl || '').trim();
   const safeCover = cover && !/^(blob:|data:)/i.test(cover) ? cover : item.coverUrl || undefined;
+  const realUpdatedAt =
+    item.watchUpdatedAt ||
+    item.lastWatchedAt ||
+    (isWatched ? '1970-01-01T00:00:01.000Z' : '');
   return {
     mediaId: item.id,
     title: item.title,
@@ -4665,16 +4760,28 @@ function buildBridgeHistoryRecordFromMediaItem(
     genre: item.genre || 'Allgemein',
     year: item.year,
     coverUrl: safeCover,
-    watchedMinutes: computeBridgeEffectiveWatchMinutes(item),
+    watchedMinutes: isWatched ? computeBridgeEffectiveWatchMinutes(item) : 0,
     episodesWatched: watchedEp,
-    ...(item.episodeWatches && Object.keys(item.episodeWatches).length > 0
-      ? { episodeWatches: item.episodeWatches }
+    ...(item.currentEpisode
+      ? {
+          currentSeason: item.currentEpisode.season,
+          currentEpisode: item.currentEpisode.episode,
+          currentEpisodeTitle: item.currentEpisode.title,
+        }
       : {}),
-    timestamp: isWithoutDate ? null : item.lastWatchedAt,
+    ...(item.kind === 'series' ? { watchedEpisodeKeys: Array.from(watchedKeysSet) } : {}),
+    ...(Object.keys(nextEpisodeWatches).length > 0
+      ? { episodeWatches: nextEpisodeWatches }
+      : {}),
+    ...(item.watchedExternalSeasons && item.watchedExternalSeasons.length > 0
+      ? { watchedExternalSeasons: item.watchedExternalSeasons }
+      : {}),
+    timestamp: isWatched && !isWithoutDate ? item.lastWatchedAt : null,
     watchedWithoutDate: isWithoutDate,
+    ...(isWatched ? {} : { unwatched: true }),
     fsk: item.fsk,
     deletedFromNas,
-    updatedAt: new Date().toISOString(),
+    updatedAt: realUpdatedAt,
     ...(item.synopsis ? { synopsis: item.synopsis } : {}),
     ...(item.moodTags && item.moodTags.length > 0 ? { moodTags: item.moodTags } : {}),
     ...(item.codec ? { codec: item.codec } : {}),
@@ -4730,22 +4837,15 @@ export function saveLocalBridgeWatchHistory(
     if (!prev) {
       deduped.set(r.mediaId, r);
     } else {
-      const prevTime = Date.parse(prev.updatedAt || '') || 0;
-      const nextTime = Date.parse(r.updatedAt || '') || 0;
-      deduped.set(
-        r.mediaId,
-        nextTime >= prevTime
-          ? {
-              ...prev,
-              ...r,
-              episodeWatches: r.episodeWatches ?? prev.episodeWatches,
-            }
-          : {
-              ...r,
-              ...prev,
-              episodeWatches: prev.episodeWatches ?? r.episodeWatches,
-            }
-      );
+      const prevTime = getBridgeHistoryRecordWatchTimestampMs(prev);
+      const nextTime = getBridgeHistoryRecordWatchTimestampMs(r);
+      const winner = nextTime >= prevTime ? r : prev;
+      const loser = nextTime >= prevTime ? prev : r;
+      deduped.set(r.mediaId, {
+        ...loser,
+        ...winner,
+        episodeWatches: mergeEpisodeWatchMaps(winner.episodeWatches, loser.episodeWatches),
+      });
     }
   }
   const normalized = Array.from(deduped.values());
@@ -4777,11 +4877,79 @@ export function mergeBridgeWatchHistoryRecords(
     if (!prev) {
       map.set(rec.mediaId, rec);
     } else {
-      const prevTs = Date.parse(prev.updatedAt || '') || 0;
-      const nextTs = Date.parse(rec.updatedAt || '') || 0;
+      const prevTs = getBridgeHistoryRecordWatchTimestampMs(prev);
+      const nextTs = getBridgeHistoryRecordWatchTimestampMs(rec);
       const winner = nextTs >= prevTs ? rec : prev;
       const loser = nextTs >= prevTs ? prev : rec;
-      const mergedEpisodes = mergeEpisodeWatchMaps(winner.episodeWatches, loser.episodeWatches);
+      const winnerStrictlyNewer = Math.max(nextTs, prevTs) > Math.min(nextTs, prevTs);
+
+      if (winner.unwatched && winnerStrictlyNewer) {
+        map.set(rec.mediaId, {
+          ...loser,
+          ...winner,
+          coverUrl: winner.coverUrl || loser.coverUrl,
+          year: winner.year ?? loser.year,
+          synopsis: winner.synopsis || loser.synopsis,
+          director: winner.director || loser.director,
+          studio: winner.studio || loser.studio,
+          productionCountry: winner.productionCountry || loser.productionCountry,
+          cast: winner.cast?.length ? winner.cast : loser.cast,
+          codec: winner.codec || loser.codec,
+          watchedMinutes: 0,
+          episodesWatched: 0,
+          watchedEpisodeKeys: [],
+          episodeWatches: undefined,
+          watchedExternalSeasons: undefined,
+          timestamp: null,
+          watchedWithoutDate: false,
+          unwatched: true,
+        });
+        continue;
+      }
+
+      const mergedEpisodes =
+        loser.unwatched && winnerStrictlyNewer
+          ? winner.episodeWatches
+          : mergeEpisodeWatchMaps(winner.episodeWatches, loser.episodeWatches);
+      const watchedKeySet = new Set<string>([
+        ...(winner.watchedEpisodeKeys ?? []),
+        ...(loser.unwatched && winnerStrictlyNewer ? [] : (loser.watchedEpisodeKeys ?? [])),
+      ]);
+      if (mergedEpisodes) {
+        for (const [k, ew] of Object.entries(mergedEpisodes)) {
+          if (!ew) continue;
+          if (ew.unwatched) {
+            watchedKeySet.delete(k);
+          } else if (ew.completed) {
+            watchedKeySet.add(k);
+          }
+        }
+      }
+      const effectiveExtSeasons = winnerStrictlyNewer
+        ? winner.watchedExternalSeasons ?? (loser.unwatched ? undefined : loser.watchedExternalSeasons)
+        : winner.watchedExternalSeasons ?? loser.watchedExternalSeasons;
+      const extSeasonCount = (effectiveExtSeasons ?? []).reduce(
+        (sum, s) => sum + Math.max(1, s.episodeCount),
+        0
+      );
+      const mergedEpisodesWatched =
+        winner.mediaType === 'series'
+          ? Math.max(
+              winnerStrictlyNewer ? winner.episodesWatched || 0 : Math.max(winner.episodesWatched || 0, loser.episodesWatched || 0),
+              watchedKeySet.size + extSeasonCount
+            )
+          : winnerStrictlyNewer
+            ? winner.episodesWatched || 0
+            : Math.max(winner.episodesWatched || 0, loser.episodesWatched || 0);
+      const mergedWatchedMinutes =
+        winner.mediaType === 'series'
+          ? winnerStrictlyNewer
+            ? winner.watchedMinutes || 0
+            : Math.max(winner.watchedMinutes || 0, loser.watchedMinutes || 0)
+          : winnerStrictlyNewer
+            ? winner.watchedMinutes || 0
+            : Math.max(winner.watchedMinutes || 0, loser.watchedMinutes || 0);
+
       map.set(rec.mediaId, {
         ...loser,
         ...winner,
@@ -4793,8 +4961,13 @@ export function mergeBridgeWatchHistoryRecords(
         productionCountry: winner.productionCountry || loser.productionCountry,
         cast: winner.cast?.length ? winner.cast : loser.cast,
         codec: winner.codec || loser.codec,
-        watchedMinutes: Math.max(winner.watchedMinutes || 0, loser.watchedMinutes || 0),
-        episodesWatched: Math.max(winner.episodesWatched || 0, loser.episodesWatched || 0),
+        unwatched: false,
+        watchedMinutes: mergedWatchedMinutes,
+        episodesWatched: mergedEpisodesWatched,
+        ...(winner.mediaType === 'series'
+          ? { watchedEpisodeKeys: Array.from(watchedKeySet) }
+          : {}),
+        ...(effectiveExtSeasons ? { watchedExternalSeasons: effectiveExtSeasons } : {}),
         ...(mergedEpisodes ? { episodeWatches: mergedEpisodes } : {}),
         userRating:
           winner.userRating !== undefined
@@ -4841,56 +5014,126 @@ export function applyBridgeHistoryWatchStateToItems(
   return items.map((item) => {
     const rec = byId.get(item.id);
     if (!rec) return item;
-    const itemWatchTs = Math.max(
-      item.watchUpdatedAt ? Date.parse(item.watchUpdatedAt) || 0 : 0,
-      item.lastWatchedAt ? Date.parse(item.lastWatchedAt) || 0 : 0
-    );
-    const recWatchTs = Math.max(
-      rec.updatedAt ? Date.parse(rec.updatedAt) || 0 : 0,
-      rec.timestamp ? Date.parse(rec.timestamp) || 0 : 0
-    );
+    const itemWatchTs = getBridgeItemWatchTimestampMs(item);
+    const recWatchTs = getBridgeHistoryRecordWatchTimestampMs(rec);
+    const recIsNewer = recWatchTs > itemWatchTs;
+
+    if (rec.unwatched && recIsNewer) {
+      const resetEpisodes = item.episodes?.map((ep) => ({
+        ...ep,
+        watched: false,
+        watchedAt: undefined,
+        watchedWithoutDate: undefined,
+      }));
+      const firstEp = resetEpisodes?.[0];
+      return {
+        ...item,
+        watchedMinutes: 0,
+        episodesWatchedCount: 0,
+        lastWatchedAt: null,
+        watchedWithoutDate: false,
+        watchUpdatedAt: rec.updatedAt || new Date().toISOString(),
+        episodeWatches: undefined,
+        watchedExternalSeasons: undefined,
+        ...(resetEpisodes ? { episodes: resetEpisodes } : {}),
+        ...(item.kind === 'series' && firstEp
+          ? {
+              currentEpisode: {
+                season: firstEp.season,
+                episode: firstEp.episode,
+                title: firstEp.title,
+                durationMinutes: firstEp.durationMinutes,
+              },
+            }
+          : {}),
+      };
+    }
+
     const mergedEpisodeWatches = mergeEpisodeWatchMaps(
       recWatchTs >= itemWatchTs ? rec.episodeWatches : item.episodeWatches,
       recWatchTs >= itemWatchTs ? item.episodeWatches : rec.episodeWatches
     );
+    const recWatchedKeySet = new Set(rec.watchedEpisodeKeys ?? []);
     let nextEpisodes = item.episodes;
     let episodesChanged = false;
-    if (item.kind === 'series' && item.episodes && item.episodes.length > 0 && mergedEpisodeWatches) {
+    if (item.kind === 'series' && item.episodes && item.episodes.length > 0) {
       nextEpisodes = item.episodes.map((ep) => {
         const key = formatEpisodeWatchKey(ep.season, ep.episode);
-        const epRec = mergedEpisodeWatches[key];
+        const epRec = mergedEpisodeWatches?.[key];
         const epDur = Math.max(1, ep.durationMinutes || item.totalDurationMinutes || 42);
+        const epRecTs = epRec ? Date.parse(epRec.updatedAt || epRec.watchedAt || '') || 0 : 0;
+        if (epRec?.unwatched && ep.watched && Math.max(epRecTs, recWatchTs) >= itemWatchTs) {
+          episodesChanged = true;
+          return {
+            ...ep,
+            watched: false,
+            watchedAt: undefined,
+            watchedWithoutDate: undefined,
+          };
+        }
         const completedFromHistory = Boolean(
-          epRec && epRec.watchedMinutes >= epDur * 0.95
+          (epRec &&
+            !epRec.unwatched &&
+            (epRec.completed || epRec.watchedMinutes >= epDur * 0.95)) ||
+            (recIsNewer && recWatchedKeySet.has(key) && !epRec?.unwatched)
         );
         if (completedFromHistory && !ep.watched) {
           episodesChanged = true;
           return {
             ...ep,
             watched: true,
-            watchedAt: epRec?.watchedAt ?? ep.watchedAt,
-            watchedWithoutDate: epRec?.watchedWithoutDate ?? ep.watchedWithoutDate,
+            watchedAt: epRec?.watchedAt ?? rec.timestamp ?? ep.watchedAt,
+            watchedWithoutDate: epRec?.watchedWithoutDate ?? rec.watchedWithoutDate ?? ep.watchedWithoutDate,
           };
         }
         return ep;
       });
     }
-    const recIsNewer = recWatchTs > itemWatchTs;
+    const nextExtSeasons = recIsNewer
+      ? rec.watchedExternalSeasons ?? item.watchedExternalSeasons
+      : item.watchedExternalSeasons;
+
     if (!recIsNewer && !episodesChanged) return item;
 
     const nasWatchedCount = nextEpisodes
       ? nextEpisodes.filter((ep) => Boolean(ep.watched)).length
       : item.episodesWatchedCount;
-    const extCount = (item.watchedExternalSeasons ?? []).reduce(
+    const extCount = (nextExtSeasons ?? []).reduce(
       (sum, s) => sum + Math.max(1, s.episodeCount),
       0
     );
-    const nextUnwatched = nextEpisodes?.find((ep) => !ep.watched);
-    const nextEpKey = nextUnwatched
-      ? formatEpisodeWatchKey(nextUnwatched.season, nextUnwatched.episode)
+    const sortedNextEpisodes = nextEpisodes
+      ? [...nextEpisodes].sort((a, b) => a.season - b.season || a.episode - b.episode)
+      : [];
+    const nextUnwatched = sortedNextEpisodes.find((ep) => !ep.watched);
+    const recCurrentMatch =
+      recIsNewer &&
+      rec.currentSeason !== undefined &&
+      rec.currentEpisode !== undefined &&
+      sortedNextEpisodes.length > 0
+        ? sortedNextEpisodes.find(
+            (ep) => ep.season === rec.currentSeason && ep.episode === rec.currentEpisode
+          )
+        : undefined;
+    const recCurrentKey = recCurrentMatch
+      ? formatEpisodeWatchKey(recCurrentMatch.season, recCurrentMatch.episode)
+      : null;
+    const recCurrentPartialMin =
+      recCurrentKey && mergedEpisodeWatches?.[recCurrentKey] && !mergedEpisodeWatches[recCurrentKey].unwatched
+        ? mergedEpisodeWatches[recCurrentKey].watchedMinutes
+        : 0;
+    const preferredNextEp =
+      recCurrentMatch && !recCurrentMatch.watched && recCurrentPartialMin > 0
+        ? recCurrentMatch
+        : nextUnwatched ??
+          (sortedNextEpisodes.length > 0
+            ? sortedNextEpisodes[sortedNextEpisodes.length - 1]
+            : undefined);
+    const nextEpKey = preferredNextEp
+      ? formatEpisodeWatchKey(preferredNextEp.season, preferredNextEp.episode)
       : null;
     const nextCurEpPartialMin =
-      nextEpKey && mergedEpisodeWatches?.[nextEpKey]
+      nextEpKey && mergedEpisodeWatches?.[nextEpKey] && !mergedEpisodeWatches[nextEpKey].unwatched
         ? mergedEpisodeWatches[nextEpKey].watchedMinutes
         : undefined;
 
@@ -4898,19 +5141,21 @@ export function applyBridgeHistoryWatchStateToItems(
       ...item,
       ...(nextEpisodes ? { episodes: nextEpisodes } : {}),
       ...(mergedEpisodeWatches ? { episodeWatches: mergedEpisodeWatches } : {}),
+      ...(nextExtSeasons !== undefined ? { watchedExternalSeasons: nextExtSeasons } : {}),
       ...(item.kind === 'series'
         ? {
-            episodesWatchedCount: Math.max(
-              nasWatchedCount + extCount,
-              recIsNewer ? rec.episodesWatched ?? 0 : 0
-            ),
-            ...(nextUnwatched
+            episodesWatchedCount: nextEpisodes && nextEpisodes.length > 0
+              ? Math.max(nasWatchedCount + extCount, recIsNewer ? rec.episodesWatched ?? 0 : 0)
+              : recIsNewer
+                ? Math.max(rec.episodesWatched ?? 0, recWatchedKeySet.size + extCount)
+                : item.episodesWatchedCount,
+            ...(preferredNextEp
               ? {
                   currentEpisode: {
-                    season: nextUnwatched.season,
-                    episode: nextUnwatched.episode,
-                    title: nextUnwatched.title,
-                    durationMinutes: nextUnwatched.durationMinutes,
+                    season: preferredNextEp.season,
+                    episode: preferredNextEp.episode,
+                    title: preferredNextEp.title,
+                    durationMinutes: preferredNextEp.durationMinutes,
                   },
                   watchedMinutes:
                     nextCurEpPartialMin !== undefined
@@ -4920,17 +5165,29 @@ export function applyBridgeHistoryWatchStateToItems(
                         : item.watchedMinutes,
                 }
               : recIsNewer
-                ? { watchedMinutes: rec.watchedMinutes ?? item.watchedMinutes }
+                ? {
+                    ...(rec.currentSeason !== undefined && rec.currentEpisode !== undefined
+                      ? {
+                          currentEpisode: {
+                            season: rec.currentSeason,
+                            episode: rec.currentEpisode,
+                            title: rec.currentEpisodeTitle || item.currentEpisode?.title || `Folge ${rec.currentEpisode}`,
+                            durationMinutes: item.currentEpisode?.durationMinutes || item.totalDurationMinutes || 42,
+                          },
+                        }
+                      : {}),
+                    watchedMinutes: rec.watchedMinutes ?? item.watchedMinutes,
+                  }
                 : {}),
           }
         : recIsNewer
-          ? { watchedMinutes: Math.max(item.watchedMinutes ?? 0, rec.watchedMinutes ?? 0) }
+          ? { watchedMinutes: rec.watchedMinutes ?? item.watchedMinutes ?? 0 }
           : {}),
       ...(recIsNewer
         ? {
             lastWatchedAt: rec.timestamp ?? item.lastWatchedAt,
             watchedWithoutDate: rec.watchedWithoutDate ?? item.watchedWithoutDate,
-            watchUpdatedAt: rec.updatedAt ?? item.watchUpdatedAt,
+            watchUpdatedAt: rec.updatedAt || rec.timestamp || item.watchUpdatedAt,
           }
         : {}),
     };
@@ -4954,35 +5211,35 @@ export function syncBridgeWatchHistoryFromItems(
     if (!isBridgeMediaItemWatched(item)) continue;
     const snap = buildBridgeHistoryRecordFromMediaItem(item, false);
     const prev = byId.get(item.id);
-    const mergedEpWatches =
-      item.episodeWatches !== undefined
-        ? item.episodeWatches
-        : prev?.episodeWatches;
-    let filteredEpWatches = mergedEpWatches;
-    if (filteredEpWatches && item.episodes && item.episodes.length > 0) {
-      const epByKey = new Map(
-        item.episodes.map((ep) => [formatEpisodeWatchKey(ep.season, ep.episode), ep])
-      );
-      const nextFiltered: Record<string, EpisodeWatchRecord> = {};
-      for (const [k, rec] of Object.entries(filteredEpWatches)) {
-        const matched = epByKey.get(k);
-        if (matched && !matched.watched) continue;
-        nextFiltered[k] = rec;
+    if (prev) {
+      const prevTs = getBridgeHistoryRecordWatchTimestampMs(prev);
+      const itemTs = getBridgeItemWatchTimestampMs(item);
+      if (prevTs > itemTs) {
+        // Bestehenden neueren Verlaufseintrag niemals mit älterem Katalog-Item überschreiben
+        byId.set(item.id, {
+          ...snap,
+          ...prev,
+          coverUrl: prev.coverUrl || snap.coverUrl,
+          synopsis: prev.synopsis || snap.synopsis,
+          deletedFromNas: false,
+        });
+        continue;
       }
-      filteredEpWatches = Object.keys(nextFiltered).length > 0 ? nextFiltered : undefined;
     }
+    const mergedEpWatches = mergeEpisodeWatchMaps(snap.episodeWatches, prev?.episodeWatches);
     byId.set(
       item.id,
       prev
         ? {
             ...prev,
             ...snap,
-            episodeWatches: filteredEpWatches,
+            unwatched: false,
+            ...(mergedEpWatches ? { episodeWatches: mergedEpWatches } : {}),
             deletedFromNas: false,
           }
         : {
             ...snap,
-            episodeWatches: filteredEpWatches,
+            ...(mergedEpWatches ? { episodeWatches: mergedEpWatches } : {}),
           }
     );
   }
@@ -4997,7 +5254,7 @@ export function syncBridgeWatchHistoryFromItems(
         ? {
             ...prev,
             ...snap,
-            episodeWatches: snap.episodeWatches ?? prev.episodeWatches,
+            episodeWatches: mergeEpisodeWatchMaps(snap.episodeWatches, prev.episodeWatches),
             deletedFromNas: true,
           }
         : snap
@@ -5257,7 +5514,7 @@ export function reconcileLocalBridgeCatalogWithRemote(
   username?: string | null
 ): NasMediaItem[] {
   const localCatalog = readLocalBridgeCatalog();
-  syncBridgeWatchHistoryFromItems(localCatalog, { username });
+  const existingHistory = readLocalBridgeWatchHistory(username);
 
   const localById = new Map(localCatalog.map((item) => [item.id, item]));
   const localByPath = new Map(
@@ -5278,15 +5535,9 @@ export function reconcileLocalBridgeCatalogWithRemote(
     const localMetaTs = localMatch.metadataUpdatedAt ? Date.parse(localMatch.metadataUpdatedAt) || 0 : 0;
     const preferLocalMetadata = localMetaTs > remoteMetaTs;
 
-    const remoteWatchTs = Math.max(
-      remoteItem.watchUpdatedAt ? Date.parse(remoteItem.watchUpdatedAt) || 0 : 0,
-      remoteItem.lastWatchedAt ? Date.parse(remoteItem.lastWatchedAt) || 0 : 0
-    );
-    const localWatchTs = Math.max(
-      localMatch.watchUpdatedAt ? Date.parse(localMatch.watchUpdatedAt) || 0 : 0,
-      localMatch.lastWatchedAt ? Date.parse(localMatch.lastWatchedAt) || 0 : 0
-    );
-    const remoteHasNewerWatchState = remoteWatchTs > localWatchTs;
+    const remoteWatchTs = getBridgeItemWatchTimestampMs(remoteItem);
+    const localWatchTs = getBridgeItemWatchTimestampMs(localMatch);
+    const remoteHasNewerWatchState = remoteWatchTs >= localWatchTs && remoteWatchTs > 0;
 
     const mergedEpisodes =
       remoteItem.episodes && remoteItem.episodes.length > 0 && localMatch.episodes?.length
@@ -5391,11 +5642,8 @@ export function reconcileLocalBridgeCatalogWithRemote(
         : {}),
       ...(keepLocalWatch
         ? {
-            watchedMinutes: Math.max(remoteItem.watchedMinutes ?? 0, localMatch.watchedMinutes ?? 0),
-            episodesWatchedCount: Math.max(
-              remoteItem.episodesWatchedCount ?? 0,
-              localMatch.episodesWatchedCount ?? 0
-            ),
+            watchedMinutes: localMatch.watchedMinutes ?? remoteItem.watchedMinutes ?? 0,
+            episodesWatchedCount: localMatch.episodesWatchedCount ?? remoteItem.episodesWatchedCount ?? 0,
             lastWatchedAt: localMatch.lastWatchedAt ?? remoteItem.lastWatchedAt,
             watchedWithoutDate: localMatch.watchedWithoutDate ?? remoteItem.watchedWithoutDate,
             watchedExternalSeasons:
@@ -5407,9 +5655,12 @@ export function reconcileLocalBridgeCatalogWithRemote(
     };
   });
 
-  const normalized = stripEphemeralMediaUrlForCatalog(
-    groupAndNormalizeNasCatalog(mergedRemote).items
+  const grouped = groupAndNormalizeNasCatalog(mergedRemote).items;
+  const withPersistedHistory = applyBridgeHistoryWatchStateToItems(
+    applyBridgeHistoryRatingsToItems(grouped, existingHistory),
+    existingHistory
   );
+  const normalized = stripEphemeralMediaUrlForCatalog(withPersistedHistory);
   saveLocalBridgeCatalog(normalized);
   syncBridgeWatchHistoryFromItems(normalized, { username, markMissingAsDeleted: true });
   return normalized;

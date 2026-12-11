@@ -52,6 +52,8 @@ export interface EpisodeWatchRecord {
   watchedMinutes: number;
   watchedAt: string | null;
   watchedWithoutDate?: boolean;
+  completed?: boolean;
+  unwatched?: boolean;
   coverUrl?: string;
   updatedAt?: string;
 }

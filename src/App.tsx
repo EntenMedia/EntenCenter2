@@ -206,7 +206,6 @@ import {
   reconcileBridgeCatalogWithScan,
   reconcileLocalBridgeCatalogWithRemote,
   refreshSharedNasCertificateFromNas,
-  removeBridgeWatchHistoryItem,
   resolveNasUrl,
   resolveNasWsUrl,
   resolvePlayableNasMediaUrl,
@@ -874,6 +873,7 @@ function buildBridgeStatistics(
   const historyRecords = persistedHistory ?? readLocalBridgeWatchHistory();
   const deletedWatchedRecords = historyRecords.filter(
     (h) =>
+      !h.unwatched &&
       (h.mediaType === 'movie' || h.mediaType === 'series') &&
       !activeIds.has(h.mediaId) &&
       !activeTitleKeys.has(`${h.mediaType}:${h.title.trim().toLowerCase()}`)
@@ -1008,9 +1008,10 @@ function buildBridgeStatistics(
       (i.episodes ?? []).map((ep) => [formatEpisodeWatchKey(ep.season, ep.episode), ep])
     );
     const individualEntries = Object.entries(rawEpMap)
-      .filter(([k]) => {
+      .filter(([k, epRec]) => {
+        if (!epRec || epRec.unwatched) return false;
         const matched = epStatusMap.get(k);
-        return !matched || matched.watched;
+        return !matched ? Boolean(epRec.completed) : matched.watched;
       })
       .map(([, epRec]) => epRec);
 
@@ -1084,7 +1085,7 @@ function buildBridgeStatistics(
       };
       const epEntries =
         h.mediaType === 'series' && h.episodeWatches
-          ? Object.values(h.episodeWatches)
+          ? Object.values(h.episodeWatches).filter((epRec) => Boolean(epRec && !epRec.unwatched && epRec.completed))
           : [];
       if (h.mediaType === 'series' && epEntries.length > 0) {
         const epRows: WatchStatistics['historyItems'] = epEntries.map((epRec) => ({
@@ -1164,17 +1165,8 @@ function buildBridgeRecommendations(
     openingWord?: string;
   }
 ): DuckRecommendationData {
-  const isItemWatched = (i: NasMediaItem): boolean =>
-    Boolean(i.lastWatchedAt) ||
-    Boolean(i.watchedWithoutDate) ||
-    (i.watchedMinutes ?? 0) > 0 ||
-    (i.episodesWatchedCount ?? 0) > 0 ||
-    Boolean(i.episodes?.some((ep) => ep.watched)) ||
-    Boolean(i.episodeWatches && Object.keys(i.episodeWatches).length > 0) ||
-    Boolean(i.watchedExternalSeasons && i.watchedExternalSeasons.length > 0);
-
   const watchedItems = items
-    .filter((i) => (i.kind === 'movie' || i.kind === 'series') && isItemWatched(i))
+    .filter((i) => (i.kind === 'movie' || i.kind === 'series') && isBridgeMediaItemWatched(i))
     .sort((a, b) => {
       const ta = a.lastWatchedAt ? Date.parse(a.lastWatchedAt) : Number.NaN;
       const tb = b.lastWatchedAt ? Date.parse(b.lastWatchedAt) : Number.NaN;
@@ -1191,6 +1183,7 @@ function buildBridgeRecommendations(
   const historyRecords = persistedHistory ?? readLocalBridgeWatchHistory();
   const deletedWatchedRecords = historyRecords.filter(
     (h) =>
+      !h.unwatched &&
       (h.mediaType === 'movie' || h.mediaType === 'series') &&
       !activeIds.has(h.mediaId) &&
       !activeTitleKeys.has(`${h.mediaType}:${h.title.trim().toLowerCase()}`)
@@ -1278,9 +1271,9 @@ function buildBridgeRecommendations(
               : 0.95;
 
     const episodeTexts = [
-      ...Object.values(w.episodeWatches ?? {}).map(
-        (ep) => `${ep.episodeTitle ?? ''} ${ep.episodeSummary ?? ''}`.trim()
-      ),
+      ...Object.values(w.episodeWatches ?? {})
+        .filter((ep) => Boolean(ep && !ep.unwatched))
+        .map((ep) => `${ep.episodeTitle ?? ''} ${ep.episodeSummary ?? ''}`.trim()),
       ...(w.episodes ?? [])
         .filter((ep) => ep.watched)
         .map((ep) => `${ep.title ?? ''} ${ep.summary ?? ''}`.trim()),
@@ -1449,7 +1442,7 @@ function buildBridgeRecommendations(
 
   const mapBridgeCatalogItem = (item: NasMediaItem): ContentCatalogItemInput | null => {
     if (item.kind !== 'movie' && item.kind !== 'series') return null;
-    const isWatched = isItemWatched(item);
+    const isWatched = isBridgeMediaItemWatched(item);
     const totalEp = item.totalEpisodes ?? item.episodes?.length ?? 0;
     const watchedEp =
       item.episodes && item.episodes.length > 0
@@ -2060,6 +2053,7 @@ export default function App() {
   const autoSecondaryEnrichSessionRef = useRef<boolean>(false);
   const autoScannedSessionRef = useRef(false);
   const bridgeEnrichInFlightRef = useRef(false);
+  const lastSyncedSessionTokenRef = useRef<string | null>(null);
   const lastKnownCatalogUpdatedAtRef = useRef<string | null>(null);
   const lastKnownHistoryUpdatedAtRef = useRef<string | null>(null);
   const lastKnownPreferencesUpdatedAtRef = useRef<string | null>(null);
@@ -2072,6 +2066,8 @@ export default function App() {
   const silentServerRefreshDeferredTimerRef = useRef<number | null>(null);
   const bridgeRemoteSyncInFlightRef = useRef(false);
   const lastBridgeRemoteSyncAtRef = useRef(0);
+  const lastHiddenAtMsRef = useRef<number | null>(null);
+  const lastResumeSyncAtMsRef = useRef<number>(0);
   const lastDpadActivityMsRef = useRef(0);
 
   const [activePlayerItem, setActivePlayerItem] = useState<NasMediaItem | null>(null);
@@ -2203,6 +2199,8 @@ export default function App() {
   const endlessMixNoticeTimerRef = useRef<number | null>(null);
   const recentEndlessMixIdsRef = useRef<string[]>([]);
   const [savedCollections, setSavedCollections] = useState<NasSavedCollection[]>([]);
+  const savedCollectionsRef = useRef<NasSavedCollection[]>(savedCollections);
+  savedCollectionsRef.current = savedCollections;
   const [preferences, setPreferences] = useState<UserPreferences>(() => readStoredPreferences());
   const preferencesRef = useRef<UserPreferences>(preferences);
   preferencesRef.current = preferences;
@@ -3376,8 +3374,21 @@ export default function App() {
       }
       if (isLocalFallbackToken(activeToken)) {
         const buf = readLocalOnboardingBuffer();
-        const conn = buf?.nasConnection;
-        const pass = conn?.fritzPassword || conn?.secret || '';
+        let conn = buf?.nasConnection;
+        let pass = conn?.fritzPassword || conn?.secret || '';
+        if (!pass) {
+          const savedProfile = await hydrateSavedNasProfile().catch(() => null);
+          if (savedProfile?.nasConnection) {
+            const savedPass =
+              savedProfile.nasConnection.fritzPassword ||
+              savedProfile.nasConnection.secret ||
+              '';
+            if (savedPass) {
+              pass = savedPass;
+              conn = { ...(conn ?? {}), ...savedProfile.nasConnection };
+            }
+          }
+        }
         const provisionedForHost =
           readLocalProvisionedBackendForHost(conn?.host || buf?.serverUrl || '') ??
           readAllLocalProvisionedBackends()[0] ??
@@ -3427,24 +3438,30 @@ export default function App() {
             };
           });
 
+        const currentBridgeUsername = buf?.user?.username || 'admin';
         const rawLocalCatalog = readLocalBridgeCatalog();
         const { items: normalizedLocalCatalog, changed: localCatalogChanged } =
           groupAndNormalizeNasCatalog(rawLocalCatalog);
+        const existingLocalBridgeHistory = readLocalBridgeWatchHistory(currentBridgeUsername);
+        const catalogWithPersistedState = applyBridgeHistoryWatchStateToItems(
+          applyBridgeHistoryRatingsToItems(normalizedLocalCatalog, existingLocalBridgeHistory),
+          existingLocalBridgeHistory
+        );
         if (localCatalogChanged) {
-          saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(normalizedLocalCatalog));
+          saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(catalogWithPersistedState));
         }
-        const initialBridgeItems = decorateBridgeItems(normalizedLocalCatalog);
+        const initialBridgeItems = decorateBridgeItems(catalogWithPersistedState);
         const initialMountPath =
           buf?.syncedBackendPath ||
           conn?.backendPath ||
           provisionedForHost?.backendPath ||
           '/EntenCenter-Backend';
         const initialCollections = readLocalBridgeCollections();
-        const currentBridgeUsername = buf?.user?.username || 'admin';
-        const initialBridgeHistory = syncBridgeWatchHistoryFromItems(normalizedLocalCatalog, {
+        const initialBridgeHistory = syncBridgeWatchHistoryFromItems(catalogWithPersistedState, {
           username: currentBridgeUsername,
           markMissingAsDeleted: true,
         });
+        libraryItemsRef.current = initialBridgeItems;
         setLibraryItems(initialBridgeItems);
         setNasCatalogCount(initialBridgeItems.length);
         setNasMountPath(initialMountPath);
@@ -3591,13 +3608,19 @@ export default function App() {
           .then((idbItems) => {
             if (!idbItems || idbItems.length === 0) return;
             const groupedIdb = groupAndNormalizeNasCatalog(idbItems).items;
-            if (groupedIdb.length > initialBridgeItems.length) {
-              const decoratedIdb = decorateBridgeItems(groupedIdb);
+            if (groupedIdb.length > libraryItemsRef.current.length) {
+              const latestHist = readLocalBridgeWatchHistory(currentBridgeUsername);
+              const syncedIdb = applyBridgeHistoryWatchStateToItems(
+                applyBridgeHistoryRatingsToItems(groupedIdb, latestHist),
+                latestHist
+              );
+              const decoratedIdb = decorateBridgeItems(syncedIdb);
+              libraryItemsRef.current = decoratedIdb;
               setLibraryItems(decoratedIdb);
               setNasCatalogCount(decoratedIdb.length);
               setNasStorage(buildBridgeStorageStats(decoratedIdb, initialMountPath));
-              setStatistics(buildBridgeStatistics(decoratedIdb));
-              setRecommendations(buildBridgeRecommendations(decoratedIdb));
+              setStatistics(buildBridgeStatistics(decoratedIdb, latestHist));
+              setRecommendations(buildBridgeRecommendations(decoratedIdb, savedCollectionsRef.current));
               triggerBridgeCatalogEnrichment(decoratedIdb, initialMountPath);
             }
           })
@@ -3752,6 +3775,7 @@ export default function App() {
                   }
                 }
                 latestItems = decorateBridgeItems(reconciled);
+                libraryItemsRef.current = latestItems;
                 setLibraryItems(latestItems);
               }
               const safeBridgeUser =
@@ -3763,7 +3787,9 @@ export default function App() {
               setNasCatalogCount(latestItems.length);
               setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
               setStatistics(buildBridgeStatistics(latestItems, localHistorySynced));
-              setRecommendations(buildBridgeRecommendations(latestItems, initialCollections));
+              setRecommendations(
+                buildBridgeRecommendations(latestItems, savedCollectionsRef.current)
+              );
               triggerBridgeCatalogEnrichment(latestItems, discovered.backendPath);
               void readFileFromNasBridge({
                 ...bridgeTargetForLoad,
@@ -3785,10 +3811,14 @@ export default function App() {
                     saveLocalBridgeCatalog(
                       stripEphemeralMediaUrlForCatalog(itemsWithRemoteWatchState)
                     );
+                    libraryItemsRef.current = itemsWithRemoteWatchState;
                     setLibraryItems(itemsWithRemoteWatchState);
                     setStatistics(buildBridgeStatistics(itemsWithRemoteWatchState, mergedHist));
                     setRecommendations(
-                      buildBridgeRecommendations(itemsWithRemoteWatchState, savedCollections)
+                      buildBridgeRecommendations(
+                        itemsWithRemoteWatchState,
+                        savedCollectionsRef.current
+                      )
                     );
                   }
                 })
@@ -3802,6 +3832,7 @@ export default function App() {
                   const parsed = JSON.parse(res.content) as NasSavedCollection[];
                   if (Array.isArray(parsed)) {
                     const saved = saveLocalBridgeCollections(parsed);
+                    savedCollectionsRef.current = saved;
                     setSavedCollections(saved);
                     setRecommendations(buildBridgeRecommendations(latestItems, saved));
                   }
@@ -3993,19 +4024,29 @@ export default function App() {
           statusRes,
           playlistsRes,
         ] = await Promise.all([
-          fetch('/api/nas/library', { headers }),
-          fetch('/api/nas/calendar', { headers }),
-          fetch('/api/nas/statistics', { headers }),
-          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/sync/settings', { headers }),
-          fetch('/api/nas/recommendations', { headers }),
-          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/preferences', { headers }),
-          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/storage', { headers }),
-          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/collections', { headers }),
-          watchStateOnly ? Promise.resolve(null) : fetch('/api/nas/connection', { headers }),
-          fetch('/api/nas/status', { headers }),
+          fetch('/api/nas/library', { headers, cache: 'no-store' }),
+          fetch('/api/nas/calendar', { headers, cache: 'no-store' }),
+          fetch('/api/nas/statistics', { headers, cache: 'no-store' }),
           watchStateOnly
             ? Promise.resolve(null)
-            : fetch('/api/nas/playlists', { headers }).catch(() => null),
+            : fetch('/api/nas/sync/settings', { headers, cache: 'no-store' }),
+          fetch('/api/nas/recommendations', { headers, cache: 'no-store' }),
+          watchStateOnly
+            ? Promise.resolve(null)
+            : fetch('/api/nas/preferences', { headers, cache: 'no-store' }),
+          watchStateOnly
+            ? Promise.resolve(null)
+            : fetch('/api/nas/storage', { headers, cache: 'no-store' }),
+          watchStateOnly
+            ? Promise.resolve(null)
+            : fetch('/api/nas/collections', { headers, cache: 'no-store' }),
+          watchStateOnly
+            ? Promise.resolve(null)
+            : fetch('/api/nas/connection', { headers, cache: 'no-store' }),
+          fetch('/api/nas/status', { headers, cache: 'no-store' }),
+          watchStateOnly
+            ? Promise.resolve(null)
+            : fetch('/api/nas/playlists', { headers, cache: 'no-store' }).catch(() => null),
         ]);
 
         if (statusRes.ok) {
@@ -4095,6 +4136,7 @@ export default function App() {
               })),
             };
           });
+          libraryItemsRef.current = mappedItems;
           setLibraryItems(mappedItems);
           hasLoadedInitialServerDataRef.current = true;
 
@@ -4620,6 +4662,14 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (lastSyncedSessionTokenRef.current !== token) {
+      lastSyncedSessionTokenRef.current = token;
+      lastKnownCatalogUpdatedAtRef.current = null;
+      lastKnownHistoryUpdatedAtRef.current = null;
+      lastKnownPreferencesUpdatedAtRef.current = null;
+      hasLoadedInitialServerDataRef.current = false;
+      lastBridgeRemoteSyncAtRef.current = 0;
+    }
     if (token) {
       loadAllNasData(token);
       if (!isLocalFallbackToken(token)) {
@@ -4684,6 +4734,7 @@ export default function App() {
       try {
         const res = await fetch('/api/nas/preferences', {
           headers: { Authorization: `Bearer ${activeToken}` },
+          cache: 'no-store',
         });
         if (!res.ok) return;
         const prefData = (await res.json()) as UserPreferences;
@@ -4708,7 +4759,8 @@ export default function App() {
       forceRefresh = false,
       nextPreferencesTs?: string | null,
       forcePrefsRefresh = false,
-      watchStateOnlyHint = false
+      watchStateOnlyHint = false,
+      bypassIdleGuard = false
     ) => {
       if (!activeToken || isLocalFallbackToken(activeToken)) return;
       const hasBaseline = hasLoadedInitialServerDataRef.current;
@@ -4735,7 +4787,7 @@ export default function App() {
       if (forceRefresh || catalogChanged || historyChanged) {
         const useFastWatchSync =
           !catalogChanged && (watchStateOnlyHint || (historyChanged && !forceRefresh));
-        triggerSilentServerSync(activeToken, useFastWatchSync);
+        triggerSilentServerSync(activeToken, useFastWatchSync, bypassIdleGuard);
       } else if (forcePrefsRefresh || prefsChanged) {
         void refreshServerPreferencesSilently(activeToken, nextPreferencesTs ?? null);
       }
@@ -4760,8 +4812,21 @@ export default function App() {
       if (bridgeRemoteSyncInFlightRef.current) return;
 
       const buf = readLocalOnboardingBuffer();
-      const conn = buf?.nasConnection;
-      const pass = fallbackFritzPass || conn?.fritzPassword || conn?.secret || '';
+      let conn = buf?.nasConnection;
+      let pass = fallbackFritzPass || conn?.fritzPassword || conn?.secret || '';
+      if (!pass && force) {
+        const savedProfile = await hydrateSavedNasProfile().catch(() => null);
+        if (savedProfile?.nasConnection) {
+          const savedPass =
+            savedProfile.nasConnection.fritzPassword ||
+            savedProfile.nasConnection.secret ||
+            '';
+          if (savedPass) {
+            pass = savedPass;
+            conn = { ...(conn ?? {}), ...savedProfile.nasConnection };
+          }
+        }
+      }
       const provisioned =
         readLocalProvisionedBackendForHost(conn?.host || buf?.serverUrl || '') ??
         readAllLocalProvisionedBackends()[0] ??
@@ -4876,10 +4941,7 @@ export default function App() {
           }
         }
 
-        let mergedHistory = syncBridgeWatchHistoryFromItems(workingItems, {
-          username: effectiveUsername,
-          markMissingAsDeleted: true,
-        });
+        let mergedHistory = readLocalBridgeWatchHistory(effectiveUsername);
 
         if (histRes?.ok && histRes.content) {
           const parsedHist = JSON.parse(histRes.content) as BridgeWatchHistoryRecord[];
@@ -4906,10 +4968,13 @@ export default function App() {
               (item.nasPath ? inferMimeTypeFromPath(item.nasPath) : undefined),
             mediaUrl: resolvePlayableNasMediaUrl(item, bridgeTarget, token) ?? item.mediaUrl,
           }));
+          libraryItemsRef.current = decorated;
           setLibraryItems(decorated);
           setNasCatalogCount(decorated.length);
           setStatistics(buildBridgeStatistics(decorated, mergedHistory));
-          setRecommendations(buildBridgeRecommendations(decorated, savedCollections));
+          setRecommendations(
+            buildBridgeRecommendations(decorated, savedCollectionsRef.current)
+          );
         }
       } catch {
         // Hintergrund-Sync toleriert temporäre Lesefehler
@@ -4924,18 +4989,18 @@ export default function App() {
       effectiveBridgeHost,
       hydratedBackendPath,
       user?.username,
-      savedCollections,
       applyRemoteSyncedPreferences,
     ]
   );
 
   // Echtzeit-NAS-Verbindungsüberwachung (WebSocket + automatischer Polling-Fallback)
   const pollNasStatusOnce = useCallback(
-    async (activeToken: string): Promise<boolean> => {
+    async (activeToken: string, bypassIdleGuard = false): Promise<boolean> => {
       const startMs = performance.now();
       try {
         const res = await fetch('/api/nas/status', {
           headers: { Authorization: `Bearer ${activeToken}` },
+          cache: 'no-store',
         });
         if (!res.ok) {
           setNasConnStatus('offline');
@@ -4969,7 +5034,9 @@ export default function App() {
           data.historyUpdatedAt,
           false,
           data.preferencesUpdatedAt,
-          false
+          false,
+          false,
+          bypassIdleGuard
         );
         return true;
       } catch {
@@ -5148,20 +5215,34 @@ export default function App() {
       const handleBridgeResume = () => {
         if (disposedBridge) return;
         if (document.visibilityState === 'hidden') {
+          lastHiddenAtMsRef.current = Date.now();
           if (bridgeTimer !== null) {
             window.clearTimeout(bridgeTimer);
             bridgeTimer = null;
           }
           return;
         }
+        const now = Date.now();
+        if (now - lastResumeSyncAtMsRef.current < 500) {
+          return;
+        }
+        lastResumeSyncAtMsRef.current = now;
+        lastHiddenAtMsRef.current = null;
         if (bridgeTimer === null) {
           scheduleBridgeCheck();
         }
-        void probeBridgeStatusOnce(true).then((online) => {
-          if (online && !disposedBridge) {
-            void syncBridgeCatalogAndHistoryFromRemote(true);
-          }
-        });
+        void syncBridgeCatalogAndHistoryFromRemote(true);
+        void probeBridgeStatusOnce(true);
+      };
+      const handleBridgeLifecycle = (ev: Event) => {
+        const detail = (ev as CustomEvent<{ phase?: string }>).detail;
+        if (detail?.phase === 'background') {
+          lastHiddenAtMsRef.current = Date.now();
+          return;
+        }
+        if (detail?.phase === 'foreground') {
+          handleBridgeResume();
+        }
       };
       const scheduleBridgeCheck = () => {
         if (disposedBridge || bridgeTimer !== null || document.visibilityState === 'hidden') return;
@@ -5177,11 +5258,17 @@ export default function App() {
       scheduleBridgeCheck();
       document.addEventListener('visibilitychange', handleBridgeResume);
       window.addEventListener('focus', handleBridgeResume);
+      window.addEventListener('pageshow', handleBridgeResume);
+      window.addEventListener('online', handleBridgeResume);
+      window.addEventListener('entencenter-app-lifecycle', handleBridgeLifecycle);
       return () => {
         disposedBridge = true;
         if (bridgeTimer !== null) window.clearTimeout(bridgeTimer);
         document.removeEventListener('visibilitychange', handleBridgeResume);
         window.removeEventListener('focus', handleBridgeResume);
+        window.removeEventListener('pageshow', handleBridgeResume);
+        window.removeEventListener('online', handleBridgeResume);
+        window.removeEventListener('entencenter-app-lifecycle', handleBridgeLifecycle);
       };
     }
 
@@ -5301,6 +5388,9 @@ export default function App() {
             })
           );
         }
+        if (hasLoadedInitialServerDataRef.current) {
+          void pollNasStatusOnce(token, true);
+        }
       };
 
       socket.onmessage = (event) => {
@@ -5405,6 +5495,7 @@ export default function App() {
           ) {
             void fetch('/api/nas/notifications', {
               headers: { Authorization: `Bearer ${token}` },
+              cache: 'no-store',
             })
               .then((r) => (r.ok ? r.json() : null))
               .then((data: { alerts?: NasNotification[] } | null) => {
@@ -5509,21 +5600,21 @@ export default function App() {
       };
     };
 
-    const handleVisibilityChange = () => {
+    const triggerForegroundServerSync = (forceWatchSync = false) => {
       if (disposed) return;
-      if (document.visibilityState === 'hidden') {
-        if (pollingTimer !== null) {
-          window.clearTimeout(pollingTimer);
-          pollingTimer = null;
-        }
-        if (pingTimer !== null) {
-          window.clearTimeout(pingTimer);
-          pingTimer = null;
-        }
+      const now = Date.now();
+      if (!forceWatchSync && now - lastResumeSyncAtMsRef.current < 500) {
         return;
       }
+      lastResumeSyncAtMsRef.current = now;
+      const hiddenDurationMs =
+        lastHiddenAtMsRef.current !== null ? now - lastHiddenAtMsRef.current : 0;
+      lastHiddenAtMsRef.current = null;
       const activeSocket = wsRef.current;
-      void pollNasStatusOnce(token);
+      void pollNasStatusOnce(token, true);
+      if (forceWatchSync || hiddenDurationMs > 4000 || !hasLoadedInitialServerDataRef.current) {
+        triggerSilentServerSync(token, true, true);
+      }
       if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
         activeSocket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
         if (pingTimer === null) {
@@ -5543,14 +5634,52 @@ export default function App() {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === 'hidden') {
+        lastHiddenAtMsRef.current = Date.now();
+        if (pollingTimer !== null) {
+          window.clearTimeout(pollingTimer);
+          pollingTimer = null;
+        }
+        if (pingTimer !== null) {
+          window.clearTimeout(pingTimer);
+          pingTimer = null;
+        }
+        return;
+      }
+      triggerForegroundServerSync(false);
+    };
+
+    const handleServerPageshowOrOnline = () => {
+      triggerForegroundServerSync(true);
+    };
+
+    const handleServerAppLifecycle = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ phase?: string }>).detail;
+      if (detail?.phase === 'background') {
+        lastHiddenAtMsRef.current = Date.now();
+        return;
+      }
+      if (detail?.phase === 'foreground') {
+        triggerForegroundServerSync(true);
+      }
+    };
+
     connectWebSocket();
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('focus', handleVisibilityChange);
+    window.addEventListener('pageshow', handleServerPageshowOrOnline);
+    window.addEventListener('online', handleServerPageshowOrOnline);
+    window.addEventListener('entencenter-app-lifecycle', handleServerAppLifecycle);
 
     return () => {
       disposed = true;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleVisibilityChange);
+      window.removeEventListener('pageshow', handleServerPageshowOrOnline);
+      window.removeEventListener('online', handleServerPageshowOrOnline);
+      window.removeEventListener('entencenter-app-lifecycle', handleServerAppLifecycle);
       if (silentServerRefreshDeferredTimerRef.current !== null) {
         window.clearTimeout(silentServerRefreshDeferredTimerRef.current);
         silentServerRefreshDeferredTimerRef.current = null;
@@ -5561,7 +5690,7 @@ export default function App() {
         wsRef.current = null;
       }
     };
-  }, [token, pollNasStatusOnce, syncServerIfRevisionChanged, syncBridgeCatalogAndHistoryFromRemote, probeBridgeStatusOnce, effectiveBridgeHost, fallbackBuffer?.nasConnection?.backendPath, matchedProvisionedEntry?.backendPath]);
+  }, [token, pollNasStatusOnce, syncServerIfRevisionChanged, triggerSilentServerSync, syncBridgeCatalogAndHistoryFromRemote, probeBridgeStatusOnce, effectiveBridgeHost, fallbackBuffer?.nasConnection?.backendPath, matchedProvisionedEntry?.backendPath]);
 
   // Eingehende Smart-Home-Befehle (Google Home / Alexa) auf aktive App-Wiedergabe anwenden
   useEffect(() => {
@@ -5726,6 +5855,7 @@ export default function App() {
     let cancelled = false;
     fetch('/api/nas/session', {
       headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
     })
       .then(async (res) => {
         if (cancelled) return;
@@ -6578,6 +6708,8 @@ export default function App() {
                       : Math.max(1, watchedMinutes || epDuration),
                     watchedAt: nowIso,
                     watchedWithoutDate: false,
+                    completed: epCompleted || Boolean(item.episodeWatches?.[epKey]?.completed),
+                    unwatched: false,
                     updatedAt: nowIso,
                   },
                 }
@@ -6781,7 +6913,11 @@ export default function App() {
         if (payload?.historyUpdatedAt) {
           lastKnownHistoryUpdatedAtRef.current = payload.historyUpdatedAt;
         }
-        setLibraryItems((prev) => prev.map(applyProgressUpdate));
+        setLibraryItems((prev) => {
+          const next = prev.map(applyProgressUpdate);
+          libraryItemsRef.current = next;
+          return next;
+        });
         const needsServerWatchRefresh = Boolean(
           options?.completed || incrementEpisode || !options?.keepPlayerOpen
         );
@@ -6839,6 +6975,7 @@ export default function App() {
           : options?.watchedAt && !Number.isNaN(Date.parse(options.watchedAt))
             ? new Date(options.watchedAt).toISOString()
             : new Date().toISOString();
+        const markNowIso = new Date().toISOString();
 
         const applyWatchedUpdate = (item: NasMediaItem): NasMediaItem => {
           if (item.id !== mediaId) return item;
@@ -6870,10 +7007,23 @@ export default function App() {
                 watchedMinutes: Math.max(1, targetEp.durationMinutes || item.totalDurationMinutes || 42),
                 watchedAt: resolvedIso,
                 watchedWithoutDate: isWithoutDate,
-                updatedAt: new Date().toISOString(),
+                completed: true,
+                unwatched: false,
+                updatedAt: markNowIso,
               };
             } else {
-              delete nextEpisodeWatches[epKey];
+              nextEpisodeWatches[epKey] = {
+                season: episode.season,
+                episode: episode.episode,
+                episodeTitle: targetEp?.title || nextEpisodeWatches[epKey]?.episodeTitle || `Folge ${episode.episode}`,
+                episodeSummary: targetEp?.summary || nextEpisodeWatches[epKey]?.episodeSummary,
+                watchedMinutes: 0,
+                watchedAt: null,
+                watchedWithoutDate: false,
+                completed: false,
+                unwatched: true,
+                updatedAt: markNowIso,
+              };
             }
             const nasWatchedCount = nextEpisodes.filter((ep) => Boolean(ep.watched)).length;
             const extSeasons = item.watchedExternalSeasons ?? [];
@@ -6896,6 +7046,7 @@ export default function App() {
                 : null;
             if (!watched && totalWatchedCount > 0) {
               const remainingDates = Object.values(nextEpisodeWatches)
+                .filter((ew) => ew && !ew.unwatched)
                 .map((ew) => ew.watchedAt)
                 .filter((ts): ts is string => Boolean(ts))
                 .sort((a, b) => Date.parse(b) - Date.parse(a));
@@ -6918,7 +7069,7 @@ export default function App() {
               watchedMinutes: nextMinutes,
               lastWatchedAt: nextLastWatchedAt,
               watchedWithoutDate: nextWithoutDate,
-              watchUpdatedAt: new Date().toISOString(),
+              watchUpdatedAt: markNowIso,
               currentEpisode: nextUnwatched
                 ? {
                     season: nextUnwatched.season,
@@ -6941,7 +7092,7 @@ export default function App() {
                           ...ep,
                           watched,
                           ...(watched
-                            ? {}
+                            ? { watchedAt: resolvedIso, watchedWithoutDate: isWithoutDate }
                             : { watchedAt: undefined, watchedWithoutDate: undefined }),
                         }
                       : ep
@@ -6951,10 +7102,49 @@ export default function App() {
             const nextEpisodeWatches: Record<string, EpisodeWatchRecord> = {
               ...(item.episodeWatches ?? {}),
             };
+            for (const ep of nasSeasonEps) {
+              const epKey = formatEpisodeWatchKey(ep.season, ep.episode);
+              if (watched) {
+                const prevEp = nextEpisodeWatches[epKey];
+                nextEpisodeWatches[epKey] = {
+                  season: ep.season,
+                  episode: ep.episode,
+                  episodeTitle: ep.title,
+                  episodeSummary: ep.summary,
+                  watchedMinutes: Math.max(1, ep.durationMinutes || item.totalDurationMinutes || 42),
+                  watchedAt: prevEp && !prevEp.unwatched ? (prevEp.watchedAt ?? resolvedIso) : resolvedIso,
+                  watchedWithoutDate: prevEp && !prevEp.unwatched ? prevEp.watchedWithoutDate : isWithoutDate,
+                  completed: true,
+                  unwatched: false,
+                  updatedAt: markNowIso,
+                };
+              } else {
+                nextEpisodeWatches[epKey] = {
+                  season: ep.season,
+                  episode: ep.episode,
+                  episodeTitle: ep.title,
+                  episodeSummary: ep.summary,
+                  watchedMinutes: 0,
+                  watchedAt: null,
+                  watchedWithoutDate: false,
+                  completed: false,
+                  unwatched: true,
+                  updatedAt: markNowIso,
+                };
+              }
+            }
             if (!watched) {
               for (const [k, rec] of Object.entries(nextEpisodeWatches)) {
-                if (rec.season === resolvedSeason) {
-                  delete nextEpisodeWatches[k];
+                if (rec.season === resolvedSeason && !rec.unwatched) {
+                  nextEpisodeWatches[k] = {
+                    ...rec,
+                    watchedMinutes: 0,
+                    watchedAt: null,
+                    watchedWithoutDate: false,
+                    completed: false,
+                    unwatched: true,
+                    updatedAt: markNowIso,
+                  };
                 }
               }
             }
@@ -7022,7 +7212,7 @@ export default function App() {
               watchedMinutes: nextMinutes,
               lastWatchedAt: nextLastWatchedAt,
               watchedWithoutDate: nextWithoutDate,
-              watchUpdatedAt: new Date().toISOString(),
+              watchUpdatedAt: markNowIso,
               currentEpisode: nextUnwatched
                 ? {
                     season: nextUnwatched.season,
@@ -7041,10 +7231,30 @@ export default function App() {
                   ...ep,
                   watched,
                   ...(watched
-                    ? {}
+                    ? { watchedAt: resolvedIso, watchedWithoutDate: isWithoutDate }
                     : { watchedAt: undefined, watchedWithoutDate: undefined }),
                 }))
               : item.episodes;
+          const nextEpisodeWatches: Record<string, EpisodeWatchRecord> | undefined =
+            watched && item.kind === 'series' && nextEpisodes && nextEpisodes.length > 0
+              ? Object.fromEntries(
+                  nextEpisodes.map((ep) => [
+                    formatEpisodeWatchKey(ep.season, ep.episode),
+                    {
+                      season: ep.season,
+                      episode: ep.episode,
+                      episodeTitle: ep.title,
+                      episodeSummary: ep.summary,
+                      watchedMinutes: Math.max(1, ep.durationMinutes || item.totalDurationMinutes || 42),
+                      watchedAt: resolvedIso,
+                      watchedWithoutDate: isWithoutDate,
+                      completed: true,
+                      unwatched: false,
+                      updatedAt: markNowIso,
+                    },
+                  ])
+                )
+              : undefined;
           const nextExtSeasons = watched ? item.watchedExternalSeasons : [];
           const extCount = (nextExtSeasons ?? []).reduce(
             (sum, s) => sum + Math.max(1, s.episodeCount),
@@ -7055,9 +7265,9 @@ export default function App() {
             watchedMinutes: nextMinutes,
             lastWatchedAt: watched ? resolvedIso : null,
             watchedWithoutDate: watched ? isWithoutDate : false,
-            watchUpdatedAt: new Date().toISOString(),
+            watchUpdatedAt: markNowIso,
             episodes: nextEpisodes,
-            ...(watched ? {} : { episodeWatches: undefined }),
+            episodeWatches: nextEpisodeWatches,
             watchedExternalSeasons: nextExtSeasons,
             episodesWatchedCount:
               item.kind === 'series'
@@ -7065,10 +7275,28 @@ export default function App() {
                   ? (item.totalEpisodes ?? nextEpisodes?.length ?? 1) + extCount
                   : 0
                 : item.episodesWatchedCount,
+            ...(item.kind === 'series' && !watched && nextEpisodes?.[0]
+              ? {
+                  currentEpisode: {
+                    season: nextEpisodes[0].season,
+                    episode: nextEpisodes[0].episode,
+                    title: nextEpisodes[0].title,
+                    durationMinutes: nextEpisodes[0].durationMinutes,
+                  },
+                }
+              : {}),
           };
         };
 
-        const updatedCatalog = readLocalBridgeCatalog().map(applyWatchedUpdate);
+        const localCatalog = readLocalBridgeCatalog();
+        const memCatalog = libraryItemsRef.current;
+        const baseCatalog =
+          memCatalog.length > 0 && memCatalog.length >= localCatalog.length
+            ? memCatalog
+            : localCatalog.length > 0
+              ? localCatalog
+              : memCatalog;
+        const updatedCatalog = baseCatalog.map(applyWatchedUpdate);
         const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
         saveLocalBridgeCatalog(cleanCatalog);
         const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
@@ -7076,16 +7304,47 @@ export default function App() {
         const targetStillWatched = updatedTargetItem
           ? isBridgeMediaItemWatched(updatedTargetItem)
           : false;
-        if (!targetStillWatched) {
-          removeBridgeWatchHistoryItem(mediaId, bridgeUsername);
-        }
-        const updatedHistory = syncBridgeWatchHistoryFromItems(cleanCatalog, {
+        let updatedHistory = syncBridgeWatchHistoryFromItems(cleanCatalog, {
           username: bridgeUsername,
           markMissingAsDeleted: true,
         });
-        setLibraryItems((prev) => prev.map(applyWatchedUpdate));
-        setStatistics(buildBridgeStatistics(updatedCatalog, updatedHistory));
-        setRecommendations(buildBridgeRecommendations(updatedCatalog, savedCollections));
+        if (!targetStillWatched && updatedTargetItem) {
+          const withoutRemoved = updatedHistory.filter((h) => h.mediaId !== mediaId);
+          updatedHistory = saveLocalBridgeWatchHistory(
+            [
+              ...withoutRemoved,
+              {
+                mediaId: updatedTargetItem.id,
+                title: updatedTargetItem.title,
+                ...(updatedTargetItem.originalTitle
+                  ? { originalTitle: updatedTargetItem.originalTitle }
+                  : {}),
+                mediaType: updatedTargetItem.kind,
+                genre: updatedTargetItem.genre || 'Allgemein',
+                year: updatedTargetItem.year,
+                coverUrl: updatedTargetItem.coverUrl,
+                watchedMinutes: 0,
+                episodesWatched: 0,
+                watchedEpisodeKeys: [],
+                timestamp: null,
+                watchedWithoutDate: false,
+                unwatched: true,
+                fsk: updatedTargetItem.fsk,
+                deletedFromNas: false,
+                updatedAt: markNowIso,
+              },
+            ],
+            bridgeUsername
+          );
+        }
+        const nextLiveItems =
+          memCatalog.length > 0 ? memCatalog.map(applyWatchedUpdate) : updatedCatalog;
+        libraryItemsRef.current = nextLiveItems;
+        setLibraryItems(nextLiveItems);
+        setStatistics(buildBridgeStatistics(nextLiveItems, updatedHistory));
+        setRecommendations(
+          buildBridgeRecommendations(nextLiveItems, savedCollectionsRef.current)
+        );
         if (activeBridgeTarget) {
           const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
             /\/+$/,
@@ -7093,18 +7352,20 @@ export default function App() {
           );
           const safeBridgeUser =
             bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
-          void writeFileToNasBridge({
-            ...activeBridgeTarget,
-            targetPath: `${backendRoot}/config/catalog.json`,
-            content: JSON.stringify(cleanCatalog, null, 2),
-            contentType: 'application/json; charset=utf-8',
-          }).catch(() => null);
-          void writeFileToNasBridge({
-            ...activeBridgeTarget,
-            targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
-            content: JSON.stringify(updatedHistory, null, 2),
-            contentType: 'application/json; charset=utf-8',
-          }).catch(() => null);
+          await Promise.allSettled([
+            writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/config/catalog.json`,
+              content: JSON.stringify(cleanCatalog, null, 2),
+              contentType: 'application/json; charset=utf-8',
+            }).catch(() => null),
+            writeFileToNasBridge({
+              ...activeBridgeTarget,
+              targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+              content: JSON.stringify(updatedHistory, null, 2),
+              contentType: 'application/json; charset=utf-8',
+            }).catch(() => null),
+          ]);
         }
         void updateOfflineDownloadWatchedState(mediaId, scope, watched, effectiveEpRef)
           .then(() => refreshOfflineDownloads())

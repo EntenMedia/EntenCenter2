@@ -4,6 +4,9 @@ import type {
   NasUser,
 } from '../types/marcente';
 import {
+  applyBridgeHistoryRatingsToItems,
+  applyBridgeHistoryWatchStateToItems,
+  type BridgeWatchHistoryRecord,
   buildNasProbeCandidates,
   cleanHostOnly,
   diagnoseNativeServerConnection,
@@ -11,24 +14,29 @@ import {
   isMixedContentBlocked,
   isNativeAndroidShell,
   loginUniversalNas,
+  mergeBridgeWatchHistoryRecords,
   nasFetch,
   nativeAndroidFetch,
   type NativeServerDiagnosis,
   normalizeNasBaseUrl,
   notifyLocalBufferUpdated,
   probeBridgeNasHealth,
+  readFileFromNasBridge,
   readLocalBridgeCatalog,
   readLocalBridgePathSettings,
   readLocalBridgeScanSettings,
   readLocalProvisionedBackendForHost,
+  reconcileLocalBridgeCatalogWithRemote,
   resolveNasUrl,
   sanitizeNasPortForProtocol,
+  saveLocalBridgeCatalog,
   saveLocalBridgePathSettings,
   saveLocalBridgeScanSettings,
+  saveLocalBridgeWatchHistory,
   saveLocalProvisionedBackendFolder,
   setNasBaseUrl,
+  syncBridgeWatchHistoryFromItems,
   syncEntenCenterDataToNasBridge,
-  upsertLocalBridgeCatalogItems,
   wakeNasFromSleep,
   writeFileToNasBridge,
 } from './nasClient';
@@ -1027,13 +1035,46 @@ export async function testAndTransferLocalBufferToNas(options: {
             resolvedBackendPath = existingDiscovery.backendPath;
             alreadySyncedOnNas = existingDiscovery.hasProfile || existingDiscovery.hasManifest;
             if (existingDiscovery.catalog && existingDiscovery.catalog.length > 0) {
-              upsertLocalBridgeCatalogItems(existingDiscovery.catalog);
+              reconcileLocalBridgeCatalogWithRemote(
+                existingDiscovery.catalog,
+                options.buffer.user.username
+              );
             }
             if (existingDiscovery.scanFolderSettings) {
               saveLocalBridgeScanSettings(existingDiscovery.scanFolderSettings);
             }
             if (existingDiscovery.pathSettings) {
               saveLocalBridgePathSettings(existingDiscovery.pathSettings);
+            }
+          }
+
+          const safeBridgeUser =
+            options.buffer.user.username.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+          const remoteHistRes = await readFileFromNasBridge({
+            ...discoveryTarget,
+            backendPath: resolvedBackendPath,
+            targetPath: `${resolvedBackendPath.replace(/\/+$/, '')}/config/watch-history-${safeBridgeUser}.json`,
+          }).catch(() => null);
+          let mergedWatchHistory = syncBridgeWatchHistoryFromItems(readLocalBridgeCatalog(), {
+            username: options.buffer.user.username,
+            markMissingAsDeleted: true,
+          });
+          if (remoteHistRes?.ok && remoteHistRes.content) {
+            try {
+              const parsedRemoteHist = JSON.parse(remoteHistRes.content) as BridgeWatchHistoryRecord[];
+              if (Array.isArray(parsedRemoteHist)) {
+                mergedWatchHistory = saveLocalBridgeWatchHistory(
+                  mergeBridgeWatchHistoryRecords(mergedWatchHistory, parsedRemoteHist),
+                  options.buffer.user.username
+                );
+                const updatedItems = applyBridgeHistoryWatchStateToItems(
+                  applyBridgeHistoryRatingsToItems(readLocalBridgeCatalog(), mergedWatchHistory),
+                  mergedWatchHistory
+                );
+                saveLocalBridgeCatalog(updatedItems);
+              }
+            } catch {
+              // ungültige Remote-History ignorieren
             }
           }
 
@@ -1058,6 +1099,15 @@ export async function testAndTransferLocalBufferToNas(options: {
             verified: false,
             error: e instanceof Error ? e.message : 'Übertragung auf das NAS fehlgeschlagen.',
           }));
+          if (syncRes.ok && mergedWatchHistory.length > 0) {
+            await writeFileToNasBridge({
+              ...discoveryTarget,
+              targetPath: `${(syncRes.backendPath || resolvedBackendPath).replace(/\/+$/, '')}/config/watch-history-${safeBridgeUser}.json`,
+              content: JSON.stringify(mergedWatchHistory, null, 2),
+              contentType: 'application/json; charset=utf-8',
+              createParentDirs: true,
+            }).catch(() => null);
+          }
 
           resolvedBackendPath = syncRes.backendPath || resolvedBackendPath;
           remoteWriteVerified = Boolean(
