@@ -189,8 +189,9 @@ function emitEntenDpadActivity(
 }
 
 function isSeriesEpisodeWatched(item: NasMediaItem, ep: NasSeriesEpisode): boolean {
-  const epKey = `S${ep.season}E${ep.episode}`;
-  const rec = item.episodeWatches?.[epKey];
+  const paddedKey = `S${String(Math.max(1, ep.season)).padStart(2, '0')}E${String(Math.max(0, ep.episode)).padStart(2, '0')}`;
+  const unpaddedKey = `S${ep.season}E${ep.episode}`;
+  const rec = item.episodeWatches?.[paddedKey] ?? item.episodeWatches?.[unpaddedKey];
   if (rec?.unwatched) return false;
   if (rec?.completed) return true;
   return Boolean(ep.watched);
@@ -4406,7 +4407,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             if (i.episodes && i.episodes.length > 0) {
               return i.episodes.some((ep) => !isSeriesEpisodeWatched(i, ep));
             }
-            return (i.totalEpisodes ?? 0) > i.episodesWatchedCount;
+            if ((i.totalEpisodes ?? 0) > 0) {
+              return (i.totalEpisodes ?? 0) > i.episodesWatchedCount;
+            }
+            return i.watchedMinutes > 0 || Boolean(i.currentEpisode && !i.watchedWithoutDate);
           }
           if (i.kind === 'movie') {
             if (i.watchedWithoutDate) return false;

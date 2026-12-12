@@ -4635,6 +4635,7 @@ export function formatEpisodeWatchKey(season: number, episode: number): string {
 
 export interface BridgeWatchHistoryRecord {
   mediaId: string;
+  tmdbId?: number;
   title: string;
   originalTitle?: string;
   mediaType: MediaKind;
@@ -4668,6 +4669,7 @@ export interface BridgeWatchHistoryRecord {
   seriesStatus?: SeriesProductionStatus;
   seriesStatusDetail?: string;
   nasPath?: string;
+  episodePaths?: string[];
   audioTracks?: string[];
   userRating?: MediaStarRating | null;
   userRatedAt?: string | null;
@@ -4833,8 +4835,19 @@ function buildBridgeHistoryRecordFromMediaItem(
     item.watchUpdatedAt ||
     item.lastWatchedAt ||
     (isWatched ? '1970-01-01T00:00:01.000Z' : '');
+  const episodePaths =
+    item.kind === 'series' && Array.isArray(item.episodes)
+      ? Array.from(
+          new Set(
+            item.episodes
+              .map((ep) => ep.nasPath)
+              .filter((p): p is string => Boolean(p && p.trim()))
+          )
+        )
+      : [];
   return {
     mediaId: item.id,
+    ...(item.tmdbId > 0 ? { tmdbId: item.tmdbId } : {}),
     title: item.title,
     ...(item.originalTitle ? { originalTitle: item.originalTitle } : {}),
     mediaType: item.kind,
@@ -4876,6 +4889,7 @@ function buildBridgeHistoryRecordFromMediaItem(
     ...(item.seriesStatus ? { seriesStatus: item.seriesStatus } : {}),
     ...(item.seriesStatusDetail ? { seriesStatusDetail: item.seriesStatusDetail } : {}),
     ...(item.nasPath ? { nasPath: item.nasPath } : {}),
+    ...(episodePaths.length > 0 ? { episodePaths } : {}),
     ...(item.audioTracks && item.audioTracks.length > 0 ? { audioTracks: item.audioTracks } : {}),
     ...(normalizeMediaStarRating(item.userRating) !== null
       ? {
@@ -4962,36 +4976,118 @@ function getBridgeHistoryRecordRichnessScore(rec: BridgeWatchHistoryRecord): num
   );
 }
 
-function buildBridgeHistoryMatchKeys(
-  rec: Pick<BridgeWatchHistoryRecord, 'mediaId' | 'nasPath' | 'mediaType' | 'title'>
-): string[] {
+function buildNasPathMatchVariants(rawPath?: string | null): string[] {
+  const norm = normalizeNasScanComparisonPath(rawPath);
+  if (!norm) return [];
+  const variants = new Set<string>([norm]);
+  const strippedFritz = norm.replace(/^\/fritz\.nas(?=\/|$)/i, '');
+  if (strippedFritz && strippedFritz !== norm) {
+    variants.add(strippedFritz.startsWith('/') ? strippedFritz : `/${strippedFritz}`);
+  }
+  return Array.from(variants);
+}
+
+function buildSeriesFolderMatchKeys(rawPath?: string | null): string[] {
   const keys: string[] = [];
-  if (rec.mediaId) keys.push(`id:${rec.mediaId}`);
-  const normPath = normalizeNasScanComparisonPath(rec.nasPath);
-  if (normPath) keys.push(`path:${normPath}`);
-  if (rec.mediaType && rec.title) {
-    keys.push(`kt:${rec.mediaType}:${rec.title.trim().toLowerCase()}`);
+  for (const variant of buildNasPathMatchVariants(rawPath)) {
+    const isMediaFile = /\.[a-z0-9]{2,5}$/i.test(variant);
+    let folder = isMediaFile ? variant.replace(/\/[^/]+$/, '') : variant;
+    if (!folder || folder === '/') continue;
+    keys.push(`sdir:${folder}`);
+    const withoutSeason = folder.replace(/\/(?:staffel|season|s)\s*\d+$/i, '');
+    if (withoutSeason && withoutSeason !== '/' && withoutSeason !== folder) {
+      keys.push(`sdir:${withoutSeason}`);
+    }
   }
   return keys;
 }
 
-function buildBridgeItemMatchKeys(
-  item: Pick<NasMediaItem, 'id' | 'nasPath' | 'kind' | 'title' | 'episodes'>
+function normalizeBridgeMatchTitle(rawTitle?: string | null): string {
+  if (!rawTitle) return '';
+  return rawTitle
+    .trim()
+    .toLowerCase()
+    .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ')
+    .replace(/\b(?:staffel|season)\s*\d+\b/gi, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildBridgeHistoryMatchKeys(
+  rec: Pick<BridgeWatchHistoryRecord, 'mediaId' | 'tmdbId' | 'nasPath' | 'episodePaths' | 'mediaType' | 'title'>
 ): string[] {
-  const keys: string[] = [];
-  if (item.id) keys.push(`id:${item.id}`);
-  const normMain = normalizeNasScanComparisonPath(item.nasPath);
-  if (normMain) keys.push(`path:${normMain}`);
+  const keys = new Set<string>();
+  if (rec.mediaId) keys.add(`id:${rec.mediaId}`);
+  if (rec.mediaType && rec.tmdbId && rec.tmdbId > 0) {
+    keys.add(`tmdb:${rec.mediaType}:${rec.tmdbId}`);
+  }
+  for (const variant of buildNasPathMatchVariants(rec.nasPath)) {
+    keys.add(`path:${variant}`);
+  }
+  if (Array.isArray(rec.episodePaths)) {
+    for (const epPath of rec.episodePaths) {
+      for (const variant of buildNasPathMatchVariants(epPath)) {
+        keys.add(`path:${variant}`);
+      }
+    }
+  }
+  if (rec.mediaType === 'series') {
+    for (const dirKey of buildSeriesFolderMatchKeys(rec.nasPath)) {
+      keys.add(dirKey);
+    }
+    for (const epPath of rec.episodePaths ?? []) {
+      for (const dirKey of buildSeriesFolderMatchKeys(epPath)) {
+        keys.add(dirKey);
+      }
+    }
+  }
+  if (rec.mediaType && rec.title) {
+    keys.add(`kt:${rec.mediaType}:${rec.title.trim().toLowerCase()}`);
+    const normTitle = normalizeBridgeMatchTitle(rec.title);
+    if (normTitle.length >= 3) {
+      keys.add(`ktn:${rec.mediaType}:${normTitle}`);
+    }
+  }
+  return Array.from(keys);
+}
+
+function buildBridgeItemMatchKeys(
+  item: Pick<NasMediaItem, 'id' | 'tmdbId' | 'nasPath' | 'kind' | 'title' | 'episodes'>
+): string[] {
+  const keys = new Set<string>();
+  if (item.id) keys.add(`id:${item.id}`);
+  if (item.kind && item.tmdbId && item.tmdbId > 0) {
+    keys.add(`tmdb:${item.kind}:${item.tmdbId}`);
+  }
+  for (const variant of buildNasPathMatchVariants(item.nasPath)) {
+    keys.add(`path:${variant}`);
+  }
   if (item.episodes && item.episodes.length > 0) {
     for (const ep of item.episodes) {
-      const normEp = normalizeNasScanComparisonPath(ep.nasPath);
-      if (normEp) keys.push(`path:${normEp}`);
+      for (const variant of buildNasPathMatchVariants(ep.nasPath)) {
+        keys.add(`path:${variant}`);
+      }
+      if (item.kind === 'series') {
+        for (const dirKey of buildSeriesFolderMatchKeys(ep.nasPath)) {
+          keys.add(dirKey);
+        }
+      }
+    }
+  }
+  if (item.kind === 'series') {
+    for (const dirKey of buildSeriesFolderMatchKeys(item.nasPath)) {
+      keys.add(dirKey);
     }
   }
   if (item.kind && item.title) {
-    keys.push(`kt:${item.kind}:${item.title.trim().toLowerCase()}`);
+    keys.add(`kt:${item.kind}:${item.title.trim().toLowerCase()}`);
+    const normTitle = normalizeBridgeMatchTitle(item.title);
+    if (normTitle.length >= 3) {
+      keys.add(`ktn:${item.kind}:${normTitle}`);
+    }
   }
-  return keys;
+  return Array.from(keys);
 }
 
 function mergeTwoBridgeHistoryRecords(
@@ -5104,11 +5200,19 @@ function mergeTwoBridgeHistoryRecords(
       ? new Date(Math.max(nextTs, prevTs)).toISOString()
       : winner.updatedAt || loser.updatedAt;
 
+  const mergedEpPaths = Array.from(
+    new Set([
+      ...(winner.episodePaths ?? []),
+      ...(loser.episodePaths ?? []),
+    ])
+  );
   return {
     ...loser,
     ...winner,
     mediaId: stableId,
+    ...(winner.tmdbId || loser.tmdbId ? { tmdbId: winner.tmdbId || loser.tmdbId } : {}),
     nasPath: winner.nasPath || loser.nasPath,
+    ...(mergedEpPaths.length > 0 ? { episodePaths: mergedEpPaths } : {}),
     coverUrl: winner.coverUrl || loser.coverUrl,
     year: winner.year ?? loser.year,
     synopsis: winner.synopsis || loser.synopsis,
@@ -5369,9 +5473,18 @@ export function applyBridgeHistoryWatchStateToItems(
         (preferredNextEp.season !== item.currentEpisode.season ||
           preferredNextEp.episode !== item.currentEpisode.episode)
     );
-    const episodeWatchesCountChanged =
-      Object.keys(mergedEpisodeWatches ?? {}).length !==
-      Object.keys(item.episodeWatches ?? {}).length;
+    const serializeEpWatches = (map?: Record<string, EpisodeWatchRecord>) => {
+      if (!map) return '';
+      return Object.keys(map)
+        .sort()
+        .map((k) => {
+          const r = map[k];
+          return `${k}:${r.completed ? 1 : 0}:${r.unwatched ? 1 : 0}:${r.watchedMinutes ?? 0}:${r.watchedAt ?? ''}:${r.updatedAt ?? ''}`;
+        })
+        .join('|');
+    };
+    const episodeWatchesChanged =
+      serializeEpWatches(mergedEpisodeWatches) !== serializeEpWatches(item.episodeWatches);
     const nextComputedEpCount =
       item.kind === 'series'
         ? nextEpisodes && nextEpisodes.length > 0
@@ -5411,7 +5524,7 @@ export function applyBridgeHistoryWatchStateToItems(
       !recIsNewer &&
       !episodesChanged &&
       !currentPointsToWatchedEp &&
-      !episodeWatchesCountChanged &&
+      !episodeWatchesChanged &&
       nextComputedEpCount === item.episodesWatchedCount &&
       !(recIsNewerOrEqual && (currentEpDiffers || timestampDiffers || watchedMinutesDiffers))
     ) {
@@ -5505,33 +5618,29 @@ export function syncBridgeWatchHistoryFromItems(
 ): BridgeWatchHistoryRecord[] {
   const existing = readLocalBridgeWatchHistory(options?.username);
   const byId = new Map<string, BridgeWatchHistoryRecord>(existing.map((r) => [r.mediaId, r]));
+  const recKeyToId = new Map<string, string>();
+  for (const r of existing) {
+    for (const k of buildBridgeHistoryMatchKeys(r)) {
+      if (!recKeyToId.has(k)) recKeyToId.set(k, r.mediaId);
+    }
+  }
   const findPrevMatch = (item: NasMediaItem): BridgeWatchHistoryRecord | undefined => {
     const direct = byId.get(item.id);
     if (direct) return direct;
-    const itemPaths = new Set<string>();
-    const mainP = normalizeNasScanComparisonPath(item.nasPath);
-    if (mainP) itemPaths.add(mainP);
-    for (const ep of item.episodes ?? []) {
-      const epP = normalizeNasScanComparisonPath(ep.nasPath);
-      if (epP) itemPaths.add(epP);
-    }
-    const itemKt = `${item.kind}:${item.title.trim().toLowerCase()}`;
-    for (const rec of byId.values()) {
-      const recP = normalizeNasScanComparisonPath(rec.nasPath);
-      if (recP && itemPaths.has(recP)) return rec;
-      if (`${rec.mediaType}:${rec.title.trim().toLowerCase()}` === itemKt) return rec;
+    for (const k of buildBridgeItemMatchKeys(item)) {
+      const hitId = recKeyToId.get(k);
+      if (hitId) {
+        const hitRec = byId.get(hitId);
+        if (hitRec) return hitRec;
+      }
     }
     return undefined;
   };
   const activeIds = new Set(items.map((i) => i.id));
-  const activeTitles = new Set(items.map((i) => `${i.kind}:${i.title.trim().toLowerCase()}`));
-  const activePaths = new Set<string>();
+  const activeMatchKeys = new Set<string>();
   for (const it of items) {
-    const mainP = normalizeNasScanComparisonPath(it.nasPath);
-    if (mainP) activePaths.add(mainP);
-    for (const ep of it.episodes ?? []) {
-      const epP = normalizeNasScanComparisonPath(ep.nasPath);
-      if (epP) activePaths.add(epP);
+    for (const k of buildBridgeItemMatchKeys(it)) {
+      activeMatchKeys.add(k);
     }
   }
 
@@ -5601,11 +5710,9 @@ export function syncBridgeWatchHistoryFromItems(
 
   if (options?.markMissingAsDeleted) {
     for (const [id, rec] of byId.entries()) {
-      const recPath = normalizeNasScanComparisonPath(rec.nasPath);
       const stillPresent =
         activeIds.has(id) ||
-        (Boolean(recPath) && activePaths.has(recPath)) ||
-        activeTitles.has(`${rec.mediaType}:${rec.title.trim().toLowerCase()}`);
+        buildBridgeHistoryMatchKeys(rec).some((k) => activeMatchKeys.has(k));
       if (!stillPresent && !rec.deletedFromNas) {
         byId.set(id, { ...rec, deletedFromNas: true });
       } else if (stillPresent && rec.deletedFromNas) {
@@ -5866,30 +5973,24 @@ export function reconcileLocalBridgeCatalogWithRemote(
       : baseLocalHistory;
 
   const localById = new Map(localCatalog.map((item) => [item.id, item]));
-  const localByPath = new Map<string, NasMediaItem>();
-  const localByKindTitle = new Map<string, NasMediaItem>();
+  const localKeyMap = new Map<string, NasMediaItem>();
   for (const item of localCatalog) {
-    const mainP = normalizeNasScanComparisonPath(item.nasPath);
-    if (mainP) localByPath.set(mainP, item);
-    for (const ep of item.episodes ?? []) {
-      const epP = normalizeNasScanComparisonPath(ep.nasPath);
-      if (epP && !localByPath.has(epP)) localByPath.set(epP, item);
-    }
-    if (item.kind && item.title) {
-      localByKindTitle.set(`${item.kind}:${item.title.trim().toLowerCase()}`, item);
+    for (const k of buildBridgeItemMatchKeys(item)) {
+      if (!localKeyMap.has(k)) localKeyMap.set(k, item);
     }
   }
 
   const mergedRemote = remoteCatalog.map((remoteItem) => {
-    const localMatch =
-      localById.get(remoteItem.id) ??
-      (remoteItem.nasPath
-        ? localByPath.get(normalizeNasScanComparisonPath(remoteItem.nasPath))
-        : undefined) ??
-      remoteItem.episodes
-        ?.map((ep) => (ep.nasPath ? localByPath.get(normalizeNasScanComparisonPath(ep.nasPath)) : undefined))
-        .find((m): m is NasMediaItem => Boolean(m)) ??
-      localByKindTitle.get(`${remoteItem.kind}:${remoteItem.title.trim().toLowerCase()}`);
+    let localMatch = localById.get(remoteItem.id);
+    if (!localMatch) {
+      for (const k of buildBridgeItemMatchKeys(remoteItem)) {
+        const candidate = localKeyMap.get(k);
+        if (candidate) {
+          localMatch = candidate;
+          break;
+        }
+      }
+    }
     if (!localMatch) return remoteItem;
 
     const remoteMetaTs = remoteItem.metadataUpdatedAt ? Date.parse(remoteItem.metadataUpdatedAt) || 0 : 0;
@@ -6167,6 +6268,7 @@ export async function writeFileToNasBridge(
     offset?: number;
     append?: boolean;
     createParentDirs?: boolean;
+    keepalive?: boolean;
   }
 ): Promise<NasStorageWriteFileResult> {
   const cleanHost = cleanHostOnly(target.host);
@@ -6219,12 +6321,15 @@ export async function writeFileToNasBridge(
   if (!isNativeAndroidShell() || base) {
     const endpoint = base ? `${base}/api/nas/storage/write-file` : '/api/nas/storage/write-file';
     try {
+      const bodyStr = JSON.stringify(payload);
+      const canUseKeepalive = Boolean(target.keepalive && bodyStr.length <= 58000);
       const res = await nasFetch(
         endpoint,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+          body: bodyStr,
+          ...(canUseKeepalive ? { keepalive: true } : {}),
         },
         15000
       );
@@ -6871,7 +6976,8 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
   username: string;
   preferredBackendPath?: string;
 }): Promise<NasBackendDiscoveryResult> {
-  const safeUser = options.username.trim().replace(/[^\w.-]/g, '_') || 'admin';
+  const safeUser = options.username.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+  const legacySafeUser = options.username.trim().replace(/[^\w.-]/g, '_') || 'admin';
   const candidates = Array.from(
     new Set(
       [
@@ -6896,18 +7002,27 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
   };
 
   for (const root of candidates) {
-    const [manifest, profile, nasConn] = await Promise.all([
+    const [manifest, profilePrimary, nasConn] = await Promise.all([
       tryReadJson<Record<string, unknown>>(`${root}/entencenter-backend.json`),
       tryReadJson<Record<string, unknown>>(`${root}/profiles/${safeUser}.json`),
       tryReadJson<Record<string, unknown>>(`${root}/config/nas-connection.json`),
     ]);
+    const profile =
+      profilePrimary ??
+      (legacySafeUser !== safeUser
+        ? await tryReadJson<Record<string, unknown>>(`${root}/profiles/${legacySafeUser}.json`)
+        : null);
 
     if (!manifest && !profile && !nasConn) {
-      // Prüfe zusätzlich ob wenigstens config/catalog.json, config/scan-folders.json oder config/tmdb-config.json dort liegt
-      const catCheck = await tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`);
-      const scanCheck = await tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`);
-      const tmdbCheck = await tryReadJson<NasBridgeTmdbConfigPayload>(`${root}/config/tmdb-config.json`);
-      if (!catCheck && !scanCheck && !tmdbCheck) {
+      // Prüfe zusätzlich ob wenigstens config/catalog.json, watch-history, wal/watch-state oder config-Dateien dort liegen
+      const [catCheck, scanCheck, tmdbCheck, histCheck, walCheck] = await Promise.all([
+        tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`),
+        tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`),
+        tryReadJson<NasBridgeTmdbConfigPayload>(`${root}/config/tmdb-config.json`),
+        tryReadJson<BridgeWatchHistoryRecord[]>(`${root}/config/watch-history-${safeUser}.json`),
+        tryReadJson<unknown>(`${root}/wal/watch-state.json`),
+      ]);
+      if (!catCheck && !scanCheck && !tmdbCheck && !histCheck && !walCheck) {
         continue;
       }
       const pathCfg = await tryReadJson<AdminNasPathSettings>(`${root}/config/path-settings.json`);
@@ -6919,7 +7034,7 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
         backendPath: root,
         hasProfile: false,
         hasManifest: false,
-        hasConfig: Boolean(scanCheck || pathCfg || tmdbCheck),
+        hasConfig: Boolean(scanCheck || pathCfg || tmdbCheck || histCheck || walCheck),
         profile: null,
         nasConnection: null,
         scanFolderSettings: scanCheck,
@@ -6931,6 +7046,8 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
           ...(scanCheck ? [`${root}/config/scan-folders.json`] : []),
           ...(pathCfg ? [`${root}/config/path-settings.json`] : []),
           ...(tmdbCheck ? [`${root}/config/tmdb-config.json`] : []),
+          ...(histCheck ? [`${root}/config/watch-history-${safeUser}.json`] : []),
+          ...(walCheck ? [`${root}/wal/watch-state.json`] : []),
         ],
       };
     }
@@ -7005,7 +7122,7 @@ export async function syncEntenCenterDataToNasBridge(options: {
   verified: boolean;
   error?: string;
 }> {
-  const safeUser = options.username.trim().replace(/[^\w.-]/g, '_') || 'admin';
+  const safeUser = options.username.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
   let backendRoot = normalizeClientNasPath(options.backendPath || '/EntenCenter-Backend');
 
   // Prüfen, ob unter /EntenCenter-Backend bereits ein bestehendes Backend liegt (z. B. manuell oder früher angelegt)
@@ -8165,6 +8282,7 @@ export function toPublicSmartHomeSnapshotFromBridge(
 
 export interface BridgeWatchWalEvent {
   id?: string;
+  username?: string;
   mediaId: string;
   nasPath?: string;
   title?: string;
@@ -8247,7 +8365,8 @@ export function appendBridgeWatchWalEvents(
 export function mergeBridgeWalEventsIntoHistory(
   walRaw: string | null | undefined,
   existingHistory: BridgeWatchHistoryRecord[],
-  items: NasMediaItem[]
+  items: NasMediaItem[],
+  options?: { username?: string | null }
 ): { history: BridgeWatchHistoryRecord[]; changed: boolean } {
   if (!walRaw) return { history: existingHistory, changed: false };
   let events: BridgeWatchWalEvent[] = [];
@@ -8263,28 +8382,47 @@ export function mergeBridgeWalEventsIntoHistory(
   }
   if (events.length === 0) return { history: existingHistory, changed: false };
 
-  const itemById = new Map(items.map((it) => [it.id, it]));
-  const itemByPath = new Map<string, NasMediaItem>();
+  const targetSafeUser = options?.username
+    ? options.username.trim().toLowerCase().replace(/[^\w.-]/g, '_')
+    : '';
+  const itemByKey = new Map<string, NasMediaItem>();
   for (const it of items) {
-    const p = normalizeNasScanComparisonPath(it.nasPath);
-    if (p) itemByPath.set(p, it);
+    for (const k of buildBridgeItemMatchKeys(it)) {
+      if (!itemByKey.has(k)) itemByKey.set(k, it);
+    }
+  }
+  const histByKey = new Map<string, BridgeWatchHistoryRecord>();
+  for (const h of existingHistory) {
+    for (const k of buildBridgeHistoryMatchKeys(h)) {
+      if (!histByKey.has(k)) histByKey.set(k, h);
+    }
   }
 
   let incomingRecords: BridgeWatchHistoryRecord[] = [];
   for (const ev of events) {
+    if (ev.username && targetSafeUser) {
+      const evUser = ev.username.trim().toLowerCase().replace(/[^\w.-]/g, '_');
+      if (evUser && evUser !== targetSafeUser) continue;
+    }
     const evTs = Date.parse(ev.updatedAt || '') || 0;
     if (ev.historyRecord && ev.historyRecord.mediaId && ev.historyRecord.title) {
       incomingRecords.push(ev.historyRecord);
       continue;
     }
-    const matchedItem =
-      itemById.get(ev.mediaId) ??
-      (ev.nasPath ? itemByPath.get(normalizeNasScanComparisonPath(ev.nasPath)) : undefined);
-    const existingRec = existingHistory.find(
-      (h) =>
-        h.mediaId === ev.mediaId ||
-        (ev.nasPath && normalizeNasScanComparisonPath(h.nasPath) === normalizeNasScanComparisonPath(ev.nasPath))
-    );
+    const evKeys: string[] = [`id:${ev.mediaId}`];
+    for (const variant of buildNasPathMatchVariants(ev.nasPath)) {
+      evKeys.push(`path:${variant}`);
+    }
+    if (ev.kind === 'series' && ev.nasPath) {
+      evKeys.push(...buildSeriesFolderMatchKeys(ev.nasPath));
+    }
+    if (ev.kind && ev.title) {
+      evKeys.push(`kt:${ev.kind}:${ev.title.trim().toLowerCase()}`);
+      const normTitle = normalizeBridgeMatchTitle(ev.title);
+      if (normTitle.length >= 3) evKeys.push(`ktn:${ev.kind}:${normTitle}`);
+    }
+    const matchedItem = evKeys.map((k) => itemByKey.get(k)).find(Boolean);
+    const existingRec = evKeys.map((k) => histByKey.get(k)).find(Boolean);
     const existingTs = existingRec ? getBridgeHistoryRecordWatchTimestampMs(existingRec) : 0;
     if (evTs <= existingTs) continue;
     if (!matchedItem && !existingRec && !ev.title) continue;
@@ -8313,6 +8451,7 @@ export function mergeBridgeWalEventsIntoHistory(
     incomingRecords.push({
       ...(existingRec ?? {}),
       mediaId: matchedItem?.id ?? existingRec?.mediaId ?? ev.mediaId,
+      ...(matchedItem?.tmdbId && matchedItem.tmdbId > 0 ? { tmdbId: matchedItem.tmdbId } : {}),
       title: baseTitle,
       mediaType: baseKind,
       genre: matchedItem?.genre ?? existingRec?.genre ?? 'Allgemein',

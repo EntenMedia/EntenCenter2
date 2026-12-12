@@ -392,8 +392,9 @@ function saveLocalMusicPlaylists(list: NasMusicPlaylist[]): NasMusicPlaylist[] {
 }
 
 function isAppSeriesEpisodeWatched(item: NasMediaItem, ep: NasSeriesEpisode): boolean {
-  const epKey = `S${ep.season}E${ep.episode}`;
-  const rec = item.episodeWatches?.[epKey];
+  const paddedKey = `S${String(Math.max(1, ep.season)).padStart(2, '0')}E${String(Math.max(0, ep.episode)).padStart(2, '0')}`;
+  const unpaddedKey = `S${ep.season}E${ep.episode}`;
+  const rec = item.episodeWatches?.[paddedKey] ?? item.episodeWatches?.[unpaddedKey];
   if (rec?.unwatched) return false;
   if (rec?.completed) return true;
   return Boolean(ep.watched);
@@ -446,7 +447,7 @@ function computeLibraryStateSignature(items: NasMediaItem[]): string {
       ewHash = ewKeys
         .map((k) => {
           const r = it.episodeWatches![k];
-          return `${k}:${r.completed ? 1 : 0}:${r.unwatched ? 1 : 0}:${r.watchedMinutes ?? 0}:${r.watchedAt ?? ''}`;
+          return `${k}:${r.completed ? 1 : 0}:${r.unwatched ? 1 : 0}:${r.watchedMinutes ?? 0}:${r.watchedAt ?? ''}:${r.updatedAt ?? ''}`;
         })
         .join(',');
     }
@@ -3698,7 +3699,11 @@ export default function App() {
             };
           });
 
-        const currentBridgeUsername = buf?.user?.username || 'admin';
+        const currentBridgeUsername =
+          currentUsernameRef.current ||
+          buf?.user?.username ||
+          readStoredSession()?.user?.username ||
+          'admin';
         const rawLocalCatalog = readLocalBridgeCatalog();
         const { items: normalizedLocalCatalog, changed: localCatalogChanged } =
           groupAndNormalizeNasCatalog(rawLocalCatalog);
@@ -3922,7 +3927,11 @@ export default function App() {
             conn?.backendPath ||
             provisionedForHost?.backendPath ||
             '/EntenCenter-Backend';
-          const effectiveUsername = buf?.user?.username || 'admin';
+          const effectiveUsername =
+            currentUsernameRef.current ||
+            buf?.user?.username ||
+            readStoredSession()?.user?.username ||
+            'admin';
           void discoverAndHydrateBackendFromNasBridge({
             target: bridgeTargetForLoad,
             username: effectiveUsername,
@@ -4050,6 +4059,24 @@ export default function App() {
                 lastBridgeWalRawRef.current = walRawStartup;
               }
 
+              // Zuerst Remote-Verlauf & lokale Historie zusammenführen, damit kein lokaler Stand Remote-Fortschritte überschreibt
+              let preMergedRemoteHist = readLocalBridgeWatchHistory(effectiveUsername);
+              if (parsedStartupRemoteHist && parsedStartupRemoteHist.length > 0) {
+                preMergedRemoteHist = mergeBridgeWatchHistoryRecords(
+                  parsedStartupRemoteHist,
+                  preMergedRemoteHist
+                );
+              }
+              if (walRawStartup) {
+                const preWalApplied = mergeBridgeWalEventsIntoHistory(
+                  walRawStartup,
+                  preMergedRemoteHist,
+                  latestItems,
+                  { username: effectiveUsername }
+                );
+                preMergedRemoteHist = preWalApplied.history;
+              }
+
               const hasRemoteCatalogFile =
                 Array.isArray(discovered.catalog) &&
                 (discovered.catalog.length > 0 ||
@@ -4070,8 +4097,8 @@ export default function App() {
                   discovered.catalog,
                   effectiveUsername,
                   {
-                    skipLocalPersist: Boolean(parsedStartupRemoteHist || walRawStartup),
-                    remoteHistory: parsedStartupRemoteHist,
+                    skipLocalPersist: true,
+                    remoteHistory: preMergedRemoteHist,
                   }
                 );
                 if (rawLocalCatalog.length > 0) {
@@ -4101,40 +4128,35 @@ export default function App() {
                 }
                 latestItems = decorateBridgeItems(reconciled);
               }
-              let mergedHistStartup = syncBridgeWatchHistoryFromItems(latestItems, {
-                username: effectiveUsername,
-                markMissingAsDeleted: true,
-              });
-              if (parsedStartupRemoteHist) {
-                mergedHistStartup = mergeBridgeWatchHistoryRecords(
-                  parsedStartupRemoteHist,
-                  mergedHistStartup
-                );
-              }
+
               if (walRawStartup) {
-                const walApplied = mergeBridgeWalEventsIntoHistory(
+                const walAppliedPost = mergeBridgeWalEventsIntoHistory(
                   walRawStartup,
-                  mergedHistStartup,
-                  latestItems
+                  preMergedRemoteHist,
+                  latestItems,
+                  { username: effectiveUsername }
                 );
-                mergedHistStartup = walApplied.history;
+                preMergedRemoteHist = walAppliedPost.history;
               }
-              if (parsedStartupRemoteHist || walRawStartup) {
-                const savedStartupHist = saveLocalBridgeWatchHistory(
-                  mergedHistStartup,
+              if (parsedStartupRemoteHist || walRawStartup || hasRemoteCatalogFile) {
+                preMergedRemoteHist = saveLocalBridgeWatchHistory(
+                  preMergedRemoteHist,
                   effectiveUsername
                 );
                 const itemsWithRemoteWatchState = applyBridgeHistoryWatchStateToItems(
-                  applyBridgeHistoryRatingsToItems(latestItems, savedStartupHist),
-                  savedStartupHist
+                  applyBridgeHistoryRatingsToItems(latestItems, preMergedRemoteHist),
+                  preMergedRemoteHist
                 );
                 latestItems = decorateBridgeItems(itemsWithRemoteWatchState);
                 saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(latestItems));
-                mergedHistStartup = savedStartupHist;
               }
+              const mergedHistStartup = syncBridgeWatchHistoryFromItems(latestItems, {
+                username: effectiveUsername,
+                markMissingAsDeleted: true,
+              });
               const prevSig = computeLibraryStateSignature(libraryItemsRef.current);
               const nextSig = computeLibraryStateSignature(latestItems);
-              if (nextSig !== prevSig || parsedStartupRemoteHist || walRawStartup) {
+              if (nextSig !== prevSig || parsedStartupRemoteHist || walRawStartup || hasRemoteCatalogFile) {
                 libraryItemsRef.current = latestItems;
                 setLibraryItems(latestItems);
                 setNasCatalogCount(latestItems.length);
@@ -4354,7 +4376,10 @@ export default function App() {
       try {
         // Phase 1 (Sofort): Nur kritische Daten für den sichtbaren Bereich laden,
         // damit Katalog, Hero-Empfehlung & Layout und sichtbare Cover nicht durch 10+ Hintergrund-Requests blockiert werden.
-        const libPromise = fetch('/api/nas/library', { headers, cache: 'no-store' });
+        const libPromise = fetch(`/api/nas/library${!silent ? '?sync=1' : ''}`, {
+          headers,
+          cache: 'no-store',
+        });
         const recPromise = fetch('/api/nas/recommendations', { headers, cache: 'no-store' }).catch(
           () => null
         );
@@ -5271,7 +5296,12 @@ export default function App() {
         provisioned?.backendPath ||
         '/EntenCenter-Backend'
       ).replace(/\/+$/, '');
-      const effectiveUsername = buf?.user?.username || user?.username || 'admin';
+      const effectiveUsername =
+        user?.username ||
+        currentUsernameRef.current ||
+        buf?.user?.username ||
+        readStoredSession()?.user?.username ||
+        'admin';
       const safeBridgeUser =
         effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
       if (!targetHost || !pass) {
@@ -5380,7 +5410,12 @@ export default function App() {
         lastBridgeRelayEventTsRef.current = ev.updatedAt;
       }
       const buf = readLocalOnboardingBuffer();
-      const effectiveUsername = buf?.user?.username || user?.username || 'admin';
+      const effectiveUsername =
+        user?.username ||
+        currentUsernameRef.current ||
+        buf?.user?.username ||
+        readStoredSession()?.user?.username ||
+        'admin';
       const localCatalog = readLocalBridgeCatalog();
       const currentItems =
         libraryItemsRef.current.length > 0
@@ -5396,7 +5431,8 @@ export default function App() {
         const walApplied = mergeBridgeWalEventsIntoHistory(
           JSON.stringify([ev.walEvent]),
           mergedHistory,
-          currentItems
+          currentItems,
+          { username: effectiveUsername }
         );
         if (walApplied.changed) {
           mergedHistory = walApplied.history;
@@ -5586,7 +5622,8 @@ export default function App() {
           const walApplied = mergeBridgeWalEventsIntoHistory(
             walRaw,
             mergedHistory,
-            workingItems
+            workingItems,
+            { username: effectiveUsername }
           );
           if (walApplied.changed) {
             mergedHistory = walApplied.history;
@@ -5935,6 +5972,8 @@ export default function App() {
             // ignore
           }
           scheduleBridgePing();
+          void fetchMissedBridgeRelayEvents();
+          void syncBridgeCatalogAndHistoryFromRemote(true);
         };
 
         socket.onmessage = (event) => {
@@ -7697,7 +7736,12 @@ export default function App() {
         const updatedCatalog = baseCatalog.map(applyProgressUpdate);
         const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
         saveLocalBridgeCatalog(cleanCatalog);
-        const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
+        const bridgeUsername =
+          user?.username ||
+          currentUsernameRef.current ||
+          fallbackBuffer?.user?.username ||
+          readStoredSession()?.user?.username ||
+          'admin';
         let updatedHistory = syncBridgeWatchHistoryFromItems(cleanCatalog, {
           username: bridgeUsername,
           markMissingAsDeleted: true,
@@ -7738,10 +7782,11 @@ export default function App() {
           };
         });
 
-        const bridgeResolved = await resolveLiveBridgeTargetAndRoot(!isMidPlaybackKeepOpenTick);
+        const bridgeResolved = await resolveLiveBridgeTargetAndRoot(true);
         const targetHistoryRec = updatedHistory.find((h) => h.mediaId === mediaId);
         const walEvent: BridgeWatchWalEvent = {
           id: `wal_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          username: bridgeResolved.safeBridgeUser,
           mediaId,
           nasPath: updatedTargetItem?.nasPath ?? syncedNasPath,
           title: updatedTargetItem?.title ?? syncedItem?.title,
@@ -7760,7 +7805,7 @@ export default function App() {
           const { bridgeTarget, backendRoot, safeBridgeUser, roomKey } = bridgeResolved;
           let remoteWalRaw = lastBridgeWalRawRef.current;
           let remoteHistRecords: BridgeWatchHistoryRecord[] = [];
-          if (!isMidPlaybackKeepOpenTick) {
+          if (!isMidPlaybackKeepOpenTick || !lastBridgeHistoryRawRef.current) {
             const [remoteHistRes, remoteWalRes] = await Promise.all([
               readFileFromNasBridge({
                 ...bridgeTarget,
@@ -7818,38 +7863,38 @@ export default function App() {
           }
 
           const walArray = appendBridgeWatchWalEvents(remoteWalRaw, walEvent);
-          const cleanCatalogForWrite = stripEphemeralMediaUrlForCatalog(nextLiveItems);
-          const catalogContent = JSON.stringify(cleanCatalogForWrite, null, 2);
           const historyContent = JSON.stringify(updatedHistory, null, 2);
           const walContent = JSON.stringify(walArray, null, 2);
-          lastBridgeCatalogRawRef.current = catalogContent;
           lastBridgeHistoryRawRef.current = historyContent;
           lastBridgeWalRawRef.current = walContent;
 
-          const writeJobs = [
-            writeFileToNasBridge({
+          const keepaliveFlag = Boolean(options?.keepalive);
+          // Zuerst schlanke Verlaufs- & WAL-Dateien zuverlässig aufs NAS schreiben (ohne gleichzeitige Katalog-Kollision)
+          await writeFileToNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+            content: historyContent,
+            contentType: 'application/json; charset=utf-8',
+            keepalive: keepaliveFlag,
+          }).catch(() => null);
+          await writeFileToNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/wal/watch-state.json`,
+            content: walContent,
+            contentType: 'application/json; charset=utf-8',
+            keepalive: keepaliveFlag,
+          }).catch(() => null);
+
+          if (!isMidPlaybackKeepOpenTick) {
+            const cleanCatalogForWrite = stripEphemeralMediaUrlForCatalog(nextLiveItems);
+            const catalogContent = JSON.stringify(cleanCatalogForWrite, null, 2);
+            lastBridgeCatalogRawRef.current = catalogContent;
+            await writeFileToNasBridge({
               ...bridgeTarget,
               targetPath: `${backendRoot}/config/catalog.json`,
               content: catalogContent,
               contentType: 'application/json; charset=utf-8',
-            }).catch(() => null),
-            writeFileToNasBridge({
-              ...bridgeTarget,
-              targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
-              content: historyContent,
-              contentType: 'application/json; charset=utf-8',
-            }).catch(() => null),
-            writeFileToNasBridge({
-              ...bridgeTarget,
-              targetPath: `${backendRoot}/wal/watch-state.json`,
-              content: walContent,
-              contentType: 'application/json; charset=utf-8',
-            }).catch(() => null),
-          ];
-          if (!isMidPlaybackKeepOpenTick) {
-            await Promise.allSettled(writeJobs);
-          } else {
-            void Promise.allSettled(writeJobs);
+            }).catch(() => null);
           }
           notifyBridgePeers(
             'bridge:watch_updated',
@@ -7862,7 +7907,7 @@ export default function App() {
               historyRecord: updatedHistory.find((h) => h.mediaId === mediaId) ?? targetHistoryRec,
               walEvent,
             },
-            { keepalive: Boolean(options?.keepalive), roomKey }
+            { keepalive: keepaliveFlag, roomKey }
           );
         }
         return;
@@ -10413,7 +10458,12 @@ export default function App() {
           folders: scanCfg.selectedFolders,
         });
         if (scanRes.ok) {
-          const bridgeUsername = currentBuf?.user?.username || user?.username || 'admin';
+          const bridgeUsername =
+            user?.username ||
+            currentUsernameRef.current ||
+            currentBuf?.user?.username ||
+            readStoredSession()?.user?.username ||
+            'admin';
           const safePreUser =
             bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
           const [remotePreCatalogRes, remotePreHistPrimary, remotePreWalRes] = await Promise.all([
@@ -10576,10 +10626,20 @@ export default function App() {
             markMissingAsDeleted: true,
             removedItems: reconciledScan.removedItems,
           });
-          const updatedHistory = saveLocalBridgeWatchHistory(
-            mergeBridgeWatchHistoryRecords(scanHistorySynced, preRemoteHistory),
-            bridgeUsername
+          let mergedScanHistory = mergeBridgeWatchHistoryRecords(
+            preRemoteHistory,
+            scanHistorySynced
           );
+          if (remotePreWalRes?.ok && remotePreWalRes.content) {
+            const walAppliedScan = mergeBridgeWalEventsIntoHistory(
+              remotePreWalRes.content,
+              mergedScanHistory,
+              cleanMerged,
+              { username: bridgeUsername }
+            );
+            mergedScanHistory = walAppliedScan.history;
+          }
+          const updatedHistory = saveLocalBridgeWatchHistory(mergedScanHistory, bridgeUsername);
           cleanMerged = applyBridgeHistoryWatchStateToItems(
             applyBridgeHistoryRatingsToItems(cleanMerged, updatedHistory),
             updatedHistory

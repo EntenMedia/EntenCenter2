@@ -981,6 +981,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const autoFinishedPathRef = useRef<string | null>(null);
   const completed95KeyRef = useRef<string | null>(null);
   const lastFlushedClockMinRef = useRef<number>(-1);
+  const lastFlushedAbsSecRef = useRef<number>(-1);
   const onSyncProgressRef = useRef(onSyncProgress);
   onSyncProgressRef.current = onSyncProgress;
   const itemRef = useRef(item);
@@ -1139,6 +1140,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         completed95KeyRef.current = curKey;
         const totalMins = resolveCompletedSyncMinutes(curItem, effectiveDurSec);
         lastFlushedClockMinRef.current = totalMins;
+        lastFlushedAbsSecRef.current = Math.max(lastFlushedAbsSecRef.current, Math.floor(absSec));
         void onSyncProgressRef.current(
           curItem.id,
           totalMins,
@@ -1172,9 +1174,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (curItem.kind === 'image' || curItem.kind === 'other') return;
       const keepPlayerOpen = options?.closing ? false : true;
       if (maybeCheck95Completion(absSec, undefined, { keepPlayerOpen, keepalive })) return;
-      const curMin = absSec >= 60 ? Math.floor(absSec / 60) : absSec >= 20 ? 1 : 0;
-      if (curMin >= 1 && (curMin !== lastFlushedClockMinRef.current || options?.closing)) {
+      const minThresholdSec = options?.closing || keepalive ? 10 : 20;
+      const curMin = absSec >= 60 ? Math.floor(absSec / 60) : absSec >= minThresholdSec ? 1 : 0;
+      const movedEnoughWhileKeepalive =
+        keepalive && Math.abs(absSec - lastFlushedAbsSecRef.current) >= 10;
+      if (
+        curMin >= 1 &&
+        (curMin !== lastFlushedClockMinRef.current || options?.closing || movedEnoughWhileKeepalive)
+      ) {
         lastFlushedClockMinRef.current = curMin;
+        lastFlushedAbsSecRef.current = Math.floor(absSec);
         void onSyncProgressRef.current(curItem.id, curMin, false, {
           keepPlayerOpen,
           season: curItem.currentEpisode?.season,

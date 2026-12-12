@@ -5542,7 +5542,7 @@ app.get('/api/nas/session', requireNasAuth, (req: AuthedRequest, res: Response) 
 });
 
 // NAS Auth: Login (if no admin exists yet on the NAS, the first logging-in user becomes Admin)
-app.post('/api/nas/login', (req: Request, res: Response) => {
+app.post('/api/nas/login', async (req: Request, res: Response) => {
   const { username, password } = req.body as { username?: string; password?: string };
   if (!username || !password) {
     res.status(400).json({ error: 'Bitte Name und Passwort eingeben.' });
@@ -5572,6 +5572,11 @@ app.post('/api/nas/login', (req: Request, res: Response) => {
     writeJsonAtomic('users.json', users);
     appendWal('FIRST_LOGIN_ADMIN_ASSIGNED', cleanUser, {});
   }
+
+  await Promise.race([
+    syncPhysicalNasToServerIfConfigured(cleanUser, { force: true }).catch(() => false),
+    new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+  ]);
 
   const profileFolder = ensureUserProfileFolder(cleanUser, user);
   appendWal('USER_LOGIN', cleanUser, {
@@ -6745,20 +6750,36 @@ function buildNasEpisodesForSeries(
 }
 
 // NAS Library + Watch States
-app.get('/api/nas/library', requireNasAuth, (req: AuthedRequest, res: Response) => {
+app.get('/api/nas/library', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
+  const userKey = username.trim().toLowerCase();
+  if (req.query.sync === '1') {
+    await Promise.race([
+      syncPhysicalNasToServerIfConfigured(username, { force: false }).catch(() => false),
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  }
   const catalog = readJsonFileReadonly<NasLibraryRecord[]>('catalog.json', []);
   const history = readJsonFileReadonly<{ watches: WatchHistoryEntry[] }>('history.json', {
     watches: [],
   });
   const watchlist = readJsonFileReadonly<WatchlistStore>('watchlist.json', { users: {} });
-  const userWatchlistSet = new Set(watchlist.users[username] ?? []);
+  const userWatchlistSet = new Set(watchlist.users[username] ?? watchlist.users[userKey] ?? []);
   const userRatingsMap = getUserRatingsMap(username);
 
   const userHistoryMap = new Map<string, WatchHistoryEntry>();
   for (const w of history.watches) {
-    if (w.username === username) {
-      userHistoryMap.set(w.mediaId, w);
+    if (w.username.trim().toLowerCase() === userKey) {
+      const existing = userHistoryMap.get(w.mediaId);
+      if (!existing) {
+        userHistoryMap.set(w.mediaId, w);
+      } else {
+        const existingTs = Date.parse(existing.updatedAt || existing.lastWatchedAt || '') || 0;
+        const nextTs = Date.parse(w.updatedAt || w.lastWatchedAt || '') || 0;
+        if (nextTs >= existingTs) {
+          userHistoryMap.set(w.mediaId, w);
+        }
+      }
     }
   }
 
@@ -23973,6 +23994,7 @@ function resolveConfiguredPhysicalNasTarget(username: string): PhysicalNasTarget
 
 interface RemoteBridgeWatchRecordPayload {
   mediaId: string;
+  tmdbId?: number;
   title: string;
   originalTitle?: string;
   mediaType: MediaKind;
@@ -23994,6 +24016,7 @@ interface RemoteBridgeWatchRecordPayload {
   deletedFromNas?: boolean;
   updatedAt?: string;
   nasPath?: string;
+  episodePaths?: string[];
   synopsis?: string;
   director?: string;
   studio?: string;
@@ -24009,22 +24032,353 @@ interface RemoteBridgeWatchRecordPayload {
   userRatedAt?: string | null;
 }
 
-const physicalNasSyncInFlightByUser = new Map<string, Promise<void>>();
+const physicalNasSyncInFlightByUser = new Map<string, Promise<boolean>>();
+const physicalNasPullLastAtByUser = new Map<string, number>();
+
+function normalizeServerNasPathVariants(raw?: string): string[] {
+  if (!raw || typeof raw !== 'string') return [];
+  let clean = raw
+    .trim()
+    .replace(/^smb:\/\/[^/]+/i, '')
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/');
+  if (!clean) return [];
+  if (!clean.startsWith('/')) clean = `/${clean}`;
+  if (clean.length > 1) clean = clean.replace(/\/+$/, '');
+  const lower = clean.toLowerCase();
+  const variants = [lower];
+  if (lower.startsWith('/fritz.nas/')) {
+    const stripped = lower.slice('/fritz.nas'.length);
+    if (stripped.length > 1) variants.push(stripped);
+  }
+  return variants;
+}
+
+function extractServerSeriesDirKeys(nasPath?: string, kind?: string): string[] {
+  if (kind && kind !== 'series') return [];
+  const keys: string[] = [];
+  for (const variant of normalizeServerNasPathVariants(nasPath)) {
+    let dir = variant;
+    if (/\.[a-z0-9]{2,5}$/i.test(dir)) {
+      dir = dir.replace(/\/[^/]+$/, '');
+    }
+    dir = dir.replace(/\/(?:staffel|season|s)\s*0*\d{1,3}$/i, '');
+    if (dir && dir !== '/' && dir.length > 2) {
+      keys.push(`sdir:${dir}`);
+    }
+  }
+  return keys;
+}
+
+function normalizeServerTitleMatchKey(title?: string, kind?: string): string {
+  if (!title || typeof title !== 'string') return '';
+  const cleaned = title
+    .toLowerCase()
+    .replace(/\(.*?\)|\[.*?\]/g, ' ')
+    .replace(/[^a-z0-9äöüß]+/gi, ' ')
+    .trim();
+  return cleaned ? `ktn:${kind || ''}:${cleaned}` : '';
+}
+
+function normalizeServerEpKey(rawKey: string, ep?: Partial<EpisodeWatchServerRecord>): string {
+  if (typeof ep?.season === 'number' && typeof ep?.episode === 'number' && ep.season > 0 && ep.episode > 0) {
+    return formatEpisodeKey(ep.season, ep.episode);
+  }
+  const m = /^s0*(\d+)e0*(\d+)$/i.exec(rawKey.trim());
+  if (m) {
+    return formatEpisodeKey(Number(m[1]), Number(m[2]));
+  }
+  return rawKey.trim().toUpperCase();
+}
+
+function serializeServerEpWatches(map?: Record<string, EpisodeWatchServerRecord>): string {
+  if (!map) return '';
+  return Object.entries(map)
+    .map(([k, v]) => [normalizeServerEpKey(k, v), v] as const)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(
+      ([k, v]) =>
+        `${k}:${v?.completed ? 1 : 0}:${v?.watchedWithoutDate ? 1 : 0}:${Math.round(v?.watchedMinutes ?? 0)}:${v?.watchedAt ?? ''}:${v?.updatedAt ?? ''}`
+    )
+    .join('|');
+}
+
+function mergeServerEpisodeWatchesMap(
+  baseMap?: Record<string, EpisodeWatchServerRecord>,
+  incomingMap?: Record<string, EpisodeWatchServerRecord>
+): Record<string, EpisodeWatchServerRecord> | undefined {
+  if (!baseMap && !incomingMap) return undefined;
+  const result: Record<string, EpisodeWatchServerRecord> = {};
+  const addEntry = (rawKey: string, rec: EpisodeWatchServerRecord | undefined, preferIncoming: boolean) => {
+    if (!rec) return;
+    const key = normalizeServerEpKey(rawKey, rec);
+    const prev = result[key];
+    if (!prev) {
+      result[key] = { ...rec };
+      return;
+    }
+    const prevTs = Date.parse(prev.updatedAt || prev.watchedAt || '') || 0;
+    const nextTs = Date.parse(rec.updatedAt || rec.watchedAt || '') || 0;
+    if (nextTs > prevTs || (nextTs === prevTs && preferIncoming && !prev.completed && rec.completed)) {
+      result[key] = {
+        ...prev,
+        ...rec,
+        completed: Boolean(rec.completed ?? prev.completed),
+        watchedMinutes:
+          rec.completed && !prev.completed
+            ? rec.watchedMinutes
+            : nextTs > prevTs
+              ? rec.watchedMinutes
+              : Math.max(prev.watchedMinutes ?? 0, rec.watchedMinutes ?? 0),
+      };
+    } else if (nextTs === prevTs) {
+      result[key] = {
+        ...prev,
+        completed: Boolean(prev.completed || rec.completed),
+        watchedMinutes: Math.max(prev.watchedMinutes ?? 0, rec.watchedMinutes ?? 0),
+        watchedAt: prev.watchedAt ?? rec.watchedAt ?? null,
+        updatedAt: prev.updatedAt || rec.updatedAt,
+      };
+    }
+  };
+  if (baseMap) {
+    for (const [k, v] of Object.entries(baseMap)) addEntry(k, v, false);
+  }
+  if (incomingMap) {
+    for (const [k, v] of Object.entries(incomingMap)) addEntry(k, v, true);
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function mergeRemoteBridgeRecordPair(
+  existing: RemoteBridgeWatchRecordPayload | undefined,
+  incoming: RemoteBridgeWatchRecordPayload
+): { merged: RemoteBridgeWatchRecordPayload; changedExisting: boolean } {
+  if (!existing) {
+    return { merged: incoming, changedExisting: true };
+  }
+  const exTs = Date.parse(existing.updatedAt || existing.timestamp || '') || 0;
+  const inTs = Date.parse(incoming.updatedAt || incoming.timestamp || '') || 0;
+  const incomingNewer = inTs > exTs;
+
+  if (incoming.unwatched && incomingNewer) {
+    return { merged: { ...existing, ...incoming, unwatched: true }, changedExisting: true };
+  }
+
+  const mergedEpWatches = mergeServerEpisodeWatchesMap(existing.episodeWatches, incoming.episodeWatches);
+  const keySet = new Set<string>();
+  for (const k of existing.watchedEpisodeKeys ?? []) keySet.add(normalizeServerEpKey(k));
+  for (const k of incoming.watchedEpisodeKeys ?? []) keySet.add(normalizeServerEpKey(k));
+  if (mergedEpWatches) {
+    for (const [k, ep] of Object.entries(mergedEpWatches)) {
+      if (ep?.completed) keySet.add(normalizeServerEpKey(k, ep));
+    }
+  }
+  const mergedKeys = Array.from(keySet).sort();
+  const baseWinner = incomingNewer ? incoming : existing;
+  const mergedEpisodesWatched = Math.max(
+    existing.episodesWatched ?? 0,
+    incoming.episodesWatched ?? 0,
+    mergedKeys.length
+  );
+  const merged: RemoteBridgeWatchRecordPayload = {
+    ...(incomingNewer ? existing : incoming),
+    ...baseWinner,
+    mediaId: existing.mediaId || incoming.mediaId,
+    tmdbId: existing.tmdbId ?? incoming.tmdbId,
+    nasPath: existing.nasPath || incoming.nasPath,
+    episodePaths:
+      existing.episodePaths && existing.episodePaths.length >= (incoming.episodePaths?.length ?? 0)
+        ? existing.episodePaths
+        : incoming.episodePaths,
+    episodesWatched: mergedEpisodesWatched,
+    watchedEpisodeKeys: mergedKeys.length > 0 ? mergedKeys : undefined,
+    episodeWatches: mergedEpWatches,
+    watchedExternalSeasons: baseWinner.watchedExternalSeasons ?? existing.watchedExternalSeasons ?? incoming.watchedExternalSeasons,
+    unwatched: incomingNewer ? Boolean(incoming.unwatched) : Boolean(existing.unwatched),
+    updatedAt:
+      (incomingNewer ? incoming.updatedAt : existing.updatedAt) ||
+      incoming.updatedAt ||
+      existing.updatedAt ||
+      new Date().toISOString(),
+  };
+
+  const changedExisting =
+    incomingNewer ||
+    merged.episodesWatched !== existing.episodesWatched ||
+    (merged.watchedEpisodeKeys?.length ?? 0) !== (existing.watchedEpisodeKeys?.length ?? 0) ||
+    serializeServerEpWatches(merged.episodeWatches) !== serializeServerEpWatches(existing.episodeWatches);
+
+  return { merged, changedExisting };
+}
+
+function buildServerCatalogMatcher(catalog: NasLibraryRecord[]) {
+  const byId = new Map<string, NasLibraryRecord>();
+  const byPath = new Map<string, NasLibraryRecord>();
+  const bySeriesDir = new Map<string, NasLibraryRecord>();
+  const byTmdb = new Map<string, NasLibraryRecord>();
+  const byTitle = new Map<string, NasLibraryRecord>();
+
+  for (const item of catalog) {
+    byId.set(item.id, item);
+    for (const pv of normalizeServerNasPathVariants(item.nasPath)) {
+      if (!byPath.has(pv)) byPath.set(pv, item);
+    }
+    if (Array.isArray(item.episodes)) {
+      for (const ep of item.episodes) {
+        for (const epv of normalizeServerNasPathVariants(ep.nasPath)) {
+          if (!byPath.has(epv)) byPath.set(epv, item);
+        }
+      }
+    }
+    for (const sk of extractServerSeriesDirKeys(item.nasPath, item.kind)) {
+      if (!bySeriesDir.has(sk)) bySeriesDir.set(sk, item);
+    }
+    if (item.tmdbId && item.tmdbId > 0) {
+      const tk = `${item.kind}:${item.tmdbId}`;
+      if (!byTmdb.has(tk)) byTmdb.set(tk, item);
+    }
+    const titleKey = normalizeServerTitleMatchKey(item.title, item.kind);
+    if (titleKey && !byTitle.has(titleKey)) byTitle.set(titleKey, item);
+    if (item.originalTitle) {
+      const origKey = normalizeServerTitleMatchKey(item.originalTitle, item.kind);
+      if (origKey && !byTitle.has(origKey)) byTitle.set(origKey, item);
+    }
+  }
+
+  return (rem: {
+    mediaId?: string;
+    nasPath?: string;
+    episodePaths?: string[];
+    tmdbId?: number;
+    title?: string;
+    originalTitle?: string;
+    mediaType?: string;
+  }): NasLibraryRecord | undefined => {
+    if (rem.mediaId && byId.has(rem.mediaId)) return byId.get(rem.mediaId);
+    for (const pv of normalizeServerNasPathVariants(rem.nasPath)) {
+      const found = byPath.get(pv);
+      if (found) return found;
+    }
+    if (Array.isArray(rem.episodePaths)) {
+      for (const epPath of rem.episodePaths) {
+        for (const pv of normalizeServerNasPathVariants(epPath)) {
+          const found = byPath.get(pv);
+          if (found) return found;
+        }
+      }
+    }
+    for (const sk of extractServerSeriesDirKeys(rem.nasPath, rem.mediaType)) {
+      const found = bySeriesDir.get(sk);
+      if (found) return found;
+    }
+    if (rem.tmdbId && rem.tmdbId > 0) {
+      const found = byTmdb.get(`${rem.mediaType || ''}:${rem.tmdbId}`);
+      if (found) return found;
+    }
+    const tk = normalizeServerTitleMatchKey(rem.title, rem.mediaType);
+    if (tk && byTitle.has(tk)) return byTitle.get(tk);
+    if (rem.originalTitle) {
+      const ok = normalizeServerTitleMatchKey(rem.originalTitle, rem.mediaType);
+      if (ok && byTitle.has(ok)) return byTitle.get(ok);
+    }
+    return undefined;
+  };
+}
+
+function buildPayloadFromWalEvent(
+  ev: Record<string, unknown>,
+  matchedCat?: NasLibraryRecord
+): RemoteBridgeWatchRecordPayload | null {
+  const hr =
+    ev.historyRecord && typeof ev.historyRecord === 'object'
+      ? (ev.historyRecord as Partial<RemoteBridgeWatchRecordPayload>)
+      : null;
+  const mediaId = String(hr?.mediaId || ev.mediaId || matchedCat?.id || '').trim();
+  const title = String(hr?.title || ev.title || matchedCat?.title || '').trim();
+  if (!mediaId && !title) return null;
+
+  const updatedAt = String(
+    hr?.updatedAt || ev.updatedAt || ev.timestamp || new Date().toISOString()
+  );
+  const mediaType = (hr?.mediaType || ev.kind || matchedCat?.kind || 'movie') as MediaKind;
+  if (hr && hr.title) {
+    return {
+      ...hr,
+      mediaId: matchedCat?.id ?? mediaId,
+      tmdbId: hr.tmdbId ?? (typeof ev.tmdbId === 'number' ? ev.tmdbId : matchedCat?.tmdbId),
+      title: matchedCat?.title ?? hr.title,
+      mediaType,
+      genre: hr.genre ?? matchedCat?.genre ?? 'Allgemein',
+      year: hr.year ?? matchedCat?.year ?? new Date().getFullYear(),
+      watchedMinutes: Number(hr.watchedMinutes ?? ev.watchedMinutes ?? 0),
+      episodesWatched: Number(hr.episodesWatched ?? ev.episodesWatched ?? 0),
+      timestamp:
+        hr.timestamp !== undefined
+          ? hr.timestamp
+          : hr.watchedWithoutDate
+            ? null
+            : updatedAt,
+      watchedWithoutDate: Boolean(hr.watchedWithoutDate),
+      nasPath: hr.nasPath || (typeof ev.nasPath === 'string' ? ev.nasPath : matchedCat?.nasPath),
+      updatedAt,
+    };
+  }
+
+  const season = typeof ev.season === 'number' && ev.season > 0 ? ev.season : 1;
+  const episode = typeof ev.episode === 'number' && ev.episode > 0 ? ev.episode : 1;
+  const completed = Boolean(ev.completed || (ev.type === 'mark' && ev.watched === true));
+  const unwatched = ev.type === 'mark' && ev.watched === false && ev.scope === 'item';
+  const epKey = mediaType === 'series' ? formatEpisodeKey(season, episode) : undefined;
+  const episodeWatches: Record<string, EpisodeWatchServerRecord> | undefined =
+    epKey && !unwatched
+      ? {
+          [epKey]: {
+            season,
+            episode,
+            watchedMinutes: Math.max(0, Number(ev.watchedMinutes ?? 0)),
+            watchedAt: updatedAt,
+            completed,
+            updatedAt,
+          },
+        }
+      : undefined;
+
+  return {
+    mediaId: matchedCat?.id ?? mediaId,
+    tmdbId: typeof ev.tmdbId === 'number' ? ev.tmdbId : matchedCat?.tmdbId,
+    title: matchedCat?.title ?? title,
+    mediaType,
+    genre: matchedCat?.genre ?? 'Allgemein',
+    year: matchedCat?.year ?? new Date().getFullYear(),
+    watchedMinutes: Math.max(0, Number(ev.watchedMinutes ?? 0)),
+    episodesWatched: unwatched ? 0 : completed || mediaType === 'movie' ? 1 : 0,
+    ...(mediaType === 'series' ? { currentSeason: season, currentEpisode: episode } : {}),
+    ...(epKey && completed ? { watchedEpisodeKeys: [epKey] } : {}),
+    ...(episodeWatches ? { episodeWatches } : {}),
+    timestamp: unwatched ? null : updatedAt,
+    watchedWithoutDate: false,
+    ...(unwatched ? { unwatched: true } : {}),
+    nasPath: typeof ev.nasPath === 'string' ? ev.nasPath : matchedCat?.nasPath,
+    updatedAt,
+  };
+}
 
 async function syncServerWatchHistoryToPhysicalNas(
   username: string,
   walEvent?: Record<string, unknown>,
-  options?: { syncCatalogToo?: boolean }
-): Promise<void> {
+  options?: { syncCatalogToo?: boolean; pullOnly?: boolean }
+): Promise<boolean> {
   const target = resolveConfiguredPhysicalNasTarget(username);
-  if (!target) return;
+  if (!target) return false;
   const userKey = username.trim().toLowerCase();
   const prevInFlight = physicalNasSyncInFlightByUser.get(userKey);
   if (prevInFlight) {
-    await prevInFlight.catch(() => null);
+    await prevInFlight.catch(() => false);
   }
 
-  const task = (async () => {
+  let pulledChanges = false;
+  const task = (async (): Promise<boolean> => {
     const safeBridgeUser = userKey.replace(/[^\w.-]/g, '_') || 'admin';
     const historyFilePath = `${target.backendPath}/config/watch-history-${safeBridgeUser}.json`;
     const walFilePath = `${target.backendPath}/wal/watch-state.json`;
@@ -24033,11 +24387,7 @@ async function syncServerWatchHistoryToPhysicalNas(
     const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
     const ratingsMap = getUserRatingsMap(username);
     const catalogById = new Map(catalog.map((c) => [c.id, c]));
-    const catalogByPath = new Map(
-      catalog
-        .filter((c) => Boolean(c.nasPath))
-        .map((c) => [c.nasPath!.trim().replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/').toLowerCase(), c])
-    );
+    const matchCatalog = buildServerCatalogMatcher(catalog);
 
     const serverRecords = new Map<string, RemoteBridgeWatchRecordPayload>();
     for (const w of history.watches) {
@@ -24045,8 +24395,13 @@ async function syncServerWatchHistoryToPhysicalNas(
       const cat = catalogById.get(w.mediaId);
       const rating = ratingsMap.get(w.mediaId);
       const snap = buildWatchHistoryMediaSnapshot(cat ?? w);
+      const episodePaths = cat?.episodes
+        ?.map((ep) => ep.nasPath)
+        .filter((p): p is string => Boolean(p))
+        .slice(0, 60);
       serverRecords.set(w.mediaId, {
         mediaId: w.mediaId,
+        tmdbId: cat?.tmdbId ?? w.tmdbId,
         title: w.title,
         mediaType: w.mediaType,
         genre: cat?.genre ?? w.genre ?? 'Allgemein',
@@ -24065,86 +24420,26 @@ async function syncServerWatchHistoryToPhysicalNas(
         fsk: cat ? normalizeFskLimit(cat.fsk, 0) : normalizeFskLimit(w.fsk, 0),
         deletedFromNas: !cat,
         updatedAt: w.updatedAt || w.lastWatchedAt || new Date().toISOString(),
+        ...(episodePaths && episodePaths.length > 0 ? { episodePaths } : {}),
         ...snap,
         userRating: rating ? normalizeServerStarRating(rating.rating) : null,
         userRatedAt: rating?.ratedAt ?? null,
       });
     }
 
-    // Remote Watch-History lesen und zusammenführen, damit nichts von anderen Geräten verloren geht
-    const remoteRes = await readPhysicalNasFileHelper(target, historyFilePath).catch(() => null);
-    let pulledNewerToServer = false;
+    // Remote Watch-History UND WAL-Events parallel vom physischen NAS lesen und zusammenführen
+    const [remoteRes, existingWalRes] = await Promise.all([
+      readPhysicalNasFileHelper(target, historyFilePath).catch(() => null),
+      readPhysicalNasFileHelper(target, walFilePath).catch(() => null),
+    ]);
+
+    const incomingCandidates: RemoteBridgeWatchRecordPayload[] = [];
     if (remoteRes?.ok && remoteRes.content) {
       try {
         const parsedRemote = JSON.parse(remoteRes.content) as RemoteBridgeWatchRecordPayload[];
         if (Array.isArray(parsedRemote)) {
-          const freshHistory = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
           for (const rem of parsedRemote) {
-            if (!rem || !rem.mediaId || !rem.title) continue;
-            const remNormPath = (rem.nasPath || '').trim().replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/').toLowerCase();
-            const matchedCat = catalogById.get(rem.mediaId) ?? (remNormPath ? catalogByPath.get(remNormPath) : undefined);
-            const effectiveId = matchedCat?.id ?? rem.mediaId;
-            const localRec = serverRecords.get(effectiveId);
-            const remTs = Date.parse(rem.updatedAt || rem.timestamp || '') || 0;
-            const locTs = localRec ? Date.parse(localRec.updatedAt || localRec.timestamp || '') || 0 : 0;
-            if (!localRec || remTs > locTs) {
-              serverRecords.set(effectiveId, { ...rem, mediaId: effectiveId });
-              if (matchedCat && !rem.unwatched) {
-                const idx = freshHistory.watches.findIndex(
-                  (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === effectiveId
-                );
-                const mergedEpWatches: Record<string, EpisodeWatchServerRecord> | undefined =
-                  rem.episodeWatches
-                    ? {
-                        ...(idx >= 0 ? freshHistory.watches[idx].episodeWatches ?? {} : {}),
-                        ...rem.episodeWatches,
-                      }
-                    : idx >= 0
-                      ? freshHistory.watches[idx].episodeWatches
-                      : undefined;
-                const watchedKeys = Array.from(
-                  new Set([
-                    ...(idx >= 0 ? freshHistory.watches[idx].watchedEpisodeKeys ?? [] : []),
-                    ...(rem.watchedEpisodeKeys ?? []),
-                  ])
-                );
-                const nextServerEntry: WatchHistoryEntry = {
-                  ...(idx >= 0 ? freshHistory.watches[idx] : {}),
-                  username,
-                  mediaId: effectiveId,
-                  tmdbId: matchedCat.tmdbId,
-                  title: matchedCat.title,
-                  mediaType: matchedCat.kind,
-                  genre: matchedCat.genre,
-                  watchedMinutes: rem.watchedMinutes ?? 0,
-                  episodesWatched: Math.max(rem.episodesWatched ?? 0, watchedKeys.length),
-                  currentSeason: rem.currentSeason,
-                  currentEpisode: rem.currentEpisode,
-                  currentEpisodeTitle: rem.currentEpisodeTitle,
-                  ...(watchedKeys.length > 0 ? { watchedEpisodeKeys: watchedKeys } : {}),
-                  ...(mergedEpWatches ? { episodeWatches: mergedEpWatches } : {}),
-                  lastWatchedAt: rem.timestamp,
-                  watchedWithoutDate: Boolean(rem.watchedWithoutDate),
-                  updatedAt: rem.updatedAt || new Date().toISOString(),
-                  year: matchedCat.year,
-                  coverKey: matchedCat.coverKey,
-                  coverUrl: matchedCat.customCoverUrl || matchedCat.coverUrl || rem.coverUrl,
-                  fsk: normalizeFskLimit(matchedCat.fsk, 0),
-                  ...buildWatchHistoryMediaSnapshot(matchedCat),
-                };
-                if (idx >= 0) {
-                  freshHistory.watches[idx] = nextServerEntry;
-                } else {
-                  freshHistory.watches.push(nextServerEntry);
-                }
-                pulledNewerToServer = true;
-              }
-            }
-          }
-          if (pulledNewerToServer) {
-            writeJsonAtomic('history.json', freshHistory);
-            bumpNasSyncRevision('history', username);
-            broadcastNasStatus('nas:history_updated', username);
+            if (rem && (rem.mediaId || rem.title)) incomingCandidates.push(rem);
           }
         }
       } catch {
@@ -24152,24 +24447,127 @@ async function syncServerWatchHistoryToPhysicalNas(
       }
     }
 
+    let walEvents: Array<Record<string, unknown>> = [];
+    if (existingWalRes?.ok && existingWalRes.content) {
+      try {
+        const parsedWal = JSON.parse(existingWalRes.content);
+        if (Array.isArray(parsedWal)) {
+          walEvents = parsedWal;
+        } else if (parsedWal && typeof parsedWal === 'object') {
+          walEvents = [parsedWal as Record<string, unknown>];
+        }
+      } catch {
+        walEvents = [];
+      }
+    }
+
+    for (const ev of walEvents) {
+      if (!ev || typeof ev !== 'object') continue;
+      const evUser = typeof ev.username === 'string' ? ev.username.trim().toLowerCase() : '';
+      if (evUser && evUser !== safeBridgeUser && evUser !== userKey) continue;
+      const matchedFromEv = matchCatalog({
+        mediaId: String((ev.historyRecord as { mediaId?: string } | undefined)?.mediaId || ev.mediaId || ''),
+        nasPath: String((ev.historyRecord as { nasPath?: string } | undefined)?.nasPath || ev.nasPath || ''),
+        tmdbId:
+          typeof (ev.historyRecord as { tmdbId?: number } | undefined)?.tmdbId === 'number'
+            ? (ev.historyRecord as { tmdbId?: number }).tmdbId
+            : typeof ev.tmdbId === 'number'
+              ? ev.tmdbId
+              : undefined,
+        title: String((ev.historyRecord as { title?: string } | undefined)?.title || ev.title || ''),
+        mediaType: String((ev.historyRecord as { mediaType?: string } | undefined)?.mediaType || ev.kind || ''),
+      });
+      const candidate = buildPayloadFromWalEvent(ev, matchedFromEv);
+      if (candidate) incomingCandidates.push(candidate);
+    }
+
+    if (incomingCandidates.length > 0) {
+      const freshHistory = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+      for (const rem of incomingCandidates) {
+        const matchedCat = matchCatalog(rem);
+        const effectiveId = matchedCat?.id ?? rem.mediaId;
+        if (!effectiveId) continue;
+        const localRec = serverRecords.get(effectiveId);
+        const { merged, changedExisting } = mergeRemoteBridgeRecordPair(localRec, {
+          ...rem,
+          mediaId: effectiveId,
+        });
+        serverRecords.set(effectiveId, merged);
+
+        if (changedExisting && matchedCat) {
+          const idx = freshHistory.watches.findIndex(
+            (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === effectiveId
+          );
+          if (merged.unwatched) {
+            if (idx >= 0) {
+              freshHistory.watches.splice(idx, 1);
+              pulledChanges = true;
+            }
+          } else {
+            const existingServerEntry = idx >= 0 ? freshHistory.watches[idx] : undefined;
+            const mergedEpWatches = mergeServerEpisodeWatchesMap(
+              existingServerEntry?.episodeWatches,
+              merged.episodeWatches
+            );
+            const watchedKeys = Array.from(
+              new Set([
+                ...(existingServerEntry?.watchedEpisodeKeys ?? []).map((k) => normalizeServerEpKey(k)),
+                ...(merged.watchedEpisodeKeys ?? []).map((k) => normalizeServerEpKey(k)),
+                ...Object.entries(mergedEpWatches ?? {})
+                  .filter(([, ep]) => ep?.completed)
+                  .map(([k, ep]) => normalizeServerEpKey(k, ep)),
+              ])
+            );
+            const nextServerEntry: WatchHistoryEntry = {
+              ...(existingServerEntry ?? {}),
+              username,
+              mediaId: effectiveId,
+              tmdbId: matchedCat.tmdbId,
+              title: matchedCat.title,
+              mediaType: matchedCat.kind,
+              genre: matchedCat.genre,
+              watchedMinutes: merged.watchedMinutes ?? 0,
+              episodesWatched: Math.max(merged.episodesWatched ?? 0, watchedKeys.length),
+              currentSeason: merged.currentSeason,
+              currentEpisode: merged.currentEpisode,
+              currentEpisodeTitle: merged.currentEpisodeTitle,
+              ...(watchedKeys.length > 0 ? { watchedEpisodeKeys: watchedKeys } : {}),
+              ...(mergedEpWatches ? { episodeWatches: mergedEpWatches } : {}),
+              lastWatchedAt: merged.timestamp,
+              watchedWithoutDate: Boolean(merged.watchedWithoutDate),
+              updatedAt: merged.updatedAt || new Date().toISOString(),
+              year: matchedCat.year,
+              coverKey: matchedCat.coverKey,
+              coverUrl: matchedCat.customCoverUrl || matchedCat.coverUrl || merged.coverUrl,
+              fsk: normalizeFskLimit(matchedCat.fsk, 0),
+              ...buildWatchHistoryMediaSnapshot(matchedCat),
+            };
+            if (idx >= 0) {
+              freshHistory.watches[idx] = nextServerEntry;
+            } else {
+              freshHistory.watches.push(nextServerEntry);
+            }
+            pulledChanges = true;
+          }
+        }
+      }
+      if (pulledChanges) {
+        writeJsonAtomic('history.json', freshHistory, { allowEmptyOverwrite: true, allowShrink: true });
+        bumpNasSyncRevision('history', username);
+        syncUserProfileDataSnapshot(username);
+        broadcastNasStatus('nas:history_updated', username);
+      }
+    }
+
+    physicalNasPullLastAtByUser.set(userKey, Date.now());
+    if (options?.pullOnly) {
+      return pulledChanges;
+    }
+
     const mergedList = Array.from(serverRecords.values());
     await writePhysicalNasFileHelper(target, historyFilePath, JSON.stringify(mergedList, null, 2)).catch(() => null);
 
     if (walEvent) {
-      const existingWalRes = await readPhysicalNasFileHelper(target, walFilePath).catch(() => null);
-      let walEvents: Array<Record<string, unknown>> = [];
-      if (existingWalRes?.ok && existingWalRes.content) {
-        try {
-          const parsedWal = JSON.parse(existingWalRes.content);
-          if (Array.isArray(parsedWal)) {
-            walEvents = parsedWal;
-          } else if (parsedWal && typeof parsedWal === 'object') {
-            walEvents = [parsedWal as Record<string, unknown>];
-          }
-        } catch {
-          walEvents = [];
-        }
-      }
       const latestRecord = serverRecords.get(String(walEvent.mediaId || ''));
       walEvents.push({
         id: `srv_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
@@ -24190,16 +24588,31 @@ async function syncServerWatchHistoryToPhysicalNas(
         JSON.stringify(catalog, null, 2)
       ).catch(() => null);
     }
+    return pulledChanges;
   })();
 
   physicalNasSyncInFlightByUser.set(userKey, task);
   try {
-    await task;
+    return await task;
   } finally {
     if (physicalNasSyncInFlightByUser.get(userKey) === task) {
       physicalNasSyncInFlightByUser.delete(userKey);
     }
   }
+}
+
+async function syncPhysicalNasToServerIfConfigured(
+  username: string,
+  options?: { force?: boolean }
+): Promise<boolean> {
+  const userKey = username.trim().toLowerCase();
+  if (!options?.force) {
+    const lastAt = physicalNasPullLastAtByUser.get(userKey) ?? 0;
+    if (Date.now() - lastAt < 8000) {
+      return false;
+    }
+  }
+  return syncServerWatchHistoryToPhysicalNas(username, undefined, { pullOnly: true });
 }
 
 interface BridgeSyncRelayEvent {
