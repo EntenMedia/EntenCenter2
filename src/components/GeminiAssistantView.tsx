@@ -12,6 +12,7 @@ import {
 import { DEFAULT_ASSISTANT_AVATAR_URL } from '../data/coverAssets';
 import { AssistantAvatarImage } from './AssistantAvatarImage';
 import { ChatMessage, GeminiModelId } from '../types/marcente';
+import { useDeviceDisplay } from '../lib/deviceDisplay';
 
 interface GeminiAssistantViewProps {
   initialTab?: 'chat' | 'vision';
@@ -100,6 +101,8 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
   initialTab = 'chat',
   assistantAvatarUrl = DEFAULT_ASSISTANT_AVATAR_URL,
 }) => {
+  const displayInfo = useDeviceDisplay();
+  const isCompactTv = displayInfo.isTv && displayInfo.tvScaleTier === 'compact';
   const [activeTab, setActiveTab] = useState<'chat' | 'vision'>(initialTab);
 
   // Multi-Turn Chat State
@@ -335,65 +338,83 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
   };
 
   return (
-    <div className="space-y-6">
+    <div className={displayInfo.isTv ? (isCompactTv ? 'space-y-2.5' : 'space-y-4') : 'space-y-6'}>
       {/* Modus-Umschalter */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-1 p-1 bg-[#121722] border border-slate-800/80 rounded-lg">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-[#121722] border border-slate-800/80 rounded-lg max-w-full">
           <button
             type="button"
             onClick={() => setActiveTab('chat')}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-2 whitespace-nowrap ${
+            className={`${
+              isCompactTv ? 'px-3 py-1.5 text-xs' : 'px-3.5 py-1.5 text-xs'
+            } font-medium rounded-md transition-colors flex items-center gap-2 whitespace-nowrap ${
               activeTab === 'chat'
                 ? 'bg-amber-400 text-slate-950'
                 : 'text-slate-400 hover:text-white'
             }`}
           >
-            <MessageSquare className="w-3.5 h-3.5" />
+            <MessageSquare className="w-3.5 h-3.5 shrink-0" />
             <span>Enten-Assistent (Multi-Turn Chat)</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('vision')}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors flex items-center gap-2 whitespace-nowrap ${
+            className={`${
+              isCompactTv ? 'px-3 py-1.5 text-xs' : 'px-3.5 py-1.5 text-xs'
+            } font-medium rounded-md transition-colors flex items-center gap-2 whitespace-nowrap ${
               activeTab === 'vision'
                 ? 'bg-amber-400 text-slate-950'
                 : 'text-slate-400 hover:text-white'
             }`}
           >
-            <ImageIcon className="w-3.5 h-3.5" />
+            <ImageIcon className="w-3.5 h-3.5 shrink-0" />
             <span>Cover &amp; Bild-Scanner (gemini-4-argon)</span>
           </button>
         </div>
       </div>
 
       {activeTab === 'chat' ? (
-        <div className="bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden flex flex-col h-[640px]">
+        <div
+          className={`bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden flex flex-col ${
+            displayInfo.isTv
+              ? isCompactTv
+                ? 'h-[calc(min(100dvh,var(--app-vh,100dvh))-10.25rem-2*var(--app-tv-overscan-y,0px)-2*var(--app-bottom-clearance,0px))] min-h-[250px]'
+                : 'h-[calc(min(100dvh,var(--app-vh,100dvh))-12rem-2*var(--app-tv-overscan-y,0px)-2*var(--app-bottom-clearance,0px))] min-h-[340px]'
+              : 'h-[min(640px,calc(min(100dvh,var(--app-vh,100dvh))-11.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px)))] min-h-[340px]'
+          }`}
+        >
           {/* Chat Header mit Modellwahl */}
-          <div className="px-5 py-3.5 bg-[#0F141E] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-3">
+          <div
+            className={`${
+              isCompactTv ? 'px-3.5 py-2 gap-2.5' : 'px-5 py-3 gap-3'
+            } bg-[#0F141E] border-b border-slate-800/80 flex flex-wrap items-center justify-between`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
               <AssistantAvatarImage
                 src={assistantAvatarUrl}
                 alt="EntenCenter Enten-Assistent"
-                sizePx={36}
-                className="w-9 h-9 rounded-lg object-cover border border-slate-700 shrink-0"
+                sizePx={isCompactTv ? 32 : 36}
+                className={`${
+                  isCompactTv ? 'w-8 h-8' : 'w-9 h-9'
+                } rounded-lg object-cover border border-slate-700 shrink-0`}
               />
-              <div>
-                <h3 className="font-display text-sm font-semibold text-white">
+              <div className="min-w-0">
+                <h3 className="font-display text-sm font-semibold text-white truncate">
                   EntenCenter Enten-Assistent
                 </h3>
-                <p className="text-xs text-slate-400">
+                <p className="text-xs text-slate-400 truncate">
                   Architektur-, Kotlin/Python- &amp; DE-Serien-Berater
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              <label className="flex items-center gap-2 text-xs text-slate-400">
-                <span>Modell:</span>
+            <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+              <label className="flex items-center gap-2 text-xs text-slate-400 min-w-0 max-w-full">
+                <span className="shrink-0">Modell:</span>
                 <select
                   value={selectedModel}
                   onChange={(e) => setSelectedModel(e.target.value as GeminiModelId)}
-                  className="bg-[#0B0E14] border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-amber-400"
+                  className="bg-[#0B0E14] border border-slate-700 rounded-md px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none focus:border-amber-400 min-w-0 max-w-[min(22rem,52vw)] truncate"
                 >
                   {MODEL_OPTIONS.map((opt) => (
                     <option key={opt.id} value={opt.id}>
@@ -410,7 +431,7 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
                   setChatError(null);
                 }}
                 title="Verlauf zurücksetzen"
-                className="p-2 rounded-md bg-[#0B0E14] border border-slate-800 text-slate-400 hover:text-white transition-colors"
+                className="p-2 rounded-md bg-[#0B0E14] border border-slate-800 text-slate-400 hover:text-white transition-colors shrink-0"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
@@ -418,7 +439,11 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
           </div>
 
           {/* Scrollbare Nachrichtenliste */}
-          <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          <div
+            className={`flex-1 min-h-[110px] overflow-y-auto ${
+              isCompactTv ? 'p-3.5 space-y-3' : 'p-5 space-y-4'
+            }`}
+          >
             {messages.map((msg) => (
               <div
                 key={msg.id}
@@ -438,7 +463,7 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
                   <span className="tabular-nums">{msg.timestamp}</span>
                 </div>
                 <div
-                  className={`px-4 py-3 rounded-xl text-sm leading-relaxed whitespace-pre-wrap ${
+                  className={`px-4 py-2.5 rounded-xl text-sm leading-relaxed whitespace-pre-wrap ${
                     msg.role === 'user'
                       ? 'bg-amber-400 text-slate-950 font-medium'
                       : 'bg-[#0B0E14] border border-slate-800 text-slate-200'
@@ -468,14 +493,20 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
           </div>
 
           {/* Schnell-Prompts + Eingabefeld */}
-          <div className="p-4 bg-[#0F141E] border-t border-slate-800/80 space-y-3">
-            <div className="flex flex-wrap gap-2">
+          <div
+            className={`${
+              isCompactTv ? 'p-2.5 space-y-2' : 'p-4 space-y-3'
+            } bg-[#0F141E] border-t border-slate-800/80 shrink-0`}
+          >
+            <div className={`flex flex-wrap ${isCompactTv ? 'gap-1.5' : 'gap-2'}`}>
               {STARTER_PROMPTS.map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
                   onClick={() => sendMessage(prompt)}
-                  className="px-3 py-1.5 text-xs bg-[#0B0E14] hover:bg-slate-800 text-slate-300 border border-slate-800 rounded-md transition-colors text-left"
+                  className={`${
+                    isCompactTv ? 'px-2.5 py-1 text-[11px] max-w-full truncate' : 'px-3 py-1.5 text-xs'
+                  } bg-[#0B0E14] hover:bg-slate-800 text-slate-300 border border-slate-800 rounded-md transition-colors text-left`}
                 >
                   {prompt}
                 </button>
@@ -487,7 +518,7 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
                 e.preventDefault();
                 sendMessage();
               }}
-              className="flex items-center gap-2"
+              className="flex items-center gap-2 min-w-0"
             >
               <input
                 type="text"
@@ -498,7 +529,7 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
                     ? 'Höre zu... jetzt sprechen'
                     : 'Frage zur EntenCenter-App, Kotlin, Python oder DE-Serien stellen...'
                 }
-                className="flex-1 px-4 py-2.5 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
+                className="flex-1 min-w-0 px-4 py-2 bg-[#0B0E14] border border-slate-800 rounded-lg text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-400"
               />
               <button
                 type="button"
@@ -540,8 +571,8 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
         </div>
       ) : (
         /* Bildanalyse-Tab (gemini-4-argon) */
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <div className="lg:col-span-5 p-6 bg-[#121722] border border-slate-800/80 rounded-xl space-y-5">
+        <div className={`grid grid-cols-1 lg:grid-cols-12 ${isCompactTv ? 'gap-4' : 'gap-6'} items-start`}>
+          <div className={`lg:col-span-5 ${isCompactTv ? 'p-4 space-y-3.5' : 'p-6 space-y-5'} bg-[#121722] border border-slate-800/80 rounded-xl`}>
             <div>
               <h3 className="font-display text-lg font-semibold text-white">
                 Foto oder Cover hochladen
@@ -603,7 +634,11 @@ export const GeminiAssistantView: React.FC<GeminiAssistantViewProps> = ({
             </button>
           </div>
 
-          <div className="lg:col-span-7 p-6 bg-[#121722] border border-slate-800/80 rounded-xl min-h-[420px]">
+          <div
+            className={`lg:col-span-7 ${isCompactTv ? 'p-4' : 'p-6'} bg-[#121722] border border-slate-800/80 rounded-xl ${
+              displayInfo.isTv ? 'min-h-[260px]' : 'min-h-[420px]'
+            }`}
+          >
             <div className="flex items-center justify-between pb-4 border-b border-slate-800/80 mb-4">
               <h3 className="font-display text-lg font-semibold text-white">
                 Analyse-Ergebnis

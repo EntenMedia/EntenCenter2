@@ -30,6 +30,7 @@ import {
   MISSING_MEDIA_COVER_URL,
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
+import { useDeviceDisplay } from '../lib/deviceDisplay';
 
 interface EntenWrappedModalProps {
   open: boolean;
@@ -379,6 +380,8 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
   onClose,
   onPlayMediaId,
 }) => {
+  const displayInfo = useDeviceDisplay();
+  const isCompactTv = displayInfo.isTv && displayInfo.tvScaleTier === 'compact';
   const [period, setPeriod] = useState<EntenWrappedPeriod>(initialPeriod);
   const [slideIndex, setSlideIndex] = useState(0);
   const [autoAdvance, setAutoAdvance] = useState(true);
@@ -632,7 +635,7 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={`Enten Wrapped · ${summary.periodLabel}`}
-      className="fixed inset-0 z-[95] bg-black/88 backdrop-blur-md flex items-center justify-center p-2 sm:p-6 overflow-y-auto"
+      className="fixed inset-0 z-[95] bg-black/88 backdrop-blur-md flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px)+var(--app-tv-overscan-x,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px)+var(--app-tv-overscan-x,0px))] sm:pl-[calc(1.25rem+var(--app-safe-left,0px)+var(--app-tv-overscan-x,0px))] sm:pr-[calc(1.25rem+var(--app-safe-right,0px)+var(--app-tv-overscan-x,0px))] pt-[calc(0.5rem+var(--app-top-clearance,0px)+var(--app-tv-overscan-y,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] overflow-hidden"
       onClick={onClose}
     >
       <div
@@ -653,7 +656,11 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
           }
         }}
         style={activeTheme.meshStyle}
-        className={`relative w-full max-w-3xl min-h-[540px] sm:min-h-[600px] max-h-[92dvh] rounded-3xl border ${activeTheme.cardBorder} shadow-2xl overflow-hidden flex flex-col text-white transition-all duration-500`}
+        className={`relative w-full ${
+          displayInfo.isTv
+            ? 'max-w-[min(62rem,calc(min(100vw,var(--app-vw,100vw))-1.5rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)-2*var(--app-tv-overscan-x,0px)))] h-[calc(min(100dvh,var(--app-vh,100dvh))-1.25rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px)-2*var(--app-tv-overscan-y,0px))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.25rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px)-2*var(--app-tv-overscan-y,0px))]'
+            : 'max-w-3xl min-h-[min(520px,calc(min(100dvh,var(--app-vh,100dvh))-2rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))]'
+        } rounded-3xl border ${activeTheme.cardBorder} shadow-2xl overflow-hidden flex flex-col text-white transition-all duration-500 box-border`}
       >
         {/* Kuratierte SVG-Hintergrundkunst (Wellen, Ringe & Sternstrahlen) */}
         <svg
@@ -697,7 +704,15 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
         </svg>
 
         {/* Oberer Story-Header: Progress-Balken, Zeitraum-Tabs & Schließen */}
-        <div className="relative z-10 px-4 sm:px-6 pt-4 pb-3 space-y-3 border-b border-white/10 bg-black/25 backdrop-blur-sm">
+        <div
+          className={`relative z-10 ${
+            displayInfo.isTv
+              ? isCompactTv
+                ? 'px-4 pt-2.5 pb-2 space-y-1.5'
+                : 'px-6 pt-3.5 pb-2.5 space-y-2'
+              : 'px-4 sm:px-6 pt-4 pb-3 space-y-3'
+          } border-b border-white/10 bg-black/25 backdrop-blur-sm shrink-0`}
+        >
           {/* 6-teilige Story-Leiste */}
           <div className="grid grid-cols-6 gap-1.5" aria-label="Rückblick-Fortschritt">
             {SLIDE_THEMES.map((s, idx) => (
@@ -782,19 +797,40 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
         </div>
 
         {/* Hauptbühne der aktuellen Story-Folie */}
-        <div className="relative z-10 flex-1 overflow-y-auto px-5 sm:px-8 py-6 flex flex-col justify-center">
+        <div
+          className={`relative z-10 flex-1 min-h-0 overflow-y-auto ${
+            displayInfo.isTv
+              ? isCompactTv
+                ? 'px-4 sm:px-6 py-3'
+                : 'px-6 sm:px-8 py-4'
+              : 'px-5 sm:px-8 py-6'
+          } flex flex-col`}
+        >
+          <div className="my-auto w-full">
           {slideIndex === 0 && (
-            <div className="space-y-6">
+            <div className={isCompactTv ? 'space-y-3.5' : displayInfo.isTv ? 'space-y-4' : 'space-y-6'}>
               <div>
                 <p className={`text-xs font-mono uppercase tracking-wider ${activeTheme.accentText}`}>
                   {activeTheme.eyebrow}
                 </p>
-                <h2 className="font-display text-3xl sm:text-5xl font-extrabold text-white tracking-tight mt-2 tabular-nums">
+                <h2
+                  className={`font-display ${
+                    isCompactTv
+                      ? 'text-2xl sm:text-3xl mt-1'
+                      : displayInfo.isTv
+                        ? 'text-3xl sm:text-4xl mt-1.5'
+                        : 'text-3xl sm:text-5xl mt-2'
+                  } font-extrabold text-white tracking-tight tabular-nums`}
+                >
                   {summary.totalMinutes > 0
                     ? `${formatHoursDecimal(summary.totalMinutes)} Stunden`
                     : 'Noch kein Eintrag'}
                 </h2>
-                <p className="text-sm sm:text-base text-slate-200 mt-2 max-w-xl">
+                <p
+                  className={`${
+                    isCompactTv ? 'text-xs sm:text-sm mt-1' : 'text-sm sm:text-base mt-2'
+                  } text-slate-200 max-w-xl`}
+                >
                   {summary.totalMinutes > 0
                     ? `In diesem ${summary.periodLabel} lief dein Heimkino insgesamt ${summary.totalMinutes.toLocaleString(
                         'de-DE'
@@ -803,13 +839,13 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div className="p-4 rounded-2xl bg-black/45 border border-white/12 backdrop-blur-sm">
+              <div className={`grid grid-cols-2 sm:grid-cols-4 ${isCompactTv ? 'gap-2.5' : 'gap-3'}`}>
+                <div className={`${isCompactTv ? 'p-3' : 'p-4'} rounded-2xl bg-black/45 border border-white/12 backdrop-blur-sm`}>
                   <div className="flex items-center gap-1.5 text-xs text-slate-300">
                     <Film className="w-3.5 h-3.5 text-amber-400" />
                     <span>Filme</span>
                   </div>
-                  <p className="font-display text-2xl font-bold text-white mt-1.5 tabular-nums">
+                  <p className={`font-display ${isCompactTv ? 'text-xl mt-1' : 'text-2xl mt-1.5'} font-bold text-white tabular-nums`}>
                     {summary.moviesCount}
                   </p>
                   <p className="text-[11px] font-mono text-slate-400 tabular-nums">
@@ -817,12 +853,12 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
                   </p>
                 </div>
 
-                <div className="p-4 rounded-2xl bg-black/45 border border-white/12 backdrop-blur-sm">
+                <div className={`${isCompactTv ? 'p-3' : 'p-4'} rounded-2xl bg-black/45 border border-white/12 backdrop-blur-sm`}>
                   <div className="flex items-center gap-1.5 text-xs text-slate-300">
                     <Tv className="w-3.5 h-3.5 text-sky-400" />
                     <span>Serienfolgen</span>
                   </div>
-                  <p className="font-display text-2xl font-bold text-white mt-1.5 tabular-nums">
+                  <p className={`font-display ${isCompactTv ? 'text-xl mt-1' : 'text-2xl mt-1.5'} font-bold text-white tabular-nums`}>
                     {summary.episodesCount}
                   </p>
                   <p className="text-[11px] font-mono text-slate-400 tabular-nums">
@@ -830,12 +866,12 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
                   </p>
                 </div>
 
-                <div className="p-4 rounded-2xl bg-black/45 border border-white/12 backdrop-blur-sm">
+                <div className={`${isCompactTv ? 'p-3' : 'p-4'} rounded-2xl bg-black/45 border border-white/12 backdrop-blur-sm`}>
                   <div className="flex items-center gap-1.5 text-xs text-slate-300">
                     <Calendar className="w-3.5 h-3.5 text-emerald-400" />
                     <span>Aktive Tage</span>
                   </div>
-                  <p className="font-display text-2xl font-bold text-white mt-1.5 tabular-nums">
+                  <p className={`font-display ${isCompactTv ? 'text-xl mt-1' : 'text-2xl mt-1.5'} font-bold text-white tabular-nums`}>
                     {summary.activeDays}
                   </p>
                   <p className="text-[11px] font-mono text-slate-400 tabular-nums">
@@ -843,12 +879,12 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
                   </p>
                 </div>
 
-                <div className="p-4 rounded-2xl bg-black/45 border border-white/12 backdrop-blur-sm">
+                <div className={`${isCompactTv ? 'p-3' : 'p-4'} rounded-2xl bg-black/45 border border-white/12 backdrop-blur-sm`}>
                   <div className="flex items-center gap-1.5 text-xs text-slate-300">
                     <Flame className="w-3.5 h-3.5 text-orange-400" />
                     <span>Längste Serie</span>
                   </div>
-                  <p className="font-display text-2xl font-bold text-white mt-1.5 tabular-nums">
+                  <p className={`font-display ${isCompactTv ? 'text-xl mt-1' : 'text-2xl mt-1.5'} font-bold text-white tabular-nums`}>
                     {summary.longestStreakDays} Tage
                   </p>
                   <p className="text-[11px] font-mono text-slate-400 tabular-nums">
@@ -862,29 +898,33 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
           )}
 
           {slideIndex === 1 && (
-            <div className="space-y-6">
+            <div className={isCompactTv ? 'space-y-3' : displayInfo.isTv ? 'space-y-4' : 'space-y-6'}>
               <div>
                 <p className={`text-xs font-mono uppercase tracking-wider ${activeTheme.accentText}`}>
                   {activeTheme.eyebrow}
                 </p>
-                <h2 className="font-display text-3xl sm:text-4xl font-extrabold text-white mt-2">
+                <h2
+                  className={`font-display ${
+                    isCompactTv ? 'text-2xl mt-1' : 'text-3xl sm:text-4xl mt-2'
+                  } font-extrabold text-white`}
+                >
                   {summary.topGenres[0]?.genre
                     ? `Platz 1: ${summary.topGenres[0].genre}`
                     : 'Dein Genre-Mix'}
                 </h2>
-                <p className="text-sm text-slate-200 mt-1.5">
+                <p className={`${isCompactTv ? 'text-xs mt-1' : 'text-sm mt-1.5'} text-slate-200`}>
                   {summary.topGenres[0]
                     ? `${summary.topGenres[0].percentage}% deiner Spielzeit entfielen auf ${summary.topGenres[0].genre}.`
                     : 'Schau dir Filme oder Serien an, um deine Favoriten-Genres aufzuschlüsseln.'}
                 </p>
               </div>
 
-              <div className="space-y-3">
+              <div className={isCompactTv ? 'space-y-2' : 'space-y-3'}>
                 {summary.topGenres.length > 0 ? (
-                  summary.topGenres.slice(0, 4).map((g, idx) => (
+                  summary.topGenres.slice(0, isCompactTv ? 3 : 4).map((g, idx) => (
                     <div
                       key={g.genre}
-                      className="p-3.5 rounded-2xl bg-black/45 border border-white/10 space-y-2"
+                      className={`${isCompactTv ? 'p-2.5 space-y-1.5' : 'p-3.5 space-y-2'} rounded-2xl bg-black/45 border border-white/10`}
                     >
                       <div className="flex items-center justify-between gap-2 text-sm">
                         <span className="font-semibold text-white">
@@ -947,13 +987,21 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
           )}
 
           {slideIndex === 2 && (
-            <div className="space-y-5">
+            <div className={isCompactTv ? 'space-y-3' : 'space-y-4'}>
               <p className={`text-xs font-mono uppercase tracking-wider ${activeTheme.accentText}`}>
                 {activeTheme.eyebrow}
               </p>
               {topTitle ? (
-                <div className="flex flex-col sm:flex-row items-center gap-6 p-5 sm:p-6 rounded-3xl bg-black/45 border border-white/15 backdrop-blur-md">
-                  <div className="relative w-36 sm:w-44 aspect-[2/3] rounded-2xl overflow-hidden border border-violet-300/40 shadow-2xl shrink-0 bg-slate-900">
+                <div
+                  className={`flex flex-col sm:flex-row items-center ${
+                    isCompactTv ? 'gap-4 p-3.5' : 'gap-6 p-5 sm:p-6'
+                  } rounded-3xl bg-black/45 border border-white/15 backdrop-blur-md`}
+                >
+                  <div
+                    className={`relative ${
+                      isCompactTv ? 'w-28 sm:w-32' : displayInfo.isTv ? 'w-32 sm:w-40' : 'w-36 sm:w-44'
+                    } aspect-[2/3] rounded-2xl overflow-hidden border border-violet-300/40 shadow-2xl shrink-0 bg-slate-900`}
+                  >
                     <img
                       src={resolveTopCover(topTitle)}
                       alt={topTitle.title}
@@ -964,8 +1012,12 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
                       #1
                     </div>
                   </div>
-                  <div className="min-w-0 flex-1 space-y-3 text-center sm:text-left">
-                    <h2 className="font-display text-2xl sm:text-4xl font-extrabold text-white leading-tight">
+                  <div className="min-w-0 flex-1 space-y-2.5 text-center sm:text-left">
+                    <h2
+                      className={`font-display ${
+                        isCompactTv ? 'text-xl sm:text-2xl' : 'text-2xl sm:text-4xl'
+                      } font-extrabold text-white leading-tight`}
+                    >
                       {topTitle.title}
                     </h2>
                     <p className="text-sm text-slate-300">
@@ -1002,7 +1054,7 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
                             onClose();
                             onPlayMediaId(topTitle.mediaId);
                           }}
-                          className="min-h-[42px] px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+                          className="min-h-[40px] px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold inline-flex items-center gap-2 transition-colors"
                         >
                           <Play className="w-4 h-4 fill-current" />
                           <span>Erneut abspielen</span>
@@ -1026,22 +1078,30 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
           )}
 
           {slideIndex === 3 && (
-            <div className="space-y-6">
+            <div className={isCompactTv ? 'space-y-3' : 'space-y-5'}>
               <div>
                 <p className={`text-xs font-mono uppercase tracking-wider ${activeTheme.accentText}`}>
                   {activeTheme.eyebrow}
                 </p>
-                <h2 className="font-display text-3xl sm:text-4xl font-extrabold text-white mt-2">
+                <h2
+                  className={`font-display ${
+                    isCompactTv ? 'text-2xl mt-1' : 'text-3xl sm:text-4xl mt-2'
+                  } font-extrabold text-white`}
+                >
                   {summary.peakWeekday} · {summary.peakTimeWindow}
                 </h2>
-                <p className="text-sm text-slate-200 mt-1.5">
+                <p className={`${isCompactTv ? 'text-xs mt-1' : 'text-sm mt-1.5'} text-slate-200`}>
                   Das war dein stärkstes Zeitfenster im {summary.periodLabel}.
                 </p>
               </div>
 
               {/* Grafisches Balkendiagramm */}
-              <div className="p-4 sm:p-5 rounded-2xl bg-black/45 border border-white/12">
-                <div className="h-44 sm:h-52 flex items-end gap-2 sm:gap-3">
+              <div className={`${isCompactTv ? 'p-3' : 'p-4 sm:p-5'} rounded-2xl bg-black/45 border border-white/12`}>
+                <div
+                  className={`${
+                    isCompactTv ? 'h-32' : displayInfo.isTv ? 'h-40 sm:h-48' : 'h-44 sm:h-52'
+                  } flex items-end gap-2 sm:gap-3`}
+                >
                   {summary.dayBars.slice(0, 14).map((bar) => {
                     const pct = Math.max(
                       bar.minutes > 0 ? 10 : 3,
@@ -1075,26 +1135,34 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
           )}
 
           {slideIndex === 4 && (
-            <div className="space-y-4">
+            <div className={isCompactTv ? 'space-y-2.5' : 'space-y-4'}>
               <div>
                 <p className={`text-xs font-mono uppercase tracking-wider ${activeTheme.accentText}`}>
                   {activeTheme.eyebrow}
                 </p>
-                <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-white mt-1.5">
+                <h2
+                  className={`font-display ${
+                    isCompactTv ? 'text-xl mt-1' : 'text-2xl sm:text-3xl mt-1.5'
+                  } font-extrabold text-white`}
+                >
                   Deine Top 5 im {summary.periodLabel}
                 </h2>
               </div>
 
-              <div className="space-y-2.5">
+              <div className={isCompactTv ? 'space-y-1.5' : 'space-y-2.5'}>
                 {summary.topItems.length > 0 ? (
                   summary.topItems.slice(0, 5).map((entry, idx) => (
                     <div
                       key={`${entry.mediaId}-${idx}`}
-                      className="p-3 rounded-2xl bg-black/45 border border-white/12 flex items-center justify-between gap-3"
+                      className={`${
+                        isCompactTv ? 'p-2 rounded-xl' : 'p-3 rounded-2xl'
+                      } bg-black/45 border border-white/12 flex items-center justify-between gap-3`}
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <span
-                          className={`w-7 text-center font-display text-lg font-extrabold tabular-nums shrink-0 ${
+                          className={`w-6 text-center font-display ${
+                            isCompactTv ? 'text-base' : 'text-lg'
+                          } font-extrabold tabular-nums shrink-0 ${
                             idx === 0 ? 'text-amber-400' : 'text-slate-400'
                           }`}
                         >
@@ -1104,7 +1172,9 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
                           src={resolveTopCover(entry)}
                           alt={entry.title}
                           referrerPolicy="no-referrer"
-                          className="w-10 h-14 rounded-lg object-cover border border-white/15 shrink-0 bg-slate-900"
+                          className={`${
+                            isCompactTv ? 'w-7 h-10' : 'w-10 h-14'
+                          } rounded-lg object-cover border border-white/15 shrink-0 bg-slate-900`}
                         />
                         <div className="min-w-0">
                           <p className="font-display text-sm sm:text-base font-semibold text-white truncate">
@@ -1149,24 +1219,28 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
           )}
 
           {slideIndex === 5 && (
-            <div className="space-y-5">
+            <div className={isCompactTv ? 'space-y-3' : 'space-y-5'}>
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-400/20 border border-amber-400/45 text-xs font-mono text-amber-200">
                     <TrendingUp className="w-3.5 h-3.5" />
                     <span>{summary.archetypeTag}</span>
                   </span>
-                  <h2 className="font-display text-3xl sm:text-4xl font-extrabold text-white mt-2.5">
+                  <h2
+                    className={`font-display ${
+                      isCompactTv ? 'text-2xl mt-1.5' : 'text-3xl sm:text-4xl mt-2.5'
+                    } font-extrabold text-white`}
+                  >
                     {summary.archetypeTitle}
                   </h2>
-                  <p className="text-sm text-slate-200 mt-1.5 max-w-xl">
+                  <p className={`${isCompactTv ? 'text-xs mt-1' : 'text-sm mt-1.5'} text-slate-200 max-w-xl`}>
                     {summary.archetypeSubtitle}
                   </p>
                 </div>
               </div>
 
-              <div className="grid sm:grid-cols-2 gap-3">
-                <div className="p-4 rounded-2xl bg-black/45 border border-white/12 space-y-2">
+              <div className={`grid sm:grid-cols-2 ${isCompactTv ? 'gap-2.5' : 'gap-3'}`}>
+                <div className={`${isCompactTv ? 'p-3' : 'p-4'} rounded-2xl bg-black/45 border border-white/12 space-y-2`}>
                   <p className="text-xs font-mono uppercase tracking-wider text-amber-300">
                     Highlights ({summary.periodLabel})
                   </p>
@@ -1180,7 +1254,7 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
                   </ul>
                 </div>
 
-                <div className="p-4 rounded-2xl bg-black/45 border border-white/12 grid grid-cols-2 gap-3">
+                <div className={`${isCompactTv ? 'p-3' : 'p-4'} rounded-2xl bg-black/45 border border-white/12 grid grid-cols-2 gap-3`}>
                   <div>
                     <p className="text-[11px] text-slate-400">Spielzeit</p>
                     <p className="font-display text-xl font-bold text-amber-300 tabular-nums">
@@ -1213,7 +1287,9 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
                   type="button"
                   disabled={shareBusy}
                   onClick={() => void handleDownloadSharePng()}
-                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors"
+                  className={`${
+                    isCompactTv ? 'min-h-[38px] px-3.5 py-2' : 'min-h-[44px] px-4 py-2.5'
+                  } rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs sm:text-sm font-semibold flex items-center gap-2 transition-colors`}
                 >
                   <Download className="w-4 h-4" />
                   <span>
@@ -1230,10 +1306,19 @@ export const EntenWrappedModal: React.FC<EntenWrappedModalProps> = ({
               </div>
             </div>
           )}
+          </div>
         </div>
 
         {/* Untere Story-Navigation */}
-        <div className="relative z-10 px-4 sm:px-6 py-3.5 border-t border-white/10 bg-black/35 backdrop-blur-sm flex items-center justify-between gap-3">
+        <div
+          className={`relative z-10 ${
+            displayInfo.isTv
+              ? isCompactTv
+                ? 'px-4 py-2'
+                : 'px-6 py-3'
+              : 'px-4 sm:px-6 py-3.5'
+          } border-t border-white/10 bg-black/35 backdrop-blur-sm flex items-center justify-between gap-3 shrink-0`}
+        >
           <button
             type="button"
             onClick={() => {

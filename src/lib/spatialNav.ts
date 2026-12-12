@@ -931,9 +931,15 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   // Fast TV path: measure ALL layout metrics BEFORE target.focus() and scroll writes
   // so changing :focus / :focus-within styles never triggers a forced synchronous reflow.
   if (isTv) {
+    const rootStyle = window.getComputedStyle(document.documentElement);
+    const parsedOverscanX = Number.parseFloat(rootStyle.getPropertyValue('--app-tv-overscan-x') || '0') || 0;
+    const parsedOverscanY = Number.parseFloat(rootStyle.getPropertyValue('--app-tv-overscan-y') || '0') || 0;
+    const overscanX = Math.max(16, parsedOverscanX);
+    const overscanY = Math.max(14, parsedOverscanY);
+
     let nextHScrollLeft: number | null = null;
     if (hScroller) {
-      const hPad = 16;
+      const hPad = Math.max(18, Math.round(overscanX * 0.75));
       if (scrollTarget.offsetParent === hScroller) {
         const left = scrollTarget.offsetLeft;
         const right = left + scrollTarget.offsetWidth;
@@ -959,7 +965,8 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     const inHomeControls = Boolean(scrollTarget.closest('[data-dp-home-controls="true"]'));
     const winScrollY = window.scrollY;
     const vh = window.innerHeight || document.documentElement.clientHeight || 720;
-    const safeHeight = Math.max(120, vh - 26);
+    const safeVerticalPad = Math.max(24, overscanY * 2 + 12);
+    const safeHeight = Math.max(120, vh - safeVerticalPad);
     const sameHomeSection = Boolean(homeSection && homeSection === lastTvCenteredSection);
     const homeSecHeight = homeSection ? homeSection.offsetHeight : 0;
     const homeSecTop = homeSection && !sameHomeSection ? homeSection.offsetTop : 0;
@@ -994,14 +1001,14 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
         return;
       }
 
-      if (homeSecTop <= safeHeight * 0.45 && homeSecTop + homeSecHeight <= vh - 4) {
+      if (homeSecTop <= safeHeight * 0.45 && homeSecTop + homeSecHeight <= vh - overscanY - 6) {
         if (winScrollY > 0) {
           window.scrollTo(0, 0);
         }
         lastTvCenteredScrollY = 0;
       } else {
         try {
-          if (homeSecHeight <= safeHeight + 24) {
+          if (homeSecHeight <= safeHeight + 8) {
             homeSection.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
           } else {
             scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });

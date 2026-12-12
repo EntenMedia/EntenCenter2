@@ -648,7 +648,7 @@ html[data-is-tv='true'] .mc-card-perf {
 }
 
 html[data-is-tv='true'] [data-dp-home-section='true'] {
-  contain: layout style paint;
+  contain: layout style;
 }
 
 html[data-is-tv='true'] .animate-pulse {
@@ -729,10 +729,10 @@ html[data-is-tv='true'] textarea,
 html[data-is-tv='true'] [role='button'],
 html[data-is-tv='true'] article.mc-card-perf,
 html[data-is-tv='true'] [data-dp-home-section='true'] {
-  scroll-margin-top: calc(var(--app-sticky-header-h, 0px) + 1rem);
-  scroll-margin-bottom: 1.5rem;
-  scroll-margin-left: 1.5rem;
-  scroll-margin-right: 1.5rem;
+  scroll-margin-top: calc(var(--app-sticky-header-h, 0px) + var(--app-tv-overscan-y, 0px) + 0.75rem);
+  scroll-margin-bottom: calc(var(--app-tv-overscan-y, 0px) + var(--app-bottom-clearance, 0px) + 1rem);
+  scroll-margin-left: calc(var(--app-tv-overscan-x, 0px) + 1rem);
+  scroll-margin-right: calc(var(--app-tv-overscan-x, 0px) + 1rem);
 }
 
 html[data-is-tv='true'] button:focus-visible,

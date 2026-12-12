@@ -12265,7 +12265,11 @@ export default function App() {
             : `hidden lg:flex ${
                 isDesktopSidebarCollapsed ? 'lg:w-[4.5rem]' : 'lg:w-64'
               } lg:flex-col lg:fixed lg:inset-y-0`
-        } bg-[#0F141E] border-r border-slate-800/80 pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]`}
+        } bg-[#0F141E] border-r border-slate-800/80 ${
+          displayInfo.isTv
+            ? 'pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))]'
+            : 'pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]'
+        }`}
       >
         <div
           className={`${
@@ -13001,8 +13005,8 @@ export default function App() {
           className={`flex-1 ${
             displayInfo.isTv
               ? displayInfo.tvScaleTier === 'compact'
-                ? 'pl-6 pr-[calc(1.5rem+var(--app-tv-overscan-x,0px))] pt-4 pb-[calc(1.5rem+var(--app-bottom-clearance,0px))] space-y-5 max-w-[1600px]'
-                : 'pl-8 pr-[calc(2rem+var(--app-tv-overscan-x,0px))] pt-5 pb-[calc(2.5rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-[1600px]'
+                ? 'pl-5 pr-[calc(1.25rem+var(--app-tv-overscan-x,0px))] pt-3 pb-[calc(1.25rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-4 max-w-[1600px]'
+                : 'pl-7 pr-[calc(1.75rem+var(--app-tv-overscan-x,0px))] pt-4 pb-[calc(1.75rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-5 max-w-[1600px]'
               : 'px-4 sm:px-8 pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-7xl'
           } w-full mx-auto`}
         >

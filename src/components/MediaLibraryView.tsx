@@ -889,7 +889,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             <h3
               className={`font-display ${
                 largeDesign3Tv
-                  ? 'text-base lg:text-lg'
+                  ? compactTv
+                    ? 'text-sm lg:text-base'
+                    : 'text-base lg:text-lg'
                   : isTvLayout
                     ? compactTv
                       ? 'text-sm'
@@ -904,7 +906,9 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
             <div
               className={`flex items-center gap-1.5 ${
                 largeDesign3Tv
-                  ? 'text-xs lg:text-sm mt-1.5'
+                  ? compactTv
+                    ? 'text-[11px] lg:text-xs mt-1'
+                    : 'text-xs lg:text-sm mt-1.5'
                   : isTvLayout
                     ? 'text-xs mt-1.5'
                     : compactTv
@@ -1048,6 +1052,8 @@ interface RecommendationsSpotlightSectionProps {
   isDesign3: boolean;
   isTv: boolean;
   isCompactTv: boolean;
+  isFirstSection?: boolean;
+  hasTopHomeControls?: boolean;
   isTvGateLocked: boolean;
   isTvGateUnlocked: boolean;
   onActivateTvGate: () => void;
@@ -1075,6 +1081,8 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
     isDesign3,
     isTv,
     isCompactTv,
+    isFirstSection = true,
+    hasTopHomeControls = false,
     isTvGateLocked,
     isTvGateUnlocked,
     onActivateTvGate,
@@ -1231,7 +1239,11 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
             <div
               className={`relative ${
                 isTv
-                  ? 'min-h-[calc(var(--app-tv-first-section-h,580px)-0.75rem)]'
+                  ? isFirstSection
+                    ? hasTopHomeControls
+                      ? 'min-h-[calc(var(--app-tv-first-controls-section-h,460px)-0.5rem)]'
+                      : 'min-h-[calc(var(--app-tv-first-section-h,540px)-0.5rem)]'
+                    : 'min-h-[calc(var(--app-tv-section-h,600px)-0.5rem)]'
                   : 'min-h-[240px] sm:min-h-[270px]'
               } flex flex-col justify-between`}
             >
@@ -1256,18 +1268,34 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
 
               <div
                 className={`relative z-10 ${
-                  isTv ? 'px-7 lg:px-10 pt-6' : 'px-5 sm:px-7 pt-5'
+                  isTv
+                    ? isCompactTv
+                      ? 'px-5 pt-4'
+                      : 'px-7 lg:px-10 pt-5'
+                    : 'px-5 sm:px-7 pt-5'
                 } flex flex-wrap items-start justify-between gap-3`}
               >
-                <div className="min-w-0 space-y-1">
+                <div className="min-w-0 space-y-0.5">
                   <p
                     className={`font-display ${
-                      isTv ? 'text-xl lg:text-2xl' : 'text-base sm:text-lg'
+                      isTv
+                        ? isCompactTv
+                          ? 'text-lg lg:text-xl'
+                          : 'text-xl lg:text-2xl'
+                        : 'text-base sm:text-lg'
                     } font-bold text-amber-300 tracking-tight`}
                   >
                     {heroGreeting}
                   </p>
-                  <p className={`${isTv ? 'text-sm lg:text-base' : 'text-xs sm:text-sm'} text-slate-300`}>
+                  <p
+                    className={`${
+                      isTv
+                        ? isCompactTv
+                          ? 'text-xs lg:text-sm'
+                          : 'text-sm lg:text-base'
+                        : 'text-xs sm:text-sm'
+                    } text-slate-300`}
+                  >
                     Hier deine Enten-Assistent Empfehlungen für heute:
                   </p>
                 </div>
@@ -1278,7 +1306,9 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                       <button
                         type="button"
                         onClick={() => onCloseTvGate(true)}
-                        className="px-4 py-2 rounded-lg bg-[#07090E]/90 hover:bg-slate-800 border border-amber-400/60 text-sm font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                        className={`${
+                          isCompactTv ? 'px-3 py-1.5 text-xs' : 'px-4 py-2 text-sm'
+                        } rounded-lg bg-[#07090E]/90 hover:bg-slate-800 border border-amber-400/60 font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0`}
                       >
                         Zurück
                       </button>
@@ -1296,7 +1326,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                         title={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
                         aria-label={isSliderPaused ? 'Auto-Slide fortsetzen' : 'Auto-Slide pausieren'}
                         className={`${
-                          isTv ? 'w-10 h-10' : 'w-8 h-8'
+                          isTv ? (isCompactTv ? 'w-9 h-9' : 'w-10 h-10') : 'w-8 h-8'
                         } rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors`}
                       >
                         {isSliderPaused ? (
@@ -1310,7 +1340,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                         onClick={handlePrevSlide}
                         aria-label="Vorherige Empfehlung"
                         className={`${
-                          isTv ? 'w-10 h-10' : 'w-8 h-8'
+                          isTv ? (isCompactTv ? 'w-9 h-9' : 'w-10 h-10') : 'w-8 h-8'
                         } rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors`}
                       >
                         <ChevronLeft className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
@@ -1320,7 +1350,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                         onClick={handleNextSlide}
                         aria-label="Nächste Empfehlung"
                         className={`${
-                          isTv ? 'w-10 h-10' : 'w-8 h-8'
+                          isTv ? (isCompactTv ? 'w-9 h-9' : 'w-10 h-10') : 'w-8 h-8'
                         } rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-slate-200 flex items-center justify-center transition-colors`}
                       >
                         <ChevronRight className={isTv ? 'w-5 h-5' : 'w-4 h-4'} />
@@ -1335,7 +1365,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                     title="Empfehlungen neu analysieren"
                     aria-label="Empfehlungen neu analysieren"
                     className={`${
-                      isTv ? 'w-10 h-10' : 'w-8 h-8'
+                      isTv ? (isCompactTv ? 'w-9 h-9' : 'w-10 h-10') : 'w-8 h-8'
                     } rounded-full bg-[#07090E]/85 hover:bg-slate-800 border border-slate-700/80 text-amber-400 flex items-center justify-center transition-colors`}
                   >
                     <RefreshCw
@@ -1348,23 +1378,41 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
               <div
                 className={`relative z-10 ${
                   isTv
-                    ? 'px-7 lg:px-10 py-6 flex flex-col md:flex-row md:items-end justify-between gap-8'
+                    ? isCompactTv
+                      ? 'px-5 py-3 flex flex-col md:flex-row md:items-center justify-between gap-4'
+                      : 'px-7 lg:px-10 py-4 flex flex-col md:flex-row md:items-end justify-between gap-6'
                     : 'px-5 sm:px-7 py-5 flex flex-col sm:flex-row sm:items-end justify-between gap-4'
                 }`}
               >
-                <div className={`min-w-0 ${isTv ? 'max-w-3xl space-y-3' : 'max-w-2xl space-y-2'}`}>
+                <div
+                  className={`min-w-0 ${
+                    isTv
+                      ? isCompactTv
+                        ? 'max-w-2xl space-y-1.5'
+                        : 'max-w-3xl space-y-2.5'
+                      : 'max-w-2xl space-y-2'
+                  }`}
+                >
                   <h2
                     className={`font-display ${
                       isTv
                         ? isCompactTv
-                          ? 'text-3xl lg:text-4xl'
-                          : 'text-4xl lg:text-5xl'
+                          ? 'text-2xl lg:text-3xl'
+                          : 'text-3xl lg:text-5xl'
                         : 'text-2xl sm:text-3xl'
                     } font-bold text-white tracking-tight truncate`}
                   >
                     {heroEntry.item.title}
                   </h2>
-                  <p className={`${isTv ? 'text-sm lg:text-base' : 'text-xs sm:text-sm'} text-slate-300 tabular-nums`}>
+                  <p
+                    className={`${
+                      isTv
+                        ? isCompactTv
+                          ? 'text-xs lg:text-sm'
+                          : 'text-sm lg:text-base'
+                        : 'text-xs sm:text-sm'
+                    } text-slate-300 tabular-nums`}
+                  >
                     {heroEntry.item.kind === 'series'
                       ? 'Serie'
                       : getCardKindLabel(heroEntry.item.kind)}
@@ -1378,14 +1426,22 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                   {heroEntry.reason && (
                     <p
                       className={`${
-                        isTv ? 'text-sm lg:text-base line-clamp-3' : 'text-xs line-clamp-2'
+                        isTv
+                          ? isCompactTv
+                            ? 'text-xs lg:text-sm line-clamp-2'
+                            : 'text-sm lg:text-base line-clamp-3'
+                          : 'text-xs line-clamp-2'
                       } text-slate-200/90 leading-relaxed`}
                     >
                       {heroEntry.reason}
                     </p>
                   )}
 
-                  <div className={`flex flex-wrap items-center ${isTv ? 'gap-3.5 pt-2' : 'gap-2.5 pt-1.5'}`}>
+                  <div
+                    className={`flex flex-wrap items-center ${
+                      isTv ? (isCompactTv ? 'gap-2.5 pt-1' : 'gap-3 pt-1.5') : 'gap-2.5 pt-1.5'
+                    }`}
+                  >
                     <button
                       type="button"
                       onClick={() =>
@@ -1393,11 +1449,13 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                       }
                       className={`${
                         isTv
-                          ? 'min-h-[52px] px-6 py-3 text-base'
+                          ? isCompactTv
+                            ? 'min-h-[42px] px-4 py-2 text-sm'
+                            : 'min-h-[48px] px-5 py-2.5 text-base'
                           : 'px-4 py-2 text-xs sm:text-sm'
                       } rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 shadow-md`}
                     >
-                      <Play className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} fill-current`} />
+                      <Play className={`${isTv && !isCompactTv ? 'w-5 h-5' : 'w-4 h-4'} fill-current`} />
                       <span>Jetzt anschauen</span>
                     </button>
                     <button
@@ -1405,11 +1463,13 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                       onClick={() => onOpenDetail(heroEntry.item.id, 'auto')}
                       className={`${
                         isTv
-                          ? 'min-h-[52px] px-5 py-3 text-base'
+                          ? isCompactTv
+                            ? 'min-h-[42px] px-4 py-2 text-sm'
+                            : 'min-h-[48px] px-5 py-2.5 text-base'
                           : 'px-4 py-2 text-xs sm:text-sm'
                       } rounded-xl bg-[#131722]/90 hover:bg-slate-800 border border-slate-700/80 font-medium text-white flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
                     >
-                      <Info className={`${isTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
+                      <Info className={`${isTv && !isCompactTv ? 'w-5 h-5' : 'w-4 h-4'} text-amber-400`} />
                       <span>Mehr Infos</span>
                     </button>
                     <button
@@ -1417,11 +1477,13 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                       onClick={onOpenAssistant}
                       className={`${
                         isTv
-                          ? 'min-h-[52px] px-5 py-3 text-sm lg:text-base'
+                          ? isCompactTv
+                            ? 'min-h-[42px] px-4 py-2 text-sm'
+                            : 'min-h-[48px] px-5 py-2.5 text-sm lg:text-base'
                           : 'px-3.5 py-2 text-xs'
                       } rounded-xl bg-[#131722]/85 hover:bg-slate-800 border border-slate-700/80 font-medium text-amber-300 flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
                     >
-                      <MessageSquare className={isTv ? 'w-5 h-5' : 'w-3.5 h-3.5'} />
+                      <MessageSquare className={isTv && !isCompactTv ? 'w-5 h-5' : 'w-3.5 h-3.5'} />
                       <span>Assistent</span>
                     </button>
                   </div>
@@ -1431,7 +1493,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                   <div
                     data-preserve-dark="true"
                     className={`hidden md:block shrink-0 rounded-2xl overflow-hidden border border-amber-400/40 bg-[#0B0E14] aspect-[3/4] ${
-                      isCompactTv ? 'w-44 lg:w-56' : 'w-56 lg:w-68 xl:w-76'
+                      isCompactTv ? 'w-32 lg:w-40' : 'w-48 lg:w-64 xl:w-72'
                     }`}
                   >
                     <img
@@ -1454,7 +1516,11 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
               {recommendedEntries.length > 1 && (
                 <div
                   className={`relative z-10 ${
-                    isTv ? 'px-7 lg:px-10 pb-4 pt-3' : 'px-5 sm:px-7 pb-3 pt-2'
+                    isTv
+                      ? isCompactTv
+                        ? 'px-5 pb-2.5 pt-2'
+                        : 'px-7 lg:px-10 pb-3.5 pt-2.5'
+                      : 'px-5 sm:px-7 pb-3 pt-2'
                   } border-t border-slate-800/70 bg-[#07090E]/75 backdrop-blur-sm flex items-center justify-between gap-4`}
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -5120,6 +5186,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     ];
 
     const isD3TvAskDuck = Boolean(isDesign3 && displayInfo.isTv);
+    const isAskDuckFirst = firstVisibleHomeSectionKey === 'ask_duck';
+    const askDuckStageMinH = isAskDuckFirst
+      ? hasTopHomeControls
+        ? 'min-h-[calc(var(--app-tv-first-controls-section-h,460px)-0.5rem)]'
+        : 'min-h-[calc(var(--app-tv-first-section-h,540px)-0.5rem)]'
+      : 'min-h-[calc(var(--app-tv-section-h,600px)-0.5rem)]';
     return (
       <section
         key="ask_duck"
@@ -5129,30 +5201,44 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         {...getTvGateSectionProps('ask_duck')}
         className={`rounded-2xl border border-slate-800/80 bg-[#121722] ${
           isD3TvAskDuck
-            ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-center p-7 lg:p-10 space-y-6'
+            ? `${askDuckStageMinH} flex flex-col justify-center ${
+                isCompactTv ? 'p-4 space-y-3' : 'p-6 lg:p-8 space-y-4'
+              }`
             : isCompactTv
               ? 'p-4 space-y-3.5'
               : 'p-6 sm:p-8 space-y-5'
         }`}
       >
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className={`flex items-center ${isD3TvAskDuck ? 'gap-5' : 'gap-3.5'} min-w-0`}>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div
+            className={`flex items-center ${
+              isD3TvAskDuck ? (isCompactTv ? 'gap-3.5' : 'gap-4') : 'gap-3.5'
+            } min-w-0`}
+          >
             <AssistantAvatarImage
               src={assistantAvatarUrl}
               alt="Frag die Ente"
-              sizePx={isD3TvAskDuck ? 68 : 48}
+              sizePx={isD3TvAskDuck ? (isCompactTv ? 48 : 60) : 48}
               className={`${
-                isD3TvAskDuck ? 'w-16 h-16' : 'w-12 h-12'
+                isD3TvAskDuck ? (isCompactTv ? 'w-12 h-12' : 'w-14 h-14') : 'w-12 h-12'
               } rounded-xl object-cover border border-amber-400/40 shrink-0`}
             />
             <div className="min-w-0">
-              <div className={`flex items-center gap-2 ${isD3TvAskDuck ? 'text-sm' : 'text-xs'} font-medium text-amber-400`}>
+              <div
+                className={`flex items-center gap-2 ${
+                  isD3TvAskDuck && !isCompactTv ? 'text-sm' : 'text-xs'
+                } font-medium text-amber-400`}
+              >
                 <Sparkles className="w-4 h-4 shrink-0" />
-                <span>Suche, Watchlisten &amp; Playlisten per Sprache oder Text</span>
+                <span className="truncate">Suche, Watchlisten &amp; Playlisten per Sprache oder Text</span>
               </div>
               <h2
                 className={`font-display ${
-                  isD3TvAskDuck ? 'text-2xl lg:text-4xl' : 'text-xl sm:text-2xl'
+                  isD3TvAskDuck
+                    ? isCompactTv
+                      ? 'text-xl lg:text-2xl'
+                      : 'text-2xl lg:text-3xl'
+                    : 'text-xl sm:text-2xl'
                 } font-bold text-white tracking-tight truncate`}
               >
                 Frag die Ente
@@ -5160,7 +5246,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 max-w-full">
             {displayInfo.isTv && (
               activeTvSectionGate === 'ask_duck' ? (
                 <button
@@ -5180,7 +5266,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             <div
               role="tablist"
               aria-label="Frag die Ente Modus"
-              className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#0B0E14] border border-slate-800"
+              className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#0B0E14] border border-slate-800 max-w-full"
             >
               {modeTabs.map((tab) => {
                 const active = askDuckMode === tab.id;
@@ -5214,8 +5300,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           </div>
         </div>
 
-        <form onSubmit={handleAskDuckSubmit} className="space-y-3">
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+        <form onSubmit={handleAskDuckSubmit} className={isCompactTv ? 'space-y-2' : 'space-y-3'}>
+          <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5">
             <div className="relative flex-1 min-w-0">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -5232,7 +5318,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 }
                 aria-label="Frag die Ente Suchfeld"
                 className={`w-full pl-11 pr-10 ${
-                  isD3TvAskDuck ? 'py-4 text-base' : 'py-3 text-sm'
+                  isD3TvAskDuck && !isCompactTv ? 'py-3.5 text-base' : 'py-2.5 text-sm'
                 } bg-[#0B0E14] border border-slate-700/80 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition-colors`}
               />
               {askDuckQuery && (
@@ -5252,7 +5338,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={handleToggleVoiceSearch}
@@ -5263,7 +5349,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     : 'Per Mikrofon suchen (Deutsch)'
                 }
                 className={`${
-                  isD3TvAskDuck ? 'min-h-[54px] px-5 py-3 text-sm lg:text-base' : 'px-4 py-3 text-xs'
+                  isD3TvAskDuck
+                    ? isCompactTv
+                      ? 'min-h-[42px] px-4 py-2 text-xs'
+                      : 'min-h-[48px] px-5 py-2.5 text-sm'
+                    : 'px-4 py-3 text-xs'
                 } rounded-xl border font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
                   isVoiceListening
                     ? 'bg-rose-500/20 border-rose-400 text-rose-200'
@@ -5287,7 +5377,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 type="submit"
                 disabled={askDuckLoading}
                 className={`${
-                  isD3TvAskDuck ? 'min-h-[54px] px-6 py-3 text-sm lg:text-base' : 'px-5 py-3 text-xs'
+                  isD3TvAskDuck
+                    ? isCompactTv
+                      ? 'min-h-[42px] px-4 py-2 text-xs'
+                      : 'min-h-[48px] px-6 py-2.5 text-sm'
+                    : 'px-5 py-3 text-xs'
                 } rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0`}
               >
                 {askDuckLoading ? (
@@ -5332,7 +5426,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           {showAskDuckInfo && (
             <div
               id="ask-duck-info-panel"
-              className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-3"
+              className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800/80 space-y-2.5"
             >
               <p className="text-xs text-slate-400 leading-relaxed">
                 Finde Titel oder lass dir komplette{' '}
@@ -5356,7 +5450,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       setAskDuckQuery(example.text);
                       void executeAskDuck(example.text, example.mode);
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                    className="max-w-full px-2.5 py-1 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-amber-300 transition-colors text-left"
                   >
                     {example.text}
                   </button>
@@ -5512,7 +5606,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 einen anderen Künstler, eine Jahreszeit, ein Genre oder eine Stimmung.
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div
+                className={`grid grid-cols-1 md:grid-cols-2 gap-3 ${
+                  isD3TvAskDuck
+                    ? 'max-h-[calc(var(--app-tv-section-h,560px)*0.48)] overflow-y-auto pr-1'
+                    : ''
+                }`}
+              >
                 {resolvedMatches.map(({ mediaItem, reason }) => {
                   const canPlayInModal =
                     mediaItem.kind === 'movie' ||
@@ -5731,13 +5831,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     );
   };
 
-  const renderRecommendationsSection = () => (
+  const renderRecommendationsSection = (isFirstSection = true) => (
     <RecommendationsSpotlightSection
       key="recommendations"
       sectionRef={recommendationsSectionRef}
       isDesign3={isDesign3}
       isTv={displayInfo.isTv}
       isCompactTv={isCompactTv}
+      isFirstSection={isFirstSection}
+      hasTopHomeControls={hasTopHomeControls}
       isTvGateLocked={displayInfo.isTv && activeTvSectionGate !== 'recommendations'}
       isTvGateUnlocked={displayInfo.isTv && activeTvSectionGate === 'recommendations'}
       onActivateTvGate={handleActivateRecommendationsGate}
@@ -5781,6 +5883,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       const nextFilmStart = duckRadarFilmStarts[0];
 
       const isD3TvRadar = displayInfo.isTv;
+      const isRadarFirst = firstVisibleHomeSectionKey === 'duck_radar';
+      const radarStageMinH = isRadarFirst
+        ? hasTopHomeControls
+          ? 'min-h-[calc(var(--app-tv-first-controls-section-h,460px)-0.5rem)]'
+          : 'min-h-[calc(var(--app-tv-first-section-h,540px)-0.5rem)]'
+        : 'min-h-[calc(var(--app-tv-section-h,600px)-0.5rem)]';
       return (
         <section
           key="duck_radar"
@@ -5790,7 +5898,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           {...getTvGateSectionProps('duck_radar')}
           className={`rounded-2xl border border-slate-800/85 bg-[#0D111A]/90 ${
             isD3TvRadar
-              ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-between p-6 lg:p-9 space-y-6'
+              ? `${radarStageMinH} flex flex-col justify-between ${
+                  isCompactTv ? 'p-4 space-y-3.5' : 'p-6 lg:p-8 space-y-5'
+                }`
               : 'p-4 sm:p-5 space-y-4'
           }`}
         >
@@ -5799,14 +5909,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               <div className="flex flex-wrap items-center gap-3 min-w-0">
                 <span
                   className={`${
-                    isD3TvRadar ? 'w-11 h-11 rounded-xl' : 'w-7 h-7 rounded-lg'
+                    isD3TvRadar
+                      ? isCompactTv
+                        ? 'w-9 h-9 rounded-xl'
+                        : 'w-11 h-11 rounded-xl'
+                      : 'w-7 h-7 rounded-lg'
                   } bg-amber-400/15 border border-amber-400/35 text-amber-400 flex items-center justify-center shrink-0`}
                 >
-                  <Sparkles className={isD3TvRadar ? 'w-6 h-6' : 'w-4 h-4'} />
+                  <Sparkles className={isD3TvRadar && !isCompactTv ? 'w-6 h-6' : 'w-4 h-4'} />
                 </span>
                 <h2
                   className={`font-display ${
-                    isD3TvRadar ? 'text-2xl lg:text-3xl' : 'text-base sm:text-lg'
+                    isD3TvRadar
+                      ? isCompactTv
+                        ? 'text-xl lg:text-2xl'
+                        : 'text-2xl lg:text-3xl'
+                      : 'text-base sm:text-lg'
                   } font-bold text-white`}
                 >
                   Enten-Radar
@@ -5818,7 +5936,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   aria-controls="duck-radar-info-panel-d3"
                   title="Anzeige-Informationen zu Enten-Radar anzeigen"
                   className={`${
-                    isD3TvRadar ? 'min-h-[40px] px-3.5 py-2 text-xs lg:text-sm' : 'px-2.5 py-1 text-[11px]'
+                    isD3TvRadar
+                      ? isCompactTv
+                        ? 'min-h-[36px] px-3 py-1.5 text-xs'
+                        : 'min-h-[40px] px-3.5 py-2 text-xs lg:text-sm'
+                      : 'px-2.5 py-1 text-[11px]'
                   } rounded-lg border font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                     showRadarScopeInfo
                       ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
@@ -5836,12 +5958,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     <button
                       type="button"
                       onClick={() => closeTvSectionGate(true)}
-                      className="px-4 py-2 rounded-lg bg-[#07090E] hover:bg-slate-800 border border-amber-400/60 text-sm font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
+                      className="px-3.5 py-1.5 rounded-lg bg-[#07090E] hover:bg-slate-800 border border-amber-400/60 text-xs sm:text-sm font-semibold text-amber-300 transition-colors whitespace-nowrap shrink-0"
                     >
                       Zurück
                     </button>
                   ) : (
-                    <span className="px-3 py-1.5 rounded-lg bg-[#07090E] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
+                    <span className="px-2.5 py-1 rounded-lg bg-[#07090E] border border-amber-400/45 text-xs font-medium text-amber-300 whitespace-nowrap shrink-0">
                       OK: Öffnen · ↓ Weiter
                     </span>
                   )
@@ -5852,7 +5974,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   onClick={() => setShowDesign3RadarDetails((prev) => !prev)}
                   aria-expanded={showDesign3RadarDetails}
                   className={`${
-                    isD3TvRadar ? 'min-h-[42px] px-3.5 py-2 text-xs lg:text-sm' : 'px-2.5 py-1 text-[11px]'
+                    isD3TvRadar
+                      ? isCompactTv
+                        ? 'min-h-[36px] px-3 py-1.5 text-xs'
+                        : 'min-h-[42px] px-3.5 py-2 text-xs lg:text-sm'
+                      : 'px-2.5 py-1 text-[11px]'
                   } rounded-lg bg-[#131722] hover:bg-slate-800 border border-slate-700/80 font-medium text-slate-200 transition-colors whitespace-nowrap`}
                 >
                   {showDesign3RadarDetails ? 'Listen ausblenden' : 'Vorschau-Listen'}
@@ -5888,7 +6014,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           <div
             data-dp-structural-grid="true"
             className={`relative grid grid-cols-1 ${
-              isD3TvRadar ? 'md:grid-cols-3 gap-5 flex-1 items-stretch' : 'sm:grid-cols-3 gap-3.5'
+              isD3TvRadar
+                ? isCompactTv
+                  ? 'md:grid-cols-3 gap-3.5 flex-1 items-stretch'
+                  : 'md:grid-cols-3 gap-5 flex-1 items-stretch'
+                : 'sm:grid-cols-3 gap-3.5'
             }`}
           >
             <button
@@ -5896,30 +6026,40 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               onClick={onOpenCalendar}
               className={`w-full relative overflow-hidden rounded-2xl border border-violet-400/35 bg-gradient-to-br from-violet-700/40 via-indigo-900/35 to-[#121622] ${
                 isD3TvRadar
-                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 gap-5'
+                  ? isCompactTv
+                    ? 'min-h-[165px] p-4 gap-3'
+                    : 'min-h-[210px] lg:min-h-[280px] p-5 lg:p-6 gap-4'
                   : 'min-h-[144px] p-4 gap-3.5'
               } text-left flex flex-col justify-between hover:border-violet-300/70 transition-colors group`}
             >
               <div className="flex items-center gap-3 w-full min-w-0">
                 <span
                   className={`${
-                    isD3TvRadar ? 'w-14 h-14' : 'w-10 h-10'
+                    isD3TvRadar ? (isCompactTv ? 'w-11 h-11' : 'w-13 h-13') : 'w-10 h-10'
                   } rounded-xl bg-violet-500/25 border border-violet-400/40 text-violet-200 flex items-center justify-center shrink-0`}
                 >
-                  <CalendarDays className={isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} />
+                  <CalendarDays className={isD3TvRadar && !isCompactTv ? 'w-6 h-6' : 'w-5 h-5'} />
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline gap-2 min-w-0">
                     <span
                       className={`font-display ${
-                        isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
+                        isD3TvRadar
+                          ? isCompactTv
+                            ? 'text-3xl'
+                            : 'text-4xl lg:text-5xl'
+                          : 'text-2xl'
                       } font-bold text-white tabular-nums leading-none shrink-0`}
                     >
                       {duckRadarSeriesStarts.length}
                     </span>
                     <span
                       className={`${
-                        isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs sm:text-sm'
+                        isD3TvRadar
+                          ? isCompactTv
+                            ? 'text-sm'
+                            : 'text-base lg:text-lg'
+                          : 'text-xs sm:text-sm'
                       } font-semibold text-violet-200 flex items-center gap-1 min-w-0`}
                     >
                       <span className="truncate">Serienstarts</span>
@@ -5940,14 +6080,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       e.currentTarget.style.display = 'none';
                     }}
                     className={`${
-                      isD3TvRadar ? 'w-16 lg:w-20 aspect-[2/3]' : 'w-11 h-16'
+                      isD3TvRadar ? (isCompactTv ? 'w-12 aspect-[2/3]' : 'w-16 lg:w-20 aspect-[2/3]') : 'w-11 h-16'
                     } rounded-lg object-cover border border-white/15 shrink-0`}
                   />
                 )}
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <p
                     className={`${
-                      isD3TvRadar ? 'text-sm lg:text-base' : 'text-xs'
+                      isD3TvRadar && !isCompactTv ? 'text-sm lg:text-base' : 'text-xs'
                     } font-medium text-slate-100 line-clamp-2 break-words`}
                   >
                     {nextSeriesStart ? nextSeriesStart.seriesTitle : 'Serienkalender öffnen'}
@@ -5955,7 +6095,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   {nextSeriesStart && (
                     <p
                       className={`${
-                        isD3TvRadar ? 'text-xs lg:text-sm' : 'text-[11px]'
+                        isD3TvRadar && !isCompactTv ? 'text-xs lg:text-sm' : 'text-[11px]'
                       } text-violet-200/85 truncate tabular-nums`}
                     >
                       {nextSeriesStart.releaseDate} · {nextSeriesStart.provider}
@@ -5970,30 +6110,40 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               onClick={onOpenCalendar}
               className={`w-full relative overflow-hidden rounded-2xl border border-emerald-400/35 bg-gradient-to-br from-emerald-600/35 via-teal-950/35 to-[#121622] ${
                 isD3TvRadar
-                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 gap-5'
+                  ? isCompactTv
+                    ? 'min-h-[165px] p-4 gap-3'
+                    : 'min-h-[210px] lg:min-h-[280px] p-5 lg:p-6 gap-4'
                   : 'min-h-[144px] p-4 gap-3.5'
               } text-left flex flex-col justify-between hover:border-emerald-300/70 transition-colors group`}
             >
               <div className="flex items-center gap-3 w-full min-w-0">
                 <span
                   className={`${
-                    isD3TvRadar ? 'w-14 h-14' : 'w-10 h-10'
+                    isD3TvRadar ? (isCompactTv ? 'w-11 h-11' : 'w-13 h-13') : 'w-10 h-10'
                   } rounded-xl bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 flex items-center justify-center shrink-0`}
                 >
-                  <Play className={`${isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} fill-current`} />
+                  <Play className={`${isD3TvRadar && !isCompactTv ? 'w-6 h-6' : 'w-5 h-5'} fill-current`} />
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline gap-2 min-w-0">
                     <span
                       className={`font-display ${
-                        isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
+                        isD3TvRadar
+                          ? isCompactTv
+                            ? 'text-3xl'
+                            : 'text-4xl lg:text-5xl'
+                          : 'text-2xl'
                       } font-bold text-white tabular-nums leading-none shrink-0`}
                     >
                       {duckRadarNewEpisodes.length}
                     </span>
                     <span
                       className={`${
-                        isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs sm:text-sm'
+                        isD3TvRadar
+                          ? isCompactTv
+                            ? 'text-sm'
+                            : 'text-base lg:text-lg'
+                          : 'text-xs sm:text-sm'
                       } font-semibold text-emerald-200 flex items-center gap-1 min-w-0`}
                     >
                       <span className="truncate">Neue Folgen</span>
@@ -6014,14 +6164,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       e.currentTarget.style.display = 'none';
                     }}
                     className={`${
-                      isD3TvRadar ? 'w-16 lg:w-20 aspect-[2/3]' : 'w-11 h-16'
+                      isD3TvRadar ? (isCompactTv ? 'w-12 aspect-[2/3]' : 'w-16 lg:w-20 aspect-[2/3]') : 'w-11 h-16'
                     } rounded-lg object-cover border border-white/15 shrink-0`}
                   />
                 )}
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <p
                     className={`${
-                      isD3TvRadar ? 'text-sm lg:text-base' : 'text-xs'
+                      isD3TvRadar && !isCompactTv ? 'text-sm lg:text-base' : 'text-xs'
                     } font-medium text-slate-100 line-clamp-2 break-words`}
                   >
                     {nextEpisode ? nextEpisode.seriesTitle : 'Neue Episoden im Kalender'}
@@ -6029,7 +6179,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   {nextEpisode && (
                     <p
                       className={`${
-                        isD3TvRadar ? 'text-xs lg:text-sm' : 'text-[11px]'
+                        isD3TvRadar && !isCompactTv ? 'text-xs lg:text-sm' : 'text-[11px]'
                       } text-emerald-200/85 truncate tabular-nums`}
                     >
                       S{String(nextEpisode.seasonNumber).padStart(2, '0')}E
@@ -6046,30 +6196,40 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               onClick={() => onOpenFilmStarts?.()}
               className={`w-full relative overflow-hidden rounded-2xl border border-amber-400/40 bg-gradient-to-br from-amber-600/35 via-amber-950/30 to-[#121622] ${
                 isD3TvRadar
-                  ? 'min-h-[240px] lg:min-h-[320px] p-6 lg:p-7 gap-5'
+                  ? isCompactTv
+                    ? 'min-h-[165px] p-4 gap-3'
+                    : 'min-h-[210px] lg:min-h-[280px] p-5 lg:p-6 gap-4'
                   : 'min-h-[144px] p-4 gap-3.5'
               } text-left flex flex-col justify-between hover:border-amber-300/75 transition-colors group`}
             >
               <div className="flex items-center gap-3 w-full min-w-0">
                 <span
                   className={`${
-                    isD3TvRadar ? 'w-14 h-14' : 'w-10 h-10'
+                    isD3TvRadar ? (isCompactTv ? 'w-11 h-11' : 'w-13 h-13') : 'w-10 h-10'
                   } rounded-xl bg-amber-500/25 border border-amber-400/45 text-amber-200 flex items-center justify-center shrink-0`}
                 >
-                  <Clapperboard className={isD3TvRadar ? 'w-7 h-7' : 'w-5 h-5'} />
+                  <Clapperboard className={isD3TvRadar && !isCompactTv ? 'w-6 h-6' : 'w-5 h-5'} />
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline gap-2 min-w-0">
                     <span
                       className={`font-display ${
-                        isD3TvRadar ? 'text-4xl lg:text-5xl' : 'text-2xl'
+                        isD3TvRadar
+                          ? isCompactTv
+                            ? 'text-3xl'
+                            : 'text-4xl lg:text-5xl'
+                          : 'text-2xl'
                       } font-bold text-white tabular-nums leading-none shrink-0`}
                     >
                       {duckRadarFilmStarts.length}
                     </span>
                     <span
                       className={`${
-                        isD3TvRadar ? 'text-base lg:text-lg' : 'text-xs sm:text-sm'
+                        isD3TvRadar
+                          ? isCompactTv
+                            ? 'text-sm'
+                            : 'text-base lg:text-lg'
+                          : 'text-xs sm:text-sm'
                       } font-semibold text-amber-200 flex items-center gap-1 min-w-0`}
                     >
                       <span className="truncate">Filmstarts</span>
@@ -6090,14 +6250,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       e.currentTarget.style.display = 'none';
                     }}
                     className={`${
-                      isD3TvRadar ? 'w-16 lg:w-20 aspect-[2/3]' : 'w-11 h-16'
+                      isD3TvRadar ? (isCompactTv ? 'w-12 aspect-[2/3]' : 'w-16 lg:w-20 aspect-[2/3]') : 'w-11 h-16'
                     } rounded-lg object-cover border border-white/15 shrink-0`}
                   />
                 )}
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <p
                     className={`${
-                      isD3TvRadar ? 'text-sm lg:text-base' : 'text-xs'
+                      isD3TvRadar && !isCompactTv ? 'text-sm lg:text-base' : 'text-xs'
                     } font-medium text-slate-100 line-clamp-2 break-words`}
                   >
                     {nextFilmStart ? nextFilmStart.title : 'Aktuelle Filmstarts öffnen'}
@@ -6105,7 +6265,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   {nextFilmStart && (
                     <p
                       className={`${
-                        isD3TvRadar ? 'text-xs lg:text-sm' : 'text-[11px]'
+                        isD3TvRadar && !isCompactTv ? 'text-xs lg:text-sm' : 'text-[11px]'
                       } text-amber-200/85 truncate tabular-nums`}
                     >
                       {nextFilmStart.releaseDate} · {nextFilmStart.channel}
@@ -6119,7 +6279,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           {showDesign3RadarDetails && (
             <div
               data-dp-structural-grid="true"
-              className="relative pt-2 border-t border-slate-800/80 grid grid-cols-1 lg:grid-cols-3 gap-3"
+              className="relative pt-2 border-t border-slate-800/80 grid grid-cols-1 md:grid-cols-3 gap-3 max-h-[calc(var(--app-tv-section-h,560px)*0.34)] overflow-y-auto"
             >
               <div className="rounded-xl bg-[#07090E]/80 border border-slate-800/80 p-3 space-y-2">
                 <p className="text-xs font-semibold text-violet-300">Nächste Serienstarts</p>
@@ -6675,6 +6835,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     if (orderedTiles.length === 0) return null;
 
     const isD3TvTiles = displayInfo.isTv;
+    const isTilesFirst = firstVisibleHomeSectionKey === 'quick_tiles';
+    const tilesStageMinH = isTilesFirst
+      ? hasTopHomeControls
+        ? 'min-h-[calc(var(--app-tv-first-controls-section-h,460px)-0.5rem)]'
+        : 'min-h-[calc(var(--app-tv-first-section-h,540px)-0.5rem)]'
+      : 'min-h-[calc(var(--app-tv-section-h,600px)-0.5rem)]';
     return (
       <section
         key="quick_tiles"
@@ -6682,13 +6848,19 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         data-dp-home-section="true"
         className={
           isD3TvTiles
-            ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-between py-2 space-y-5'
+            ? `${tilesStageMinH} flex flex-col justify-between ${
+                isCompactTv ? 'py-1 space-y-3' : 'py-2 space-y-4'
+              }`
             : 'space-y-3'
         }
       >
         {isD3TvTiles && (
           <div className="flex items-center justify-between gap-3">
-            <h2 className="font-display text-2xl lg:text-3xl font-bold text-white tracking-tight">
+            <h2
+              className={`font-display ${
+                isCompactTv ? 'text-xl lg:text-2xl' : 'text-2xl lg:text-3xl'
+              } font-bold text-white tracking-tight`}
+            >
               Rubriken Schnellzugriff
             </h2>
           </div>
@@ -6698,7 +6870,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           data-dp-structural-grid="true"
           className={
             isD3TvTiles
-              ? 'relative grid grid-cols-2 lg:grid-cols-3 gap-5 flex-1 items-stretch'
+              ? `relative grid grid-cols-2 md:grid-cols-3 ${
+                  isCompactTv ? 'gap-3' : 'gap-4 lg:gap-5'
+                } flex-1 items-stretch`
               : 'relative grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3'
           }
         >
@@ -6716,44 +6890,58 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 }}
                 className={`min-w-0 rounded-2xl border ${
                   isD3TvTiles
-                    ? 'p-6 lg:p-7 min-h-[175px] lg:min-h-[225px] gap-4'
+                    ? isCompactTv
+                      ? 'p-4 min-h-[120px] gap-2.5'
+                      : 'p-5 lg:p-6 min-h-[155px] lg:min-h-[205px] gap-4'
                     : 'p-3.5 gap-3'
                 } text-left flex flex-col justify-between transition-colors group hover:brightness-110`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span
                     className={`${
-                      isD3TvTiles ? 'w-14 h-14' : 'w-10 h-10'
+                      isD3TvTiles
+                        ? isCompactTv
+                          ? 'w-10 h-10'
+                          : 'w-12 h-12 lg:w-14 lg:h-14'
+                        : 'w-10 h-10'
                     } rounded-xl flex items-center justify-center shrink-0 shadow-sm`}
                     style={{
                       backgroundColor: tileHex,
                       color: getContrastingIconColor(tileHex),
                     }}
                   >
-                    <Icon className={isD3TvTiles ? 'w-7 h-7' : 'w-5 h-5'} />
+                    <Icon className={isD3TvTiles && !isCompactTv ? 'w-6 h-6 lg:w-7 lg:h-7' : 'w-5 h-5'} />
                   </span>
                   <span
                     className={`${
-                      isD3TvTiles ? 'w-10 h-10' : 'w-7 h-7'
+                      isD3TvTiles ? (isCompactTv ? 'w-8 h-8' : 'w-10 h-10') : 'w-7 h-7'
                     } rounded-full bg-black/40 border border-white/15 flex items-center justify-center ${
                       isD3TvTiles ? '' : 'group-hover:scale-105 transition-transform'
                     }`}
                     style={{ color: tileHex }}
                   >
-                    <Play className={`${isD3TvTiles ? 'w-4 h-4' : 'w-3.5 h-3.5'} fill-current ml-0.5`} />
+                    <Play className={`${isD3TvTiles && !isCompactTv ? 'w-4 h-4' : 'w-3.5 h-3.5'} fill-current ml-0.5`} />
                   </span>
                 </div>
                 <div className="min-w-0">
                   <p
                     className={`font-display ${
-                      isD3TvTiles ? 'text-xl lg:text-2xl' : 'text-sm'
+                      isD3TvTiles
+                        ? isCompactTv
+                          ? 'text-base lg:text-xl'
+                          : 'text-lg lg:text-2xl'
+                        : 'text-sm'
                     } font-bold text-white truncate`}
                   >
                     {row.shortLabel}
                   </p>
                   <p
                     className={`${
-                      isD3TvTiles ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                      isD3TvTiles
+                        ? isCompactTv
+                          ? 'text-xs mt-0.5'
+                          : 'text-sm lg:text-base mt-1'
+                        : 'text-[11px]'
                     } text-slate-300 truncate tabular-nums`}
                   >
                     {row.rowItems.length}{' '}
@@ -6770,18 +6958,30 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
   const renderDesign3BottomQuickActions = () => {
     const isD3TvBottom = displayInfo.isTv;
+    const tvActionCardSpacing = isCompactTv
+      ? 'p-4 min-h-[126px]'
+      : 'p-5 lg:p-7 min-h-[155px] lg:min-h-[215px]';
+    const tvActionIconWrap = isCompactTv ? 'w-11 h-11 rounded-xl' : 'w-13 h-13 lg:w-14 lg:h-14 rounded-xl';
+    const tvActionTitleSize = isCompactTv ? 'text-base lg:text-xl' : 'text-lg lg:text-2xl';
+    const tvActionSubSize = isCompactTv ? 'text-xs mt-0.5' : 'text-sm lg:text-base mt-1';
     return (
       <section
         aria-label="Schnellaktionen"
         data-dp-home-section="true"
         className={
           isD3TvBottom
-            ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-between py-2 space-y-5'
+            ? `min-h-[calc(var(--app-tv-section-h,600px)-0.5rem)] flex flex-col justify-between ${
+                isCompactTv ? 'py-1 space-y-3' : 'py-2 space-y-4'
+              }`
             : 'pt-2 space-y-3'
         }
       >
         {isD3TvBottom && (
-          <h2 className="font-display text-2xl lg:text-3xl font-bold text-white tracking-tight">
+          <h2
+            className={`font-display ${
+              isCompactTv ? 'text-xl lg:text-2xl' : 'text-2xl lg:text-3xl'
+            } font-bold text-white tracking-tight`}
+          >
             Schnellaktionen &amp; Werkzeuge
           </h2>
         )}
@@ -6789,7 +6989,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           data-dp-structural-grid="true"
           className={
             isD3TvBottom
-              ? 'relative grid grid-cols-2 gap-5 lg:gap-6 flex-1 items-stretch'
+              ? `relative grid grid-cols-2 ${
+                  isCompactTv ? 'gap-3' : 'gap-4 lg:gap-5'
+                } flex-1 items-stretch`
               : 'relative grid grid-cols-2 lg:grid-cols-4 gap-3.5'
           }
         >
@@ -6797,28 +6999,28 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             type="button"
             onClick={() => setSelectedCategory('watchlist')}
             className={`rounded-2xl border border-amber-400/40 bg-gradient-to-r from-amber-500/20 via-amber-900/20 to-[#121622] hover:border-amber-300/75 ${
-              isD3TvBottom ? 'p-6 lg:p-8 min-h-[185px] lg:min-h-[240px]' : 'px-4 py-3.5'
-            } flex items-center justify-between gap-4 text-left transition-colors group`}
+              isD3TvBottom ? tvActionCardSpacing : 'px-4 py-3.5'
+            } flex items-center justify-between gap-3 text-left transition-colors group`}
           >
-            <div className={`flex items-center ${isD3TvBottom ? 'gap-5' : 'gap-3'} min-w-0`}>
+            <div className={`flex items-center ${isD3TvBottom ? (isCompactTv ? 'gap-3.5' : 'gap-4') : 'gap-3'} min-w-0`}>
               <span
                 className={`${
-                  isD3TvBottom ? 'w-14 h-14 rounded-xl' : 'w-9 h-9 rounded-lg'
+                  isD3TvBottom ? tvActionIconWrap : 'w-9 h-9 rounded-lg'
                 } bg-amber-400/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0`}
               >
-                <Star className={`${isD3TvBottom ? 'w-7 h-7' : 'w-4 h-4'} fill-current`} />
+                <Star className={`${isD3TvBottom && !isCompactTv ? 'w-6 h-6' : 'w-5 h-5'} fill-current`} />
               </span>
               <div className="min-w-0">
                 <p
                   className={`font-display ${
-                    isD3TvBottom ? 'text-xl lg:text-2xl' : 'text-sm'
+                    isD3TvBottom ? tvActionTitleSize : 'text-sm'
                   } font-bold text-white truncate`}
                 >
                   Meine Favoriten
                 </p>
                 <p
                   className={`${
-                    isD3TvBottom ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                    isD3TvBottom ? tvActionSubSize : 'text-[11px]'
                   } text-slate-300 truncate tabular-nums`}
                 >
                   {watchlistItems.length} Titel auf Watchlist
@@ -6827,7 +7029,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             </div>
             <ChevronRight
               className={`${
-                isD3TvBottom ? 'w-6 h-6' : 'w-4 h-4'
+                isD3TvBottom && !isCompactTv ? 'w-6 h-6' : 'w-4 h-4'
               } text-amber-300 shrink-0 group-hover:translate-x-0.5 transition-transform`}
             />
           </button>
@@ -6836,28 +7038,28 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             type="button"
             onClick={onOpenCalendar}
             className={`rounded-2xl border border-sky-400/35 bg-gradient-to-r from-sky-500/20 via-indigo-950/25 to-[#121622] hover:border-sky-300/75 ${
-              isD3TvBottom ? 'p-6 lg:p-8 min-h-[185px] lg:min-h-[240px]' : 'px-4 py-3.5'
-            } flex items-center justify-between gap-4 text-left transition-colors group`}
+              isD3TvBottom ? tvActionCardSpacing : 'px-4 py-3.5'
+            } flex items-center justify-between gap-3 text-left transition-colors group`}
           >
-            <div className={`flex items-center ${isD3TvBottom ? 'gap-5' : 'gap-3'} min-w-0`}>
+            <div className={`flex items-center ${isD3TvBottom ? (isCompactTv ? 'gap-3.5' : 'gap-4') : 'gap-3'} min-w-0`}>
               <span
                 className={`${
-                  isD3TvBottom ? 'w-14 h-14 rounded-xl' : 'w-9 h-9 rounded-lg'
+                  isD3TvBottom ? tvActionIconWrap : 'w-9 h-9 rounded-lg'
                 } bg-sky-400/20 border border-sky-400/40 text-sky-300 flex items-center justify-center shrink-0`}
               >
-                <CalendarDays className={isD3TvBottom ? 'w-7 h-7' : 'w-4 h-4'} />
+                <CalendarDays className={isD3TvBottom && !isCompactTv ? 'w-6 h-6' : 'w-5 h-5'} />
               </span>
               <div className="min-w-0">
                 <p
                   className={`font-display ${
-                    isD3TvBottom ? 'text-xl lg:text-2xl' : 'text-sm'
+                    isD3TvBottom ? tvActionTitleSize : 'text-sm'
                   } font-bold text-white truncate`}
                 >
                   Serienkalender
                 </p>
                 <p
                   className={`${
-                    isD3TvBottom ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                    isD3TvBottom ? tvActionSubSize : 'text-[11px]'
                   } text-slate-300 truncate tabular-nums`}
                 >
                   {calendarReleases.length} Termine im Überblick
@@ -6866,7 +7068,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             </div>
             <ChevronRight
               className={`${
-                isD3TvBottom ? 'w-6 h-6' : 'w-4 h-4'
+                isD3TvBottom && !isCompactTv ? 'w-6 h-6' : 'w-4 h-4'
               } text-sky-300 shrink-0 group-hover:translate-x-0.5 transition-transform`}
             />
           </button>
@@ -6876,28 +7078,28 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             onClick={() => onOpenDownloads?.()}
             disabled={!onOpenDownloads}
             className={`rounded-2xl border border-emerald-400/35 bg-gradient-to-r from-emerald-500/20 via-emerald-950/25 to-[#121622] hover:border-emerald-300/75 ${
-              isD3TvBottom ? 'p-6 lg:p-8 min-h-[185px] lg:min-h-[240px]' : 'px-4 py-3.5'
-            } flex items-center justify-between gap-4 text-left transition-colors group disabled:opacity-60`}
+              isD3TvBottom ? tvActionCardSpacing : 'px-4 py-3.5'
+            } flex items-center justify-between gap-3 text-left transition-colors group disabled:opacity-60`}
           >
-            <div className={`flex items-center ${isD3TvBottom ? 'gap-5' : 'gap-3'} min-w-0`}>
+            <div className={`flex items-center ${isD3TvBottom ? (isCompactTv ? 'gap-3.5' : 'gap-4') : 'gap-3'} min-w-0`}>
               <span
                 className={`${
-                  isD3TvBottom ? 'w-14 h-14 rounded-xl' : 'w-9 h-9 rounded-lg'
+                  isD3TvBottom ? tvActionIconWrap : 'w-9 h-9 rounded-lg'
                 } bg-emerald-400/20 border border-emerald-400/40 text-emerald-300 flex items-center justify-center shrink-0`}
               >
-                <Download className={isD3TvBottom ? 'w-7 h-7' : 'w-4 h-4'} />
+                <Download className={isD3TvBottom && !isCompactTv ? 'w-6 h-6' : 'w-5 h-5'} />
               </span>
               <div className="min-w-0">
                 <p
                   className={`font-display ${
-                    isD3TvBottom ? 'text-xl lg:text-2xl' : 'text-sm'
+                    isD3TvBottom ? tvActionTitleSize : 'text-sm'
                   } font-bold text-white truncate`}
                 >
                   Downloads
                 </p>
                 <p
                   className={`${
-                    isD3TvBottom ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                    isD3TvBottom ? tvActionSubSize : 'text-[11px]'
                   } text-slate-300 truncate tabular-nums`}
                 >
                   {offlineDownloadsCount} Offline-Inhalte
@@ -6906,7 +7108,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             </div>
             <ChevronRight
               className={`${
-                isD3TvBottom ? 'w-6 h-6' : 'w-4 h-4'
+                isD3TvBottom && !isCompactTv ? 'w-6 h-6' : 'w-4 h-4'
               } text-emerald-300 shrink-0 group-hover:translate-x-0.5 transition-transform`}
             />
           </button>
@@ -6916,28 +7118,28 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             onClick={() => onOpenStatistics?.()}
             disabled={!onOpenStatistics}
             className={`rounded-2xl border border-violet-400/35 bg-gradient-to-r from-violet-500/20 via-purple-950/25 to-[#121622] hover:border-violet-300/75 ${
-              isD3TvBottom ? 'p-6 lg:p-8 min-h-[185px] lg:min-h-[240px]' : 'px-4 py-3.5'
-            } flex items-center justify-between gap-4 text-left transition-colors group disabled:opacity-60`}
+              isD3TvBottom ? tvActionCardSpacing : 'px-4 py-3.5'
+            } flex items-center justify-between gap-3 text-left transition-colors group disabled:opacity-60`}
           >
-            <div className={`flex items-center ${isD3TvBottom ? 'gap-5' : 'gap-3'} min-w-0`}>
+            <div className={`flex items-center ${isD3TvBottom ? (isCompactTv ? 'gap-3.5' : 'gap-4') : 'gap-3'} min-w-0`}>
               <span
                 className={`${
-                  isD3TvBottom ? 'w-14 h-14 rounded-xl' : 'w-9 h-9 rounded-lg'
+                  isD3TvBottom ? tvActionIconWrap : 'w-9 h-9 rounded-lg'
                 } bg-violet-400/20 border border-violet-400/40 text-violet-300 flex items-center justify-center shrink-0`}
               >
-                <BarChart3 className={isD3TvBottom ? 'w-7 h-7' : 'w-4 h-4'} />
+                <BarChart3 className={isD3TvBottom && !isCompactTv ? 'w-6 h-6' : 'w-5 h-5'} />
               </span>
               <div className="min-w-0">
                 <p
                   className={`font-display ${
-                    isD3TvBottom ? 'text-xl lg:text-2xl' : 'text-sm'
+                    isD3TvBottom ? tvActionTitleSize : 'text-sm'
                   } font-bold text-white truncate`}
                 >
                   Statistiken
                 </p>
                 <p
                   className={`${
-                    isD3TvBottom ? 'text-sm lg:text-base mt-1' : 'text-[11px]'
+                    isD3TvBottom ? tvActionSubSize : 'text-[11px]'
                   } text-slate-300 truncate`}
                 >
                   Sehverlauf &amp; Auswertung
@@ -6946,7 +7148,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             </div>
             <ChevronRight
               className={`${
-                isD3TvBottom ? 'w-6 h-6' : 'w-4 h-4'
+                isD3TvBottom && !isCompactTv ? 'w-6 h-6' : 'w-4 h-4'
               } text-violet-300 shrink-0 group-hover:translate-x-0.5 transition-transform`}
             />
           </button>
@@ -6972,7 +7174,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     if (!node || !displayInfo.isTv) return node;
     const minHeightClass = isFirst
       ? hasTopHomeControls
-        ? 'min-h-[calc(var(--app-tv-first-section-h)-3.5rem)]'
+        ? 'min-h-[var(--app-tv-first-controls-section-h)]'
         : 'min-h-[var(--app-tv-first-section-h)]'
       : 'min-h-[var(--app-tv-section-h)]';
     return (
@@ -7399,19 +7601,29 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     data-dp-home-section="true"
                     aria-label="TV-Spotlight Empfehlung"
                     className={`rounded-2xl border border-slate-800/90 bg-[#101622] overflow-hidden flex flex-col md:flex-row items-stretch ${
-                      isDesign3 ? 'min-h-[calc(var(--app-tv-first-section-h,580px)-0.75rem)]' : ''
+                      isDesign3
+                        ? isFirstSection
+                          ? hasTopHomeControls
+                            ? 'min-h-[calc(var(--app-tv-first-controls-section-h,460px)-0.5rem)]'
+                            : 'min-h-[calc(var(--app-tv-first-section-h,540px)-0.5rem)]'
+                          : 'min-h-[calc(var(--app-tv-section-h,600px)-0.5rem)]'
+                        : ''
                     }`}
                   >
                     <div
-                      className={`flex-1 min-w-0 flex flex-col justify-between gap-4 ${
+                      className={`flex-1 min-w-0 flex flex-col justify-between ${
+                        isCompactTv ? 'gap-3' : 'gap-4'
+                      } ${
                         isDesign3
-                          ? 'p-7 lg:p-10'
+                          ? isCompactTv
+                            ? 'p-4 lg:p-6'
+                            : 'p-6 lg:p-9'
                           : isCompactTv
-                            ? 'p-5'
+                            ? 'p-4'
                             : 'p-6 lg:p-8'
                       }`}
                     >
-                      <div className="space-y-2.5 min-w-0">
+                      <div className="space-y-2 min-w-0">
                         <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-medium text-amber-400">
                           <Tv className="w-4 h-4 shrink-0" />
                           <span>
@@ -7433,7 +7645,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         <h2
                           className={`font-display font-bold text-white tracking-tight text-balance ${
                             isDesign3
-                              ? 'text-3xl lg:text-5xl'
+                              ? isCompactTv
+                                ? 'text-2xl lg:text-3xl'
+                                : 'text-3xl lg:text-5xl'
                               : isCompactTv
                                 ? 'text-2xl'
                                 : 'text-2xl lg:text-4xl'
@@ -7464,7 +7678,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           <p
                             className={`text-slate-300/95 leading-relaxed max-w-2xl ${
                               isDesign3
-                                ? 'text-sm lg:text-base line-clamp-4'
+                                ? isCompactTv
+                                  ? 'text-xs lg:text-sm line-clamp-2'
+                                  : 'text-sm lg:text-base line-clamp-3'
                                 : isCompactTv
                                   ? 'text-sm line-clamp-2'
                                   : 'text-sm lg:text-base line-clamp-3'
@@ -7475,13 +7691,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-3 pt-1">
+                      <div className="flex flex-wrap items-center gap-2.5 pt-1">
                         <button
                           type="button"
                           onClick={() => onPlayItem(tvSpotlightItem, tvSpotlightEpisode)}
-                          className="min-h-[48px] px-6 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm lg:text-base font-bold flex items-center gap-2.5 transition-colors whitespace-nowrap shrink-0"
+                          className={`${
+                            isCompactTv ? 'min-h-[42px] px-4 py-2 text-sm' : 'min-h-[48px] px-6 py-2.5 text-sm lg:text-base'
+                          } rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
                         >
-                          <Play className="w-5 h-5 fill-current shrink-0" />
+                          <Play className={`${isCompactTv ? 'w-4 h-4' : 'w-5 h-5'} fill-current shrink-0`} />
                           <span>
                             {tvSpotlightEpisode
                               ? 'Folge fortsetzen'
@@ -7509,9 +7727,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 : 'play'
                             )
                           }
-                          className="min-h-[48px] px-5 py-2.5 rounded-xl bg-[#161E2E] hover:bg-slate-800 border border-slate-700 text-white text-sm lg:text-base font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                          className={`${
+                            isCompactTv ? 'min-h-[42px] px-4 py-2 text-sm' : 'min-h-[48px] px-5 py-2.5 text-sm lg:text-base'
+                          } rounded-xl bg-[#161E2E] hover:bg-slate-800 border border-slate-700 text-white font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
                         >
-                          <Info className="w-5 h-5 text-amber-400 shrink-0" />
+                          <Info className={`${isCompactTv ? 'w-4 h-4' : 'w-5 h-5'} text-amber-400 shrink-0`} />
                           <span>{tvSpotlightItem.kind === 'series' ? 'Details & Folgen' : 'Details'}</span>
                         </button>
 
@@ -7519,7 +7739,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           type="button"
                           onClick={() => onToggleWatchlist(tvSpotlightItem.id)}
                           aria-pressed={Boolean(tvSpotlightItem.inWatchlist)}
-                          className={`min-h-[48px] px-4 py-2.5 rounded-xl border text-sm font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
+                          className={`${
+                            isCompactTv ? 'min-h-[42px] px-3.5 py-2 text-xs sm:text-sm' : 'min-h-[48px] px-4 py-2.5 text-sm'
+                          } rounded-xl border font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
                             tvSpotlightItem.inWatchlist
                               ? 'bg-amber-400/15 border-amber-400 text-amber-300'
                               : 'bg-[#161E2E] hover:bg-slate-800 border-slate-700 text-slate-200'
@@ -7541,9 +7763,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       data-preserve-dark="true"
                       className={`hidden md:flex items-center justify-end bg-[#0B0E14] relative shrink-0 ${
                         isDesign3
-                          ? 'w-64 lg:w-80 xl:w-96 p-5'
+                          ? isCompactTv
+                            ? 'w-44 p-3'
+                            : 'w-60 lg:w-76 xl:w-88 p-5'
                           : isCompactTv
-                            ? 'w-52 p-3'
+                            ? 'w-44 p-3'
                             : 'w-64 lg:w-72 p-4'
                       }`}
                     >
@@ -7564,7 +7788,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         }}
                         className={`w-full h-full ${
                           isDesign3
-                            ? 'max-h-[calc(var(--app-tv-first-section-h,580px)-3.5rem)]'
+                            ? isFirstSection
+                              ? hasTopHomeControls
+                                ? 'max-h-[calc(var(--app-tv-first-controls-section-h,460px)-2.5rem)]'
+                                : 'max-h-[calc(var(--app-tv-first-section-h,540px)-3rem)]'
+                              : 'max-h-[calc(var(--app-tv-section-h,600px)-3rem)]'
                             : 'max-h-64'
                         } object-contain rounded-xl border border-slate-800/80`}
                       />
@@ -7594,7 +7822,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               }
               if (sectionKey === 'recommendations') {
                 return wrapTvSectionStage(
-                  renderRecommendationsSection(),
+                  renderRecommendationsSection(isFirstSection),
                   'tv-stage-recommendations',
                   isFirstSection
                 );
@@ -7627,13 +7855,20 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 const isContinueLandscape = row.key === 'continue';
                 const isD3TvRow = displayInfo.isTv;
                 const rowColorHex = resolvedDesign3CategoryColors[row.key] ?? '#FBBF24';
+                const d3RowStageMinH = isFirstSection
+                  ? hasTopHomeControls
+                    ? 'min-h-[calc(var(--app-tv-first-controls-section-h,460px)-0.5rem)]'
+                    : 'min-h-[calc(var(--app-tv-first-section-h,540px)-0.5rem)]'
+                  : 'min-h-[calc(var(--app-tv-section-h,600px)-0.5rem)]';
                 return wrapTvSectionStage(
                   <section
                     key={row.key}
                     data-dp-home-section="true"
                     className={
                       isD3TvRow
-                        ? 'min-h-[calc(var(--app-tv-section-h,640px)-0.75rem)] flex flex-col justify-center space-y-5 py-2'
+                        ? `${d3RowStageMinH} flex flex-col justify-center ${
+                            isCompactTv ? 'space-y-2.5 py-1' : 'space-y-4 py-2'
+                          }`
                         : 'space-y-3'
                     }
                   >
@@ -7646,7 +7881,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       >
                         <span
                           className={`${
-                            isD3TvRow ? 'w-11 h-11' : 'w-8 h-8'
+                            isD3TvRow ? (isCompactTv ? 'w-9 h-9' : 'w-11 h-11') : 'w-8 h-8'
                           } rounded-xl border flex items-center justify-center shrink-0`}
                           style={{
                             backgroundColor: hexToRgba(rowColorHex, 0.16),
@@ -7654,18 +7889,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             color: rowColorHex,
                           }}
                         >
-                          <Icon className={isD3TvRow ? 'w-5 h-5' : 'w-4 h-4'} />
+                          <Icon className={isD3TvRow && !isCompactTv ? 'w-5 h-5' : 'w-4 h-4'} />
                         </span>
                         <h3
                           className={`font-display ${
-                            isD3TvRow ? 'text-xl lg:text-3xl' : 'text-base sm:text-lg'
+                            isD3TvRow
+                              ? isCompactTv
+                                ? 'text-lg lg:text-2xl'
+                                : 'text-xl lg:text-3xl'
+                              : 'text-base sm:text-lg'
                           } font-bold text-white group-hover:text-amber-300 transition-colors truncate`}
                         >
                           {isContinueLandscape ? 'Weiterschauen' : row.label}
                         </h3>
                         <span
                           className={`${
-                            isD3TvRow ? 'text-sm lg:text-base' : 'text-xs'
+                            isD3TvRow ? (isCompactTv ? 'text-xs lg:text-sm' : 'text-sm lg:text-base') : 'text-xs'
                           } font-mono text-slate-400 tabular-nums shrink-0`}
                         >
                           ({row.rowItems.length})
@@ -7678,7 +7917,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             type="button"
                             onClick={() => onStartPhotoSlideshow(row.rowItems, 0)}
                             className={`${
-                              isD3TvRow ? 'min-h-[42px] px-4 py-2 text-sm' : 'min-h-[34px] px-3 py-1 text-xs'
+                              isD3TvRow
+                                ? isCompactTv
+                                  ? 'min-h-[36px] px-3 py-1.5 text-xs'
+                                  : 'min-h-[42px] px-4 py-2 text-sm'
+                                : 'min-h-[34px] px-3 py-1 text-xs'
                             } rounded-xl bg-[#121622] hover:bg-amber-400 text-amber-300 hover:text-slate-950 border border-amber-400/50 font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap`}
                           >
                             <Images className="w-4 h-4" />
@@ -7725,7 +7968,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           type="button"
                           onClick={() => setSelectedCategory(row.key)}
                           className={`${
-                            isD3TvRow ? 'min-h-[42px] px-3.5 py-2 rounded-xl bg-[#131722] border border-amber-400/35 text-sm' : 'text-xs'
+                            isD3TvRow
+                              ? isCompactTv
+                                ? 'min-h-[36px] px-3 py-1.5 rounded-xl bg-[#131722] border border-amber-400/35 text-xs'
+                                : 'min-h-[42px] px-3.5 py-2 rounded-xl bg-[#131722] border border-amber-400/35 text-sm'
+                              : 'text-xs'
                           } font-medium text-amber-300 hover:text-amber-200 flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors`}
                         >
                           <span>Alle anzeigen</span>
@@ -7735,7 +7982,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     </div>
 
                     {row.rowItems.length === 0 ? (
-                      <div className="min-h-[180px] p-6 rounded-xl bg-[#121622] border border-slate-800/80 flex items-center justify-center text-sm text-slate-400">
+                      <div
+                        className={`${
+                          isCompactTv ? 'min-h-[140px] p-4' : 'min-h-[180px] p-6'
+                        } rounded-xl bg-[#121622] border border-slate-800/80 flex items-center justify-center text-sm text-slate-400`}
+                      >
                         Keine Einträge in der Kategorie „{row.label}“ gefunden.
                       </div>
                     ) : (
@@ -7773,8 +8024,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             });
                           }
                         }}
-                        className={`relative flex overflow-x-auto snap-x ${displayInfo.isTv ? '' : 'scroll-smooth'} ${
-                          isD3TvRow ? 'gap-5 lg:gap-6 pb-3' : isCompactTv ? 'gap-3.5 pb-2' : 'gap-4 pb-3'
+                        className={`relative flex overflow-x-auto snap-x ${displayInfo.isTv ? 'py-2 px-1.5 -mx-1.5' : 'scroll-smooth pb-3'} ${
+                          isD3TvRow
+                            ? isCompactTv
+                              ? 'gap-3.5'
+                              : 'gap-5 lg:gap-6'
+                            : isCompactTv
+                              ? 'gap-3.5'
+                              : 'gap-4'
                         }`}
                       >
                         {isContinueLandscape
@@ -7890,11 +8147,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                       </div>
                                     </div>
 
-                                    <div className={`${isD3TvRow ? 'p-4 space-y-1.5' : 'p-3 space-y-1'} min-w-0`}>
+                                    <div className={`${isD3TvRow ? (isCompactTv ? 'p-3 space-y-1' : 'p-4 space-y-1.5') : 'p-3 space-y-1'} min-w-0`}>
                                       <div className="flex items-center justify-between gap-2 min-w-0">
                                         <h4
                                           className={`font-display ${
-                                            isD3TvRow ? 'text-base lg:text-lg' : 'text-sm'
+                                            isD3TvRow
+                                              ? isCompactTv
+                                                ? 'text-sm lg:text-base'
+                                                : 'text-base lg:text-lg'
+                                              : 'text-sm'
                                           } font-bold text-white group-hover:text-amber-300 truncate transition-colors`}
                                         >
                                           {item.title}
@@ -8095,8 +8356,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           }
                         }}
                         className={`relative flex overflow-x-auto snap-x ${
-                          isCompactTv ? 'gap-3.5 pb-2' : displayInfo.isTv ? 'gap-5 pb-3' : 'gap-4 pb-3'
-                        }`}
+                          displayInfo.isTv ? 'py-2 px-1.5 -mx-1.5' : 'pb-3'
+                        } ${isCompactTv ? 'gap-3.5' : displayInfo.isTv ? 'gap-5' : 'gap-4'}`}
                       >
                         {visibleRowItems.map((item) =>
                           renderPosterCard(

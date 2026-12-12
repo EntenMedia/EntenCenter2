@@ -154,8 +154,16 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
     };
   }
 
-  const vw = Math.max(0, Math.round(window.innerWidth || document.documentElement?.clientWidth || 0));
-  const vh = Math.max(0, Math.round(window.innerHeight || document.documentElement?.clientHeight || 0));
+  const visualW = typeof window.visualViewport?.width === 'number' ? window.visualViewport.width : 0;
+  const visualH = typeof window.visualViewport?.height === 'number' ? window.visualViewport.height : 0;
+  const vw = Math.max(
+    0,
+    Math.round(visualW || window.innerWidth || document.documentElement?.clientWidth || 0)
+  );
+  const vh = Math.max(
+    0,
+    Math.round(visualH || window.innerHeight || document.documentElement?.clientHeight || 0)
+  );
   const orientation: DisplayOrientation = vw >= vh ? 'landscape' : 'portrait';
   const isCompactHeight = vh > 0 && vh < 620;
   const isNarrowWidth = vw > 0 && vw < 640;
@@ -241,11 +249,12 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
     deviceForm = 'phone';
   }
 
+  const effectiveTvWidth = vw > 0 ? vw : screenWidthDp || 1280;
   const effectiveTvHeight = vh > 0 ? vh : screenHeightDp || 720;
   let tvScaleTier: TvScaleTier = 'large';
-  if (effectiveTvHeight <= 620) {
+  if (effectiveTvHeight <= 640 || effectiveTvWidth <= 1040) {
     tvScaleTier = 'compact';
-  } else if (effectiveTvHeight < 900) {
+  } else if (effectiveTvHeight < 900 || effectiveTvWidth < 1400) {
     tvScaleTier = 'standard';
   }
 
@@ -311,52 +320,57 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
     safeEnvActive ? 'env(safe-area-inset-right, 0px)' : '0px'
   );
 
+  const effW = snapshot.viewportWidth > 0 ? snapshot.viewportWidth : snapshot.screenWidthDp || 1280;
+  const effH = snapshot.viewportHeight > 0 ? snapshot.viewportHeight : snapshot.screenHeightDp || 720;
+
   // Zusätzlicher Abstand oben & unten für Tablet & Smartphone, damit Header & Modals
   // in Hoch- und Querformat nie von Statusleisten oder Navigationsleisten verdeckt werden.
-  // Auf Android TV / Google TV wird das Layout automatisch an die erkannte Bildschirmgröße angepasst.
-  const tvOverscanX = snapshot.isTv
+  // Auf Android TV / Google TV wird das Layout automatisch an die erkannte Bildschirmgröße angepasst
+  // und schützt zusätzlich alle vier Ränder vor typischem TV-Overscan.
+  const tvOverscanXPx = snapshot.isTv
     ? snapshot.tvScaleTier === 'compact'
-      ? '14px'
+      ? Math.max(18, Math.min(28, Math.round(effW * 0.02)))
       : snapshot.tvScaleTier === 'standard'
-        ? '20px'
-        : '24px'
-    : '0px';
-  const tvOverscanY = snapshot.isTv
+        ? Math.max(24, Math.min(34, Math.round(effW * 0.02)))
+        : Math.max(30, Math.min(44, Math.round(effW * 0.02)))
+    : 0;
+  const tvOverscanYPx = snapshot.isTv
     ? snapshot.tvScaleTier === 'compact'
-      ? '8px'
+      ? Math.max(14, Math.min(22, Math.round(effH * 0.024)))
       : snapshot.tvScaleTier === 'standard'
-        ? '12px'
-        : '14px'
-    : '0px';
+        ? Math.max(18, Math.min(28, Math.round(effH * 0.024)))
+        : Math.max(24, Math.min(36, Math.round(effH * 0.024)))
+    : 0;
+  const tvOverscanX = `${tvOverscanXPx}px`;
+  const tvOverscanY = `${tvOverscanYPx}px`;
   root.style.setProperty('--app-tv-overscan-x', tvOverscanX);
   root.style.setProperty('--app-tv-overscan-y', tvOverscanY);
 
   if (snapshot.isTv) {
-    const effW = snapshot.viewportWidth > 0 ? snapshot.viewportWidth : snapshot.screenWidthDp || 1280;
-    const effH = snapshot.viewportHeight > 0 ? snapshot.viewportHeight : snapshot.screenHeightDp || 720;
-    const footerReserve = snapshot.tvScaleTier === 'compact' ? 104 : 114;
+    const footerReserve = snapshot.tvScaleTier === 'compact' ? 102 : 114;
     const targetCardRatio =
       snapshot.tvScaleTier === 'compact'
-        ? 0.6
+        ? 0.56
         : snapshot.tvScaleTier === 'standard'
-          ? 0.58
-          : 0.5;
-    const maxCardH = snapshot.tvScaleTier === 'compact' ? 360 : snapshot.tvScaleTier === 'standard' ? 440 : 500;
-    const targetCardH = Math.max(250, Math.min(maxCardH, Math.round(effH * targetCardRatio)));
-    const posterH = Math.max(185, targetCardH - footerReserve);
-    const maxCardW = snapshot.tvScaleTier === 'compact' ? 196 : snapshot.tvScaleTier === 'standard' ? 236 : 268;
-    const adaptiveCardW = Math.max(158, Math.min(maxCardW, Math.round(posterH * 0.75)));
+          ? 0.55
+          : 0.48;
+    const maxCardH = snapshot.tvScaleTier === 'compact' ? 330 : snapshot.tvScaleTier === 'standard' ? 420 : 480;
+    const targetCardH = Math.max(230, Math.min(maxCardH, Math.round(effH * targetCardRatio)));
+    const posterH = Math.max(165, targetCardH - footerReserve);
+    const maxCardW = snapshot.tvScaleTier === 'compact' ? 184 : snapshot.tvScaleTier === 'standard' ? 228 : 260;
+    const adaptiveCardW = Math.max(148, Math.min(maxCardW, Math.round(posterH * 0.75)));
 
-    // Design 3 TV Vollbild-Rubriken: Karten und Banner füllen den verfügbaren TV-Bildschirm großzügig aus,
-    // ohne dass Hochkant-Poster (3:4) oder Landscape-Thumbnails (16:9) abgeschnitten oder verzerrt werden.
-    const d3VerticalOverhead = snapshot.tvScaleTier === 'compact' ? 200 : 230;
-    const d3MaxPosterH = Math.max(240, Math.round((effH - d3VerticalOverhead) * 0.88));
+    // Design 3 TV Vollbild-Rubriken: Karten und Banner passen sich exakt der sichtbaren
+    // TV-Fläche innerhalb der Overscan-Schutzränder an, ohne oben, unten oder seitlich abzuschneiden.
+    const d3VerticalOverhead =
+      snapshot.tvScaleTier === 'compact' ? 220 : snapshot.tvScaleTier === 'standard' ? 255 : 275;
+    const d3MaxPosterH = Math.max(150, Math.round((effH - d3VerticalOverhead) * 0.8));
     const d3WidthByHeight = Math.round(d3MaxPosterH * 0.75);
-    const d3WidthCap = Math.max(230, Math.min(480, Math.round(effW * 0.245)));
-    const adaptiveD3CardW = Math.max(220, Math.min(d3WidthCap, d3WidthByHeight));
+    const d3WidthCap = Math.max(175, Math.min(440, Math.round(effW * 0.225)));
+    const adaptiveD3CardW = Math.max(168, Math.min(d3WidthCap, d3WidthByHeight));
     const adaptiveD3ContinueW = Math.max(
-      340,
-      Math.min(Math.round(effW * 0.43), Math.round(d3MaxPosterH * 1.18), 720)
+      260,
+      Math.min(Math.round(effW * 0.39), Math.round(d3MaxPosterH * 1.14), 680)
     );
 
     root.style.setProperty('--app-tv-card-w', `${adaptiveCardW}px`);
@@ -365,11 +379,19 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
     root.style.setProperty('--app-sticky-header-h', '0px');
     root.style.setProperty(
       '--app-tv-section-h',
-      'calc(min(100dvh, var(--app-vh, 100dvh)) - 1.75rem - 2 * var(--app-tv-overscan-y, 0px))'
+      'calc(min(100dvh, var(--app-vh, 100dvh)) - 2.25rem - 2 * var(--app-tv-overscan-y, 0px))'
     );
     root.style.setProperty(
       '--app-tv-first-section-h',
-      'calc(min(100dvh, var(--app-vh, 100dvh)) - 6.75rem - 2 * var(--app-tv-overscan-y, 0px))'
+      snapshot.tvScaleTier === 'compact'
+        ? 'calc(min(100dvh, var(--app-vh, 100dvh)) - 6.75rem - 2 * var(--app-tv-overscan-y, 0px))'
+        : 'calc(min(100dvh, var(--app-vh, 100dvh)) - 7.5rem - 2 * var(--app-tv-overscan-y, 0px))'
+    );
+    root.style.setProperty(
+      '--app-tv-first-controls-section-h',
+      snapshot.tvScaleTier === 'compact'
+        ? 'calc(min(100dvh, var(--app-vh, 100dvh)) - 10.25rem - 2 * var(--app-tv-overscan-y, 0px))'
+        : 'calc(min(100dvh, var(--app-vh, 100dvh)) - 11.25rem - 2 * var(--app-tv-overscan-y, 0px))'
     );
   } else {
     root.style.setProperty('--app-tv-card-w', '14rem');
@@ -378,6 +400,7 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
     root.style.setProperty('--app-sticky-header-h', '4.5rem');
     root.style.setProperty('--app-tv-section-h', 'auto');
     root.style.setProperty('--app-tv-first-section-h', 'auto');
+    root.style.setProperty('--app-tv-first-controls-section-h', 'auto');
   }
 
   const topClearance =
