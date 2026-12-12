@@ -176,6 +176,7 @@ import {
   controlNativeInAppVideoPlayback,
   deleteLocalBridgeCollection,
   discoverAndHydrateBackendFromNasBridge,
+  exitBrowserImmersiveFullscreen,
   fetchNasStorageStatsBridge,
   fetchPlaybackDevicesAndHandover,
   formatEpisodeWatchKey,
@@ -212,6 +213,7 @@ import {
   reconcileBridgeCatalogWithScan,
   reconcileLocalBridgeCatalogWithRemote,
   refreshSharedNasCertificateFromNas,
+  requestBrowserImmersiveFullscreen,
   resolveNasUrl,
   resolveNasWsUrl,
   resolvePlayableNasMediaUrl,
@@ -220,6 +222,7 @@ import {
   saveLocalBridgeCatalog,
   saveLocalBridgeCollections,
   sendPlaybackHandover,
+  setNativePlayerImmersiveFullscreen,
   syncNativeAndroidWidgets,
   syncNativeTvWatchNext,
   saveLocalBridgePathSettings,
@@ -8318,12 +8321,22 @@ export default function App() {
     if (!nextItem) {
       controlNativeInAppVideoPlayback({ action: 'release' });
       notifyNativeInternalMediaPlayerOpen(false);
+      setNativePlayerImmersiveFullscreen(false);
+      void exitBrowserImmersiveFullscreen();
       setIsPlayerMinimized(false);
       setMiniPlayerState(null);
     } else {
       setPlayerLaunchNonce((n) => n + 1);
       if (nextItem.kind !== 'music') {
         setIsPlayerMinimized(false);
+        if (
+          !isNativeAndroidShell() &&
+          (displayInfo.isTouch ||
+            displayInfo.deviceForm === 'tablet' ||
+            displayInfo.deviceForm === 'phone')
+        ) {
+          void requestBrowserImmersiveFullscreen();
+        }
       }
     }
     setActivePlayerItem((prev) => {
@@ -8332,7 +8345,7 @@ export default function App() {
       }
       return nextItem;
     });
-  }, []);
+  }, [displayInfo.deviceForm, displayInfo.isTouch]);
 
   const handlePlayOfflineEntry = useCallback(
     async (entry: OfflineDownloadEntry) => {
@@ -12217,9 +12230,14 @@ export default function App() {
   useEffect(() => {
     if (typeof document === 'undefined') return;
     document.documentElement.dataset.fullscreenPlayer = playerFullscreenActive ? 'true' : 'false';
+    setNativePlayerImmersiveFullscreen(playerFullscreenActive);
+    if (!playerFullscreenActive && !isNativeAndroidShell()) {
+      void exitBrowserImmersiveFullscreen();
+    }
     window.dispatchEvent(new Event('entencenter-fullscreen-player-change'));
     return () => {
       document.documentElement.dataset.fullscreenPlayer = 'false';
+      setNativePlayerImmersiveFullscreen(false);
       window.dispatchEvent(new Event('entencenter-fullscreen-player-change'));
     };
   }, [playerFullscreenActive]);

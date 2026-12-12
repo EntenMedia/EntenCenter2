@@ -111,21 +111,27 @@ import {
   captureNativeInAppVideoFrame,
   controlNativeInAppVideoPlayback,
   enterNativePip,
+  exitBrowserImmersiveFullscreen,
   getNasBaseUrl,
   getNativeMediaProxyBaseUrl,
   hasNativeInAppVideoPlayer,
   inferMimeTypeFromPath,
+  isBrowserFullscreenActive,
+  isBrowserFullscreenSupported,
   isEphemeralLocalProxyUrl,
   isLiveLocalProxyUrl,
+  isNativeAndroidShell,
   isNativePipSupported,
   nasFetch,
   NativeInAppPlayerState,
   NativePlayerTrackOption,
   notifyNativeInternalMediaPlayerOpen,
   openNativeExternalPlayer,
+  requestBrowserImmersiveFullscreen,
   resolvePlayableNasMediaUrl,
   setNativeBackgroundAudioActive,
   setNativeMiniPlayerRect,
+  setNativePlayerImmersiveFullscreen,
   setNativeVideoPipEligible,
   startNativeInAppVideoPlayback,
   updateNativeMediaSession,
@@ -830,6 +836,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const controlsVisibleRef = useRef(true);
   controlsVisibleRef.current = controlsVisible;
   const lastWakeMsRef = useRef(0);
+  const [browserFullscreenActive, setBrowserFullscreenActive] = useState<boolean>(() =>
+    isBrowserFullscreenActive()
+  );
+  const wasBrowserFullscreenActiveRef = useRef<boolean>(isBrowserFullscreenActive());
+  const userExitedBrowserFullscreenRef = useRef<boolean>(false);
 
   const [activeSheet, setActiveSheet] = useState<
     | 'none'
@@ -1290,6 +1301,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         setWtRoom(null);
       }
       notifyNativeInternalMediaPlayerOpen(false);
+      setNativePlayerImmersiveFullscreen(false);
+      if (releaseInstance && !isNativeAndroidShell()) {
+        void exitBrowserImmersiveFullscreen();
+      }
       if (videoHealthTimerRef.current !== null) {
         window.clearTimeout(videoHealthTimerRef.current);
         videoHealthTimerRef.current = null;
@@ -1582,6 +1597,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   useEffect(() => {
     const updateDevice = () => {
       setPlayerDeviceState(detectPlayerDeviceState());
+      const nowBrowserFs = isBrowserFullscreenActive();
+      if (wasBrowserFullscreenActiveRef.current && !nowBrowserFs && !minimizedRef.current) {
+        userExitedBrowserFullscreenRef.current = true;
+      }
+      wasBrowserFullscreenActiveRef.current = nowBrowserFs;
+      setBrowserFullscreenActive(nowBrowserFs);
     };
     updateDevice();
     window.addEventListener('resize', updateDevice);
@@ -1589,14 +1610,29 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     window.addEventListener('entencenter-native-insets', updateDevice);
     window.addEventListener(TV_PREVIEW_CHANGE_EVENT, updateDevice);
     document.addEventListener('fullscreenchange', updateDevice);
+    document.addEventListener('webkitfullscreenchange', updateDevice);
     return () => {
       window.removeEventListener('resize', updateDevice);
       window.removeEventListener('orientationchange', updateDevice);
       window.removeEventListener('entencenter-native-insets', updateDevice);
       window.removeEventListener(TV_PREVIEW_CHANGE_EVENT, updateDevice);
       document.removeEventListener('fullscreenchange', updateDevice);
+      document.removeEventListener('webkitfullscreenchange', updateDevice);
     };
   }, []);
+
+  useEffect(() => {
+    setNativePlayerImmersiveFullscreen(!minimized);
+    if (minimized && !isNativeAndroidShell()) {
+      void exitBrowserImmersiveFullscreen();
+    }
+    if (!minimized) {
+      userExitedBrowserFullscreenRef.current = false;
+    }
+    return () => {
+      setNativePlayerImmersiveFullscreen(false);
+    };
+  }, [minimized]);
 
   // Body-Scroll sperren, solange der Player im Vollbild geöffnet ist (im Mini-Player bleibt Stöbern scrollbar)
   useEffect(() => {
@@ -4327,6 +4363,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       setActiveSheet('none');
       return;
     }
+    if (
+      !isNativeAndroidShell() &&
+      isTouchDevice &&
+      !minimized &&
+      item.kind !== 'music' &&
+      !isBrowserFullscreenActive() &&
+      !userExitedBrowserFullscreenRef.current
+    ) {
+      void requestBrowserImmersiveFullscreen(playerDialogRef.current ?? undefined);
+    }
     if (isTouchDevice) {
       if (controlsVisible) {
         if (hideControlsTimerRef.current !== null) {
@@ -6966,7 +7012,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
         onClick={
           isCornerVideoMiniMode
-            ? () => onToggleMinimize?.()
+            ? () => {
+                if (
+                  !isNativeAndroidShell() &&
+                  isTouchDevice &&
+                  item.kind !== 'music' &&
+                  !isBrowserFullscreenActive()
+                ) {
+                  userExitedBrowserFullscreenRef.current = false;
+                  void requestBrowserImmersiveFullscreen(playerDialogRef.current ?? undefined);
+                }
+                onToggleMinimize?.();
+              }
             : handleStageTap
         }
       >
@@ -7856,8 +7913,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           } ${
             isTv
               ? 'px-10 pt-8 pb-6'
-              : isMobile
-                ? 'px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3'
+              : isTouchDevice
+                ? 'px-3 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3'
                 : 'px-5 sm:px-7 pt-5 pb-4'
           }`}
         >
@@ -7969,6 +8026,38 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     sizeMode={isTv ? 'tv' : isMobile ? 'mobile' : 'default'}
                     remainingSeconds={remainingRealSec}
                   />
+                )}
+
+                {!isTv && !isNativeAndroidShell() && isBrowserFullscreenSupported() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isBrowserFullscreenActive()) {
+                        userExitedBrowserFullscreenRef.current = true;
+                        void exitBrowserImmersiveFullscreen();
+                      } else {
+                        userExitedBrowserFullscreenRef.current = false;
+                        void requestBrowserImmersiveFullscreen(playerDialogRef.current ?? undefined);
+                      }
+                    }}
+                    aria-label={
+                      browserFullscreenActive ? 'Vollbild beenden' : 'Vollbild aktivieren'
+                    }
+                    title={
+                      browserFullscreenActive ? 'Vollbild beenden' : 'Vollbild aktivieren'
+                    }
+                    className={`${btnMinTouch} ${focusRingClass} p-2.5 rounded-xl border flex items-center justify-center transition-colors ${
+                      browserFullscreenActive
+                        ? 'bg-amber-400/20 border-amber-400/60 text-amber-300 hover:bg-amber-400/30'
+                        : 'bg-black/70 hover:bg-slate-900 border-slate-700/90 text-slate-100'
+                    }`}
+                  >
+                    {browserFullscreenActive ? (
+                      <Minimize2 className="w-4 h-4" />
+                    ) : (
+                      <Maximize2 className="w-4 h-4" />
+                    )}
+                  </button>
                 )}
 
                 <button
@@ -8119,8 +8208,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           } ${
             isTv
               ? 'px-10 pb-8 pt-6 space-y-4'
-              : isMobile
-                ? 'px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-3 space-y-3'
+              : isTouchDevice
+                ? 'px-3 sm:px-6 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-3 space-y-3'
                 : 'px-5 sm:px-7 pb-5 pt-4 space-y-3'
           }`}
         >

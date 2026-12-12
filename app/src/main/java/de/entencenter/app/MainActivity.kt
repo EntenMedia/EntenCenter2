@@ -176,6 +176,8 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var webMediaPlayerOpen: Boolean = false
     @Volatile
+    private var immersivePlayerRequested: Boolean = false
+    @Volatile
     private var nativeMiniPlayerActive: Boolean = false
     @Volatile
     private var nativeVideoUrl: String = ""
@@ -513,11 +515,16 @@ class MainActivity : ComponentActivity() {
         setContentView(rootContainer)
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
-            val bars = windowInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or
-                    WindowInsetsCompat.Type.displayCutout() or
-                    WindowInsetsCompat.Type.ime()
-            )
+            val immersive = isImmersivePlayerActive()
+            val bars = if (immersive) {
+                windowInsets.getInsets(WindowInsetsCompat.Type.ime())
+            } else {
+                windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or
+                        WindowInsetsCompat.Type.displayCutout() or
+                        WindowInsetsCompat.Type.ime()
+                )
+            }
             if (
                 view.paddingLeft != bars.left ||
                 view.paddingTop != bars.top ||
@@ -637,11 +644,7 @@ class MainActivity : ComponentActivity() {
                             FrameLayout.LayoutParams.MATCH_PARENT
                         )
                     )
-                    WindowInsetsControllerCompat(window, window.decorView).apply {
-                        hide(WindowInsetsCompat.Type.systemBars())
-                        systemBarsBehavior =
-                            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                    }
+                    syncImmersiveSystemBarsOnMain()
                 }
             }
 
@@ -749,6 +752,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        syncImmersiveSystemBarsOnMain()
         if (::webView.isInitialized && !isDestroyed && !isFinishing) {
             webView.post {
                 if (!isDestroyed && !isFinishing) {
@@ -1061,7 +1065,9 @@ class MainActivity : ComponentActivity() {
         }
         if (nativeVideoActive || webMediaPlayerOpen || exoPlayer != null) {
             webMediaPlayerOpen = false
+            immersivePlayerRequested = false
             stopNativeVideoPlaybackInternal(releaseInstance = true)
+            syncImmersiveSystemBarsOnMain()
         }
         if (::webView.isInitialized && !isDestroyed && !isFinishing) {
             val js =
@@ -1078,7 +1084,9 @@ class MainActivity : ComponentActivity() {
         }
         if (nativeVideoActive || webMediaPlayerOpen || exoPlayer != null) {
             webMediaPlayerOpen = false
+            immersivePlayerRequested = false
             stopNativeVideoPlaybackInternal(releaseInstance = true)
+            syncImmersiveSystemBarsOnMain()
             if (::webView.isInitialized && !isDestroyed && !isFinishing) {
                 val js =
                     "try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();m.srcObject=null;m.removeAttribute('src');m.querySelectorAll('source').forEach(function(s){s.remove();});m.load();}catch(e){}});}catch(e){}" +
@@ -1271,7 +1279,15 @@ class MainActivity : ComponentActivity() {
         if (::webView.isInitialized) {
             runCatching { webView.onResume() }
         }
+        syncImmersiveSystemBarsOnMain()
         dispatchAppLifecycleToWebView("foreground")
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && isImmersivePlayerActive()) {
+            syncImmersiveSystemBarsOnMain()
+        }
     }
 
     override fun onPause() {
@@ -2037,6 +2053,49 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isInPipModeCompat(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+
+    private fun isImmersivePlayerActive(): Boolean =
+        customView != null || (immersivePlayerRequested && !nativeMiniPlayerActive && !isInPipModeCompat())
+
+    private fun syncImmersiveSystemBarsOnMain() {
+        if (isDestroyed || isFinishing) return
+        val immersive = isImmersivePlayerActive()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = window.attributes
+            val desiredCutoutMode = if (immersive) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+            }
+            if (lp.layoutInDisplayCutoutMode != desiredCutoutMode) {
+                lp.layoutInDisplayCutoutMode = desiredCutoutMode
+                window.attributes = lp
+            }
+        }
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        if (immersive) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (::rootContainer.isInitialized &&
+                (rootContainer.paddingLeft != 0 ||
+                    rootContainer.paddingTop != 0 ||
+                    rootContainer.paddingRight != 0 ||
+                    rootContainer.paddingBottom != 0)
+            ) {
+                rootContainer.setPadding(0, 0, 0, 0)
+                updateDisplayInsetsSnapshot(0, 0, 0, 0)
+            }
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            if (::rootContainer.isInitialized) {
+                ViewCompat.requestApplyInsets(rootContainer)
+            }
+        }
+    }
+
     private fun updateKeepScreenOn(active: Boolean) {
         if (isDestroyed || isFinishing) return
         if (active) {
@@ -2047,6 +2106,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun resetNativeVideoBoundsOnMain() {
+        val wasMini = nativeMiniPlayerActive
         nativeMiniPlayerActive = false
         if (::nativeSurfaceView.isInitialized) {
             nativeSurfaceView.setZOrderMediaOverlay(false)
@@ -2060,6 +2120,9 @@ class MainActivity : ComponentActivity() {
         }
         if (::webView.isInitialized) {
             webView.bringToFront()
+        }
+        if (wasMini) {
+            syncImmersiveSystemBarsOnMain()
         }
     }
 
@@ -2304,8 +2367,7 @@ class MainActivity : ComponentActivity() {
         if (::webView.isInitialized) {
             webView.visibility = View.VISIBLE
         }
-        WindowInsetsControllerCompat(window, window.decorView)
-            .show(WindowInsetsCompat.Type.systemBars())
+        syncImmersiveSystemBarsOnMain()
     }
 
     private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -3226,7 +3288,11 @@ class MainActivity : ComponentActivity() {
 
                 val player = ensureExoPlayerOnMain(preferSoftware = false)
                 nativeVideoActive = true
+                if (!nativeMiniPlayerActive) {
+                    immersivePlayerRequested = true
+                }
                 updateKeepScreenOn(true)
+                syncImmersiveSystemBarsOnMain()
                 nativeVideoUrl = url
                 nativeVideoLastError = null
                 nativeVideoErrorDispatched = false
@@ -3355,9 +3421,11 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun setInternalMediaPlayerOpen(open: Boolean) {
             webMediaPlayerOpen = open
+            immersivePlayerRequested = open
             mainHandler.post {
                 if (!isDestroyed && !isFinishing) {
                     updateKeepScreenOn(open || nativeVideoActive)
+                    syncImmersiveSystemBarsOnMain()
                 }
             }
             if (!open && (nativeVideoActive || exoPlayer != null)) {
@@ -3365,6 +3433,17 @@ class MainActivity : ComponentActivity() {
                     if (!isDestroyed && !webMediaPlayerOpen && (nativeVideoActive || exoPlayer != null)) {
                         stopNativeVideoPlaybackInternal(releaseInstance = true)
                     }
+                }
+            }
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun setFullscreenImmersiveMode(immersive: Boolean) {
+            immersivePlayerRequested = immersive
+            mainHandler.post {
+                if (!isDestroyed && !isFinishing) {
+                    syncImmersiveSystemBarsOnMain()
                 }
             }
         }
@@ -3392,6 +3471,7 @@ class MainActivity : ComponentActivity() {
                         rootContainer.setBackgroundColor(Color.parseColor("#030818"))
                         webView.setBackgroundColor(Color.parseColor("#030818"))
                     }
+                    syncImmersiveSystemBarsOnMain()
                     return@post
                 }
 
@@ -3404,7 +3484,11 @@ class MainActivity : ComponentActivity() {
                 val pxLeft = ((leftCss / safeVw) * webW).toInt().coerceIn(0, (webW - pxW).coerceAtLeast(0))
                 val pxTop = ((topCss / safeVh) * webH).toInt().coerceIn(0, (webH - pxH).coerceAtLeast(0))
 
+                val wasMini = nativeMiniPlayerActive
                 nativeMiniPlayerActive = true
+                if (!wasMini) {
+                    syncImmersiveSystemBarsOnMain()
+                }
                 rootContainer.setBackgroundColor(Color.parseColor("#030818"))
                 webView.setBackgroundColor(Color.parseColor("#030818"))
                 if (::nativeSurfaceView.isInitialized) {

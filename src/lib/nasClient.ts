@@ -283,6 +283,7 @@ interface AndroidBridgeWindow extends Window {
     getNativeVideoPlaybackState?: () => string;
     captureNativeVideoFrame?: () => string;
     setInternalMediaPlayerOpen?: (open: boolean) => void;
+    setFullscreenImmersiveMode?: (immersive: boolean) => void;
     setNativeMiniPlayerRect?: (
       active: boolean,
       leftCss: number,
@@ -4339,6 +4340,79 @@ export function notifyNativeInternalMediaPlayerOpen(open: boolean): void {
     bridge?.setInternalMediaPlayerOpen?.(Boolean(open));
   } catch {
     // ignore native bridge error
+  }
+}
+
+export function setNativePlayerImmersiveFullscreen(immersive: boolean): void {
+  if (!isNativeAndroidShell()) return;
+  try {
+    const bridge = (window as AndroidBridgeWindow).EntenCenterAndroid;
+    bridge?.setFullscreenImmersiveMode?.(Boolean(immersive));
+  } catch {
+    // ignore native bridge error
+  }
+}
+
+interface FullscreenCapableElement extends HTMLElement {
+  webkitRequestFullscreen?: (options?: FullscreenOptions) => Promise<void> | void;
+}
+
+interface FullscreenCapableDocument extends Document {
+  webkitFullscreenEnabled?: boolean;
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+
+export function isBrowserFullscreenSupported(): boolean {
+  if (typeof document === 'undefined' || isNativeAndroidShell()) return false;
+  const doc = document as FullscreenCapableDocument;
+  const el = document.documentElement as FullscreenCapableElement | null;
+  return Boolean(
+    doc.fullscreenEnabled ||
+      doc.webkitFullscreenEnabled ||
+      el?.requestFullscreen ||
+      el?.webkitRequestFullscreen
+  );
+}
+
+export function isBrowserFullscreenActive(): boolean {
+  if (typeof document === 'undefined') return false;
+  const doc = document as FullscreenCapableDocument;
+  return Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+}
+
+export async function requestBrowserImmersiveFullscreen(targetEl?: HTMLElement | null): Promise<boolean> {
+  if (typeof document === 'undefined' || isNativeAndroidShell()) return false;
+  if (isBrowserFullscreenActive()) return true;
+  const el = (targetEl ?? document.documentElement) as FullscreenCapableElement | null;
+  if (!el) return false;
+  try {
+    if (typeof el.requestFullscreen === 'function') {
+      await el.requestFullscreen({ navigationUI: 'hide' } as FullscreenOptions);
+      return true;
+    }
+    if (typeof el.webkitRequestFullscreen === 'function') {
+      await Promise.resolve(el.webkitRequestFullscreen());
+      return true;
+    }
+  } catch {
+    // Browser blockiert ggf. automatisches Vollbild ohne direkte Touch-Geste
+  }
+  return false;
+}
+
+export async function exitBrowserImmersiveFullscreen(): Promise<void> {
+  if (typeof document === 'undefined' || isNativeAndroidShell()) return;
+  const doc = document as FullscreenCapableDocument;
+  if (!doc.fullscreenElement && !doc.webkitFullscreenElement) return;
+  try {
+    if (typeof doc.exitFullscreen === 'function') {
+      await doc.exitFullscreen();
+    } else if (typeof doc.webkitExitFullscreen === 'function') {
+      await Promise.resolve(doc.webkitExitFullscreen());
+    }
+  } catch {
+    // ignore exit fullscreen error
   }
 }
 
