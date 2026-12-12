@@ -13,7 +13,9 @@ import {
   Globe,
   HardDrive,
   Info,
+  Loader2,
   Play,
+  PlayCircle,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -34,9 +36,12 @@ import {
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
 import {
+  fetchFilmStartDetailsAndTrailers,
   getCalendarFilmMaxDateIso,
   getTodayLocalIsoDate,
+  isGenericFilmStartSynopsis,
   isWithinFilmStartsDisplayWindow,
+  type MediaTrailerOption,
 } from '../lib/internetMediaService';
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 
@@ -144,12 +149,57 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
   const [selectedFilmId, setSelectedFilmId] = useState<string | null>(null);
   const [showSources, setShowSources] = useState(false);
 
+  // Nachgeladene Handlungen, Besetzung & Trailer je Filmstart
+  const [enrichedById, setEnrichedById] = useState<Record<string, Partial<FilmStartRelease>>>({});
+  const [detailEnrichLoading, setDetailEnrichLoading] = useState(false);
+  const [trailersCacheById, setTrailersCacheById] = useState<
+    Record<
+      string,
+      {
+        trailers: MediaTrailerOption[];
+        directVideoUrl?: string;
+        trailerLabel?: string;
+        checked: boolean;
+      }
+    >
+  >({});
+
+  // Trailer-Modal-Zustand
+  const [trailerModalFilm, setTrailerModalFilm] = useState<FilmStartRelease | null>(null);
+  const [trailerLoading, setTrailerLoading] = useState(false);
+  const [trailerError, setTrailerError] = useState<string | null>(null);
+  const [trailerList, setTrailerList] = useState<MediaTrailerOption[]>([]);
+  const [directTrailerVideoUrl, setDirectTrailerVideoUrl] = useState<string | null>(null);
+  const [directTrailerLabel, setDirectTrailerLabel] = useState<string | null>(null);
+  const [activeTrailerIdx, setActiveTrailerIdx] = useState(0);
+
   const todayIso = useMemo(() => getTodayLocalIsoDate(), []);
   const horizonEndIso = useMemo(() => getCalendarFilmMaxDateIso(), []);
 
   const windowedReleases = useMemo(
-    () => releases.filter((rel) => isWithinFilmStartsDisplayWindow(rel.releaseDate)),
-    [releases]
+    () =>
+      releases
+        .filter((rel) => isWithinFilmStartsDisplayWindow(rel.releaseDate))
+        .map((rel) => {
+          const patch = enrichedById[rel.id];
+          if (!patch) return rel;
+          return {
+            ...rel,
+            ...patch,
+            synopsis:
+              patch.synopsis && !isGenericFilmStartSynopsis(patch.synopsis)
+                ? patch.synopsis
+                : rel.synopsis,
+            cast: patch.cast && patch.cast.length > 0 ? patch.cast : rel.cast,
+            director: patch.director || rel.director,
+            posterUrl: patch.posterUrl || rel.posterUrl,
+            tmdbId: patch.tmdbId ?? rel.tmdbId,
+            trailerKey: patch.trailerKey ?? rel.trailerKey,
+            trailerVideoUrl: patch.trailerVideoUrl ?? rel.trailerVideoUrl,
+            trailerLabel: patch.trailerLabel ?? rel.trailerLabel,
+          };
+        }),
+    [releases, enrichedById]
   );
 
   const selectedFilm = useMemo(
@@ -158,13 +208,133 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
   );
 
   useEffect(() => {
-    if (!selectedFilm) return;
+    if (!selectedFilm && !trailerModalFilm) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSelectedFilmId(null);
+      if (e.key === 'Escape') {
+        if (trailerModalFilm) {
+          setTrailerModalFilm(null);
+          return;
+        }
+        setSelectedFilmId(null);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedFilm]);
+  }, [selectedFilm, trailerModalFilm]);
+
+  // Beim Öffnen der Detailansicht fehlende Handlung & Trailer automatisch nachladen
+  useEffect(() => {
+    if (!selectedFilm) {
+      setDetailEnrichLoading(false);
+      return;
+    }
+    const filmId = selectedFilm.id;
+    const needsSynopsis = isGenericFilmStartSynopsis(selectedFilm.synopsis);
+    const alreadyCheckedTrailer = Boolean(trailersCacheById[filmId]?.checked);
+    if (!needsSynopsis && alreadyCheckedTrailer) {
+      return;
+    }
+
+    let cancelled = false;
+    setDetailEnrichLoading(true);
+    void fetchFilmStartDetailsAndTrailers(selectedFilm)
+      .then((res) => {
+        if (cancelled) return;
+        setEnrichedById((prev) => ({
+          ...prev,
+          [filmId]: {
+            ...prev[filmId],
+            ...(res.synopsis ? { synopsis: res.synopsis } : {}),
+            ...(res.director ? { director: res.director } : {}),
+            ...(res.cast && res.cast.length > 0 ? { cast: res.cast } : {}),
+            ...(res.posterUrl ? { posterUrl: res.posterUrl } : {}),
+            ...(typeof res.tmdbId === 'number' ? { tmdbId: res.tmdbId } : {}),
+            ...(res.trailerKey ? { trailerKey: res.trailerKey } : {}),
+            ...(res.trailerVideoUrl ? { trailerVideoUrl: res.trailerVideoUrl } : {}),
+            ...(res.trailerLabel ? { trailerLabel: res.trailerLabel } : {}),
+          },
+        }));
+        setTrailersCacheById((prev) => ({
+          ...prev,
+          [filmId]: {
+            trailers: res.trailers,
+            directVideoUrl: res.trailerVideoUrl,
+            trailerLabel: res.trailerLabel,
+            checked: true,
+          },
+        }));
+      })
+      .finally(() => {
+        if (!cancelled) setDetailEnrichLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedFilm?.id]);
+
+  const handleOpenFilmTrailer = async (rel: FilmStartRelease) => {
+    setTrailerModalFilm(rel);
+    setTrailerError(null);
+    setActiveTrailerIdx(0);
+    setDirectTrailerVideoUrl(null);
+    setDirectTrailerLabel(null);
+    setTrailerList([]);
+
+    const cached = trailersCacheById[rel.id];
+    if (cached?.checked) {
+      if (cached.trailers.length > 0 || cached.directVideoUrl) {
+        setTrailerList(cached.trailers);
+        setDirectTrailerVideoUrl(cached.directVideoUrl ?? null);
+        setDirectTrailerLabel(cached.trailerLabel ?? null);
+        setTrailerLoading(false);
+        return;
+      }
+      setTrailerLoading(false);
+      setTrailerError(`Für „${rel.title}“ wurde aktuell leider kein Trailer gefunden.`);
+      return;
+    }
+
+    setTrailerLoading(true);
+    try {
+      const res = await fetchFilmStartDetailsAndTrailers(rel);
+      setEnrichedById((prev) => ({
+        ...prev,
+        [rel.id]: {
+          ...prev[rel.id],
+          ...(res.synopsis ? { synopsis: res.synopsis } : {}),
+          ...(res.director ? { director: res.director } : {}),
+          ...(res.cast && res.cast.length > 0 ? { cast: res.cast } : {}),
+          ...(res.posterUrl ? { posterUrl: res.posterUrl } : {}),
+          ...(typeof res.tmdbId === 'number' ? { tmdbId: res.tmdbId } : {}),
+          ...(res.trailerKey ? { trailerKey: res.trailerKey } : {}),
+          ...(res.trailerVideoUrl ? { trailerVideoUrl: res.trailerVideoUrl } : {}),
+          ...(res.trailerLabel ? { trailerLabel: res.trailerLabel } : {}),
+        },
+      }));
+      setTrailersCacheById((prev) => ({
+        ...prev,
+        [rel.id]: {
+          trailers: res.trailers,
+          directVideoUrl: res.trailerVideoUrl,
+          trailerLabel: res.trailerLabel,
+          checked: true,
+        },
+      }));
+
+      if (res.trailers.length > 0 || res.trailerVideoUrl) {
+        setTrailerList(res.trailers);
+        setDirectTrailerVideoUrl(res.trailerVideoUrl ?? null);
+        setDirectTrailerLabel(res.trailerLabel ?? null);
+      } else {
+        setTrailerError(`Für „${rel.title}“ wurde aktuell leider kein Trailer gefunden.`);
+      }
+    } catch {
+      setTrailerError(`Trailer für „${rel.title}“ konnte aktuell nicht geladen werden.`);
+    } finally {
+      setTrailerLoading(false);
+    }
+  };
 
   const stats = useMemo(() => {
     const deCount = windowedReleases.filter((r) => r.region === 'DE' || r.region === 'DE/AT').length;
@@ -603,6 +773,14 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
           {filtered.map((rel) => {
             const isBusy = busyId === rel.id;
             const poster = rel.posterUrl || getFallbackCover(rel);
+            const hasPlot = !isGenericFilmStartSynopsis(rel.synopsis);
+            const cachedTrailer = trailersCacheById[rel.id];
+            const hasKnownTrailer = Boolean(
+              rel.trailerKey ||
+                rel.trailerVideoUrl ||
+                (cachedTrailer && (cachedTrailer.trailers.length > 0 || cachedTrailer.directVideoUrl))
+            );
+            const knownNoTrailer = Boolean(cachedTrailer?.checked && !hasKnownTrailer);
             return (
               <article
                 key={rel.id}
@@ -708,10 +886,20 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                       <span className="truncate">{rel.genre}</span>
                     </div>
 
-                    <p className="text-xs text-slate-300 line-clamp-2">{rel.synopsis}</p>
+                    {hasPlot ? (
+                      <p className="text-xs text-slate-300 line-clamp-3 leading-relaxed">
+                        <span className="text-slate-400 font-medium">Handlung: </span>
+                        {rel.synopsis}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {rel.providerOrDistributor}
+                        {rel.director ? ` · Regie: ${rel.director}` : ''}
+                      </p>
+                    )}
                   </div>
 
-                  {/* Aktionen: Favorit + Benachrichtigung + NAS-Wiedergabe */}
+                  {/* Aktionen: Favorit + Trailer + Benachrichtigung + NAS-Wiedergabe */}
                   <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-800/70">
                     {rel.favorite.isFavorite ? (
                       <button
@@ -736,6 +924,26 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                       >
                         <Star className="w-3.5 h-3.5 text-amber-400" />
                         <span>Als Favorit markieren</span>
+                      </button>
+                    )}
+
+                    {!knownNoTrailer && (
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenFilmTrailer(rel)}
+                        title={
+                          hasKnownTrailer
+                            ? `Trailer zu ${rel.title} abspielen`
+                            : `Trailer für ${rel.title} suchen & abspielen`
+                        }
+                        className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 transition-colors ${
+                          hasKnownTrailer
+                            ? 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/50 text-amber-200 font-medium'
+                            : 'bg-[#0B0E14] hover:bg-slate-800 border-slate-700 text-slate-200 hover:text-amber-300'
+                        }`}
+                      >
+                        <PlayCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>{hasKnownTrailer ? 'Trailer ansehen' : 'Trailer'}</span>
                       </button>
                     )}
 
@@ -918,9 +1126,20 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
 
               <div className="space-y-1.5 min-w-0">
                 <p className="text-xs font-semibold text-slate-300">Handlung &amp; Infos</p>
-                <p className="text-sm text-slate-200 leading-relaxed break-words [overflow-wrap:anywhere]">
-                  {selectedFilm.synopsis}
-                </p>
+                {!isGenericFilmStartSynopsis(selectedFilm.synopsis) ? (
+                  <p className="text-sm text-slate-200 leading-relaxed break-words [overflow-wrap:anywhere]">
+                    {selectedFilm.synopsis}
+                  </p>
+                ) : detailEnrichLoading ? (
+                  <p className="text-xs text-amber-300 flex items-center gap-2 py-1">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>Suche Handlung &amp; Trailer…</span>
+                  </p>
+                ) : (
+                  <p className="text-xs text-slate-400 italic">
+                    Für diesen Filmstart liegt aktuell noch keine Handlung vor.
+                  </p>
+                )}
                 <p className="text-xs text-slate-400 break-words">Genre: {selectedFilm.genre}</p>
                 {selectedFilm.director && (
                   <p className="text-xs text-slate-400 break-words">Regie: {selectedFilm.director}</p>
@@ -948,6 +1167,39 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
 
               <div className="pt-4 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
+                  {(() => {
+                    const cachedTr = trailersCacheById[selectedFilm.id];
+                    const hasTrailerAvail = Boolean(
+                      selectedFilm.trailerKey ||
+                        selectedFilm.trailerVideoUrl ||
+                        (cachedTr && (cachedTr.trailers.length > 0 || cachedTr.directVideoUrl))
+                    );
+                    const noTrailerFound = Boolean(cachedTr?.checked && !hasTrailerAvail);
+                    return (
+                      <button
+                        type="button"
+                        disabled={noTrailerFound && !detailEnrichLoading}
+                        onClick={() => void handleOpenFilmTrailer(selectedFilm)}
+                        className={`px-3.5 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                          noTrailerFound
+                            ? 'bg-[#0B0E14] border-slate-800 text-slate-500 cursor-not-allowed'
+                            : 'bg-amber-400/15 hover:bg-amber-400/25 border-amber-400/60 text-amber-200'
+                        }`}
+                      >
+                        {detailEnrichLoading && !cachedTr?.checked ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                        ) : (
+                          <PlayCircle className="w-3.5 h-3.5 text-amber-400" />
+                        )}
+                        <span>
+                          {noTrailerFound
+                            ? 'Kein Trailer verfügbar'
+                            : 'Trailer ansehen'}
+                        </span>
+                      </button>
+                    );
+                  })()}
+
                   {selectedFilm.favorite.isFavorite ? (
                     <button
                       type="button"
@@ -1015,6 +1267,129 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                   </a>
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Trailer-Modal */}
+      {trailerModalFilm && (
+        <div
+          className="fixed inset-0 z-[130] bg-black/85 backdrop-blur-sm flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-[calc(0.5rem+var(--app-bottom-clearance,0px))] overflow-hidden"
+          onClick={() => setTrailerModalFilm(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="filmstart-trailer-dialog-title"
+            className="w-full max-w-[min(58rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#121722] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col box-border"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="shrink-0 px-4 sm:px-5 py-3.5 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3">
+              <div className="min-w-0 flex items-center gap-2.5">
+                <span className="w-8 h-8 rounded-lg bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                  <PlayCircle className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-[11px] font-medium text-amber-300 truncate">
+                    Filmstart-Trailer
+                    {trailerList[activeTrailerIdx]
+                      ? ` · ${trailerList[activeTrailerIdx].language} · ${trailerList[activeTrailerIdx].type}`
+                      : directTrailerLabel
+                        ? ` · ${directTrailerLabel}`
+                        : ''}
+                  </p>
+                  <h4
+                    id="filmstart-trailer-dialog-title"
+                    className="font-display text-sm sm:text-base font-bold text-white truncate"
+                  >
+                    {trailerModalFilm.title}
+                  </h4>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTrailerModalFilm(null)}
+                aria-label="Trailer schließen"
+                className="p-2 rounded-lg bg-[#0B0E14] border border-slate-800 text-slate-300 hover:text-white shrink-0 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-4">
+              {trailerLoading ? (
+                <div className="aspect-video w-full rounded-xl bg-[#0B0E14] border border-slate-800 flex flex-col items-center justify-center gap-3 text-slate-300">
+                  <Loader2 className="w-7 h-7 animate-spin text-amber-400" />
+                  <p className="text-xs sm:text-sm">Suche Filmstart-Trailer…</p>
+                </div>
+              ) : trailerError ? (
+                <div className="aspect-video w-full rounded-xl bg-[#0B0E14] border border-slate-800 p-6 flex flex-col items-center justify-center text-center gap-3">
+                  <Film className="w-8 h-8 text-slate-500" />
+                  <p className="text-xs sm:text-sm text-slate-300 max-w-md">{trailerError}</p>
+                </div>
+              ) : (() => {
+                const activeTrailer = trailerList[activeTrailerIdx] ?? trailerList[0];
+                if (activeTrailer && /^[A-Za-z0-9_-]{6,20}$/.test(activeTrailer.key)) {
+                  const safeEmbedSrc = `https://www.youtube-nocookie.com/embed/${activeTrailer.key}?autoplay=1&rel=0&modestbranding=1`;
+                  return (
+                    <>
+                      <div className="aspect-video w-full rounded-xl overflow-hidden bg-black border border-slate-800 shadow-xl">
+                        <iframe
+                          key={activeTrailer.key}
+                          src={safeEmbedSrc}
+                          title={`${trailerModalFilm.title} – ${activeTrailer.name}`}
+                          allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+                          allowFullScreen
+                          referrerPolicy="strict-origin-when-cross-origin"
+                          className="w-full h-full border-0"
+                        />
+                      </div>
+                      {trailerList.length > 1 && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {trailerList.map((tr, idx) => (
+                            <button
+                              key={tr.id}
+                              type="button"
+                              onClick={() => setActiveTrailerIdx(idx)}
+                              className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                                idx === activeTrailerIdx
+                                  ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                                  : 'bg-[#0B0E14] border-slate-700 text-slate-300 hover:border-amber-400/60 hover:text-white'
+                              }`}
+                            >
+                              {tr.name} ({tr.language})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  );
+                }
+
+                if (directTrailerVideoUrl && directTrailerVideoUrl.startsWith('https://')) {
+                  return (
+                    <div className="aspect-video w-full rounded-xl overflow-hidden bg-black border border-slate-800 shadow-xl">
+                      <video
+                        src={directTrailerVideoUrl}
+                        controls
+                        autoPlay
+                        playsInline
+                        className="w-full h-full object-contain"
+                      />
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="aspect-video w-full rounded-xl bg-[#0B0E14] border border-slate-800 p-6 flex flex-col items-center justify-center text-center gap-3">
+                    <Film className="w-8 h-8 text-slate-500" />
+                    <p className="text-xs sm:text-sm text-slate-300 max-w-md">
+                      Für „{trailerModalFilm.title}“ wurde aktuell leider kein Trailer gefunden.
+                    </p>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>

@@ -149,6 +149,7 @@ import {
   fetchMediaTrailersOnline,
   fetchSeriesEpisodesMetadataOnline,
   fetchSeriesMissingSeasonsFromInternet,
+  isGenericFilmStartSynopsis,
   isPlaceholderEpisodeSummary,
   isWithinFilmStartsDisplayWindow,
   isWithinReleaseDisplayWindow,
@@ -6458,6 +6459,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       {nextFilmStart.releaseDate} · {nextFilmStart.channel}
                     </p>
                   )}
+                  {nextFilmStart &&
+                    !isCompactTv &&
+                    !isGenericFilmStartSynopsis(nextFilmStart.synopsis) && (
+                      <p className="text-[11px] text-slate-300/90 line-clamp-1">
+                        {nextFilmStart.synopsis}
+                      </p>
+                    )}
                 </div>
               </div>
             </button>
@@ -6944,6 +6952,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             {film.providerOrDistributor}
                             {film.nasMatch.availableOnNas ? ' · Auf NAS' : ''}
                           </p>
+                          {!isGenericFilmStartSynopsis(film.synopsis) && (
+                            <p
+                              className="text-[11px] text-slate-300 line-clamp-1 mt-0.5"
+                              title={film.synopsis}
+                            >
+                              {film.synopsis}
+                            </p>
+                          )}
                         </button>
                         {matchedNasItem && (
                           <button

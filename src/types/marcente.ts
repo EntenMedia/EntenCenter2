@@ -594,6 +594,10 @@ export interface FilmStartRelease {
   coverUrl?: string;
   sourceUrl?: string;
   sourceLabel?: string;
+  tmdbId?: number;
+  trailerKey?: string;
+  trailerVideoUrl?: string;
+  trailerLabel?: string;
   isReleasedNow: boolean;
   nasMatch: FilmNasMatch;
   favorite: {

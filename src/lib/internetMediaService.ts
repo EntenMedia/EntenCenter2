@@ -1534,6 +1534,36 @@ export function deleteBridgeAdminErrorReport(reportId: string): NasNotification[
 // FILMSTARTS DE / AT (Live Scraping + iTunes DE/AT RSS)
 // ============================================================================
 
+export function isGenericFilmStartSynopsis(raw?: string | null): boolean {
+  const clean = (raw ?? '').trim();
+  if (clean.length < 24) return true;
+  if (
+    /^(?:Kinostart|Österreichischer Kinostart|Aktueller Kinostart|Digital- & Streaming-Start|Digitaler & Streaming-Filmstart|Aktueller Filmstart)\b/i.test(
+      clean
+    )
+  ) {
+    return true;
+  }
+  if (/^Alle Infos,\s*Trailer\s*&?\s*Kritiken/i.test(clean)) return true;
+  if (/aktuell im streaming\s*\/\s*store/i.test(clean)) return true;
+  if (/noch keine handlung/i.test(clean)) return true;
+  return false;
+}
+
+function isSafeHttpsTrailerUrl(rawUrl?: string | null): string | undefined {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export function parseFilmstartsHtml(html: string): Array<{
   title: string;
   releaseDate: string;
@@ -1593,9 +1623,8 @@ export function parseFilmstartsHtml(html: string): Array<{
         .map((el) => el.textContent?.trim() || '')
         .filter(Boolean)
         .slice(0, 4);
-      const synopsis =
-        card.querySelector('.synopsis, .content-txt')?.textContent?.trim() ||
-        'Aktueller Kinostart in Deutschland (Filmstarts.de).';
+      const rawSyn = card.querySelector('.synopsis, .content-txt')?.textContent?.trim() || '';
+      const synopsis = !isGenericFilmStartSynopsis(rawSyn) ? rawSyn : '';
 
       const img = card.querySelector('img');
       let posterUrl =
@@ -1673,7 +1702,7 @@ export function parseUncutAtHtml(html: string): Array<{
       results.push({
         title,
         releaseDate: isoDate,
-        synopsis: 'Aktueller Kinostart in Österreich (Uncut.at).',
+        synopsis: '',
         posterUrl,
         sourceUrl,
       });
@@ -2026,9 +2055,8 @@ export async function fetchLiveFilmstartsBridge(
         .slice(0, 3);
       const genreText = genres.length > 0 ? genres.join(' · ') : 'Spielfilm';
       const posterUrl = m.poster_path ? `https://image.tmdb.org/t/p/w500${m.poster_path}` : undefined;
-      const synopsis =
-        m.overview?.trim() ||
-        `${q.channel === 'Streaming' ? 'Digital- & Streaming-Start' : 'Kinostart'} in ${q.region} ab ${relDate.split('-').reverse().join('.')} (${genreText}).`;
+      const rawOverview = m.overview?.trim() || '';
+      const synopsis = !isGenericFilmStartSynopsis(rawOverview) ? rawOverview : '';
 
       const existing = byKey.get(k);
       if (existing) {
@@ -2044,7 +2072,12 @@ export async function fetchLiveFilmstartsBridge(
           existing.coverUrl = posterUrl;
           existing.posterUrl = posterUrl;
         }
-        if (synopsis.length > existing.synopsis.length) {
+        if (!existing.tmdbId && m.id) {
+          existing.tmdbId = m.id;
+        }
+        const existingReal = !isGenericFilmStartSynopsis(existing.synopsis);
+        const newReal = !isGenericFilmStartSynopsis(synopsis);
+        if (newReal && (!existingReal || synopsis.length > existing.synopsis.length)) {
           existing.synopsis = synopsis;
         }
       } else {
@@ -2065,6 +2098,7 @@ export async function fetchLiveFilmstartsBridge(
           posterUrl,
           sourceUrl: `https://www.themoviedb.org/movie/${m.id}?language=de-DE`,
           sourceLabel: 'TMDB',
+          tmdbId: m.id,
           isReleasedNow: relDate <= todayIso,
           nasMatch: { availableOnNas: false, statusLabel: 'Prüfe…' },
           favorite: { isFavorite: false, source: 'none', reason: '' },
@@ -2087,7 +2121,8 @@ export async function fetchLiveFilmstartsBridge(
       const imgs = entry['im:image'] ?? [];
       const bestImg = upscaleArtworkUrl(imgs[imgs.length - 1]?.label);
       const genre = entry.category?.attributes?.label || 'Spielfilm';
-      const summary = stripHtmlTags(entry.summary?.label) || `${title} aktuell im Streaming / Store (${region}).`;
+      const rawSummary = stripHtmlTags(entry.summary?.label);
+      const summary = !isGenericFilmStartSynopsis(rawSummary) ? rawSummary : '';
       const existing = byKey.get(k);
       if (existing) {
         if (existing.region !== region && existing.region !== 'DE/AT') {
@@ -2098,7 +2133,9 @@ export async function fetchLiveFilmstartsBridge(
           existing.coverUrl = bestImg;
           existing.posterUrl = bestImg;
         }
-        if (summary.length > existing.synopsis.length) {
+        const existingReal = !isGenericFilmStartSynopsis(existing.synopsis);
+        const newReal = !isGenericFilmStartSynopsis(summary);
+        if (newReal && (!existingReal || summary.length > existing.synopsis.length)) {
           existing.synopsis = summary;
         }
       } else {
@@ -2128,6 +2165,39 @@ export async function fetchLiveFilmstartsBridge(
 
   mergeItunesEntries(itunesDe, 'DE', 'iTunes Store Charts (DE)');
   mergeItunesEntries(itunesAt, 'AT', 'iTunes Store Charts (AT)');
+
+  // Fehlende Handlungen für aktuelle/kommende Titel über iTunes DE / Wikipedia DE / Filmstarts anreichern
+  const upcomingNeedsPlot = Array.from(byKey.values())
+    .filter((it) => isGenericFilmStartSynopsis(it.synopsis) && it.releaseDate >= todayIso)
+    .slice(0, 14);
+  if (upcomingNeedsPlot.length > 0) {
+    await Promise.all(
+      upcomingNeedsPlot.map(async (item) => {
+        try {
+          const yr = Number(item.releaseDate.slice(0, 4));
+          const itunesHit = await fetchItunesMovieBridgeHelper(
+            item.title,
+            Number.isFinite(yr) ? yr : undefined
+          );
+          if (itunesHit.synopsis && !isGenericFilmStartSynopsis(itunesHit.synopsis)) {
+            item.synopsis = itunesHit.synopsis;
+          }
+          if (itunesHit.trailerVideoUrl && !item.trailerVideoUrl) {
+            item.trailerVideoUrl = itunesHit.trailerVideoUrl;
+            item.trailerLabel = itunesHit.trailerLabel;
+          }
+          if (isGenericFilmStartSynopsis(item.synopsis)) {
+            const wiki = await fetchWikipediaSummaryDE(item.title, 'movie');
+            if (wiki?.extract && !isGenericFilmStartSynopsis(wiki.extract)) {
+              item.synopsis = wiki.extract;
+            }
+          }
+        } catch {
+          // optional
+        }
+      })
+    );
+  }
 
   const list = Array.from(byKey.values())
     .filter((item) => isWithinFilmStartsDisplayWindow(item.releaseDate))
@@ -5369,4 +5439,216 @@ export async function fetchMediaTrailersOnline(params: {
   };
 }
 
+async function fetchItunesMovieBridgeHelper(
+  title: string,
+  yearHint?: number
+): Promise<{
+  synopsis?: string;
+  director?: string;
+  trailerVideoUrl?: string;
+  trailerLabel?: string;
+}> {
+  const cleanTitle = title.trim();
+  if (cleanTitle.length < 2) return {};
+  try {
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(
+      cleanTitle
+    )}&country=de&entity=movie&limit=5`;
+    const data = await fetchExternalJson<{
+      results?: Array<{
+        trackName?: string;
+        artistName?: string;
+        releaseDate?: string;
+        longDescription?: string;
+        shortDescription?: string;
+        previewUrl?: string;
+      }>;
+    }>(url, 4500);
+    const results = data?.results ?? [];
+    if (results.length === 0) return {};
+    const targetKey = normalizeTitleKey(cleanTitle);
+    const ranked = results
+      .map((r, idx) => {
+        const key = normalizeTitleKey(r.trackName || '');
+        let score = 0;
+        if (key === targetKey) score += 100;
+        else if (key && targetKey && (key.includes(targetKey) || targetKey.includes(key))) score += 55;
+        else score -= 30;
+        const relYr = r.releaseDate ? Number(r.releaseDate.slice(0, 4)) : undefined;
+        if (yearHint && relYr) {
+          if (Math.abs(yearHint - relYr) <= 1) score += 20;
+          else score -= 25;
+        }
+        return { r, score: score - idx };
+      })
+      .sort((a, b) => b.score - a.score);
+    const best = ranked[0];
+    if (!best || best.score < 35) return {};
+    const desc = (best.r.longDescription || best.r.shortDescription || '').trim();
+    const safePreview = isSafeHttpsTrailerUrl(best.r.previewUrl);
+    return {
+      ...(!isGenericFilmStartSynopsis(desc) ? { synopsis: desc } : {}),
+      ...(best.r.artistName?.trim() ? { director: best.r.artistName.trim() } : {}),
+      ...(safePreview
+        ? { trailerVideoUrl: safePreview, trailerLabel: 'Vorschau (Apple TV)' }
+        : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export interface FilmStartDetailsAndTrailersResult {
+  synopsis?: string;
+  director?: string;
+  cast?: string[];
+  posterUrl?: string;
+  tmdbId?: number | null;
+  trailerKey?: string;
+  trailerVideoUrl?: string;
+  trailerLabel?: string;
+  trailers: MediaTrailerOption[];
+}
+
+export async function fetchFilmStartDetailsAndTrailers(
+  release: Pick<
+    FilmStartRelease,
+    'id' | 'title' | 'releaseDate' | 'synopsis' | 'tmdbId' | 'sourceUrl' | 'trailerKey' | 'trailerVideoUrl' | 'trailerLabel'
+  >
+): Promise<FilmStartDetailsAndTrailersResult> {
+  const yearRaw = Number(release.releaseDate?.slice(0, 4));
+  const yearHint = Number.isFinite(yearRaw) && yearRaw >= 1900 && yearRaw <= 2040 ? yearRaw : undefined;
+
+  if (metadataSearchAuthToken) {
+    try {
+      const qs = new URLSearchParams({
+        id: release.id,
+        title: release.title,
+      });
+      if (yearHint) qs.set('year', String(yearHint));
+      if (release.tmdbId) qs.set('tmdbId', String(release.tmdbId));
+      if (release.sourceUrl) qs.set('sourceUrl', release.sourceUrl);
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 9000) : null;
+      try {
+        const resp = await fetch(resolveNasUrl(`/api/nas/filmstarts/details?${qs.toString()}`), {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${metadataSearchAuthToken}`,
+          },
+          signal: controller?.signal,
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as Partial<FilmStartDetailsAndTrailersResult>;
+          const safeTrailers = (Array.isArray(data.trailers) ? data.trailers : []).filter(
+            (t) => t && typeof t.key === 'string' && /^[A-Za-z0-9_-]{6,20}$/.test(t.key.trim())
+          );
+          const safeVideo = isSafeHttpsTrailerUrl(data.trailerVideoUrl);
+          return {
+            synopsis:
+              data.synopsis && !isGenericFilmStartSynopsis(data.synopsis)
+                ? data.synopsis.trim()
+                : undefined,
+            director: data.director,
+            cast: Array.isArray(data.cast) ? data.cast : undefined,
+            posterUrl: data.posterUrl,
+            tmdbId: typeof data.tmdbId === 'number' ? data.tmdbId : release.tmdbId ?? null,
+            trailerKey:
+              data.trailerKey && /^[A-Za-z0-9_-]{6,20}$/.test(data.trailerKey)
+                ? data.trailerKey
+                : safeTrailers[0]?.key,
+            trailerVideoUrl: safeVideo,
+            trailerLabel: data.trailerLabel,
+            trailers: safeTrailers,
+          };
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch {
+      // Fallback unten
+    }
+  }
+
+  let synopsis = !isGenericFilmStartSynopsis(release.synopsis) ? release.synopsis.trim() : undefined;
+  let director: string | undefined;
+  let trailerVideoUrl = isSafeHttpsTrailerUrl(release.trailerVideoUrl);
+  let trailerLabel = release.trailerLabel;
+  let trailers: MediaTrailerOption[] = [];
+  let resolvedTmdbId: number | null = release.tmdbId ?? null;
+
+  const trailerPromise = fetchMediaTrailersOnline({
+    tmdbId: release.tmdbId,
+    title: release.title,
+    year: yearHint,
+    kind: 'movie',
+  });
+
+  const itunesPromise =
+    !synopsis || !trailerVideoUrl
+      ? fetchItunesMovieBridgeHelper(release.title, yearHint)
+      : Promise.resolve({});
+
+  const wikiPromise = !synopsis
+    ? fetchWikipediaSummaryDE(release.title, 'movie')
+    : Promise.resolve(null);
+
+  const [trailerRes, itunesRes, wikiRes] = await Promise.all([
+    trailerPromise.catch(() => ({ tmdbConfigured: false, tmdbId: null, trailers: [] })),
+    itunesPromise.catch(() => ({})),
+    wikiPromise.catch(() => null),
+  ]);
+
+  if (trailerRes.trailers.length > 0) {
+    trailers = trailerRes.trailers;
+  }
+  if (trailerRes.tmdbId) {
+    resolvedTmdbId = trailerRes.tmdbId;
+  }
+
+  if (trailers.length === 0 && release.trailerKey && /^[A-Za-z0-9_-]{6,20}$/.test(release.trailerKey)) {
+    trailers = [
+      {
+        id: `filmstart-yt-${release.trailerKey}`,
+        key: release.trailerKey,
+        name: release.trailerLabel || 'Offizieller Trailer',
+        type: 'Trailer',
+        language: 'DE',
+        official: true,
+        embedUrl: `https://www.youtube-nocookie.com/embed/${release.trailerKey}?autoplay=1&rel=0&modestbranding=1`,
+      },
+    ];
+  }
+
+  if (!synopsis && wikiRes?.extract && !isGenericFilmStartSynopsis(wikiRes.extract)) {
+    synopsis = wikiRes.extract.trim();
+  }
+  const itunesTyped = itunesRes as {
+    synopsis?: string;
+    director?: string;
+    trailerVideoUrl?: string;
+    trailerLabel?: string;
+  };
+  if (!synopsis && itunesTyped.synopsis) {
+    synopsis = itunesTyped.synopsis;
+  }
+  if (!director && itunesTyped.director) {
+    director = itunesTyped.director;
+  }
+  if (!trailerVideoUrl && itunesTyped.trailerVideoUrl) {
+    trailerVideoUrl = itunesTyped.trailerVideoUrl;
+    trailerLabel = trailerLabel || itunesTyped.trailerLabel;
+  }
+
+  return {
+    synopsis,
+    director,
+    tmdbId: resolvedTmdbId,
+    trailerKey: trailers[0]?.key ?? release.trailerKey,
+    trailerVideoUrl,
+    trailerLabel,
+    trailers,
+  };
+}
 
