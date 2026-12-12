@@ -1338,6 +1338,78 @@ export class FritzBoxSessionClient {
     return { ok: false, filePath, error: lastError };
   }
 
+  public async downloadFritzNasFile(
+    remoteFilePath: string
+  ): Promise<{ ok: boolean; filePath: string; content?: string; bytesRead?: number; error?: string }> {
+    const cleanPath = (remoteFilePath.trim() || '/').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '') || '/';
+    if (cleanPath === '/') {
+      return { ok: false, filePath: cleanPath, error: 'Ungültiger FRITZ!NAS-Dateipfad.' };
+    }
+    const auth = await this.getValidSession(false);
+    if (!auth.ok || !auth.sid || auth.sid === EMPTY_SID) {
+      return {
+        ok: false,
+        filePath: cleanPath,
+        error: auth.error || 'Keine gültige FRITZ!Box SID vorhanden.',
+      };
+    }
+
+    const candidates = Array.from(
+      new Set([
+        cleanPath,
+        cleanPath.replace(/^\/FRITZ\.NAS/i, '') || '/',
+        cleanPath.replace(/^\/FRITZ/i, '') || '/',
+      ])
+    ).filter((p) => p !== '/');
+
+    let lastError = 'Datei konnte nicht über FRITZ!NAS Web-API geladen werden.';
+    for (const candPath of candidates) {
+      const urls = [
+        `${this.effectiveWebBaseUrl}/nas/cgi-bin/luacgi_notimeout?sid=${encodeURIComponent(auth.sid)}&cmd=get_file&path=${encodeURIComponent(candPath)}`,
+        `${this.effectiveWebBaseUrl}/cgi-bin/luacgi_notimeout?sid=${encodeURIComponent(auth.sid)}&cmd=get_file&path=${encodeURIComponent(candPath)}`,
+      ];
+      for (const dlUrl of urls) {
+        try {
+          const res = await requestWithLocalTlsPolicy(dlUrl, {
+            method: 'GET',
+            headers: {
+              Origin: this.effectiveWebBaseUrl,
+              Referer: `${this.effectiveWebBaseUrl}/nas/`,
+            },
+            timeoutMs: 8000,
+            allowLocalSelfSignedTls: this.isLocalSelfSignedAllowedForTarget(),
+            customCaPem: this.customCaPem,
+          });
+          if (!res.ok) {
+            lastError = `HTTP ${res.status}`;
+            continue;
+          }
+          const contentTypeHeader = (res.headers['content-type'] || '').toLowerCase();
+          const bodyText = res.body ?? '';
+          const trimmed = bodyText.trim();
+          const looksLikeHtmlAuthPage =
+            contentTypeHeader.includes('text/html') ||
+            /^<!doctype\s+html/i.test(trimmed) ||
+            /^<html[\s>]/i.test(trimmed);
+          if (looksLikeHtmlAuthPage && !cleanPath.toLowerCase().endsWith('.html')) {
+            lastError = 'FRITZ!NAS lieferte HTML statt Dateiinhalt (Datei fehlt oder Zugriff verweigert).';
+            continue;
+          }
+          return {
+            ok: true,
+            filePath: cleanPath,
+            content: bodyText,
+            bytesRead: Buffer.byteLength(bodyText, 'utf8'),
+          };
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : lastError;
+        }
+      }
+    }
+
+    return { ok: false, filePath: cleanPath, error: lastError };
+  }
+
   public async deleteFritzNasFile(
     remoteFilePath: string
   ): Promise<{ ok: boolean; filePath: string; alreadyMissing?: boolean; error?: string }> {

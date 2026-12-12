@@ -1148,6 +1148,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     [resolveCompletedSyncMinutes]
   );
 
+  const resolveCurrentEffectivePlaybackSec = useCallback((): number => {
+    const activeEl = videoElRef.current ?? audioElRef.current;
+    const elSec =
+      activeEl && Number.isFinite(activeEl.currentTime) ? Math.floor(activeEl.currentTime) : 0;
+    return Math.max(0, lastReportedSecRef.current, elSec);
+  }, []);
+
   const flushPlaybackProgressBeforeExitOrPause = useCallback(
     (absSec: number, keepalive = false, options?: { closing?: boolean }) => {
       const curItem = itemRef.current;
@@ -1173,11 +1180,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (item.kind === 'image' || item.kind === 'other') return;
     const handleVisibilityOrPageHide = () => {
       if (document.visibilityState === 'hidden') {
-        flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, true);
+        flushPlaybackProgressBeforeExitOrPause(resolveCurrentEffectivePlaybackSec(), true);
       }
     };
     const handlePageHide = () => {
-      flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, true);
+      flushPlaybackProgressBeforeExitOrPause(resolveCurrentEffectivePlaybackSec(), true);
     };
     document.addEventListener('visibilitychange', handleVisibilityOrPageHide);
     window.addEventListener('pagehide', handlePageHide);
@@ -1187,7 +1194,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
     };
-  }, [flushPlaybackProgressBeforeExitOrPause, item.kind]);
+  }, [flushPlaybackProgressBeforeExitOrPause, resolveCurrentEffectivePlaybackSec, item.kind]);
 
   const updatePlaybackClock = useCallback(
     (absSecRaw: number) => {
@@ -1245,7 +1252,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const pauseAllInternalPlayback = useCallback(() => {
     if (isLocalStoppedForCastRef.current) return;
     cleanupOutgoingFadeAudio();
-    flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current);
+    flushPlaybackProgressBeforeExitOrPause(resolveCurrentEffectivePlaybackSec(), true);
     if (hideControlsTimerRef.current !== null) {
       window.clearTimeout(hideControlsTimerRef.current);
       hideControlsTimerRef.current = null;
@@ -1271,7 +1278,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         // ignore
       }
     }
-  }, [cleanupOutgoingFadeAudio, flushPlaybackProgressBeforeExitOrPause, nativePlayerAvailable]);
+  }, [cleanupOutgoingFadeAudio, flushPlaybackProgressBeforeExitOrPause, resolveCurrentEffectivePlaybackSec, nativePlayerAvailable]);
 
   const stopAllInternalPlayback = useCallback(
     (releaseInstance = true) => {
@@ -1334,7 +1341,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   );
 
   const handleClosePlayer = useCallback(() => {
-    flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, false, { closing: true });
+    flushPlaybackProgressBeforeExitOrPause(resolveCurrentEffectivePlaybackSec(), true, {
+      closing: true,
+    });
     stopAllInternalPlayback(true);
     const token = playerHistoryTokenRef.current;
     if (
@@ -1352,7 +1361,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       }
     }
     onCloseRef.current();
-  }, [flushPlaybackProgressBeforeExitOrPause, stopAllInternalPlayback]);
+  }, [
+    flushPlaybackProgressBeforeExitOrPause,
+    resolveCurrentEffectivePlaybackSec,
+    stopAllInternalPlayback,
+  ]);
 
   handleClosePlayerRef.current = handleClosePlayer;
 
@@ -2289,7 +2302,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (closedByPopstateRef.current) return;
       evt.stopImmediatePropagation?.();
       closedByPopstateRef.current = true;
-      flushPlaybackProgressBeforeExitOrPause(lastReportedSecRef.current, false, { closing: true });
+      flushPlaybackProgressBeforeExitOrPause(resolveCurrentEffectivePlaybackSec(), true, {
+        closing: true,
+      });
       stopAllInternalPlayback(true);
       onCloseRef.current();
     };

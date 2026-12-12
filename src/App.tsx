@@ -162,12 +162,16 @@ import {
   DEFAULT_ALTERNATIVE_PORTS,
   LOCAL_BUFFER_UPDATED_EVENT,
   type BridgeWatchHistoryRecord,
+  type BridgeSyncRelayClientEvent,
+  type BridgeWatchWalEvent,
   addLocalBridgeCollection,
+  appendBridgeWatchWalEvents,
   applyBridgeHistoryRatingsToItems,
   applyBridgeHistoryWatchStateToItems,
   cleanHostOnly,
   clearPlaybackHandover,
   computeBridgeEffectiveWatchMinutes,
+  computeBridgeSyncRoomKey,
   consumePendingNativeTvDeepLink,
   controlNativeInAppVideoPlayback,
   deleteLocalBridgeCollection,
@@ -188,12 +192,14 @@ import {
   isLocalOrLanHost,
   isNativeAndroidShell,
   mergeBridgeWatchHistoryRecords,
+  mergeBridgeWalEventsIntoHistory,
   type NativeServerDiagnosis,
   normalizeNasBaseUrl,
   normalizeNasScanComparisonPath,
   notifyNativeInternalMediaPlayerOpen,
   openNativeExternalPlayer,
   probeBridgeNasHealth,
+  publishBridgeSyncEventHttp,
   readAllLocalProvisionedBackends,
   readFileFromNasBridge,
   readLocalBridgeCatalog,
@@ -2138,7 +2144,12 @@ export default function App() {
   const lastDpadActivityMsRef = useRef(0);
   const lastBridgeCatalogRawRef = useRef<string | null>(null);
   const lastBridgeHistoryRawRef = useRef<string | null>(null);
+  const lastBridgeWalRawRef = useRef<string | null>(null);
   const lastBridgePrefsRawRef = useRef<string | null>(null);
+  const bridgeSyncWsRef = useRef<WebSocket | null>(null);
+  const bridgeSyncRoomKeyRef = useRef<string | null>(null);
+  const lastBridgeRelayEventTsRef = useRef<string>(new Date(Date.now() - 120000).toISOString());
+  const lastNavSyncTriggerMsRef = useRef<number>(0);
   const lastServerLibrarySigRef = useRef<string>('');
   const lastServerStatsSigRef = useRef<string>('');
   const lastServerRecsSigRef = useRef<string>('');
@@ -3815,6 +3826,46 @@ export default function App() {
                 saveLocalBridgePathSettings(discovered.pathSettings);
               }
               let latestItems = initialBridgeItems;
+              const safeBridgeUser =
+                effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+              const [histResPrimary, walResStartup] = await Promise.all([
+                readFileFromNasBridge({
+                  ...bridgeTargetForLoad,
+                  targetPath: `${discovered.backendPath}/config/watch-history-${safeBridgeUser}.json`,
+                }).catch(() => null),
+                readFileFromNasBridge({
+                  ...bridgeTargetForLoad,
+                  targetPath: `${discovered.backendPath}/wal/watch-state.json`,
+                }).catch(() => null),
+              ]);
+              let histResStartup = histResPrimary;
+              if (
+                (!histResStartup?.ok || !histResStartup.content) &&
+                safeBridgeUser !== effectiveUsername
+              ) {
+                histResStartup = await readFileFromNasBridge({
+                  ...bridgeTargetForLoad,
+                  targetPath: `${discovered.backendPath}/config/watch-history-${effectiveUsername}.json`,
+                }).catch(() => null);
+              }
+              let parsedStartupRemoteHist: BridgeWatchHistoryRecord[] | undefined;
+              if (histResStartup?.ok && histResStartup.content) {
+                try {
+                  const parsed = JSON.parse(histResStartup.content) as BridgeWatchHistoryRecord[];
+                  if (Array.isArray(parsed)) {
+                    parsedStartupRemoteHist = parsed;
+                    lastBridgeHistoryRawRef.current = histResStartup.content;
+                  }
+                } catch {
+                  // Ungültige Remote-Historie ignorieren
+                }
+              }
+              const walRawStartup =
+                walResStartup?.ok && walResStartup.content ? walResStartup.content : null;
+              if (walRawStartup) {
+                lastBridgeWalRawRef.current = walRawStartup;
+              }
+
               const hasRemoteCatalogFile =
                 Array.isArray(discovered.catalog) &&
                 (discovered.catalog.length > 0 ||
@@ -3833,7 +3884,11 @@ export default function App() {
                 );
                 const reconciled = reconcileLocalBridgeCatalogWithRemote(
                   discovered.catalog,
-                  effectiveUsername
+                  effectiveUsername,
+                  {
+                    skipLocalPersist: Boolean(parsedStartupRemoteHist || walRawStartup),
+                    remoteHistory: parsedStartupRemoteHist,
+                  }
                 );
                 if (rawLocalCatalog.length > 0) {
                   const newlySyncedItems = reconciled.filter((it) => {
@@ -3861,65 +3916,51 @@ export default function App() {
                   }
                 }
                 latestItems = decorateBridgeItems(reconciled);
-                const prevSig = computeLibraryStateSignature(libraryItemsRef.current);
-                const nextSig = computeLibraryStateSignature(latestItems);
-                if (nextSig !== prevSig) {
-                  libraryItemsRef.current = latestItems;
-                  setLibraryItems(latestItems);
-                  setNasCatalogCount(latestItems.length);
-                  const localHistorySynced = syncBridgeWatchHistoryFromItems(latestItems, {
-                    username: effectiveUsername,
-                    markMissingAsDeleted: true,
-                  });
-                  setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
-                  setStatistics(buildBridgeStatistics(latestItems, localHistorySynced));
-                  setRecommendations(
-                    buildBridgeRecommendations(latestItems, savedCollectionsRef.current)
-                  );
-                } else {
-                  setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
-                }
               }
-              const safeBridgeUser =
-                effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
-              const localHistorySynced = syncBridgeWatchHistoryFromItems(latestItems, {
+              let mergedHistStartup = syncBridgeWatchHistoryFromItems(latestItems, {
                 username: effectiveUsername,
                 markMissingAsDeleted: true,
               });
+              if (parsedStartupRemoteHist) {
+                mergedHistStartup = mergeBridgeWatchHistoryRecords(
+                  parsedStartupRemoteHist,
+                  mergedHistStartup
+                );
+              }
+              if (walRawStartup) {
+                const walApplied = mergeBridgeWalEventsIntoHistory(
+                  walRawStartup,
+                  mergedHistStartup,
+                  latestItems
+                );
+                mergedHistStartup = walApplied.history;
+              }
+              if (parsedStartupRemoteHist || walRawStartup) {
+                const savedStartupHist = saveLocalBridgeWatchHistory(
+                  mergedHistStartup,
+                  effectiveUsername
+                );
+                const itemsWithRemoteWatchState = applyBridgeHistoryWatchStateToItems(
+                  applyBridgeHistoryRatingsToItems(latestItems, savedStartupHist),
+                  savedStartupHist
+                );
+                latestItems = decorateBridgeItems(itemsWithRemoteWatchState);
+                saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(latestItems));
+                mergedHistStartup = savedStartupHist;
+              }
+              const prevSig = computeLibraryStateSignature(libraryItemsRef.current);
+              const nextSig = computeLibraryStateSignature(latestItems);
+              if (nextSig !== prevSig || parsedStartupRemoteHist || walRawStartup) {
+                libraryItemsRef.current = latestItems;
+                setLibraryItems(latestItems);
+                setNasCatalogCount(latestItems.length);
+              }
+              setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
+              setStatistics(buildBridgeStatistics(latestItems, mergedHistStartup));
+              setRecommendations(
+                buildBridgeRecommendations(latestItems, savedCollectionsRef.current)
+              );
               triggerBridgeCatalogEnrichment(latestItems, discovered.backendPath);
-              void readFileFromNasBridge({
-                ...bridgeTargetForLoad,
-                targetPath: `${discovered.backendPath}/config/watch-history-${safeBridgeUser}.json`,
-              })
-                .then((histRes) => {
-                  if (!histRes?.ok || !histRes.content) return;
-                  const remoteHist = JSON.parse(histRes.content) as BridgeWatchHistoryRecord[];
-                  if (Array.isArray(remoteHist)) {
-                    lastBridgeHistoryRawRef.current = histRes.content;
-                    const mergedHist = saveLocalBridgeWatchHistory(
-                      mergeBridgeWatchHistoryRecords(remoteHist, localHistorySynced),
-                      effectiveUsername
-                    );
-                    const itemsWithRemoteWatchState = applyBridgeHistoryWatchStateToItems(
-                      applyBridgeHistoryRatingsToItems(latestItems, mergedHist),
-                      mergedHist
-                    );
-                    latestItems = itemsWithRemoteWatchState;
-                    saveLocalBridgeCatalog(
-                      stripEphemeralMediaUrlForCatalog(itemsWithRemoteWatchState)
-                    );
-                    libraryItemsRef.current = itemsWithRemoteWatchState;
-                    setLibraryItems(itemsWithRemoteWatchState);
-                    setStatistics(buildBridgeStatistics(itemsWithRemoteWatchState, mergedHist));
-                    setRecommendations(
-                      buildBridgeRecommendations(
-                        itemsWithRemoteWatchState,
-                        savedCollectionsRef.current
-                      )
-                    );
-                  }
-                })
-                .catch(() => null);
               void readFileFromNasBridge({
                 ...bridgeTargetForLoad,
                 targetPath: `${discovered.backendPath}/config/collections.json`,
@@ -4950,26 +4991,12 @@ export default function App() {
     [refreshServerPreferencesSilently, triggerSilentServerSync]
   );
 
-  const syncBridgeCatalogAndHistoryFromRemote = useCallback(
-    async (force = false) => {
-      if (!token || !isLocalFallbackToken(token) || batterySaverPauseSyncRef.current) return;
-      const nowMs = Date.now();
-      if (!force && nowMs - lastBridgeRemoteSyncAtRef.current < 4000) return;
-      const isTvMode = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-      if (
-        !force &&
-        (isTvMode
-          ? isTvRemoteBusy(6000)
-          : performance.now() - lastDpadActivityMsRef.current < 1500)
-      ) {
-        return;
-      }
-      if (bridgeRemoteSyncInFlightRef.current) return;
-
+  const resolveLiveBridgeTargetAndRoot = useCallback(
+    async (allowProfileHydrate = false) => {
       const buf = readLocalOnboardingBuffer();
       let conn = buf?.nasConnection;
       let pass = fallbackFritzPass || conn?.fritzPassword || conn?.secret || '';
-      if (!pass && force) {
+      if (!pass && allowProfileHydrate) {
         const savedProfile = await hydrateSavedNasProfile().catch(() => null);
         if (savedProfile?.nasConnection) {
           const savedPass =
@@ -4992,8 +5019,32 @@ export default function App() {
         cleanHostOnly(provisioned?.host) ||
         effectiveBridgeHost ||
         '';
-      if (!targetHost || !pass) return;
-
+      const backendRoot = (
+        hydratedBackendPath ||
+        buf?.syncedBackendPath ||
+        conn?.backendPath ||
+        provisioned?.backendPath ||
+        '/EntenCenter-Backend'
+      ).replace(/\/+$/, '');
+      const effectiveUsername = buf?.user?.username || user?.username || 'admin';
+      const safeBridgeUser =
+        effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+      if (!targetHost || !pass) {
+        return {
+          bridgeTarget: activeBridgeTarget,
+          backendRoot,
+          effectiveUsername,
+          safeBridgeUser,
+          roomKey: activeBridgeTarget
+            ? computeBridgeSyncRoomKey(
+                activeBridgeTarget.host,
+                backendRoot,
+                effectiveUsername,
+                activeBridgeTarget.password
+              )
+            : null,
+        };
+      }
       const bridgeProto = conn?.protocol ?? provisioned?.protocol ?? 'fritz_upnp';
       const bridgeUseTls = bridgeProto === 'smb' ? false : Boolean(conn?.useTls);
       const bridgePort = String(
@@ -5015,21 +5066,150 @@ export default function App() {
         domainOrWorkgroup: conn?.domainOrWorkgroup,
         useTls: bridgeUseTls,
       };
-      const backendRoot = (
-        hydratedBackendPath ||
-        buf?.syncedBackendPath ||
-        conn?.backendPath ||
-        provisioned?.backendPath ||
-        '/EntenCenter-Backend'
-      ).replace(/\/+$/, '');
+      return {
+        bridgeTarget,
+        backendRoot,
+        effectiveUsername,
+        safeBridgeUser,
+        roomKey: computeBridgeSyncRoomKey(
+          bridgeTarget.host,
+          backendRoot,
+          effectiveUsername,
+          bridgeTarget.password
+        ),
+      };
+    },
+    [
+      activeBridgeTarget,
+      effectiveBridgeHost,
+      fallbackFritzPass,
+      fallbackFritzUser,
+      hydratedBackendPath,
+      user?.username,
+    ]
+  );
+
+  const notifyBridgePeers = useCallback(
+    (
+      type: BridgeSyncRelayClientEvent['type'],
+      payload: Omit<BridgeSyncRelayClientEvent, 'id' | 'type' | 'roomKey' | 'senderDeviceId'>,
+      options?: { keepalive?: boolean; roomKey?: string | null }
+    ) => {
+      const roomKey = options?.roomKey || bridgeSyncRoomKeyRef.current;
+      if (!roomKey) return;
+      const event: BridgeSyncRelayClientEvent = {
+        id: `br_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        type,
+        roomKey,
+        senderDeviceId: myDeviceId,
+        ...payload,
+      };
+      if (event.updatedAt) {
+        lastBridgeRelayEventTsRef.current = event.updatedAt;
+      }
+      const sock = bridgeSyncWsRef.current;
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        try {
+          sock.send(
+            JSON.stringify({
+              type: 'bridge:notify',
+              roomKey,
+              event,
+            })
+          );
+        } catch {
+          // HTTP-Fallback folgt direkt unten
+        }
+      }
+      void publishBridgeSyncEventHttp(roomKey, event, {
+        keepalive: Boolean(options?.keepalive),
+      });
+    },
+    [myDeviceId]
+  );
+
+  const applyIncomingBridgeRelayEvent = useCallback(
+    (ev: BridgeSyncRelayClientEvent) => {
+      if (!ev || (ev.senderDeviceId && ev.senderDeviceId === myDeviceId)) return;
+      if (ev.updatedAt) {
+        lastBridgeRelayEventTsRef.current = ev.updatedAt;
+      }
+      const buf = readLocalOnboardingBuffer();
       const effectiveUsername = buf?.user?.username || user?.username || 'admin';
-      const safeBridgeUser =
-        effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+      const localCatalog = readLocalBridgeCatalog();
+      const currentItems =
+        libraryItemsRef.current.length > 0
+          ? libraryItemsRef.current
+          : groupAndNormalizeNasCatalog(localCatalog).items;
+      let mergedHistory = readLocalBridgeWatchHistory(effectiveUsername);
+      let updatedFromEvent = false;
+
+      if (ev.historyRecord && ev.historyRecord.mediaId && ev.historyRecord.title) {
+        mergedHistory = mergeBridgeWatchHistoryRecords([ev.historyRecord], mergedHistory);
+        updatedFromEvent = true;
+      } else if (ev.walEvent && ev.walEvent.mediaId) {
+        const walApplied = mergeBridgeWalEventsIntoHistory(
+          JSON.stringify([ev.walEvent]),
+          mergedHistory,
+          currentItems
+        );
+        if (walApplied.changed) {
+          mergedHistory = walApplied.history;
+          updatedFromEvent = true;
+        }
+      }
+
+      if (updatedFromEvent) {
+        const savedHist = saveLocalBridgeWatchHistory(mergedHistory, effectiveUsername);
+        const nextItems = applyBridgeHistoryWatchStateToItems(
+          applyBridgeHistoryRatingsToItems(currentItems, savedHist),
+          savedHist
+        );
+        saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(nextItems));
+        const decorated = nextItems.map((item) => ({
+          ...item,
+          coverUrl: resolveEffectiveMediaCoverUrl(item),
+          uploadedMimeType:
+            item.uploadedMimeType ||
+            (item.nasPath ? inferMimeTypeFromPath(item.nasPath) : undefined),
+          mediaUrl:
+            resolvePlayableNasMediaUrl(item, activeBridgeTarget, token ?? undefined) ??
+            item.mediaUrl,
+        }));
+        libraryItemsRef.current = decorated;
+        setLibraryItems(decorated);
+        setNasCatalogCount(decorated.length);
+        setStatistics(buildBridgeStatistics(decorated, savedHist));
+        setRecommendations(buildBridgeRecommendations(decorated, savedCollectionsRef.current));
+      }
+    },
+    [activeBridgeTarget, myDeviceId, token, user?.username]
+  );
+
+  const syncBridgeCatalogAndHistoryFromRemote = useCallback(
+    async (force = false) => {
+      if (!token || !isLocalFallbackToken(token) || batterySaverPauseSyncRef.current) return;
+      const nowMs = Date.now();
+      if (!force && nowMs - lastBridgeRemoteSyncAtRef.current < 2500) return;
+      const isTvMode = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+      if (
+        !force &&
+        (isTvMode
+          ? isTvRemoteBusy(6000)
+          : performance.now() - lastDpadActivityMsRef.current < 1500)
+      ) {
+        return;
+      }
+      if (bridgeRemoteSyncInFlightRef.current) return;
+
+      const resolved = await resolveLiveBridgeTargetAndRoot(true);
+      const { bridgeTarget, backendRoot, effectiveUsername, safeBridgeUser } = resolved;
+      if (!bridgeTarget) return;
 
       bridgeRemoteSyncInFlightRef.current = true;
       lastBridgeRemoteSyncAtRef.current = nowMs;
       try {
-        const [catRes, histRes, prefResPrimary] = await Promise.all([
+        const [catRes, histResPrimary, walRes, prefResPrimary] = await Promise.all([
           readFileFromNasBridge({
             ...bridgeTarget,
             targetPath: `${backendRoot}/config/catalog.json`,
@@ -5040,9 +5220,21 @@ export default function App() {
           }).catch(() => null),
           readFileFromNasBridge({
             ...bridgeTarget,
+            targetPath: `${backendRoot}/wal/watch-state.json`,
+          }).catch(() => null),
+          readFileFromNasBridge({
+            ...bridgeTarget,
             targetPath: `${backendRoot}/config/preferences-${safeBridgeUser}.json`,
           }).catch(() => null),
         ]);
+
+        let histRes = histResPrimary;
+        if ((!histRes?.ok || !histRes.content) && safeBridgeUser !== effectiveUsername) {
+          histRes = await readFileFromNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/watch-history-${effectiveUsername}.json`,
+          }).catch(() => null);
+        }
 
         let prefRes = prefResPrimary;
         if ((!prefRes?.ok || !prefRes.content) && safeBridgeUser !== effectiveUsername) {
@@ -5054,13 +5246,15 @@ export default function App() {
 
         const catRaw = catRes?.ok && catRes.content ? catRes.content : null;
         const histRaw = histRes?.ok && histRes.content ? histRes.content : null;
+        const walRaw = walRes?.ok && walRes.content ? walRes.content : null;
         const prefRaw = prefRes?.ok && prefRes.content ? prefRes.content : null;
 
         const catChanged = catRaw !== null && catRaw !== lastBridgeCatalogRawRef.current;
         const histChanged = histRaw !== null && histRaw !== lastBridgeHistoryRawRef.current;
+        const walChanged = walRaw !== null && walRaw !== lastBridgeWalRawRef.current;
         const prefChanged = prefRaw !== null && prefRaw !== lastBridgePrefsRawRef.current;
 
-        if (!catChanged && !histChanged && !prefChanged) {
+        if (!catChanged && !histChanged && !walChanged && !prefChanged) {
           return;
         }
 
@@ -5095,46 +5289,74 @@ export default function App() {
           }
         }
 
-        if (!catChanged && !histChanged) {
+        if (!catChanged && !histChanged && !walChanged) {
           return;
         }
 
         let workingItems = groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
         let updatedAnything = false;
 
+        let parsedRemoteHist: BridgeWatchHistoryRecord[] | null = null;
+        if (histRaw) {
+          try {
+            const parsed = JSON.parse(histRaw) as BridgeWatchHistoryRecord[];
+            if (Array.isArray(parsed)) {
+              parsedRemoteHist = parsed;
+            }
+          } catch {
+            parsedRemoteHist = null;
+          }
+        }
+
         if (catChanged && catRaw) {
-          const parsedCatalog = JSON.parse(catRaw) as NasMediaItem[];
-          lastBridgeCatalogRawRef.current = catRaw;
-          if (Array.isArray(parsedCatalog)) {
-            workingItems = reconcileLocalBridgeCatalogWithRemote(
-              parsedCatalog,
-              effectiveUsername,
-              { skipLocalPersist: Boolean(histChanged && histRaw) }
-            );
-            updatedAnything = true;
+          try {
+            const parsedCatalog = JSON.parse(catRaw) as NasMediaItem[];
+            lastBridgeCatalogRawRef.current = catRaw;
+            if (Array.isArray(parsedCatalog)) {
+              workingItems = reconcileLocalBridgeCatalogWithRemote(
+                parsedCatalog,
+                effectiveUsername,
+                {
+                  skipLocalPersist: Boolean((histChanged && histRaw) || (walChanged && walRaw)),
+                  remoteHistory: parsedRemoteHist ?? undefined,
+                }
+              );
+              updatedAnything = true;
+            }
+          } catch {
+            // Ungültigen Remote-Katalog ignorieren
           }
         }
 
         let mergedHistory = readLocalBridgeWatchHistory(effectiveUsername);
 
-        if (histChanged && histRaw) {
-          const parsedHist = JSON.parse(histRaw) as BridgeWatchHistoryRecord[];
+        if (histChanged && parsedRemoteHist) {
           lastBridgeHistoryRawRef.current = histRaw;
-          if (Array.isArray(parsedHist)) {
-            mergedHistory = saveLocalBridgeWatchHistory(
-              mergeBridgeWatchHistoryRecords(parsedHist, mergedHistory),
-              effectiveUsername
-            );
-            workingItems = applyBridgeHistoryWatchStateToItems(
-              applyBridgeHistoryRatingsToItems(workingItems, mergedHistory),
-              mergedHistory
-            );
-            saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(workingItems));
+          mergedHistory = mergeBridgeWatchHistoryRecords(parsedRemoteHist, mergedHistory);
+          updatedAnything = true;
+        }
+
+        if (walChanged && walRaw) {
+          lastBridgeWalRawRef.current = walRaw;
+          const walApplied = mergeBridgeWalEventsIntoHistory(
+            walRaw,
+            mergedHistory,
+            workingItems
+          );
+          if (walApplied.changed) {
+            mergedHistory = walApplied.history;
             updatedAnything = true;
           }
         }
 
         if (updatedAnything) {
+          mergedHistory = saveLocalBridgeWatchHistory(mergedHistory, effectiveUsername);
+          workingItems = applyBridgeHistoryWatchStateToItems(
+            applyBridgeHistoryRatingsToItems(workingItems, mergedHistory),
+            mergedHistory
+          );
+          saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(workingItems));
+
           const decorated = workingItems.map((item) => ({
             ...item,
             coverUrl: resolveEffectiveMediaCoverUrl(item),
@@ -5149,11 +5371,13 @@ export default function App() {
             libraryItemsRef.current = decorated;
             setLibraryItems(decorated);
             setNasCatalogCount(decorated.length);
-            setStatistics(buildBridgeStatistics(decorated, mergedHistory));
-            setRecommendations(
-              buildBridgeRecommendations(decorated, savedCollectionsRef.current)
-            );
+            setNasStorage(buildBridgeStorageStats(decorated, backendRoot));
           }
+          // Statistik (Gesehen-Historie) und Empfehlungen stets aus dem frisch zusammengeführten Verlauf aktualisieren
+          setStatistics(buildBridgeStatistics(decorated, mergedHistory));
+          setRecommendations(
+            buildBridgeRecommendations(decorated, savedCollectionsRef.current)
+          );
         }
       } catch {
         // Hintergrund-Sync toleriert temporäre Lesefehler
@@ -5163,11 +5387,7 @@ export default function App() {
     },
     [
       token,
-      fallbackFritzPass,
-      fallbackFritzUser,
-      effectiveBridgeHost,
-      hydratedBackendPath,
-      user?.username,
+      resolveLiveBridgeTargetAndRoot,
       applyRemoteSyncedPreferences,
     ]
   );
@@ -5369,18 +5589,157 @@ export default function App() {
         setNasMountPath(knownMount);
       }
       if (!effectiveBridgeHost) {
+        bridgeSyncWsRef.current?.close();
+        bridgeSyncWsRef.current = null;
+        bridgeSyncRoomKeyRef.current = null;
         setNasConnStatus('offline');
         setNasLatencyMs(null);
         return;
       }
       let disposedBridge = false;
       let bridgeTimer: number | null = null;
+      let bridgeWsReconnectTimer: number | null = null;
+      let bridgeWsPingTimer: number | null = null;
+      let bridgeWsAttempt = 0;
+
+      const clearBridgeWsTimers = () => {
+        if (bridgeWsReconnectTimer !== null) {
+          window.clearTimeout(bridgeWsReconnectTimer);
+          bridgeWsReconnectTimer = null;
+        }
+        if (bridgeWsPingTimer !== null) {
+          window.clearTimeout(bridgeWsPingTimer);
+          bridgeWsPingTimer = null;
+        }
+      };
+
+      const fetchMissedBridgeRelayEvents = async () => {
+        const roomKey = bridgeSyncRoomKeyRef.current;
+        if (!roomKey || disposedBridge) return;
+        try {
+          const url = resolveNasUrl(
+            `/api/nas/bridge-sync/events?roomKey=${encodeURIComponent(roomKey)}&deviceId=${encodeURIComponent(myDeviceId)}&sinceTs=${encodeURIComponent(lastBridgeRelayEventTsRef.current)}`
+          );
+          const res = await fetch(url, { cache: 'no-store' });
+          if (!res.ok) return;
+          const payload = (await res.json()) as { events?: BridgeSyncRelayClientEvent[] };
+          if (Array.isArray(payload.events) && payload.events.length > 0) {
+            for (const ev of payload.events) {
+              applyIncomingBridgeRelayEvent(ev);
+            }
+            void syncBridgeCatalogAndHistoryFromRemote(true);
+          }
+        } catch {
+          // HTTP-Relay-Fallback toleriert offline/Server-Bridge-Pause
+        }
+      };
+
+      const connectBridgeSyncWebSocket = async () => {
+        if (disposedBridge) return;
+        const resolved = await resolveLiveBridgeTargetAndRoot(true);
+        if (disposedBridge || !resolved.roomKey) return;
+        const roomKey = resolved.roomKey;
+        bridgeSyncRoomKeyRef.current = roomKey;
+        if (
+          bridgeSyncWsRef.current &&
+          (bridgeSyncWsRef.current.readyState === WebSocket.OPEN ||
+            bridgeSyncWsRef.current.readyState === WebSocket.CONNECTING)
+        ) {
+          return;
+        }
+        clearBridgeWsTimers();
+        let socket: WebSocket;
+        try {
+          const wsUrl = resolveNasWsUrl(
+            `/ws/bridge-sync?roomKey=${encodeURIComponent(roomKey)}&deviceId=${encodeURIComponent(myDeviceId)}&sinceTs=${encodeURIComponent(lastBridgeRelayEventTsRef.current)}`
+          );
+          socket = new WebSocket(wsUrl);
+          bridgeSyncWsRef.current = socket;
+        } catch {
+          return;
+        }
+
+        const scheduleBridgePing = () => {
+          if (disposedBridge) return;
+          if (bridgeWsPingTimer !== null) window.clearTimeout(bridgeWsPingTimer);
+          const pingMs = batterySaverReducePollingRef.current ? 60000 : 25000;
+          bridgeWsPingTimer = window.setTimeout(() => {
+            if (!disposedBridge && socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: 'ping', clientTs: performance.now() }));
+              scheduleBridgePing();
+            }
+          }, pingMs);
+        };
+
+        socket.onopen = () => {
+          if (disposedBridge) {
+            socket.close();
+            return;
+          }
+          bridgeWsAttempt = 0;
+          try {
+            socket.send(
+              JSON.stringify({
+                type: 'bridge:register',
+                roomKey,
+                deviceId: myDeviceId,
+                sinceTs: lastBridgeRelayEventTsRef.current,
+              })
+            );
+          } catch {
+            // ignore
+          }
+          scheduleBridgePing();
+        };
+
+        socket.onmessage = (event) => {
+          if (disposedBridge) return;
+          try {
+            const msg = JSON.parse(String(event.data)) as {
+              type?: string;
+              event?: BridgeSyncRelayClientEvent;
+            };
+            if (msg.type === 'bridge:event' && msg.event) {
+              applyIncomingBridgeRelayEvent(msg.event);
+              void syncBridgeCatalogAndHistoryFromRemote(true);
+            }
+          } catch {
+            // ignore invalid WS payload
+          }
+        };
+
+        const scheduleBridgeWsReconnect = () => {
+          clearBridgeWsTimers();
+          if (disposedBridge) return;
+          if (bridgeSyncWsRef.current === socket) {
+            bridgeSyncWsRef.current = null;
+          }
+          const delayMs = Math.min(20000, 1500 * Math.pow(1.6, bridgeWsAttempt));
+          bridgeWsAttempt = Math.min(bridgeWsAttempt + 1, 6);
+          bridgeWsReconnectTimer = window.setTimeout(() => {
+            if (!disposedBridge && document.visibilityState !== 'hidden') {
+              void connectBridgeSyncWebSocket();
+            }
+          }, delayMs);
+        };
+
+        socket.onclose = scheduleBridgeWsReconnect;
+        socket.onerror = () => {
+          try {
+            socket.close();
+          } catch {
+            // ignore
+          }
+        };
+      };
+
       const runCheck = () => {
         if (disposedBridge || document.visibilityState === 'hidden') return;
         if (document.documentElement.dataset.fullscreenPlayer === 'true') return;
         if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(6000)) {
           return;
         }
+        void fetchMissedBridgeRelayEvents();
         void probeBridgeStatusOnce(true).then((online) => {
           if (
             online &&
@@ -5403,6 +5762,11 @@ export default function App() {
         if (bridgeTimer === null) {
           scheduleBridgeCheck();
         }
+        if (!bridgeSyncWsRef.current || bridgeSyncWsRef.current.readyState === WebSocket.CLOSED) {
+          bridgeWsAttempt = 0;
+          void connectBridgeSyncWebSocket();
+        }
+        void fetchMissedBridgeRelayEvents();
         void syncBridgeCatalogAndHistoryFromRemote(forceSync);
         void probeBridgeStatusOnce(true);
       };
@@ -5453,6 +5817,7 @@ export default function App() {
           scheduleBridgeCheck();
         }, intervalMs);
       };
+      void connectBridgeSyncWebSocket();
       runCheck();
       scheduleBridgeCheck();
       document.addEventListener('visibilitychange', handleBridgeResume);
@@ -5464,6 +5829,11 @@ export default function App() {
       return () => {
         disposedBridge = true;
         if (bridgeTimer !== null) window.clearTimeout(bridgeTimer);
+        clearBridgeWsTimers();
+        if (bridgeSyncWsRef.current) {
+          bridgeSyncWsRef.current.close();
+          bridgeSyncWsRef.current = null;
+        }
         document.removeEventListener('visibilitychange', handleBridgeResume);
         window.removeEventListener('blur', handleBridgeWindowBlur);
         window.removeEventListener('focus', handleBridgeWindowFocus);
@@ -5472,6 +5842,10 @@ export default function App() {
         window.removeEventListener('entencenter-app-lifecycle', handleBridgeLifecycle);
       };
     }
+
+    bridgeSyncWsRef.current?.close();
+    bridgeSyncWsRef.current = null;
+    bridgeSyncRoomKeyRef.current = null;
 
     let disposed = false;
     let reconnectTimer: number | null = null;
@@ -5913,7 +6287,60 @@ export default function App() {
         wsRef.current = null;
       }
     };
-  }, [token, pollNasStatusOnce, syncServerIfRevisionChanged, triggerSilentServerSync, syncBridgeCatalogAndHistoryFromRemote, probeBridgeStatusOnce, effectiveBridgeHost, fallbackBuffer?.nasConnection?.backendPath, matchedProvisionedEntry?.backendPath]);
+  }, [
+    token,
+    myDeviceId,
+    pollNasStatusOnce,
+    syncServerIfRevisionChanged,
+    triggerSilentServerSync,
+    syncBridgeCatalogAndHistoryFromRemote,
+    resolveLiveBridgeTargetAndRoot,
+    applyIncomingBridgeRelayEvent,
+    probeBridgeStatusOnce,
+    effectiveBridgeHost,
+    fallbackBuffer?.nasConnection?.backendPath,
+    matchedProvisionedEntry?.backendPath,
+  ]);
+
+  // Bei Ansichtswechsel (z. B. Startseite <-> Statistik / Verlauf <-> Profil) frischen Abgleich anstoßen
+  useEffect(() => {
+    if (!token) return;
+    if (section !== 'library' && section !== 'statistics' && section !== 'profile') return;
+    if (document.documentElement.dataset.fullscreenPlayer === 'true') return;
+    const now = Date.now();
+    if (now - lastNavSyncTriggerMsRef.current < 2500) return;
+    lastNavSyncTriggerMsRef.current = now;
+    if (isLocalFallbackToken(token)) {
+      const roomKey = bridgeSyncRoomKeyRef.current;
+      if (roomKey) {
+        void fetch(
+          resolveNasUrl(
+            `/api/nas/bridge-sync/events?roomKey=${encodeURIComponent(roomKey)}&deviceId=${encodeURIComponent(myDeviceId)}&sinceTs=${encodeURIComponent(lastBridgeRelayEventTsRef.current)}`
+          ),
+          { cache: 'no-store' }
+        )
+          .then((res) => (res.ok ? res.json() : null))
+          .then((payload: { events?: BridgeSyncRelayClientEvent[] } | null) => {
+            if (Array.isArray(payload?.events)) {
+              for (const ev of payload.events) {
+                applyIncomingBridgeRelayEvent(ev);
+              }
+            }
+          })
+          .catch(() => null);
+      }
+      void syncBridgeCatalogAndHistoryFromRemote(true);
+    } else {
+      void pollNasStatusOnce(token, true);
+    }
+  }, [
+    section,
+    token,
+    myDeviceId,
+    applyIncomingBridgeRelayEvent,
+    syncBridgeCatalogAndHistoryFromRemote,
+    pollNasStatusOnce,
+  ]);
 
   // Eingehende Smart-Home-Befehle (Google Home / Alexa) auf aktive App-Wiedergabe anwenden
   useEffect(() => {
@@ -7026,11 +7453,11 @@ export default function App() {
         const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
         saveLocalBridgeCatalog(cleanCatalog);
         const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
-        const updatedHistory = syncBridgeWatchHistoryFromItems(cleanCatalog, {
+        let updatedHistory = syncBridgeWatchHistoryFromItems(cleanCatalog, {
           username: bridgeUsername,
           markMissingAsDeleted: true,
         });
-        const nextLiveItems =
+        let nextLiveItems =
           memCatalog.length > 0
             ? memCatalog.map(applyProgressUpdate)
             : updatedCatalog;
@@ -7039,7 +7466,7 @@ export default function App() {
         const isMidPlaybackKeepOpenTick = Boolean(
           options?.keepPlayerOpen && !options?.completed && !incrementEpisode
         );
-        if (!isMidPlaybackKeepOpenTick || !options?.keepPlayerOpen) {
+        if (!isMidPlaybackKeepOpenTick) {
           setStatistics(buildBridgeStatistics(nextLiveItems, updatedHistory));
           setRecommendations(buildBridgeRecommendations(nextLiveItems, savedCollections));
         }
@@ -7065,50 +7492,133 @@ export default function App() {
                   : prev.currentEpisode,
           };
         });
-        if (activeBridgeTarget) {
-          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
-            /\/+$/,
-            ''
-          );
-          const safeBridgeUser =
-            bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+
+        const bridgeResolved = await resolveLiveBridgeTargetAndRoot(!isMidPlaybackKeepOpenTick);
+        const targetHistoryRec = updatedHistory.find((h) => h.mediaId === mediaId);
+        const walEvent: BridgeWatchWalEvent = {
+          id: `wal_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          mediaId,
+          nasPath: updatedTargetItem?.nasPath ?? syncedNasPath,
+          title: updatedTargetItem?.title ?? syncedItem?.title,
+          kind: updatedTargetItem?.kind ?? syncedItem?.kind,
+          watchedMinutes,
+          incrementEpisode,
+          completed: Boolean(options?.completed),
+          season: activeEp?.season,
+          episode: activeEp?.episode,
+          episodeTitle: activeEp?.title,
+          updatedAt: nowIso,
+          historyRecord: targetHistoryRec,
+        };
+
+        if (bridgeResolved.bridgeTarget) {
+          const { bridgeTarget, backendRoot, safeBridgeUser, roomKey } = bridgeResolved;
+          let remoteWalRaw = lastBridgeWalRawRef.current;
+          let remoteHistRecords: BridgeWatchHistoryRecord[] = [];
+          if (!isMidPlaybackKeepOpenTick) {
+            const [remoteHistRes, remoteWalRes] = await Promise.all([
+              readFileFromNasBridge({
+                ...bridgeTarget,
+                targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+              }).catch(() => null),
+              readFileFromNasBridge({
+                ...bridgeTarget,
+                targetPath: `${backendRoot}/wal/watch-state.json`,
+              }).catch(() => null),
+            ]);
+            if (remoteHistRes?.ok && remoteHistRes.content) {
+              try {
+                const parsed = JSON.parse(remoteHistRes.content) as BridgeWatchHistoryRecord[];
+                if (Array.isArray(parsed)) remoteHistRecords = parsed;
+              } catch {
+                remoteHistRecords = [];
+              }
+            }
+            if (remoteWalRes?.ok && remoteWalRes.content) {
+              remoteWalRaw = remoteWalRes.content;
+            }
+          } else if (lastBridgeHistoryRawRef.current) {
+            try {
+              const parsed = JSON.parse(lastBridgeHistoryRawRef.current) as BridgeWatchHistoryRecord[];
+              if (Array.isArray(parsed)) remoteHistRecords = parsed;
+            } catch {
+              remoteHistRecords = [];
+            }
+          }
+
+          if (remoteHistRecords.length > 0) {
+            updatedHistory = saveLocalBridgeWatchHistory(
+              mergeBridgeWatchHistoryRecords(updatedHistory, remoteHistRecords),
+              bridgeUsername
+            );
+            const mergedItems = applyBridgeHistoryWatchStateToItems(
+              applyBridgeHistoryRatingsToItems(cleanCatalog, updatedHistory),
+              updatedHistory
+            );
+            saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(mergedItems));
+            nextLiveItems = mergedItems.map((item) => ({
+              ...item,
+              coverUrl: resolveEffectiveMediaCoverUrl(item),
+              uploadedMimeType:
+                item.uploadedMimeType ||
+                (item.nasPath ? inferMimeTypeFromPath(item.nasPath) : undefined),
+              mediaUrl: resolvePlayableNasMediaUrl(item, bridgeTarget, token) ?? item.mediaUrl,
+            }));
+            libraryItemsRef.current = nextLiveItems;
+            setLibraryItems(nextLiveItems);
+            if (!isMidPlaybackKeepOpenTick) {
+              setStatistics(buildBridgeStatistics(nextLiveItems, updatedHistory));
+              setRecommendations(buildBridgeRecommendations(nextLiveItems, savedCollections));
+            }
+          }
+
+          const walArray = appendBridgeWatchWalEvents(remoteWalRaw, walEvent);
+          const cleanCatalogForWrite = stripEphemeralMediaUrlForCatalog(nextLiveItems);
+          const catalogContent = JSON.stringify(cleanCatalogForWrite, null, 2);
+          const historyContent = JSON.stringify(updatedHistory, null, 2);
+          const walContent = JSON.stringify(walArray, null, 2);
+          lastBridgeCatalogRawRef.current = catalogContent;
+          lastBridgeHistoryRawRef.current = historyContent;
+          lastBridgeWalRawRef.current = walContent;
+
           const writeJobs = [
             writeFileToNasBridge({
-              ...activeBridgeTarget,
+              ...bridgeTarget,
               targetPath: `${backendRoot}/config/catalog.json`,
-              content: JSON.stringify(cleanCatalog, null, 2),
+              content: catalogContent,
               contentType: 'application/json; charset=utf-8',
             }).catch(() => null),
             writeFileToNasBridge({
-              ...activeBridgeTarget,
+              ...bridgeTarget,
               targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
-              content: JSON.stringify(updatedHistory, null, 2),
+              content: historyContent,
               contentType: 'application/json; charset=utf-8',
             }).catch(() => null),
             writeFileToNasBridge({
-              ...activeBridgeTarget,
+              ...bridgeTarget,
               targetPath: `${backendRoot}/wal/watch-state.json`,
-              content: JSON.stringify(
-                {
-                  mediaId,
-                  watchedMinutes,
-                  incrementEpisode,
-                  completed: Boolean(options?.completed),
-                  season: activeEp?.season,
-                  episode: activeEp?.episode,
-                  updatedAt: nowIso,
-                },
-                null,
-                2
-              ),
+              content: walContent,
               contentType: 'application/json; charset=utf-8',
             }).catch(() => null),
           ];
-          if (options?.completed || incrementEpisode || !options?.keepPlayerOpen) {
+          if (!isMidPlaybackKeepOpenTick) {
             await Promise.allSettled(writeJobs);
           } else {
             void Promise.allSettled(writeJobs);
           }
+          notifyBridgePeers(
+            'bridge:watch_updated',
+            {
+              mediaId,
+              nasPath: updatedTargetItem?.nasPath ?? syncedNasPath,
+              title: updatedTargetItem?.title ?? syncedItem?.title,
+              kind: updatedTargetItem?.kind ?? syncedItem?.kind,
+              updatedAt: nowIso,
+              historyRecord: updatedHistory.find((h) => h.mediaId === mediaId) ?? targetHistoryRec,
+              walEvent,
+            },
+            { keepalive: Boolean(options?.keepalive), roomKey }
+          );
         }
         return;
       }
@@ -7560,7 +8070,7 @@ export default function App() {
             bridgeUsername
           );
         }
-        const nextLiveItems =
+        let nextLiveItems =
           memCatalog.length > 0 ? memCatalog.map(applyWatchedUpdate) : updatedCatalog;
         libraryItemsRef.current = nextLiveItems;
         setLibraryItems(nextLiveItems);
@@ -7568,27 +8078,112 @@ export default function App() {
         setRecommendations(
           buildBridgeRecommendations(nextLiveItems, savedCollectionsRef.current)
         );
-        if (activeBridgeTarget) {
-          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
-            /\/+$/,
-            ''
-          );
-          const safeBridgeUser =
-            bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+        const bridgeResolved = await resolveLiveBridgeTargetAndRoot(true);
+        const targetHistoryRec = updatedHistory.find((h) => h.mediaId === mediaId);
+        const walEvent: BridgeWatchWalEvent = {
+          id: `wal_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          mediaId,
+          nasPath: updatedTargetItem?.nasPath,
+          title: updatedTargetItem?.title,
+          kind: updatedTargetItem?.kind,
+          watchedMinutes: updatedTargetItem?.watchedMinutes ?? 0,
+          completed: watched && scope === 'item',
+          unwatched: !targetStillWatched,
+          season: resolvedSeason,
+          episode: episode?.episode,
+          updatedAt: markNowIso,
+          historyRecord: targetHistoryRec,
+        };
+        if (bridgeResolved.bridgeTarget) {
+          const { bridgeTarget, backendRoot, safeBridgeUser, roomKey } = bridgeResolved;
+          const [remoteHistRes, remoteWalRes] = await Promise.all([
+            readFileFromNasBridge({
+              ...bridgeTarget,
+              targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+            }).catch(() => null),
+            readFileFromNasBridge({
+              ...bridgeTarget,
+              targetPath: `${backendRoot}/wal/watch-state.json`,
+            }).catch(() => null),
+          ]);
+          if (remoteHistRes?.ok && remoteHistRes.content) {
+            try {
+              const parsed = JSON.parse(remoteHistRes.content) as BridgeWatchHistoryRecord[];
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                updatedHistory = saveLocalBridgeWatchHistory(
+                  mergeBridgeWatchHistoryRecords(updatedHistory, parsed),
+                  bridgeUsername
+                );
+                const mergedItems = applyBridgeHistoryWatchStateToItems(
+                  applyBridgeHistoryRatingsToItems(cleanCatalog, updatedHistory),
+                  updatedHistory
+                );
+                saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(mergedItems));
+                nextLiveItems = mergedItems.map((item) => ({
+                  ...item,
+                  coverUrl: resolveEffectiveMediaCoverUrl(item),
+                  uploadedMimeType:
+                    item.uploadedMimeType ||
+                    (item.nasPath ? inferMimeTypeFromPath(item.nasPath) : undefined),
+                  mediaUrl: resolvePlayableNasMediaUrl(item, bridgeTarget, token) ?? item.mediaUrl,
+                }));
+                libraryItemsRef.current = nextLiveItems;
+                setLibraryItems(nextLiveItems);
+                setStatistics(buildBridgeStatistics(nextLiveItems, updatedHistory));
+                setRecommendations(
+                  buildBridgeRecommendations(nextLiveItems, savedCollectionsRef.current)
+                );
+              }
+            } catch {
+              // ignore invalid remote history
+            }
+          }
+          const remoteWalRaw =
+            remoteWalRes?.ok && remoteWalRes.content
+              ? remoteWalRes.content
+              : lastBridgeWalRawRef.current;
+          const walArray = appendBridgeWatchWalEvents(remoteWalRaw, walEvent);
+          const cleanCatalogForWrite = stripEphemeralMediaUrlForCatalog(nextLiveItems);
+          const catalogContent = JSON.stringify(cleanCatalogForWrite, null, 2);
+          const historyContent = JSON.stringify(updatedHistory, null, 2);
+          const walContent = JSON.stringify(walArray, null, 2);
+          lastBridgeCatalogRawRef.current = catalogContent;
+          lastBridgeHistoryRawRef.current = historyContent;
+          lastBridgeWalRawRef.current = walContent;
+
           await Promise.allSettled([
             writeFileToNasBridge({
-              ...activeBridgeTarget,
+              ...bridgeTarget,
               targetPath: `${backendRoot}/config/catalog.json`,
-              content: JSON.stringify(cleanCatalog, null, 2),
+              content: catalogContent,
               contentType: 'application/json; charset=utf-8',
             }).catch(() => null),
             writeFileToNasBridge({
-              ...activeBridgeTarget,
+              ...bridgeTarget,
               targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
-              content: JSON.stringify(updatedHistory, null, 2),
+              content: historyContent,
+              contentType: 'application/json; charset=utf-8',
+            }).catch(() => null),
+            writeFileToNasBridge({
+              ...bridgeTarget,
+              targetPath: `${backendRoot}/wal/watch-state.json`,
+              content: walContent,
               contentType: 'application/json; charset=utf-8',
             }).catch(() => null),
           ]);
+          notifyBridgePeers(
+            'bridge:watch_updated',
+            {
+              mediaId,
+              nasPath: updatedTargetItem?.nasPath,
+              title: updatedTargetItem?.title,
+              kind: updatedTargetItem?.kind,
+              updatedAt: markNowIso,
+              historyRecord: updatedHistory.find((h) => h.mediaId === mediaId) ?? targetHistoryRec,
+              walEvent,
+            },
+            { keepalive: true, roomKey }
+          );
         }
         void updateOfflineDownloadWatchedState(mediaId, scope, watched, effectiveEpRef)
           .then(() => refreshOfflineDownloads())
@@ -7622,12 +8217,14 @@ export default function App() {
     },
     [
       token,
-      activeBridgeTarget,
-      effectiveSyncedBackendPath,
       authHeaders,
       savedCollections,
       loadAllNasData,
       refreshOfflineDownloads,
+      resolveLiveBridgeTargetAndRoot,
+      notifyBridgePeers,
+      fallbackBuffer?.user?.username,
+      user?.username,
     ]
   );
 
@@ -9562,15 +10159,53 @@ export default function App() {
         });
         if (scanRes.ok) {
           const bridgeUsername = currentBuf?.user?.username || user?.username || 'admin';
-          const remotePreCatalogRes = await readFileFromNasBridge({
-            ...scanTarget,
-            targetPath: `${backendRootForPreSync}/config/catalog.json`,
-          }).catch(() => null);
+          const safePreUser =
+            bridgeUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
+          const [remotePreCatalogRes, remotePreHistPrimary, remotePreWalRes] = await Promise.all([
+            readFileFromNasBridge({
+              ...scanTarget,
+              targetPath: `${backendRootForPreSync}/config/catalog.json`,
+            }).catch(() => null),
+            readFileFromNasBridge({
+              ...scanTarget,
+              targetPath: `${backendRootForPreSync}/config/watch-history-${safePreUser}.json`,
+            }).catch(() => null),
+            readFileFromNasBridge({
+              ...scanTarget,
+              targetPath: `${backendRootForPreSync}/wal/watch-state.json`,
+            }).catch(() => null),
+          ]);
+          let remotePreHistRes = remotePreHistPrimary;
+          if (
+            (!remotePreHistRes?.ok || !remotePreHistRes.content) &&
+            safePreUser !== bridgeUsername
+          ) {
+            remotePreHistRes = await readFileFromNasBridge({
+              ...scanTarget,
+              targetPath: `${backendRootForPreSync}/config/watch-history-${bridgeUsername}.json`,
+            }).catch(() => null);
+          }
+
+          let preRemoteHistory = readLocalBridgeWatchHistory(bridgeUsername);
+          if (remotePreHistRes?.ok && remotePreHistRes.content) {
+            try {
+              const parsedPreHist = JSON.parse(
+                remotePreHistRes.content
+              ) as BridgeWatchHistoryRecord[];
+              if (Array.isArray(parsedPreHist)) {
+                preRemoteHistory = mergeBridgeWatchHistoryRecords(parsedPreHist, preRemoteHistory);
+              }
+            } catch {
+              // ignore invalid remote pre-history
+            }
+          }
           if (remotePreCatalogRes?.ok && remotePreCatalogRes.content) {
             try {
               const parsedRemotePre = JSON.parse(remotePreCatalogRes.content) as NasMediaItem[];
               if (Array.isArray(parsedRemotePre) && parsedRemotePre.length > 0) {
-                reconcileLocalBridgeCatalogWithRemote(parsedRemotePre, bridgeUsername);
+                reconcileLocalBridgeCatalogWithRemote(parsedRemotePre, bridgeUsername, {
+                  remoteHistory: preRemoteHistory,
+                });
               }
             } catch {
               // Lokaler Stand bleibt Fallback
@@ -9581,6 +10216,20 @@ export default function App() {
           if (rawExistingCatalog.length === 0) {
             rawExistingCatalog = await hydrateLocalBridgeCatalogFromIndexedDb();
           }
+          if (remotePreWalRes?.ok && remotePreWalRes.content) {
+            const walAppliedPre = mergeBridgeWalEventsIntoHistory(
+              remotePreWalRes.content,
+              preRemoteHistory,
+              rawExistingCatalog
+            );
+            preRemoteHistory = walAppliedPre.history;
+          }
+          preRemoteHistory = saveLocalBridgeWatchHistory(preRemoteHistory, bridgeUsername);
+          rawExistingCatalog = applyBridgeHistoryWatchStateToItems(
+            applyBridgeHistoryRatingsToItems(rawExistingCatalog, preRemoteHistory),
+            preRemoteHistory
+          );
+
           const existing = rawExistingCatalog.map((it) => {
             if (!it.nasPath) return it;
             const inferredMime = it.uploadedMimeType || inferMimeTypeFromPath(it.nasPath);
@@ -9664,15 +10313,23 @@ export default function App() {
             enrichedCount: 0,
             remainingCount: 0,
           }));
-          const cleanMerged = groupAndNormalizeNasCatalog(
+          let cleanMerged = groupAndNormalizeNasCatalog(
             stripEphemeralMediaUrlForCatalog(enrichedScan.items)
           ).items;
-          saveLocalBridgeCatalog(cleanMerged);
-          const updatedHistory = syncBridgeWatchHistoryFromItems(cleanMerged, {
+          const scanHistorySynced = syncBridgeWatchHistoryFromItems(cleanMerged, {
             username: bridgeUsername,
             markMissingAsDeleted: true,
             removedItems: reconciledScan.removedItems,
           });
+          const updatedHistory = saveLocalBridgeWatchHistory(
+            mergeBridgeWatchHistoryRecords(scanHistorySynced, preRemoteHistory),
+            bridgeUsername
+          );
+          cleanMerged = applyBridgeHistoryWatchStateToItems(
+            applyBridgeHistoryRatingsToItems(cleanMerged, updatedHistory),
+            updatedHistory
+          );
+          saveLocalBridgeCatalog(cleanMerged);
           const existingIdsBeforeScan = new Set(existing.map((it) => it.id));
           const addedPathSet = new Set(reconciledScan.addedFilePaths);
           const newlyAddedGrouped =
@@ -9700,6 +10357,7 @@ export default function App() {
             ...it,
             mediaUrl: resolvePlayableNasMediaUrl(it, scanTarget, token) ?? it.mediaUrl,
           }));
+          libraryItemsRef.current = playableList;
           setLibraryItems(playableList);
 
           const backendRoot = (
@@ -9722,16 +10380,20 @@ export default function App() {
             mediaBreakdown: scanRes.mediaBreakdown,
             measuredAt: new Date().toISOString(),
           });
+          const catalogWriteStr = JSON.stringify(cleanMerged, null, 2);
+          const historyWriteStr = JSON.stringify(updatedHistory, null, 2);
+          lastBridgeCatalogRawRef.current = catalogWriteStr;
+          lastBridgeHistoryRawRef.current = historyWriteStr;
           await writeFileToNasBridge({
             ...scanTarget,
             targetPath: `${backendRoot}/config/catalog.json`,
-            content: JSON.stringify(cleanMerged, null, 2),
+            content: catalogWriteStr,
             contentType: 'application/json; charset=utf-8',
           }).catch(() => null);
           await writeFileToNasBridge({
             ...scanTarget,
             targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
-            content: JSON.stringify(updatedHistory, null, 2),
+            content: historyWriteStr,
             contentType: 'application/json; charset=utf-8',
           }).catch(() => null);
           await writeFileToNasBridge({
@@ -9754,6 +10416,18 @@ export default function App() {
             ),
             contentType: 'application/json; charset=utf-8',
           }).catch(() => null);
+
+          const scanRoomKey = computeBridgeSyncRoomKey(
+            scanTarget.host,
+            backendRoot,
+            bridgeUsername,
+            scanTarget.password
+          );
+          notifyBridgePeers(
+            'bridge:catalog_updated',
+            { updatedAt: new Date().toISOString() },
+            { roomKey: scanRoomKey }
+          );
 
           setLastScanTs(new Date().toISOString());
           setNasCatalogCount(cleanMerged.length);
@@ -10614,28 +11288,53 @@ export default function App() {
         setStatistics(buildBridgeStatistics(nextLiveItems, syncedHistory));
         setRecommendations(buildBridgeRecommendations(nextLiveItems, savedCollections));
 
-        if (activeBridgeTarget) {
-          const activeMount =
-            effectiveSyncedBackendPath ||
-            fallbackBuffer?.nasConnection?.backendPath ||
-            matchedProvisionedEntry?.backendPath ||
-            nasMountPath ||
-            '/EntenCenter-Backend';
-          const backendRoot = activeMount.replace(/\/+$/, '');
-          const safeBridgeUser =
-            (user?.username || 'admin').trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
-          void writeFileToNasBridge({
-            ...activeBridgeTarget,
-            targetPath: `${backendRoot}/config/catalog.json`,
-            content: JSON.stringify(cleanCatalog, null, 2),
-            contentType: 'application/json; charset=utf-8',
-          }).catch(() => null);
-          void writeFileToNasBridge({
-            ...activeBridgeTarget,
+        const bridgeResolved = await resolveLiveBridgeTargetAndRoot(true);
+        if (bridgeResolved.bridgeTarget) {
+          const { bridgeTarget, backendRoot, safeBridgeUser, roomKey } = bridgeResolved;
+          const remoteHistRes = await readFileFromNasBridge({
+            ...bridgeTarget,
             targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
-            content: JSON.stringify(syncedHistory, null, 2),
+          }).catch(() => null);
+          let finalSyncedHistory = syncedHistory;
+          if (remoteHistRes?.ok && remoteHistRes.content) {
+            try {
+              const parsed = JSON.parse(remoteHistRes.content) as BridgeWatchHistoryRecord[];
+              if (Array.isArray(parsed)) {
+                finalSyncedHistory = saveLocalBridgeWatchHistory(
+                  mergeBridgeWatchHistoryRecords(syncedHistory, parsed),
+                  user?.username
+                );
+              }
+            } catch {
+              // ignore invalid remote history
+            }
+          }
+          const catalogStr = JSON.stringify(cleanCatalog, null, 2);
+          const historyStr = JSON.stringify(finalSyncedHistory, null, 2);
+          lastBridgeCatalogRawRef.current = catalogStr;
+          lastBridgeHistoryRawRef.current = historyStr;
+          void writeFileToNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: catalogStr,
             contentType: 'application/json; charset=utf-8',
           }).catch(() => null);
+          void writeFileToNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/watch-history-${safeBridgeUser}.json`,
+            content: historyStr,
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+          const targetRec = finalSyncedHistory.find((h) => h.mediaId === mediaId);
+          notifyBridgePeers(
+            'bridge:watch_updated',
+            {
+              mediaId,
+              updatedAt: new Date().toISOString(),
+              historyRecord: targetRec,
+            },
+            { roomKey }
+          );
         }
         return;
       }

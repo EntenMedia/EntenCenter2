@@ -434,6 +434,42 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
     if (isGenericScanSynopsis(bucket.baseItem.synopsis) && !isGenericScanSynopsis(seriesItem.synopsis)) {
       bucket.baseItem = { ...bucket.baseItem, ...seriesItem };
     }
+    const baseWatchTs = Math.max(
+      bucket.baseItem.watchUpdatedAt ? Date.parse(bucket.baseItem.watchUpdatedAt) || 0 : 0,
+      bucket.baseItem.lastWatchedAt ? Date.parse(bucket.baseItem.lastWatchedAt) || 0 : 0
+    );
+    const itemWatchTs = Math.max(
+      seriesItem.watchUpdatedAt ? Date.parse(seriesItem.watchUpdatedAt) || 0 : 0,
+      seriesItem.lastWatchedAt ? Date.parse(seriesItem.lastWatchedAt) || 0 : 0
+    );
+    if (itemWatchTs > baseWatchTs) {
+      bucket.baseItem.watchUpdatedAt = seriesItem.watchUpdatedAt ?? seriesItem.lastWatchedAt ?? bucket.baseItem.watchUpdatedAt;
+      if (seriesItem.lastWatchedAt !== undefined) bucket.baseItem.lastWatchedAt = seriesItem.lastWatchedAt;
+      if (seriesItem.watchedWithoutDate !== undefined) bucket.baseItem.watchedWithoutDate = seriesItem.watchedWithoutDate;
+      if (seriesItem.currentEpisode) bucket.baseItem.currentEpisode = seriesItem.currentEpisode;
+      bucket.baseItem.watchedMinutes = seriesItem.watchedMinutes;
+    }
+    if (seriesItem.episodeWatches) {
+      const mergedEw = { ...(bucket.baseItem.episodeWatches ?? {}) };
+      for (const [k, ew] of Object.entries(seriesItem.episodeWatches)) {
+        const prevEw = mergedEw[k];
+        if (!prevEw) {
+          mergedEw[k] = ew;
+        } else {
+          const prevTs = Date.parse(prevEw.updatedAt || prevEw.watchedAt || '') || 0;
+          const nextTs = Date.parse(ew.updatedAt || ew.watchedAt || '') || 0;
+          if (nextTs >= prevTs) mergedEw[k] = ew;
+        }
+      }
+      bucket.baseItem.episodeWatches = mergedEw;
+    }
+    if (seriesItem.watchedExternalSeasons && seriesItem.watchedExternalSeasons.length > 0) {
+      const existingExt = new Map((bucket.baseItem.watchedExternalSeasons ?? []).map((s) => [s.season, s]));
+      for (const ext of seriesItem.watchedExternalSeasons) {
+        if (!existingExt.has(ext.season)) existingExt.set(ext.season, ext);
+      }
+      bucket.baseItem.watchedExternalSeasons = Array.from(existingExt.values()).sort((a, b) => a.season - b.season);
+    }
     if (seriesItem.inWatchlist) bucket.baseItem.inWatchlist = true;
     if (seriesItem.customCoverUrl && !bucket.baseItem.customCoverUrl) {
       bucket.baseItem.customCoverUrl = seriesItem.customCoverUrl;
@@ -570,11 +606,27 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
     const distinctSeasons = Array.from(new Set(episodes.map((e) => e.season))).sort((a, b) => a - b);
     const seasonsLabels = distinctSeasons.map((s) => `Staffel ${s}`);
     const watchedCount = episodes.filter((e) => e.watched).length;
-    const nextUnwatched = episodes.find((e) => !e.watched) ?? episodes[0];
+    const extCount = (bucket.baseItem.watchedExternalSeasons ?? []).reduce(
+      (sum, s) => sum + Math.max(1, s.episodeCount),
+      0
+    );
+    const nextUnwatchedEp = episodes.find((e) => !e.watched);
+    const chosenCurEp = nextUnwatchedEp ?? episodes[episodes.length - 1];
+    const chosenEpKey = `S${String(chosenCurEp.season).padStart(2, '0')}E${String(chosenCurEp.episode).padStart(2, '0')}`;
+    const chosenEpWatch = bucket.baseItem.episodeWatches?.[chosenEpKey];
     const totalDuration = episodes.reduce((acc, ep) => acc + Math.max(1, ep.durationMinutes || 42), 0);
-    const watchedMins = episodes
-      .filter((e) => e.watched)
-      .reduce((acc, ep) => acc + Math.max(1, ep.durationMinutes || 42), 0);
+    const allWatched = !nextUnwatchedEp;
+    const watchedMins = allWatched
+      ? Math.max(
+          bucket.baseItem.watchedMinutes ?? 0,
+          episodes.filter((e) => e.watched).reduce((acc, ep) => acc + Math.max(1, ep.durationMinutes || 42), 0)
+        )
+      : chosenEpWatch && !chosenEpWatch.unwatched
+        ? chosenEpWatch.watchedMinutes
+        : bucket.baseItem.currentEpisode?.season === chosenCurEp.season &&
+            bucket.baseItem.currentEpisode?.episode === chosenCurEp.episode
+          ? (bucket.baseItem.watchedMinutes ?? 0)
+          : 0;
 
     let sumBytes = 0;
     for (const b of bucket.hasBytesMap.values()) {
@@ -603,15 +655,15 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
       nasPath: bucket.baseItem.nasPath || (firstFolder !== '/' ? firstFolder : episodes[0].nasPath),
       totalEpisodes: episodes.length,
       episodes,
-      episodesWatchedCount: watchedCount,
+      episodesWatchedCount: watchedCount + extCount,
       seasons: seasonsLabels,
       totalDurationMinutes: totalDuration,
-      watchedMinutes: Math.max(bucket.baseItem.watchedMinutes ?? 0, watchedMins),
+      watchedMinutes: watchedMins,
       currentEpisode: {
-        season: nextUnwatched.season,
-        episode: nextUnwatched.episode,
-        title: nextUnwatched.title,
-        durationMinutes: nextUnwatched.durationMinutes,
+        season: chosenCurEp.season,
+        episode: chosenCurEp.episode,
+        title: chosenCurEp.title,
+        durationMinutes: chosenCurEp.durationMinutes,
       },
       uploadedByteSize: finalBytes > 0 ? finalBytes : bucket.baseItem.uploadedByteSize,
       fileSize: finalBytes > 0 ? formatBytesCompact(finalBytes) : bucket.baseItem.fileSize,

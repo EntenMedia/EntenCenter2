@@ -9569,6 +9569,19 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     episodesWatched: entry.episodesWatched,
   });
   broadcastNasStatus('nas:history_updated', username);
+  void syncServerWatchHistoryToPhysicalNas(username, {
+    type: 'progress',
+    mediaId,
+    nasPath: media.nasPath,
+    title: media.title,
+    kind: media.kind,
+    watchedMinutes: entry.watchedMinutes,
+    episodesWatched: entry.episodesWatched,
+    completed: Boolean(completed || incrementEpisode),
+    season: entry.currentSeason,
+    episode: entry.currentEpisode,
+    updatedAt: nowIso,
+  }).catch(() => null);
 
   // Sync calendar & auto-favorites after watch update
   const calendarSync = syncCalendarAndAlerts(username);
@@ -9979,6 +9992,18 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
     watchedAt: watched ? resolvedWatchedAt : undefined,
   });
   broadcastNasStatus('nas:history_updated', username);
+  void syncServerWatchHistoryToPhysicalNas(username, {
+    type: 'mark',
+    mediaId,
+    nasPath: media.nasPath,
+    title: media.title,
+    kind: media.kind,
+    scope,
+    watched,
+    season,
+    episode,
+    updatedAt: markUpdatedAtIso,
+  }).catch(() => null);
 
   const calendarSync = syncCalendarAndAlerts(username);
   res.json({ ok: true, ...calendarSync });
@@ -17910,14 +17935,15 @@ const serverPreferencesUpdatedAtByUser = new Map<string, string | null>();
 
 function getServerHistoryUpdatedAt(username?: string): string | null {
   if (!username) return null;
-  if (serverHistoryUpdatedAtByUser.has(username)) {
-    return serverHistoryUpdatedAtByUser.get(username) ?? null;
+  const userKey = username.trim().toLowerCase();
+  if (serverHistoryUpdatedAtByUser.has(userKey)) {
+    return serverHistoryUpdatedAtByUser.get(userKey) ?? null;
   }
   const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
   let latestMs = 0;
   let latestIso: string | null = null;
   for (const w of history.watches) {
-    if (w.username !== username) continue;
+    if (w.username.trim().toLowerCase() !== userKey) continue;
     const candidate = w.updatedAt || w.lastWatchedAt;
     if (!candidate) continue;
     const ms = Date.parse(candidate);
@@ -17926,18 +17952,23 @@ function getServerHistoryUpdatedAt(username?: string): string | null {
       latestIso = candidate;
     }
   }
-  serverHistoryUpdatedAtByUser.set(username, latestIso);
+  serverHistoryUpdatedAtByUser.set(userKey, latestIso);
   return latestIso;
 }
 
 function getServerPreferencesUpdatedAt(username?: string): string | null {
   if (!username) return null;
-  if (serverPreferencesUpdatedAtByUser.has(username)) {
-    return serverPreferencesUpdatedAtByUser.get(username) ?? null;
+  const userKey = username.trim().toLowerCase();
+  if (serverPreferencesUpdatedAtByUser.has(userKey)) {
+    return serverPreferencesUpdatedAtByUser.get(userKey) ?? null;
   }
   const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
-  const initialTs = prefsStore.users[username]?.updatedAt ?? null;
-  serverPreferencesUpdatedAtByUser.set(username, initialTs);
+  const initialTs =
+    prefsStore.users[username]?.updatedAt ??
+    Object.entries(prefsStore.users).find(([k]) => k.trim().toLowerCase() === userKey)?.[1]
+      ?.updatedAt ??
+    null;
+  serverPreferencesUpdatedAtByUser.set(userKey, initialTs);
   return initialTs;
 }
 
@@ -17946,9 +17977,9 @@ function bumpNasSyncRevision(kind: 'catalog' | 'history' | 'preferences', userna
   if (kind === 'catalog') {
     serverCatalogUpdatedAt = nowIso;
   } else if (kind === 'history' && username) {
-    serverHistoryUpdatedAtByUser.set(username, nowIso);
+    serverHistoryUpdatedAtByUser.set(username.trim().toLowerCase(), nowIso);
   } else if (kind === 'preferences' && username) {
-    serverPreferencesUpdatedAtByUser.set(username, nowIso);
+    serverPreferencesUpdatedAtByUser.set(username.trim().toLowerCase(), nowIso);
   }
 }
 
@@ -17980,11 +18011,12 @@ function buildNasStatusPayload(username?: string) {
 
 function broadcastNasStatus(eventType: string, targetUsername?: string): void {
   if (nasStatusClients.size === 0) return;
+  const targetUserLower = targetUsername?.trim().toLowerCase();
   const cachedByUser = new Map<string, string>();
   for (const client of nasStatusClients) {
     if (client.readyState === WebSocket.OPEN) {
       const clientUser = nasStatusClientUsers.get(client) ?? '';
-      if (targetUsername && clientUser !== targetUsername) {
+      if (targetUserLower && clientUser.trim().toLowerCase() !== targetUserLower) {
         continue;
       }
       let serialized = cachedByUser.get(clientUser);
@@ -20029,6 +20061,9 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
   }
   writeJsonAtomic('settings.json', updatedSettings);
   bumpNasSyncRevision('catalog');
+  await syncServerWatchHistoryToPhysicalNas(username, undefined, { syncCatalogToo: true }).catch(
+    () => null
+  );
   appendWal('NAS_MEDIA_SCAN', username, {
     lastScanTimestamp: updatedSettings.lastScanTimestamp,
     newlyAddedCount: newlyAdded.length,
@@ -22951,6 +22986,599 @@ app.post('/api/nas/storage/write-file', async (req: Request, res: Response) => {
   res.json(smbResult);
 });
 
+interface PhysicalNasTarget {
+  protocol: string;
+  host: string;
+  port: string | number;
+  shareOrPath: string;
+  username: string;
+  password: string;
+  domainOrWorkgroup?: string;
+  useTls?: boolean;
+  backendPath: string;
+}
+
+async function readPhysicalNasFileHelper(
+  target: PhysicalNasTarget,
+  targetPath: string
+): Promise<{ ok: boolean; filePath: string; content?: string; error?: string }> {
+  const parsed = parseNasHostInput(target.host || '', target.port ? String(target.port) : '');
+  const host = parsed.hostname || cleanHostInput(target.host || '').hostname;
+  const protocol = (target.protocol || 'fritz_upnp').toLowerCase();
+  const cleanTarget = `/${(targetPath || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  if (!host || cleanTarget === '/' || !target.password) {
+    return { ok: false, filePath: cleanTarget, error: 'Host, Pfad oder Passwort fehlt.' };
+  }
+
+  if (protocol === 'webdav') {
+    const useTls = typeof target.useTls === 'boolean' ? target.useTls : parsed.explicitScheme !== 'http';
+    const portNum = Number(target.port || parsed.port) || (useTls ? 5006 : 5005);
+    const scheme = useTls ? 'https' : 'http';
+    const portSuffix = (useTls && portNum === 443) || (!useTls && portNum === 80) ? '' : `:${portNum}`;
+    const settings = readJsonFile<NasSyncSettings>('settings.json', { syncMode: 'manual', lastScanTimestamp: null });
+    const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+    const activeCert = readCurrentSecurityCertificate(settings);
+    const authHeaders: Record<string, string> = {};
+    if (target.username || target.password) {
+      authHeaders.Authorization = `Basic ${Buffer.from(`${target.username || ''}:${target.password}`, 'utf8').toString('base64')}`;
+    }
+    try {
+      const getRes = await requestWithLocalTlsPolicy(`${scheme}://${host}${portSuffix}${cleanTarget}`, {
+        method: 'GET',
+        headers: authHeaders,
+        timeoutMs: 8000,
+        allowLocalSelfSignedTls,
+        customCaPem: activeCert?.pem ?? null,
+      });
+      return {
+        ok: getRes.ok,
+        filePath: cleanTarget,
+        content: getRes.ok ? getRes.body : undefined,
+        error: getRes.ok ? undefined : `WebDAV GET HTTP ${getRes.status}`,
+      };
+    } catch (e) {
+      return { ok: false, filePath: cleanTarget, error: e instanceof Error ? e.message : 'WebDAV-Lesefehler' };
+    }
+  }
+
+  const smbResult = await readSmbFile({
+    host,
+    port: protocol === 'smb' ? sanitizeSmbPort(target.port || parsed.port) : 445,
+    targetPath: cleanTarget,
+    shareOrPath: target.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    username: target.username || '',
+    password: target.password,
+    domainOrWorkgroup: target.domainOrWorkgroup,
+  }).catch((e) => ({
+    ok: false,
+    filePath: cleanTarget,
+    error: e instanceof Error ? e.message : 'SMB-Lesefehler',
+  }));
+
+  if (smbResult.ok) {
+    return smbResult;
+  }
+
+  if (protocol === 'fritz_upnp') {
+    const useTls = typeof target.useTls === 'boolean' ? target.useTls : parsed.explicitScheme === 'https';
+    const rawPortNum = Number(target.port || parsed.port) || (useTls ? 443 : 80);
+    const safeHttpPort = [445, 139, 21, 22, 5005, 5006, 49000, 49443].includes(rawPortNum)
+      ? useTls || rawPortNum === 49443
+        ? 443
+        : 80
+      : rawPortNum;
+    const settings = readJsonFile<NasSyncSettings>('settings.json', { syncMode: 'manual', lastScanTimestamp: null });
+    const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+    const activeCert = readCurrentSecurityCertificate(settings);
+    const client = new FritzBoxSessionClient({
+      host,
+      port: safeHttpPort,
+      useTls: useTls || safeHttpPort === 443,
+      username: target.username || '',
+      password: target.password,
+      allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    const dl: { ok: boolean; filePath: string; content?: string; error?: string } = await client
+      .downloadFritzNasFile(cleanTarget)
+      .catch((e) => ({
+        ok: false,
+        filePath: cleanTarget,
+        error: e instanceof Error ? e.message : 'Web-API Download fehlgeschlagen',
+      }));
+    if (dl.ok) {
+      return { ok: true, filePath: cleanTarget, content: dl.content };
+    }
+    return {
+      ok: false,
+      filePath: cleanTarget,
+      error: [smbResult.error, dl.error].filter(Boolean).join(' · '),
+    };
+  }
+
+  return smbResult;
+}
+
+async function writePhysicalNasFileHelper(
+  target: PhysicalNasTarget,
+  targetPath: string,
+  content: string
+): Promise<{ ok: boolean; filePath: string; error?: string }> {
+  const parsed = parseNasHostInput(target.host || '', target.port ? String(target.port) : '');
+  const host = parsed.hostname || cleanHostInput(target.host || '').hostname;
+  const protocol = (target.protocol || 'fritz_upnp').toLowerCase();
+  const cleanTarget = `/${(targetPath || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')}`;
+  if (!host || cleanTarget === '/' || !target.password) {
+    return { ok: false, filePath: cleanTarget, error: 'Host, Pfad oder Passwort fehlt.' };
+  }
+  const data = Buffer.from(content, 'utf8');
+
+  if (protocol === 'webdav') {
+    const useTls = typeof target.useTls === 'boolean' ? target.useTls : parsed.explicitScheme !== 'http';
+    const portNum = Number(target.port || parsed.port) || (useTls ? 5006 : 5005);
+    const scheme = useTls ? 'https' : 'http';
+    const portSuffix = (useTls && portNum === 443) || (!useTls && portNum === 80) ? '' : `:${portNum}`;
+    const settings = readJsonFile<NasSyncSettings>('settings.json', { syncMode: 'manual', lastScanTimestamp: null });
+    const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+    const activeCert = readCurrentSecurityCertificate(settings);
+    const authHeaders: Record<string, string> = {};
+    if (target.username || target.password) {
+      authHeaders.Authorization = `Basic ${Buffer.from(`${target.username || ''}:${target.password}`, 'utf8').toString('base64')}`;
+    }
+    try {
+      const putRes = await requestWithLocalTlsPolicy(`${scheme}://${host}${portSuffix}${cleanTarget}`, {
+        method: 'PUT',
+        headers: { ...authHeaders, 'Content-Type': 'application/json; charset=utf-8' },
+        body: data,
+        timeoutMs: 10000,
+        allowLocalSelfSignedTls,
+        customCaPem: activeCert?.pem ?? null,
+      });
+      return {
+        ok: putRes.ok,
+        filePath: cleanTarget,
+        error: putRes.ok ? undefined : `WebDAV PUT HTTP ${putRes.status}`,
+      };
+    } catch (e) {
+      return { ok: false, filePath: cleanTarget, error: e instanceof Error ? e.message : 'WebDAV-Schreibfehler' };
+    }
+  }
+
+  const smbResult = await writeSmbFile({
+    host,
+    port: protocol === 'smb' ? sanitizeSmbPort(target.port || parsed.port) : 445,
+    targetPath: cleanTarget,
+    shareOrPath: target.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    username: target.username || '',
+    password: target.password,
+    domainOrWorkgroup: target.domainOrWorkgroup,
+    data,
+    createParentDirs: true,
+  }).catch((e) => ({ ok: false, filePath: cleanTarget, error: e instanceof Error ? e.message : 'SMB-Fehler' }));
+
+  if (smbResult.ok) return smbResult;
+
+  if (protocol === 'fritz_upnp') {
+    const useTls = typeof target.useTls === 'boolean' ? target.useTls : parsed.explicitScheme === 'https';
+    const rawPortNum = Number(target.port || parsed.port) || (useTls ? 443 : 80);
+    const safeHttpPort = [445, 139, 21, 22, 5005, 5006, 49000, 49443].includes(rawPortNum)
+      ? useTls || rawPortNum === 49443
+        ? 443
+        : 80
+      : rawPortNum;
+    const settings = readJsonFile<NasSyncSettings>('settings.json', { syncMode: 'manual', lastScanTimestamp: null });
+    const allowLocalSelfSignedTls = normalizeAdminNetworkConfig(settings.networkConfig).allowLocalSelfSignedTls;
+    const activeCert = readCurrentSecurityCertificate(settings);
+    const client = new FritzBoxSessionClient({
+      host,
+      port: safeHttpPort,
+      useTls: useTls || safeHttpPort === 443,
+      username: target.username || '',
+      password: target.password,
+      allowLocalSelfSignedTls,
+      customCaPem: activeCert?.pem ?? null,
+    });
+    const lastSlash = cleanTarget.lastIndexOf('/');
+    const parentDir = lastSlash <= 0 ? '/' : cleanTarget.slice(0, lastSlash);
+    const fileName = cleanTarget.slice(lastSlash + 1);
+    if (parentDir !== '/') {
+      const parentOfParent = getNasParentPath(parentDir) || '/';
+      const dirName = parentDir.split('/').filter(Boolean).pop() || '';
+      if (dirName) await client.createFritzNasDirectory(parentOfParent, dirName).catch(() => null);
+    }
+    return client.uploadFritzNasTextFile(parentDir, fileName, data).catch((e) => ({
+      ok: false,
+      filePath: cleanTarget,
+      error: e instanceof Error ? e.message : 'Web-API Upload fehlgeschlagen',
+    }));
+  }
+
+  return smbResult;
+}
+
+function resolveConfiguredPhysicalNasTarget(username: string): PhysicalNasTarget | null {
+  const connStore = readJsonFile<NasConnectionsStore>('nas_connections.json', { users: {} });
+  const userLower = username.trim().toLowerCase();
+  const activeConn =
+    connStore.users[username] ??
+    Object.entries(connStore.users).find(([k]) => k.trim().toLowerCase() === userLower)?.[1] ??
+    Object.values(connStore.users).find((c) =>
+      Boolean(c?.host && (c.encryptedSecret || c.encryptedFritzSecret))
+    );
+  if (!activeConn?.host) return null;
+  const proto = (activeConn.protocol || 'fritz_upnp').toLowerCase();
+  if (proto !== 'smb' && proto !== 'fritz_upnp' && proto !== 'webdav') return null;
+  const secret = decryptNasSecret(activeConn.encryptedSecret || activeConn.encryptedFritzSecret);
+  if (!secret) return null;
+  const backendPath =
+    (activeConn.backendPath || '/EntenCenter-Backend').trim().replace(/\\/g, '/').replace(/\/+$/, '') ||
+    '/EntenCenter-Backend';
+  return {
+    protocol: proto,
+    host: activeConn.host,
+    port: activeConn.port || (proto === 'smb' ? '445' : activeConn.useTls ? '443' : '80'),
+    shareOrPath: activeConn.shareOrPath || (proto === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+    username: (activeConn.username || activeConn.fritzUsername || '').trim(),
+    password: secret,
+    domainOrWorkgroup: activeConn.domainOrWorkgroup,
+    useTls: activeConn.useTls,
+    backendPath,
+  };
+}
+
+interface RemoteBridgeWatchRecordPayload {
+  mediaId: string;
+  title: string;
+  originalTitle?: string;
+  mediaType: MediaKind;
+  genre: string;
+  year: number;
+  coverUrl?: string;
+  watchedMinutes: number;
+  episodesWatched: number;
+  currentSeason?: number;
+  currentEpisode?: number;
+  currentEpisodeTitle?: string;
+  watchedEpisodeKeys?: string[];
+  episodeWatches?: Record<string, EpisodeWatchServerRecord>;
+  watchedExternalSeasons?: WatchHistoryEntry['watchedExternalSeasons'];
+  timestamp: string | null;
+  watchedWithoutDate: boolean;
+  unwatched?: boolean;
+  fsk?: number;
+  deletedFromNas?: boolean;
+  updatedAt?: string;
+  nasPath?: string;
+  synopsis?: string;
+  director?: string;
+  studio?: string;
+  productionCountry?: string;
+  cast?: string[];
+  totalDurationMinutes?: number;
+  totalEpisodes?: number;
+  seasons?: string[];
+  seriesStatus?: NasLibraryRecord['seriesStatus'] | 'laufend' | 'abgeschlossen';
+  seriesStatusDetail?: string;
+  audioTracks?: string[];
+  userRating?: ServerStarRating | null;
+  userRatedAt?: string | null;
+}
+
+const physicalNasSyncInFlightByUser = new Map<string, Promise<void>>();
+
+async function syncServerWatchHistoryToPhysicalNas(
+  username: string,
+  walEvent?: Record<string, unknown>,
+  options?: { syncCatalogToo?: boolean }
+): Promise<void> {
+  const target = resolveConfiguredPhysicalNasTarget(username);
+  if (!target) return;
+  const userKey = username.trim().toLowerCase();
+  const prevInFlight = physicalNasSyncInFlightByUser.get(userKey);
+  if (prevInFlight) {
+    await prevInFlight.catch(() => null);
+  }
+
+  const task = (async () => {
+    const safeBridgeUser = userKey.replace(/[^\w.-]/g, '_') || 'admin';
+    const historyFilePath = `${target.backendPath}/config/watch-history-${safeBridgeUser}.json`;
+    const walFilePath = `${target.backendPath}/wal/watch-state.json`;
+
+    const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+    const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+    const ratingsMap = getUserRatingsMap(username);
+    const catalogById = new Map(catalog.map((c) => [c.id, c]));
+    const catalogByPath = new Map(
+      catalog
+        .filter((c) => Boolean(c.nasPath))
+        .map((c) => [c.nasPath!.trim().replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/').toLowerCase(), c])
+    );
+
+    const serverRecords = new Map<string, RemoteBridgeWatchRecordPayload>();
+    for (const w of history.watches) {
+      if (w.username.trim().toLowerCase() !== userKey) continue;
+      const cat = catalogById.get(w.mediaId);
+      const rating = ratingsMap.get(w.mediaId);
+      const snap = buildWatchHistoryMediaSnapshot(cat ?? w);
+      serverRecords.set(w.mediaId, {
+        mediaId: w.mediaId,
+        title: w.title,
+        mediaType: w.mediaType,
+        genre: cat?.genre ?? w.genre ?? 'Allgemein',
+        year: cat?.year ?? w.year ?? new Date().getFullYear(),
+        coverUrl: cat?.customCoverUrl || cat?.coverUrl || w.coverUrl,
+        watchedMinutes: w.watchedMinutes ?? 0,
+        episodesWatched: w.episodesWatched ?? 0,
+        ...(w.currentSeason !== undefined ? { currentSeason: w.currentSeason } : {}),
+        ...(w.currentEpisode !== undefined ? { currentEpisode: w.currentEpisode } : {}),
+        ...(w.currentEpisodeTitle ? { currentEpisodeTitle: w.currentEpisodeTitle } : {}),
+        ...(w.watchedEpisodeKeys ? { watchedEpisodeKeys: w.watchedEpisodeKeys } : {}),
+        ...(w.episodeWatches ? { episodeWatches: w.episodeWatches } : {}),
+        ...(w.watchedExternalSeasons ? { watchedExternalSeasons: w.watchedExternalSeasons } : {}),
+        timestamp: w.watchedWithoutDate ? null : (w.lastWatchedAt ?? null),
+        watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
+        fsk: cat ? normalizeFskLimit(cat.fsk, 0) : normalizeFskLimit(w.fsk, 0),
+        deletedFromNas: !cat,
+        updatedAt: w.updatedAt || w.lastWatchedAt || new Date().toISOString(),
+        ...snap,
+        userRating: rating ? normalizeServerStarRating(rating.rating) : null,
+        userRatedAt: rating?.ratedAt ?? null,
+      });
+    }
+
+    // Remote Watch-History lesen und zusammenführen, damit nichts von anderen Geräten verloren geht
+    const remoteRes = await readPhysicalNasFileHelper(target, historyFilePath).catch(() => null);
+    let pulledNewerToServer = false;
+    if (remoteRes?.ok && remoteRes.content) {
+      try {
+        const parsedRemote = JSON.parse(remoteRes.content) as RemoteBridgeWatchRecordPayload[];
+        if (Array.isArray(parsedRemote)) {
+          const freshHistory = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+          for (const rem of parsedRemote) {
+            if (!rem || !rem.mediaId || !rem.title) continue;
+            const remNormPath = (rem.nasPath || '').trim().replace(/^smb:\/\/[^/]+/i, '').replace(/\\/g, '/').toLowerCase();
+            const matchedCat = catalogById.get(rem.mediaId) ?? (remNormPath ? catalogByPath.get(remNormPath) : undefined);
+            const effectiveId = matchedCat?.id ?? rem.mediaId;
+            const localRec = serverRecords.get(effectiveId);
+            const remTs = Date.parse(rem.updatedAt || rem.timestamp || '') || 0;
+            const locTs = localRec ? Date.parse(localRec.updatedAt || localRec.timestamp || '') || 0 : 0;
+            if (!localRec || remTs > locTs) {
+              serverRecords.set(effectiveId, { ...rem, mediaId: effectiveId });
+              if (matchedCat && !rem.unwatched) {
+                const idx = freshHistory.watches.findIndex(
+                  (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === effectiveId
+                );
+                const mergedEpWatches: Record<string, EpisodeWatchServerRecord> | undefined =
+                  rem.episodeWatches
+                    ? {
+                        ...(idx >= 0 ? freshHistory.watches[idx].episodeWatches ?? {} : {}),
+                        ...rem.episodeWatches,
+                      }
+                    : idx >= 0
+                      ? freshHistory.watches[idx].episodeWatches
+                      : undefined;
+                const watchedKeys = Array.from(
+                  new Set([
+                    ...(idx >= 0 ? freshHistory.watches[idx].watchedEpisodeKeys ?? [] : []),
+                    ...(rem.watchedEpisodeKeys ?? []),
+                  ])
+                );
+                const nextServerEntry: WatchHistoryEntry = {
+                  ...(idx >= 0 ? freshHistory.watches[idx] : {}),
+                  username,
+                  mediaId: effectiveId,
+                  tmdbId: matchedCat.tmdbId,
+                  title: matchedCat.title,
+                  mediaType: matchedCat.kind,
+                  genre: matchedCat.genre,
+                  watchedMinutes: rem.watchedMinutes ?? 0,
+                  episodesWatched: Math.max(rem.episodesWatched ?? 0, watchedKeys.length),
+                  currentSeason: rem.currentSeason,
+                  currentEpisode: rem.currentEpisode,
+                  currentEpisodeTitle: rem.currentEpisodeTitle,
+                  ...(watchedKeys.length > 0 ? { watchedEpisodeKeys: watchedKeys } : {}),
+                  ...(mergedEpWatches ? { episodeWatches: mergedEpWatches } : {}),
+                  lastWatchedAt: rem.timestamp,
+                  watchedWithoutDate: Boolean(rem.watchedWithoutDate),
+                  updatedAt: rem.updatedAt || new Date().toISOString(),
+                  year: matchedCat.year,
+                  coverKey: matchedCat.coverKey,
+                  coverUrl: matchedCat.customCoverUrl || matchedCat.coverUrl || rem.coverUrl,
+                  fsk: normalizeFskLimit(matchedCat.fsk, 0),
+                  ...buildWatchHistoryMediaSnapshot(matchedCat),
+                };
+                if (idx >= 0) {
+                  freshHistory.watches[idx] = nextServerEntry;
+                } else {
+                  freshHistory.watches.push(nextServerEntry);
+                }
+                pulledNewerToServer = true;
+              }
+            }
+          }
+          if (pulledNewerToServer) {
+            writeJsonAtomic('history.json', freshHistory);
+            bumpNasSyncRevision('history', username);
+            broadcastNasStatus('nas:history_updated', username);
+          }
+        }
+      } catch {
+        // Ungültige Remote-Historie ignorieren
+      }
+    }
+
+    const mergedList = Array.from(serverRecords.values());
+    await writePhysicalNasFileHelper(target, historyFilePath, JSON.stringify(mergedList, null, 2)).catch(() => null);
+
+    if (walEvent) {
+      const existingWalRes = await readPhysicalNasFileHelper(target, walFilePath).catch(() => null);
+      let walEvents: Array<Record<string, unknown>> = [];
+      if (existingWalRes?.ok && existingWalRes.content) {
+        try {
+          const parsedWal = JSON.parse(existingWalRes.content);
+          if (Array.isArray(parsedWal)) {
+            walEvents = parsedWal;
+          } else if (parsedWal && typeof parsedWal === 'object') {
+            walEvents = [parsedWal as Record<string, unknown>];
+          }
+        } catch {
+          walEvents = [];
+        }
+      }
+      const latestRecord = serverRecords.get(String(walEvent.mediaId || ''));
+      walEvents.push({
+        id: `srv_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        username: safeBridgeUser,
+        ...walEvent,
+        ...(latestRecord ? { historyRecord: latestRecord } : {}),
+      });
+      if (walEvents.length > 80) {
+        walEvents = walEvents.slice(-80);
+      }
+      await writePhysicalNasFileHelper(target, walFilePath, JSON.stringify(walEvents, null, 2)).catch(() => null);
+    }
+
+    if (options?.syncCatalogToo && catalog.length > 0) {
+      await writePhysicalNasFileHelper(
+        target,
+        `${target.backendPath}/config/catalog.json`,
+        JSON.stringify(catalog, null, 2)
+      ).catch(() => null);
+    }
+  })();
+
+  physicalNasSyncInFlightByUser.set(userKey, task);
+  try {
+    await task;
+  } finally {
+    if (physicalNasSyncInFlightByUser.get(userKey) === task) {
+      physicalNasSyncInFlightByUser.delete(userKey);
+    }
+  }
+}
+
+interface BridgeSyncRelayEvent {
+  id: string;
+  type: 'bridge:watch_updated' | 'bridge:catalog_updated' | 'bridge:preferences_updated';
+  roomKey: string;
+  senderDeviceId: string;
+  mediaId?: string;
+  nasPath?: string;
+  title?: string;
+  kind?: string;
+  updatedAt: string;
+  historyRecord?: Record<string, unknown>;
+  walEvent?: Record<string, unknown>;
+}
+
+const bridgeSyncRooms = new Map<string, Set<{ ws: WebSocket; deviceId: string }>>();
+const bridgeSyncEventsByRoom = new Map<string, BridgeSyncRelayEvent[]>();
+
+function publishBridgeSyncEvent(rawEvent: BridgeSyncRelayEvent): number {
+  const roomKey = (rawEvent.roomKey || '').trim();
+  if (!roomKey) return 0;
+  const event: BridgeSyncRelayEvent = {
+    ...rawEvent,
+    id:
+      typeof rawEvent.id === 'string' && rawEvent.id.trim()
+        ? rawEvent.id.trim().slice(0, 120)
+        : `bs_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    roomKey,
+    senderDeviceId: (rawEvent.senderDeviceId || '').trim().slice(0, 80),
+    updatedAt:
+      typeof rawEvent.updatedAt === 'string' && rawEvent.updatedAt
+        ? rawEvent.updatedAt
+        : new Date().toISOString(),
+  };
+
+  let historyList = bridgeSyncEventsByRoom.get(roomKey) ?? [];
+  if (!historyList.some((e) => e.id === event.id)) {
+    historyList.push(event);
+    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    historyList = historyList.filter((e) => {
+      const ts = Date.parse(e.updatedAt);
+      return !Number.isFinite(ts) || ts >= cutoffMs;
+    });
+    if (historyList.length > 80) {
+      historyList = historyList.slice(-80);
+    }
+    bridgeSyncEventsByRoom.set(roomKey, historyList);
+  }
+
+  const roomClients = bridgeSyncRooms.get(roomKey);
+  if (!roomClients || roomClients.size === 0) return 0;
+  const serialized = JSON.stringify({ type: 'bridge:event', event });
+  let deliveredCount = 0;
+  for (const client of roomClients) {
+    if (client.ws.readyState !== WebSocket.OPEN) continue;
+    if (event.senderDeviceId && client.deviceId === event.senderDeviceId) continue;
+    try {
+      client.ws.send(serialized);
+      deliveredCount += 1;
+    } catch {
+      // ignore broken client socket
+    }
+  }
+  return deliveredCount;
+}
+
+app.post('/api/nas/bridge-sync/notify', (req: Request, res: Response) => {
+  const body = (req.body ?? {}) as {
+    roomKey?: string;
+    event?: Partial<BridgeSyncRelayEvent>;
+  };
+  const roomKey = typeof body.roomKey === 'string' ? body.roomKey.trim().slice(0, 180) : '';
+  if (!roomKey || !body.event || typeof body.event !== 'object') {
+    res.status(400).json({ ok: false, error: 'roomKey und event erforderlich.' });
+    return;
+  }
+  const eventType =
+    body.event.type === 'bridge:catalog_updated' || body.event.type === 'bridge:preferences_updated'
+      ? body.event.type
+      : 'bridge:watch_updated';
+  const deliveredCount = publishBridgeSyncEvent({
+    id: typeof body.event.id === 'string' ? body.event.id : '',
+    type: eventType,
+    roomKey,
+    senderDeviceId: typeof body.event.senderDeviceId === 'string' ? body.event.senderDeviceId : '',
+    mediaId: typeof body.event.mediaId === 'string' ? body.event.mediaId : undefined,
+    nasPath: typeof body.event.nasPath === 'string' ? body.event.nasPath : undefined,
+    title: typeof body.event.title === 'string' ? body.event.title : undefined,
+    kind: typeof body.event.kind === 'string' ? body.event.kind : undefined,
+    updatedAt:
+      typeof body.event.updatedAt === 'string' ? body.event.updatedAt : new Date().toISOString(),
+    historyRecord:
+      body.event.historyRecord && typeof body.event.historyRecord === 'object'
+        ? (body.event.historyRecord as Record<string, unknown>)
+        : undefined,
+    walEvent:
+      body.event.walEvent && typeof body.event.walEvent === 'object'
+        ? (body.event.walEvent as Record<string, unknown>)
+        : undefined,
+  });
+  res.json({ ok: true, deliveredCount });
+});
+
+app.get('/api/nas/bridge-sync/events', (req: Request, res: Response) => {
+  const roomKey = typeof req.query.roomKey === 'string' ? req.query.roomKey.trim().slice(0, 180) : '';
+  const deviceId = typeof req.query.deviceId === 'string' ? req.query.deviceId.trim() : '';
+  const sinceTs = typeof req.query.sinceTs === 'string' ? Date.parse(req.query.sinceTs) : 0;
+  if (!roomKey) {
+    res.json({ ok: true, events: [] });
+    return;
+  }
+  const all = bridgeSyncEventsByRoom.get(roomKey) ?? [];
+  const filtered = all.filter((ev) => {
+    if (deviceId && ev.senderDeviceId === deviceId) return false;
+    if (Number.isFinite(sinceTs) && sinceTs > 0) {
+      const evTs = Date.parse(ev.updatedAt);
+      if (Number.isFinite(evTs) && evTs <= sinceTs) return false;
+    }
+    return true;
+  });
+  res.json({ ok: true, events: filtered });
+});
+
 app.post('/api/nas/storage/read-file', async (req: Request, res: Response) => {
   const body = (req.body ?? {}) as {
     protocol?: string;
@@ -22962,6 +23590,7 @@ app.post('/api/nas/storage/read-file', async (req: Request, res: Response) => {
     secret?: string;
     fritzPassword?: string;
     domainOrWorkgroup?: string;
+    useTls?: boolean;
     targetPath?: string;
   };
   const parsed = parseNasHostInput(body.host || '', body.port ? String(body.port) : '');
@@ -22973,15 +23602,20 @@ app.post('/api/nas/storage/read-file', async (req: Request, res: Response) => {
     res.status(400).json({ ok: false, error: 'Host, Pfad und Passwort erforderlich.' });
     return;
   }
-  const result = await readSmbFile({
-    host,
-    port: protocol === 'smb' ? sanitizeSmbPort(body.port || parsed.port) : 445,
-    targetPath,
-    shareOrPath: body.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
-    username: body.username || '',
-    password,
-    domainOrWorkgroup: body.domainOrWorkgroup,
-  }).catch((e) => ({ ok: false, filePath: targetPath, error: e instanceof Error ? e.message : 'Lesefehler' }));
+  const result = await readPhysicalNasFileHelper(
+    {
+      protocol,
+      host,
+      port: body.port ?? parsed.port ?? (protocol === 'smb' ? 445 : 80),
+      shareOrPath: body.shareOrPath || (protocol === 'fritz_upnp' ? 'FRITZ.NAS' : '/'),
+      username: body.username || '',
+      password,
+      domainOrWorkgroup: body.domainOrWorkgroup,
+      useTls: body.useTls,
+      backendPath: '/EntenCenter-Backend',
+    },
+    targetPath
+  ).catch((e) => ({ ok: false, filePath: targetPath, error: e instanceof Error ? e.message : 'Lesefehler' }));
   res.json(result);
 });
 
@@ -27270,6 +27904,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
   const watchTogetherWss = new WebSocketServer({ noServer: true });
+  const bridgeSyncWss = new WebSocketServer({ noServer: true });
 
   interface ServerWatchTogetherParticipant extends WatchTogetherParticipant {
     ws: WebSocket;
@@ -27825,12 +28460,162 @@ async function startServer() {
     ws.on('error', cleanup);
   });
 
+  const socketToBridgeRoom = new WeakMap<WebSocket, { roomKey: string; deviceId: string }>();
+
+  bridgeSyncWss.on('connection', (ws: WebSocket, request?: { url?: string; headers?: { host?: string } }) => {
+    const joinBridgeRoom = (roomKeyRaw: string, deviceIdRaw: string, sinceTsRaw?: string) => {
+      const roomKey = roomKeyRaw.trim().slice(0, 180);
+      const deviceId = deviceIdRaw.trim().slice(0, 80);
+      if (!roomKey) return;
+
+      const prev = socketToBridgeRoom.get(ws);
+      if (prev && (prev.roomKey !== roomKey || prev.deviceId !== deviceId)) {
+        const oldRoom = bridgeSyncRooms.get(prev.roomKey);
+        if (oldRoom) {
+          for (const entry of oldRoom) {
+            if (entry.ws === ws) oldRoom.delete(entry);
+          }
+          if (oldRoom.size === 0) bridgeSyncRooms.delete(prev.roomKey);
+        }
+      }
+
+      let room = bridgeSyncRooms.get(roomKey);
+      if (!room) {
+        room = new Set();
+        bridgeSyncRooms.set(roomKey, room);
+      }
+      let alreadyIn = false;
+      for (const entry of room) {
+        if (entry.ws === ws) {
+          entry.deviceId = deviceId;
+          alreadyIn = true;
+          break;
+        }
+      }
+      if (!alreadyIn) {
+        room.add({ ws, deviceId });
+      }
+      socketToBridgeRoom.set(ws, { roomKey, deviceId });
+
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'bridge:registered', roomKey, serverTime: new Date().toISOString() }));
+        const sinceMs = sinceTsRaw ? Date.parse(sinceTsRaw) : 0;
+        const recent = (bridgeSyncEventsByRoom.get(roomKey) ?? []).filter((ev) => {
+          if (deviceId && ev.senderDeviceId === deviceId) return false;
+          if (Number.isFinite(sinceMs) && sinceMs > 0) {
+            const evMs = Date.parse(ev.updatedAt);
+            if (Number.isFinite(evMs) && evMs <= sinceMs) return false;
+          }
+          return true;
+        });
+        for (const ev of recent.slice(-20)) {
+          ws.send(JSON.stringify({ type: 'bridge:event', event: ev }));
+        }
+      }
+    };
+
+    try {
+      const reqUrl = new URL(request?.url ?? '/', `http://${request?.headers?.host || 'localhost'}`);
+      const roomParam = reqUrl.searchParams.get('roomKey') ?? '';
+      const deviceParam = reqUrl.searchParams.get('deviceId') ?? '';
+      const sinceParam = reqUrl.searchParams.get('sinceTs') ?? undefined;
+      if (roomParam) {
+        joinBridgeRoom(roomParam, deviceParam, sinceParam);
+      }
+    } catch {
+      // client may register via first WS message
+    }
+
+    ws.on('message', (rawMsg) => {
+      try {
+        const msg = JSON.parse(rawMsg.toString()) as {
+          type?: string;
+          roomKey?: string;
+          deviceId?: string;
+          sinceTs?: string;
+          clientTs?: number;
+          event?: Partial<BridgeSyncRelayEvent>;
+        };
+        if (msg.type === 'ping' && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', clientTs: msg.clientTs, serverTime: new Date().toISOString() }));
+          return;
+        }
+        if (msg.type === 'bridge:register' && typeof msg.roomKey === 'string') {
+          joinBridgeRoom(msg.roomKey, typeof msg.deviceId === 'string' ? msg.deviceId : '', msg.sinceTs);
+          return;
+        }
+        if (msg.type === 'bridge:notify' && msg.event && typeof msg.event === 'object') {
+          const reg = socketToBridgeRoom.get(ws);
+          const roomKey =
+            (typeof msg.roomKey === 'string' && msg.roomKey.trim()) ||
+            (typeof msg.event.roomKey === 'string' && msg.event.roomKey.trim()) ||
+            reg?.roomKey ||
+            '';
+          if (!roomKey) return;
+          const eventType =
+            msg.event.type === 'bridge:catalog_updated' ||
+            msg.event.type === 'bridge:preferences_updated'
+              ? msg.event.type
+              : 'bridge:watch_updated';
+          publishBridgeSyncEvent({
+            id: typeof msg.event.id === 'string' ? msg.event.id : '',
+            type: eventType,
+            roomKey,
+            senderDeviceId:
+              (typeof msg.event.senderDeviceId === 'string' && msg.event.senderDeviceId) ||
+              reg?.deviceId ||
+              '',
+            mediaId: typeof msg.event.mediaId === 'string' ? msg.event.mediaId : undefined,
+            nasPath: typeof msg.event.nasPath === 'string' ? msg.event.nasPath : undefined,
+            title: typeof msg.event.title === 'string' ? msg.event.title : undefined,
+            kind: typeof msg.event.kind === 'string' ? msg.event.kind : undefined,
+            updatedAt:
+              typeof msg.event.updatedAt === 'string'
+                ? msg.event.updatedAt
+                : new Date().toISOString(),
+            historyRecord:
+              msg.event.historyRecord && typeof msg.event.historyRecord === 'object'
+                ? (msg.event.historyRecord as Record<string, unknown>)
+                : undefined,
+            walEvent:
+              msg.event.walEvent && typeof msg.event.walEvent === 'object'
+                ? (msg.event.walEvent as Record<string, unknown>)
+                : undefined,
+          });
+        }
+      } catch {
+        // ignore invalid messages
+      }
+    });
+
+    const cleanupBridge = () => {
+      const reg = socketToBridgeRoom.get(ws);
+      if (reg) {
+        const room = bridgeSyncRooms.get(reg.roomKey);
+        if (room) {
+          for (const entry of room) {
+            if (entry.ws === ws) room.delete(entry);
+          }
+          if (room.size === 0) bridgeSyncRooms.delete(reg.roomKey);
+        }
+      }
+    };
+    ws.on('close', cleanupBridge);
+    ws.on('error', cleanupBridge);
+  });
+
   httpServer.on('upgrade', (request, socket, head) => {
     let parsedUrl: URL;
     try {
       parsedUrl = new URL(request.url ?? '/', `http://${request.headers.host || 'localhost'}`);
     } catch {
       socket.destroy();
+      return;
+    }
+    if (parsedUrl.pathname === '/ws/bridge-sync') {
+      bridgeSyncWss.handleUpgrade(request, socket, head, (ws) => {
+        bridgeSyncWss.emit('connection', ws, request);
+      });
       return;
     }
     if (parsedUrl.pathname !== '/ws/nas-status' && parsedUrl.pathname !== '/ws/watch-together') {
