@@ -5032,17 +5032,17 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   visibleHomeSectionsCountRef.current = visibleHomeSections.length;
 
   const initialAboveFoldSectionCount = useMemo(() => {
-    if (displayInfo.isTv) return 2;
-    const firstThree = visibleHomeSections.slice(0, 3);
+    if (displayInfo.isTv) return 3;
+    const firstFour = visibleHomeSections.slice(0, 4);
     const hasHiddenDesktopAskDuck =
       isDesign3 &&
-      firstThree.includes('ask_duck') &&
+      firstFour.includes('ask_duck') &&
       !showDesign3AskDuckExpanded &&
       !askDuckResult &&
       !askDuckLoading &&
       !askDuckError &&
       !askDuckActionFeedback;
-    return hasHiddenDesktopAskDuck ? 4 : 3;
+    return hasHiddenDesktopAskDuck ? 6 : 5;
   }, [
     displayInfo.isTv,
     visibleHomeSections,
@@ -5083,33 +5083,24 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     if (loading || selectedCategory !== 'all' || entityFilter || visibleHomeSections.length === 0) {
       return;
     }
+    if (rowCardsHydrated && effectiveMountedSectionCount >= visibleHomeSections.length) {
+      return;
+    }
     let cancelled = false;
-    let timerId: number | null = null;
     const rafId = window.requestAnimationFrame(() => {
       if (cancelled) return;
-      timerId = window.setTimeout(() => {
-        if (cancelled) return;
+      startTransition(() => {
         if (!rowCardsHydrated) {
-          startTransition(() => {
-            setRowCardsHydrated(true);
-          });
+          setRowCardsHydrated(true);
         }
         if (effectiveMountedSectionCount < visibleHomeSections.length) {
-          startTransition(() => {
-            setMountedHomeSectionCount((prev) =>
-              Math.min(
-                visibleHomeSections.length,
-                Math.max(initialAboveFoldSectionCount, prev) + (displayInfo.isTv ? 2 : 3)
-              )
-            );
-          });
+          setMountedHomeSectionCount(visibleHomeSections.length);
         }
-      }, effectiveMountedSectionCount <= initialAboveFoldSectionCount ? 75 : 65);
+      });
     });
     return () => {
       cancelled = true;
       window.cancelAnimationFrame(rafId);
-      if (timerId !== null) window.clearTimeout(timerId);
     };
   }, [
     loading,
@@ -5117,9 +5108,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     entityFilter,
     visibleHomeSections.length,
     effectiveMountedSectionCount,
-    initialAboveFoldSectionCount,
     rowCardsHydrated,
-    displayInfo.isTv,
   ]);
 
   useEffect(() => {
@@ -8258,10 +8247,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 1,
                                 item.totalDurationMinutes || (item.kind === 'series' ? 42 : 90)
                               );
-                              const nextEpKey = nextUnwatched
+                              const nextEpPaddedKey = nextUnwatched
+                                ? `S${String(Math.max(1, nextUnwatched.season)).padStart(2, '0')}E${String(Math.max(0, nextUnwatched.episode)).padStart(2, '0')}`
+                                : null;
+                              const nextEpUnpaddedKey = nextUnwatched
                                 ? `S${nextUnwatched.season}E${nextUnwatched.episode}`
                                 : null;
-                              const nextEpWatch = nextEpKey ? item.episodeWatches?.[nextEpKey] : undefined;
+                              const nextEpWatch =
+                                (nextEpPaddedKey ? item.episodeWatches?.[nextEpPaddedKey] : undefined) ??
+                                (nextEpUnpaddedKey ? item.episodeWatches?.[nextEpUnpaddedKey] : undefined);
                               const nextEpPartialMin =
                                 nextEpWatch && !nextEpWatch.unwatched && !nextEpWatch.completed
                                   ? (nextEpWatch.watchedMinutes ?? 0)

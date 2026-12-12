@@ -3332,6 +3332,7 @@ function decodeHeaderParam(raw: string | string[] | undefined): string {
 interface UploadLookupContext {
   uploadsDir: string;
   customUploadFiles: Set<string>;
+  nasPathExistsCache: Map<string, boolean>;
 }
 
 function createUploadLookupContext(): UploadLookupContext {
@@ -3346,7 +3347,7 @@ function createUploadLookupContext(): UploadLookupContext {
   } catch {
     // Verzeichnislesefehler ignorieren
   }
-  return { uploadsDir, customUploadFiles };
+  return { uploadsDir, customUploadFiles, nasPathExistsCache: new Map<string, boolean>() };
 }
 
 function resolveSafeUploadPath(
@@ -3679,12 +3680,20 @@ function buildLibraryClientPayload(
   const hasFile = Boolean(
     item.uploadedFileName && resolveSafeUploadPath(item.uploadedFileName, lookupCtx)
   );
+  const checkNasPathExists = (nasPath: string): boolean => {
+    if (!lookupCtx) return fs.existsSync(nasPath);
+    const cached = lookupCtx.nasPathExistsCache.get(nasPath);
+    if (cached !== undefined) return cached;
+    const exists = fs.existsSync(nasPath);
+    lookupCtx.nasPathExistsCache.set(nasPath, exists);
+    return exists;
+  };
   const hasScannedNasSource = Boolean(
     !hasFile &&
       item.nasPath &&
       (item.id.startsWith('nas-scan-') ||
         item.nasPath.startsWith('smb://') ||
-        fs.existsSync(item.nasPath))
+        checkNasPathExists(item.nasPath))
   );
   const mediaUrl = hasFile
     ? `/api/nas/media/${encodeURIComponent(item.id)}/stream`
@@ -3934,7 +3943,10 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
   const userFavs = favs.users[username];
 
   // Auto-sync series watched on NAS (>= 1 watch entry) into auto favorites unless muted
-  const userWatches = history.watches.filter((w) => w.username === username);
+  const calendarUserKey = username.trim().toLowerCase();
+  const userWatches = history.watches.filter(
+    (w) => w.username.trim().toLowerCase() === calendarUserKey
+  );
   const userHistoryMap = new Map<string, WatchHistoryEntry>();
   const watchedSeriesMap = new Map<string, WatchHistoryEntry>();
   for (const w of userWatches) {
@@ -6753,13 +6765,18 @@ function buildNasEpisodesForSeries(
 app.get('/api/nas/library', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
   const userKey = username.trim().toLowerCase();
+  let catalog = readJsonFileReadonly<NasLibraryRecord[]>('catalog.json', []);
   if (req.query.sync === '1') {
-    await Promise.race([
-      syncPhysicalNasToServerIfConfigured(username, { force: false }).catch(() => false),
-      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
-    ]);
+    if (catalog.length === 0) {
+      await Promise.race([
+        syncPhysicalNasToServerIfConfigured(username, { force: false }).catch(() => false),
+        new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+      ]);
+      catalog = readJsonFileReadonly<NasLibraryRecord[]>('catalog.json', []);
+    } else {
+      void syncPhysicalNasToServerIfConfigured(username, { force: false }).catch(() => false);
+    }
   }
-  const catalog = readJsonFileReadonly<NasLibraryRecord[]>('catalog.json', []);
   const history = readJsonFileReadonly<{ watches: WatchHistoryEntry[] }>('history.json', {
     watches: [],
   });
@@ -6776,9 +6793,32 @@ app.get('/api/nas/library', requireNasAuth, async (req: AuthedRequest, res: Resp
       } else {
         const existingTs = Date.parse(existing.updatedAt || existing.lastWatchedAt || '') || 0;
         const nextTs = Date.parse(w.updatedAt || w.lastWatchedAt || '') || 0;
-        if (nextTs >= existingTs) {
-          userHistoryMap.set(w.mediaId, w);
-        }
+        const winner = nextTs >= existingTs ? w : existing;
+        const loser = nextTs >= existingTs ? existing : w;
+        const mergedEpWatches = mergeServerEpisodeWatchesMap(
+          loser.episodeWatches,
+          winner.episodeWatches
+        );
+        const mergedKeys = Array.from(
+          new Set([
+            ...(loser.watchedEpisodeKeys ?? []).map((k) => normalizeServerEpKey(k)),
+            ...(winner.watchedEpisodeKeys ?? []).map((k) => normalizeServerEpKey(k)),
+            ...Object.entries(mergedEpWatches ?? {})
+              .filter(([, ep]) => ep?.completed)
+              .map(([k, ep]) => normalizeServerEpKey(k, ep)),
+          ])
+        );
+        userHistoryMap.set(w.mediaId, {
+          ...loser,
+          ...winner,
+          ...(mergedKeys.length > 0 ? { watchedEpisodeKeys: mergedKeys } : {}),
+          ...(mergedEpWatches ? { episodeWatches: mergedEpWatches } : {}),
+          episodesWatched: Math.max(
+            winner.episodesWatched ?? 0,
+            loser.episodesWatched ?? 0,
+            mergedKeys.length
+          ),
+        });
       }
     }
   }
@@ -9407,7 +9447,10 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   }
 
   const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
-  let entry = history.watches.find((w) => w.username === username && w.mediaId === mediaId);
+  const userKey = username.trim().toLowerCase();
+  let entry = history.watches.find(
+    (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === mediaId
+  );
 
   const mediaCoverUrl =
     sanitizeSafeCoverUrl(media.customCoverUrl) ?? sanitizeSafeCoverUrl(media.coverUrl);
@@ -9704,8 +9747,9 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
   }
 
   const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  const userKey = username.trim().toLowerCase();
   const existingIdx = history.watches.findIndex(
-    (w) => w.username === username && w.mediaId === mediaId
+    (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === mediaId
   );
   const existingEntry = existingIdx >= 0 ? history.watches[existingIdx] : undefined;
   const mediaCoverUrl =
@@ -9719,7 +9763,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
   if (scope === 'item') {
     if (!watched) {
       history.watches = history.watches.filter(
-        (w) => !(w.username === username && w.mediaId === mediaId)
+        (w) => !(w.username.trim().toLowerCase() === userKey && w.mediaId === mediaId)
       );
     } else if (media.kind !== 'series') {
       const nextEntry: WatchHistoryEntry = {
@@ -9864,7 +9908,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
 
     if (totalWatchedCount === 0) {
       history.watches = history.watches.filter(
-        (w) => !(w.username === username && w.mediaId === mediaId)
+        (w) => !(w.username.trim().toLowerCase() === userKey && w.mediaId === mediaId)
       );
     } else {
       const firstUnwatched = allEpisodes.find(
@@ -9956,7 +10000,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
 
     if (watchedSet.size + externalEpisodeTotal === 0) {
       history.watches = history.watches.filter(
-        (w) => !(w.username === username && w.mediaId === mediaId)
+        (w) => !(w.username.trim().toLowerCase() === userKey && w.mediaId === mediaId)
       );
     } else {
       const firstUnwatched = allEpisodes.find(
@@ -16253,8 +16297,9 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
 
   const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
   const userRatingsMap = getUserRatingsMap(username);
+  const userKey = username.trim().toLowerCase();
   const userWatches = history.watches.filter((w) => {
-    if (w.username !== username) return false;
+    if (w.username.trim().toLowerCase() !== userKey) return false;
     const cat = fullCatalogById.get(w.mediaId) ?? fullCatalogByTitle.get(w.title.toLowerCase());
     if (cat) {
       return normalizeFskLimit(cat.fsk, 0) <= userFskLimit;
@@ -24518,6 +24563,35 @@ async function syncServerWatchHistoryToPhysicalNas(
                   .map(([k, ep]) => normalizeServerEpKey(k, ep)),
               ])
             );
+            const watchedKeySet = new Set(watchedKeys);
+            const seriesEpisodes =
+              matchedCat.kind === 'series' ? buildNasEpisodesForSeries(matchedCat) ?? [] : [];
+            const firstUnwatchedEp =
+              matchedCat.kind === 'series'
+                ? seriesEpisodes.find(
+                    (ep) => !watchedKeySet.has(formatEpisodeKey(ep.season, ep.episode))
+                  )
+                : undefined;
+            const resolvedNextEp =
+              firstUnwatchedEp ??
+              (seriesEpisodes.length > 0 ? seriesEpisodes[seriesEpisodes.length - 1] : undefined);
+            const nextEpKey = resolvedNextEp
+              ? formatEpisodeKey(resolvedNextEp.season, resolvedNextEp.episode)
+              : null;
+            const nextEpPartialMin =
+              nextEpKey && mergedEpWatches?.[nextEpKey] && !mergedEpWatches[nextEpKey].completed
+                ? mergedEpWatches[nextEpKey].watchedMinutes ?? 0
+                : undefined;
+            let latestMergedLastWatched = merged.timestamp;
+            let latestMergedMs = merged.timestamp ? Date.parse(merged.timestamp) || 0 : 0;
+            for (const epRec of Object.values(mergedEpWatches ?? {})) {
+              if (!epRec?.watchedAt) continue;
+              const epMs = Date.parse(epRec.watchedAt) || 0;
+              if (epMs > latestMergedMs) {
+                latestMergedMs = epMs;
+                latestMergedLastWatched = epRec.watchedAt;
+              }
+            }
             const nextServerEntry: WatchHistoryEntry = {
               ...(existingServerEntry ?? {}),
               username,
@@ -24526,15 +24600,18 @@ async function syncServerWatchHistoryToPhysicalNas(
               title: matchedCat.title,
               mediaType: matchedCat.kind,
               genre: matchedCat.genre,
-              watchedMinutes: merged.watchedMinutes ?? 0,
+              watchedMinutes:
+                matchedCat.kind === 'series'
+                  ? nextEpPartialMin ?? merged.watchedMinutes ?? 0
+                  : merged.watchedMinutes ?? 0,
               episodesWatched: Math.max(merged.episodesWatched ?? 0, watchedKeys.length),
-              currentSeason: merged.currentSeason,
-              currentEpisode: merged.currentEpisode,
-              currentEpisodeTitle: merged.currentEpisodeTitle,
+              currentSeason: resolvedNextEp?.season ?? merged.currentSeason,
+              currentEpisode: resolvedNextEp?.episode ?? merged.currentEpisode,
+              currentEpisodeTitle: resolvedNextEp?.title ?? merged.currentEpisodeTitle,
               ...(watchedKeys.length > 0 ? { watchedEpisodeKeys: watchedKeys } : {}),
               ...(mergedEpWatches ? { episodeWatches: mergedEpWatches } : {}),
-              lastWatchedAt: merged.timestamp,
-              watchedWithoutDate: Boolean(merged.watchedWithoutDate),
+              lastWatchedAt: latestMergedLastWatched,
+              watchedWithoutDate: Boolean(merged.watchedWithoutDate && !latestMergedLastWatched),
               updatedAt: merged.updatedAt || new Date().toISOString(),
               year: matchedCat.year,
               coverKey: matchedCat.coverKey,
@@ -26584,11 +26661,19 @@ const recommendationsPayloadCache = new Map<
 >();
 const recommendationsInFlight = new Map<string, Promise<Record<string, unknown>>>();
 const RECOMMENDATIONS_CACHE_TTL_MS = 10 * 60 * 1000;
+const RECOMMENDATIONS_DISK_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+interface DiskRecommendationsCacheStore {
+  users: Record<
+    string,
+    { signature: string; createdAtMs: number; payload: Record<string, unknown> }
+  >;
+}
 
 function buildRecommendationsCacheSignature(username: string): string {
   const fsk = getUserFskLimit(username);
   return [
-    username,
+    username.trim().toLowerCase(),
     fsk,
     getJsonStoreRevision('catalog.json'),
     getJsonStoreRevision('history.json'),
@@ -26605,10 +26690,11 @@ function buildRecommendationsCacheSignature(username: string): string {
 // Enten-Assistent AI-Empfehlungen basierend auf tiefer Inhalts-, Themen-, Verhaltens- & Bewertungsanalyse (0–3 Sterne)
 app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
+  const userKey = username.trim().toLowerCase();
   const forceRefresh = req.query.refresh === '1';
   const signature = buildRecommendationsCacheSignature(username);
   const nowMs = Date.now();
-  const cached = recommendationsPayloadCache.get(username);
+  const cached = recommendationsPayloadCache.get(userKey);
   if (
     !forceRefresh &&
     cached &&
@@ -26618,8 +26704,25 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
     res.json(cached.payload);
     return;
   }
+  if (!forceRefresh) {
+    const diskStore = readJsonFileReadonly<DiskRecommendationsCacheStore>(
+      'recommendations-cache.json',
+      { users: {} }
+    );
+    const diskCached = diskStore.users?.[userKey];
+    if (
+      diskCached &&
+      diskCached.signature === signature &&
+      nowMs - diskCached.createdAtMs < RECOMMENDATIONS_DISK_CACHE_TTL_MS &&
+      diskCached.payload
+    ) {
+      recommendationsPayloadCache.set(userKey, diskCached);
+      res.json(diskCached.payload);
+      return;
+    }
+  }
 
-  const existingPromise = !forceRefresh ? recommendationsInFlight.get(username) : undefined;
+  const existingPromise = !forceRefresh ? recommendationsInFlight.get(userKey) : undefined;
   if (existingPromise) {
     const payload = await existingPromise;
     res.json(payload);
@@ -26668,7 +26771,7 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
 
   const userWatches = history.watches
     .filter((w) => {
-      if (w.username !== username) return false;
+      if (w.username.trim().toLowerCase() !== userKey) return false;
       const catalogMatch =
         fullCatalogById.get(w.mediaId) ?? fullCatalogByTitle.get(w.title.toLowerCase());
       if (catalogMatch) {
@@ -27340,21 +27443,35 @@ ${candidatesForAi}`;
     },
     items: recommendedOutputItems,
   };
-  recommendationsPayloadCache.set(username, {
+  const cacheEntry = {
     signature,
     createdAtMs: Date.now(),
     payload,
-  });
+  };
+  recommendationsPayloadCache.set(userKey, cacheEntry);
+  try {
+    const diskStore = readJsonFile<DiskRecommendationsCacheStore>('recommendations-cache.json', {
+      users: {},
+    });
+    diskStore.users = { ...(diskStore.users ?? {}), [userKey]: cacheEntry };
+    writeJsonAtomic('recommendations-cache.json', diskStore, {
+      allowEmptyOverwrite: true,
+      allowShrink: true,
+      skipBackup: true,
+    });
+  } catch {
+    // Cache write error is non-fatal
+  }
   return payload;
   })();
 
-  recommendationsInFlight.set(username, computePromise);
+  recommendationsInFlight.set(userKey, computePromise);
   try {
     const payload = await computePromise;
     res.json(payload);
   } finally {
-    if (recommendationsInFlight.get(username) === computePromise) {
-      recommendationsInFlight.delete(username);
+    if (recommendationsInFlight.get(userKey) === computePromise) {
+      recommendationsInFlight.delete(userKey);
     }
   }
 });

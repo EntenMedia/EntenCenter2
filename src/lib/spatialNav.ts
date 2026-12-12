@@ -876,6 +876,47 @@ function getPinnedHeaderBottom(isTv: boolean): number {
   return rect.bottom;
 }
 
+let cachedTvOverscan: { x: number; y: number } | null = null;
+let tvOverscanListenersBound = false;
+
+function invalidateTvOverscanCache(): void {
+  cachedTvOverscan = null;
+}
+
+function getCachedTvOverscanPx(): { overscanX: number; overscanY: number } {
+  if (cachedTvOverscan) {
+    return { overscanX: cachedTvOverscan.x, overscanY: cachedTvOverscan.y };
+  }
+  if (!tvOverscanListenersBound && typeof window !== 'undefined') {
+    tvOverscanListenersBound = true;
+    window.addEventListener('resize', invalidateTvOverscanCache, { passive: true });
+    if (typeof MutationObserver !== 'undefined') {
+      const obs = new MutationObserver(invalidateTvOverscanCache);
+      obs.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['style', 'data-tv-scale', 'data-is-tv'],
+      });
+    }
+  }
+  const inlineX = document.documentElement.style.getPropertyValue('--app-tv-overscan-x');
+  const inlineY = document.documentElement.style.getPropertyValue('--app-tv-overscan-y');
+  let parsedX = Number.parseFloat(inlineX || '');
+  let parsedY = Number.parseFloat(inlineY || '');
+  if (!Number.isFinite(parsedX) || !Number.isFinite(parsedY)) {
+    const rootStyle = window.getComputedStyle(document.documentElement);
+    if (!Number.isFinite(parsedX)) {
+      parsedX = Number.parseFloat(rootStyle.getPropertyValue('--app-tv-overscan-x') || '0') || 0;
+    }
+    if (!Number.isFinite(parsedY)) {
+      parsedY = Number.parseFloat(rootStyle.getPropertyValue('--app-tv-overscan-y') || '0') || 0;
+    }
+  }
+  const overscanX = Math.max(16, parsedX || 0);
+  const overscanY = Math.max(14, parsedY || 0);
+  cachedTvOverscan = { x: overscanX, y: overscanY };
+  return { overscanX, overscanY };
+}
+
 let lastTvCenteredSection: HTMLElement | null = null;
 let lastTvCenteredScrollY = -1;
 
@@ -931,11 +972,7 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   // Fast TV path: measure ALL layout metrics BEFORE target.focus() and scroll writes
   // so changing :focus / :focus-within styles never triggers a forced synchronous reflow.
   if (isTv) {
-    const rootStyle = window.getComputedStyle(document.documentElement);
-    const parsedOverscanX = Number.parseFloat(rootStyle.getPropertyValue('--app-tv-overscan-x') || '0') || 0;
-    const parsedOverscanY = Number.parseFloat(rootStyle.getPropertyValue('--app-tv-overscan-y') || '0') || 0;
-    const overscanX = Math.max(16, parsedOverscanX);
-    const overscanY = Math.max(14, parsedOverscanY);
+    const { overscanX, overscanY } = getCachedTvOverscanPx();
 
     let nextHScrollLeft: number | null = null;
     if (hScroller) {

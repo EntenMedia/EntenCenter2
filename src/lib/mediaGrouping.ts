@@ -603,6 +603,29 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
       continue;
     }
 
+    const epWatchesMap = bucket.baseItem.episodeWatches;
+    if (epWatchesMap) {
+      for (let ei = 0; ei < episodes.length; ei++) {
+        const ep = episodes[ei];
+        const paddedKey = `S${String(ep.season).padStart(2, '0')}E${String(ep.episode).padStart(2, '0')}`;
+        const unpaddedKey = `S${ep.season}E${ep.episode}`;
+        const ew = epWatchesMap[paddedKey] ?? epWatchesMap[unpaddedKey];
+        if (!ew) continue;
+        if (ew.unwatched) {
+          if (ep.watched) {
+            episodes[ei] = { ...ep, watched: false, watchedAt: undefined, watchedWithoutDate: undefined };
+          }
+        } else if (ew.completed && !ep.watched) {
+          episodes[ei] = {
+            ...ep,
+            watched: true,
+            ...(ew.watchedAt ? { watchedAt: ew.watchedAt } : {}),
+            ...(ew.watchedWithoutDate ? { watchedWithoutDate: true } : {}),
+          };
+        }
+      }
+    }
+
     const distinctSeasons = Array.from(new Set(episodes.map((e) => e.season))).sort((a, b) => a - b);
     const seasonsLabels = distinctSeasons.map((s) => `Staffel ${s}`);
     const watchedCount = episodes.filter((e) => e.watched).length;
@@ -613,7 +636,8 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
     const nextUnwatchedEp = episodes.find((e) => !e.watched);
     const chosenCurEp = nextUnwatchedEp ?? episodes[episodes.length - 1];
     const chosenEpKey = `S${String(chosenCurEp.season).padStart(2, '0')}E${String(chosenCurEp.episode).padStart(2, '0')}`;
-    const chosenEpWatch = bucket.baseItem.episodeWatches?.[chosenEpKey];
+    const chosenEpUnpaddedKey = `S${chosenCurEp.season}E${chosenCurEp.episode}`;
+    const chosenEpWatch = epWatchesMap?.[chosenEpKey] ?? epWatchesMap?.[chosenEpUnpaddedKey];
     const totalDuration = episodes.reduce((acc, ep) => acc + Math.max(1, ep.durationMinutes || 42), 0);
     const allWatched = !nextUnwatchedEp;
     const watchedMins = allWatched

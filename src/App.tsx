@@ -368,6 +368,7 @@ const TvQrInputModal = lazy(() =>
 );
 
 const EMPTY_MUSIC_TRACKS: NasMediaItem[] = [];
+const EMPTY_STRING_ARRAY: string[] = [];
 
 const LOCAL_PLAYLISTS_STORAGE_KEY = 'entencenter_playlists_v1';
 
@@ -2313,7 +2314,9 @@ export default function App() {
   const silentServerRefreshQueuedWatchOnlyRef = useRef(true);
   const silentServerRefreshDeferredTimerRef = useRef<number | null>(null);
   const bridgeRemoteSyncInFlightRef = useRef(false);
+  const bridgeInitialHydrationInFlightRef = useRef(false);
   const lastBridgeRemoteSyncAtRef = useRef(0);
+  const lastBridgeRecsInputSigRef = useRef('');
   const lastHiddenAtMsRef = useRef<number | null>(null);
   const lastWindowBlurAtMsRef = useRef<number | null>(null);
   const lastResumeSyncAtMsRef = useRef<number>(0);
@@ -2665,6 +2668,29 @@ export default function App() {
     () => resolvedTargetTheme === 'obsidian-gold' || customActiveForDevice === 'design3',
     [resolvedTargetTheme, customActiveForDevice]
   );
+
+  const resolvedCalendarScopes = useMemo(
+    () => resolveCalendarNotificationSettings(preferences),
+    [preferences]
+  );
+
+  const resolvedHomeSectionOrder = useMemo(
+    () =>
+      displayInfo.isTv && preferences.tvHomeSectionOrder?.length
+        ? preferences.tvHomeSectionOrder
+        : preferences.homeSectionOrder,
+    [displayInfo.isTv, preferences.tvHomeSectionOrder, preferences.homeSectionOrder]
+  );
+
+  const resolvedHiddenHomeSections = useMemo(
+    () =>
+      displayInfo.isTv && Array.isArray(preferences.tvHiddenHomeSections)
+        ? preferences.tvHiddenHomeSections
+        : (preferences.hiddenHomeSections ?? EMPTY_STRING_ARRAY),
+    [displayInfo.isTv, preferences.tvHiddenHomeSections, preferences.hiddenHomeSections]
+  );
+
+  const resolvedFavoritePhotoIds = preferences.favoritePhotoIds ?? EMPTY_STRING_ARRAY;
 
   useEffect(() => {
     const root = document.documentElement;
@@ -3740,6 +3766,29 @@ export default function App() {
         const calScopes = resolveCalendarNotificationSettings(prefsNow);
         const filmMode = prefsNow.filmNotificationMode ?? 'favorites';
 
+        const computeAndApplyBridgeRecs = (
+          recItems: NasMediaItem[],
+          recCollections: NasSavedCollection[],
+          recHistory?: BridgeWatchHistoryRecord[]
+        ) => {
+          const curPrefs = preferencesRef.current ?? prefsNow;
+          const toneStyle = curPrefs.duckAssistantToneStyle;
+          const openingWord = curPrefs.duckAssistantOpeningWord;
+          const recSig = `${computeLibraryStateSignature(recItems)}#${recCollections.length}#${toneStyle ?? ''}#${openingWord ?? ''}`;
+          if (recSig === lastBridgeRecsInputSigRef.current && recommendationsRef.current) {
+            return;
+          }
+          lastBridgeRecsInputSigRef.current = recSig;
+          const computed = buildBridgeRecommendations(
+            recItems,
+            recCollections,
+            recHistory,
+            { toneStyle, openingWord }
+          );
+          setRecommendations(computed);
+          writeBridgeRecommendationsCache(currentBridgeUsername, computed);
+        };
+
         // Sekundäre Berechnungen (Statistiken, Enten-Empfehlungen, Verlaufssync, Cache-Kalender)
         // bewusst nach dem ersten Sichtbarkeits-Paint ausführen, damit Cover & Hauptbereich zuerst laden.
         window.setTimeout(() => {
@@ -3749,17 +3798,7 @@ export default function App() {
           });
           setNasStorage(buildBridgeStorageStats(initialBridgeItems, initialMountPath));
           setStatistics(buildBridgeStatistics(initialBridgeItems, initialBridgeHistory));
-          const computedRecs = buildBridgeRecommendations(
-            initialBridgeItems,
-            initialCollections,
-            initialBridgeHistory,
-            {
-              toneStyle: prefsNow.duckAssistantToneStyle,
-              openingWord: prefsNow.duckAssistantOpeningWord,
-            }
-          );
-          setRecommendations(computedRecs);
-          writeBridgeRecommendationsCache(currentBridgeUsername, computedRecs);
+          computeAndApplyBridgeRecs(initialBridgeItems, initialCollections, initialBridgeHistory);
 
           const cachedAdminBroadcasts = readBridgeAdminBroadcasts();
           if (cachedAdminBroadcasts.length > 0) {
@@ -3789,33 +3828,38 @@ export default function App() {
             applyFilmStartsPayload(cachedFilms);
           }
 
-          // Live-Internet-Daten (Filmstarts & Serienkalender) im Hintergrund laden
-          if (
-            !batterySaverPauseSyncRef.current ||
-            cachedCal.releases.length === 0 ||
-            !hasExtendedSeriesCalendarCoverage(cachedCal.releases)
-          ) {
-            void fetchLiveSeriesCalendarBridge(initialBridgeItems, calScopes)
-              .then((liveCal) => {
-                if (liveCal.releases.length > 0) {
-                  applySeriesCalendarPayload(liveCal);
-                }
-              })
-              .catch(() => null);
-          }
-          if (
-            !batterySaverPauseSyncRef.current ||
-            !cachedFilms ||
-            !hasExtendedFilmStartsCoverage(cachedFilms.releases)
-          ) {
-            setFilmStartsLoading(true);
-            void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
-              .then((liveFilms) => {
-                applyFilmStartsPayload(liveFilms);
-              })
-              .catch(() => null)
-              .finally(() => setFilmStartsLoading(false));
-          }
+          // Live-Internet-Daten (Filmstarts & Serienkalender) verzögert im Hintergrund laden,
+          // damit initiale Startseite-Cover und UI-Mount ungestört bleiben.
+          const liveFetchDelayMs =
+            cachedCal.releases.length > 0 || cachedFilms ? 1100 : 120;
+          window.setTimeout(() => {
+            if (
+              !batterySaverPauseSyncRef.current ||
+              cachedCal.releases.length === 0 ||
+              !hasExtendedSeriesCalendarCoverage(cachedCal.releases)
+            ) {
+              void fetchLiveSeriesCalendarBridge(initialBridgeItems, calScopes)
+                .then((liveCal) => {
+                  if (liveCal.releases.length > 0) {
+                    applySeriesCalendarPayload(liveCal);
+                  }
+                })
+                .catch(() => null);
+            }
+            if (
+              !batterySaverPauseSyncRef.current ||
+              !cachedFilms ||
+              !hasExtendedFilmStartsCoverage(cachedFilms.releases)
+            ) {
+              setFilmStartsLoading(true);
+              void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
+                .then((liveFilms) => {
+                  applyFilmStartsPayload(liveFilms);
+                })
+                .catch(() => null)
+                .finally(() => setFilmStartsLoading(false));
+            }
+          }, liveFetchDelayMs);
         }, 90);
 
         const triggerBridgeCatalogEnrichment = (
@@ -3906,22 +3950,15 @@ export default function App() {
               setNasCatalogCount(decoratedIdb.length);
               setNasStorage(buildBridgeStorageStats(decoratedIdb, initialMountPath));
               setStatistics(buildBridgeStatistics(decoratedIdb, latestHist));
-              setRecommendations(buildBridgeRecommendations(decoratedIdb, savedCollectionsRef.current));
+              computeAndApplyBridgeRecs(decoratedIdb, savedCollectionsRef.current, latestHist);
               triggerBridgeCatalogEnrichment(decoratedIdb, initialMountPath);
             }
           })
           .catch(() => null);
 
         if (bridgeTargetForLoad) {
-          // Echte Volume-Kapazität (z. B. 2 TB FRITZ!NAS) direkt per SMB2 / FRITZ!NAS abfragen
-          void fetchNasStorageStatsBridge(bridgeTargetForLoad)
-            .then((volStats) => {
-              if (volStats) {
-                setNasStorage(buildBridgeStorageStats(readLocalBridgeCatalog(), initialMountPath));
-              }
-            })
-            .catch(() => null);
-
+          bridgeInitialHydrationInFlightRef.current = true;
+          lastBridgeRemoteSyncAtRef.current = Date.now();
           const preferredBackend =
             buf?.syncedBackendPath ||
             conn?.backendPath ||
@@ -4021,42 +4058,62 @@ export default function App() {
               let latestItems = initialBridgeItems;
               const safeBridgeUser =
                 effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
-              const [histResPrimary, walResStartup] = await Promise.all([
-                readFileFromNasBridge({
-                  ...bridgeTargetForLoad,
-                  targetPath: `${discovered.backendPath}/config/watch-history-${safeBridgeUser}.json`,
-                }).catch(() => null),
-                readFileFromNasBridge({
-                  ...bridgeTargetForLoad,
-                  targetPath: `${discovered.backendPath}/wal/watch-state.json`,
-                }).catch(() => null),
-              ]);
-              let histResStartup = histResPrimary;
-              if (
-                (!histResStartup?.ok || !histResStartup.content) &&
-                safeBridgeUser !== effectiveUsername
-              ) {
-                histResStartup = await readFileFromNasBridge({
-                  ...bridgeTargetForLoad,
-                  targetPath: `${discovered.backendPath}/config/watch-history-${effectiveUsername}.json`,
-                }).catch(() => null);
+              const hasPreloadedHist =
+                discovered.watchHistory !== undefined || discovered.watchHistoryRaw !== undefined;
+              const hasPreloadedWal = discovered.walRaw !== undefined;
+              let parsedStartupRemoteHist: BridgeWatchHistoryRecord[] | undefined = Array.isArray(
+                discovered.watchHistory
+              )
+                ? discovered.watchHistory
+                : undefined;
+              if (discovered.watchHistoryRaw) {
+                lastBridgeHistoryRawRef.current = discovered.watchHistoryRaw;
               }
-              let parsedStartupRemoteHist: BridgeWatchHistoryRecord[] | undefined;
-              if (histResStartup?.ok && histResStartup.content) {
-                try {
-                  const parsed = JSON.parse(histResStartup.content) as BridgeWatchHistoryRecord[];
-                  if (Array.isArray(parsed)) {
-                    parsedStartupRemoteHist = parsed;
-                    lastBridgeHistoryRawRef.current = histResStartup.content;
-                  }
-                } catch {
-                  // Ungültige Remote-Historie ignorieren
-                }
-              }
-              const walRawStartup =
-                walResStartup?.ok && walResStartup.content ? walResStartup.content : null;
+              let walRawStartup: string | null = discovered.walRaw ?? null;
               if (walRawStartup) {
                 lastBridgeWalRawRef.current = walRawStartup;
+              }
+              if (!hasPreloadedHist || !hasPreloadedWal) {
+                const [histResPrimary, walResStartup] = await Promise.all([
+                  hasPreloadedHist
+                    ? Promise.resolve(null)
+                    : readFileFromNasBridge({
+                        ...bridgeTargetForLoad,
+                        targetPath: `${discovered.backendPath}/config/watch-history-${safeBridgeUser}.json`,
+                      }).catch(() => null),
+                  hasPreloadedWal
+                    ? Promise.resolve(null)
+                    : readFileFromNasBridge({
+                        ...bridgeTargetForLoad,
+                        targetPath: `${discovered.backendPath}/wal/watch-state.json`,
+                      }).catch(() => null),
+                ]);
+                let histResStartup = histResPrimary;
+                if (
+                  !hasPreloadedHist &&
+                  (!histResStartup?.ok || !histResStartup.content) &&
+                  safeBridgeUser !== effectiveUsername
+                ) {
+                  histResStartup = await readFileFromNasBridge({
+                    ...bridgeTargetForLoad,
+                    targetPath: `${discovered.backendPath}/config/watch-history-${effectiveUsername}.json`,
+                  }).catch(() => null);
+                }
+                if (histResStartup?.ok && histResStartup.content) {
+                  try {
+                    const parsed = JSON.parse(histResStartup.content) as BridgeWatchHistoryRecord[];
+                    if (Array.isArray(parsed)) {
+                      parsedStartupRemoteHist = parsed;
+                      lastBridgeHistoryRawRef.current = histResStartup.content;
+                    }
+                  } catch {
+                    // Ungültige Remote-Historie ignorieren
+                  }
+                }
+                if (!hasPreloadedWal && walResStartup?.ok && walResStartup.content) {
+                  walRawStartup = walResStartup.content;
+                  lastBridgeWalRawRef.current = walRawStartup;
+                }
               }
 
               // Zuerst Remote-Verlauf & lokale Historie zusammenführen, damit kein lokaler Stand Remote-Fortschritte überschreibt
@@ -4163,104 +4220,116 @@ export default function App() {
               }
               setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
               setStatistics(buildBridgeStatistics(latestItems, mergedHistStartup));
-              setRecommendations(
-                buildBridgeRecommendations(latestItems, savedCollectionsRef.current)
+              computeAndApplyBridgeRecs(
+                latestItems,
+                savedCollectionsRef.current,
+                mergedHistStartup
               );
               triggerBridgeCatalogEnrichment(latestItems, discovered.backendPath);
-              void readFileFromNasBridge({
-                ...bridgeTargetForLoad,
-                targetPath: `${discovered.backendPath}/config/collections.json`,
-              })
-                .then((res) => {
-                  if (!res?.ok || !res.content) return;
-                  const parsed = JSON.parse(res.content) as NasSavedCollection[];
-                  if (Array.isArray(parsed)) {
-                    const saved = saveLocalBridgeCollections(parsed);
-                    savedCollectionsRef.current = saved;
-                    setSavedCollections(saved);
-                    setRecommendations(buildBridgeRecommendations(latestItems, saved));
-                  }
+              window.setTimeout(() => {
+                // Echte Volume-Kapazität & sekundäre Dateien verzögert abfragen, damit Startseite zuerst fertig rendert
+                void fetchNasStorageStatsBridge(bridgeTargetForLoad)
+                  .then((volStats) => {
+                    if (volStats) {
+                      setNasStorage(buildBridgeStorageStats(latestItems, discovered.backendPath));
+                    }
+                  })
+                  .catch(() => null);
+                void readFileFromNasBridge({
+                  ...bridgeTargetForLoad,
+                  targetPath: `${discovered.backendPath}/config/collections.json`,
                 })
-                .catch(() => null);
-              void readFileFromNasBridge({
-                ...bridgeTargetForLoad,
-                targetPath: `${discovered.backendPath}/config/admin-broadcasts.json`,
-              })
-                .then((res) => {
-                  if (!res?.ok || !res.content) return;
-                  const parsed = JSON.parse(
-                    res.content
-                  ) as AdminBroadcastNotificationSummary[];
-                  if (Array.isArray(parsed)) {
-                    const saved = saveBridgeAdminBroadcasts(parsed);
-                    const applied = applyBridgeAdminBroadcastsToNotifications(saved);
-                    setNotifications(
-                      isBridgeAdmin
-                        ? applied
-                        : applied.filter(
+                  .then((res) => {
+                    if (!res?.ok || !res.content) return;
+                    const parsed = JSON.parse(res.content) as NasSavedCollection[];
+                    if (Array.isArray(parsed)) {
+                      const saved = saveLocalBridgeCollections(parsed);
+                      savedCollectionsRef.current = saved;
+                      setSavedCollections(saved);
+                      computeAndApplyBridgeRecs(latestItems, saved, mergedHistStartup);
+                    }
+                  })
+                  .catch(() => null);
+                void readFileFromNasBridge({
+                  ...bridgeTargetForLoad,
+                  targetPath: `${discovered.backendPath}/config/admin-broadcasts.json`,
+                })
+                  .then((res) => {
+                    if (!res?.ok || !res.content) return;
+                    const parsed = JSON.parse(
+                      res.content
+                    ) as AdminBroadcastNotificationSummary[];
+                    if (Array.isArray(parsed)) {
+                      const saved = saveBridgeAdminBroadcasts(parsed);
+                      const applied = applyBridgeAdminBroadcastsToNotifications(saved);
+                      setNotifications(
+                        isBridgeAdmin
+                          ? applied
+                          : applied.filter(
+                              (n) =>
+                                (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
+                                n.reportedBy === effectiveUsername
+                            )
+                      );
+                    }
+                  })
+                  .catch(() => null);
+                void readFileFromNasBridge({
+                  ...bridgeTargetForLoad,
+                  targetPath: `${discovered.backendPath}/config/admin-error-reports.json`,
+                })
+                  .then((res) => {
+                    if (!res?.ok || !res.content) return;
+                    const parsed = JSON.parse(res.content) as NasNotification[];
+                    if (Array.isArray(parsed)) {
+                      if (isBridgeAdmin) {
+                        const savedReports = saveBridgeAdminErrorReports(parsed);
+                        setNotifications(applyBridgeErrorReportsToNotifications(savedReports));
+                      } else {
+                        const syncedOwn = applyBridgeErrorReportsToNotifications(parsed, {
+                          onlyReporterUsername: effectiveUsername,
+                        });
+                        setNotifications(
+                          syncedOwn.filter(
                             (n) =>
                               (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
                               n.reportedBy === effectiveUsername
                           )
-                    );
-                  }
-                })
-                .catch(() => null);
-              void readFileFromNasBridge({
-                ...bridgeTargetForLoad,
-                targetPath: `${discovered.backendPath}/config/admin-error-reports.json`,
-              })
-                .then((res) => {
-                  if (!res?.ok || !res.content) return;
-                  const parsed = JSON.parse(res.content) as NasNotification[];
-                  if (Array.isArray(parsed)) {
-                    if (isBridgeAdmin) {
-                      const savedReports = saveBridgeAdminErrorReports(parsed);
-                      setNotifications(applyBridgeErrorReportsToNotifications(savedReports));
-                    } else {
-                      const syncedOwn = applyBridgeErrorReportsToNotifications(parsed, {
-                        onlyReporterUsername: effectiveUsername,
-                      });
-                      setNotifications(
-                        syncedOwn.filter(
-                          (n) =>
-                            (n.triggerType !== 'media_error_report' && !n.isErrorReport) ||
-                            n.reportedBy === effectiveUsername
-                        )
-                      );
+                        );
+                      }
                     }
-                  }
-                })
-                .catch(() => null);
-              void (async () => {
-                let prefRes = await readFileFromNasBridge({
-                  ...bridgeTargetForLoad,
-                  targetPath: `${discovered.backendPath}/config/preferences-${safeBridgeUser}.json`,
-                }).catch(() => null);
-                if ((!prefRes?.ok || !prefRes.content) && safeBridgeUser !== effectiveUsername) {
-                  prefRes = await readFileFromNasBridge({
+                  })
+                  .catch(() => null);
+                void (async () => {
+                  let prefRes = await readFileFromNasBridge({
                     ...bridgeTargetForLoad,
-                    targetPath: `${discovered.backendPath}/config/preferences-${effectiveUsername}.json`,
+                    targetPath: `${discovered.backendPath}/config/preferences-${safeBridgeUser}.json`,
                   }).catch(() => null);
-                }
-                if (!prefRes?.ok || !prefRes.content) return;
-                const parsedRemote = JSON.parse(prefRes.content) as Partial<UserPreferences>;
-                if (!parsedRemote || typeof parsedRemote !== 'object') return;
-                if (Date.now() - lastLocalPreferencesWriteMsRef.current < 2500) return;
-                const remoteTsMs =
-                  typeof parsedRemote.updatedAt === 'string'
-                    ? Date.parse(parsedRemote.updatedAt)
-                    : NaN;
-                const localTsRaw = readStoredPreferencesUpdatedAt();
-                const localTsMs = localTsRaw ? Date.parse(localTsRaw) : NaN;
-                const shouldApply =
-                  (Number.isFinite(remoteTsMs) &&
-                    (!Number.isFinite(localTsMs) || remoteTsMs >= localTsMs)) ||
-                  (!Number.isFinite(remoteTsMs) && !Number.isFinite(localTsMs));
-                if (shouldApply) {
-                  applyRemoteSyncedPreferences(parsedRemote, parsedRemote.updatedAt ?? null);
-                }
-              })().catch(() => null);
+                  if ((!prefRes?.ok || !prefRes.content) && safeBridgeUser !== effectiveUsername) {
+                    prefRes = await readFileFromNasBridge({
+                      ...bridgeTargetForLoad,
+                      targetPath: `${discovered.backendPath}/config/preferences-${effectiveUsername}.json`,
+                    }).catch(() => null);
+                  }
+                  if (!prefRes?.ok || !prefRes.content) return;
+                  const parsedRemote = JSON.parse(prefRes.content) as Partial<UserPreferences>;
+                  if (!parsedRemote || typeof parsedRemote !== 'object') return;
+                  if (Date.now() - lastLocalPreferencesWriteMsRef.current < 2500) return;
+                  const remoteTsMs =
+                    typeof parsedRemote.updatedAt === 'string'
+                      ? Date.parse(parsedRemote.updatedAt)
+                      : NaN;
+                  const localTsRaw = readStoredPreferencesUpdatedAt();
+                  const localTsMs = localTsRaw ? Date.parse(localTsRaw) : NaN;
+                  const shouldApply =
+                    (Number.isFinite(remoteTsMs) &&
+                      (!Number.isFinite(localTsMs) || remoteTsMs >= localTsMs)) ||
+                    (!Number.isFinite(remoteTsMs) && !Number.isFinite(localTsMs));
+                  if (shouldApply) {
+                    applyRemoteSyncedPreferences(parsedRemote, parsedRemote.updatedAt ?? null);
+                  }
+                })().catch(() => null);
+              }, 750);
 
               const latestBuf = readLocalOnboardingBuffer();
               if (
@@ -4327,7 +4396,11 @@ export default function App() {
                 }
               }
             })
-            .catch(() => null);
+            .catch(() => null)
+            .finally(() => {
+              bridgeInitialHydrationInFlightRef.current = false;
+              lastBridgeRemoteSyncAtRef.current = Date.now();
+            });
         } else {
           if (wasFreshLogin && hasSavedNasConnectionData()) {
             const fallbackHost = targetHost || cleanHostOnly(getNasBaseUrl());
@@ -4345,6 +4418,7 @@ export default function App() {
               return;
             }
           }
+          bridgeInitialHydrationInFlightRef.current = false;
           triggerBridgeCatalogEnrichment(initialBridgeItems, initialMountPath);
         }
         return;
@@ -5461,7 +5535,13 @@ export default function App() {
         setLibraryItems(decorated);
         setNasCatalogCount(decorated.length);
         setStatistics(buildBridgeStatistics(decorated, savedHist));
-        setRecommendations(buildBridgeRecommendations(decorated, savedCollectionsRef.current));
+        const curPrefs = preferencesRef.current;
+        setRecommendations(
+          buildBridgeRecommendations(decorated, savedCollectionsRef.current, savedHist, {
+            toneStyle: curPrefs.duckAssistantToneStyle,
+            openingWord: curPrefs.duckAssistantOpeningWord,
+          })
+        );
       }
     },
     [activeBridgeTarget, myDeviceId, token, user?.username]
@@ -5470,6 +5550,7 @@ export default function App() {
   const syncBridgeCatalogAndHistoryFromRemote = useCallback(
     async (force = false) => {
       if (!token || !isLocalFallbackToken(token) || batterySaverPauseSyncRef.current) return;
+      if (bridgeInitialHydrationInFlightRef.current) return;
       const nowMs = Date.now();
       if (!force && nowMs - lastBridgeRemoteSyncAtRef.current < 2500) return;
       const isTvMode = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
@@ -5657,8 +5738,12 @@ export default function App() {
           }
           // Statistik (Gesehen-Historie) und Empfehlungen stets aus dem frisch zusammengeführten Verlauf aktualisieren
           setStatistics(buildBridgeStatistics(decorated, mergedHistory));
+          const curPrefs = preferencesRef.current;
           setRecommendations(
-            buildBridgeRecommendations(decorated, savedCollectionsRef.current)
+            buildBridgeRecommendations(decorated, savedCollectionsRef.current, mergedHistory, {
+              toneStyle: curPrefs.duckAssistantToneStyle,
+              openingWord: curPrefs.duckAssistantOpeningWord,
+            })
           );
         }
       } catch {
@@ -5973,7 +6058,12 @@ export default function App() {
           }
           scheduleBridgePing();
           void fetchMissedBridgeRelayEvents();
-          void syncBridgeCatalogAndHistoryFromRemote(true);
+          if (
+            !bridgeInitialHydrationInFlightRef.current &&
+            Date.now() - lastBridgeRemoteSyncAtRef.current >= 4500
+          ) {
+            void syncBridgeCatalogAndHistoryFromRemote(false);
+          }
         };
 
         socket.onmessage = (event) => {
@@ -6102,7 +6192,11 @@ export default function App() {
         }, intervalMs);
       };
       void connectBridgeSyncWebSocket();
-      runCheck();
+      const initialRunCheckTimer = window.setTimeout(() => {
+        if (!disposedBridge && !bridgeInitialHydrationInFlightRef.current) {
+          runCheck();
+        }
+      }, 4500);
       scheduleBridgeCheck();
       document.addEventListener('visibilitychange', handleBridgeResume);
       window.addEventListener('blur', handleBridgeWindowBlur);
@@ -6112,6 +6206,7 @@ export default function App() {
       window.addEventListener('entencenter-app-lifecycle', handleBridgeLifecycle);
       return () => {
         disposedBridge = true;
+        window.clearTimeout(initialRunCheckTimer);
         if (bridgeTimer !== null) window.clearTimeout(bridgeTimer);
         clearBridgeWsTimers();
         if (bridgeSyncWsRef.current) {
@@ -14006,24 +14101,12 @@ export default function App() {
               calendarReleases={calendarReleases}
               filmStarts={filmStarts}
               calendarNotificationMode={preferences.calendarNotificationMode ?? 'favorites_all'}
-              calendarSeriesStartsScope={
-                resolveCalendarNotificationSettings(preferences).seriesStartsScope
-              }
-              calendarNewEpisodesScope={
-                resolveCalendarNotificationSettings(preferences).newEpisodesScope
-              }
+              calendarSeriesStartsScope={resolvedCalendarScopes.seriesStartsScope}
+              calendarNewEpisodesScope={resolvedCalendarScopes.newEpisodesScope}
               onUpdateCalendarNotificationScopes={handleUpdateCalendarNotificationScopes}
               filmNotificationMode={preferences.filmNotificationMode ?? 'favorites'}
-              homeSectionOrder={
-                displayInfo.isTv && preferences.tvHomeSectionOrder?.length
-                  ? preferences.tvHomeSectionOrder
-                  : preferences.homeSectionOrder
-              }
-              hiddenHomeSections={
-                displayInfo.isTv && Array.isArray(preferences.tvHiddenHomeSections)
-                  ? preferences.tvHiddenHomeSections
-                  : (preferences.hiddenHomeSections ?? [])
-              }
+              homeSectionOrder={resolvedHomeSectionOrder}
+              hiddenHomeSections={resolvedHiddenHomeSections}
               showHomeCategoryTabs={preferences.showHomeCategoryTabs === true}
               showHomeFilterSearch={preferences.showHomeFilterSearch === true}
               audioPlayerMode={preferences.audioPlayerMode ?? 'internal'}
@@ -14087,7 +14170,7 @@ export default function App() {
               onRemoveTrackFromMusicPlaylist={handleRemoveTrackFromMusicPlaylist}
               onPlayMusicPlaylist={handlePlayMusicPlaylist}
               onPrependPlayNext={handlePrependPlayNext}
-              favoritePhotoIds={preferences.favoritePhotoIds ?? []}
+              favoritePhotoIds={resolvedFavoritePhotoIds}
               onToggleFavoritePhoto={handleToggleFavoritePhoto}
               photoSlideshowOptions={preferences.photoSlideshow}
               onCouplePhotoAlbumPlaylist={handleCouplePhotoAlbumPlaylist}

@@ -4633,6 +4633,26 @@ export function formatEpisodeWatchKey(season: number, episode: number): string {
   return `S${String(Math.max(1, season)).padStart(2, '0')}E${String(Math.max(0, episode)).padStart(2, '0')}`;
 }
 
+export function normalizeEpisodeWatchKeyStr(
+  rawKey: string,
+  rec?: { season?: number; episode?: number }
+): string {
+  if (
+    rec &&
+    typeof rec.season === 'number' &&
+    rec.season > 0 &&
+    typeof rec.episode === 'number' &&
+    rec.episode >= 0
+  ) {
+    return formatEpisodeWatchKey(rec.season, rec.episode);
+  }
+  const m = rawKey.trim().match(/^S?0*(\d+)[xXeE]0*(\d+)$/);
+  if (m) {
+    return formatEpisodeWatchKey(Number(m[1]), Number(m[2]));
+  }
+  return rawKey.trim().toUpperCase();
+}
+
 export interface BridgeWatchHistoryRecord {
   mediaId: string;
   tmdbId?: number;
@@ -4680,26 +4700,34 @@ export function mergeEpisodeWatchMaps(
   secondary?: Record<string, EpisodeWatchRecord>
 ): Record<string, EpisodeWatchRecord> | undefined {
   if (!primary && !secondary) return undefined;
-  const merged: Record<string, EpisodeWatchRecord> = { ...(secondary ?? {}) };
-  for (const [key, rec] of Object.entries(primary ?? {})) {
-    if (!rec) continue;
+  const merged: Record<string, EpisodeWatchRecord> = {};
+  const upsert = (rawKey: string, rec: EpisodeWatchRecord | undefined, preferIncoming: boolean) => {
+    if (!rec) return;
+    const key = normalizeEpisodeWatchKeyStr(rawKey, rec);
     const prev = merged[key];
     if (!prev) {
       merged[key] = rec;
-    } else {
-      const prevTime = Date.parse(prev.updatedAt || prev.watchedAt || '') || 0;
-      const nextTime = Date.parse(rec.updatedAt || rec.watchedAt || '') || 0;
-      const winner = nextTime >= prevTime ? rec : prev;
-      const loser = nextTime >= prevTime ? prev : rec;
-      merged[key] = {
-        ...loser,
-        ...winner,
-        episodeTitle: winner.episodeTitle || loser.episodeTitle,
-        episodeSummary: winner.episodeSummary || loser.episodeSummary,
-        coverUrl: winner.coverUrl || loser.coverUrl,
-        ...(winner.unwatched ? { unwatched: true, completed: false } : {}),
-      };
+      return;
     }
+    const prevTime = Date.parse(prev.updatedAt || prev.watchedAt || '') || 0;
+    const nextTime = Date.parse(rec.updatedAt || rec.watchedAt || '') || 0;
+    const recWins = nextTime > prevTime || (nextTime === prevTime && preferIncoming);
+    const winner = recWins ? rec : prev;
+    const loser = recWins ? prev : rec;
+    merged[key] = {
+      ...loser,
+      ...winner,
+      episodeTitle: winner.episodeTitle || loser.episodeTitle,
+      episodeSummary: winner.episodeSummary || loser.episodeSummary,
+      coverUrl: winner.coverUrl || loser.coverUrl,
+      ...(winner.unwatched ? { unwatched: true, completed: false } : {}),
+    };
+  };
+  for (const [key, rec] of Object.entries(secondary ?? {})) {
+    upsert(key, rec, false);
+  }
+  for (const [key, rec] of Object.entries(primary ?? {})) {
+    upsert(key, rec, true);
   }
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
@@ -5134,19 +5162,22 @@ function mergeTwoBridgeHistoryRecords(
 
   const mergedEpisodes =
     loser.unwatched && winnerStrictlyNewer
-      ? winner.episodeWatches
+      ? mergeEpisodeWatchMaps(winner.episodeWatches, undefined)
       : mergeEpisodeWatchMaps(winner.episodeWatches, loser.episodeWatches);
   const watchedKeySet = new Set<string>([
-    ...(winner.watchedEpisodeKeys ?? []),
-    ...(loser.unwatched && winnerStrictlyNewer ? [] : (loser.watchedEpisodeKeys ?? [])),
+    ...(winner.watchedEpisodeKeys ?? []).map((k) => normalizeEpisodeWatchKeyStr(k)),
+    ...(loser.unwatched && winnerStrictlyNewer
+      ? []
+      : (loser.watchedEpisodeKeys ?? []).map((k) => normalizeEpisodeWatchKeyStr(k))),
   ]);
   if (mergedEpisodes) {
     for (const [k, ew] of Object.entries(mergedEpisodes)) {
       if (!ew) continue;
+      const normKey = normalizeEpisodeWatchKeyStr(k, ew);
       if (ew.unwatched) {
-        watchedKeySet.delete(k);
+        watchedKeySet.delete(normKey);
       } else if (ew.completed) {
-        watchedKeySet.add(k);
+        watchedKeySet.add(normKey);
       }
     }
   }
@@ -5376,13 +5407,16 @@ export function applyBridgeHistoryWatchStateToItems(
       recWatchTs >= itemWatchTs ? rec.episodeWatches : item.episodeWatches,
       recWatchTs >= itemWatchTs ? item.episodeWatches : rec.episodeWatches
     );
-    const recWatchedKeySet = new Set(rec.watchedEpisodeKeys ?? []);
+    const recWatchedKeySet = new Set(
+      (rec.watchedEpisodeKeys ?? []).map((k) => normalizeEpisodeWatchKeyStr(k))
+    );
     let nextEpisodes = item.episodes;
     let episodesChanged = false;
     if (item.kind === 'series' && item.episodes && item.episodes.length > 0) {
       nextEpisodes = item.episodes.map((ep) => {
         const key = formatEpisodeWatchKey(ep.season, ep.episode);
-        const epRec = mergedEpisodeWatches?.[key];
+        const unpaddedKey = `S${ep.season}E${ep.episode}`;
+        const epRec = mergedEpisodeWatches?.[key] ?? mergedEpisodeWatches?.[unpaddedKey];
         const epDur = Math.max(1, ep.durationMinutes || item.totalDurationMinutes || 42);
         const epRecTs = epRec ? Date.parse(epRec.updatedAt || epRec.watchedAt || '') || 0 : 0;
         if (epRec?.unwatched && ep.watched && Math.max(epRecTs, recWatchTs) >= itemWatchTs) {
@@ -5398,9 +5432,7 @@ export function applyBridgeHistoryWatchStateToItems(
           (epRec &&
             !epRec.unwatched &&
             (epRec.completed || epRec.watchedMinutes >= epDur * 0.95)) ||
-            ((recIsNewerOrEqual || recWatchTs === 0) &&
-              recWatchedKeySet.has(key) &&
-              !epRec?.unwatched)
+            (recWatchedKeySet.has(key) && !epRec?.unwatched)
         );
         if (completedFromHistory && !ep.watched) {
           episodesChanged = true;
@@ -6968,6 +7000,9 @@ export interface NasBackendDiscoveryResult {
   pathSettings: AdminNasPathSettings | null;
   tmdbConfig: NasBridgeTmdbConfigPayload | null;
   catalog: NasMediaItem[] | null;
+  watchHistory?: BridgeWatchHistoryRecord[] | null;
+  watchHistoryRaw?: string | null;
+  walRaw?: string | null;
   verifiedFiles: string[];
 }
 
@@ -6988,14 +7023,20 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
     )
   );
 
-  const tryReadJson = async <T>(targetPath: string): Promise<T | null> => {
+  const tryReadRaw = async (targetPath: string): Promise<string | null> => {
     const res = await readFileFromNasBridge({
       ...options.target,
       targetPath,
     }).catch(() => null);
     if (!res?.ok || !res.content) return null;
+    return res.content;
+  };
+
+  const tryReadJson = async <T>(targetPath: string): Promise<T | null> => {
+    const raw = await tryReadRaw(targetPath);
+    if (!raw) return null;
     try {
-      return JSON.parse(res.content) as T;
+      return JSON.parse(raw) as T;
     } catch {
       return null;
     }
@@ -7015,14 +7056,27 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
 
     if (!manifest && !profile && !nasConn) {
       // Prüfe zusätzlich ob wenigstens config/catalog.json, watch-history, wal/watch-state oder config-Dateien dort liegen
-      const [catCheck, scanCheck, tmdbCheck, histCheck, walCheck] = await Promise.all([
+      const [catCheck, scanCheck, tmdbCheck, histRawCheck, walRawCheck] = await Promise.all([
         tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`),
         tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`),
         tryReadJson<NasBridgeTmdbConfigPayload>(`${root}/config/tmdb-config.json`),
-        tryReadJson<BridgeWatchHistoryRecord[]>(`${root}/config/watch-history-${safeUser}.json`),
-        tryReadJson<unknown>(`${root}/wal/watch-state.json`),
+        tryReadRaw(`${root}/config/watch-history-${safeUser}.json`),
+        tryReadRaw(`${root}/wal/watch-state.json`),
       ]);
-      if (!catCheck && !scanCheck && !tmdbCheck && !histCheck && !walCheck) {
+      let effectiveHistRaw = histRawCheck;
+      if (!effectiveHistRaw && legacySafeUser !== safeUser) {
+        effectiveHistRaw = await tryReadRaw(`${root}/config/watch-history-${legacySafeUser}.json`);
+      }
+      let histCheck: BridgeWatchHistoryRecord[] | null = null;
+      if (effectiveHistRaw) {
+        try {
+          const parsed = JSON.parse(effectiveHistRaw) as BridgeWatchHistoryRecord[];
+          if (Array.isArray(parsed)) histCheck = parsed;
+        } catch {
+          histCheck = null;
+        }
+      }
+      if (!catCheck && !scanCheck && !tmdbCheck && !histCheck && !walRawCheck) {
         continue;
       }
       const pathCfg = await tryReadJson<AdminNasPathSettings>(`${root}/config/path-settings.json`);
@@ -7034,30 +7088,49 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
         backendPath: root,
         hasProfile: false,
         hasManifest: false,
-        hasConfig: Boolean(scanCheck || pathCfg || tmdbCheck || histCheck || walCheck),
+        hasConfig: Boolean(scanCheck || pathCfg || tmdbCheck || histCheck || walRawCheck),
         profile: null,
         nasConnection: null,
         scanFolderSettings: scanCheck,
         pathSettings: pathCfg,
         tmdbConfig: tmdbCheck,
         catalog: Array.isArray(catCheck) ? catCheck : null,
+        watchHistory: histCheck,
+        watchHistoryRaw: effectiveHistRaw,
+        walRaw: walRawCheck,
         verifiedFiles: [
           ...(catCheck ? [`${root}/config/catalog.json`] : []),
           ...(scanCheck ? [`${root}/config/scan-folders.json`] : []),
           ...(pathCfg ? [`${root}/config/path-settings.json`] : []),
           ...(tmdbCheck ? [`${root}/config/tmdb-config.json`] : []),
           ...(histCheck ? [`${root}/config/watch-history-${safeUser}.json`] : []),
-          ...(walCheck ? [`${root}/wal/watch-state.json`] : []),
+          ...(walRawCheck ? [`${root}/wal/watch-state.json`] : []),
         ],
       };
     }
 
-    const [scanCfg, pathCfg, tmdbCfg, catalog] = await Promise.all([
+    const [scanCfg, pathCfg, tmdbCfg, catalog, histRawPrimary, walRaw] = await Promise.all([
       tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`),
       tryReadJson<AdminNasPathSettings>(`${root}/config/path-settings.json`),
       tryReadJson<NasBridgeTmdbConfigPayload>(`${root}/config/tmdb-config.json`),
       tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`),
+      tryReadRaw(`${root}/config/watch-history-${safeUser}.json`),
+      tryReadRaw(`${root}/wal/watch-state.json`),
     ]);
+
+    let effectiveHistRaw = histRawPrimary;
+    if (!effectiveHistRaw && legacySafeUser !== safeUser) {
+      effectiveHistRaw = await tryReadRaw(`${root}/config/watch-history-${legacySafeUser}.json`);
+    }
+    let watchHistory: BridgeWatchHistoryRecord[] | null = null;
+    if (effectiveHistRaw) {
+      try {
+        const parsed = JSON.parse(effectiveHistRaw) as BridgeWatchHistoryRecord[];
+        if (Array.isArray(parsed)) watchHistory = parsed;
+      } catch {
+        watchHistory = null;
+      }
+    }
 
     if (tmdbCfg && (tmdbCfg.apiKey || tmdbCfg.readToken)) {
       saveLocalBridgeTmdbConfig(tmdbCfg);
@@ -7071,6 +7144,8 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
     if (pathCfg) verifiedFiles.push(`${root}/config/path-settings.json`);
     if (tmdbCfg) verifiedFiles.push(`${root}/config/tmdb-config.json`);
     if (Array.isArray(catalog)) verifiedFiles.push(`${root}/config/catalog.json`);
+    if (watchHistory) verifiedFiles.push(`${root}/config/watch-history-${safeUser}.json`);
+    if (walRaw) verifiedFiles.push(`${root}/wal/watch-state.json`);
 
     return {
       found: true,
@@ -7084,6 +7159,9 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
       pathSettings: pathCfg,
       tmdbConfig: tmdbCfg,
       catalog: Array.isArray(catalog) ? catalog : null,
+      watchHistory,
+      watchHistoryRaw: effectiveHistRaw,
+      walRaw,
       verifiedFiles,
     };
   }
@@ -7100,6 +7178,9 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
     pathSettings: null,
     tmdbConfig: null,
     catalog: null,
+    watchHistory: null,
+    watchHistoryRaw: null,
+    walRaw: null,
     verifiedFiles: [],
   };
 }
